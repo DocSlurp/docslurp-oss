@@ -83,7 +83,7 @@ jobs:
       - name: Install Doppler (pdfpagecount) and check prlimit
         if: matrix.worker-tools
         timeout-minutes: 25
-        run: DOCSLURP_DOPPLER_STAGE="$HOME/.cache/docslurp/doppler-stage" bash scripts/install-doppler.sh
+        run: DOCSLURP_DOPPLER_STAGE="$HOME/.cache/docslurp/doppler-stage" bash scripts/install-doppler.sh --system --utilities-only --install-deps
       - name: Save the Doppler build
         if: matrix.worker-tools && steps.doppler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

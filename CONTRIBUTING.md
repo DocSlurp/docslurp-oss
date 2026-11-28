@@ -18,13 +18,63 @@ pnpm install
 pnpm --filter @docslurp/worker build
 ```
 
-Worker tests and local PDF mode count PDF pages with Doppler's `pdfpagecount` (under `prlimit`, from util-linux). Install the
-pinned Doppler utilities once per pin with `bash scripts/install-doppler.sh`: it verifies the source tarball pinned in
-`worker/doppler.json`, builds it with the worker images' recipe and installs it under `/usr/lib/doppler` (off `PATH`;
-`DOCSLURP_DOPPLER_BIN_DIR` points elsewhere if you install it there). On Debian or Ubuntu it installs the build dependencies
-itself; elsewhere install a C++ toolchain, CMake, Ninja and the FreeType, Fontconfig, libjpeg, OpenJPEG, libpng, libtiff,
-Little CMS and zlib development packages first. Without it, PDF page counts refuse ("pdfpagecount ... is not installed")
-and the real-tool tests skip; CI sets `DOCSLURP_REQUIRE_DOPPLER_TOOLS=1` so they cannot.
+### Doppler: the PDF extractor
+
+PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`: stock Poppler
+lacks the fork's layout, table and page-fact output, so its text is not what DocSlurp extracts.
+[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned in `worker/doppler.json` and always runs as
+separate executables, off `PATH`. Install it once per pin; every download is checked against the pinned sha256 first.
+
+**Without Docker** (Linux and macOS, no sudo):
+
+```bash
+bash scripts/install-doppler.sh                 # prints the build-dependency command if something is missing
+bash scripts/install-doppler.sh --install-deps  # or let it install them (apt, dnf, pacman, Homebrew; sudo on Linux)
+```
+
+This installs the fork's utilities (`pdftotext`, `pdfinfo`, `pdftoppm`, `pdfimages`, `pdfregions`, `pdfpagecount`, ...), its
+library and the `doppler-md` / `pdftomarkdown` converter into `~/.local/share/docslurp/doppler/<commit>` (or
+`$XDG_DATA_HOME`), points `~/.local/share/docslurp/doppler/current` at it and prints the line for your `.env`:
+
+```bash
+DOCSLURP_DOPPLER_BIN_DIR=/home/you/.local/share/docslurp/doppler/current/bin
+```
+
+When the pin lists prebuilt binaries for your platform they are downloaded; otherwise (today) it builds from the pinned
+source, a few minutes: a C++ toolchain, CMake, Ninja and Rust 1.88 or newer (`rustup` works; `DOCSLURP_DOPPLER_CARGO`
+names a specific cargo). The utilities load the fork's library through a path relative to themselves, so a distro Poppler
+with the same library name is never used and nothing needs `LD_LIBRARY_PATH`. `--prefix DIR` installs elsewhere.
+
+**With Docker** (nothing but Docker on the host):
+
+```bash
+bash scripts/install-doppler.sh --docker
+```
+
+This builds the image `docslurp-doppler:<commit>` from the pinned source with `scripts/doppler.Dockerfile` (the published
+image is used instead once the pin names one) and writes wrapper scripts with the same tool names. Each call runs the tool
+in a container with no network, a read-only root and only the input file's directory mounted, read-only. Wrappers read
+files and write to stdout (`pdftomarkdown file.pdf`, `pdftotext file.pdf -`); options that write files or directories are
+not supported. They serve the command line, scripts and evals, not the worker's sandboxed local PDF mode.
+
+**Verify, and find it from a script:**
+
+```bash
+bash scripts/install-doppler.sh --check                           # the tools run, load the fork's library, convert a PDF
+"$(bash scripts/doppler-bin-dir.sh)/pdftomarkdown" some.pdf       # shell
+node -e 'import("./scripts/lib/doppler-bin-dir.mjs").then((m) => console.log(m.dopplerTool("pdftomarkdown")))'
+```
+
+`scripts/doppler-bin-dir.sh` and `scripts/lib/doppler-bin-dir.mjs` resolve `DOCSLURP_DOPPLER_BIN_DIR`, then the per-user
+install, then `/usr/lib/doppler/bin`. They never search `PATH` and fail with the install command when the converter is
+missing; use them in scripts and evals instead of calling a bare `pdftotext`.
+
+**Worker tests and local PDF mode.** With `DOCSLURP_DOPPLER_BIN_DIR` set, the worker's real-tool tests run instead of
+skipping (PDF page counts use `pdfpagecount` under `prlimit`, from util-linux); CI sets `DOCSLURP_REQUIRE_DOPPLER_TOOLS=1` so
+they cannot skip. A worker in local PDF mode (`DOCSLURP_PDF_MODE=local`) under the bubblewrap parser sandbox sees Doppler only
+inside the sandbox's read-only `/usr`: install it there with `bash scripts/install-doppler.sh --system` (`/usr/lib/doppler`,
+sudo; the worker's default, so no `.env` line). The worker runs on Linux only: on macOS the install serves the command line,
+scripts and evals, and the worker runs in a Linux container or VM. The macOS path is not covered by CI.
 
 Local development runs with `NODE_ENV` `development` (or unset). Only there does the worker accept the development-only
 settings that weaken untrusted-file protection; anywhere else, including staging and preview, it refuses to start with

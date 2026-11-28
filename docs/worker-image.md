@@ -40,6 +40,14 @@ Where it runs is `DOCSLURP_PDF_MODE` ([Docker Compose](integration/artifact-proc
 provider; production) or, for customer-owned execution only, on the worker host under the parser sandbox (`local`, which needs
 `DOCSLURP_PROFILE=selfhost`). With neither, PDFs are refused and no other host parser runs.
 
+Outside the images (a development machine, or a host that runs the worker without them), `bash scripts/install-doppler.sh`
+installs the same pinned Doppler, verified against the sha256 in `worker/doppler.json`: per user with no sudo by default
+(it prints the `DOCSLURP_DOPPLER_BIN_DIR` line), `--system` for `/usr/lib/doppler`, `--docker` for wrappers that run the tools
+in an offline container, and `--check` to verify an install. A worker in local PDF mode under the bubblewrap parser sandbox
+needs the `--system` location, which is inside the sandbox's read-only `/usr`. PDF text for development, tests and evals
+comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`; see
+[CONTRIBUTING.md](../CONTRIBUTING.md#doppler-the-pdf-extractor).
+
 ### OCR
 
 Neither image installs or links an OCR engine, package, binary or language data; `scripts/scan-ocr-engines.mjs` checks

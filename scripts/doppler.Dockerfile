@@ -1,0 +1,22 @@
+# Doppler (https://github.com/DocSlurp/doppler, GPL-2.0-or-later) for local development, as an image: the pinned source
+# (worker/doppler.json, sha256-verified) built by scripts/install-doppler.sh. `bash scripts/install-doppler.sh --docker`
+# builds it as docslurp-doppler:<commit7> and writes wrappers that run its tools offline; once the pin names a published
+# image, the wrappers use that one instead. The build context holds only scripts/install-doppler.sh and worker/doppler.json.
+# This is not the worker image (worker/Dockerfile.lean, worker/Dockerfile.full), which builds Doppler itself.
+FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS build
+COPY scripts/install-doppler.sh /src/scripts/install-doppler.sh
+COPY worker/doppler.json /src/worker/doppler.json
+RUN bash /src/scripts/install-doppler.sh --from-source --install-deps --prefix /usr/lib/doppler \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      libfreetype6 libfontconfig1 libjpeg62-turbo libopenjp2-7 libpng16-16t64 libtiff6 liblcms2-2 zlib1g libcairo2 \
+      poppler-data \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /usr/lib/doppler/ /usr/lib/doppler/
+ENV PATH=/usr/lib/doppler/bin:$PATH
+RUN pdftotext -v && pdftomarkdown --help >/dev/null && pdfpagecount -v
+LABEL org.opencontainers.image.source="https://github.com/DocSlurp/doppler" \
+      org.opencontainers.image.licenses="GPL-2.0-or-later"
+USER node
