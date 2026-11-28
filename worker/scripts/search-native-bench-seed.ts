@@ -199,7 +199,7 @@ for (const target of plannedTargets) {
 }
 const sizes = await sql<{ name: string; mb: number }[]>`
   select relname as name, round(pg_total_relation_size(oid) / 1048576.0)::int as mb from pg_class
-  where relname in ('document_chunks', 'documents', 'document_chunks_ts_content_idx', 'document_chunks_ts_content_idx1') order by 2 desc`;
+  where relname in ('document_chunks', 'documents', 'document_chunks_ts_folded_expr_idx') order by 2 desc`;
 writeFileSync(OUT, JSON.stringify({ projectId: "bench-ws", userId: "bench-user", pipeline: PIPELINE, dimension: DIM, sizes, queries }));
 log(`wrote ${queries.length} queries to ${OUT}; sizes ${JSON.stringify(sizes)}`);
 await sql.end();
