@@ -14,7 +14,9 @@ import { defaultDocumentExtractorOrder } from "../extractors/registry.js";
 import { resolveNativePdfEngine } from "../native-pdf/engine.js";
 import { buildNativeParserPayload } from "../native-pdf/parser-payload.js";
 import { runNativePdfArm } from "./native-pdf-arm.js";
+import { dopplerConverterPath } from "../tools/doppler.js";
 import {
+  DEFAULT_PARSEBENCH_EXTRACTOR,
   parseBenchDocSlurpExtractors,
   type ParseBenchDocSlurpExtractor,
 } from "./parsebench-extractors.js";
@@ -104,11 +106,16 @@ type CandidateResult = {
   pageCount?: number;
 };
 
+const DOPPLER_MISSING = () =>
+  `Doppler's pdftomarkdown is not installed at ${dopplerConverterPath()}: run scripts/install-doppler.sh and set DOCSLURP_DOPPLER_BIN_DIR. The DocSlurp arm never falls back to another extractor.`;
+
 function selectBenchmarkHybridExtractors(): Array<
   Exclude<ParseBenchDocSlurpExtractor, "hybrid">
 > {
   const mapped = defaultDocumentExtractorOrder.pdf.flatMap((label) => {
     switch (label) {
+      case "doppler-md":
+        return ["doppler-md"] as const;
       case "docling":
         return ["docling"] as const;
       case "native-pdf":
@@ -134,6 +141,15 @@ async function runSingleExtractor(args: {
   let pageCount: number | undefined;
 
   switch (args.extractor) {
+    case "doppler-md": {
+      // The product's converter, through the same runner call local PDF mode uses. Pages come joined by form feeds.
+      pageCount = await countPdfPages(args.runner, args.inputPath);
+      const plan = await args.runner.dopplerMarkdown(args.inputPath, pageCount);
+      if (!plan.available) throw new Error(DOPPLER_MISSING());
+      markdown = (await args.runner.run(plan)).stdout.replaceAll("\f", "\n\n");
+      break;
+    }
+
     case "native-pdf-text":
     case "native-pdf-markdown": {
       markdown = await runNativePdfArm(args.inputPath, args.extractor === "native-pdf-text" ? "text" : "markdown");
@@ -239,6 +255,12 @@ export async function extractMarkdown(args: {
     if (args.extractor !== "hybrid" && settledCandidates[0]?.status === "rejected") {
       throw settledCandidates[0].reason;
     }
+    // The hybrid arm stands for DocSlurp, so it needs the product's converter: a failed Doppler candidate is an error,
+    // never a quiet step down to the other extractors.
+    const dopplerAt = candidateExtractors.indexOf("doppler-md");
+    if (args.extractor === "hybrid" && dopplerAt >= 0 && settledCandidates[dopplerAt]?.status === "rejected") {
+      throw (settledCandidates[dopplerAt] as PromiseRejectedResult).reason;
+    }
 
     if (candidates.length === 0) {
       throw new Error(`no parsebench extractors succeeded for ${args.inputPath}`);
@@ -324,7 +346,7 @@ export async function extractMarkdown(args: {
 async function main(): Promise<void> {
   const inputPath = requireArg("--input");
   const outputPath = requireArg("--output");
-  const extractor = parseExtractor(readArg("--extractor") ?? "hybrid");
+  const extractor = parseExtractor(readArg("--extractor") ?? DEFAULT_PARSEBENCH_EXTRACTOR);
   const runner = new CommandRunner();
 
   try {

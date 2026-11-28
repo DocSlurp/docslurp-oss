@@ -102,6 +102,7 @@ function formatTimestampForDisplay(date: Date): string {
 function parseExtractor(value: string | undefined): ParseBenchDocSlurpExtractor {
   switch (value ?? "hybrid") {
     case "hybrid":
+    case "doppler-md":
     case "docling":
     case "native-pdf-text":
     case "native-pdf-markdown":

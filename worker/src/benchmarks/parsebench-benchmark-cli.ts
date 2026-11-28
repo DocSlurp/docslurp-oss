@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 
 import {
+  DEFAULT_PARSEBENCH_EXTRACTOR,
   parseBenchDocSlurpExtractors,
   type ParseBenchDocSlurpExtractor,
 } from "./parsebench-extractors.js";
@@ -56,7 +57,7 @@ function repoRoot(): string {
 }
 
 function parseExtractor(value: string | undefined): ParseBenchDocSlurpExtractor {
-  const extractor = value ?? "hybrid";
+  const extractor = value ?? DEFAULT_PARSEBENCH_EXTRACTOR;
   if (parseBenchDocSlurpExtractors.includes(extractor as ParseBenchDocSlurpExtractor)) {
     return extractor as ParseBenchDocSlurpExtractor;
   }
@@ -890,7 +891,7 @@ class DocSlurpProvider(Provider):
 
         repo_root = Path(self.base_config.get("repo_root") or os.environ.get("DOCSLURP_REPO_ROOT") or ".").resolve()
         worker_dir = Path(self.base_config.get("worker_dir") or repo_root / "worker").resolve()
-        extractor = str(self.base_config.get("extractor") or "hybrid")
+        extractor = str(self.base_config.get("extractor") or "doppler-md")
         started_at = datetime.now()
 
         with tempfile.TemporaryDirectory(prefix="docslurp-parsebench-") as tmp_dir:
@@ -985,7 +986,7 @@ class DocSlurpProvider(Provider):
 
 async function main(): Promise<void> {
   const root = repoRoot();
-  const extractor = parseExtractor(readArg("--extractor") ?? "hybrid");
+  const extractor = parseExtractor(readArg("--extractor"));
   const pipelineName = readArg("--pipeline-name") ?? `docslurp_${extractor.replaceAll("-", "_")}`;
   const parseBenchDir = path.resolve(
     readArg("--parsebench-dir") ?? path.join(root, ".benchmarks", "ParseBench"),
