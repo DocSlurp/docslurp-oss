@@ -1,3 +1,15 @@
+## Doppler installs on any developer machine, with or without Docker (2026-11-28)
+
+PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never stock `pdftotext`; before this, `scripts/install-doppler.sh` built only the C++ utilities, on Debian or Ubuntu, into `/usr/lib/doppler` with sudo.
+
+- `bash scripts/install-doppler.sh` installs the pinned Doppler (`worker/doppler.json`, sha256-verified) per user with no sudo: the fork's utilities, its library and `doppler-md` / `pdftomarkdown`, under `~/.local/share/docslurp/doppler/<commit>` with a `current` link, and prints the `DOCSLURP_DOPPLER_BIN_DIR` line. `--prefix DIR` and `--system` (`/usr/lib/doppler`) choose another place.
+- From source on Linux and macOS: build dependencies are printed for apt, dnf, pacman and Homebrew, and installed only with `--install-deps`. The utilities load the fork's library relative to themselves (`$ORIGIN/../lib`, `@loader_path` on macOS), so a distro Poppler with the same soname is never used.
+- The pin may list prebuilt `binaries` per platform (url, sha256) and a published `image`; when present they are used instead of a build. Neither is set yet.
+- `--docker` writes wrappers with the tool names that run each tool in a container with no network, a read-only root and only the input's directory mounted read-only (`scripts/doppler.Dockerfile` builds the image from the pinned source). For the command line, scripts and evals.
+- `--check` verifies an install (tools run, the fork's library is the one loaded, a PDF converts). `scripts/doppler-bin-dir.sh` and `scripts/lib/doppler-bin-dir.mjs` find the install for scripts and evals and never fall back to `PATH`.
+- The worker's lookup is unchanged (`DOCSLURP_DOPPLER_BIN_DIR`, else `/usr/lib/doppler/bin`). A worker in local PDF mode under the bubblewrap sandbox still needs `--system`: the sandbox shows only the converter file outside `/usr`, not the `pdftotext` beside it.
+- CI's worker test job calls `--system --utilities-only --install-deps`, the earlier behaviour. Tests: `scripts/install-doppler.test.mjs`. macOS is untested.
+
 ## Words no longer route or bill a page; Fast pages are charged per document when it completes (2026-11-25)
 
 DocSlurp/app issue 601, items 2 and 5. Evidence routing (v3, pinned on every run started since 2026-11-06) and the per-read page rule already decided reads and charges from page facts and recorded reads; the fallbacks for a run without those pins did not.
