@@ -33,29 +33,6 @@ export async function syncPageOffsets(
   }
 }
 
-/** Largest stored Markdown read back to build an index: the extract stage's own output bound. */
-export const PAGE_OFFSETS_READBACK_MAX_BYTES = 256 * 1024 * 1024;
-
-/**
- * The Markdown object at `sourceUri` as stored, for an index when the caller holds no byte-exact copy. One extra read,
- * so callers use it only for documents a page-addressed reader will open. Null (never throws) when the object is not
- * in the bucket, is empty, is over the bound or cannot be read.
- */
-export async function readStoredMarkdown(
-  storage: Pick<ArtifactStore, "bucket" | "objectSize" | "getByteRange">, sourceUri: string, signal?: AbortSignal,
-): Promise<Buffer | null> {
-  try {
-    const key = keyFromStorageUri(sourceUri, storage.bucket);
-    if (!key) return null;
-    const size = await storage.objectSize(key, signal);
-    if (!size || size > PAGE_OFFSETS_READBACK_MAX_BYTES) return null;
-    const bytes = await storage.getByteRange(key, 0, size - 1, signal);
-    return bytes.length === size ? bytes : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Summary evidence is derived from the document's markdown. Any stage that
  * replaces or rewrites that markdown (vision reconciliation, PII redaction)
