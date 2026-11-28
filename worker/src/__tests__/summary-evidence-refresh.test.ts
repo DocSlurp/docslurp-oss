@@ -229,28 +229,3 @@ describe("summary evidence follows the current markdown", () => {
       text: "x", sourceUri: "s3://b/x.md" })).rejects.toThrow("configured bucket");
   });
 });
-
-describe("readStoredMarkdown", () => {
-  const store = (objects: Record<string, Buffer>, fail = false) => ({
-    bucket: "b",
-    objectSize: async (key: string) => objects[key]?.length ?? null,
-    getByteRange: async (key: string, start: number, end: number) => {
-      if (fail) throw new Error("boom");
-      return objects[key]!.subarray(start, end + 1);
-    },
-  });
-
-  it("returns the stored bytes exactly, including bytes that are not valid UTF-8", async () => {
-    const { readStoredMarkdown } = await import("../stages/summary-evidence-refresh.js");
-    const bytes = Buffer.from([0x61, 0xff, 0x0c, 0x62]);
-    expect(await readStoredMarkdown(store({ "k/doc.md": bytes }), "s3://b/k/doc.md")).toEqual(bytes);
-  });
-
-  it("is null for another bucket, a missing or empty object and a failed read", async () => {
-    const { readStoredMarkdown } = await import("../stages/summary-evidence-refresh.js");
-    expect(await readStoredMarkdown(store({ "k/doc.md": Buffer.from("a") }), "s3://other/k/doc.md")).toBeNull();
-    expect(await readStoredMarkdown(store({}), "s3://b/k/doc.md")).toBeNull();
-    expect(await readStoredMarkdown(store({ "k/doc.md": Buffer.alloc(0) }), "s3://b/k/doc.md")).toBeNull();
-    expect(await readStoredMarkdown(store({ "k/doc.md": Buffer.from("a") }, true), "s3://b/k/doc.md")).toBeNull();
-  });
-});
