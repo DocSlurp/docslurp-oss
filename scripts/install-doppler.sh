@@ -276,15 +276,15 @@ dep_packages() {
   case "$1" in
     apt)
       echo build-essential cmake ninja-build pkg-config ca-certificates curl libfreetype-dev libfontconfig-dev libjpeg-dev \
-        libopenjp2-7-dev libpng-dev libtiff-dev liblcms2-dev zlib1g-dev libboost-dev poppler-data
+        libopenjp2-7-dev libpng-dev libtiff-dev liblcms2-dev zlib1g-dev libboost-dev poppler-data util-linux
       if [[ "$full" == 1 ]]; then echo libcairo2-dev rustup; fi ;;
     dnf)
       echo gcc-c++ make cmake ninja-build pkgconf-pkg-config ca-certificates curl tar gzip freetype-devel fontconfig-devel \
-        libjpeg-turbo-devel openjpeg2-devel libpng-devel libtiff-devel lcms2-devel zlib-devel boost-devel poppler-data
+        libjpeg-turbo-devel openjpeg2-devel libpng-devel libtiff-devel lcms2-devel zlib-devel boost-devel poppler-data util-linux
       if [[ "$full" == 1 ]]; then echo cairo-devel glibc-static rust cargo; fi ;;
     pacman)
       echo base-devel cmake ninja pkgconf curl freetype2 fontconfig libjpeg-turbo openjpeg2 libpng libtiff lcms2 zlib \
-        boost poppler-data
+        boost poppler-data util-linux
       if [[ "$full" == 1 ]]; then echo cairo rust; fi ;;
     brew)
       echo cmake ninja pkgconf freetype fontconfig jpeg-turbo openjpeg libpng libtiff little-cms2 boost
