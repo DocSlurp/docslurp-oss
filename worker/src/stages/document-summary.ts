@@ -1,4 +1,4 @@
-import { calculateAiUsageCostCents, resolveAllowedPipelineTextModel, summaryScanAvailable, summaryScanMaxCalls, type PrivacyMode, type TextGenerationConfig } from "@docslurp/shared";
+import { calculateAiUsageCostCents, resolveAllowedPipelineTextModel, summaryScanAvailable, type PrivacyMode, type TextGenerationConfig } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { generateOpenRouterText } from "../lib/ai.js";
@@ -23,7 +23,7 @@ import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { selectSummaryInput } from "./summary-input.js";
 import { readSummarySource } from "./summary-source.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
-import { evidenceIsWholeDocument, openScanSource, runEvidenceLabels, runSummaryScan, scanArtifactFields, scanEligible, type ScanModelCall, type ScanOutcome } from "./summary-scan.js";
+import { evidenceIsWholeDocument, runEvidenceLabels, scanArtifactFields, scanEligible, type ScanModelCall, type ScanOutcome } from "./summary-scan.js";
 
 export const SUMMARY_MAX_CONCURRENCY = 4;
 const SUMMARY_DEADLINE_MS = 120_000;
@@ -69,7 +69,6 @@ export class DocumentSummaryStage implements Stage {
             if (isCostCapExceeded(state)) {
               return { message: "Document summary skipped: run cost cap reached", stats: { summarySkipped: "cost-cap" } };
             }
-            const summaryStartedAt = Date.now();
             const deadline = AbortSignal.timeout(SUMMARY_DEADLINE_MS);
             const summarySignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
             const extracted = await readSummarySource(
@@ -86,17 +85,11 @@ export class DocumentSummaryStage implements Stage {
             const baseStats = { sourceBytes: extracted.sourceBytes, readBytes: extracted.readBytes,
               inputCharacters: selected.text.length, inputBytes: Buffer.byteLength(selected.text), sampled: selected.sampled,
               coverage: extracted.coverage ?? { totalPages: document.pageCount || null, pages: [], pageReferences: "unavailable" } };
-            // Adaptive labels (DOCSLURP_SUMMARY_SCAN): null unless the flag is on and the document qualifies.
+            // Labels (DOCSLURP_SUMMARY_SCAN): null unless the flag is on and the document qualifies.
             const scan = summaryScanAvailable(process.env) && extracted.coverage
-              ? await this.scanSummary({ state, document, extracted, selected, model, signal: summarySignal,
-                  wallMs: SUMMARY_DEADLINE_MS - (Date.now() - summaryStartedAt) })
+              ? await this.scanSummary({ state, document, extracted, selected, model, signal: summarySignal })
               : null;
-            // A scan that read more pages than the evidence reports them: the artifact coverage and the notice below follow
-            // what was read, not the evidence sample. Pages the scan read are listed as clipped (its slices are capped).
-            const sourceStats = scan && scan.extraPages.length > 0
-              ? { ...baseStats, coverage: { ...baseStats.coverage,
-                  pages: [...baseStats.coverage.pages, ...scan.extraPages.map((pageNumber) => ({ pageNumber, clipped: true }))] } }
-              : baseStats;
+            const sourceStats = baseStats;
             const {
               text: generatedSummary,
               finishReason,
@@ -218,9 +211,9 @@ export class DocumentSummaryStage implements Stage {
   }
 
   /**
-   * The adaptive scan: null (today's single call) unless the evidence is a verified page sample, a page offset index
-   * describes the current Markdown and the document's text was not rewritten for PII. Logs ids, counts and the stop
-   * reason only: never page text, labels, summaries or file names.
+   * The labelled summary: one call over the summary evidence that returns a document type and topics with the summary.
+   * Null (today's single call) unless the evidence has verified page references, and when the reply cannot be used.
+   * Logs ids, counts and the stop reason only: never page text, labels, summaries or file names.
    */
   private async scanSummary(args: {
     state: WorkflowState;
@@ -229,30 +222,14 @@ export class DocumentSummaryStage implements Stage {
     selected: { text: string; sampled: boolean };
     model: string;
     signal: AbortSignal;
-    wallMs: number;
   }): Promise<ScanOutcome | null> {
     const { state, document, extracted, selected, model, signal } = args;
     try {
       const coverage = extracted.coverage;
       if (!coverage || coverage.totalPages === null) return null;
       const pagesTotal = coverage.totalPages;
-      // One call over the evidence labels the document when the evidence holds every page (nothing is left to scan) or
-      // the deployment allows one call (the default). Only a higher limit opens the page index and reads further pages.
-      const maxCalls = summaryScanMaxCalls(process.env);
       const whole = evidenceIsWholeDocument(coverage);
-      const single = whole || maxCalls <= 1;
-      let source: Awaited<ReturnType<typeof openScanSource>> = null;
       if (!whole && !scanEligible(coverage, selected.sampled)) return null;
-      if (!single) {
-        // Redaction rewrites the Markdown under the same key; never read pages of a document it touched.
-        if (state.documentStage?.(document.id, "pii-detect")?.stats?.redacted === true) return null;
-        const evidenceUri = state.artifactLedger.readDocument(document.id, "summary-evidence");
-        const markdownUri = state.artifactLedger.readDocument(document.id, "markdown");
-        if (!evidenceUri || !markdownUri) return null;
-        source = await openScanSource({ storage: this.storage, documentId: document.id, evidenceUri, markdownUri,
-          pagesTotal, signal });
-        if (!source) return null;
-      }
       const textGeneration = state.run.pipeline.textGeneration;
       const call: ScanModelCall = async ({ system, prompt, maxOutputTokens, signal: callSignal }) => {
         const result = await generateOpenRouterText({
@@ -280,7 +257,9 @@ export class DocumentSummaryStage implements Stage {
           costCents: costCents ?? calculateAiUsageCostCents({ inputTokens, outputTokens,
             costPer1kInputTokens: this.config.costPer1kInputTokens, costPer1kOutputTokens: this.config.costPer1kOutputTokens }) };
       };
-      const onAttempt = (result: Parameters<Parameters<typeof runSummaryScan>[0]["onAttempt"]>[0], info: { step: number; attempt: number }) => {
+      const labelled = await runEvidenceLabels({
+        call,
+        onAttempt: (result, info) => {
           state.usageLedger.record({
             ...textUsageLabels(model),
             metric: "summary-generation",
@@ -292,34 +271,13 @@ export class DocumentSummaryStage implements Stage {
             outputTokens: result.outputTokens,
             metadata: { ...result.metadata, documentId: document.id, scanStep: info.step, scanAttempt: info.attempt },
           });
-      };
-      if (single) {
-        const pagesRead = whole ? pagesTotal : coverage.pages.length;
-        const labelled = await runEvidenceLabels({ call, onAttempt, fileName: document.filename ?? "", evidenceText: selected.text,
-          pagesTotal, pagesRead, signal });
-        if (!labelled) console.warn(`[document-summary] summary_scan_first_step_failed document=${document.id}`);
-        else console.info(`[document-summary] summary_scan document=${document.id} steps=1 stopped_by=${labelled.stoppedBy} pages_read=${labelled.pagesRead} pages_total=${labelled.pagesTotal}`);
-        return labelled;
-      }
-      if (!source) return null;
-      const outcome = await runSummaryScan({
-        call,
-        onAttempt,
-        source,
-        fileName: document.filename ?? "",
-        evidenceText: selected.text,
-        evidencePages: coverage.pages.map((page) => page.pageNumber),
-        signal,
-        shouldStop: () => isCostCapExceeded(state),
-        wallMs: args.wallMs,
-        maxCalls,
+        },
+        fileName: document.filename ?? "", evidenceText: selected.text,
+        pagesTotal, pagesRead: whole ? pagesTotal : coverage.pages.length, signal,
       });
-      if (!outcome) {
-        console.warn(`[document-summary] summary_scan_first_step_failed document=${document.id}`);
-        return null;
-      }
-      console.info(`[document-summary] summary_scan document=${document.id} steps=${outcome.steps} stopped_by=${outcome.stoppedBy} pages_read=${outcome.pagesRead} pages_total=${outcome.pagesTotal}`);
-      return outcome;
+      if (!labelled) console.warn(`[document-summary] summary_scan_first_step_failed document=${document.id}`);
+      else console.info(`[document-summary] summary_scan document=${document.id} steps=1 stopped_by=${labelled.stoppedBy} pages_read=${labelled.pagesRead} pages_total=${labelled.pagesTotal}`);
+      return labelled;
     } catch (error) {
       console.warn(`[document-summary] summary_scan_unavailable document=${document.id} error=${error instanceof Error ? error.name : "Error"}`);
       return null;

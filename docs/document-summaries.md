@@ -107,40 +107,45 @@ structured extraction for exact prices, product records and version comparisons.
 The limits above constrain summary work; they do not replace ingestion limits
 for parsing, OCR, page indexing or storage.
 
-## Adaptive summary and labels (`DOCSLURP_SUMMARY_SCAN`)
+## Summary labels (`DOCSLURP_SUMMARY_SCAN`)
 
-Off by default (unset and unknown values are off). The summary stage normally makes one model call over at most ten
-sampled pages and 10 KB. With `DOCSLURP_SUMMARY_SCAN=on`, that one call reads the same evidence and returns a document
-type and up to six topics with the summary. This applies to a document whose evidence holds every page and to a larger
-document with verified page references.
+Off by default (unset and unknown values are off). The summary stage makes one model call over at most ten sampled
+pages and 10 KB. With `DOCSLURP_SUMMARY_SCAN=on`, that one call reads the same evidence and returns a document type and
+up to six topics with the summary. This applies to a document whose evidence holds every page and to a larger document
+with verified page references. It is still one call per document: no further pages are read.
 
-`DOCSLURP_SUMMARY_SCAN_MAX_CALLS` (1 to 6, default 1) sets how many model calls one document may make. Above 1, a
-document that has more pages than the evidence sample and a page offset index gets a short read loop:
+Every other document (unverified pages, text files) keeps the plain summary call and its prompt, and so does any
+document whose labelled call returns an unusable reply. The call's tokens and cost are reported as `summary-generation`
+usage, and the document's one summary unit is recorded once.
 
-- The first call is the one described above and returns the whole result.
-- Each later call reads ten further pages, spread across the unread pages (plus pages the model asks for, within the
-  loop's limits), and reports only what those pages add: whether they fit the result so far, their own type, up to
-  three new topics and one sentence.
-- Code merges the reports. The first call's type stands unless at least two later calls, and at least half, say their
-  pages do not fit, which makes the document `mixed`. New topics follow the first call's, and each sentence is appended
-  to the summary. A later call can extend the result but never replace it.
-- The loop stops when two later calls in a row add nothing, when the model says more pages would not change the result
-  (after two calls for documents over 200 pages), or at a limit: the configured number of calls, a small cost and token
-  cap, the summary deadline.
+`summaries/<documentId>.json` gains two optional fields, `labels` (`docType`, `topics`) and `scan` (`steps`, always 1;
+`stoppedBy`, `exhausted` when the evidence holds every page and `steps` when it is a sample; `pagesRead`;
+`pagesTotal`); readers that do not know them ignore them. Document text, topics and summaries are never logged or
+traced by this path.
 
-The default is one call because later calls cost three to five more model calls on a long document and have not been
-shown to improve the summary or the labels.
+### Removed: further reading rounds
 
-Every call's tokens and cost are reported as `summary-generation` usage, and the document's one summary unit is recorded
-once. The per-document summary charge stays one. When the loop read more pages than the evidence, the "Sampled document
-overview" notice and the stored page coverage count the pages it read.
+Until 2026-11 a setting, `DOCSLURP_SUMMARY_SCAN_MAX_CALLS` (1 to 6, default 1), let a large document make up to six
+calls: each later call read ten more pages and reported what they added, and code merged the reports into the summary
+and labels. It was removed after two evaluations on the product's own Markdown found that the extra calls cost more and
+did not improve results. The setting is now ignored.
 
-Every other document (unverified pages, text files, and with more than one call allowed: no index, or a larger document
-whose pages were redacted for PII) keeps the single call and today's prompt, and so does any document whose first call
-returns an unusable reply. A failed later call or page never fails the document: everything merged so far is stored.
-`summaries/<documentId>.json` gains two optional fields, `labels` (`docType`, `topics`) and `scan` (`steps`,
-`stoppedBy`, `pagesRead`, `pagesTotal`); readers that do not know them ignore them. Document text, topics and summaries
-are never logged or traced by this path.
+| Measured on (three trials each) | One call | Up to six calls |
+|---|---|---|
+| 26 long documents (213 to 17,787 pages): section coverage | 0.29 | 0.34 |
+| 51 documents, 144 queries: retrieval hit@1 / hit@3 | 0.66 / 0.84 | 0.69 / 0.86 |
+| Same queries, the plain summary call without labels: hit@1 / hit@3 | 0.70 / 0.87 | |
+| 12 bundles of 12 to 40 unrelated documents: parts the summary names | 0.25 | 0.29 |
+| Same bundles, 288 queries: retrieval hit@3 | 0.11 | 0.13 |
+| Document type correct, 51 documents (labels changed by later calls: none in 153 runs) | 46 | 46 |
+| Model calls per long document | 1 | 5.0 |
+| Seconds per long document, median | about 2 | 8.5 |
+| Long documents summarized per $1 of model cost | about 3,500 | about 880 |
+
+The later calls raised section coverage a little and left retrieval within noise of the plain summary call, at about
+four times the model cost and four times the latency. A summary paragraph cannot hold a file made of dozens of
+documents however many pages are read; the `mixed` label, which the first call gets right, is the signal to act on
+there (splitting the file, or the summary tree below).
 
 ## Summary tree: section summaries for long documents
 
