@@ -10,8 +10,8 @@ import { figureLedgerHooks, ledgerWriteForFailedFigures, ledgerWriteForMarkdownC
 import {
   SANDBOXED_PDF_MAX_MARKDOWN_BYTES, VM_PDF_EXTRACTOR_ID, firstPassServedFigures, requireSandboxedPdfProvider, sandboxedPdfFigures, sandboxedPdfSalvagedFigures, sandboxedPdfProvider, sandboxedPdfGridSettlement, sandboxedPdfLayoutFacts, sandboxedPdfLayoutFactsSource, sandboxedPdfLayoutWalkerUnknown, sandboxedPdfOcrPages,
 } from "../extractors/plugins.js";
-import { SUMMARY_MAX_PAGES, buildSummaryEvidence } from "./summary-evidence.js";
-import { readStoredMarkdown, syncPageOffsets } from "./summary-evidence-refresh.js";
+import { buildSummaryEvidence } from "./summary-evidence.js";
+import { syncPageOffsets } from "./summary-evidence-refresh.js";
 import type { CapacityLeaseStore } from "../media/capacity/types.js";
 import { extractMedia } from "../media/extract.js";
 import type { MediaJournal } from "../media/types.js";
@@ -68,7 +68,7 @@ import {
 } from "../pipeline/checkpoints.js";
 import { healthyDocuments } from "../pipeline/document-health.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
-import { dopplerImageLimits, figuresEnabled, ladderSkipsOcr, summaryScanAvailable, summaryScanMaxCalls, type CanonicalDocument } from "@docslurp/shared";
+import { dopplerImageLimits, figuresEnabled, ladderSkipsOcr, type CanonicalDocument } from "@docslurp/shared";
 import { enrichCanonicalDocumentWithPptx, enrichCanonicalDocumentWithXlsx } from "../lib/office-structure.js";
 import {
   enrichCanonicalDocumentWithBestParser,
@@ -1016,15 +1016,10 @@ export class ExtractMarkdownStage implements Stage {
                       documentId: document.id, sourceUri: artifactUri,
                     }));
                     state.artifactLedger.recordDocument(document.id, "summary-evidence", this.storage.uri(evidenceKey));
-                    // The index holds byte offsets into the stored object. The candidate branch (winningCandidate.textUri) holds
-                    // the extractor's raw bytes while winningText has been decoded, sanitized and normalized since, so there the
-                    // stored object is read back: one extra read, paid only when the adaptive summary may read further pages and the document is
-                    // larger than one summary sample (the only reader of the index today).
+                    // The index holds byte offsets into the stored object, so it is written only when the stored bytes
+                    // are known to be exactly this text. Nothing reads the object back to build it.
                     const exact = exactlyStored && exactlyStored.uri === artifactUri && exactlyStored.text === winningText;
-                    const stored = exact ? winningText
-                      : summaryScanAvailable(process.env) && summaryScanMaxCalls(process.env) > 1 && document.pageCount > SUMMARY_MAX_PAGES
-                        ? await readStoredMarkdown(this.storage, artifactUri, signal)
-                        : null;
+                    const stored = exact ? winningText : null;
                     await syncPageOffsets(this.storage, {
                       evidenceKey, documentId: document.id, pageCount: document.pageCount, sourceUri: artifactUri, stored,
                     });
