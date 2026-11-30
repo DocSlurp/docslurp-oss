@@ -1,7 +1,7 @@
 import path from "node:path";
 import { GUEST_NODE_FLAGS } from "../chart-export/extractors/host.js";
 import { inlineChartsInProcess, validateInlineCharts, type InlineChartRequest, type StoredInlineCharts } from "../chart-export/inline.js";
-import { describeArchiveIssue, inspectQuarantineBytes, pdfHasEncryptName, type QuarantineInspection } from "./quarantine-bytes.js";
+import { describeArchiveIssue, inspectQuarantineBytes, PDF_PAGE_NAME_COUNT_CAP, pdfHasEncryptName, type QuarantineInspection } from "./quarantine-bytes.js";
 export { sniffMimeType, inspectArchive, type QuarantineInspection } from "./quarantine-bytes.js";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { readGuestResultText } from "./guest-result.js";
@@ -16,7 +16,7 @@ import { CommandExitError, type MalwareScanResult } from "../tools/runner.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { vmOnlyParsing } from "./vm-only-parsing.js";
 import { INLINE_CHART_LIMITS } from "../chart-export/inline-guest.js";
-import { isClamEncryptedAlert, isClamLimitAlert } from "../tools/clam-limits.js";
+import { clamScanBudgetMs, isClamEncryptedAlert, isClamLimitAlert } from "../tools/clam-limits.js";
 import { validateTextPagesInspection, type HostTextEvidence } from "./text-page-count.js";
 import { inspectTextPages, type TextPagesRequest } from "./text-pages-guest.js";
 
@@ -209,7 +209,11 @@ export async function scanDocumentForQuarantine(args: {
     }
   }
 
-  const malwareScan = await args.runner.scanForMalware(args.tempFile, args.signal);
+  // Issue #842: the scan time budget grows with what we measured (this host's byte count, the guest's page-object count),
+  // under a hard ceiling; past it the file is refused as unscanned, as before.
+  const scanPages = measuredPdfPageObjects(inspected.pdf);
+  const scanBudgetMs = clamScanBudgetMs({ bytes: args.bytes.length, pages: scanPages });
+  const malwareScan = await args.runner.scanForMalware(args.tempFile, args.signal, scanBudgetMs);
   reasons.push(...malwareScanReasons(malwareScan, args.policy));
 
   // libclamav scans an owner-password PDF's unfiltered streams as ciphertext (clam-hostile-matrix.docker.test.ts): a PDF
@@ -228,7 +232,7 @@ export async function scanDocumentForQuarantine(args: {
         // The reason (qpdf's own stderr) stays in details for telemetry; the message is user-safe.
         reasons.push({ code: "malware-scan-pdf-decrypt-failed", severity: "error", message: "encrypted PDF could not be decrypted for a malware scan; remove its encryption and upload again", details: { reason: outcome.reason } });
       } else {
-        const copyScan = await args.runner.scanForMalware(outcome.path, args.signal);
+        const copyScan = await args.runner.scanForMalware(outcome.path, args.signal, clamScanBudgetMs({ bytes: Math.max(args.bytes.length, outcome.bytes ?? 0), pages: scanPages }));
         pdfDecryption = { status: outcome.status, ms: outcome.ms, bytes: outcome.bytes, encrypted: outcome.encrypted, malwareScan: copyScan, ...(args.scannedCopyDir ? { copyPath: outcome.path } : {}) };
         for (const reason of malwareScanReasons(copyScan, args.policy)) {
           reason.details = { ...reason.details, scanned: "decrypted-copy" };
@@ -295,6 +299,15 @@ function hasLeadingBytes(bytes: Buffer, magic: Buffer): boolean {
 const ENCRYPTED_CONTENT_MESSAGE = "file is encrypted or password-protected, so it cannot be scanned for malware; remove the password and upload again";
 
 /** The quarantine reasons one malware scan verdict gives (none for a clean scan). */
+/**
+ * The guest's page-object count (quarantine-bytes.ts countPdfPageNames), only when it is a whole number within its cap;
+ * absent (an older guest image) or malformed, null: the scan budget then follows the byte count alone. Exported for tests.
+ */
+export function measuredPdfPageObjects(pdf: QuarantineInspection["pdf"] | undefined): number | null {
+  const value = (pdf as { pageObjects?: unknown } | null | undefined)?.pageObjects;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= PDF_PAGE_NAME_COUNT_CAP ? value : null;
+}
+
 function malwareScanReasons(malwareScan: MalwareScanResult, policy: QuarantinePolicy): QuarantineReason[] {
   const reasons: QuarantineReason[] = [];
   if (malwareScan.status === "unscannable" || (malwareScan.status === "infected" && isClamEncryptedAlert(malwareScan.signature))) {

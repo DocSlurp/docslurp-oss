@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { setDefaultParserSandbox } from "../sandbox/startup.js";
 import { type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
-import { CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
+import { CLAM_SCAN_BUDGET, CLAM_SCAN_COMMAND_MARGIN_MS, CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamScanCommandTimeoutMs, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
 import { clamdConfig } from "../sandbox/providers/modal/scanner.js";
 import { CommandRunner, clamDetection, parseClamDefinitionsHeader, readClamDefinitionsHeader } from "./runner.js";
 
@@ -102,11 +102,25 @@ describe("malware scans in a scanner session", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  async function scan(orgId = "org-a") {
+  async function scan(orgId = "org-a", budgetMs?: number) {
     const source = path.join(dir, "upload.pdf");
     await writeFile(source, "%PDF-1.4");
-    return await inOrg(orgId, () => new CommandRunner().withMalwareScanner(() => new CommandRunner().scanForMalware(source)));
+    return await inOrg(orgId, () => new CommandRunner().withMalwareScanner(() => new CommandRunner().scanForMalware(source, undefined, budgetMs)));
   }
+
+  it("clamd has no per-scan time limit, so the file's budget is the command timeout, clamped to the ceiling (issue #842)", async () => {
+    await scan("org-a", 560_000);
+    expect(commands.at(-1)!.limits.timeoutMs).toBe(560_000 + CLAM_SCAN_COMMAND_MARGIN_MS);
+    await scan("org-a", 10 * 3_600_000);
+    expect(commands.at(-1)!.limits.timeoutMs).toBe(CLAM_SCAN_COMMAND_TIMEOUT_MS);
+    await scan("org-a", Number.NaN);
+    expect(commands.at(-1)!.limits.timeoutMs).toBe(CLAM_SCAN_BUDGET.floorMs + CLAM_SCAN_COMMAND_MARGIN_MS);
+  });
+
+  it("a scan killed at its budget is an error verdict, never clean (issue #842)", async () => {
+    exit = 124; stdout = "";
+    expect((await scan("org-a", 560_000)).status).toBe("error");
+  });
 
   it("opens a scanner session keyed by the staged signature set, and runs clamdscan --fdpass there with the run's organization", async () => {
     const result = await scan();
@@ -128,7 +142,8 @@ describe("malware scans in a scanner session", () => {
   it("a limit alert from clamd (AlertExceedsMax) is not clean: exit 1 with its Heuristics.Limits signature (council M2)", async () => {
     exit = 1; stdout = "/tmp/upload.pdf: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n";
     expect(await scan()).toMatchObject({ status: "infected", signature: "Heuristics.Limits.Exceeded.MaxFileSize" });
-    expect(commands[0]!.limits.timeoutMs).toBeGreaterThanOrEqual(CLAM_SCAN_COMMAND_TIMEOUT_MS);
+    // No budget given: the floor's command timeout (issue #842), never past the ceiling's.
+    expect(commands[0]!.limits.timeoutMs).toBe(clamScanCommandTimeoutMs(CLAM_SCAN_BUDGET.floorMs));
   });
 
   it("an encrypted-content alert from clamd is unscannable, not infected and not clean (council re-check H1)", async () => {
@@ -200,7 +215,7 @@ describe("ClamAV scan limits (council M2: files over 100 MB scanned clean)", () 
     expect(plan.args).toContain("--alert-exceeds-max=yes");
     expect(plan.args).toContain("--max-filesize=1024M");
     expect(plan.args.at(-1)).toBe("/tmp/docslurp-quarantine-eicar-110mb.bin");
-    expect(plan.timeoutMs).toBeGreaterThanOrEqual(CLAM_SCAN_COMMAND_TIMEOUT_MS);
+    expect(plan.timeoutMs).toBe(clamScanCommandTimeoutMs(CLAM_SCAN_BUDGET.floorMs));
   });
 
   it("the scanner VMs' clamd config carries the same limits and AlertExceedsMax", () => {

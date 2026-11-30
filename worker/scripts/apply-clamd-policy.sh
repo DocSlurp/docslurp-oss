@@ -10,7 +10,7 @@ MaxScanSize 2000M
 StreamMaxLength 1024M
 MaxFiles 50000
 MaxRecursion 17
-MaxScanTime 300000
+MaxScanTime 600000
 MaxEmbeddedPE 1024M
 MaxHTMLNormalize 1024M
 MaxHTMLNoTags 1024M

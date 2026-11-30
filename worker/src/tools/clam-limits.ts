@@ -30,8 +30,12 @@ export const CLAM_SCAN_LIMITS = {
   maxFiles: 50_000,
   /** libclamav's default; quarantine refuses archives nested deeper than 12 (QUARANTINE_MAX_ARCHIVE_DEPTH) anyway. */
   maxRecursion: 17,
-  /** Per-file scan time. A synthetic 20,000-page PDF needs longer and is refused as unscanned, not passed. */
-  maxScanTimeMs: 300_000,
+  /**
+   * The scan time ceiling: no file is scanned longer, whatever its measured size (CLAM_SCAN_BUDGET.ceilingMs). clamd reads
+   * MaxScanTime from its config only, so the daemons carry this ceiling and each file's own budget (clamScanBudgetMs) is
+   * enforced by the scan command's timeout; clamscan gets the file's budget as --max-scantime.
+   */
+  maxScanTimeMs: 600_000,
   /**
    * Council N-M2: the content limits that AlertExceedsMax does not cover. Past them libclamav silently stops normalizing
    * HTML or scripts (a `data:` URI past Debian's 10M MaxHTMLNormalize was never decoded), looking for embedded PE files or
@@ -52,21 +56,85 @@ export const CLAM_SCAN_LIMITS = {
   pcreRecMatchLimit: 2_000,
 } as const;
 
-/** Wall-clock budget of one scan command: the scan time limit plus the signature load (15–30 s) and margin. */
-export const CLAM_SCAN_COMMAND_TIMEOUT_MS = CLAM_SCAN_LIMITS.maxScanTimeMs + 90_000;
+/**
+ * Per-file scan time budget, from facts we measure ourselves, never from document-supplied metadata (a PDF's /Count,
+ * docProps, a declared page count):
+ *
+ * - `bytes`: the size of the file the worker holds.
+ * - `pages`: the page objects the parser VM's quarantine inspection counted in the bytes (quarantine-bytes.ts), or none.
+ *
+ * Measured (performance/quarantine-latency-2026-11-11/results.md, ClamAV 1.4, 2 vCPU / 4 GiB): a synthetic 5,000-page PDF
+ * scans clean in 106 s with about 15 s of signature load, about 18 ms a page, so 20,000 pages need about 380 s; a 510 MB
+ * file scans in 56–123 s, under 0.25 s a MiB. The budget is `baseMs` plus the larger of 25 ms a page and 0.5 s a MiB
+ * (about 1.4x and 2x those rates), never below today's 300 s and never above the ceiling: a 20,000-page PDF gets 560 s.
+ * Past the budget the scan stops and quarantine refuses the file as unscanned (AlertExceedsMax, or the command timeout on
+ * the daemon path), never passes it.
+ *
+ * The ceiling (600 s) plus the command margin (90 s) stays inside a parser VM's 900 s lifetime
+ * (DOCSLURP_MODAL_SESSION_TIMEOUT_SECONDS) and far inside the quarantine activity's 30-minute start-to-close timeout.
+ * Inflating either input only moves a file toward the ceiling, which any 500 MiB upload reaches anyway; understating it
+ * only gets the file refused.
+ */
+export const CLAM_SCAN_BUDGET = {
+  baseMs: 60_000,
+  perPageMs: 25,
+  perMiBMs: 500,
+  /** The pre-#842 fixed limit: no file gets less than it had. */
+  floorMs: 300_000,
+  ceilingMs: CLAM_SCAN_LIMITS.maxScanTimeMs,
+} as const;
+
+/** Signature load (15–30 s) and margin on top of a scan's time budget: the scan command's wall-clock timeout. */
+export const CLAM_SCAN_COMMAND_MARGIN_MS = 90_000;
+
+/** A measured count: a finite, non-negative number; anything else (absent, NaN, negative, a string) counts as unknown. */
+function measured(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The scan time budget of one file (see CLAM_SCAN_BUDGET). Unknown or malformed inputs contribute nothing, so a file with
+ * no measured facts gets the floor: the conservative, pre-#842 limit.
+ */
+export function clamScanBudgetMs(facts: { bytes?: number | null; pages?: number | null } = {}): number {
+  const bytes = measured(facts.bytes);
+  const pages = measured(facts.pages);
+  const pageMs = pages === null ? 0 : Math.ceil(pages) * CLAM_SCAN_BUDGET.perPageMs;
+  const sizeMs = bytes === null ? 0 : Math.ceil((bytes / (1024 * 1024)) * CLAM_SCAN_BUDGET.perMiBMs);
+  const wanted = CLAM_SCAN_BUDGET.baseMs + Math.max(pageMs, sizeMs);
+  return Math.min(CLAM_SCAN_BUDGET.ceilingMs, Math.max(CLAM_SCAN_BUDGET.floorMs, wanted));
+}
+
+/** A budget as passed by a caller, clamped to [floor, ceiling]; anything malformed is the floor. */
+export function normalizeClamScanBudgetMs(budgetMs: unknown): number {
+  const value = measured(budgetMs);
+  if (value === null) return CLAM_SCAN_BUDGET.floorMs;
+  return Math.min(CLAM_SCAN_BUDGET.ceilingMs, Math.max(CLAM_SCAN_BUDGET.floorMs, Math.ceil(value)));
+}
+
+/** Wall-clock timeout of one scan command with this budget: the budget plus the signature load and margin. */
+export function clamScanCommandTimeoutMs(budgetMs: number = CLAM_SCAN_BUDGET.floorMs): number {
+  return normalizeClamScanBudgetMs(budgetMs) + CLAM_SCAN_COMMAND_MARGIN_MS;
+}
+
+/** The largest scan command timeout: the ceiling plus the margin. */
+export const CLAM_SCAN_COMMAND_TIMEOUT_MS = clamScanCommandTimeoutMs(CLAM_SCAN_BUDGET.ceilingMs);
 
 /** Encrypted archives and documents are detections (`Heuristics.Encrypted.*`), never skipped as clean (ClamAV 1.4 names). */
 export const CLAMSCAN_ENCRYPTION_ALERT_ARGS = ["--alert-encrypted-archive=yes", "--alert-encrypted-doc=yes"] as const;
 export const CLAMD_ENCRYPTION_ALERT_LINES = ["AlertEncryptedArchive yes", "AlertEncryptedDoc yes"] as const;
 
-/** clamscan arguments applying CLAM_SCAN_LIMITS, with limit hits and encrypted content reported as detections. */
-export function clamscanLimitArgs(): string[] {
+/**
+ * clamscan arguments applying CLAM_SCAN_LIMITS, with limit hits and encrypted content reported as detections. The scan
+ * time limit is the file's budget (clamScanBudgetMs; the floor when none is given), clamped to the ceiling.
+ */
+export function clamscanLimitArgs(budgetMs: number = CLAM_SCAN_BUDGET.floorMs): string[] {
   return [
     `--max-filesize=${CLAM_SCAN_LIMITS.maxFileSize}`,
     `--max-scansize=${CLAM_SCAN_LIMITS.maxScanSize}`,
     `--max-files=${CLAM_SCAN_LIMITS.maxFiles}`,
     `--max-recursion=${CLAM_SCAN_LIMITS.maxRecursion}`,
-    `--max-scantime=${CLAM_SCAN_LIMITS.maxScanTimeMs}`,
+    `--max-scantime=${normalizeClamScanBudgetMs(budgetMs)}`,
     `--max-embeddedpe=${CLAM_SCAN_LIMITS.maxEmbeddedPe}`,
     `--max-htmlnormalize=${CLAM_SCAN_LIMITS.maxHtmlNormalize}`,
     `--max-htmlnotags=${CLAM_SCAN_LIMITS.maxHtmlNoTags}`,
