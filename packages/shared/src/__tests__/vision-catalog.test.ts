@@ -45,7 +45,7 @@ describe("hosted vision catalog", () => {
   });
 
   it("never defaults to a model that is never selected automatically (owner decision 2026-11-13)", () => {
-    expect(DEFAULT_OPENROUTER_VISION_MODEL).toBe("openai/gpt-6-luna");
+    expect(DEFAULT_OPENROUTER_VISION_MODEL).toBe("z-ai/glm-5.3-flash");
     expect(isAutomaticSelectionDenied(DEFAULT_OPENROUTER_VISION_MODEL)).toBe(false);
     expect(isAutomaticSelectionDenied(OPEN_WEIGHTS_OPENROUTER_VISION_MODEL)).toBe(false);
     for (const profile of Object.values(visionProfileCatalog)) {
@@ -107,7 +107,7 @@ describe("hosted vision catalog", () => {
 
     it("lets an explicit project model, profile or privacy mode win", () => {
       const env = { DOCSLURP_VISION_MODEL_URI: luna };
-      const explicitModel = pipeline(visionConfigSchema.parse({ modelUri: "llm://openrouter/z-ai/glm-5.3-flash" }));
+      const explicitModel = pipeline(visionConfigSchema.parse({ modelUri: "llm://openrouter/anthropic/claude-haiku-5.5" }));
       const explicitProfile = pipeline(visionConfigSchema.parse({ profile: "cheapest-hosted" }));
       const local = pipeline(visionConfigSchema.parse({ profile: "cheapest-local" }));
       for (const input of [explicitModel, explicitProfile, local]) expect(applyDefaultVisionOverride(input, env)).toBe(input);
@@ -179,7 +179,7 @@ describe("hosted vision catalog", () => {
 
   it("switches Nemotron reasoning off for page transcription", () => {
     expect(openRouterReasoningParams(NEMOTRON_SUPER_VL_VISION_MODEL)).toEqual({ reasoning: { enabled: false } });
-    expect(openRouterReasoningParams(DEFAULT_OPENROUTER_VISION_MODEL)).toEqual({ reasoning: { effort: "none" } });
+    expect(openRouterReasoningParams(DEFAULT_OPENROUTER_VISION_MODEL)).toEqual({ reasoning: { effort: "minimal" } });
   });
 });
 

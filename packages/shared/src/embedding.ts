@@ -587,12 +587,12 @@ export const DEEPINFRA_VISION_BASE_URL = DEEPINFRA_EMBEDDING_BASE_URL;
  * change here: the profile label and description, the default config and the default-derived values follow.
  * It must be a hosted `visionModelCatalog` id (checked by the catalog tests).
  */
-// Tuned GPT-6 Luna since 2026-11-13 (owner decision: the default is not DeepSeek V4.1 Flash; it stays an explicit
-// catalog choice, and automatic calls on it pass the margin gate, automatic-call-margin.ts). On the 2026-10-22 vision holdout Luna had no significant deficit
-// against DeepSeek V4.1 Flash 1017 on content, reading order or math (math 0.994 vs 0.982), and a significant tolerant
-// tables deficit (-0.032); it is the cheapest allowed model at its most expensive host and about 3x slower per page.
+// GLM 5.3 Flash on its stated-US host pool since 2026-11-30 (vision-model-profiles.ts pins wafer/us, friendli,
+// inference-net/us). Tier benchmark v1 page OCR (67 items): composite 0.934, 3,454 pages per $1 measured; GPT-6 Luna,
+// the previous default (2026-11-13), is about half that per $1 and stays an explicit catalog choice. Automatic calls
+// still pass the margin gate (automatic-call-margin.ts). DeepSeek V4.1 Flash stays an explicit choice, not the default.
 // Override without a deploy via DOCSLURP_VISION_MODEL_URI (app and worker).
-export const DEFAULT_OPENROUTER_VISION_MODEL = "openai/gpt-6-luna";
+export const DEFAULT_OPENROUTER_VISION_MODEL = "z-ai/glm-5.3-flash";
 /** The open-weights (MIT) model behind the `open-weights-hosted` profile. */
 export const OPEN_WEIGHTS_OPENROUTER_VISION_MODEL = "z-ai/glm-5.3-flash";
 // A built-in default is chosen by the system, not the caller: never a model that is never selected automatically.

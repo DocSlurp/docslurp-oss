@@ -87,7 +87,7 @@ describe("pipelineFeaturesSchema", () => {
     // the lenient stored-pipeline reader drops it, so the run uses no fallback.
     expect(() => normalizePipelineFeatures({ vision: { ...saved.vision, remoteFallbackModel: 'gpt-4.1-mini' } } as unknown as Parameters<typeof normalizePipelineFeatures>[0])).toThrow(/stated US or EU hosting region/);
     expect(parseStoredPipelineFeatures({ vision: { modelUri: 'llm://openrouter/google/gemini-2.5-flash-lite', remoteFallbackModelUri: 'llm://openai/gpt-4.1-mini' } }).vision)
-      .toMatchObject({ modelUri: 'llm://openrouter/openai/gpt-6-luna', remoteFallbackModelUri: null });
+      .toMatchObject({ modelUri: 'llm://openrouter/z-ai/glm-5.3-flash', remoteFallbackModelUri: null });
     expect(() => normalizePipelineFeatures({ vision: { ...saved.vision, baseUrl: 'http://169.254.169.254' } } as unknown as Parameters<typeof normalizePipelineFeatures>[0])).toThrow();
     expect(saved.vision.model).toBe('Qwen/Qwen2-VL-2B-Instruct');
   });
