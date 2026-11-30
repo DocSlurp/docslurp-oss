@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CommandRunner, resolveVenvBin, stageClamDefinitions } from "../../tools/runner.js";
 import { resolveScriptsDir } from "../../tools/scripts-dir.js";
-import { buildModalUsageEvent, buildScannerSnapshot, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
+import { buildModalUsageEvent, buildScannerSnapshot, modalResources, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
 import { CLAM_VOLUME_MOUNT } from "../providers/modal/clam-definition-volume.js";
 import { jobRootsChanged, modalScannerRegions, ScannerSnapshotCache } from "../providers/modal/scanner.js";
 import { SessionStaging, type RemoteFs } from "../providers/modal/staging.js";
@@ -2207,6 +2207,19 @@ describe("modal usage event", () => {
     // A larger sandbox costs more.
     expect(Number(buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 3072 }, "a", 10).metadata?.providerCostCents))
       .toBeGreaterThan(Number(buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 2048 }, "a", 10).metadata?.providerCostCents));
+  });
+});
+
+describe("modal request and limit", () => {
+  it("defaults the limit to the request and never lets it fall below", () => {
+    expect(modalResources({ cpu: 2, memoryMb: 4096 })).toMatchObject({ cpu: 2, cpuLimit: 2, memoryMiB: 4096, memoryLimitMiB: 4096 });
+    expect(modalResources({ cpu: 2, memoryMb: 4096, cpuLimit: 1, memoryLimitMb: 1024 })).toMatchObject({ cpuLimit: 2, memoryLimitMiB: 4096 });
+  });
+  it("estimates cost at the limit, an upper bound on max(request, usage)", () => {
+    const small = buildModalUsageEvent({ ...lifecycleConfig, cpu: 0.25, memoryMb: 512, cpuLimit: 2, memoryLimitMb: 4096 }, "a", 10);
+    const full = buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 4096 }, "a", 10);
+    expect(Number(small.metadata?.providerCostCents)).toBeCloseTo(Number(full.metadata?.providerCostCents), 10);
+    expect(small.metadata).toMatchObject({ physicalCores: 2, memoryGib: 4 });
   });
 });
 
