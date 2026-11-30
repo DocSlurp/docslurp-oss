@@ -2,12 +2,26 @@
   "name": "Doppler",
   "repository": "https://github.com/DocSlurp/doppler",
   "license": "GPL-2.0-or-later",
-  "commit": "a8af6284815b45d989f37b49b18adf22e703a98b",
+  "commit": "167ffc6f2f3d59b3185493d7f672bbe84e294c3a",
+  "release": "v0.1.0",
   "source": {
-    "url": "https://github.com/DocSlurp/doppler/releases/download/docslurp-a8af628/doppler-a8af628-src.tar.gz",
-    "sha256": "eb5a447afe891a962f62438def06dcec775d7374b64ed62136c686468f785932",
-    "prefix": "doppler-a8af628"
+    "url": "https://github.com/DocSlurp/doppler/releases/download/docslurp-167ffc6/doppler-167ffc6-src.tar.gz",
+    "sha256": "194b2fede258ad9e9c0d33e01ce51ba3abeb38362dfb1cb4cc4de67bbb96e6c3",
+    "prefix": "doppler-167ffc6"
   },
+  "binaries": {
+    "linux-x86_64": {
+      "url": "https://github.com/DocSlurp/doppler/releases/download/v0.1.0/doppler-0.1.0-linux-x86_64.tar.gz",
+      "sha256": "9c70697e84558678feb2cbc874ebc3de7518d0278b58cb9b9b2a2125c0b4386c",
+      "prefix": "doppler-0.1.0-linux-x86_64"
+    },
+    "linux-aarch64": {
+      "url": "https://github.com/DocSlurp/doppler/releases/download/v0.1.0/doppler-0.1.0-linux-aarch64.tar.gz",
+      "sha256": "d8b548587a534465bf8547598f7a7238bc51643e083d56c58eee6849005f073a",
+      "prefix": "doppler-0.1.0-linux-aarch64"
+    }
+  },
+  "image": "ghcr.io/docslurp/doppler:0.1.0@sha256:41c090c850cc65367c3c9974d0b99694bc812732a985be987d8d8b8a5fa285ec",
   "binaries_format": "Optional. binaries: { \"linux-x86_64\" | \"linux-aarch64\" | \"macos-arm64\": { url, sha256, prefix? } }, a relocatable release tarball with one top folder holding bin/ and lib/; when this platform has an entry, scripts/install-doppler.sh downloads and verifies it instead of building. image: a published image whose PATH has the tools (ideally name@sha256:digest); scripts/install-doppler.sh --docker then uses it instead of building scripts/doppler.Dockerfile. Neither is set yet, so installs build from source.",
   "notes": "Built from this pinned public source in the worker images (worker/Dockerfile.lean, worker/Dockerfile.full) and installed under /usr/lib/doppler, off PATH, as separate executables (the Poppler utilities, pdfpagecount, doppler-md, pdftomarkdown). The PDF extractor: in a VM (vm-pdf) or, customer-owned only, on the host (DOCSLURP_PDF_MODE=local). Never linked or vendored into core packages or the SDKs (GPL-2.0-or-later).",
   "advisories": "Doppler is a Poppler fork pinned to one commit; Debian's poppler-utils security patches do not reach it. Before each release, and at least monthly, check Poppler upstream security fixes (gitlab.freedesktop.org/poppler/poppler, Debian security tracker for src:poppler) against the fork's base and the DocSlurp/doppler advisories, rebase or cherry-pick, and move this pin (commit, source url and sha256). Tracked in TODO.md."
