@@ -40,9 +40,11 @@ library and the `doppler-md` / `pdftomarkdown` converter into `~/.local/share/do
 DOCSLURP_DOPPLER_BIN_DIR=/home/you/.local/share/docslurp/doppler/current/bin
 ```
 
-When the pin lists prebuilt binaries for your platform they are downloaded; otherwise (today) it builds from the pinned
-source, a few minutes: a C++ toolchain, CMake, Ninja and Rust 1.88 or newer (`rustup` works; `DOCSLURP_DOPPLER_CARGO`
-names a specific cargo). The utilities load the fork's library through a path relative to themselves, so a distro Poppler
+On Linux (x86_64 and aarch64) the pin lists release binaries (`binaries` in `worker/doppler.json`), so this downloads and
+verifies them: no compiler, a few seconds. There is no macOS build yet (DocSlurp/doppler#83), so on macOS the script builds
+from the pinned source, a few minutes: a C++ toolchain, CMake, Ninja and Rust 1.88 or newer (`rustup` works;
+`DOCSLURP_DOPPLER_CARGO` names a specific cargo). `--from-source` forces that build on Linux too, and `--utilities-only`
+(the C++ utilities, what the worker test job needs) always builds from source. The utilities load the fork's library through a path relative to themselves, so a distro Poppler
 with the same library name is never used and nothing needs `LD_LIBRARY_PATH`. `--prefix DIR` installs elsewhere.
 
 **With Docker** (nothing but Docker on the host):
@@ -51,8 +53,9 @@ with the same library name is never used and nothing needs `LD_LIBRARY_PATH`. `-
 bash scripts/install-doppler.sh --docker
 ```
 
-This builds the image `docslurp-doppler:<commit>` from the pinned source with `scripts/doppler.Dockerfile` (the published
-image is used instead once the pin names one) and writes wrapper scripts with the same tool names. Each call runs the tool
+This pulls the published image the pin names (`image` in `worker/doppler.json`, `ghcr.io/docslurp/doppler` by digest) and
+writes wrapper scripts with the same tool names; a pin with no `image` builds `docslurp-doppler:<commit>` from the pinned
+source with `scripts/doppler.Dockerfile` instead, and `--image NAME` uses another image. Each call runs the tool
 in a container with no network, a read-only root and only the input file's directory mounted, read-only. Wrappers read
 files and write to stdout (`pdftomarkdown file.pdf`, `pdftotext file.pdf -`); options that write files or directories are
 not supported. They serve the command line, scripts and evals, not the worker's sandboxed local PDF mode.

@@ -33,7 +33,7 @@ Doppler ([DocSlurp/doppler](https://github.com/DocSlurp/doppler), GPL-2.0-or-lat
 extractor. Both images build it from the source pinned in `worker/doppler.json` and install it under `/usr/lib/doppler`
 (`bin/pdftomarkdown`, `bin/doppler-md`, `bin/pdfpagecount`, the fork's `pdftotext` and other utilities, `lib/libpoppler`),
 off `PATH`. `pdfpagecount` is the structural PDF page count (run under `prlimit`, which both images and local mode require);
-`pdftomarkdown` runs the fork's `pdftotext` from beside itself, and every other host PDF tool (`pdfinfo`, `pdfimages`,
+`pdftomarkdown` runs the fork's `pdftotext` from beside itself (it refuses a `pdftotext` found on `PATH`; `PDFTOTEXT` names another), and every other host PDF tool (`pdfinfo`, `pdfimages`,
 `pdftoppm`) stays Debian's `poppler-utils`. The images set `DOCSLURP_DOPPLER_BIN_DIR=/usr/lib/doppler/bin`.
 
 Where it runs is `DOCSLURP_PDF_MODE` ([Docker Compose](integration/artifact-processor.md)): in a VM (`vm`, the sandboxed PDF
@@ -43,7 +43,10 @@ provider; production) or, for customer-owned execution only, on the worker host 
 Outside the images (a development machine, or a host that runs the worker without them), `bash scripts/install-doppler.sh`
 installs the same pinned Doppler, verified against the sha256 in `worker/doppler.json`: per user with no sudo by default
 (it prints the `DOCSLURP_DOPPLER_BIN_DIR` line), `--system` for `/usr/lib/doppler`, `--docker` for wrappers that run the tools
-in an offline container, and `--check` to verify an install. A worker in local PDF mode under the bubblewrap parser sandbox
+in an offline container, and `--check` to verify an install. On Linux the default is the pin's prebuilt release binaries
+(`binaries`: x86_64 and aarch64) and `--docker` uses the pin's published image (`image`, by digest), so neither compiles
+anything; macOS has no prebuilt yet (DocSlurp/doppler#83) and builds from the pinned source, as `--from-source` and
+`--utilities-only` do on any platform. The images still build from the pinned source tarball, not from the release binaries. A worker in local PDF mode under the bubblewrap parser sandbox
 needs the `--system` location, which is inside the sandbox's read-only `/usr`. PDF text for development, tests and evals
 comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`; see
 [CONTRIBUTING.md](../CONTRIBUTING.md#doppler-the-pdf-extractor).

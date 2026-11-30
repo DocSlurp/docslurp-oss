@@ -1,3 +1,11 @@
+## Doppler pinned to release v0.1.0 (2026-11-29)
+
+`worker/doppler.json` moves from a8af628 to v0.1.0 (167ffc6): table fixes (stacked headers, dot leaders), text recovery for broken font encodings, and the Doppler issues #53 to #59 follow-ups (DocSlurp/doppler#60).
+
+- The pin now lists release `binaries` for linux-x86_64 and linux-aarch64 and a published `image` (by digest), so `bash scripts/install-doppler.sh` and `--docker` need no compiler on Linux. macOS and `--utilities-only` still build from the pinned source (DocSlurp/doppler#83 tracks a macOS release). The worker images still build from the pinned source tarball.
+- `pdftomarkdown` runs the `pdftotext` beside itself, or `$PDFTOTEXT`, and refuses one found on `PATH`. Every core caller already runs it from `DOCSLURP_DOPPLER_BIN_DIR` beside its `pdftotext`; where `pdftotext` is not beside it (the bubblewrap sandbox shows only `/usr` and the converter file, so local mode needs `--system`) it now fails instead of using stock `pdftotext`.
+- The routing-eval `.md` fixtures regenerate byte-identically with the new build.
+
 ## Doppler installs on any developer machine, with or without Docker (2026-11-28)
 
 PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never stock `pdftotext`; before this, `scripts/install-doppler.sh` built only the C++ utilities, on Debian or Ubuntu, into `/usr/lib/doppler` with sudo.
