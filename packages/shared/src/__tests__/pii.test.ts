@@ -33,6 +33,21 @@ describe("PII scanning", () => {
     expect(performance.now() - started).toBeLessThan(1_000);
     expect(scanForPii([header, "| :---: | |", row].join("\n"), ["passport"])).toEqual([]);
   });
+
+  it("uses the right labels for multiple candidates in each wide table row", () => {
+    const group = " Account number | Driver's License number | Reference |";
+    const header = `  |${group.repeat(256)}`;
+    const separator = `  |${" --- |".repeat(3 * 256)}`;
+    const firstRow = `  |${" 1234567890 | AB123456 | 8765432100 |".repeat(256)}`;
+    const secondRow = "  | 2345678910 | CD234567 | 7654321000 |";
+    const started = performance.now();
+    const matches = scanForPii([header, separator, firstRow, secondRow].join("\n"), ["bank-account", "drivers-license"]);
+
+    expect(matches.map(({ patternType }) => patternType)).toEqual(Array.from(
+      { length: 257 }, () => ["bank-account", "drivers-license"],
+    ).flat());
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
 });
 
 describe("PII allowlist", () => {

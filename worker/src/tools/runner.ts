@@ -1664,19 +1664,27 @@ export class CommandRunner {
   ): Promise<SandboxResult> {
     return new Promise<SandboxResult>((resolve, reject) => {
       const monitor = this.startCommandMonitor(plan, child, supervised, { metricPrefix });
-      let stdout = "";
-      let stderr = "";
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
+      const output = { stdout: "", stderr: "" };
+      const bytes = { stdout: 0, stderr: 0 };
+      const maxOutputBytes = readPositiveNumber(process.env.WORKER_COMMAND_MAX_OUTPUT_BYTES) ?? DEFAULT_MAX_COMMAND_OUTPUT_BYTES;
+      let outputLimitError: Error | null = null;
+      for (const stream of ["stdout", "stderr"] as const) {
+        child[stream]?.on("data", (chunk: Buffer | string) => {
+          if (outputLimitError) return;
+          bytes[stream] += Buffer.byteLength(chunk);
+          if (bytes[stream] > maxOutputBytes) {
+            outputLimitError = new Error(`${plan.binary} ${stream} exceeded ${maxOutputBytes} bytes`);
+            supervised.terminate(outputLimitError, { immediate: true });
+            return;
+          }
+          output[stream] += chunk.toString();
+        });
+      }
       supervised.done.then(({ code, reason }) => {
         const budgetError = monitor.finish(code);
-        if (budgetError) reject(budgetError);
-        else if (reason) reject(reason);
-        else resolve({ exitCode: code, stdout, stderr });
+        const error = budgetError ?? reason ?? outputLimitError;
+        if (error) reject(error);
+        else resolve({ exitCode: code, ...output });
       }, (error: Error) => reject(commandFailure(error, monitor.finish())));
     });
   }

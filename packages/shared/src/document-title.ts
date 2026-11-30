@@ -212,7 +212,13 @@ type MarkdownHeading = { level: number; text: string };
 
 function markdownHeadings(markdown: string, maxLines: number): MarkdownHeading[] {
   const headings: MarkdownHeading[] = [];
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n").slice(0, maxLines);
+  const lines: string[] = [];
+  const lineBreak = /\r\n?|\n/g;
+  for (let start = 0; lines.length < maxLines; start = lineBreak.lastIndex) {
+    const end = lineBreak.exec(markdown);
+    lines.push(markdown.slice(start, end?.index));
+    if (!end) break;
+  }
   let fenced = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -221,10 +227,16 @@ function markdownHeadings(markdown: string, maxLines: number): MarkdownHeading[]
       continue;
     }
     if (fenced) continue;
-    const atx = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    const atx = /^\s{0,3}(#{1,6})\s/.exec(line);
     if (atx) {
-      headings.push({ level: atx[1]!.length, text: atx[2]! });
-      continue;
+      const body = line.slice(atx[0].length).trim();
+      let end = body.length;
+      while (body[end - 1] === "#") end--;
+      const text = body.slice(0, end).trimEnd();
+      if (text && !/[\u2028\u2029]/.test(text)) {
+        headings.push({ level: atx[1]!.length, text });
+        continue;
+      }
     }
     const next = lines[i + 1];
     if (line.trim() && next && /^\s{0,3}(=+|-+)\s*$/.test(next) && !/^\s*[-*+]\s/.test(line)) {

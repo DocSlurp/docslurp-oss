@@ -309,7 +309,12 @@ export type ClamdPolicyVerdict = { trusted: true } | { trusted: false; reason: s
 
 /** Read one scanner record per line, checking the fixed suffix before looking for a separator. */
 export function* clamFoundLines(output: string): Generator<{ file: string; signature: string }> {
-  for (const line of output.split(/[\n\r\u2028\u2029]/)) {
+  const lineBreak = /[\n\r\u2028\u2029]/g;
+  let start = 0;
+  while (start < output.length) {
+    const end = lineBreak.exec(output);
+    const line = output.slice(start, end?.index);
+    start = end ? lineBreak.lastIndex : output.length;
     if (!line.endsWith("FOUND")) continue;
     const beforeFound = line.slice(0, -"FOUND".length);
     const record = beforeFound.trimEnd();
@@ -323,9 +328,11 @@ export function* clamFoundLines(output: string): Generator<{ file: string; signa
 
 function detections(result: ClamdProbeResult, file: string): string[] {
   const base = path.basename(file);
-  return [...clamFoundLines(`${result.stdout}\n${result.stderr}`)]
-    .filter((record) => path.basename(record.file) === base)
-    .map((record) => record.signature);
+  const signatures: string[] = [];
+  for (const record of clamFoundLines(`${result.stdout}\n${result.stderr}`)) {
+    if (path.basename(record.file) === base) signatures.push(record.signature);
+  }
+  return signatures;
 }
 
 function describe(result: ClamdProbeResult): string {

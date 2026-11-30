@@ -121,6 +121,14 @@ describe("titleFromMarkdownPages", () => {
     expect(titleFromMarkdownPages(["```\n# not a title\n```\nplain", "plain", "# Third Page Heading"])).toBeNull();
   });
 
+  it("cleans a padded heading and respects the line limit with mixed line endings", () => {
+    const started = performance.now();
+    expect(titleFromMarkdownPages([`preamble\r\n# Quarterly Results${" ".repeat(16_384)}###\rappendix`]))
+      .toBe("Quarterly Results");
+    expect(titleFromMarkdownPages(["plain\r".repeat(400) + "# Outside the scan window"])).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("returns null when nothing qualifies", () => {
     expect(titleFromMarkdownPages([])).toBeNull();
     expect(titleFromMarkdownPages(["just a paragraph of text with no headings at all"])).toBeNull();
