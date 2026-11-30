@@ -11,7 +11,7 @@ import type { ParserSandboxProvider, SandboxCommand } from "../sandbox/types.js"
 import { clamdLimitLines } from "./clam-limits.js";
 import { inflateSync } from "node:zlib";
 import { readCompoundFileStreams, parseZip } from "../lib/archive-nesting.js";
-import { ClamdPolicyCache, crc32, deflatedZipCanary, EICAR_TEST_FILE, encryptedZipCanary, flatePdfCanary, htmlDataUriCanary, nestedZipCanary, ole2Canary, policyCanaries, storedZip, verifyClamdPolicy, type ClamdProbeResult } from "./clamd-policy.js";
+import { clamFoundLines, ClamdPolicyCache, crc32, deflatedZipCanary, EICAR_TEST_FILE, encryptedZipCanary, flatePdfCanary, htmlDataUriCanary, nestedZipCanary, ole2Canary, policyCanaries, storedZip, verifyClamdPolicy, type ClamdProbeResult } from "./clamd-policy.js";
 import { CommandRunner, resetLocalClamdPolicyCache } from "./runner.js";
 
 const hasPython = spawnSync("python3", ["-I", "-c", "import zipfile"]).status === 0;
@@ -25,6 +25,25 @@ function goodDaemon(file: string): ClamdProbeResult {
 }
 /** A daemon started without the alert options: everything is OK (the council reproducer). */
 const defaultDaemon = (file: string): ClamdProbeResult => ({ exitCode: 0, stdout: `${file}: OK\n`, stderr: "" });
+
+describe("ClamAV output records", () => {
+  it.each(["\n", "\r\n", "\r", "\u2028", "\u2029"])("reads separate detection records with terminator %j", (terminator) => {
+    const output = ["/work/a.zip: Heuristics.Encrypted.Zip FOUND", "/work/b.zip:\tEicar-Test-Signature FOUND"].join(terminator);
+    expect([...clamFoundLines(output)]).toEqual([
+      { file: "/work/a.zip", signature: "Heuristics.Encrypted.Zip" },
+      { file: "/work/b.zip", signature: "Eicar-Test-Signature" },
+    ]);
+  });
+
+  it.each([
+    "/work/a.zip: Eicar-Test-SignatureFOUND",
+    "/work/a.zip: Eicar-Test-Signature FOUND ",
+    "/work/a.zip:  FOUND",
+    "/work/a.zip: Eicar-Test-Signature\nFOUND",
+  ])("ignores a malformed detection record %j", (output) => {
+    expect([...clamFoundLines(output)]).toEqual([]);
+  });
+});
 
 describe("clamd policy canaries", () => {
   it("CRC-32 matches the standard check value", () => {

@@ -1,11 +1,14 @@
+import { ChildProcess } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { setDefaultParserSandbox } from "../sandbox/startup.js";
+import type { CommandExit, SupervisedChild } from "../sandbox/teardown.js";
 import { type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
 import { CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
 import { clamdConfig } from "../sandbox/providers/modal/scanner.js";
@@ -50,6 +53,33 @@ describe("ClamAV definitions header (host-side freshness)", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("local scanner process output", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(["stdout", "stderr"] as const)("fails the scan when %s exceeds its byte limit", async (stream) => {
+    vi.stubEnv("WORKER_COMMAND_MAX_OUTPUT_BYTES", "16");
+    const child = Object.assign(new ChildProcess(), { stdout: new PassThrough(), stderr: new PassThrough() });
+    let finish!: (exit: CommandExit) => void;
+    const done = new Promise<CommandExit>((resolve) => { finish = resolve; });
+    const supervised: SupervisedChild = {
+      done,
+      exited: Promise.resolve({ code: 0, signal: null }),
+      terminate: vi.fn(),
+      terminated: new AbortController().signal,
+    };
+    const plan = { binary: "clamscan", args: [], available: true };
+    const result = new CommandRunner()["collectChild"](plan, child, supervised, "malware-scan");
+    child[stream].write("é".repeat(8));
+    expect(supervised.terminate).not.toHaveBeenCalled();
+    child[stream].end("!");
+    child[stream === "stderr" ? "stdout" : "stderr"].end();
+    expect(supervised.terminate).toHaveBeenCalledWith(new Error(`clamscan ${stream} exceeded 16 bytes`), { immediate: true });
+
+    finish({ code: 0, signal: null, reason: null });
+    await expect(result).rejects.toThrow(`clamscan ${stream} exceeded 16 bytes`);
   });
 });
 
@@ -235,6 +265,15 @@ describe("ClamAV scan limits (council M2: files over 100 MB scanned clean)", () 
       .toEqual({ status: "infected", signature: "Eicar-Test-Signature" });
     expect(clamDetection("/w/a.pdf: Heuristics.Limits.Exceeded.MaxFiles FOUND\n", "")).toEqual({ status: "infected", signature: "Heuristics.Limits.Exceeded.MaxFiles" });
     expect(clamDetection("", "")).toEqual({ status: "infected", signature: null });
+  });
+
+  it("skips scanner diagnostics and reads detection records from either stream", () => {
+    const diagnostics = "LibClamAV Warning: skipped unknown metadata field\r\n".repeat(4_096);
+    const started = performance.now();
+    expect(clamDetection(`${diagnostics}/w/archive:v1.zip: Heuristics.Encrypted.Zip FOUND\r\n`,
+      "/w/archive:v1.zip:\tEicar-Test-Signature  FOUND\r\n"))
+      .toEqual({ status: "infected", signature: "Eicar-Test-Signature" });
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("recognizes ClamAV's limit alerts and nothing else", () => {

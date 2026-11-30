@@ -255,7 +255,7 @@ let tableHeadersFor: string | null = null;
 function tableBodyHeaders(content: string): Map<number, string[]> {
   if (tableHeadersFor === content) return tableHeaders.get(content)!;
   const out = new Map<number, string[]>();
-  const separator = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+  const separatorCell = /^:?-{2,}:?$/;
   const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
   let header: string[] | null = null;
   let previous: string | null = null;
@@ -266,7 +266,11 @@ function tableBodyHeaders(content: string): Map<number, string[]> {
     const line = content.slice(start, end);
     const inTable = line.trimStart().startsWith("|");
     if (!inTable) header = null;
-    else if (separator.test(line) && previous !== null && previous.trimStart().startsWith("|")) header = cells(previous);
+    // Check each trimmed cell once so whitespace cannot backtrack across delimiters.
+    else if (
+      previous !== null && previous.trimStart().startsWith("|") &&
+      !/[^\s|:-]/.test(line) && cells(line).every((cell) => separatorCell.test(cell))
+    ) header = cells(previous);
     else if (header) out.set(start, header);
     previous = line;
     if (endAt < 0) break;
@@ -278,30 +282,52 @@ function tableBodyHeaders(content: string): Map<number, string[]> {
   return out;
 }
 
-function tableHeaderContext(content: string, index: number): string {
-  const lineStart = content.lastIndexOf("\n", index - 1) + 1;
-  if (content[lineStart] !== "|" && !content.slice(lineStart, index).trimStart().startsWith("|")) return "";
-  const header = tableBodyHeaders(content).get(lineStart);
-  if (!header) return "";
-  const column = (content.slice(lineStart, index).match(/\|/g) ?? []).length - 1;
-  const cell = column >= 0 ? header[column] : undefined;
-  return cell ? `${cell}: ` : "";
-}
-
-/** Whether the label before a candidate (or its table column header) matches `context`. */
-function labelledBy(content: string, index: number, context: RegExp): boolean {
-  if (context.test(content.slice(Math.max(0, index - 40), index))) return true;
-  const header = tableHeaderContext(content, index);
-  return header !== "" && context.test(header);
+/** Match inline or column labels for candidates visited in increasing offset order. */
+function labelMatcher(content: string): (index: number, context: RegExp) => boolean {
+  let lineEnd = -1;
+  let cursor = 0;
+  let column = -1;
+  let header: string[] | undefined;
+  const headerMatches = new Map<RegExp, Map<string, boolean>>();
+  return (index, context) => {
+    if (context.test(content.slice(Math.max(0, index - 40), index))) return true;
+    if (index > lineEnd) {
+      let lineStart: number;
+      do {
+        lineStart = lineEnd + 1;
+        const next = content.indexOf("\n", lineStart);
+        lineEnd = next < 0 ? content.length : next;
+      } while (index > lineEnd);
+      cursor = lineStart;
+      column = -1;
+      header = content.slice(lineStart, lineEnd).trimStart().startsWith("|")
+        ? tableBodyHeaders(content).get(lineStart) : undefined;
+    }
+    if (!header) return false;
+    while (cursor < index) {
+      if (content[cursor++] === "|") column++;
+    }
+    const cell = header[column];
+    if (!cell) return false;
+    let matches = headerMatches.get(context);
+    if (!matches) headerMatches.set(context, matches = new Map());
+    const cached = matches.get(cell);
+    if (cached !== undefined) return cached;
+    // These label patterns distinguish whitespace runs from punctuation, regardless of run length.
+    const matched = context.test(`${cell.replace(/\s+/g, " ")}: `);
+    matches.set(cell, matched);
+    return matched;
+  };
 }
 
 const bankAccounts: PiiDetector = (content) => {
   const spans: PiiSpan[] = [];
+  const labelledBy = labelMatcher(content);
   for (const match of matchAll(content, /(?<![\w.-])\d{8,17}(?![\w]|[.-]\d)/g)) {
     const span = { start: match.index, end: match.index + match[0].length };
-    if (labelledBy(content, span.start, ROUTING_CONTEXT)) {
+    if (labelledBy(span.start, ROUTING_CONTEXT)) {
       if (match[0].length === 9 && abaChecksumValid(match[0])) spans.push(span);
-    } else if (labelledBy(content, span.start, BANK_CONTEXT) && !/^(\d)\1+$/.test(match[0])) {
+    } else if (labelledBy(span.start, BANK_CONTEXT) && !/^(\d)\1+$/.test(match[0])) {
       spans.push(span);
     }
   }
@@ -314,9 +340,10 @@ const LICENSE_CONTEXT = /\b(?:driver'?s?|driving)\s+licen[cs]e(?:\s+(?:no|num|nu
 function contextualId(context: RegExp, shape: RegExp, minDigits: number): PiiDetector {
   return (content) => {
     const spans: PiiSpan[] = [];
+    const labelledBy = labelMatcher(content);
     for (const match of matchAll(content, shape)) {
-      if (!labelledBy(content, match.index, context)) continue;
       if (digitsOf(match[0]).length < minDigits) continue;
+      if (!labelledBy(match.index, context)) continue;
       spans.push({ start: match.index, end: match.index + match[0].length });
     }
     return spans;
