@@ -70,7 +70,7 @@ import {
 } from "../pipeline/local-compute-cost.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { requestedUnsafeOverrides, unsafeOverrideEnabled } from "../lib/unsafe-overrides.js";
-import { clamScanCommandTimeoutMs, clamscanLimitArgs, isClamEncryptedAlert, normalizeClamScanBudgetMs } from "./clam-limits.js";
+import { CLAM_DAEMON_COMMAND_TIMEOUT_MS, clamScanCommandTimeoutMs, clamscanLimitArgs, isClamEncryptedAlert, normalizeClamScanBudgetMs } from "./clam-limits.js";
 import { ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
 
 export interface CommandPlan {
@@ -1268,10 +1268,10 @@ export class CommandRunner {
   }
 
   /**
-   * clamdscan against the worker image's clamd. clamd takes MaxScanTime from its config only (the ceiling), so the file's
-   * own budget is this command's timeout: a scan still running past it is killed, an error verdict that quarantine refuses.
+   * clamdscan against the worker image's clamd. clamd takes MaxScanTime from its config only (the ceiling); the client
+   * waits for clamd's verdict (CLAM_DAEMON_COMMAND_TIMEOUT_MS, council M1) so no scan outlives its refusal.
    */
-  async clamDaemonScan(source: string, budgetMs?: number): Promise<CommandPlan> {
+  async clamDaemonScan(source: string, _budgetMs?: number): Promise<CommandPlan> {
     const plan = await this.plan(
       "clamdscan",
       "--no-summary",
@@ -1279,7 +1279,7 @@ export class CommandRunner {
       `--config-file=${localClamdConfigFile()}`,
       source,
     );
-    plan.timeoutMs = clamScanCommandTimeoutMs(normalizeClamScanBudgetMs(budgetMs));
+    plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     return plan;
   }
 
@@ -1521,9 +1521,9 @@ export class CommandRunner {
     if (!plan.available) return { ...base, available: false, status: "error", signature: null, stdout: "", stderr: "clamdscan unavailable in the scanner VM", exitCode: null };
     plan.readOnlyInputs = true;
     plan.requiresScanner = true;
-    // clamd applies CLAM_SCAN_LIMITS from its config (scanner.ts clamdConfig), MaxScanTime at the ceiling: clamd has no
-    // per-scan time limit, so this file's own budget is enforced here. A scan killed at it is an error verdict (refused).
-    plan.timeoutMs = clamScanCommandTimeoutMs(normalizeClamScanBudgetMs(budgetMs));
+    // clamd applies CLAM_SCAN_LIMITS from its config (scanner.ts clamdConfig), MaxScanTime at the ceiling. clamd has no
+    // per-scan limit and killing the client would orphan its thread (council M1), so the client waits for clamd's verdict.
+    plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     const launched = await this.launch(plan, signal);
     let outcome: SandboxResult;
     try {

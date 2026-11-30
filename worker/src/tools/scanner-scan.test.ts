@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { setDefaultParserSandbox } from "../sandbox/startup.js";
 import { type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
-import { CLAM_SCAN_BUDGET, CLAM_SCAN_COMMAND_MARGIN_MS, CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamScanCommandTimeoutMs, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
+import { CLAM_DAEMON_COMMAND_TIMEOUT_MS, CLAM_SCAN_BUDGET, CLAM_SCAN_COMMAND_MARGIN_MS, CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamScanCommandTimeoutMs, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
 import { clamdConfig } from "../sandbox/providers/modal/scanner.js";
 import { CommandRunner, clamDetection, parseClamDefinitionsHeader, readClamDefinitionsHeader } from "./runner.js";
 
@@ -108,13 +108,11 @@ describe("malware scans in a scanner session", () => {
     return await inOrg(orgId, () => new CommandRunner().withMalwareScanner(() => new CommandRunner().scanForMalware(source, undefined, budgetMs)));
   }
 
-  it("clamd has no per-scan time limit, so the file's budget is the command timeout, clamped to the ceiling (issue #842)", async () => {
-    await scan("org-a", 560_000);
-    expect(commands.at(-1)!.limits.timeoutMs).toBe(560_000 + CLAM_SCAN_COMMAND_MARGIN_MS);
-    await scan("org-a", 10 * 3_600_000);
-    expect(commands.at(-1)!.limits.timeoutMs).toBe(CLAM_SCAN_COMMAND_TIMEOUT_MS);
-    await scan("org-a", Number.NaN);
-    expect(commands.at(-1)!.limits.timeoutMs).toBe(CLAM_SCAN_BUDGET.floorMs + CLAM_SCAN_COMMAND_MARGIN_MS);
+  it("the client waits for clamd's own MaxScanTime verdict whatever the budget, so no orphaned scan holds a daemon thread (council M1)", async () => {
+    for (const budget of [560_000, 10 * 3_600_000, Number.NaN, undefined]) {
+      await scan("org-a", budget);
+      expect(commands.at(-1)!.limits.timeoutMs).toBe(CLAM_DAEMON_COMMAND_TIMEOUT_MS);
+    }
   });
 
   it("a scan killed at its budget is an error verdict, never clean (issue #842)", async () => {
@@ -143,7 +141,7 @@ describe("malware scans in a scanner session", () => {
     exit = 1; stdout = "/tmp/upload.pdf: Heuristics.Limits.Exceeded.MaxFileSize FOUND\n";
     expect(await scan()).toMatchObject({ status: "infected", signature: "Heuristics.Limits.Exceeded.MaxFileSize" });
     // No budget given: the floor's command timeout (issue #842), never past the ceiling's.
-    expect(commands[0]!.limits.timeoutMs).toBe(clamScanCommandTimeoutMs(CLAM_SCAN_BUDGET.floorMs));
+    expect(commands[0]!.limits.timeoutMs).toBe(CLAM_DAEMON_COMMAND_TIMEOUT_MS);
   });
 
   it("an encrypted-content alert from clamd is unscannable, not infected and not clean (council re-check H1)", async () => {

@@ -87,3 +87,10 @@ describe("page- and size-scaled malware scan budget (issue #842)", () => {
     expect(CLAM_SCAN_LIMITS.maxScanTimeMs).toBe(CLAM_SCAN_BUDGET.ceilingMs);
   });
 });
+
+describe("a guest page count above what the bytes could hold (council L1)", () => {
+  it("is capped at bytes / 6, so a 1 KB file cannot claim a million pages", () => {
+    expect(clamScanBudgetMs({ bytes: 1024, pages: 1_000_000 })).toBe(clamScanBudgetMs({ bytes: 1024, pages: 170 }));
+    expect(clamScanBudgetMs({ bytes: 1024, pages: 1_000_000 })).toBe(CLAM_SCAN_BUDGET.floorMs);
+  });
+});

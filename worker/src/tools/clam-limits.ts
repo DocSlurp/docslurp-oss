@@ -98,7 +98,9 @@ function measured(value: unknown): number | null {
  */
 export function clamScanBudgetMs(facts: { bytes?: number | null; pages?: number | null } = {}): number {
   const bytes = measured(facts.bytes);
-  const pages = measured(facts.pages);
+  // Council L1: each `/Page` token takes at least 6 bytes, so a (guest-reported) count above bytes / 6 is capped there.
+  const rawPages = measured(facts.pages);
+  const pages = rawPages === null ? null : bytes === null ? rawPages : Math.min(rawPages, Math.floor(bytes / 6));
   const pageMs = pages === null ? 0 : Math.ceil(pages) * CLAM_SCAN_BUDGET.perPageMs;
   const sizeMs = bytes === null ? 0 : Math.ceil((bytes / (1024 * 1024)) * CLAM_SCAN_BUDGET.perMiBMs);
   const wanted = CLAM_SCAN_BUDGET.baseMs + Math.max(pageMs, sizeMs);
@@ -119,6 +121,13 @@ export function clamScanCommandTimeoutMs(budgetMs: number = CLAM_SCAN_BUDGET.flo
 
 /** The largest scan command timeout: the ceiling plus the margin. */
 export const CLAM_SCAN_COMMAND_TIMEOUT_MS = clamScanCommandTimeoutMs(CLAM_SCAN_BUDGET.ceilingMs);
+
+/**
+ * The clamdscan client's timeout (council M1). clamd has no per-request limit, and killing the client leaves clamd's
+ * thread scanning until MaxScanTime (the ceiling), so the client waits for clamd's own verdict: a scan past the ceiling is
+ * AlertExceedsMax (refused), and no orphaned scan holds a daemon thread after its file was refused.
+ */
+export const CLAM_DAEMON_COMMAND_TIMEOUT_MS = CLAM_SCAN_COMMAND_TIMEOUT_MS;
 
 /** Encrypted archives and documents are detections (`Heuristics.Encrypted.*`), never skipped as clean (ClamAV 1.4 names). */
 export const CLAMSCAN_ENCRYPTION_ALERT_ARGS = ["--alert-encrypted-archive=yes", "--alert-encrypted-doc=yes"] as const;
