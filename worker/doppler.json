@@ -2,13 +2,27 @@
   "name": "Doppler",
   "repository": "https://github.com/DocSlurp/doppler",
   "license": "GPL-2.0-or-later",
-  "commit": "a8af6284815b45d989f37b49b18adf22e703a98b",
+  "commit": "ab450e2cd31e9a39e230e523e1cf2d2ebeacc0fc",
+  "release": "v0.1.2",
   "source": {
-    "url": "https://github.com/DocSlurp/doppler/releases/download/docslurp-a8af628/doppler-a8af628-src.tar.gz",
-    "sha256": "eb5a447afe891a962f62438def06dcec775d7374b64ed62136c686468f785932",
-    "prefix": "doppler-a8af628"
+    "url": "https://github.com/DocSlurp/doppler/releases/download/docslurp-ab450e2/doppler-ab450e2-src.tar.gz",
+    "sha256": "8d0e93620ae25caaf087023df1932eaa395c3d4b77434bf77c4b3b7f3aec79e9",
+    "prefix": "doppler-ab450e2"
   },
-  "binaries_format": "Optional. binaries: { \"linux-x86_64\" | \"linux-aarch64\" | \"macos-arm64\": { url, sha256, prefix? } }, a relocatable release tarball with one top folder holding bin/ and lib/; when this platform has an entry, scripts/install-doppler.sh downloads and verifies it instead of building. image: a published image whose PATH has the tools (ideally name@sha256:digest); scripts/install-doppler.sh --docker then uses it instead of building scripts/doppler.Dockerfile. Neither is set yet, so installs build from source.",
+  "binaries": {
+    "linux-x86_64": {
+      "url": "https://github.com/DocSlurp/doppler/releases/download/v0.1.2/doppler-0.1.2-linux-x86_64.tar.gz",
+      "sha256": "bfa89471f4011e9d369c47fe3a6340e6435a02747a1608e02e37b69dbb9ffeba",
+      "prefix": "doppler-0.1.2-linux-x86_64"
+    },
+    "linux-aarch64": {
+      "url": "https://github.com/DocSlurp/doppler/releases/download/v0.1.2/doppler-0.1.2-linux-aarch64.tar.gz",
+      "sha256": "ad0609c3a5dca94a58677d240a3511d399cf7cfe0aaa26cf88f645853c8e17d1",
+      "prefix": "doppler-0.1.2-linux-aarch64"
+    }
+  },
+  "image": "ghcr.io/docslurp/doppler:0.1.2@sha256:3b1dc040a9ecac2842ce9373f0c9271041ad321094521217651a26aacb7a6b05",
+  "binaries_format": "Optional. binaries: { \"linux-x86_64\" | \"linux-aarch64\" | \"macos-arm64\": { url, sha256, prefix? } }, a relocatable release tarball with one top folder holding bin/ and lib/; when this platform has an entry, scripts/install-doppler.sh downloads and verifies it instead of building. image: a published image whose PATH has the tools (ideally name@sha256:digest); scripts/install-doppler.sh --docker then uses it instead of building scripts/doppler.Dockerfile. Linux installs use the binaries, and --docker the image; macOS and --utilities-only build from source.",
   "notes": "Built from this pinned public source in the worker images (worker/Dockerfile.lean, worker/Dockerfile.full) and installed under /usr/lib/doppler, off PATH, as separate executables (the Poppler utilities, pdfpagecount, doppler-md, pdftomarkdown). The PDF extractor: in a VM (vm-pdf) or, customer-owned only, on the host (DOCSLURP_PDF_MODE=local). Never linked or vendored into core packages or the SDKs (GPL-2.0-or-later).",
   "advisories": "Doppler is a Poppler fork pinned to one commit; Debian's poppler-utils security patches do not reach it. Before each release, and at least monthly, check Poppler upstream security fixes (gitlab.freedesktop.org/poppler/poppler, Debian security tracker for src:poppler) against the fork's base and the DocSlurp/doppler advisories, rebase or cherry-pick, and move this pin (commit, source url and sha256). Tracked in TODO.md."
 }
