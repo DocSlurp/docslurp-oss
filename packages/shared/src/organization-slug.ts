@@ -1,12 +1,12 @@
 import { z } from "zod";
+import { isUuidShaped } from "./uuid-shape.js";
 
-// Reserve the whole UUID shape, including values with nonstandard version or variant bits.
-const organizationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-export function isOrganizationIdShaped(value: string): boolean {
-  return organizationIdPattern.test(value);
-}
+export const RESERVED_ORGANIZATION_SLUG = "reserved_slug";
+export const RESERVED_ORGANIZATION_SLUG_MESSAGE = "Organization slugs cannot look like organization IDs.";
 
 export const organizationSlugSchema = z.string().trim().min(2).max(120)
   .regex(/^[a-z0-9-]+$/)
-  .refine(value => !isOrganizationIdShaped(value), "Organization slugs cannot look like organization IDs");
+  .refine(value => !isUuidShaped(value), {
+    message: RESERVED_ORGANIZATION_SLUG_MESSAGE,
+    params: { reason: RESERVED_ORGANIZATION_SLUG },
+  });

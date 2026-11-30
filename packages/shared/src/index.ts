@@ -122,7 +122,6 @@ export * from "./project-state.js";
 export * from "./ingest-report.js";
 export * from "./page-extracts.js";
 export * from "./organization-management.js";
-export { isOrganizationIdShaped } from "./organization-slug.js";
 export * from "./worker-autoscale.js";
 export * from "./worker-capabilities.js";
 export * from "./model-license.js";
