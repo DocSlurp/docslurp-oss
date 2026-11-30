@@ -268,14 +268,27 @@ export function titleFromMarkdownPages(
 /** `<meta property="og:title">` (preferred) or `<title>` from the head of an HTML document. */
 export function htmlDocumentTitle(html: string): string | null {
   const head = html.slice(0, 256 * 1024);
-  for (const tag of head.match(/<meta\b[^>]*>/gi) ?? []) {
+  const metaStart = /<meta\b/gi;
+  for (let meta = metaStart.exec(head); meta; meta = metaStart.exec(head)) {
+    const end = head.indexOf(">", metaStart.lastIndex);
+    if (end < 0) break;
+    const tag = head.slice(meta.index, end + 1);
+    metaStart.lastIndex = end + 1;
     if (!/\b(?:property|name)\s*=\s*["']?(?:og:title|twitter:title)["'\s>/]/i.test(tag)) continue;
     const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
     const value = content?.[1] ?? content?.[2];
     if (value?.trim()) return value;
   }
-  const title = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(head);
-  return title?.[1]?.trim() ? title[1] : null;
+  const titleStart = /<title\b/i.exec(head);
+  if (!titleStart) return null;
+  const openEnd = head.indexOf(">", titleStart.index + titleStart[0].length);
+  if (openEnd < 0) return null;
+  const titleEnd = /<\/title>/gi;
+  titleEnd.lastIndex = openEnd + 1;
+  const close = titleEnd.exec(head);
+  if (!close) return null;
+  const title = head.slice(openEnd + 1, close.index);
+  return title.trim() ? title : null;
 }
 
 /**

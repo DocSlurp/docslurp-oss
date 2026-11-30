@@ -237,6 +237,15 @@ describe("ClamAV scan limits (council M2: files over 100 MB scanned clean)", () 
     expect(clamDetection("", "")).toEqual({ status: "infected", signature: null });
   });
 
+  it("skips scanner diagnostics and reads detection records from either stream", () => {
+    const diagnostics = "LibClamAV Warning: skipped unknown metadata field\r\n".repeat(4_096);
+    const started = performance.now();
+    expect(clamDetection(`${diagnostics}/w/archive:v1.zip: Heuristics.Encrypted.Zip FOUND\r\n`,
+      "/w/archive:v1.zip:\tEicar-Test-Signature  FOUND\r\n"))
+      .toEqual({ status: "infected", signature: "Eicar-Test-Signature" });
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("recognizes ClamAV's limit alerts and nothing else", () => {
     expect(isClamLimitAlert("Heuristics.Limits.Exceeded.MaxFileSize")).toBe(true);
     expect(isClamLimitAlert("Heuristics.Limits.Exceeded")).toBe(true);

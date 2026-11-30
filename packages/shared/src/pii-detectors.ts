@@ -255,7 +255,7 @@ let tableHeadersFor: string | null = null;
 function tableBodyHeaders(content: string): Map<number, string[]> {
   if (tableHeadersFor === content) return tableHeaders.get(content)!;
   const out = new Map<number, string[]>();
-  const separator = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+  const separatorCell = /^:?-{2,}:?$/;
   const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
   let header: string[] | null = null;
   let previous: string | null = null;
@@ -266,7 +266,8 @@ function tableBodyHeaders(content: string): Map<number, string[]> {
     const line = content.slice(start, end);
     const inTable = line.trimStart().startsWith("|");
     if (!inTable) header = null;
-    else if (separator.test(line) && previous !== null && previous.trimStart().startsWith("|")) header = cells(previous);
+    // Check each trimmed cell once so whitespace cannot backtrack across delimiters.
+    else if (previous !== null && previous.trimStart().startsWith("|") && cells(line).every((cell) => separatorCell.test(cell))) header = cells(previous);
     else if (header) out.set(start, header);
     previous = line;
     if (endAt < 0) break;

@@ -20,6 +20,19 @@ describe("PII scanning", () => {
     const [match] = scanForPii("SSN 123-45-6789", ["ssn"], { pageNumber: 4 });
     expect(match?.pageNumber).toBe(4);
   });
+
+  it("uses aligned Markdown separator cells to find a passport column in a wide table", () => {
+    const header = `| Passport number |${" Notes |".repeat(4_096)}`;
+    const separator = `  | :---: |${" ---: |".repeat(4_096)}\r`;
+    const row = "| AB1234567 |";
+    const started = performance.now();
+    const matches = scanForPii([header, separator, row].join("\n"), ["passport"]);
+
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.patternType).toBe("passport");
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(scanForPii([header, "| :---: | |", row].join("\n"), ["passport"])).toEqual([]);
+  });
 });
 
 describe("PII allowlist", () => {

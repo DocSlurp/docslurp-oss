@@ -71,7 +71,7 @@ import {
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { requestedUnsafeOverrides, unsafeOverrideEnabled } from "../lib/unsafe-overrides.js";
 import { CLAM_SCAN_COMMAND_TIMEOUT_MS, clamscanLimitArgs, isClamEncryptedAlert } from "./clam-limits.js";
-import { ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
+import { clamFoundLines, ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
 
 export interface CommandPlan {
   /** Isolated-VM PDF extraction through the registered provider plugin; dispatched before any local provider or backend. */
@@ -2877,21 +2877,18 @@ export function isVectorBackendCommand(commandArgs: string[], scriptsDir: string
  * limit alert) is "infected" and reported in preference to an encryption alert. No signature at all stays "infected".
  */
 export function clamDetection(stdout: string, stderr: string): { status: "infected" | "unscannable"; signature: string | null } {
-  const found = [...`${stdout}\n${stderr}`.matchAll(/:\s+(.+?)\s+FOUND$/gm)].map((match) => match[1]!.trim());
-  const other = found.find((signature) => !isClamEncryptedAlert(signature));
-  if (other) return { status: "infected", signature: other };
-  if (found.length) return { status: "unscannable", signature: found[0]! };
+  let encrypted: string | null = null;
+  for (const { signature } of clamFoundLines(`${stdout}\n${stderr}`)) {
+    if (!isClamEncryptedAlert(signature)) return { status: "infected", signature };
+    encrypted ??= signature;
+  }
+  if (encrypted !== null) return { status: "unscannable", signature: encrypted };
   return { status: "infected", signature: parseClamSignature(stdout) ?? parseClamSignature(stderr) };
 }
 
 export function parseClamSignature(output: string): string | null {
-  const trimmed = output.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  const match = trimmed.match(/:\s+(.+?)\s+FOUND$/m);
-  return match?.[1]?.trim() ?? null;
+  for (const { signature } of clamFoundLines(output.trim())) return signature;
+  return null;
 }
 
 /** clamdscan's config for the local daemon path (non-production). */
