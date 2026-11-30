@@ -53,6 +53,11 @@ export type ExtractionTokenReductionStrategy = z.infer<
 export const dolphinModeSchema = z.enum(["page", "layout"]);
 export type DolphinMode = z.infer<typeof dolphinModeSchema>;
 
+/**
+ * Dolphin model flavors. Check each flavor's licence before commercial use: Dolphin-1.5 is MIT, while
+ * Dolphin-v2's weights and code are under the Qwen Research Licence (non-commercial use only; commercial use needs
+ * a licence from Alibaba Cloud), despite an MIT badge in the upstream README.
+ */
 export const dolphinModelFlavorSchema = z.enum([
   "Dolphin-0.3B",
   "Dolphin-1.5",
