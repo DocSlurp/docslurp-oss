@@ -307,11 +307,32 @@ export interface ClamdProbeResult {
  */
 export type ClamdPolicyVerdict = { trusted: true } | { trusted: false; reason: string; transient: boolean };
 
+/** Read one scanner record per line, checking the fixed suffix before looking for a separator. */
+export function* clamFoundLines(output: string): Generator<{ file: string; signature: string }> {
+  const lineBreak = /[\n\r\u2028\u2029]/g;
+  let start = 0;
+  while (start < output.length) {
+    const end = lineBreak.exec(output);
+    const line = output.slice(start, end?.index);
+    start = end ? lineBreak.lastIndex : output.length;
+    if (!line.endsWith("FOUND")) continue;
+    const beforeFound = line.slice(0, -"FOUND".length);
+    const record = beforeFound.trimEnd();
+    if (record.length === beforeFound.length) continue;
+    const separator = /:\s/.exec(record);
+    if (!separator) continue;
+    const signature = record.slice(separator.index + separator[0].length).trimStart();
+    if (signature) yield { file: record.slice(0, separator.index).trim(), signature };
+  }
+}
+
 function detections(result: ClamdProbeResult, file: string): string[] {
   const base = path.basename(file);
-  return [...`${result.stdout}\n${result.stderr}`.matchAll(/^(.*?):\s+(.+?)\s+FOUND$/gm)]
-    .filter((match) => path.basename(match[1]!.trim()) === base)
-    .map((match) => match[2]!.trim());
+  const signatures: string[] = [];
+  for (const record of clamFoundLines(`${result.stdout}\n${result.stderr}`)) {
+    if (path.basename(record.file) === base) signatures.push(record.signature);
+  }
+  return signatures;
 }
 
 function describe(result: ClamdProbeResult): string {
