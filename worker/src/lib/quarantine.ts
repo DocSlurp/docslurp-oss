@@ -298,7 +298,6 @@ function hasLeadingBytes(bytes: Buffer, magic: Buffer): boolean {
 
 const ENCRYPTED_CONTENT_MESSAGE = "file is encrypted or password-protected, so it cannot be scanned for malware; remove the password and upload again";
 
-/** The quarantine reasons one malware scan verdict gives (none for a clean scan). */
 /**
  * The guest's page-object count (quarantine-bytes.ts countPdfPageNames), only when it is a whole number within its cap;
  * absent (an older guest image) or malformed, null: the scan budget then follows the byte count alone. Exported for tests.
@@ -308,6 +307,7 @@ export function measuredPdfPageObjects(pdf: QuarantineInspection["pdf"] | undefi
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= PDF_PAGE_NAME_COUNT_CAP ? value : null;
 }
 
+/** The quarantine reasons one malware scan verdict gives (none for a clean scan). */
 function malwareScanReasons(malwareScan: MalwareScanResult, policy: QuarantinePolicy): QuarantineReason[] {
   const reasons: QuarantineReason[] = [];
   if (malwareScan.status === "unscannable" || (malwareScan.status === "infected" && isClamEncryptedAlert(malwareScan.signature))) {
@@ -511,7 +511,11 @@ async function inspectInVm(args: InspectArgs): Promise<QuarantineInspection> {
     // parser-vm@4: an image without the PDF encryption check (no `pdf` key) is refused, never read as "not encrypted".
     const pdf = result.pdf as unknown;
     // parser-vm@4: `encryptConflict` (council N-H1) is required; an image without it is refused.
-    if (pdf !== null && !(pdf && typeof pdf === "object" && Object.keys(pdf).length === 2
+    // Issue #842: an optional `pageObjects` (a whole number within its cap) sizes the scan budget; any other extra key is refused.
+    const pageObjects = (pdf as { pageObjects?: unknown } | null)?.pageObjects;
+    if (pdf !== null && !(pdf && typeof pdf === "object"
+      && Object.keys(pdf).length === (pageObjects === undefined ? 2 : 3)
+      && (pageObjects === undefined || measuredPdfPageObjects(pdf as QuarantineInspection["pdf"]) !== null)
       && typeof (pdf as { encryptName?: unknown }).encryptName === "boolean" && typeof (pdf as { encryptConflict?: unknown }).encryptConflict === "boolean")) throw new Error("invalid quarantine PDF result");
     // The text answer (DocSlurp/app issue 599), checked against the host's own byte facts; absent (an older image) stays
     // `undefined`, which a document that needs the count treats as unavailable and retries. Not asked: never read.
