@@ -2,7 +2,7 @@
 
 DocSlurp's authentication policy relies on Better Auth's documented plugin and hook API wherever it can. A few policies need more than that API offers, so they depend on native behaviour. This file lists those seams. Read it before any Better Auth upgrade.
 
-Reviewed release: `1.7.15` (`REVIEWED_BETTER_AUTH_VERSION` in `server/src/lib/auth-compat.ts`).
+Reviewed release: `1.7.29` (`REVIEWED_BETTER_AUTH_VERSION` in `server/src/lib/auth-compat.ts`).
 
 ## Rules
 
@@ -24,7 +24,7 @@ Reviewed release: `1.7.15` (`REVIEWED_BETTER_AUTH_VERSION` in `server/src/lib/au
 | Seam | File | Assumes | Guarded by |
 | --- | --- | --- | --- |
 | Two-factor challenge for every first factor | `server/src/lib/auth-mfa.ts` | The `twoFactor` plugin has exactly one after-hook, for credential sign-in, and no before-hooks. DocSlurp removes it and challenges every session-issuing endpoint instead. | Hook-shape check and version guard; `auth-mfa.db.test.ts` |
-| Passkey user verification | `server/src/lib/auth-mfa.ts` | `afterVerification` runs after the signature check and reports the authenticated UV flag. | Version guard; `auth-mfa.db.test.ts` |
+| Passkey user verification | `server/src/lib/auth-mfa.ts` | Since 1.7.16 the plugin enforces `userVerification: "required"` itself and refuses before `afterVerification` with its own codes (`FAILED_TO_VERIFY_REGISTRATION`, `AUTHENTICATION_FAILED`). `afterVerification` still runs after the signature check and reports the authenticated UV flag, as a second check. | Version guard; `auth-mfa.db.test.ts` |
 | Scanner-safe magic links | `server/src/lib/auth-magic-link.ts` | Marking `magicLinkVerify` `SERVER_ONLY` removes it from the HTTP router, while `auth.api` still runs every hook (MFA, SSO). | Endpoint-shape check and version guard; `auth-magic-link.db.test.ts` |
 | Breached-password hash hook | `server/src/lib/auth-breached-password.ts` | Hooks `ctx.password.hash` from `init`, as the native `haveIBeenPwned` plugin does. `tryGetCurrentAuthEndpointContext().path` names the endpoint. Every native `password.hash` call is inside an endpoint, at reviewed call sites. Email OTP reset only spends its code after hashing succeeds. | Version guard (`getBetterAuthVersion()`); call-site inventory in `better-auth-compat.test.ts`; `auth-breached-password.test.ts`, `auth-recovery.db.test.ts` |
 
