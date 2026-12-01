@@ -564,6 +564,8 @@ export function modalResources(config: Pick<ModalConfig, "cpu" | "memoryMb" | "c
  * and the SDK does not report consumption. The limit gives an upper bound per resource for the metered time.
  * The existing allocation fields describe the size used to compute that bound. The request fields describe reservation.
  * The event records provider cost separately from customer credits via costRollup: "included" and billable: false.
+ * The local-compute estimate in `amount` uses the worker rate. Provider spend attribution uses
+ * `metadata.providerCostCents`, which uses the sandbox provider rate.
  */
 export function buildModalUsageEvent(config: ModalConfig, activityId: string, wallSeconds: number): UsageEvent {
   const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = modalResources(config);
@@ -623,6 +625,35 @@ async function rootExec(vm: import("modal").Sandbox, argv: string[], timeoutMs =
   return { code, stdout, stderr };
 }
 
+// Guest observations for split-size canaries. Provider caps can be enforced outside the guest cgroup.
+const RESOURCE_READBACK_ARGV = ["/bin/sh", "-c", `
+  cpus=$(nproc 2>/dev/null) || cpus=unknown
+  memory=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null)
+  [ -n "$memory" ] || memory=unknown
+  read -r quota period 2>/dev/null < /sys/fs/cgroup/cpu.max || { quota=unknown; period=unknown; }
+  read -r memory_max 2>/dev/null < /sys/fs/cgroup/memory.max || memory_max=unknown
+  printf '%s %s %s %s %s\\n' "$cpus" "$memory" "$quota" "$period" "$memory_max"
+`];
+
+async function logResourceReadback(
+  vm: import("modal").Sandbox,
+  kind: "probe" | "scanner-source" | "scanner-restore",
+  signatureSet?: string,
+): Promise<void> {
+  // Only log the fixed numeric format, even if the guest returns unrelated output.
+  const result = await rootExec(vm, RESOURCE_READBACK_ARGV, 5_000).catch(() => undefined);
+  const values = result?.code === 0
+    ? /^(\d{1,10}|unknown) (\d{1,15}|unknown) (\d{1,15}|max|unknown) (\d{1,15}|unknown) (\d{1,20}|max|unknown)$/.exec(result.stdout.trim())
+    : null;
+  const identity = signatureSet ? ` signature_set=${signatureSet.slice(0, 16)}` : "";
+  if (!values) {
+    console.warn(`[parser-sandbox] provider=modal status=resource-readback-unavailable kind=${kind}${identity}`);
+    return;
+  }
+  const [, cpus, memory, quota, period, memoryMax] = values;
+  console.log(`[parser-sandbox] provider=modal status=resource-readback kind=${kind}${identity} visible_cpus=${cpus} mem_total_kib=${memory} cpu_quota_us=${quota} cpu_period_us=${period} memory_max_bytes=${memoryMax}`);
+}
+
 async function rootExecChecked(vm: import("modal").Sandbox, argv: string[], failure: string, timeoutMs = 60_000): Promise<string> {
   const result = await rootExec(vm, argv, timeoutMs);
   // The build VM holds only the image, the worker's signatures and our config: its output is ours, never a document's.
@@ -656,6 +687,7 @@ export async function buildScannerSnapshot(
   // Kept so a create that resolves after its deadline (or after the build gave up) is still stopped and metered.
   let abandoned = false;
   let createRequest: Promise<import("modal").Sandbox> | undefined;
+  const resources = modalResources(config);
   try {
     createRequest = client.sandboxes.create(app, image, {
       name,
@@ -663,7 +695,7 @@ export async function buildScannerSnapshot(
       command: [...PARSER_VM_IDLE_COMMAND],
       includeOidcIdentityToken: false,
       env: {}, secrets: [], volumes: {}, cloudBucketMounts: {},
-      ...modalResources(config),
+      ...resources,
       // Restored VMs keep this lifetime bound (measured on Modal: it runs from the restore), like every parser VM.
       timeoutMs: config.sessionTimeoutSeconds * 1000,
       blockNetwork: true,
@@ -718,6 +750,9 @@ export async function buildScannerSnapshot(
     const after = await rootExecChecked(vm, jobRootsListingArgv(jobRoots), "scanner VM job roots could not be listed");
     const changed = jobRootsChanged(before, after);
     if (changed.length) throw new Error(`scanner VM job roots changed before the snapshot (${changed.length} entries); refusing to snapshot`);
+    if (resources.cpu !== resources.cpuLimit || resources.memoryMiB !== resources.memoryLimitMiB) {
+      await logResourceReadback(vm, "scanner-source", spec.signatureSetHash);
+    }
     mark("verified");
     const snapshot = await withDeadline(vm.experimentalSnapshot(), SCANNER_SNAPSHOT_TAKE_MS);
     mark("snapshot");
@@ -792,6 +827,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
   let budget: VmBudget | undefined;
   /** Scanner snapshots of this worker process, by image, size, region and signature set (scanner.ts). */
   const scannerSnapshots = new ScannerSnapshotCache<import("modal").SandboxSnapshot>();
+  const observedScannerSnapshots = new WeakSet<import("modal").SandboxSnapshot>();
 
   /**
    * Warm parser VMs between sessions (compute reuse, AGENTS.md: compute units may serve any organization's next job). When
@@ -963,6 +999,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     async openSession(config, context) {
       const resources = modalResources(config);
       const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = resources;
+      const splitSizing = cpu !== cpuLimit || memoryMiB !== memoryLimitMiB;
       const resourceLog = `cpu_request=${cpu} cpu_limit=${cpuLimit} memory_request_mib=${memoryMiB} memory_limit_mib=${memoryLimitMiB}`;
       const scanner = context.scanner;
       if (scanner) {
@@ -1361,6 +1398,13 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               const egress = await withDeadline(opened.exec(RESTORED_EGRESS_CHECK_ARGV, { timeoutMs: 15_000 }).then((proc) => proc.wait()), 20_000);
               if (egress !== 0) throw new Error(`restored scanner VM is not network-blocked (egress check exit ${egress}); refusing it`);
               console.log(`[parser-sandbox] provider=modal status=scanner-vm-restored egress=blocked activity=${context.activityId}`);
+              if (splitSizing) {
+                const source = await scannerSnapshot!;
+                if (!observedScannerSnapshots.has(source)) {
+                  observedScannerSnapshots.add(source);
+                  await logResourceReadback(opened, "scanner-restore", scanner.signatureSetHash);
+                }
+              }
               // The image lock and the control directory are part of the snapshot, taken before any command could change
               // them (scanner.ts); the restored VM is that state, byte for byte.
               staging = new SessionStaging(buildRemoteFs(sdk, opened));
@@ -1382,6 +1426,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             await withDeadline(opened.filesystem.makeDirectory(CONTROL_DIR), 30_000);
             // Root-owned and not writable by the parser user; uploads staged here are copied into place as uid 10001.
             await withDeadline(runChecked(opened, ["/bin/chmod", "0711", "--", CONTROL_DIR], "parser VM control directory setup failed"), 30_000);
+            if (splitSizing && context.unmetered) await logResourceReadback(opened, "probe");
             staging = new SessionStaging(buildRemoteFs(sdk, opened));
             vmReady = true;
           })();
@@ -1680,8 +1725,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               throw error;
             }
             if (outcome.kind === "exited" && !signal?.aborted) {
-              if (outcome.output.exitCode !== 0) {
-                console.log(`[parser-sandbox] provider=modal status=command-failed exit_code=${outcome.output.exitCode ?? "unknown"} timed_out=false ${resourceLog}`);
+              // Conventional shell signal exits use 128 + signal. Ordinary parser verdicts can exit nonzero.
+              const { exitCode } = outcome.output;
+              if (exitCode !== null && (exitCode < 0 || (exitCode > 128 && exitCode <= 192))) {
+                logResourceFailure(command.binary, exitCode, false);
               }
               // Leftover processes die before anything is read back (council M #3).
               await killParserUserProcesses();
@@ -1697,7 +1744,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             // them remotely so no later command's download copies them back.
             pendingDiscards.push(snapshot);
             if (outcome.kind !== "timeout") throw new CommandAborted();
-            console.log(`[parser-sandbox] provider=modal status=command-failed exit_code=unknown timed_out=true ${resourceLog}`);
+            logResourceFailure(command.binary, null, true);
             const usage = meterLane(lane);
             return {
               stdout: "",
@@ -1735,6 +1782,12 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             const afterCommand = error instanceof SandboxInfrastructureError ? error.afterCommand : ran || (ownStaging && isOwnStagingFailure(error));
             throw new SandboxInfrastructureError(`modal sandbox command failed: ${safeMessage(config, error)}`, meterLane(lane), { cause: error, afterCommand });
           }
+        }
+
+        function logResourceFailure(binary: string, exitCode: number | null, timedOut: boolean): void {
+          const basename = path.basename(binary);
+          const tool = /^[a-zA-Z0-9_.+-]{1,64}$/.test(basename) ? basename : "unknown";
+          console.log(`[parser-sandbox] provider=modal status=command-failed activity=${context.activityId} lane=${lane.id} binary=${tool} exit_code=${exitCode ?? "unknown"} timed_out=${timedOut} ${resourceLog}`);
         }
 
         return lane;

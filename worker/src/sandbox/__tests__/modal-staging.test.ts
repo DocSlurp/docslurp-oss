@@ -490,6 +490,7 @@ function fakeSdk(
     },
     exec: async (argv: string[], params?: { timeoutMs?: number }, vm = 1) => {
       if (argv[0] === "/bin/sh" && argv[2]?.includes("protected_hardlinks")) { state.hardened++; return finished("", opts.hardeningFails ? 3 : 0); }
+      if (argv[0] === "/bin/sh" && argv[2]?.includes("/proc/meminfo")) return finished("4 4000000 max 100000 max");
       if (argv[0] === "python3" && argv[3]?.startsWith("# docslurp-clam-volume")) return finished("", opts.clamVolumeVerificationExit ?? 0);
       // Scanner snapshot build (root): job-root listings, daemon setup, start, version, self-test.
       if (argv[0] === "python3" && argv[3]?.includes("out.append('absent '")) {
@@ -2024,28 +2025,41 @@ describe("modal provider session lifecycle", () => {
     expect(result.exitCode).toBeNull();
     expect(result.stderr).toContain("time limit");
     expect(result.cpuSecondsMeasurement).toBe("provider-estimate");
-    expect(console.log).toHaveBeenCalledWith(expect.stringContaining("status=command-failed exit_code=unknown timed_out=true"));
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/status=command-failed activity=a lane=\d+ binary=true exit_code=unknown timed_out=true/));
     await opened.close();
   });
 
-  it("labels limit-based CPU estimates and logs a failed command with its resource size", async () => {
+  it("labels CPU estimates and logs signal-style exits without logging ordinary parser verdicts", async () => {
     const start = Date.now();
     const now = vi.spyOn(Date, "now").mockReturnValue(start);
+    const statuses = [1, 137];
     const { provider } = await open({
       exec: async () => {
-        now.mockReturnValue(start + 1_000);
-        return finished("", 137);
+        now.mockReturnValue(Date.now() + 1_000);
+        return finished("", statuses.shift());
       },
     });
     const session = await provider.openSession({ ...config, cpuLimit: 2, memoryLimitMb: 4096 }, { activityId: "a" });
     try {
+      expect(await session.run!(command)).toMatchObject({ exitCode: 1 });
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("status=command-failed"));
       expect(await session.run!(command)).toMatchObject({ exitCode: 137, cpuSeconds: 2, cpuSecondsMeasurement: "provider-estimate" });
-      expect(console.log).toHaveBeenCalledWith(expect.stringContaining(
-        "status=command-failed exit_code=137 timed_out=false cpu_request=1 cpu_limit=2 memory_request_mib=512 memory_limit_mib=4096",
+      expect(console.log).toHaveBeenCalledWith(expect.stringMatching(
+        /status=command-failed activity=a lane=\d+ binary=true exit_code=137 timed_out=false cpu_request=1 cpu_limit=2 memory_request_mib=512 memory_limit_mib=4096/,
       ));
       expect(usageLines()).toContainEqual(expect.stringMatching(/cpu_seconds=2\.000 .*basis=limit/));
     } finally {
       await session.close();
+    }
+  });
+
+  it("reports guest sizing for an unmetered probe with split sizing", async () => {
+    const { provider } = await open();
+    const probe = await provider.openSession({ ...config, cpuLimit: 2 }, { activityId: "startup-probe", unmetered: true });
+    try {
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining("status=resource-readback kind=probe visible_cpus=4"));
+    } finally {
+      await probe.close();
     }
   });
 
@@ -2442,11 +2456,20 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const { state, scanner } = open();
     const a = await scanner();
     await a.close();
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("status=resource-readback"));
     const split = { ...lifecycleConfig, cpuLimit: 2, memoryLimitMb: 4096 };
     const b = await scanner(undefined, split);
     await b.close();
+    const c = await scanner(undefined, split);
+    await c.close();
+    const readbacks = vi.mocked(console.log).mock.calls.map(([line]) => String(line))
+      .filter((line) => line.includes("status=resource-readback"));
+    expect(readbacks).toEqual([
+      expect.stringMatching(/kind=scanner-source .* visible_cpus=4/),
+      expect.stringMatching(/kind=scanner-restore .* visible_cpus=4/),
+    ]);
     expect(state.snapshots).toBe(2);
-    expect(state.restores).toBe(2);
+    expect(state.restores).toBe(3);
     expect(state.createOptions[2]).toMatchObject({
       cpu: lifecycleConfig.cpu, cpuLimit: 2, memoryMiB: lifecycleConfig.memoryMb, memoryLimitMiB: 4096,
       runtime: "vm", blockNetwork: true, env: {}, secrets: [], includeOidcIdentityToken: false,
