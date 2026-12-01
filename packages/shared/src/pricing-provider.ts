@@ -212,6 +212,8 @@ export interface PricingProvider {
   /** Chat answers one turn of `totalTokens` counts as. */
   chatAnswerUnits(totalTokens: number | null | undefined): number;
   chatAnswerCredits(opts: { model?: string | null; tier?: ChatAnswerTier; totalTokens?: number | null }): number;
+  /** Optional price for transcribing chat audio, independent of the answer tier. */
+  chatTranscriptionPrice?(): { creditsPerMinute: number; minimumBillableSeconds: number };
   /** Credits for one optional feature over one document of `pages` pages. */
   featureCredits(feature: DocumentFeature, pages: number): number;
   /** Credits for chart & diagram export (per visual a generator model read, exported or not). */

@@ -273,6 +273,7 @@ export const BILLABLE_UNIT_METRICS = {
   storage: "storage-daily",
   search: "search-query",
   chatAnswer: "chat-answer",
+  chatTranscription: "chat-transcription",
   documentSummary: "feature-document-summary",
   structuredFields: "feature-structured-fields",
   knowledgeGraph: "feature-knowledge-graph",
@@ -495,8 +496,10 @@ export function buildBillingForecast(input: {
 /** Public price list (`GET /v1/billing/prices`): the provider's published prices plus plans and payment bounds. */
 export function billingPrices() {
   const provider = pricing();
+  const chatVoice = provider.chatTranscriptionPrice?.();
   return {
     ...provider.publicPrices(),
+    ...(chatVoice ? { chatVoice } : {}),
     pricingVersion: provider.version,
     packsCents: [...provider.plans.creditPacksCents],
     minTopUpCents: MIN_TOPUP_CENTS,

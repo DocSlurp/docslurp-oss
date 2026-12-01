@@ -117,6 +117,12 @@ describe("open pricing default", () => {
 });
 
 describe("installed pricing provider", () => {
+  it("recognizes a chat transcription charge and publishes its configured rate", () => {
+    installTestPricing(DISTINCT_TEST_PRICING);
+    expect(isBillableUnitMetric("chat-transcription")).toBe(true);
+    expect(billingPrices().chatVoice).toEqual({ creditsPerMinute: 1, minimumBillableSeconds: 1 });
+  });
+
   it("prices every delegate through the provider", () => {
     installTestPricing(DISTINCT_TEST_PRICING);
     expect(pricingVersion()).toBe("test-1");
