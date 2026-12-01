@@ -55,8 +55,6 @@ import {
 export const CHUNK_PREAMBLE_MODES = ["contextual", "structural", "none"] as const;
 export type ChunkPreambleMode = (typeof CHUNK_PREAMBLE_MODES)[number];
 export const chunkPreambleSchema = z.enum(CHUNK_PREAMBLE_MODES);
-/** The mode new projects are created with. Existing projects keep their stored setting. */
-export const NEW_PROJECT_CHUNK_PREAMBLE: ChunkPreambleMode = "structural";
 
 /** The effective preamble mode; a config without `chunkPreamble` keeps its legacy boolean meaning. */
 export function resolveChunkPreamble(features: { chunkPreamble?: ChunkPreambleMode | null; contextualChunkPreambles?: boolean | null }): ChunkPreambleMode {
@@ -1233,17 +1231,6 @@ export function normalizePipelineFeatures(
   }));
 }
 
-/**
- * A new project's preamble mode: NEW_PROJECT_CHUNK_PREAMBLE unless the request chose one (`chunkPreamble`, or an older
- * client's explicit `contextualChunkPreambles`) or the resolved pipeline already turned preambles off. Only project
- * creation calls this; stored projects never gain the new default.
- */
-export function withNewProjectChunkPreamble(features: PipelineFeatures, request?: unknown): PipelineFeatures {
-  if (features.chunkPreamble !== undefined || features.contextualChunkPreambles === false) return features;
-  if (isPlainRecord(request) && (request.chunkPreamble !== undefined || typeof request.contextualChunkPreambles === "boolean")) return features;
-  return { ...features, chunkPreamble: NEW_PROJECT_CHUNK_PREAMBLE, contextualChunkPreambles: false };
-}
-
 /** A stored `chunkPreamble` wins; `contextualChunkPreambles` is kept true only for contextual, for older readers. */
 function withChunkPreambleInStep(features: PipelineFeatures): PipelineFeatures {
   if (features.chunkPreamble === undefined) return features;
@@ -1512,9 +1499,9 @@ export function mergePipelineFeatures(
       baseRecord[section] = rest;
     }
   }
-  // An older client toggles only contextualChunkPreambles: that switch then decides the mode (true = contextual,
-  // false = none), not a chunkPreamble stored on the base.
-  if ("contextualChunkPreambles" in overrides && !("chunkPreamble" in overrides)) delete baseRecord.chunkPreamble;
+  // A legacy client can echo the boolean it read without changing the stored mode. A changed boolean is a toggle.
+  if (overrides.chunkPreamble === undefined && typeof overrides.contextualChunkPreambles === "boolean"
+    && overrides.contextualChunkPreambles !== normalizedBase.contextualChunkPreambles) delete baseRecord.chunkPreamble;
   return normalizePipelineFeatures(
     mergeOverrideRecord(
       baseRecord,
@@ -1830,6 +1817,7 @@ export function withoutStageSelection<T extends { restartFromStage?: unknown; st
  * new `visualPages` default appearing on stored pipelines) never marks chunks stale.
  * `summaryTree` is dropped too: the tree is a separate index built from the chunks, so
  * turning it on or off (or the key appearing on stored pipelines) changes no chunk. `ladder` is dropped at its defaults.
+ * Only the structural preamble needs a new version input. Contextual and none use their legacy boolean.
  * The stored pipeline keeps those fields (use `withoutStageSelection` there).
  */
 export function pipelineVersionFeatures<T extends object>(
@@ -1844,6 +1832,11 @@ export function pipelineVersionFeatures<T extends object>(
     summaryTree: _summaryTree,
     ...rest
   } = features as T & Record<string, unknown>;
+  const fields: Record<string, unknown> = rest;
+  if (fields.chunkPreamble === "contextual" || fields.chunkPreamble === "none") {
+    fields.contextualChunkPreambles = fields.chunkPreamble === "contextual";
+    delete fields.chunkPreamble;
+  }
   // The Auto ladder at its defaults (no limit) changes no output: dropped, so the key appearing on stored pipelines never
   // changes a version hash. A limit stays in the hash.
   if ("ladder" in rest) {
@@ -2031,7 +2024,7 @@ const RESTRICTED_LOCAL_PROFILE = "cheapest-local";
  * |   or profile)               | under "standard": the product default                                            |
  * | quality                     | "fast" (the cheapest reading level); "auto" when the row indexes in visual mode,  |
  * |                             | which refuses Fast                                                               |
- * | contextualChunkPreambles    | false (no model call per chunk)                                                  |
+ * | contextualChunkPreambles    | false (no model call per document)                                               |
  * | chunkPreamble               | "none" (no model call, no preamble)                                              |
  * | figures                     | false (no figure pass or chart reads)                                            |
  * | pii patterns                | unknown names dropped; a list with a non-name, or an enabled policy left with   |
@@ -2261,6 +2254,7 @@ function strictestGuardedSettings(): Record<string, unknown> {
     pageRouter: {},
     quality: "fast",
     contextualChunkPreambles: false,
+    chunkPreamble: "none",
     figures: false,
     embedding: { profile: RESTRICTED_LOCAL_PROFILE },
     vision: { profile: RESTRICTED_LOCAL_PROFILE },
@@ -2312,7 +2306,7 @@ function guardedStoredSettings(stored: Record<string, unknown>): { values: Recor
   guard("pageRouter", (value) => isPlainRecord(value) && validAlone("pageRouter", value), () => strictest.pageRouter);
   // Quality decides how many pages a billed reader sees: an unreadable level is the cheapest one, never Auto or Good.
   guard("quality", (value) => validAlone("quality", value), () => (stored.indexingMode === "visual" ? "auto" : strictest.quality));
-  // One model call per chunk: an unreadable switch is off.
+  // One model call per document: an unreadable switch is off.
   guard("contextualChunkPreambles", (value) => typeof value === "boolean", () => false);
   // The preamble mode: an unreadable mode makes no model call and adds no text.
   guard("chunkPreamble", (value) => chunkPreambleSchema.safeParse(value).success, () => "none");

@@ -283,9 +283,9 @@ export class EmbedStage implements Stage {
               });
             }
             const tableVmWork = hasVmHtmlTableWork(tableSources) && (tableCells === undefined || tableCells.misses > 0);
-            const preambleMode = embedPreambleMode();
-            const startContextEarly = preambleMode === "concurrent"
-              || (preambleMode === "auto" && tableVmWork);
+            const preambleTiming = embedPreambleMode();
+            const startContextEarly = preambleTiming === "concurrent"
+              || (preambleTiming === "auto" && tableVmWork);
             if (preamblesEnabled && startContextEarly) {
               await lookupReusableContext();
               contextTask = resolveDocumentContext({

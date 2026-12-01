@@ -6,8 +6,9 @@ import {
   defaultPipelineFeatures,
   mergePipelineFeatures,
   normalizePipelineFeatures,
+  pipelineVersionFeatures,
+  readStoredPipelineSettings,
   resolveChunkPreamble,
-  withNewProjectChunkPreamble,
   type PipelineFeatures,
 } from "../index.js";
 
@@ -54,20 +55,31 @@ describe("chunk preamble modes", () => {
     expect(analyzePipelineChange(before, after, { documents: 3, pages: 10 }).kind).toMatch(/^reindex/);
   });
 
-  it("lets an older client's boolean toggle decide the mode on a project that stores chunkPreamble", () => {
+  it("uses explicit modes over conflicting booleans and versions equivalent chunks alike", () => {
+    for (const [mode, legacy] of [["contextual", true], ["none", false]] as const) {
+      const previous = stored({ contextualChunkPreambles: legacy });
+      const explicit = { ...previous, contextualChunkPreambles: !legacy, chunkPreamble: mode };
+      expect(indexConfigOf(explicit)).toEqual(indexConfigOf(previous));
+      expect(JSON.stringify(pipelineVersionFeatures(explicit))).toBe(JSON.stringify(pipelineVersionFeatures(previous)));
+    }
+    expect(pipelineVersionFeatures(stored({ chunkPreamble: "structural" }))).toHaveProperty("chunkPreamble", "structural");
+  });
+
+  it("lets an older client's changed boolean set the mode and preserves structural on an echo", () => {
     const structural = stored({ chunkPreamble: "structural" });
     const on = mergePipelineFeatures(structural, { contextualChunkPreambles: true } as never);
     expect(resolveChunkPreamble(on)).toBe("contextual");
-    const off = mergePipelineFeatures(structural, { contextualChunkPreambles: false } as never);
-    expect(resolveChunkPreamble(off)).toBe("none");
-    // An unrelated override leaves the stored mode alone.
-    expect(resolveChunkPreamble(mergePipelineFeatures(structural, { summarize: true } as never))).toBe("structural");
+    const echoed = mergePipelineFeatures(structural, { contextualChunkPreambles: false, summarize: true });
+    expect(resolveChunkPreamble(echoed)).toBe("structural");
+    expect(changedIndexIdentitySettings(structural, echoed)).toEqual([]);
+    expect(resolveChunkPreamble(mergePipelineFeatures(on, { contextualChunkPreambles: false }))).toBe("none");
+    expect(resolveChunkPreamble(mergePipelineFeatures(structural, { chunkPreamble: "none" }))).toBe("none");
   });
 
-  it("creates new projects with structural preambles unless the request or a seed chose otherwise", () => {
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({})))).toBe("structural");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({}), { contextualChunkPreambles: true }))).toBe("contextual");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({ contextualChunkPreambles: false })))).toBe("none");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({ chunkPreamble: "contextual" })))).toBe("contextual");
+  it("defaults to contextual and repairs an invalid stored mode to none", () => {
+    expect(resolveChunkPreamble(normalizePipelineFeatures(null))).toBe("contextual");
+    const repaired = readStoredPipelineSettings({ contextualChunkPreambles: true, chunkPreamble: "invalid" });
+    expect(resolveChunkPreamble(repaired.features)).toBe("none");
+    expect(repaired.repairs).toContainEqual({ path: "pipeline.chunkPreamble", reason: "restricted" });
   });
 });

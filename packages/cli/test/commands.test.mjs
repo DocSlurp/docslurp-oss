@@ -936,6 +936,14 @@ test("reindex --estimate prices the index change and prints the signature; reind
   assert.equal(all.code, 0, all.stderr);
   assert.deepEqual(JSON.parse(all.requests[0].body), { pipeline: { embedding: { profile: "fastest-local", lateChunking: true, lateChunkingWindow: 3 }, contextualChunkPreambles: false, vectorBackends: ["lancedb", "orama"] } });
 
+  const structural = await invoke(["reindex", "--project", "w", "--chunk-preamble", "structural", "--estimate"], () => ({ body: { estimate, lockedSettings: ["chunkPreamble"], signature } }));
+  assert.equal(structural.code, 0, structural.stderr);
+  assert.deepEqual(JSON.parse(structural.requests[0].body), { pipeline: { chunkPreamble: "structural" } });
+
+  const invalidPreamble = await invoke(["reindex", "--project", "w", "--chunk-preamble", "unknown"], () => ({ body: {} }));
+  assert.notEqual(invalidPreamble.code, 0);
+  assert.deepEqual(invalidPreamble.requests, []);
+
   const rebuild = await invoke(["reindex", "--project", "w"], () => ({ body: { changedSettings: [], runIds: ["r2"], job: { ...job, id: "j2" } } }));
   assert.deepEqual(JSON.parse(rebuild.requests[0].body), {});
 

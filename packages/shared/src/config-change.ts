@@ -86,6 +86,7 @@ export type IndexConfig = {
 
 export function indexConfigOf(features: PipelineFeatures): IndexConfig {
   const embedding = features.embedding;
+  const chunkPreamble = resolveChunkPreamble(features);
   const modelUri = embedding.modelUri ?? embeddingProfileCatalog[embedding.profile].config.modelUri;
   return {
     embeddingModel: modelUri,
@@ -95,8 +96,8 @@ export function indexConfigOf(features: PipelineFeatures): IndexConfig {
     normalize: embedding.normalize ?? embeddingProfileCatalog[embedding.profile].config.normalize,
     chunking: {
       chunkOverlap: features.chunkOverlap,
-      contextualChunkPreambles: features.contextualChunkPreambles,
-      chunkPreamble: resolveChunkPreamble(features),
+      contextualChunkPreambles: chunkPreamble === "contextual",
+      ...(chunkPreamble === "structural" ? { chunkPreamble } : {}),
       lateChunking: embedding.lateChunking,
       lateChunkingWindow: embedding.lateChunkingWindow,
     },
@@ -109,7 +110,8 @@ export function indexConfigOf(features: PipelineFeatures): IndexConfig {
  * hash stamped before chunk preamble modes existed is unchanged; structural is a new value.
  */
 function preambleIdentity(chunking: IndexConfig["chunking"]): boolean | "structural" {
-  return chunking.chunkPreamble === "structural" ? "structural" : chunking.contextualChunkPreambles;
+  const mode = resolveChunkPreamble(chunking);
+  return mode === "structural" ? mode : mode === "contextual";
 }
 
 /** Stable identity of an index config, stored per document as `documents.index_config_hash`. */

@@ -25,10 +25,13 @@ The settings that define a project's search index are locked once the project ha
 | `embedding` | Profile, model, dimensions, normalization, task, late chunking and its window |
 | `chunkOverlap` | Overlapping chunks |
 | `contextualChunkPreambles` | Contextual chunk preambles |
-| `chunkPreamble` | Text before each embedded chunk: `contextual` (Document, a model-written Context line, Section, Pages), `structural` (Document, Section, Pages; no model call; the default for new projects) or `none` |
+| `chunkPreamble` | Text before each embedded chunk: `contextual` (default, with Document, a model-written Context line, Section and Pages), `structural` (Document, Section and Pages without a model call) or `none` |
 | `vectorBackends` | Where vectors are stored |
 
 They are exactly the inputs of the index identity (`INDEX_IDENTITY_SETTINGS` in `@docslurp/shared` and `@docslurp/sdk`). Vectors built under one value are not comparable with queries or chunks built under another, so changing one means re-indexing every document, and that costs credits.
+
+Enable `structural` after all workers that embed for the project support the mode. Older workers read its legacy boolean as off and would embed bare chunks.
+When an input supplies both preamble fields, `chunkPreamble` takes precedence.
 
 - **What locks:** a change locks only when it changes the index identity (`indexConfigHash`). A reordered `vectorBackends` list, an explicit default or an option the vectors don't depend on (`embedding.task`) changes nothing, and it never re-indexes.
 - **Documents that count:** completed documents, archived ones (they keep their vectors and can be restored), documents still queued or processing, and upload runs still queued, blocked or processing. Runs embed with the pipeline they were created with.
