@@ -93,11 +93,23 @@ export function parseStructuredFields(
   return Object.fromEntries(
     Object.entries(source).map(([key, rawField]) => {
       if (isRecord(rawField) && "value" in rawField) {
-        return [key, rawField as RawStructuredField];
+        const field = rawField as RawStructuredField;
+        return [key, "evidence" in rawField ? { ...field, evidence: normalizeEvidence(rawField.evidence) } : field];
       }
       return [key, { value: rawField }];
     }),
   );
+}
+
+/** Normalize plain string snippets so downstream evidence mapping can read their text. */
+function normalizeEvidence(evidence: unknown): Array<{ text: string }> | undefined {
+  if (!Array.isArray(evidence)) return undefined;
+  return evidence.flatMap((item) => {
+    if (typeof item === "string" && item.trim()) return [{ text: item }];
+    if (!isRecord(item)) return [];
+    const text = typeof item.text === "number" && item.text ? String(item.text) : item.text;
+    return typeof text === "string" && text.trim() ? [{ ...item, text }] : [];
+  });
 }
 
 function parseLabelValueEntries(entries: unknown[]): Record<string, RawStructuredField> {
@@ -109,9 +121,7 @@ function parseLabelValueEntries(entries: unknown[]): Record<string, RawStructure
     return [[label, {
       value: entry.value ?? entry.text ?? null,
       confidence: typeof entry.confidence === "number" ? entry.confidence : undefined,
-      evidence: Array.isArray(entry.evidence)
-        ? entry.evidence as Array<{ text: string }>
-        : undefined,
+      evidence: normalizeEvidence(entry.evidence),
     }]];
   }));
 }

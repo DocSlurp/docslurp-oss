@@ -21,13 +21,13 @@ afterEach(() => {
 
 const cfg = { openRouterApiKey: "or-key", openAiApiKey: "", openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03 } as Config;
 
-async function run(config: Config = cfg) {
+async function run(config: Config = cfg, singleAttempt = false) {
   const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   return inAllowingRun(() => executeVisionRuntime({
     imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/google/gemini-3.1-flash-lite" }), gate: null,
-    cfg: config, runner: new CommandRunner(), privacyMode: "standard",
+    cfg: config, runner: new CommandRunner(), privacyMode: "standard", singleAttempt,
   }));
 }
 
@@ -104,6 +104,38 @@ describe("degeneration detector", () => {
 });
 
 describe("guarded hosted vision request", () => {
+  it("keeps a single-attempt chart series with repeated values", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const text = JSON.stringify({ values: Array(2_000).fill(0) });
+    const { fn } = stubFetch([Response.json({
+      choices: [{ message: { content: text }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1_000, completion_tokens: 2_000, cost: 0.002 },
+    })]);
+    expect((await run(cfg, true)).text).toBe(text);
+    expect(fn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["# Page\n" + "xy".repeat(2000), "# Page\n" + " ".repeat(1800), "Header" + "xy".repeat(750)])(
+    "rejects degenerate JSON output and preserves both attempt charges", async (text) => {
+      vi.stubEnv("VISION_STREAMING", "false");
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const json = (content: string, provider: string, cost: number) => new Response(JSON.stringify({
+        id: `gen-${provider}`, provider, choices: [{ message: { content }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1000, completion_tokens: 500, cost },
+      }), { headers: { "content-type": "application/json" } });
+      const { bodies } = stubFetch([json(text, "ProvA", .002), json("# Clean page", "ProvB", .001)]);
+      const result = await run();
+      expect(result.text).toBe("# Clean page");
+      expect(result.attempts).toBe(2);
+      expect(result.degenerate).toBeDefined();
+      expect(result.costCents).toBeCloseTo(.3);
+      expect(result.inputTokens).toBe(2000);
+      expect(result.outputTokens).toBe(1000);
+      expect(bodies[1]!.provider.ignore).toContain("ProvA");
+    },
+  );
+
   it("streams a normal response and takes provider usage and cost", async () => {
     const logs = vi.spyOn(console, "log").mockImplementation(() => {});
     const { bodies } = stubFetch([okStream()]);
