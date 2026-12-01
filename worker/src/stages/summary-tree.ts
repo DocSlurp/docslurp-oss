@@ -277,7 +277,8 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
 
   const recordUsage = (usage: SummaryCallUsage, detail: SummaryTreeUsageDetail) => {
     const { nodeHash, ...attemptMetadata } = detail;
-    // An ingest run bills the node's range once, even if a retry changes its summary.
+    // Each returned call has its own position within the node's build. Replaying that
+    // position in an ingest run retains the charge, even if the summary changes.
     // A backfill job can rebuild the same range under new project settings.
     const callKey = [args.backfillJobId ? nodeHash : detail.nodeId, detail.groupAttempt, detail.attempt] as const;
     // The billable unit of this call: one per summary model call that returned, kept or not, at the deployment's price

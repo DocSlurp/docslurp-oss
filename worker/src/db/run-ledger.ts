@@ -620,12 +620,24 @@ export class PostgresRunLedger implements CheckpointStore {
         const stale = run.execution_generation !== (state.executionGeneration ?? null);
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
         const cost = usage.cost(await Promise.all(usage.statements));
+        // An obsolete execution settles its usage without modifying the replacement's spend controls.
         const lease = leases && !stale && cost > 0 ? await consumeRunCreditLease(client, state.run, cost) : undefined;
-        return { stale, lease, spent: Number(run.spent_cents) + cost };
+        let spendCheckDue = false;
+        if (!leases && !stale && cost > 0) {
+          const counter = spendCounterSql(client, state.run.id, client`0`, cost);
+          const [row] = await client<{ due: boolean }[]>`
+            update project_runs set ${counter.assignments}
+            from ${counter.from} where project_runs.id = spend_prev.id
+            returning ${counter.checkDue} as due
+          `;
+          spendCheckDue = row?.due === true;
+        }
+        return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost };
       }));
       batch.commit();
       if (result.stale) throw new StaleExecutionError();
       state.run.spentCents = result.spent;
+      if (result.spendCheckDue) await enforceRunSpend(this.sql, state.run, "checkpoint-interval");
       if (result.lease !== undefined) await this.creditLeases.afterConsume(state.run, result.lease, "checkpoint-interval");
     });
   }

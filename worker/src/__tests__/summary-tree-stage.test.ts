@@ -511,6 +511,8 @@ describe("billing: a deployment that charges for the tree", () => {
       if (!checked && key.includes("/parts/")) {
         const [debit] = await sql`select credits::float8 as credits from credit_debits_pending where run_id = 'run-1'`;
         expect(debit?.credits).toBe(UNIT);
+        const [counter] = await sql`select spend_unchecked_credits::float8 as credits from project_runs where id = 'run-1'`;
+        expect(counter?.credits).toBe(UNIT);
         checked = true;
       }
       await put(key, bytes);
