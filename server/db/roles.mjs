@@ -413,7 +413,8 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
  * does nothing when none of them exist.
  */
 export async function reconcileRoleGrants(client, { roles = DEFAULT_DB_ROLES, log = console.log } = {}) {
-  const wanted = [roles.app, roles.worker, roles.backup];
+  const releaseRole = "docslurp_release_deploy";
+  const wanted = [roles.app, roles.worker, roles.backup, releaseRole];
   const { rows: roleRows } = await client.query("select rolname from pg_roles where rolname = any($1::text[])", [wanted]);
   const present = roleRows.map((row) => row.rolname);
   if (present.length === 0) return [];
@@ -460,6 +461,19 @@ export async function reconcileRoleGrants(client, { roles = DEFAULT_DB_ROLES, lo
   for (const { signature } of definerRows) {
     statements.push(`revoke all on function ${signature} from public`);
     for (const role of present) statements.push(`revoke all on function ${signature} from ${quoteIdent(role)}`);
+  }
+  if (present.includes(releaseRole)) {
+    const { rows: [{ installed }] } = await client.query(
+      "select to_regprocedure('docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb)') is not null as installed",
+    );
+    if (installed) {
+      statements.push(
+        `grant usage on schema docslurp_deploy to ${releaseRole}`,
+        `grant select on docslurp_deploy.release_lock to ${releaseRole}`,
+        `grant select (holder, source, candidate_sha, candidate_images, previous_images, previous_parser_env, phase, lease_until, started_at, finished_at, outcome, cleared_by, cleared_reason) on docslurp_deploy.release_ledger to ${releaseRole}`,
+        `grant execute on function docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb), docslurp_deploy.finish_release(text,text,text), docslurp_deploy.clear_stale_release(text,text,text) to ${releaseRole}`,
+      );
+    }
   }
   await client.query("begin");
   try {

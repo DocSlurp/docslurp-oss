@@ -1,0 +1,69 @@
+import { readFile } from "node:fs/promises";
+import { PGlite } from "@electric-sql/pglite";
+import postgres from "postgres";
+import { expect, it } from "vitest";
+import { serveOnRandomPort } from "../test/migrated-postgres.js";
+
+it("enforces release ownership, preserves history, and reconciles grants for a late-provisioned deploy role", async () => {
+  const db = new PGlite();
+  const { server, port } = await serveOnRandomPort(db);
+  const sql = postgres(`postgres://postgres@127.0.0.1:${port}/postgres`, { max: 1, prepare: false, onnotice: () => {} });
+  const migration = await readFile(new URL("../../../server/db/migrations/20261201T0220_release_ledger.sql", import.meta.url), "utf8");
+  const rolesUrl = new URL("../../../server/db/roles.mjs", import.meta.url).href;
+  const { reconcileRoleGrants } = await import(/* @vite-ignore */ rolesUrl);
+  const client = { query: async (statement: string, params: postgres.ParameterOrJSON<never>[] = []) => ({ rows: await sql.unsafe(statement, params) }) };
+  try {
+    await sql.unsafe(migration);
+    await sql.unsafe("create role docslurp_release_deploy nologin; create role docslurp_app nologin; create role docslurp_worker nologin; create role unprivileged nologin");
+    for (const role of ["docslurp_app", "docslurp_worker", "unprivileged"]) {
+      await sql.unsafe(`set role ${role}`);
+      await expect(sql`select holder from docslurp_deploy.release_lock`).rejects.toThrow(/permission denied/);
+      await sql.unsafe("reset role");
+    }
+    await reconcileRoleGrants(client, { log: () => {} });
+    await sql.unsafe(migration);
+    await reconcileRoleGrants(client, { log: () => {} });
+
+    const proof = "a".repeat(64);
+    const anotherProof = "b".repeat(64);
+    const claim = async (holder: string, secret = proof) => (await sql`
+      select docslurp_deploy.acquire_release(${holder}, ${secret}, 'local', ${"c".repeat(40)}, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb) as ok
+    `)[0]?.ok;
+    const finish = async (holder: string, secret: string, result = "success") => (await sql`
+      select docslurp_deploy.finish_release(${holder}, ${secret}, ${result}) as ok
+    `)[0]?.ok;
+    const clear = async (holder: string) => (await sql`
+      select docslurp_deploy.clear_stale_release(${holder}, 'operator', 'runner stopped') as ok
+    `)[0]?.ok;
+
+    await sql.unsafe("set role docslurp_release_deploy");
+    expect(await claim("first-release")).toBe(true);
+    expect(await claim("first-release")).toBe(true);
+    expect(await claim("next-release")).toBe(false);
+    expect(await finish("first-release", anotherProof)).toBe(false);
+    expect(await clear("first-release")).toBe(false);
+    await expect(sql`select owner_proof from docslurp_deploy.release_ledger`).rejects.toThrow(/permission denied/);
+    await expect(sql`update docslurp_deploy.release_lock set holder = null`).rejects.toThrow(/permission denied/);
+    await expect(sql`update docslurp_deploy.release_ledger set outcome = 'success'`).rejects.toThrow(/permission denied/);
+    await expect(sql`truncate docslurp_deploy.release_ledger`).rejects.toThrow(/permission denied/);
+    await sql.unsafe("reset role");
+    await sql`update docslurp_deploy.release_ledger set lease_until = now() - interval '1 day' where holder = 'first-release'`;
+    await sql.unsafe("set role docslurp_release_deploy");
+    expect(await claim("next-release")).toBe(false);
+    expect(await clear("not-the-holder")).toBe(false);
+    expect(await clear("first-release")).toBe(true);
+    expect(await claim("next-release")).toBe(true);
+    expect(await finish("next-release", proof)).toBe(true);
+    expect(await finish("next-release", proof)).toBe(true);
+    expect(await finish("next-release", proof, "failure")).toBe(false);
+    expect(await claim("first-release")).toBe(false);
+    expect(await sql`select holder, outcome, cleared_by from docslurp_deploy.release_ledger order by holder`).toEqual([
+      { holder: "first-release", outcome: "cleared", cleared_by: "operator" },
+      { holder: "next-release", outcome: "success", cleared_by: null },
+    ]);
+  } finally {
+    await sql.end();
+    await server.stop();
+    await db.close();
+  }
+}, 30_000);
