@@ -259,8 +259,14 @@ export function runUsageEventStatements(args: {
   });
   return {
     statements,
-    observe: (pool, results) => observeDuplicateBilling(pool, scope,
-      batches.flatMap((batch, index) => skippedCharges(batch, results[index] as { id: string }[]))),
+    observe: (pool, results) => {
+      function* skipped() {
+        for (const [index, batch] of batches.entries()) {
+          yield* skippedCharges(batch, results[index] as { id: string }[]);
+        }
+      }
+      return observeDuplicateBilling(pool, scope, skipped());
+    },
     cost: (results) => results.reduce((sum: number, rows) => sum + rows.reduce((inner: number, row) => inner + Number((row as { cost_cents?: unknown }).cost_cents ?? 0), 0), 0),
   };
 }

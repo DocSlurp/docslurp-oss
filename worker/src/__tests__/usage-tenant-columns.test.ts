@@ -2,6 +2,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { chargeComparison, observeDuplicateBilling } from "../db/duplicate-billing-observation.js";
 import { BILLABLE_UNIT_METRICS, unitChargeMetadata } from "@docslurp/shared";
 import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 
@@ -202,6 +203,40 @@ describe("worker usage writers", () => {
     expect(Number(after?.spent_cents) - Number(before?.spent_cents)).toBe(2);
     const debits = await sql`select credits from credit_debits_pending where run_id = 'run-a'`;
     expect(debits.map(({ credits }) => Number(credits))).toEqual([2]);
+  });
+
+  it("reports comparison errors and dropped comparisons without exporting receipt data", async () => {
+    const telemetry = vi.mocked(recordPipelineTelemetry);
+    telemetry.mockClear();
+    const charge = chargeComparison(workerUsageId("run", "doc", "node", 1, 1), {
+      provider: "docslurp", model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      unit: "call", amount: 1, costCents: 2,
+      metadata: unitChargeMetadata({ documentId: "doc", summaryTreeJobId: "job" }),
+    }, null);
+    if (!charge) throw new Error("Expected a synthetic billable receipt");
+
+    const failed = { begin: vi.fn(async () => { throw new Error("withheld database exception"); }) } as unknown as typeof sql;
+    const scope = { orgId: "org-1", projectId: "ws-a" };
+    await observeDuplicateBilling(failed, scope, [charge]);
+    expect(failed.begin).toHaveBeenCalledTimes(1);
+    await observeDuplicateBilling(failed, scope, Array.from({ length: 1_001 }, () => charge));
+    expect(failed.begin).toHaveBeenCalledTimes(1);
+    let resolveRead!: (rows: { count: number }[]) => void;
+    const startedRead = new Promise<{ count: number }[]>((resolve) => { resolveRead = resolve; });
+    const blocked = { begin: vi.fn(() => startedRead) } as unknown as typeof sql;
+    const active = observeDuplicateBilling(blocked, scope, [charge]);
+    try {
+      await observeDuplicateBilling(blocked, scope, [charge]);
+      expect(blocked.begin).toHaveBeenCalledTimes(1);
+    } finally {
+      resolveRead([{ count: 0 }]);
+      await active;
+    }
+    expect(telemetry.mock.calls).toEqual([
+      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
+      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
+      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
+    ]);
   });
 
   it("leaves no usage receipts when the associated debit fails", async () => {
