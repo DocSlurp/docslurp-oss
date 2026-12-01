@@ -26,7 +26,8 @@ const meter = metrics.getMeter("docslurp.temporal-payload");
 const storageLatency = meter.createHistogram("temporal.payload.storage.duration", { unit: "ms" });
 const inlineFallbacks = meter.createCounter("temporal.payload.storage.inline_fallback");
 const STORAGE_SLOTS = 8;
-const CLAIM_QUEUE_TIMEOUT_MS = 5_000;
+const CLAIM_QUEUE_TIMEOUT_MS = 1_000;
+const CLAIM_WRITE_BACKOFF_MS = 10_000;
 const MAX_CLAIM_BYTES = 512;
 const entityId = "[a-zA-Z0-9_-]{1,128}";
 const scopePattern = new RegExp(`^(?:org|run|document)/${entityId}$|^system$`);
@@ -209,6 +210,7 @@ export function createTemporalDataConverter(
   // Bound storage operation concurrency across all queues on this process's converter.
   // Do not let a large claim backlog hold an unbounded number of workflow slots.
   let activeOperations = 0;
+  let claimsBlockedUntil = 0;
   const waiters = new Set<() => void>();
   async function withStorageSlot<T>(operation: "put" | "get", run: () => Promise<T>): Promise<T> {
     const started = performance.now();
@@ -246,6 +248,12 @@ export function createTemporalDataConverter(
     }
   }
 
+  function inlineAfterWriteFailure(bytes: Uint8Array, key: EncryptionKey, owner: ReturnType<typeof claimContext>, reason: string): Payload {
+    if (bytes.length > INLINE_FALLBACK_MAX) throw new Error("Temporal payload storage write failed");
+    inlineFallbacks.add(1, { reason });
+    return encodeInline(bytes, key, owner);
+  }
+
   async function encodeClaim(claims: ClaimOptions, bytes: Uint8Array, key: EncryptionKey, context?: SerializationContext): Promise<Payload> {
     const owner = claimContext(context);
     let scope: string | undefined;
@@ -259,6 +267,7 @@ export function createTemporalDataConverter(
     if (!owner || scope === undefined) return encodeInline(bytes, key, owner);
     if (!scopePattern.test(scope)) throw new Error("Invalid Temporal payload storage scope");
     if (bytes.length > MAX_OBJECT_BYTES - NONCE_BYTES - TAG_BYTES) throw new Error("Temporal payload exceeds claim size limit");
+    if (performance.now() < claimsBlockedUntil) return inlineAfterWriteFailure(bytes, key, owner, "backoff");
     const token = randomBytes(16).toString("hex");
     const objectKey = storageKey(scope, token);
     const id = key.idBytes.toString();
@@ -270,11 +279,8 @@ export function createTemporalDataConverter(
     } catch {
       // Retain the encrypted inline path for payloads safely below Temporal's
       // per-payload limit. Large inputs fail without writing an invalid claim.
-      if (bytes.length <= INLINE_FALLBACK_MAX) {
-        inlineFallbacks.add(1);
-        return encodeInline(bytes, key, owner);
-      }
-      throw new Error("Temporal payload storage write failed");
+      claimsBlockedUntil = performance.now() + CLAIM_WRITE_BACKOFF_MS;
+      return inlineAfterWriteFailure(bytes, key, owner, "storage_unavailable");
     }
     return wrap(key, claimEncodingBytes, pointer);
   }

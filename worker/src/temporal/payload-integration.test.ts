@@ -79,7 +79,8 @@ it.skipIf(process.env.RUN_TEMPORAL_PAYLOAD_INTEGRATION !== "1")("continues and r
       const raw = failed?.workflowExecutionFailedEventAttributes?.failure;
       expect(raw?.message).toBe("Encoded failure");
       expect(raw?.stackTrace ?? "").toBe("");
-      expect(raw?.encodedAttributes?.metadata?.encoding).toBeTruthy();
+      expect(Buffer.from(raw?.encodedAttributes?.metadata?.encoding ?? []).toString())
+        .toBe("binary/docslurp-aes256gcm-workflow-v1");
       expect(objects.size).toBeGreaterThan(4);
 
       const child = await client(next).workflow.start("childRoundTrip", {

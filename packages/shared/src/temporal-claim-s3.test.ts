@@ -8,6 +8,7 @@ vi.mock("@aws-sdk/client-s3", () => ({
   S3Client: class { send = send; },
   PutObjectCommand: class { constructor(readonly input: unknown) {} },
   GetObjectCommand: class { constructor(readonly input: unknown) {} },
+  DeleteObjectCommand: class { constructor(readonly input: unknown) {} },
 }));
 
 it("uses the dedicated bucket and bounds object reads by authenticated size", async () => {
@@ -29,4 +30,22 @@ it("uses the dedicated bucket and bounds object reads by authenticated size", as
   await expect(store.get(path, 3)).rejects.toThrow("length mismatch");
   send.mockResolvedValueOnce({ ContentLength: 3, Body: Readable.from([Buffer.alloc(4)]) });
   await expect(store.get(path, 3)).rejects.toThrow("length mismatch");
+});
+
+
+it("probes put, get and delete with one synthetic object in the dedicated bucket", async () => {
+  send.mockClear();
+  let object: Buffer;
+  send.mockImplementationOnce(async command => {
+    object = command.input.Body;
+    return {};
+  }).mockImplementationOnce(async () => ({
+    ContentLength: object.length, Body: Readable.from([object]),
+  })).mockResolvedValueOnce({});
+  const store = createTemporalClaimStore(resolveObjectStorageConfig({}), { TEMPORAL_PAYLOAD_BUCKET: "synthetic-claims" })!;
+  await expect(store.probe()).resolves.toBeUndefined();
+  const keys = send.mock.calls.map(([command]) => command.input.Key);
+  expect(keys).toHaveLength(3);
+  expect(new Set(keys).size).toBe(1);
+  expect(keys[0]).toMatch(/^temporal-payloads\/v1\/system\/probe-/);
 });

@@ -124,6 +124,21 @@ describe("Temporal payload codec", () => {
     expect(peak).toBe(8);
   });
 
+  it("stops retrying claim writes during an outage and never falls back above the inline limit", async () => {
+    const put = vi.fn(async () => { throw new Error("synthetic storage outage"); });
+    const codec = createTemporalDataConverter({
+      ...nextKey, TEMPORAL_PAYLOAD_CLAIM_CHECK: "on", TEMPORAL_PAYLOAD_THRESHOLD_BYTES: "4096",
+    }, { scope: () => "system", store: { put, get: vi.fn() } }).payloadCodecs![0];
+    const value = defaultPayloadConverter.toPayload("payload".repeat(800));
+    const repeated = [value, value, value];
+    const encoded = await codec.encode(repeated, owner);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect((await codec.decode(encoded, owner)).map(asBytes)).toEqual(repeated.map(asBytes));
+    await expect(codec.encode([defaultPayloadConverter.toPayload(Buffer.alloc(2 * 1024 * 1024))], owner))
+      .rejects.toThrow("storage write failed");
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+
   it("uses tenant identifiers only from recognized workflow identities", async () => {
     const run = "3ea68941-0ac7-433b-b8a1-4577d0d9e557";
     expect(temporalPipelineClaimScope(`run-${run}`)).toBe(`run/${run}`);
