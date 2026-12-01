@@ -92,7 +92,6 @@ export const SUMMARY_TREE_DEFAULT_STAGE_BUDGET_MS = 20 * 60_000;
 /** Documents built at once inside one stage activity. */
 const SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY = 4;
 /** The stage flushes its usage to the run at most this often; the run's stage checkpoint flushes the rest. */
-const USAGE_FLUSH_INTERVAL_MS = 2_000;
 /** A tree artifact object larger than this is not read (a pack holds a few kilobytes per node). */
 const ARTIFACT_MAX_BYTES = 64 * 1024 * 1024;
 /** Requests the fleet limiter retries inline on a throttled or unavailable provider before the group fails. */
@@ -194,8 +193,6 @@ export interface SummaryTreeDocumentRun {
   scope: { orgId: string; projectId: string };
   /** The run the summary rows are stamped with: the run that indexed the document's current chunks. */
   runId: string;
-  /** Stable across activity attempts. A user-initiated retry has its own generation. */
-  executionGeneration?: string | null;
   /** A backfill is billed under its own job even though it uses the document's ingest run. */
   backfillJobId?: string;
   /** `<run root>` of that run (`runArtifactRoot` / `documentArtifactRoot`); the text artifact goes under it. */
@@ -267,7 +264,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
   });
   const labels = model ? textUsageLabels(model) : { provider: "openrouter", model: "" };
   const usageMetadata = { orgId: scope.orgId, projectId: scope.projectId, runId: args.runId, documentId: document.id, operation: SUMMARY_TREE_TEXT_OPERATION };
-  const receiptScope = [scope.orgId, scope.projectId, args.runId, args.executionGeneration ?? null, args.backfillJobId ?? null, document.id] as const;
+  const receiptScope = [scope.orgId, scope.projectId, args.runId, args.backfillJobId ?? null, document.id] as const;
 
   /** The last price a call of this build was admitted under (`spendRefusal` reads the price before every window). */
   let admittedCredits: number | null = null;
@@ -516,15 +513,16 @@ export class SummaryTreeStage implements Stage {
       else if (row.control_state === "pause_requested" || row.control_state === "paused") runStop ??= "run-paused";
       return runStop;
     };
-    let lastFlushAt = Date.now();
     let flushing: Promise<void> | null = null;
     const flush = async () => {
-      if (!state.store || Date.now() - lastFlushAt < USAGE_FLUSH_INTERVAL_MS || state.usageLedger.pendingCount === 0) return;
-      lastFlushAt = Date.now();
+      const store = state.store;
+      if (!store) return;
       const previous = flushing;
       const next = (async () => {
         await previous?.catch(() => undefined);
-        await state.store!.updateProgress(state);
+        // Model output is reusable as soon as its artifact is written.
+        // Wait for its debit to commit before letting the build write it.
+        if (state.usageLedger.pendingCount > 0) await store.updateProgress(state);
       })();
       flushing = next;
       await next;
@@ -563,8 +561,6 @@ export class SummaryTreeStage implements Stage {
             pipeline,
             scope: { orgId, projectId },
             runId: state.run.id,
-            // Late usage still belongs to the activity that performed it, even if the run row advanced.
-            executionGeneration: state.executionGeneration,
             runRoot: runArtifactRoot(state.run, document.userId),
             document: {
               id: document.id,

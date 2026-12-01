@@ -25,6 +25,7 @@ import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
+import { Store } from "../db/store.js";
 import { orgSpendRefusal, setSpendCheckConfig } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { artifactExportPath } from "../exports/build-document-export.js";
@@ -418,8 +419,6 @@ describe("billing: a deployment that charges for the tree", () => {
     const storage = new MemoryStorage();
     const { requests, overrides } = fakes();
     const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
-    state.executionGeneration = "activity-generation";
-    state.run.executionGeneration = "newer-run-generation";
     await stageOf(storage, overrides(ON)).run(state);
     expect(state.documentStage("long", SUMMARY_TREE_STAGE)?.stats).toMatchObject({ summaryTreeStatus: "ready", modelCalls: 36 });
     expect(requests).toHaveLength(36);
@@ -431,7 +430,7 @@ describe("billing: a deployment that charges for the tree", () => {
       expect(charge).toMatchObject({ provider: UNIT_CHARGE_PROVIDER, unit: "summary-call", amount: 1, costCents: UNIT });
       expect(charge.metadata).toMatchObject({ unitCharge: true, billable: true, feature: "summaryTree", orgId: "o1", projectId: "w", runId: "run-1", documentId: "long" });
       expect(charge.id).toBe(workerUsageId(
-        "o1", "w", "run-1", "activity-generation", null, "long", BILLABLE_UNIT_METRICS.summaryTree,
+        "o1", "w", "run-1", null, "long", BILLABLE_UNIT_METRICS.summaryTree,
         String(charge.metadata?.nodeId), 1, 1,
       ));
     }
@@ -455,7 +454,7 @@ describe("billing: a deployment that charges for the tree", () => {
     expect(debit!.credits).toBeCloseTo(36 * UNIT, 9);
   }, 60_000);
 
-  it("dedupes a call across workers after a debit commits before its result, and bills a new generation", async () => {
+  it("dedupes a committed charge after worker loss, including when the run rotates its generation", async () => {
     charging();
     const storage = new MemoryStorage();
     await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
@@ -465,7 +464,7 @@ describe("billing: a deployment that charges for the tree", () => {
       await sql`update project_runs set execution_generation = ${executionGeneration} where id = 'run-1'`;
       return await new Promise<{ nodeId: string; inserted: number }>((resolve, reject) => {
         const child = fork(new URL("fixtures/summary-tree-checkpoint-process.ts", import.meta.url),
-          [databaseUrl, executionGeneration, artifactFile, String(UNIT)], {
+          [databaseUrl, artifactFile, String(UNIT)], {
             execArgv: ["--import", "tsx"],
             env: { PATH: process.env.PATH, NODE_ENV: "test", TMPDIR: spoolRoot },
             stdio: ["ignore", "ignore", "pipe", "ipc"],
@@ -491,10 +490,37 @@ describe("billing: a deployment that charges for the tree", () => {
     expect(first).toEqual({ nodeId: expect.any(String), inserted: 2 });
     // The reissued provider call incurs its own cost, but the customer charge is already present.
     expect(await runOnWorker("first")).toEqual({ ...first, inserted: 1 });
-    expect(await runOnWorker("retry")).toEqual(first);
-    expect(await sql`select count(*)::int as n from usage_events where metric = ${BILLABLE_UNIT_METRICS.summaryTree}`).toEqual([{ n: 2 }]);
+    expect(await runOnWorker("retry")).toEqual({ ...first, inserted: 1 });
+    expect(await sql`select count(*)::int as n from usage_events where metric = ${BILLABLE_UNIT_METRICS.summaryTree}`).toEqual([{ n: 1 }]);
     expect(await sql`select count(*)::int as n from usage_events where metric = ${SUMMARY_TREE_USAGE_METRIC}`).toEqual([{ n: 3 }]);
-    expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: 2 * UNIT }]);
+    expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: UNIT }]);
+  }, 60_000);
+
+  it("commits the debit before the stage publishes a reusable summary", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const put = storage.putBytes.bind(storage);
+    let checked = false;
+    vi.spyOn(storage, "putBytes").mockImplementation(async (key, bytes) => {
+      if (!checked && key.includes("/parts/")) {
+        const [debit] = await sql`select credits::float8 as credits from credit_debits_pending where run_id = 'run-1'`;
+        expect(debit?.credits).toBe(UNIT);
+        checked = true;
+      }
+      await put(key, bytes);
+    });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await stageOf(storage, { ...overrides(ON), concurrency: 1 }).run(state);
+      expect(checked).toBe(true);
+    } finally {
+      clock.mockRestore();
+      await store.close();
+    }
   }, 60_000);
 
   it("refuses an unidentified billable receipt before buffering or writing it in service deployments", async () => {

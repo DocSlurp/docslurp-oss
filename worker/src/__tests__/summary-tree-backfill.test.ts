@@ -443,6 +443,34 @@ describe("billing: a deployment that charges for the tree", () => {
     await sql`delete from credit_ledger`;
   });
 
+  it("keeps one debit per backfill call when the same job redoes work", async () => {
+    charging();
+    const f = fakes();
+    await seedDocument(f.storage, "w", "a-big", BIG_LEAVES);
+    const jobId = await queueJob("w");
+    await sql`update organizations set credit_balance_cents = 1000 where id = 'o1'`;
+    const loseResults = async () => {
+      await sql`delete from document_summary_trees where document_id = 'a-big'`;
+      const { keys } = await f.storage.listKeys({ prefix: "u1/run-w/summary-tree/" });
+      await f.storage.deleteKeys(keys);
+    };
+    await f.run();
+    expect(await unitCharges()).toHaveLength(BIG_NODES);
+    await loseResults();
+    await sql`update summary_tree_jobs set status = 'queued', cursor = null, finished_at = null where id = ${jobId}`;
+    await f.run({ workerId: "worker-b" });
+    expect(await unitCharges()).toHaveLength(BIG_NODES);
+    expect(await modelUsage()).toHaveLength(2 * BIG_NODES);
+    expect(Number((await jobOf(jobId)).cost_cents)).toBeCloseTo(BIG_NODES * UNIT, 4);
+    expect(await pendingDebits("o1")).toMatchObject({ n: BIG_NODES });
+
+    await loseResults();
+    const nextJobId = await queueJob("w");
+    await f.run();
+    expect(await unitCharges()).toHaveLength(2 * BIG_NODES);
+    expect(Number((await jobOf(nextJobId)).cost_cents)).toBeCloseTo(BIG_NODES * UNIT, 4);
+  }, 30_000);
+
   it("bills one unit per model call to the job's organization and project, and debits it as the graph rebuild's charge is", async () => {
     charging();
     const f = fakes();

@@ -10,7 +10,7 @@ import { PipelineUsageEventLedger } from "../../pipeline/usage-ledger.js";
 import { runSummaryTreeForDocument, type SummaryTreeStorage } from "../../stages/summary-tree.js";
 
 // This process is killed by the parent after acknowledging a committed checkpoint.
-const [databaseUrl, executionGeneration, artifactFile, price] = process.argv.slice(2) as [string, string, string, string];
+const [databaseUrl, artifactFile, price] = process.argv.slice(2) as [string, string, string];
 const sql = postgres(databaseUrl, { max: 1, prepare: false });
 installTestPricing({ ...DISTINCT_TEST_PRICING, summaryTreeCallCredits: () => Number(price) });
 const run = { id: "run-1", orgId: "o1", projectId: "w", userId: "u1", stats: {} };
@@ -37,7 +37,7 @@ const storage: SummaryTreeStorage = {
 };
 let nodeId: string | undefined;
 await runSummaryTreeForDocument({
-  sql, storage, executionGeneration, runId: run.id, runRoot: "u1/run-1",
+  sql, storage, runId: run.id, runRoot: "u1/run-1",
   config: { costPer1kInputTokens: 0.001, costPer1kOutputTokens: 0.002 } as Config,
   pipeline: normalizePipelineFeatures({ summaryTree: { enabled: true } }),
   scope: { orgId: run.orgId, projectId: run.projectId },

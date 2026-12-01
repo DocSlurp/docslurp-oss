@@ -390,6 +390,9 @@ export function createStageExecution(deps: {
       preloaded: runtime.preloaded,
     });
     state.executionGeneration = input.executionGeneration;
+    if (stageName === "summary-tree" && (state.executionGeneration ?? null) !== (state.run.executionGeneration ?? null)) {
+      throw new StaleExecutionError();
+    }
     const shard = runtime.documentIds !== undefined;
     if (runtime.firstPassRun) state.firstPassRun = true;
     if (runtime.pipelineOverride) {
