@@ -76,6 +76,12 @@ describe("PII scanning", () => {
 });
 
 describe("PII allowlist", () => {
+  it("still allows an ordinary-sized credential recognized by the project allowlist", () => {
+    const content = "api_key='M4tQ7yU2pZ8sJ6vX'";
+    expect(scanForPii(content, ["generic-api-key"])).toHaveLength(1);
+    expect(scanForPii(content, ["generic-api-key"], { allowlistPatterns: ["api_key=.*"] })).toEqual([]);
+  });
+
   it("suppresses values that fully match an allowlist expression", () => {
     const content = "Support: help@example.com. Personal: jane.doe@private.test.";
     const matches = scanForPii(content, ["email"], { allowlistPatterns: [".*@example\\.com"] });

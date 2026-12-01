@@ -457,24 +457,41 @@ export function withholdTextSections(
 ): { text: string; withheldSectionCount: number } {
   if (matches.length === 0) return { text, withheldSectionCount: 0 };
   const sections = markdownSections(text);
-  const hit = new Set<number>();
+  // Mark just the ends of each overlapping interval, then render in one pass.
+  const changes = new Int32Array(sections.length + 1);
+  const firstAfter = (offset: number, boundary: "start" | "end"): number => {
+    let low = 0;
+    let high = sections.length;
+    while (low < high) {
+      const middle = low + Math.floor((high - low) / 2);
+      if (sections[middle]![boundary] <= offset) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
   for (const match of matches) {
     const last = match.charOffset + Math.max(1, match.length) - 1;
-    sections.forEach((section, index) => {
-      if (match.charOffset < section.end && last >= section.start) hit.add(index);
-    });
+    const start = firstAfter(match.charOffset, "end");
+    const end = firstAfter(last, "start");
+    if (start >= end) continue;
+    changes[start]!++;
+    changes[end]!--;
   }
-  if (hit.size === 0) {
+  let active = 0;
+  let withheldSectionCount = 0;
+  const out = sections.map((section, index) => {
+    active += changes[index]!;
+    const original = text.slice(section.start, section.end);
+    if (active === 0) return original;
+    withheldSectionCount++;
+    const trailing = original.slice(original.trimEnd().length);
+    return `${PII_WITHHELD_SECTION_TEXT}${trailing || "\n\n"}`;
+  });
+  if (withheldSectionCount === 0) {
     // A match outside the text it claims to be in cannot be placed: withhold everything.
     return { text: PII_WITHHELD_SECTION_TEXT, withheldSectionCount: Math.max(1, sections.length) };
   }
-  const out = sections.map((section, index) => {
-    if (!hit.has(index)) return text.slice(section.start, section.end);
-    const original = text.slice(section.start, section.end);
-    const trailing = /\s*$/.exec(original)?.[0] ?? "";
-    return `${PII_WITHHELD_SECTION_TEXT}${trailing || "\n\n"}`;
-  });
-  return { text: out.join(""), withheldSectionCount: hit.size };
+  return { text: out.join(""), withheldSectionCount };
 }
 
 /** A retrieval hit as the withholding filter sees it (search results, chat citations, page hits). */

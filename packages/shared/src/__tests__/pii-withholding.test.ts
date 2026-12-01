@@ -134,6 +134,20 @@ describe("sections (unpaged)", () => {
     const result = withholdTextSections("short", [{ charOffset: 500, length: 3 }]);
     expect(result.text).toBe(PII_WITHHELD_SECTION_TEXT);
   });
+
+  it("combines overlapping and out-of-order matches across uneven sections", () => {
+    const rows = Array.from({ length: 4_096 }, (_, i) => `# Section ${i}\n${"Notes ".repeat(i % 5 + 1)}\n\n`);
+    const text = rows.join("");
+    const sections = markdownSections(text);
+    const matches = sections.flatMap((section, index) => index % 4 === 1
+      ? [{ charOffset: section.start, length: sections[index + 1]!.end - section.start },
+        { charOffset: section.start + 1, length: 1 }]
+      : []).reverse();
+    const result = withholdTextSections(text, matches);
+    expect(result.withheldSectionCount).toBe(2_048);
+    expect(result.text).toBe(rows.map((row, i) => i % 4 === 1 || i % 4 === 2
+      ? `${PII_WITHHELD_SECTION_TEXT} \n\n` : row).join(""));
+  });
 });
 
 describe("filterPiiWithheldHits", () => {
