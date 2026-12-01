@@ -63,6 +63,11 @@ describe("plainHeadingText", () => {
     expect(plainHeadingText("<a id=\"x\"></a>Rate limits")).toBe("Rate limits");
     expect(plainHeadingText("snake_case_name and 2 * 3 * 4")).toBe("snake_case_name and 2 * 3 * 4");
   });
+
+  it("preserves unmatched marker pairs and unwraps adjacent emphasis", () => {
+    expect(plainHeadingText("** before ** and **after** __cost__ ~~draft~~")).toBe("** before ** and after cost draft");
+    expect(plainHeadingText("***Revenue*** and **first** **second**")).toBe("Revenue and first second");
+  });
 });
 
 describe("canonical heading paths for converted HTML pages", () => {

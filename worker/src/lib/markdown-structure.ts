@@ -87,17 +87,35 @@ export function plainHeadingText(text: string): string {
   out = out.replace(/<\/?[A-Za-z][^<>]*>/g, "");
   // Inline code and emphasis markers. Bold and strikethrough never cross their own closing delimiter (linear).
   out = out.replace(/`+([^`]*)`+/g, "$1");
-  out = out.replace(/\*\*(?=\S)((?:[^*]|\*(?!\*))+?)(?<=\S)\*\*/g, "$1");
-  out = out.replace(/__(?=\S)((?:[^_]|_(?!_))+?)(?<=\S)__/g, "$1");
+  out = stripDoubleMarkers(out, "**");
+  out = stripDoubleMarkers(out, "__");
   out = out.replace(/(^|[^\w*])\*(?=\S)([^*]+?)(?<=\S)\*(?!\w)/g, "$1$2");
   out = out.replace(/(^|[^\w_])_(?=\S)([^_]+?)(?<=\S)_(?!\w)/g, "$1$2");
-  out = out.replace(/~~(?=\S)((?:[^~]|~(?!~))+?)(?<=\S)~~/g, "$1");
+  out = stripDoubleMarkers(out, "~~");
   // Escaped Markdown punctuation.
   out = out.replace(/\\([\\`*_{}[\]()#+\-.!|<>~])/g, "$1");
   return out.replace(/\s+/g, " ").trim();
 }
 
 const isWhitespace = (char: string) => /\s/.test(char);
+
+/** Pair each opening double marker with the next pair, including when markers overlap. */
+function stripDoubleMarkers(text: string, marker: "**" | "__" | "~~"): string {
+  const parts: string[] = [];
+  let copied = 0;
+  let search = 0;
+  let close = -1;
+  for (let open = text.indexOf(marker); open >= 0; open = text.indexOf(marker, search)) {
+    const start = open + marker.length;
+    if (close < start) close = text.indexOf(marker, start);
+    if (close < 0) break;
+    search = open + 1;
+    if (start === close || isWhitespace(text[start]!) || isWhitespace(text[close - 1]!)) continue;
+    parts.push(text.slice(copied, open), text.slice(start, close));
+    copied = search = close + marker.length;
+  }
+  return parts.length ? parts.join("") + text.slice(copied) : text;
+}
 
 /** `## Title ##` → `## Title`: a trailing run of `#` after whitespace, removed with that whitespace (a linear scan). */
 function stripClosingAtxSequence(text: string): string {

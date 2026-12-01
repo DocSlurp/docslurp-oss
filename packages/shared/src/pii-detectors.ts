@@ -14,7 +14,7 @@
 import type { PiiPatternType } from "./pii.js";
 
 /** A candidate match: [start, end) in UTF-16 code units of the scanned string. */
-export type PiiSpan = { start: number; end: number };
+export type PiiSpan = { start: number; end: number; oversized?: true };
 export type PiiDetector = (content: string) => PiiSpan[];
 
 function* matchAll(content: string, pattern: RegExp): Generator<RegExpExecArray> {
@@ -189,10 +189,22 @@ const phones: PiiDetector = (content) => {
 
 const emails: PiiDetector = (content) => {
   const spans: PiiSpan[] = [];
-  for (const match of matchAll(content, /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}\b/g)) {
-    const [local] = match[0].split("@") as [string];
-    if (local.startsWith(".") || local.endsWith(".") || match[0].includes("..") || match[0].length > 254) continue;
-    spans.push({ start: match.index, end: match.index + match[0].length });
+  const domain = /[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}\b/y;
+  const localCharacter = /[A-Za-z0-9._%+-]/;
+  const word = /\w/;
+  let consumed = 0;
+  for (let at = content.indexOf("@"); at >= 0; at = content.indexOf("@", at + 1)) {
+    const limit = Math.max(consumed, at - 64);
+    let start = at;
+    while (start > limit && localCharacter.test(content[start - 1]!)) start--;
+    while (start < at && word.test(content[start - 1] ?? "") === word.test(content[start]!)) start++;
+    if (start === at) continue;
+    domain.lastIndex = at + 1;
+    if (!domain.test(content)) continue;
+    consumed = domain.lastIndex;
+    if (content[start] === "." || content[at - 1] === "." || consumed - start > 254 ||
+      content.slice(start, consumed).includes("..")) continue;
+    spans.push({ start, end: consumed });
   }
   return spans;
 };
@@ -284,6 +296,7 @@ function tableBodyHeaders(content: string): Map<number, string[]> {
 
 /** Match inline or column labels for candidates visited in increasing offset order. */
 function labelMatcher(content: string): (index: number, context: RegExp) => boolean {
+  const hasTablePipes = content.includes("|");
   let lineEnd = -1;
   let cursor = 0;
   let column = -1;
@@ -291,6 +304,7 @@ function labelMatcher(content: string): (index: number, context: RegExp) => bool
   const headerMatches = new Map<RegExp, Map<string, boolean>>();
   return (index, context) => {
     if (context.test(content.slice(Math.max(0, index - 40), index))) return true;
+    if (!hasTablePipes) return false;
     if (index > lineEnd) {
       let lineStart: number;
       do {
@@ -374,40 +388,85 @@ const ipAddresses: PiiDetector = (content) => {
 
 const PLACEHOLDER = /^(?:x+|\*+|\.+|0+|(\d)\1+|your[\w-]*|example[\w-]*|changeme|placeholder|replace[\w-]*|insert[\w-]*|<[^>]*>|\$\{[^}]*\}|\{\{[^}]*\}\})$/i;
 
+// Keep placeholder and entropy validation bounded. Preserve the full span of larger credentials.
+const SECRET_CHECK_LIMIT = 1024;
+const KEY_CONTINUATION = /[A-Za-z0-9_-]{1,1024}/y;
+
+/** Consume the entire value in bounded regex batches so redaction includes oversized tokens. */
+function secretEnd(content: string, offset: number, continuation: RegExp): number {
+  continuation.lastIndex = offset;
+  while (continuation.test(content)) {
+    offset = continuation.lastIndex;
+    if (offset === content.length) break;
+  }
+  return offset;
+}
+
 /** A value that is plainly not a live secret: a placeholder, or too uniform to be random. */
 function looksLikeRealSecret(value: string, minEntropy: number): boolean {
   const body = value.replace(/^(?:sk-(?:ant-|proj-|svcacct-|admin-)?|(?:sk|rk)_(?:live|test|prod)_|gh[pousr]_|github_pat_|xox[baprs]-|AIza)/, "");
   return !PLACEHOLDER.test(body) && shannonEntropy(body) >= minEntropy;
 }
 
-function prefixed(pattern: RegExp, minEntropy = 2.5): PiiDetector {
+function prefixed(pattern: RegExp, minEntropy = 2.5, continuation?: RegExp): PiiDetector {
   return (content) => {
     const spans: PiiSpan[] = [];
-    for (const match of matchAll(content, pattern)) {
-      if (looksLikeRealSecret(match[0], minEntropy)) spans.push({ start: match.index, end: match.index + match[0].length });
+    const regex = new RegExp(pattern.source, pattern.flags);
+    for (let match = regex.exec(content); match; match = regex.exec(content)) {
+      const prefixEnd = match.index + match[0].length;
+      const end = continuation ? secretEnd(content, prefixEnd, continuation) : prefixEnd;
+      regex.lastIndex = end;
+      if (end - match.index > SECRET_CHECK_LIMIT) spans.push({ start: match.index, end, oversized: true });
+      else if (looksLikeRealSecret(content.slice(match.index, end), minEntropy)) {
+        spans.push({ start: match.index, end });
+      }
     }
     return spans;
   };
 }
 
-const openAiKeys = prefixed(/(?<![\w-])sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}(?![\w-])/g);
-const anthropicKeys = prefixed(/(?<![\w-])sk-ant-[A-Za-z0-9_-]{20,}(?![\w-])/g);
+const openAiKeys = prefixed(/(?<![\w-])sk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20}/g, 2.5, KEY_CONTINUATION);
+const anthropicKeys = prefixed(/(?<![\w-])sk-ant-[A-Za-z0-9_-]{20}/g, 2.5, KEY_CONTINUATION);
 const githubTokens = prefixed(/(?<![\w-])(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})(?![\w-])/g);
 const stripeKeys = prefixed(/(?<![\w-])(?:sk|rk)_(?:live|test|prod)_[A-Za-z0-9]{10,99}(?![\w-])/g);
 const slackTokens = prefixed(/(?<![\w-])xox[baprs]-[A-Za-z0-9-]{10,250}(?![\w-])/g);
 const googleKeys = prefixed(/(?<![\w-])AIza[A-Za-z0-9_-]{35}(?![\w-])/g);
-const jwts = prefixed(/(?<![\w-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![\w-])/g);
+const jwts: PiiDetector = (content) => {
+  const spans: PiiSpan[] = [];
+  const header = /(?<![\w-])eyJ[A-Za-z0-9_-]{10}/g;
+  const payload = /\.eyJ[A-Za-z0-9_-]{10}/y;
+  const signature = /\.[A-Za-z0-9_-]{10}/y;
+  for (let match = header.exec(content); match; match = header.exec(content)) {
+    payload.lastIndex = secretEnd(content, header.lastIndex, KEY_CONTINUATION);
+    if (!payload.test(content)) continue;
+    signature.lastIndex = secretEnd(content, payload.lastIndex, KEY_CONTINUATION);
+    if (!signature.test(content)) continue;
+    const end = secretEnd(content, signature.lastIndex, KEY_CONTINUATION);
+    header.lastIndex = end;
+    if (end - match.index > SECRET_CHECK_LIMIT) spans.push({ start: match.index, end, oversized: true });
+    else if (looksLikeRealSecret(content.slice(match.index, end), 2.5)) spans.push({ start: match.index, end });
+  }
+  return spans;
+};
 
 // AKIA / ASIA / ... followed by 16 base32 characters (gitleaks aws-access-token).
 const awsAccessKeys = prefixed(/(?<![\w-])(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}(?![\w-])/g, 2.0);
 
-const GENERIC_SECRET = /\b(?:api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[=:]\s*['"]?([A-Za-z0-9\-_.+/=]{16,})['"]?/gi;
+const GENERIC_SECRET = /\b(?:api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[=:]\s*['"]?([A-Za-z0-9\-_.+/=]{16})/gi;
 
 const genericSecrets: PiiDetector = (content) => {
   const spans: PiiSpan[] = [];
-  for (const match of matchAll(content, GENERIC_SECRET)) {
-    const value = match[1] ?? "";
-    if (!PLACEHOLDER.test(value) && shannonEntropy(value) >= 3.0) spans.push({ start: match.index, end: match.index + match[0].length });
+  const continuation = /[A-Za-z0-9\-_.+/=]{1,1024}/y;
+  const assignments = new RegExp(GENERIC_SECRET.source, GENERIC_SECRET.flags);
+  for (let match = assignments.exec(content); match; match = assignments.exec(content)) {
+    const prefixEnd = match.index + match[0].length;
+    const start = prefixEnd - match[1]!.length;
+    const end = secretEnd(content, prefixEnd, continuation);
+    const consumed = end + (content[end] === "'" || content[end] === '"' ? 1 : 0);
+    assignments.lastIndex = consumed;
+    const value = end - start > SECRET_CHECK_LIMIT ? null : content.slice(start, end);
+    if (value === null) spans.push({ start: match.index, end: consumed, oversized: true });
+    else if (!PLACEHOLDER.test(value) && shannonEntropy(value) >= 3.0) spans.push({ start: match.index, end: consumed });
   }
   return spans;
 };

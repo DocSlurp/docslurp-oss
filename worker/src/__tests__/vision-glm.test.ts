@@ -84,6 +84,13 @@ describe("GLM 5.3 Flash vision profile", () => {
     ]) expect(insertMissingTableDelimiters(text)).toBe(text);
   });
 
+  it("keeps a wide aligned separator row", () => {
+    const text = `|${" Label |".repeat(4_096)}\n|${" :--: |".repeat(4_096)}\n|${" Value |".repeat(4_096)}`;
+    const started = performance.now();
+    expect(insertMissingTableDelimiters(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("applies the delimiter repair to GLM only", () => {
     const text = "| a | b |\n| c | d |";
     expect(postProcessVisionText(GLM, text)).toBe("| a | b |\n| --- | --- |\n| c | d |");
