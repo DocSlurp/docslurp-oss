@@ -1191,6 +1191,13 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         return true;
       }
 
+      /** namesKnown for a canary: an index that cannot be read is an error (canary-error), not a wrong answer (r5 L2). */
+      async function canaryNamesKnown(output: string): Promise<boolean> {
+        if (!scanner?.knownName) return false;
+        for (const name of clamOutputNames(output)) if (!(await scanner.knownName(name))) return false;
+        return true;
+      }
+
       /** When this session last recycled VMs for unknown detection names (capped). */
       const nameRecycles: number[] = [];
 
@@ -1233,8 +1240,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           const command: SandboxCommand = { ...template, args: template.args.map(swap), inputPaths: template.inputPaths.map(swap), readablePaths: template.readablePaths.map(swap), writablePaths: template.writablePaths.map(swap) };
           const result = await lane.execute(command, Date.now(), signal);
           const output = `${result.stdout}\n${result.stderr}`;
+          // No exit (its time limit) says the VM was slow, not that it answered wrongly: not a miss (council #602 r5 L3).
+          if (result.exitCode === null) throw new Error("scanner canary exceeded its time limit");
           if (result.exitCode !== 1) return `exit-${result.exitCode}`;
-          if (!clamOutputNamesValid(output) || !clamOutputNames(output).length || !(await namesKnown(output))) return "names";
+          if (!clamOutputNamesValid(output) || !clamOutputNames(output).length || !(await canaryNamesKnown(output))) return "names";
           return null;
         } finally {
           await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -2174,7 +2183,14 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 // A canary that could not run (abort, transport, host error) recycles the VM and keeps its own error; only a
                 // wrong answer is a miss (council #602 r4 M-1).
                 recycle = "canary-error";
-                const missed = await customerLikeCanary(lane, command, signal);
+                let missed: string | null;
+                try {
+                  missed = await customerLikeCanary(lane, command, signal);
+                } catch (error) {
+                  if (signal?.aborted) throw error;
+                  // Our canary's failure, never the document's (council #602 r5 M-A): a plain retry, no strike.
+                  throw new SandboxInfrastructureError(`scanner canary could not run; retry: ${safeMessage(config, error)}`, error instanceof SandboxRunError ? error.usage : undefined, { cause: error });
+                }
                 recycle = "error";
                 if (missed) {
                   recycle = "canary-missed";
@@ -2240,7 +2256,11 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         providerId: "modal",
         isolation: ISOLATION,
         reportsStart: true,
-        async run(command, signal, hooks) {
+        async run(command, signal, rawHooks) {
+          // A rescan starts its command once more on a new VM: the caller hears of the start once (council #602 r5 adv L1).
+          // Each VM's time is metered once, as that VM's own (no time is counted twice).
+          let started = false;
+          const hooks = rawHooks && { ...rawHooks, onStart: () => { if (started) return; started = true; rawHooks.onStart?.(); } };
           const first = await runOnce(command, signal, hooks, false);
           if (first.rescan === undefined) return first.result;
           // A probe that could not run (not a mismatch) says nothing about the document: scan it once more on a fresh VM

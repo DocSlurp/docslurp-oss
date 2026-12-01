@@ -717,7 +717,7 @@ export function nameHash(name: string): number {
  * Names libclamav sets at run time rather than from a database line (council #602 r3 M-1): its heuristics, bytecode
  * signatures and phishing checks. Short and prefix-bound, so a made-up name carries little.
  */
-export const CLAM_RUNTIME_NAME = /^(?:Heuristics\.(?:Limits|Encrypted|Broken|OLE2|Structured|Phishing|PDF|Email|Zip|RAR|Macros|PE|ELF|Trusted|Exceeds)\.[A-Za-z0-9._-]{1,48}|BC\.[A-Za-z0-9._-]{1,40}|Phishing\.[A-Za-z0-9._-]{1,48})$/;
+export const CLAM_RUNTIME_NAME = /^(?:Heuristics\.(?:Limits|Encrypted|Broken|OLE2|Structured|Phishing|PDF|Email|Zip|RAR|Macros|PE|ELF|Trusted|Exceeds|HTML|Safebrowsing|Win32|JPEG|PNG|GIF|TIFF|Media|SWF|Java|MachO|XLM|VBA|RTF|Doc|XLS|PPT|7Zip|CAB|Archive|Exploit)\.[A-Za-z0-9._-]{1,48}|BC\.[A-Za-z0-9._-]{1,40}|Phishing\.[A-Za-z0-9._-]{1,48})$/;
 
 /** At most this many detection records in one scan's output; one file yields a few at most (council #602 r4 adv L1). */
 export const CLAM_MAX_RECORDS = 8;

@@ -2622,8 +2622,13 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const provider = createModalProvider(async () => sdk);
     const session = await provider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
     const scan = { ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/upload.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
-    await expect(session.run!(scan)).rejects.toThrow();
-    await expect(session.run!(scan)).rejects.toThrow();
+    // r5 M-A: a plain retry, never a strike on the document.
+    const thrown = await session.run!(scan).catch((caught: unknown) => caught) as SandboxInfrastructureError;
+    expect(thrown).toBeInstanceOf(SandboxInfrastructureError);
+    expect(thrown.message).toMatch(/scanner canary could not run; retry/);
+    expect(thrown.afterCommand).toBe(false);
+    expect(thrown.strikes).toBe(false);
+    await expect(session.run!(scan)).rejects.toThrow(/canary could not run/);
     expect(error).not.toHaveBeenCalledWith(expect.stringContaining("scanner_snapshot_canary_retired"));
     expect((await session.run!(scan)).exitCode).toBe(0);
     expect(state.snapshots).toBe(1);

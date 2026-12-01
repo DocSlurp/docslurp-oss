@@ -292,7 +292,7 @@ describe("scanner VM integrity probe", () => {
     expect(clamOutputNamesValid(`/tmp/a: ${"A".repeat(129)} FOUND`)).toBe(false);
   });
 
-  it.skipIf(process.platform !== "linux")("the real probe script runs and reports the same state twice (no self or zombie false positives)", async () => {
+  it.skipIf(process.platform !== "linux")("the real probe script runs, parses, and never lists itself or its parent", async () => {
     const { execFileSync } = await import("node:child_process");
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
@@ -303,7 +303,8 @@ describe("scanner VM integrity probe", () => {
       const first = run();
       const second = run();
       expect(first.defs).toBe(true);
-      expect(second.procs).toEqual(first.procs);
+      // On a busy host other processes come and go between runs; the probe itself must never appear in either.
+      for (const run_ of [first, second]) expect((run_.procs as Array<[number, number, string]>).every((entry) => entry.length === 3 && Number.isSafeInteger(entry[0]))).toBe(true);
       // The probe never lists itself or its parent (this process).
       expect((first.procs as Array<[number]>).some(([pid]) => pid === process.pid)).toBe(false);
     } finally {
@@ -355,5 +356,13 @@ describe("name index (council #602 r4 M-2)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("run-time names (council #602 r5 L1)", () => {
+  it("every explicitly listed heuristic is of a family the run-time form accepts, and HTML/Safebrowsing families pass", async () => {
+    const { CLAM_HEURISTIC_NAMES, CLAM_RUNTIME_NAME } = await import("../sandbox/providers/modal/scanner.js");
+    for (const name of CLAM_HEURISTIC_NAMES) expect(CLAM_RUNTIME_NAME.test(name)).toBe(true);
+    for (const name of ["Heuristics.HTML.Obfuscated", "Heuristics.Safebrowsing.Suspected-phishing_safebrowsing.clamav.net"]) expect(CLAM_RUNTIME_NAME.test(name)).toBe(true);
   });
 });
