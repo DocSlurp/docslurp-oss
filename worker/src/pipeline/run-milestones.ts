@@ -177,6 +177,12 @@ export function recordRunOutcome(run: { createdAt: Date; pagesTotal: number }, o
   failedStage?: string): void {
   const pages = pageCountBucket(run.pagesTotal);
   recordPipelineTelemetry("run.outcomes", 1, { outcome, pages, ...(failedStage ? { stage: metricStage(failedStage) } : {}) });
+  emitTelemetryLog({
+    severityText: "info",
+    body: "Worker rollout terminal run",
+    eventName: "docslurp.rollout.run.terminal",
+    attributes: { "docslurp.rollout.outcome": outcome },
+  });
   const seconds = secondsSinceAccepted(run);
   if (seconds === null) return;
   recordPipelineTelemetry("run.duration", seconds, { outcome, pages }, "duration");
@@ -193,6 +199,11 @@ export function recordDocumentStageFailure(stage: string, code: string | undefin
 /** `docslurp.document.stage.retries`: a document's stage is being retried, by stage and reason. */
 export function recordDocumentStageRetry(stage: string, reason: string): void {
   recordPipelineTelemetry("document.stage.retries", 1, { stage: metricStage(stage), reason });
+  emitTelemetryLog({
+    severityText: "info",
+    body: "Worker rollout stage retry",
+    eventName: "docslurp.rollout.stage.retry",
+  });
 }
 
 /**
