@@ -6,7 +6,7 @@ import sharp from "sharp";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { defaultPipelineFeatures } from "@docslurp/shared";
+import { defaultPipelineFeatures, DISTINCT_TEST_PRICING, installTestPricing, normalizePipelineFeatures } from "@docslurp/shared";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
@@ -403,6 +403,38 @@ describe("mapCoverage", () => {
 });
 
 describe("document-map OCR under the vision guard", () => {
+  it("stops downloading the window when inherited vision admission refuses", async () => {
+    const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const { stage, state, usage } = await setup({ pages: ["", ""] }, ["", ""], { pipeline });
+    const internals = stage as unknown as {
+      rasters: { renderSelectedPages(): Promise<unknown[]> };
+      storage: { downloadToTempFile(key: string, pattern: string): Promise<string> };
+      ocrPages(args: unknown): Promise<{ pageTexts: string[]; costCents: number }>;
+    };
+    vi.spyOn(internals.rasters, "renderSelectedPages").mockResolvedValue([
+      { pageNumber: 1, artifactKey: "p1", mimeType: "image/png" },
+      { pageNumber: 2, artifactKey: "p2", mimeType: "image/png" },
+    ]);
+    const download = vi.fn(async () => path.join(await mkdtemp(path.join(dir, "ocr-")), "page.png"));
+    internals.storage.downloadToTempFile = download;
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd });
+    try {
+      await expect(internals.ocrPages({ document: document(2), first: 1, last: 2, state }))
+        .resolves.toEqual({ pageTexts: ["", ""], costCents: 0 });
+      expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
+      expect(download).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls.filter(([message]) => String(message).includes("ocr refused: model-refused"))).toHaveLength(1);
+      expect(usage.snapshot()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      installTestPricing(DISTINCT_TEST_PRICING);
+    }
+  });
+
   it("renders nothing and calls nothing once vision stopped for the run", async () => {
     const { stage, state } = await setup({ pages: ["", ""] }, ["", ""]);
     const run = state as unknown as { run: { id: string; orgId: string | null }; visionAttempts?: MemoryVisionAttemptBackend };

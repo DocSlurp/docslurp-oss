@@ -557,6 +557,8 @@ const pipelineFeaturesObjectSchema = z
     ),
     visionFallback: z.boolean().default(true),
     vision: visionConfigSchema.default(defaultVisionConfig),
+    // Top-level so workers that predate the stamp can still read run snapshots.
+    visionModelFromProfile: z.literal(true).optional(),
     htmlExtraction: z.boolean().default(false),
     // `false` skips Markdown extraction only when no planned stage reads the document's text. Accepted from every caller for
     // compatibility; where parsing is VM-only (every non-development deployment) a run that embeds, scans for PII,
@@ -812,6 +814,7 @@ export const defaultPipelineFeatures: PipelineFeatures = {
   documentExtraction: defaultDocumentExtractionConfig,
   visionFallback: true,
   vision: defaultVisionConfig,
+  visionModelFromProfile: true,
   htmlExtraction: false,
   markdownExtraction: true,
   embed: true,
@@ -1124,6 +1127,7 @@ export type PipelineFeatureOverrides = Omit<
 export function normalizePipelineFeatures(
   source?: PipelineFeatureOverrides | PipelineFeatures | null,
 ): PipelineFeatures {
+  const suppliedBuiltInVision = source?.vision === defaultVisionConfig;
   source = convertExtractionConfigInput(migrateLegacyQualitySettings(migrateStoredModelSettings(source))).value;
   // Privacy-only configuration must never opt into a hosted embedding call.
   // Explicit model/profile selections still pass through the privacy validator.
@@ -1149,9 +1153,15 @@ export function normalizePipelineFeatures(
         }
       : defaultPipelineFeatures.vision;
 
+  const vision = { ...visionBase, ...source?.vision };
+  const visionModelFromProfile = vision.profile === defaultVisionConfig.profile
+    && vision.modelUri === defaultVisionConfig.modelUri
+    && (suppliedBuiltInVision || source?.vision?.modelUri === undefined || source.visionModelFromProfile);
+  const { visionModelFromProfile: _storedVisionModelSource, ...settings } = source ?? {};
   return withChunkPreambleInStep(pipelineFeaturesSchema.parse({
     ...defaultPipelineFeatures,
-    ...(source ?? {}),
+    ...settings,
+    visionModelFromProfile: visionModelFromProfile || undefined,
     textGeneration: {
       ...defaultTextGenerationConfig,
       ...(source?.textGeneration ?? {}),
@@ -1160,10 +1170,7 @@ export function normalizePipelineFeatures(
       ...defaultPipelineFeatures.ladder,
       ...(source?.ladder ?? {}),
     },
-    vision: {
-      ...visionBase,
-      ...(source?.vision ?? {}),
-    },
+    vision,
     documentExtraction: {
       ...defaultPipelineFeatures.documentExtraction,
       ...(source?.documentExtraction ?? {}),
@@ -1507,6 +1514,7 @@ export function mergePipelineFeatures(
   for (const section of ["embedding", "vision"] as const) {
     const override = (overrides as Record<string, unknown>)[section] as Record<string, unknown> | undefined;
     const current = baseRecord[section] as Record<string, unknown> | undefined;
+    if (section === "vision" && override?.modelUri !== undefined) delete baseRecord.visionModelFromProfile;
     if (override && typeof override.profile === "string" && current && override.profile !== current.profile && override.modelUri === undefined) {
       const { modelUri: _modelUri, target: _target, ...rest } = current;
       baseRecord[section] = rest;
@@ -1525,7 +1533,10 @@ export function mergePipelineFeatures(
 }
 
 // `readScans` is input-only: mergePipelineFeatures converts it against the project (it is never stored).
-const pipelineFeatureKeys = new Set(Object.keys(defaultPipelineFeatures).concat(["outputSchema", "restartFromStage", "readScans", "chunkPreamble"]));
+const pipelineFeatureKeys = new Set(
+  Object.keys(defaultPipelineFeatures).filter(key => key !== "visionModelFromProfile")
+    .concat(["outputSchema", "restartFromStage", "readScans", "chunkPreamble"]),
+);
 
 /**
  * Validates partial pipeline overrides (as sent with an upload) without
@@ -2327,6 +2338,7 @@ function guardedStoredSettings(stored: Record<string, unknown>): { values: Recor
  */
 const FIELD_SEED_STAGES: Record<keyof PipelineFeatures, readonly PipelineRunStage[]> = {
   speedBoost: [],
+  visionModelFromProfile: [],
   firstPass: [],
   afterFirstPass: [],
   figureResume: [],

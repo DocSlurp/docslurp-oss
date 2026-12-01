@@ -82,7 +82,7 @@ describe("capability pools: resolution and order", () => {
     expect(parseAdvertisedCapabilityPools("nope")).toBeNull();
     expect(capabilityPoolsLogLine(resolveCapabilityPools({ env: {} }))).toBe(
       "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
-      + "vision=vision.llm.gpt-6-luna.us>vision.llm.glm-5.3-flash.us*",
+      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.us*",
     );
   });
 });
@@ -148,7 +148,9 @@ describe("capability pools: admission per member", () => {
     for (const decision of decisions) expect(decision.allowed).toBe(decision.ratio! >= 1.3);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.000_001 });
     expect([wafer!, morph!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
-    expect(poolMemberAdmission(pools.vision[0] as LlmPoolMember, "pick")).toBeNull();
+    const luna = pools.vision[0] as LlmPoolMember;
+    expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(false);
+    expect(poolMemberAdmission({ ...luna, admission: "none" }, "pick")).toBeNull();
   });
 });
 

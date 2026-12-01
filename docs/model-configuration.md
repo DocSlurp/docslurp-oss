@@ -174,16 +174,12 @@ use `pipeline.embedding.modelUri` (both managed settings). Chat uses the tier.
 Catalog IDs and built-in defaults remain centralized configuration values;
 individual text stages no longer choose a fixed model.
 
-The default vision route is `llm://openrouter/openai/gpt-6-luna` (profile
-`good-fast-hosted`, since 2026-11-13), tuned as described below. DeepSeek V4.1 Flash
-is no longer the default; it stays in the catalog as an explicit choice, and automatic
-calls on it pass the margin gate ([below](#automatic-calls-and-the-margin-gate)). On the 2026-10-22
-vision holdout Luna had no significant deficit against DeepSeek V4.1 Flash 1017 on
-content, reading order or math (math 0.994 against 0.982), a significant tolerant-table
-deficit (-0.032), and a p50 of 8.1 s against 2.5 s. It is the cheapest allowed catalog
-model per page at its most expensive host. The default is one constant,
-`DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts`; the
-profile label, description and default config are derived from its catalog entry.
+The default vision route is `llm://openrouter/z-ai/glm-5.3-flash` (profile
+`good-fast-hosted`). It uses Wafer US, Friendli and InferenceNet US.
+GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
+The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
+`DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the
+default and selects the catalog entry used for the profile description.
 NVIDIA Nemotron 3.5 Super VL (`llm://openrouter/nvidia/nemotron-3.5-super-vl`) and MiMo V2.6 Flash are
 in the catalog but refused: their per-image token maximum is a processor maximum, not a proven serving
 maximum, so the vision guard cannot weigh their requests. Config validation and the runtime reject both
@@ -200,32 +196,35 @@ The default and these opt-in hosted models are in the vision catalog (OpenRouter
 2026-10-22) and can be selected per project with `pipeline.vision.modelUri`.
 Per-model prompt, output cap, routing and reasoning settings live in
 `worker/src/tools/vision-model-profiles.ts`; an explicit prompt other than
-`<OCR>` is kept. Costs are per page.
+`<OCR>` is kept.
 
-| Model URI | List $/M in / out | Est. cost/page | Profile behaviour |
-| --- | --- | --- | --- |
-| `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice only) | 0.30 / 1.20 (route ceiling) | 0.103 cents (US route) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Only Fireworks and Parasail (US), lowest latency first (Together omitted: it fabricated page bodies on 2026-11-12); new hosts stay gated pending disclosure and rollout ([provider regions](provider-regions.md)) |
-| `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | 0.14 / 0.28 | 0.056 cents | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, routed to Relace then DeepInfra with fallbacks, math delimiters normalized |
-| `llm://openrouter/openai/gpt-6-luna` (default) | 0.11 / 0.55 (route ceiling) | 0.061 cents | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Routed to OpenAI (never its Flex tier), with Amazon Bedrock us-east-1 and Azure US as fallbacks and as the content-filter retry route; priced at those hosts' $0.11/$0.55 so `max_price` admits them |
-| `llm://openrouter/z-ai/glm-5.3-flash` | 0.0113 / 0.1589 | 0.013 cents (computed from about 3,000 input and 560 output tokens) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, routed to Wafer, Friendli then InferenceNet with no other fallbacks, missing table delimiter rows repaired |
+| Model URI | Profile behaviour |
+| --- | --- |
+| `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Fireworks and Parasail (US), lowest latency first ([provider regions](provider-regions.md)). |
+| `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
+| `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. |
+| `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses Wafer US, Friendli and InferenceNet US. |
 
-The first three per-page costs are measured; GLM's is computed from list price.
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
+`DOCSLURP_VISION_POOL_FALLBACK=on` allows inherited GLM page reads to try Luna
+after an eligible outage or an automatic admission refusal. This covers the main
+vision stage, document-map OCR, and deferred materialization. A configured project
+fallback takes precedence. Each attempted route must pass its admission checks.
+The flag defaults to off. Enable it on the worker and the API/app when relying on
+pool fallback so the cost preview includes the same route. A hard model-policy
+denial surfaces as an extraction error or a deferred page failure.
 
 ### Global default override and kill switch
 
-`DOCSLURP_VISION_MODEL_URI` (for example
-`llm://openrouter/google/gemini-3.1-flash-lite` to roll back to the previous default) replaces the built-in default
+`DOCSLURP_VISION_MODEL_URI` (for example `llm://openrouter/openai/gpt-6-luna`) replaces the built-in default
 hosted vision model without a deploy of code. Set it on both the API/app and the
 worker so the cost preview matches what the worker calls. It applies only to
-pipelines whose vision config is still the default (profile `good-fast-hosted`
-with its own model URI), is applied when a run or preview reads the pipeline,
-and is never saved into project settings. So unsetting it restores the
-built-in default for every project.
+pipelines that inherit their vision model from `good-fast-hosted`. A pinned URI
+keeps its model, including in older run snapshots that supplied a URI without
+recording its source. The override is applied when a run or preview reads the
+pipeline.
 
 - Explicit `pipeline.vision.modelUri`, `model` or a non-default `profile` win.
-  A stored config that is identical to the default cannot be told apart from
-  an untouched project and follows the override.
 - Pipelines with `privacyMode` other than `standard` are never changed.
 - The value must be an `llm://` URI of a hosted model in the vision catalog, so
   spend is priced from list prices rather than the generic fallback. Anything

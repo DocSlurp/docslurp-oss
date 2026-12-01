@@ -35,7 +35,9 @@ export function forecastRunCost(
   const configuredVisionCostPerPage =
     visionModelCatalogByUri[pipeline.vision.modelUri]?.estimatedCostPerPageCents ?? 0.3;
   // The project's fallback, else the deployment's vision pool default (DOCSLURP_VISION_POOL_FALLBACK) when one applies.
-  const poolFallback = pipeline.vision.remoteFallbackModelUri ? null : defaultVisionFallbackModel(pipeline.vision.modelUri);
+  const poolFallback = pipeline.vision.remoteFallbackModelUri ? null : defaultVisionFallbackModel(
+    pipeline.vision.modelUri, process.env, undefined, pipeline.visionModelFromProfile === true,
+  );
   const fallbackUri = pipeline.vision.remoteFallbackModelUri ?? poolFallback;
   const catalogFallbackCents = fallbackUri ? visionModelCatalogByUri[fallbackUri]?.estimatedCostPerPageCents ?? null : null;
   // The pool default is sent under its member's price ceiling: estimated at that ceiling, not the model's widest route.

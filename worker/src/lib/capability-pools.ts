@@ -5,7 +5,7 @@
  * failover, per capability, on the pipeline meter (docs/pipeline-metrics.md).
  */
 import {
-  activeCapabilityPools, assertCapabilityPoolRegions, capabilityPoolsLogLine, isAutomaticSelectionDenied, localPdfModeRequested,
+  activeCapabilityPools, assertCapabilityPoolRegions, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
   attestedRegion, buildDecisionModelCatalog, findJinaNanoUri, poolHostRegion, switchDisabled, isLocalModelProvider, localServiceMember, lookupPrivateModelRoute, parseLlmModelUri, poolMemberForModel, resolveCapabilityPools, setActiveCapabilityPools, visionRouteRegionProblem,
   visionModelCatalog, visionModelUriProblem, visionProfileCatalog,
   type CapabilityPools, type PoolCapability, type PoolFailoverReason, type ServicePoolMember,
@@ -114,9 +114,9 @@ export function initializeCapabilityPools(env: Env = process.env, log: (line: st
 /**
  * The deployment's automatic vision fallback for a page read on `model` when the project names none:
  * DOCSLURP_VISION_FALLBACK_MODEL (`off` disables it), else the next automatic member of the vision pool after the
- * member serving `model`. Null when `model` is no pool member or nothing follows it.
+ * member serving `model`. An inherited primary can wrap to an earlier automatic member in the pool.
  */
-export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools()): string | null {
+export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools(), inheritedDefault = false): string | null {
   const configured = env.DOCSLURP_VISION_FALLBACK_MODEL?.trim();
   if (configured === "off" || !visionPoolFallbackEnabled(env)) return null;
   const primary = poolMemberForModel("vision", model, "read", pools);
@@ -126,7 +126,12 @@ export function defaultVisionFallbackModel(model: string, env: Env = process.env
     return member && member.id !== primary.id ? member.model : null;
   }
   const members = pools.vision;
-  const next = members.slice(members.findIndex((member) => member.id === primary.id) + 1)
+  const index = members.findIndex((member) => member.id === primary.id);
+  const candidates = members.slice(index + 1);
+  if (inheritedDefault && primary.model === defaultVisionConfig.modelUri) {
+    candidates.push(...members.slice(0, index));
+  }
+  const next = candidates
     .find((member) => member.kind === "llm" && member.stage === "read" && member.automaticFailover);
   return next && next.kind === "llm" ? next.model : null;
 }

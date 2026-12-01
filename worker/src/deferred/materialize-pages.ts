@@ -55,7 +55,7 @@ import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { readWithOcr } from "../ocr/engine.js";
 import { recordOcrReads } from "../ocr/ledger.js";
-import { executeVisionRuntime, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
@@ -184,6 +184,7 @@ function defaultOps(deps: PageMaterializerDeps): PageMaterializerOps {
           privacyMode: ctx.pipeline.privacyMode,
           signal: ctx.signal,
           gate: ctx.gate,
+          visionModelFromProfile: ctx.pipeline.visionModelFromProfile,
         });
         // Priced on the route that served it: 0 on a local, loopback or private route, list price on a billed one.
         const costCents = priceVisionResult(result, deps.config);
@@ -535,6 +536,10 @@ export async function materializePageRange(
       });
 
     } catch (error) {
+      if (isVisionModelRefusal(error, { includePolicyDenials: true })) {
+        failed.set(page, "model-refused");
+        return;
+      }
       // A page rejected on every attempt (or failed after billing) was recorded with its provider
       // spend by the guarded call (unbilled: no customer credits); the guard bounds that spend.
       failed.set(page, error instanceof Error ? error.message : String(error));

@@ -6,7 +6,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { connect } from "@lancedb/lancedb";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { defaultPipelineFeatures, isPageWithheld, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, DISTINCT_TEST_PRICING, installTestPricing, isPageWithheld, ModelCallRefusedError, normalizePipelineFeatures, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
@@ -18,6 +18,7 @@ import type { Document } from "../models.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
 import { deleteLanceDbRecords, writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import { attachVisionServedRoute } from "../lib/vision-pricing.js";
+import { VisionRouteRegionError } from "../tools/vision-runtime.js";
 import { VisionOutputRejectedError } from "../tools/vision-stream.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -336,6 +337,54 @@ describe("materializePageRange", () => {
     expect(result.failed).toEqual([{ page: 2, reason: "vision down" }]);
     const state = await db.query<{ state: string; failure_reason: string }>(`select state, failure_reason from document_page_states where page_number = 2`);
     expect(state.rows[0]).toEqual({ state: "failed", failure_reason: "vision down" });
+  });
+
+  it("admission-checks inherited vision in the default materialization OCR path", async () => {
+    const h = harness({ 2: "" });
+    const { ocrPage: _mockOcrPage, ...ops } = h.deps.ops!;
+    h.deps.ops = ops;
+    h.deps.rasterCache = { renderSelectedPages: async () => [
+      { pageNumber: 2, artifactKey: "p2", mimeType: "image/png" },
+    ] } as never;
+    const root = await mkdtemp(path.join(tmpdir(), "materialize-vision-admission-"));
+    h.deps.storage.downloadToTempFile = async () => path.join(root, "page.png");
+    const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd });
+    try {
+      const result = await claimAndMaterialize(h.deps, input(h, [2], pipeline));
+      expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
+      expect(result).toMatchObject({ indexed: [], failed: [{ page: 2, reason: "model-refused" }], costCredits: 0 });
+      expect(h.usage.snapshot()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      installTestPricing(DISTINCT_TEST_PRICING);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    new AutomaticCallRefusedError("vision model", automaticCallMarginDecision("page-transcription", { model: "test-model" })),
+    new VisionRouteRegionError("unverified endpoint"),
+    new ModelCallRefusedError("vision model", "refused"),
+  ])("reports a stable reason and caps repeated vision refusals (%s)", async refusal => {
+    const h = harness({ 1: LONG, 2: "" }, {
+      async ocrPage() { throw refusal; },
+    });
+    const result = await claimAndMaterialize(h.deps, input(h, [1, 2]));
+    expect(result.indexed).toEqual([1]);
+    expect(result.failed).toEqual([{ page: 2, reason: "model-refused" }]);
+    for (let attempt = 1; attempt < MAX_PAGE_ATTEMPTS; attempt++) {
+      const retry = await claimAndMaterialize(h.deps, input(h, [2]));
+      expect(retry.failed).toEqual([{ page: 2, reason: "model-refused" }]);
+    }
+    const state = await db.query<{ state: string; attempts: number; failure_reason: string }>(
+      "select state, attempts, failure_reason from document_page_states where document_id = 'd1' and page_number = 2",
+    );
+    expect(state.rows[0]).toEqual({ state: "failed", attempts: MAX_PAGE_ATTEMPTS, failure_reason: "model-refused" });
+    const exhausted = await claimPages(sql, { documentId: "d1", pages: [2], runId: "run-1", ttlSeconds: 300, reason: "query" });
+    expect(exhausted.claimed).toEqual([]);
   });
 
   it("fails the pages instead of writing vectors whose size differs from the recorded model", async () => {

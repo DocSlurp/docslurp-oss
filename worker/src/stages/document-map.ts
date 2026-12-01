@@ -33,7 +33,7 @@ import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { embedPageImages, withinCostCap, type PageEmbedDeps } from "./page-embed.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
-import { executeVisionRuntime, visionRenderLongEdge } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, visionGuardFor } from "../lib/vision-attempt-guard.js";
 
@@ -459,6 +459,7 @@ export class DocumentMapStage implements Stage {
             imagePath, mimeType: artifact.mimeType, outputPath: `${imagePath}.vision.json`, vision,
             cfg: this.config, runner: this.runner, privacyMode: state.run.pipeline.privacyMode,
             signal: args.signal, gate,
+            visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           }),
           // A map OCR read charges the page Rich: its request leaves the org's uncharged count.
           onResult: (result, gate) => {
@@ -475,18 +476,21 @@ export class DocumentMapStage implements Stage {
           // Refused: the page stays without text; a sticky refusal stops the remaining pages too.
           console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: ${guarded.stop.reason}`);
           pageTexts.push("");
-          if (guarded.stop.sticky) {
-            while (pageTexts.length < pageNumbers.length) pageTexts.push("");
-            break;
-          }
+          if (guarded.stop.sticky) break;
           continue;
         }
         pageTexts.push(guarded.result.text);
+      } catch (error) {
+        if (!isVisionModelRefusal(error)) throw error;
+        console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`);
+        // A route-level refusal applies to this OCR window. A later window can retry admission.
+        break;
       } finally {
         await rm(`${imagePath}.vision.json`, { force: true });
         await rm(path.dirname(imagePath), { recursive: true, force: true });
       }
     }
+    while (pageTexts.length < pageNumbers.length) pageTexts.push("");
     return { pageTexts, costCents };
   }
 

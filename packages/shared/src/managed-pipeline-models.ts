@@ -103,7 +103,7 @@ type PipelineLike = Record<string, unknown>;
 export function stripManagedPipelineFields<T>(pipeline: T): T {
   const source = record(pipeline);
   if (!source) return pipeline;
-  const out: PipelineLike = { ...source };
+  const { visionModelFromProfile: _visionModelSource, ...out } = source;
   for (const path of MANAGED_PIPELINE_MODEL_PATHS) {
     const [head, key] = path.split(".") as [string, string];
     const parent = record(out[head]);

@@ -148,7 +148,7 @@ export function withOpenRouterProviderPreferences<T extends Record<string, unkno
     const price = own?.max_price as Record<string, unknown> | undefined;
     const ceiling = speedBoostMaxPrice(nitroBase);
     const cap = (value: unknown, ceiling: number) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, ceiling) : ceiling;
-    merged.max_price = { prompt: cap(price?.prompt, ceiling.prompt), completion: cap(price?.completion, ceiling.completion) };
+    merged.max_price = { ...price, prompt: cap(price?.prompt, ceiling.prompt), completion: cap(price?.completion, ceiling.completion) };
     merged.sort = "price";
     Object.assign(merged, SPEED_BOOST_PERFORMANCE);
     if (isPriceRoutedModel(nitroBaseModel(model)!)) {

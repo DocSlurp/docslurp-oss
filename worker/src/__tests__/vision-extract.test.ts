@@ -1,8 +1,8 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { defaultPipelineFeatures } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, ModelCallRefusedError, normalizePipelineFeatures } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -14,6 +14,7 @@ import { chartExportVmUsageEvent } from "../chart-export/vm-extractor.js";
 import {
   buildFailedVisionAttemptUsage,
   shouldFailOpenVisionError,
+  type VisionPageSkip,
   visionPricingSource,
   VisionExtractStage,
 } from "../stages/vision-extract.js";
@@ -31,6 +32,13 @@ import type { Config } from "../config.js";
 import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } from "../lib/vision-pricing.js";
 
 describe("shouldFailOpenVisionError", () => {
+  it("keeps page text after an automatic admission refusal and surfaces a hard policy denial", () => {
+    const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
+    const refusal = new AutomaticCallRefusedError("vision model", decision);
+    expect(shouldFailOpenVisionError(new Error("wrapped", { cause: refusal }))).toBe(true);
+    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(false);
+  });
+
   it("uses provider vision charges including fractional cents and prices hosted router fallbacks", () => {
     const cfg = { openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03 } as Config;
     const at = (model: string, baseUrl = "https://openrouter.ai/api/v1") =>
@@ -256,6 +264,51 @@ describe("buildSchemaAwareVisionPrompt", () => {
 
 
 describe("legacy vision page cost admission", () => {
+  it.each(["inherited", "pinned"] as const)("handles a pre-dispatch refusal on %s vision without recording an attempt", async modelSource => {
+    const document = { id: "refused-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf", pageCount: 1 } as Document;
+    const inherited = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const pipeline = modelSource === "inherited" ? inherited : normalizePipelineFeatures({
+      ladder: inherited.ladder,
+      vision: { modelUri: inherited.vision.modelUri },
+    });
+    const state = WorkflowState.create({ id: "refused-run", orgId: "org-test", pipeline } as never, [document]);
+    const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
+    const rasters = { renderSelectedPages: async () => [
+      { pageNumber: 1, artifactKey: "p1", artifactUri: "s3://bucket/p1", mimeType: "image/png" },
+    ] };
+    const storage = { downloadToTempFile: async () => join(dir, "page.png") };
+    const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, rasters as never);
+    const skips = new Map<number, VisionPageSkip>();
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd });
+    const policy = modelSource === "pinned"
+      ? vi.spyOn(await import("@docslurp/shared"), "assertAutomaticModelCallAllowed").mockImplementation(() => {
+          throw new ModelCallRefusedError("vision model", "prohibited model");
+        })
+      : undefined;
+    try {
+      const result = stage["extractVisionPagesFromCache"](
+        state, document, pipeline.vision, [1], undefined, undefined, undefined, false, { skips },
+      );
+      if (modelSource === "pinned") {
+        await expect(result).rejects.toThrow(/vision extraction failed:.*prohibited model/);
+        expect(automaticCallValueUsd).not.toHaveBeenCalled();
+        expect(skips.size).toBe(0);
+      } else {
+        await expect(result).resolves.toEqual([]);
+        expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
+        expect(skips.get(1)).toMatchObject({ outcome: "model-refused" });
+      }
+      expect(state.usageLedger.snapshot()).toEqual([]);
+    } finally {
+      policy?.mockRestore();
+      vi.unstubAllEnvs();
+      installTestPricing(DISTINCT_TEST_PRICING);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([[0, 0.5, 2], [0.25, 0.5, 1], [0.5, 0.5, 0], [0, 0.1, 1], [0, null, 40]])("admits pages for spent=%s cap=%s expected=%s", async (spentCents, maxCostCents, expected) => {
     const rendered: number[] = [];
     const document = { id: "budget-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf" } as Document;

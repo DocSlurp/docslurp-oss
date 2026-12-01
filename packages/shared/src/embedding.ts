@@ -587,12 +587,10 @@ export const DEEPINFRA_VISION_BASE_URL = DEEPINFRA_EMBEDDING_BASE_URL;
  * change here: the profile label and description, the default config and the default-derived values follow.
  * It must be a hosted `visionModelCatalog` id (checked by the catalog tests).
  */
-// Tuned GPT-6 Luna since 2026-11-13 (owner decision: the default is not DeepSeek V4.1 Flash; it stays an explicit
-// catalog choice, and automatic calls on it pass the margin gate, automatic-call-margin.ts). On the 2026-10-22 vision holdout Luna had no significant deficit
-// against DeepSeek V4.1 Flash 1017 on content, reading order or math (math 0.994 vs 0.982), and a significant tolerant
-// tables deficit (-0.032); it is the cheapest allowed model at its most expensive host and about 3x slower per page.
+// GLM 5.3 Flash uses the stated-US provider pool in vision-model-profiles.ts.
+// GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 // Override without a deploy via DOCSLURP_VISION_MODEL_URI (app and worker).
-export const DEFAULT_OPENROUTER_VISION_MODEL = "openai/gpt-6-luna";
+export const DEFAULT_OPENROUTER_VISION_MODEL = "z-ai/glm-5.3-flash";
 /** The open-weights (MIT) model behind the `open-weights-hosted` profile. */
 export const OPEN_WEIGHTS_OPENROUTER_VISION_MODEL = "z-ai/glm-5.3-flash";
 // A built-in default is chosen by the system, not the caller: never a model that is never selected automatically.
@@ -789,7 +787,7 @@ export const visionModelCatalog = [
     tags: ["hosted", "cost", "quality"],
     runtime: "openai-compatible",
     description:
-      "OpenAI GPT-6 Luna on OpenRouter; the default page extraction model, with high-detail images and a content-filter retry route.",
+      "OpenAI GPT-6 Luna on OpenRouter with high-detail images and a content-filter retry route.",
     estimatedCostPerPageCents: 0.061,
     tokenPricing: {
       inputUsdPerMillion: 0.11,
@@ -832,7 +830,7 @@ export const visionModelCatalog = [
     tags: ["hosted", "cost", "open-weights"],
     runtime: "openai-compatible",
     description:
-      "Open-weights (MIT) Z.ai GLM multimodal model on OpenRouter; opt-in page extraction.",
+      "Open-weights (MIT) Z.ai GLM multimodal model on OpenRouter for page extraction.",
     // Computed, not measured: ~3,000 input + 560 output tokens at current list price = 0.073 cents.
     estimatedCostPerPageCents: 0.073,
     // Priced at the most expensive host its vision profile allows (`only`: Wafer us, Friendli, InferenceNet us; Friendli
@@ -1567,12 +1565,11 @@ export function resetVisionModelUriOverrideReports(): void {
 }
 
 /**
- * Applies `DOCSLURP_VISION_MODEL_URI` to a pipeline whose vision config is still the built-in default (default
- * profile, its own model URI). A non-default profile or any other model URI is an explicit choice and wins, and
- * non-standard privacy modes are left untouched. Call where a run or preview consumes a stored pipeline; never
- * before persisting one, or the override would be saved as if the project had chosen it.
+ * Applies `DOCSLURP_VISION_MODEL_URI` to the profile-derived default. A supplied URI, including an older run
+ * snapshot without a source marker, stays pinned. Non-standard privacy modes are left untouched.
+ * Apply this when a run or preview consumes a stored pipeline so the override never persists as a project choice.
  */
-export function applyDefaultVisionOverride<T extends { vision: VisionConfig; privacyMode?: string }>(
+export function applyDefaultVisionOverride<T extends { vision: VisionConfig; privacyMode?: string; visionModelFromProfile?: true }>(
   pipeline: T,
   env: Record<string, string | undefined> = process.env,
   onError?: (message: string) => void,
@@ -1583,7 +1580,8 @@ export function applyDefaultVisionOverride<T extends { vision: VisionConfig; pri
   if (!hostedModelsAllowed(pipeline.privacyMode, env)) return pipeline;
   const defaults = visionProfileCatalog[DEFAULT_VISION_PROFILE].config;
   const { vision } = pipeline;
-  if (vision.profile !== DEFAULT_VISION_PROFILE || vision.modelUri !== defaults.modelUri) return pipeline;
+  if ((!pipeline.visionModelFromProfile && vision !== defaultVisionConfig)
+    || vision.profile !== DEFAULT_VISION_PROFILE || vision.modelUri !== defaults.modelUri) return pipeline;
   if (override === vision.modelUri) return pipeline;
   return { ...pipeline, vision: { ...vision, modelUri: override, target: "hosted" } };
 }

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, visionConfigSchema } from "@docslurp/shared";
+import { AutomaticCallRefusedError, defaultVisionConfig, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
@@ -24,8 +24,10 @@ const PNG = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000
 let bodies: Array<Record<string, any>>;
 /** What Luna answers: a routing refusal (default), a 400 bad request, or a content-filtered page. */
 let lunaAnswer: "routing" | "bad-request" | "filtered" = "routing";
+let glmOutage: boolean;
 beforeEach(() => {
   lunaAnswer = "routing";
+  glmOutage = false;
   vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "on");
   resetStreamingSupportForTest();
   resetActiveCapabilityPoolsForTests();
@@ -36,7 +38,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     bodies.push(body);
-    if (body.model === "openai/gpt-6-luna") {
+    if (body.model === "openai/gpt-6-luna" && !glmOutage) {
       if (lunaAnswer === "bad-request") return new Response(JSON.stringify({ error: { message: "invalid image" } }), { status: 400 });
       if (lunaAnswer === "filtered") {
         return new Response(JSON.stringify({ model: body.model, provider: "Azure", choices: [{ message: { content: "Partial" }, finish_reason: "content_filter" }], usage: { prompt_tokens: 3_000, completion_tokens: 10 } }),
@@ -44,7 +46,11 @@ beforeEach(() => {
       }
       return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
     }
-    return new Response(JSON.stringify({ model: body.model, provider: "Wafer", choices: [{ message: { content: "# Page" }, finish_reason: "stop" }], usage: { prompt_tokens: 3_000, completion_tokens: 300 } }),
+    if (glmOutage && body.model === "z-ai/glm-5.3-flash") {
+      return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
+    }
+    const provider = body.model === "openai/gpt-6-luna" ? "Azure" : "Wafer";
+    return new Response(JSON.stringify({ model: body.model, provider, choices: [{ message: { content: "# Page" }, finish_reason: "stop" }], usage: { prompt_tokens: 3_000, completion_tokens: 300 } }),
       { headers: { "content-type": "application/json" } });
   }));
 });
@@ -55,20 +61,75 @@ afterEach(() => {
   resetPricingProviderForTests();
 });
 
-async function readPage(options: { pageRead?: boolean } = {}) {
+async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
-  const vision = visionConfigSchema.parse({ modelUri: LUNA });
+  const { onPrepareImage, ...routeOptions } = options;
+  const prepareImage = onPrepareImage && (async () => { await onPrepareImage(); return { imagePath }; });
   const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend() };
   const result = await guardedVisionCall({
     host, vision, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "page" }, record: () => null,
-    call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...options }),
+    call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...routeOptions, prepareImage }),
   }).catch((error: unknown) => error);
   return { result, host };
 }
 
 describe("vision capability pool: the deployment's default fallback", () => {
+  it("uses only the admitted GLM hosts, then fails over to Luna on a routing outage", async () => {
+    glmOutage = true;
+    const calls: unknown[] = [];
+    installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
+
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
+
+    expect(onPrepareImage).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
+    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_LUNA_HOSTS]);
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "page-transcription", role: "pick" }),
+      expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
+    ]);
+  });
+
+  it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {
+    installTestPricing({ automaticCallValueUsd: () => Number.NaN });
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
+    expect(onPrepareImage).not.toHaveBeenCalled();
+    expect(result).toBeInstanceOf(AutomaticCallRefusedError);
+    expect(bodies).toHaveLength(0);
+  });
+
+  it.each([true, false])("tries and prepares an admitted fallback after refusing the inherited default (explicit page routing %s)", async pageRead => {
+    glmOutage = true;
+    const calls: unknown[] = [];
+    installTestPricing({ automaticCallValueUsd: call => {
+      calls.push(call);
+      return call.role === "fallback" ? 1 : Number.NaN;
+    } });
+
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
+
+    expect(onPrepareImage).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page" } });
+    expect(bodies.map(body => body.model)).toEqual(["openai/gpt-6-luna"]);
+    expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
+  });
+
+  it("keeps an explicitly pinned GLM read outside inherited-default admission", async () => {
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    installTestPricing({ automaticCallValueUsd });
+    const pinned = visionConfigSchema.parse({ modelUri: defaultVisionConfig.modelUri });
+    const { result } = await readPage({ pageRead: true }, pinned);
+
+    expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
+    expect(automaticCallValueUsd).not.toHaveBeenCalled();
+  });
+
   it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {
     const { result } = await readPage({ pageRead: true });
     expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.us", text: "# Page" });

@@ -76,6 +76,8 @@ describe("worker capability pools at startup", () => {
     expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", {})).toBeNull();
     expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", on)).toBe("llm://openrouter/z-ai/glm-5.3-flash");
     expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", on)).toBeNull();
+    expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", on, undefined, true)).toBe("llm://openrouter/openai/gpt-6-luna");
+    expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", { ...on, DOCSLURP_VISION_FALLBACK_MODEL: "off" }, undefined, true)).toBeNull();
     expect(defaultVisionFallbackModel("llm://openrouter/other/model", on)).toBeNull();
     expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", { ...on, DOCSLURP_VISION_FALLBACK_MODEL: "off" })).toBeNull();
   });

@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { activeCapabilityPools, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
+import { activeCapabilityPools, defaultVisionConfig, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { defaultVisionFallbackModel, recordPoolFailover, recordPoolServed, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -299,10 +299,11 @@ export class VisionRouteRegionError extends Error {
 }
 
 /** Stable codes for why a vision read fell back, the only fallback detail kept on tenant-visible results. */
-export type VisionFallbackReason = "routing" | "timeout" | "unavailable" | "rejected" | "route-overrun" | "error";
+export type VisionFallbackReason = "routing" | "timeout" | "unavailable" | "rejected" | "route-overrun" | "admission" | "error";
 
 /** The `VisionFallbackReason` for a primary read's failure. Never the error's text. */
 export function visionFallbackReasonCode(error: unknown, signal?: AbortSignal): VisionFallbackReason {
+  if (error instanceof AutomaticCallRefusedError) return "admission";
   if (findVisionGuardStop(error)?.reason === "route-overrun") return "route-overrun";
   const outage = visionOutageReason(error, signal);
   if (outage) return outage;
@@ -331,6 +332,20 @@ export function visionOutageReason(error: unknown, signal?: AbortSignal): "routi
   return null;
 }
 
+/**
+ * A refusal the worker can handle by keeping a page's own text: an unadmitted or unpriced route, an unproven host
+ * region, or a refused tenant endpoint. A hard model-policy denial still fails the stage. Include policy denials only
+ * when recording the refusal without a send or assigning a failure reason to a deferred page.
+ */
+export function isVisionModelRefusal(error: unknown, { includePolicyDenials = false } = {}): boolean {
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const name = (current as { name?: unknown }).name;
+    if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
+      || name === "AutomaticCallRefusedError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
+  }
+  return false;
+}
+
 export async function executeVisionRuntime(args: {
   imagePath: string;
   mimeType?: string;
@@ -345,11 +360,15 @@ export async function executeVisionRuntime(args: {
   /**
    * A page read of the run's vision route (vision capability), billed as a page: it counts as a vision pool serve, its
    * fallback is valued as the page's read, and, with DOCSLURP_VISION_POOL_FALLBACK=on and no project fallback, the vision
-   * pool's next member (or DOCSLURP_VISION_FALLBACK_MODEL) is its fallback, tried only after a routing refusal, a timeout or
-   * a server error. Chart calls, critique, document-map OCR, materialize and OCR second reads leave it unset. Every call in
-   * a run (a gate) is region-checked, page read or not.
+   * pool's next member (or DOCSLURP_VISION_FALLBACK_MODEL) is its fallback, tried after an eligible outage or
+   * a pre-dispatch admission refusal. Inherited billable readers also get this behavior through the profile flag.
+   * Chart calls, critique and OCR second reads leave both flags unset. Every call in a run is region-checked.
    */
   pageRead?: boolean;
+  /** Prepare the shared input once, after a route qualifies to read it. */
+  prepareImage?: () => Promise<{ imagePath: string; mimeType?: string }>;
+  /** Set for billable page reads when the run inherited its vision model from the default profile. */
+  visionModelFromProfile?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -407,7 +426,8 @@ export async function executeVisionRuntime(args: {
   args = { ...args, requestText: schemaLabelsRequestText(selected.prompt), cacheOrderedPrompt: args.promptText === undefined };
   // Request profiles describe plain page transcription only; the fallback route is judged the same way.
   const routeArgs: RouteRequestArgs = { ...args, transcription: isPageTranscription(args) };
-  const pageRead = args.pageRead === true;
+  const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
+  const pageRead = args.pageRead === true || inheritedDefault;
   // Customer content goes only to hosts with a stated US or EU region: inside a run (every call has a gate), a route that
   // cannot prove it is refused before anything is sent (fail closed), whatever the call (page read, critique, chart,
   // document map, materialize, second read). Benchmarks (no gate) name their hosts themselves.
@@ -418,14 +438,36 @@ export async function executeVisionRuntime(args: {
   const primaryMember = pageRead ? visionPoolMemberId(selected.modelUri) : null;
   // The project's fallback, else (page reads in a run only, behind the flag) the deployment's pool default.
   const poolDefault = !selected.remoteFallbackModelUri && pageRead && args.gate && selected.runtime !== "remote-openai"
-    ? defaultVisionFallbackModel(selected.modelUri)
+    ? defaultVisionFallbackModel(selected.modelUri, process.env, undefined, inheritedDefault)
     : null;
   const fallbackUri = selected.remoteFallbackModelUri ?? poolDefault;
+  let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
+  const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
+  let preparingPrimary = false;
+  // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
+  // separate pool fallback route, which has a different host list and request ceiling.
   try {
-    const served = await runRouteVisionRequest(selected, selected.prompt, routeArgs);
+    const primaryDecision = args.gate && inheritedDefault
+      ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
+          kind: "page-transcription",
+          route: visionAutomaticRoute(selected.modelUri),
+        })
+      : null;
+    preparingPrimary = true;
+    const image = await prepareImage();
+    preparingPrimary = false;
+    const served = await runRouteVisionRequest(selected, selected.prompt, { ...routeArgs, ...image });
+    if (primaryDecision) {
+      reportAutomaticCallOutcome(primaryDecision, {
+        costUsd: served.costCents !== undefined ? served.costCents / 100 : null,
+        inputTokens: served.inputTokens,
+        outputTokens: served.outputTokens,
+      }, "default vision model");
+    }
     if (primaryMember) recordPoolServed("vision", primaryMember);
     return primaryMember ? { ...served, poolMemberId: primaryMember } : served;
   } catch (error) {
+    if (preparingPrimary) throw error;
     // A refused request is not a route failure: the fallback route would be refused the same way. A route refused
     // for billing above its bound is the exception: the fallback is a different route with its own count.
     const stop = findVisionGuardStop(error);
@@ -433,11 +475,11 @@ export async function executeVisionRuntime(args: {
     if (!fallbackUri || selected.runtime === "remote-openai") {
       throw error;
     }
-    // The pool default fails over only when the primary could not serve: no host under its routing constraints, a timeout
-    // or a server error, with nothing billed. A content-filter refusal, a refused input or a billed rejected answer is the
-    // page's answer, not an outage.
+    // Pool fallback covers an eligible outage or a refusal before the request was sent.
+    // Content-filter and input refusals after dispatch are the page's answer.
+    const primaryRefused = error instanceof AutomaticCallRefusedError;
     const outage = poolDefault ? visionOutageReason(error, args.signal) : null;
-    if (poolDefault && !outage) throw error;
+    if (poolDefault && !outage && !(primaryRefused && !args.signal?.aborted)) throw error;
     if (args.gate) {
       const problem = visionPageRouteRegionProblem(fallbackUri);
       if (problem) {
@@ -447,11 +489,12 @@ export async function executeVisionRuntime(args: {
     }
     const fallbackMember = visionPoolMemberId(fallbackUri);
     const routingRefusal = findProviderRoutingExclusion(error);
-    const failoverReason = outage ?? (routingRefusal ? "routing" : "error");
+    const failoverReason = outage ?? (primaryRefused ? "margin" : routingRefusal ? "routing" : "error");
     // Whether the primary's attempt may have been billed: only a routing refusal with no billed attempt behind it is known
     // to be unbilled (no host accepted it), so the fallback is then the page's only billed read. Anything else counts as
     // billed (fail closed: the pricing provider values that fallback lower).
-    const primaryBilled = !(routingRefusal && !findVisionOutputRejected(error) && !findVisionBilledUsage(error) && stop?.reason !== "route-overrun");
+    const primaryBilled = !primaryRefused
+      && !(routingRefusal && !findVisionOutputRejected(error) && !findVisionBilledUsage(error) && stop?.reason !== "route-overrun");
     // The deployment's pool default is sent on its member's route: its hosts under its price ceiling.
     const poolMember = !selected.remoteFallbackModelUri ? poolMemberForModel("vision", fallbackUri, "read", activeCapabilityPools()) : null;
     const ceiling = poolMember?.priceCeiling ?? null;
@@ -508,7 +551,7 @@ export async function executeVisionRuntime(args: {
         remoteFallbackModelUri: null,
       }, args.cfg, args.outputSchema);
       assertProviderAllowed(args.privacyMode, visionCall(fallbackConfig));
-      fallback = await runRouteVisionRequest(fallbackConfig, selected.prompt, fallbackArgs);
+      fallback = await runRouteVisionRequest(fallbackConfig, selected.prompt, { ...fallbackArgs, ...await prepareImage() });
     } catch (fallbackError) {
       if (primaryFailure && fallbackError && typeof fallbackError === "object") primaryFailures.set(fallbackError, primaryFailure);
       throw fallbackError;

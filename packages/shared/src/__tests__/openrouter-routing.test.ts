@@ -18,6 +18,14 @@ function reachable(provider: Record<string, unknown>): string[] {
 }
 
 describe("OpenRouter provider routing", () => {
+  it("keeps vision request and image caps for Nitro routes", () => {
+    const request = withOpenRouterProviderPreferences({
+      model: "z-ai/glm-5.3-flash:nitro",
+      provider: { max_price: { prompt: 1, completion: 1, request: 0, image: 0.001 } },
+    });
+    expect(request.provider).toMatchObject({ max_price: { request: 0, image: 0.001 } });
+  });
+
   it("caps every routed request's output price under $50 per 1M, and a caller can lower it but not raise it", () => {
     expect(withOpenRouterProviderPreferences({ model: "openai/gpt-6.1-sol" }).provider).toEqual({ max_price: { completion: 49.99 } });
     expect(withOpenRouterProviderPreferences({ model: "openai/gpt-6.1-sol", provider: { max_price: { completion: 80, prompt: 3 } } }).provider)
