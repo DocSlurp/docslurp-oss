@@ -361,8 +361,8 @@ export async function executeVisionRuntime(args: {
    * A page read of the run's vision route (vision capability), billed as a page: it counts as a vision pool serve, its
    * fallback is valued as the page's read, and, with DOCSLURP_VISION_POOL_FALLBACK=on and no project fallback, the vision
    * pool's next member (or DOCSLURP_VISION_FALLBACK_MODEL) is its fallback, tried after an eligible outage or
-   * a pre-dispatch admission refusal. Chart calls, critique, document-map OCR, materialize and OCR second reads leave it unset. Every call in
-   * a run (a gate) is region-checked, page read or not.
+   * a pre-dispatch admission refusal. Inherited billable readers also get this behavior through the profile flag.
+   * Chart calls, critique and OCR second reads leave both flags unset. Every call in a run is region-checked.
    */
   pageRead?: boolean;
   /** Prepare the shared input once, after a route qualifies to read it. */

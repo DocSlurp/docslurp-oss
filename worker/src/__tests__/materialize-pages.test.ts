@@ -343,15 +343,23 @@ describe("materializePageRange", () => {
     new AutomaticCallRefusedError("vision model", automaticCallMarginDecision("page-transcription", { model: "test-model" })),
     new VisionRouteRegionError("unverified endpoint"),
     new ModelCallRefusedError("vision model", "refused"),
-  ])("reports a stable reason and releases only temporary admission refusals (%s)", async refusal => {
+  ])("reports a stable reason and caps repeated vision refusals (%s)", async refusal => {
     const h = harness({ 1: LONG, 2: "" }, {
       async ocrPage() { throw refusal; },
     });
     const result = await claimAndMaterialize(h.deps, input(h, [1, 2]));
     expect(result.indexed).toEqual([1]);
     expect(result.failed).toEqual([{ page: 2, reason: "model-refused" }]);
-    const state = await db.query<{ state: string }>("select state from document_page_states where page_number = 2");
-    expect(state.rows[0]?.state).toBe(refusal instanceof AutomaticCallRefusedError ? "unseen" : "failed");
+    for (let attempt = 1; attempt < MAX_PAGE_ATTEMPTS; attempt++) {
+      const retry = await claimAndMaterialize(h.deps, input(h, [2]));
+      expect(retry.failed).toEqual([{ page: 2, reason: "model-refused" }]);
+    }
+    const state = await db.query<{ state: string; attempts: number; failure_reason: string }>(
+      "select state, attempts, failure_reason from document_page_states where document_id = 'd1' and page_number = 2",
+    );
+    expect(state.rows[0]).toEqual({ state: "failed", attempts: MAX_PAGE_ATTEMPTS, failure_reason: "model-refused" });
+    const exhausted = await claimPages(sql, { documentId: "d1", pages: [2], runId: "run-1", ttlSeconds: 300, reason: "query" });
+    expect(exhausted.claimed).toEqual([]);
   });
 
   it("fails the pages instead of writing vectors whose size differs from the recorded model", async () => {
