@@ -212,6 +212,8 @@ export interface PricingProvider {
   /** Chat answers one turn of `totalTokens` counts as. */
   chatAnswerUnits(totalTokens: number | null | undefined): number;
   chatAnswerCredits(opts: { model?: string | null; tier?: ChatAnswerTier; totalTokens?: number | null }): number;
+  /** Optional price for transcribing chat audio, independent of the answer tier. */
+  chatTranscriptionPrice?(): { creditsPerMinute: number; minimumBillableSeconds: number };
   /** Credits for one optional feature over one document of `pages` pages. */
   featureCredits(feature: DocumentFeature, pages: number): number;
   /** Credits for chart & diagram export (per visual a generator model read, exported or not). */
@@ -301,6 +303,9 @@ export function assertPricingProvider(value: unknown): asserts value is PricingP
   if (typeof provider.version !== "string" || !provider.version.trim() || provider.version.length > 64) throw new Error("pricing provider version must be a non-empty string");
   for (const method of REQUIRED_METHODS) {
     if (typeof provider[method] !== "function") throw new Error(`pricing provider ${provider.id} has no ${String(method)}()`);
+  }
+  if (provider.chatTranscriptionPrice !== undefined && typeof provider.chatTranscriptionPrice !== "function") {
+    throw new Error(`pricing provider ${provider.id} has an invalid chatTranscriptionPrice()`);
   }
   const plans = provider.plans;
   if (!Number.isSafeInteger(provider.pageEquivalentAllowance) || provider.pageEquivalentAllowance! < 1 || provider.pageEquivalentAllowance! > 64) {

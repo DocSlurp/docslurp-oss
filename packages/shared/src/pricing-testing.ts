@@ -36,6 +36,7 @@ export const DISTINCT_TEST_PRICING: Partial<PricingProvider> = {
   searchCredits: (searches, { llmStrategies, hostedRerank, providerCostCents }) =>
     Math.max(0, searches) * (llmStrategies ? 3 : hostedRerank ? 5 : 1) * 0.01 + Math.max(0, providerCostCents ?? 0) * 1.5,
   chatAnswerCredits: () => 2,
+  chatTranscriptionPrice: () => ({ creditsPerMinute: 1, minimumBillableSeconds: 1 }),
   featureCredits: (feature, pages) => (feature === "documentSummary" ? 0.3 : 0.4 * Math.max(1, Math.ceil(Math.max(0, pages) / 8))),
   visualExportCredits: ({ visuals, callsPerVisual }) => Math.max(0, visuals) * Math.max(0, callsPerVisual) * 0.07,
   visualExportRetryCredits: () => 0.07,
