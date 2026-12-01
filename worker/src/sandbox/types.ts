@@ -147,11 +147,15 @@ export class SandboxInfrastructureError extends SandboxRunError {
    */
   readonly blameDocumentId: string | undefined;
 
-  constructor(message: string, usage?: UsageEvent, options?: { cause?: unknown; afterCommand?: boolean; blameDocumentId?: string }) {
+  /** The whole session is unusable (closed), not one VM: a shared session that reports it is retired. */
+  readonly sessionLevel: boolean;
+
+  constructor(message: string, usage?: UsageEvent, options?: { cause?: unknown; afterCommand?: boolean; blameDocumentId?: string; sessionLevel?: boolean }) {
     super(message, usage, options);
     this.name = "SandboxInfrastructureError";
     this.afterCommand = options?.afterCommand === true;
     this.blameDocumentId = options?.blameDocumentId;
+    this.sessionLevel = options?.sessionLevel === true;
   }
 
   /** Whether this failure strikes some document (the running one, or the one it blames). */
@@ -254,6 +258,11 @@ export interface ParserSandboxProvider<C = Record<string, unknown>> {
   openSession(config: C, context: SandboxSessionContext): Promise<SandboxSession>;
   /** Stop warm compute the provider keeps between sessions (worker shutdown, after activities drained). Optional. */
   drain?(): Promise<void>;
+  /**
+   * Make the scanner snapshot for `scanner` ready (built, or found where workers share them) without opening a session:
+   * the background build when the signature set changes, while the previous snapshot keeps serving. Optional.
+   */
+  prepareScanner?(config: C, scanner: ScannerSessionSpec): Promise<void>;
 }
 
 /**
@@ -268,6 +277,11 @@ export interface ScannerSessionSpec {
   signatureSetHash: string;
   /** The daily signature version read on the host from the staged header; the daemon must report the same. */
   expectedVersion: number;
+  /**
+   * Whether a detection name is in the loaded signature set (or a known heuristic), checked on the host. A scan reporting
+   * any other name is an error verdict and its VM is recycled. Absent: only the strict name charset applies.
+   */
+  knownName?: (name: string) => Promise<boolean>;
 }
 
 export interface SandboxSessionContext {

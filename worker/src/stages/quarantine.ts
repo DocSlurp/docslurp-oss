@@ -78,9 +78,11 @@ export class QuarantineStage implements Stage {
     }
 
     const documents = healthyDocuments(state);
-    // Snapshot flag on: each document's checks run in their own scanner session, whose VMs are restored from the clean
-    // snapshot and terminated when the document's checks finish. No VM ever serves a second document (council M1): a
-    // document that compromised the daemon could otherwise answer for every later one. Off: the stage runs as before.
+    // Snapshot flag on: each document's checks run in a scanner session whose VMs are restored from the clean snapshot.
+    // With warm reuse (DOCSLURP_QUARANTINE_SCANNER_REUSE, default on) that is the worker's shared session: its VMs serve
+    // documents of any run or organization (AGENTS.md, owner 2026-11-17, superseding council M1), each replaced on any scan
+    // error and after a bounded number of scans; results return only to the asking document. Reuse off: a session of its
+    // own per document, closed when its checks finish. Snapshot flag off: the stage runs as before.
     const snapshot = quarantineScanSnapshotEnabled();
     const perDocument = <T>(fn: () => Promise<T>): Promise<T> => snapshot ? this.runner.withMalwareScanner(fn) : fn();
     await runDocuments(documents, state.docConcurrency, async (document) => {
