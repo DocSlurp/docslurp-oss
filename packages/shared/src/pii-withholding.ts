@@ -398,7 +398,21 @@ export function pageOffsets(text: string, pageCount: number | null | undefined):
   return ranges.length === pageCount ? ranges : null;
 }
 
-/** Pages a match covers (both pages of a match that spans a break), or null when attribution is unknown. */
+function firstRangeWhere(
+  ranges: readonly { start: number; end: number }[],
+  predicate: (range: { start: number; end: number }) => boolean,
+): number {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (predicate(ranges[middle]!)) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
+/** Pages a match covers in the sorted `pageOffsets` ranges, or null when attribution is unknown. */
 export function pagesOfMatch(
   offsets: Array<{ start: number; end: number }> | null,
   charOffset: number,
@@ -407,10 +421,9 @@ export function pagesOfMatch(
   if (!offsets || !Number.isSafeInteger(charOffset) || charOffset < 0) return null;
   const last = charOffset + Math.max(1, length) - 1;
   const pages: number[] = [];
-  offsets.forEach((range, index) => {
-    // A page owns [start, end]; its trailing `\f` (at `end`) counts with it.
-    if (charOffset <= range.end && last >= range.start) pages.push(index + 1);
-  });
+  // A page owns [start, end]; its trailing `\f` at `end` counts with it.
+  const first = firstRangeWhere(offsets, (range) => range.end >= charOffset);
+  for (let index = first; index < offsets.length && offsets[index]!.start <= last; index++) pages.push(index + 1);
   return pages.length > 0 ? pages : null;
 }
 
@@ -457,24 +470,32 @@ export function withholdTextSections(
 ): { text: string; withheldSectionCount: number } {
   if (matches.length === 0) return { text, withheldSectionCount: 0 };
   const sections = markdownSections(text);
-  const hit = new Set<number>();
+  // Mark just the ends of each overlapping interval, then render in one pass.
+  const changes = new Int32Array(sections.length + 1);
   for (const match of matches) {
     const last = match.charOffset + Math.max(1, match.length) - 1;
-    sections.forEach((section, index) => {
-      if (match.charOffset < section.end && last >= section.start) hit.add(index);
-    });
+    if (Number.isNaN(last)) continue;
+    const start = firstRangeWhere(sections, (range) => range.end > match.charOffset);
+    const end = firstRangeWhere(sections, (range) => range.start > last);
+    if (start >= end) continue;
+    changes[start]!++;
+    changes[end]!--;
   }
-  if (hit.size === 0) {
+  let active = 0;
+  let withheldSectionCount = 0;
+  const out = sections.map((section, index) => {
+    active += changes[index]!;
+    const original = text.slice(section.start, section.end);
+    if (active === 0) return original;
+    withheldSectionCount++;
+    const trailing = original.slice(original.trimEnd().length);
+    return `${PII_WITHHELD_SECTION_TEXT}${trailing || "\n\n"}`;
+  });
+  if (withheldSectionCount === 0) {
     // A match outside the text it claims to be in cannot be placed: withhold everything.
     return { text: PII_WITHHELD_SECTION_TEXT, withheldSectionCount: Math.max(1, sections.length) };
   }
-  const out = sections.map((section, index) => {
-    if (!hit.has(index)) return text.slice(section.start, section.end);
-    const original = text.slice(section.start, section.end);
-    const trailing = /\s*$/.exec(original)?.[0] ?? "";
-    return `${PII_WITHHELD_SECTION_TEXT}${trailing || "\n\n"}`;
-  });
-  return { text: out.join(""), withheldSectionCount: hit.size };
+  return { text: out.join(""), withheldSectionCount };
 }
 
 /** A retrieval hit as the withholding filter sees it (search results, chat citations, page hits). */

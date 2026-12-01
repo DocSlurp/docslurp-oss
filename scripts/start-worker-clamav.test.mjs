@@ -61,7 +61,9 @@ else {if(${updateFails})process.exit(23);fs.writeFileSync(${JSON.stringify(versi
   await writeFile(
     join(bin, "node"),
     `#!${process.execPath}
-const fs=require('node:fs');if(process.argv[2]?.includes('check-worker-prerequisites'))process.exit(0);fs.writeFileSync(${JSON.stringify(worker)},'started');
+const fs=require('node:fs');if(process.argv[2]?.includes('check-worker-prerequisites'))process.exit(0);
+require('node:assert/strict').deepEqual(process.argv.slice(2,4),['--enable-experimental-regexp-engine-on-excessive-backtracks','--regexp-backtracks-before-fallback=10000']);
+fs.writeFileSync(${JSON.stringify(worker)},'started');
 ${workerSignal ? `for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{fs.writeFileSync(${JSON.stringify(worker)},signal);setTimeout(()=>process.exit(0),${drainMs})});setInterval(()=>{},1000);` : `setTimeout(()=>process.exit(${workerCode}),300);`}
 `,
     { mode: 0o755 },

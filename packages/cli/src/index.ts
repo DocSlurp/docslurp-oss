@@ -150,7 +150,7 @@ function usage(): void {
   docslurp extract-status <extractId> [--json]
   docslurp extract-download <extractId>
   docslurp full-index [--project <id|slug|name>] [--document <id>] [--estimate] [--watch]
-  docslurp reindex [--project <id|slug|name>] [--embedding-profile <profile>] [--late-chunking <on|off>] [--late-chunking-window <1-6>] [--chunk-overlap <on|off>] [--contextual-preambles <on|off>] [--vector-backends <a,b>] [--confirm <signature>] [--estimate] [--json]
+  docslurp reindex [--project <id|slug|name>] [--embedding-profile <profile>] [--late-chunking <on|off>] [--late-chunking-window <1-6>] [--chunk-overlap <on|off>] [--contextual-preambles <on|off>] [--chunk-preamble <contextual|structural|none>] [--vector-backends <a,b>] [--confirm <signature>] [--estimate] [--json]
   docslurp reprocess <runId> [--stage-from <stage>] [--quality <fastest|auto|smartest>] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch]
   docslurp summary-tree backfill [--project <id|slug|name>] --max-cost-cents <n> [--estimate] [--watch] [--json]
   docslurp summary-tree status [--project <id|slug|name>] [--json]
@@ -372,7 +372,7 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "project", "api-url", "api-key", "run", "source", "out", "queries-file", "concurrency", "min-score", "session", "canonical-id", "path",
   "template", "document", "stage-from", "retention-days", "download", "quality", "visuals", "chart-export", "idempotency-key",
   "timeout", "limit", "cursor", "mode", "summary-tree", "tier", "reasoning", "months", "indexing", "model", "scopes", "profile",
-  "max-cost-cents", "embedding-profile", "chunk-overlap", "contextual-preambles", "confirm", "late-chunking", "late-chunking-window", "vector-backends",
+  "max-cost-cents", "embedding-profile", "chunk-overlap", "contextual-preambles", "chunk-preamble", "confirm", "late-chunking", "late-chunking-window", "vector-backends",
 ]);
 
 const camel = (name: string) => name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -1326,6 +1326,11 @@ export function reindexBody(flags: Record<string, string | boolean>): { pipeline
   if (overlap !== undefined) pipeline.chunkOverlap = overlap;
   const preambles = onOff("contextual-preambles", flags.contextualPreambles);
   if (preambles !== undefined) pipeline.contextualChunkPreambles = preambles;
+  if (flags.chunkPreamble !== undefined) {
+    const mode = String(flags.chunkPreamble);
+    if (!["contextual", "structural", "none"].includes(mode)) throw new Error("--chunk-preamble must be contextual, structural or none.");
+    pipeline.chunkPreamble = mode;
+  }
   return {
     ...(Object.keys(pipeline).length ? { pipeline } : {}),
     ...(typeof flags.confirm === "string" && flags.confirm ? { confirmEstimate: flags.confirm } : {}),

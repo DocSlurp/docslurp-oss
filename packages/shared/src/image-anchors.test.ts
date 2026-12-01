@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
-  imageAltForMarkdown, imageAnchorMarkdown, insertImageAnchors, markdownBlocks, mergeImageResult, parseImageAnchorLine, stripImageAnchors,
+  imageAltForMarkdown, imageAnchorMarkdown, imageAnchorsToAltText, insertImageAnchors, markdownBlocks, mergeImageResult, parseImageAnchorLine, stripImageAnchors,
 } from "./image-anchors.js";
 
 const vectors = JSON.parse(readFileSync(new URL("../test-vectors/markdown-blocks.json", import.meta.url), "utf8")) as Array<{ name: string; page: string; blocks: Array<[number, number]> }>;
@@ -36,6 +36,30 @@ describe("image reference syntax", () => {
     const line = imageAnchorMarkdown({ artifactId: "d:a.webp", pageNumber: 1, occurrence: 0, alt: "](https://evil.example/x) [click" });
     expect(line.startsWith("![\\](https://evil.example/x) \\[click](docslurp-artifact:d:a.webp#p1o0)")).toBe(true);
     expect(parseImageAnchorLine(line)?.artifactId).toBe("d:a.webp");
+  });
+});
+
+describe("imageAnchorsToAltText", () => {
+  it("replaces inline references without changing other Markdown image targets", () => {
+    const imported = "![External](https://example.com/chart.png)";
+    const first = ref("figure-one", 1, 0, "Revenue [2026] \\ by quarter");
+    const second = ref("figure-two", 1, 1, "Profit margin");
+    expect(imageAnchorsToAltText(`Source ${first} and ${imported} plus ${second}.`))
+      .toBe(`Source Revenue [2026] \\ by quarter and ${imported} plus Profit margin.`);
+  });
+
+  it("keeps incomplete targets and resumes at the next inline reference", () => {
+    const incomplete = "![Previous caption](docslurp-artifact:old-figure)";
+    expect(imageAnchorsToAltText(`${incomplete} and ${ref("new-figure", 1, 0, "Current caption")}`))
+      .toBe(`${incomplete} and Current caption`);
+  });
+
+  it("walks a long inline caption and preserves unrelated Markdown", () => {
+    const caption = "An archived caption with details. ".repeat(2_048).trimEnd();
+    const started = performance.now();
+    expect(imageAnchorsToAltText(`Before ![${caption}](docslurp-artifact:figure#p1o0) after`))
+      .toBe(`Before ${caption} after`);
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });
 

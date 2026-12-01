@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKER_ENTRYPOINT="${ROOT_DIR}/vendor-artifacts/operator-config/worker-host.mjs"
+# V8 flags must be CLI arguments because Node rejects them in NODE_OPTIONS.
+WORKER_NODE_FLAGS=(--enable-experimental-regexp-engine-on-excessive-backtracks --regexp-backtracks-before-fallback=10000)
 VENV="${DOCSLURP_WORKER_VENV:-${ROOT_DIR}/.venv}"
 INSTALL_ON_STARTUP="${DOCSLURP_WORKER_INSTALL_HEAVY_DEPS_ON_STARTUP:-true}"
 REQUIREMENTS_MODE="${DOCSLURP_WORKER_REQUIREMENTS_MODE:-auto}"
@@ -506,7 +508,7 @@ run_worker_with_updater() {
   local pending_signal="" exited="" status=0
   trap 'pending_signal=TERM' TERM
   trap 'pending_signal=INT' INT
-  node "$WORKER_ENTRYPOINT" &
+  node "${WORKER_NODE_FLAGS[@]}" "$WORKER_ENTRYPOINT" &
   WORKER_PID="$!"
   trap 'stop_worker TERM; exit 143' TERM
   trap 'stop_worker INT; exit 130' INT
@@ -647,5 +649,5 @@ configure_runtime_memory_budgets
 if [[ -n "${FRESHCLAM_PID}" ]]; then
   run_worker_with_updater
 else
-  exec node "$WORKER_ENTRYPOINT"
+  exec node "${WORKER_NODE_FLAGS[@]}" "$WORKER_ENTRYPOINT"
 fi
