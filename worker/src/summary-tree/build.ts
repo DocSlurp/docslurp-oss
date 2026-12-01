@@ -36,6 +36,7 @@ import {
   SummaryTreeBuildInProgress,
   touchSummaryTreeBuild,
   watchSummaryTreeArtifact,
+  assertSummaryTreeExecution,
   withSummaryTreeDocumentLock,
   upsertSummaryTreeNodes,
   writeSummaryTreeState as writeSummaryTreeStateRow,
@@ -479,9 +480,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     await writeSummaryTreeState(deps.sql, { scope, documentId, runId: prior.runId ?? runId, status: "building", configHash: prior.configHash, space: priorSpace });
     await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
       stopReason();
+      if (execution) await assertSummaryTreeExecution(tx, scope, execution);
       if (priorSpace) await deps.deleteDocumentRows({ sql: tx, scope, space: priorSpace, documentIds: [documentId], root: deps.lanceRoot });
       await deleteSummaryTreeNodes(tx, scope, documentId, "all");
-    }, execution);
+    });
   };
 
   const skip = async (detail: NonNullable<SummaryTreeBuildStats["summaryTreeSkipDetail"]>, skipReason: SummaryTreeSkipReason): Promise<SummaryTreeBuildResult> => {
@@ -964,9 +966,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       return await writePartial(`coverage:${[...new Set(violations.map((violation) => violation.kind))].sort().join(",") || "missing-root"}`);
     }
 
-    // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
-    const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
-      stopReason();
+    const preparePublication = async (tx: Client): Promise<void> => {
+      // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
       const keep = nodeIds.slice(0, tree.nodes.length);
       const stale = await staleSummaryTreeNodeIds(tx, scope, documentId, keep);
       if (stale.length > 0) {
@@ -974,23 +975,35 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         await deleteSummaryTreeNodes(tx, scope, documentId, stale);
         stats.staleRowsDeleted = stale.length;
       }
+      await compactSummaryTreeArtifact(deps.artifacts, artifactRoot, tree.nodes.map((_, nodeIndex) => ({ hash: hashes[nodeIndex]!, ...summaries.get(nodeIndex)! })));
+    };
+
+    // The document lock guards staged storage while a run retry can proceed. Only publishing ready for search
+    // needs the short Postgres transaction that also locks the run's generation.
+    if (execution) await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      stopReason();
+      await assertSummaryTreeExecution(tx, scope, execution);
+      await preparePublication(tx);
+    });
+    const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      stopReason();
+      if (!execution) await preparePublication(tx);
       await linkSummaryTreeNodes(tx, {
         scope, documentId,
         links: tree.nodes.map((node, nodeIndex) => ({ id: nodeIds[nodeIndex]!, parentId: node.parent === null ? null : nodeIds[node.parent]!, ordinal: nodeIndex })),
-    });
-    await compactSummaryTreeArtifact(deps.artifacts, artifactRoot, tree.nodes.map((_, nodeIndex) => ({ hash: hashes[nodeIndex]!, ...summaries.get(nodeIndex)! })));
+      });
 
-    // The invariant is read back from Postgres, after the last write, and decides whether the tree is served.
-    const coverage = await readSummaryTreeCoverage(tx, { scope, documentId, leafChunkIndexes: tree.leafChunkIndexes });
-    const problems = summaryTreeCoverageProblems(coverage, { nodes: tree.nodes.length, rootId: nodeIds[tree.root!]! });
-    if (problems.length > 0) return problems;
+      // The invariant is read back from Postgres, after the last write, and decides whether the tree is served.
+      const coverage = await readSummaryTreeCoverage(tx, { scope, documentId, leafChunkIndexes: tree.leafChunkIndexes });
+      const problems = summaryTreeCoverageProblems(coverage, { nodes: tree.nodes.length, rootId: nodeIds[tree.root!]! });
+      if (problems.length > 0) return problems;
 
-    await publishSummaryTreeRoot(tx, { scope, documentId, runId, owner, summary: summaries.get(tree.root!)! });
-    await writeSummaryTreeState(tx, {
-      scope, documentId, runId, status: "ready", configHash: contextKey, space,
-      leafCount: index.leaves.length, nodeCount: tree.nodes.length, levelCount: stats.levels, rootNodeId: nodeIds[tree.root!]!,
-    });
-    return [];
+      await publishSummaryTreeRoot(tx, { scope, documentId, runId, owner, summary: summaries.get(tree.root!)! });
+      await writeSummaryTreeState(tx, {
+        scope, documentId, runId, status: "ready", configHash: contextKey, space,
+        leafCount: index.leaves.length, nodeCount: tree.nodes.length, levelCount: stats.levels, rootNodeId: nodeIds[tree.root!]!,
+      });
+      return [];
     }, execution);
     if (finalProblems.length > 0) return await writePartial(`coverage:${finalProblems.join(",")}`);
     await deps.flushUsage?.();

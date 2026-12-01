@@ -10,6 +10,7 @@ import {
 } from "@docslurp/shared";
 import type { Sql } from "postgres";
 import { StaleExecutionError } from "../db/execution-ownership.js";
+import { retryTransaction } from "../db/transaction-retry.js";
 
 /*
  * Postgres side of one document's summary tree: the state row (`document_summary_trees`), the node registry
@@ -143,13 +144,12 @@ function summaryTreePiiAllows(row: { status: string | null; pii: unknown; indexi
   return Number(row.withheld_count) === 0 && !row.withdrawn;
 }
 
-/** Take the run lock before the document lock, so replacement waits for this publication transaction. */
-export async function lockSummaryTreeExecution(sql: Client, scope: SummaryTreeScope, execution: SummaryTreeExecution): Promise<void> {
+export async function assertSummaryTreeExecution(sql: Client, scope: SummaryTreeScope, execution: SummaryTreeExecution, lock = false): Promise<void> {
   const [run] = await sql`
     select id from project_runs where id = ${execution.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
       and execution_generation is not distinct from ${execution.generation}
       and status in ('queued', 'processing') and control_state is distinct from 'dead-letter'
-    for share
+    ${lock ? sql`for share nowait` : sql``}
   `;
   if (!run) throw new StaleExecutionError();
 }
@@ -157,7 +157,6 @@ export async function lockSummaryTreeExecution(sql: Client, scope: SummaryTreeSc
 export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: SummaryTreeScope, documentId: string, owner: string | undefined, work: (tx: Client) => Promise<T>, execution?: SummaryTreeExecution): Promise<T> {
   assertScope(scope);
   const run = async (tx: Client): Promise<T> => {
-    if (execution) await lockSummaryTreeExecution(tx, scope, execution);
     const [document] = await tx<Array<{ id: string; status: string | null; pii: unknown; indexing_mode: string | null; withheld_count: number; redacted_detection: boolean; withdrawn: boolean }>>`
       select id, status, indexing_mode, metadata->'pii' as pii,
         coalesce(jsonb_array_length(case when jsonb_typeof(metadata->'pii'->'withheldArtifactUris') = 'array'
@@ -176,11 +175,15 @@ export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: Summary
           and status = 'building' and build_owner = ${owner}`;
       if (!held) throw new SummaryTreeStateRefused("Another builder or withdrawal took the tree");
     }
+    // Wait for document storage work before locking the run. If a run writer already owns the run lock, release
+    // this document lock and retry so a writer that also needs the document cannot form a lock cycle.
+    if (execution) await assertSummaryTreeExecution(tx, scope, execution, true);
     return work(tx);
   };
-  return typeof (sql as { begin?: unknown }).begin === "function"
-    ? await sql.begin((tx) => run(tx as unknown as Client)) as T
-    : await run(sql);
+  if (typeof (sql as { begin?: unknown }).begin !== "function") return run(sql);
+  const transaction = async () => await sql.begin((tx) => run(tx as unknown as Client)) as T;
+  // A fenced callback only changes Postgres. Storage operations use the document lock on its own.
+  return execution ? retryTransaction("summary publication", transaction, { retryLockUnavailable: true }) : transaction();
 }
 
 /** A durable recovery watch exists before the first object PUT. It survives document deletion,
