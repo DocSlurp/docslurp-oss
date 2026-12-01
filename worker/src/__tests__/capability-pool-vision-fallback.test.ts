@@ -97,6 +97,21 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(bodies).toHaveLength(0);
   });
 
+  it("tries only an admitted fallback after refusing the inherited default before dispatch", async () => {
+    glmOutage = true;
+    const calls: unknown[] = [];
+    installTestPricing({ automaticCallValueUsd: call => {
+      calls.push(call);
+      return call.role === "fallback" ? 1 : Number.NaN;
+    } });
+
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
+    expect(bodies.map(body => body.model)).toEqual(["openai/gpt-6-luna"]);
+    expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
+  });
+
   it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {
     const { result } = await readPage({ pageRead: true });
     expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.us", text: "# Page" });

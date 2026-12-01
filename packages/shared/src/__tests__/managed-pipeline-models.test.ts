@@ -28,9 +28,13 @@ describe("managed pipeline model fields", () => {
     const reload = (pipeline: typeof inherited) => normalizePipelineFeatures(JSON.parse(JSON.stringify(pipeline)));
 
     expect(applyDefaultVisionOverride(reload(inherited), env).vision.modelUri).toBe(env.DOCSLURP_VISION_MODEL_URI);
+    for (const pipeline of [normalizePipelineFeatures(defaultPipelineFeatures), mergePipelineFeatures(null, { summarize: true })]) {
+      expect(applyDefaultVisionOverride(reload(pipeline), env).vision.modelUri).toBe(env.DOCSLURP_VISION_MODEL_URI);
+    }
     for (const pipeline of [pinned, merged]) {
       expect(applyDefaultVisionOverride(reload(pipeline), env).vision.modelUri).toBe(modelUri);
     }
+    expect(publicPipelineFeatureOverridesSchema.safeParse({ visionModelFromProfile: true }).success).toBe(false);
   });
 
   it("finds every backend model, provider and route a raw request sets", () => {

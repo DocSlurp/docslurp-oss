@@ -114,9 +114,9 @@ export function initializeCapabilityPools(env: Env = process.env, log: (line: st
 /**
  * The deployment's automatic vision fallback for a page read on `model` when the project names none:
  * DOCSLURP_VISION_FALLBACK_MODEL (`off` disables it), else the next automatic member of the vision pool after the
- * member serving `model`. The built-in primary can wrap to an earlier automatic member in the pool.
+ * member serving `model`. An inherited primary can wrap to an earlier automatic member in the pool.
  */
-export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools()): string | null {
+export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools(), inheritedDefault = false): string | null {
   const configured = env.DOCSLURP_VISION_FALLBACK_MODEL?.trim();
   if (configured === "off" || !visionPoolFallbackEnabled(env)) return null;
   const primary = poolMemberForModel("vision", model, "read", pools);
@@ -128,7 +128,9 @@ export function defaultVisionFallbackModel(model: string, env: Env = process.env
   const members = pools.vision;
   const index = members.findIndex((member) => member.id === primary.id);
   const candidates = members.slice(index + 1);
-  if (primary.model === defaultVisionConfig.modelUri) candidates.push(...members.slice(0, index));
+  if (inheritedDefault && primary.model === defaultVisionConfig.modelUri) {
+    candidates.push(...members.slice(0, index));
+  }
   const next = candidates
     .find((member) => member.kind === "llm" && member.stage === "read" && member.automaticFailover);
   return next && next.kind === "llm" ? next.model : null;

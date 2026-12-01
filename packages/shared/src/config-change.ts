@@ -285,6 +285,7 @@ export function analyzePipelineChange(
   // a request option the vectors do not depend on) never re-index.
   const identityUnchanged = indexConfigHash(indexConfigOf(before)) === indexConfigHash(indexConfigOf(after));
   for (const field of Object.keys(PIPELINE_FIELD_IMPACT) as Array<keyof PipelineFeatures>) {
+    if (field === "visionModelFromProfile") continue; // Internal provenance, not a project setting.
     if (pipelineValuesEqual(before[field], after[field])) continue;
     const rule = PIPELINE_FIELD_IMPACT[field];
     let fieldKind = typeof rule === "function" ? rule(before, after, ctx) : rule;

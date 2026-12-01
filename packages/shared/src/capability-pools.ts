@@ -253,8 +253,8 @@ const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
   // math 1.000). Azure us with the transcription prompt: 0.935.
   llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: VISION_LUNA_HOSTS,
     automaticFailover: true, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate" }),
-  // The fallback from Luna, on the second read's GLM
-  // hosts under their ceiling: composite 0.932 on wafer/us, 0.927 on morph/fp8. Admitted per call by the margin gate.
+  // This member describes the GLM fallback route. The primary profile has a different host set.
+  // The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
   llmMember({ capability: "vision", stage: "read", engine: "glm-5.3-flash", model: "llm://openrouter/z-ai/glm-5.3-flash", hosts: GLM_FALLBACK_CEILING.hosts,
     automaticFailover: true, quality: { value: 0.932, evalRef: GLM_WAFER_RUN }, pagesPerDollar: { value: 3454, evalRef: GLM_WAFER_RUN }, admission: "margin-gate",
     priceCeiling: GLM_FALLBACK_CEILING }),

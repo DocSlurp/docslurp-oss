@@ -814,6 +814,7 @@ export const defaultPipelineFeatures: PipelineFeatures = {
   documentExtraction: defaultDocumentExtractionConfig,
   visionFallback: true,
   vision: defaultVisionConfig,
+  visionModelFromProfile: true,
   htmlExtraction: false,
   markdownExtraction: true,
   embed: true,
@@ -1126,6 +1127,7 @@ export type PipelineFeatureOverrides = Omit<
 export function normalizePipelineFeatures(
   source?: PipelineFeatureOverrides | PipelineFeatures | null,
 ): PipelineFeatures {
+  const suppliedBuiltInVision = source?.vision === defaultVisionConfig;
   source = convertExtractionConfigInput(migrateLegacyQualitySettings(migrateStoredModelSettings(source))).value;
   // Privacy-only configuration must never opt into a hosted embedding call.
   // Explicit model/profile selections still pass through the privacy validator.
@@ -1154,12 +1156,12 @@ export function normalizePipelineFeatures(
   const vision = { ...visionBase, ...source?.vision };
   const visionModelFromProfile = vision.profile === defaultVisionConfig.profile
     && vision.modelUri === defaultVisionConfig.modelUri
-    && (source?.vision?.modelUri === undefined || source.visionModelFromProfile);
+    && (suppliedBuiltInVision || source?.vision?.modelUri === undefined || source.visionModelFromProfile);
   const { visionModelFromProfile: _storedVisionModelSource, ...settings } = source ?? {};
   return withChunkPreambleInStep(pipelineFeaturesSchema.parse({
     ...defaultPipelineFeatures,
     ...settings,
-    ...(visionModelFromProfile ? { visionModelFromProfile: true } : {}),
+    visionModelFromProfile: visionModelFromProfile || undefined,
     textGeneration: {
       ...defaultTextGenerationConfig,
       ...(source?.textGeneration ?? {}),
@@ -1531,7 +1533,10 @@ export function mergePipelineFeatures(
 }
 
 // `readScans` is input-only: mergePipelineFeatures converts it against the project (it is never stored).
-const pipelineFeatureKeys = new Set(Object.keys(defaultPipelineFeatures).concat(["outputSchema", "restartFromStage", "readScans", "chunkPreamble"]));
+const pipelineFeatureKeys = new Set(
+  Object.keys(defaultPipelineFeatures).filter(key => key !== "visionModelFromProfile")
+    .concat(["outputSchema", "restartFromStage", "readScans", "chunkPreamble"]),
+);
 
 /**
  * Validates partial pipeline overrides (as sent with an upload) without

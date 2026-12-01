@@ -418,20 +418,21 @@ export async function executeVisionRuntime(args: {
     if (problem) throw new VisionRouteRegionError(problem);
   }
   const primaryMember = pageRead ? visionPoolMemberId(selected.modelUri) : null;
+  const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
   // The project's fallback, else (page reads in a run only, behind the flag) the deployment's pool default.
   const poolDefault = !selected.remoteFallbackModelUri && pageRead && args.gate && selected.runtime !== "remote-openai"
-    ? defaultVisionFallbackModel(selected.modelUri)
+    ? defaultVisionFallbackModel(selected.modelUri, process.env, undefined, inheritedDefault)
     : null;
   const fallbackUri = selected.remoteFallbackModelUri ?? poolDefault;
   // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
   // separate pool fallback route, which has a different host list and request ceiling.
-  const primaryDecision = args.gate && pageRead && args.visionModelFromProfile && selected.modelUri === defaultVisionConfig.modelUri
-    ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
-        kind: "page-transcription",
-        route: visionAutomaticRoute(selected.modelUri),
-      })
-    : null;
   try {
+    const primaryDecision = args.gate && pageRead && inheritedDefault
+      ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
+          kind: "page-transcription",
+          route: visionAutomaticRoute(selected.modelUri),
+        })
+      : null;
     const served = await runRouteVisionRequest(selected, selected.prompt, routeArgs);
     if (primaryDecision) {
       reportAutomaticCallOutcome(primaryDecision, {
@@ -450,11 +451,11 @@ export async function executeVisionRuntime(args: {
     if (!fallbackUri || selected.runtime === "remote-openai") {
       throw error;
     }
-    // The pool default fails over only when the primary could not serve: no host under its routing constraints, a timeout
-    // or a server error, with nothing billed. A content-filter refusal, a refused input or a billed rejected answer is the
-    // page's answer, not an outage.
+    // Pool fallback covers an eligible outage or a refusal before the request was sent.
+    // Content-filter and input refusals after dispatch are the page's answer.
+    const primaryRefused = error instanceof AutomaticCallRefusedError;
     const outage = poolDefault ? visionOutageReason(error, args.signal) : null;
-    if (poolDefault && !outage) throw error;
+    if (poolDefault && !outage && !(primaryRefused && !args.signal?.aborted)) throw error;
     if (args.gate) {
       const problem = visionPageRouteRegionProblem(fallbackUri);
       if (problem) {
@@ -464,11 +465,12 @@ export async function executeVisionRuntime(args: {
     }
     const fallbackMember = visionPoolMemberId(fallbackUri);
     const routingRefusal = findProviderRoutingExclusion(error);
-    const failoverReason = outage ?? (routingRefusal ? "routing" : "error");
+    const failoverReason = outage ?? (primaryRefused ? "margin" : routingRefusal ? "routing" : "error");
     // Whether the primary's attempt may have been billed: only a routing refusal with no billed attempt behind it is known
     // to be unbilled (no host accepted it), so the fallback is then the page's only billed read. Anything else counts as
     // billed (fail closed: the pricing provider values that fallback lower).
-    const primaryBilled = !(routingRefusal && !findVisionOutputRejected(error) && !findVisionBilledUsage(error) && stop?.reason !== "route-overrun");
+    const primaryBilled = !primaryRefused
+      && !(routingRefusal && !findVisionOutputRejected(error) && !findVisionBilledUsage(error) && stop?.reason !== "route-overrun");
     // The deployment's pool default is sent on its member's route: its hosts under its price ceiling.
     const poolMember = !selected.remoteFallbackModelUri ? poolMemberForModel("vision", fallbackUri, "read", activeCapabilityPools()) : null;
     const ceiling = poolMember?.priceCeiling ?? null;

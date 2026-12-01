@@ -206,8 +206,9 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses Wafer US, Friendli and InferenceNet US. |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
-When `DOCSLURP_VISION_POOL_FALLBACK=on`, the GLM default can fall back to Luna
-after an eligible provider outage. A configured project fallback takes precedence.
+When `DOCSLURP_VISION_POOL_FALLBACK=on`, the inherited GLM default can try Luna
+after an eligible outage or a refusal before dispatch. A configured project
+fallback takes precedence. Both routes must pass the applicable admission checks.
 
 ### Global default override and kill switch
 
@@ -220,8 +221,6 @@ recording its source. The override is applied when a run or preview reads the
 pipeline.
 
 - Explicit `pipeline.vision.modelUri`, `model` or a non-default `profile` win.
-  A stored config that is identical to the default cannot be told apart from
-  an untouched project and follows the override.
 - Pipelines with `privacyMode` other than `standard` are never changed.
 - The value must be an `llm://` URI of a hosted model in the vision catalog, so
   spend is priced from list prices rather than the generic fallback. Anything
