@@ -8,9 +8,9 @@ CREATE TABLE IF NOT EXISTS docslurp_deploy.release_ledger (
   owner_proof bytea NOT NULL,
   source text NOT NULL CHECK (source IN ('local', 'actions')),
   candidate_sha text NOT NULL CHECK (candidate_sha ~ '^[a-f0-9]{40}$'),
-  candidate_images jsonb NOT NULL CHECK (jsonb_typeof(candidate_images) = 'object'),
-  previous_images jsonb NOT NULL CHECK (jsonb_typeof(previous_images) = 'object'),
-  previous_parser_env jsonb NOT NULL CHECK (jsonb_typeof(previous_parser_env) = 'object'),
+  candidate_images jsonb NOT NULL CHECK (jsonb_typeof(candidate_images) = 'object' AND octet_length(candidate_images::text) <= 4096),
+  previous_images jsonb NOT NULL CHECK (jsonb_typeof(previous_images) = 'object' AND octet_length(previous_images::text) <= 16384),
+  previous_parser_env jsonb NOT NULL CHECK (jsonb_typeof(previous_parser_env) = 'object' AND octet_length(previous_parser_env::text) <= 4096),
   phase text NOT NULL,
   lease_until timestamptz NOT NULL,
   started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -37,10 +37,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS release_ledger_one_open
 CREATE OR REPLACE FUNCTION docslurp_deploy.acquire_release(
   p_holder text, p_proof text, p_source text, p_sha text,
   p_candidate jsonb, p_previous jsonb, p_parser jsonb
-) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE active text;
 BEGIN
-  IF p_proof IS NULL OR p_proof !~ '^[a-f0-9]{64}$' THEN
+  IF p_holder IS NULL OR p_holder !~ '^[a-zA-Z0-9_-]{8,128}$' OR p_proof IS NULL OR p_proof !~ '^[a-f0-9]{64}$' THEN
     RAISE EXCEPTION 'Invalid release proof';
   END IF;
   SELECT holder INTO STRICT active FROM docslurp_deploy.release_lock WHERE singleton FOR UPDATE;
@@ -63,7 +63,7 @@ END
 $$;
 
 CREATE OR REPLACE FUNCTION docslurp_deploy.finish_release(p_holder text, p_proof text, p_outcome text)
-RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE active text;
 BEGIN
   IF p_outcome IS NULL OR p_outcome NOT IN ('success', 'failure') THEN
@@ -84,7 +84,7 @@ END
 $$;
 
 CREATE OR REPLACE FUNCTION docslurp_deploy.clear_stale_release(p_holder text, p_actor text, p_reason text)
-RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE active text;
 BEGIN
   IF nullif(btrim(p_actor), '') IS NULL OR nullif(btrim(p_reason), '') IS NULL THEN

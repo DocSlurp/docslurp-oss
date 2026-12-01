@@ -407,13 +407,28 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
   return statements;
 }
 
+export const RELEASE_DEPLOY_ROLE = "docslurp_release_deploy";
+
+export const RELEASE_ROLE_REQUIREMENTS_SQL = `
+  select not (rolsuper or rolcreatedb or rolcreaterole or rolreplication or rolbypassrls)
+    and not exists (select 1 from pg_catalog.pg_auth_members where member = pg_roles.oid)
+    and not exists (
+      select 1 from pg_catalog.pg_shdepend
+      where refclassid = 'pg_catalog.pg_authid'::regclass and refobjid = pg_roles.oid and deptype = 'o'
+    )
+    and not pg_catalog.has_database_privilege(oid, current_database(), 'CREATE')
+    and not exists (select 1 from pg_catalog.pg_namespace n where pg_catalog.has_schema_privilege(pg_roles.oid, n.oid, 'CREATE'))
+    as allowed
+  from pg_catalog.pg_roles where rolname = $1
+`;
+
 /**
  * Applies roleGrantStatements in one transaction on `client` (a `pg` Client
  * connected as the owner or a superuser). Returns the roles it reconciled;
  * does nothing when none of them exist.
  */
 export async function reconcileRoleGrants(client, { roles = DEFAULT_DB_ROLES, log = console.log } = {}) {
-  const releaseRole = "docslurp_release_deploy";
+  const releaseRole = RELEASE_DEPLOY_ROLE;
   const wanted = [roles.app, roles.worker, roles.backup, releaseRole];
   const { rows: roleRows } = await client.query("select rolname from pg_roles where rolname = any($1::text[])", [wanted]);
   const present = roleRows.map((row) => row.rolname);
@@ -462,22 +477,32 @@ export async function reconcileRoleGrants(client, { roles = DEFAULT_DB_ROLES, lo
     statements.push(`revoke all on function ${signature} from public`);
     for (const role of present) statements.push(`revoke all on function ${signature} from ${quoteIdent(role)}`);
   }
-  if (present.includes(releaseRole)) {
-    const { rows: [{ installed }] } = await client.query(
-      "select to_regprocedure('docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb)') is not null as installed",
-    );
-    if (installed) {
+  const { rows: [{ installed }] } = await client.query(
+    "select to_regprocedure('docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb)') is not null as installed",
+  );
+  if (installed) {
+    for (const grantee of ["public", ...present.map(quoteIdent)]) {
       statements.push(
-        `grant usage on schema docslurp_deploy to ${releaseRole}`,
-        `grant select on docslurp_deploy.release_lock to ${releaseRole}`,
-        `grant select (holder, source, candidate_sha, candidate_images, previous_images, previous_parser_env, phase, lease_until, started_at, finished_at, outcome, cleared_by, cleared_reason) on docslurp_deploy.release_ledger to ${releaseRole}`,
-        `grant execute on function docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb), docslurp_deploy.finish_release(text,text,text), docslurp_deploy.clear_stale_release(text,text,text) to ${releaseRole}`,
+        `revoke all privileges on schema docslurp_deploy from ${grantee}`,
+        `revoke all privileges on docslurp_deploy.release_lock, docslurp_deploy.release_ledger from ${grantee}`,
+        `revoke all privileges (holder) on docslurp_deploy.release_lock from ${grantee}`,
+        `revoke all privileges (holder, owner_proof, source, candidate_sha, candidate_images, previous_images, previous_parser_env, phase, lease_until, started_at, finished_at, outcome, cleared_by, cleared_reason) on docslurp_deploy.release_ledger from ${grantee}`,
       );
     }
+    if (present.includes(releaseRole)) statements.push(
+      `grant usage on schema docslurp_deploy to ${releaseRole}`,
+      `grant select on docslurp_deploy.release_lock to ${releaseRole}`,
+      `grant select (holder, source, candidate_sha, candidate_images, previous_images, previous_parser_env, phase, lease_until, started_at, finished_at, outcome, cleared_by, cleared_reason) on docslurp_deploy.release_ledger to ${releaseRole}`,
+      `grant execute on function docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb), docslurp_deploy.finish_release(text,text,text), docslurp_deploy.clear_stale_release(text,text,text) to ${releaseRole}`,
+    );
   }
   await client.query("begin");
   try {
     for (const statement of statements) await client.query(statement);
+    if (installed && present.includes(releaseRole)) {
+      const { rows: [identity] } = await client.query(RELEASE_ROLE_REQUIREMENTS_SQL, [releaseRole]);
+      if (!identity?.allowed) throw new Error("The release deploy role has elevated privileges, ownership or membership");
+    }
     await client.query("commit");
   } catch (error) {
     await client.query("rollback").catch(() => {});

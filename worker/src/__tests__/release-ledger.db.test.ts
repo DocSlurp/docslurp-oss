@@ -20,7 +20,14 @@ it("enforces release ownership, preserves history, and reconciles grants for a l
       await expect(sql`select holder from docslurp_deploy.release_lock`).rejects.toThrow(/permission denied/);
       await sql.unsafe("reset role");
     }
+    await sql.unsafe("grant create on schema docslurp_deploy to docslurp_release_deploy; grant update (holder) on docslurp_deploy.release_lock to docslurp_release_deploy; grant select (owner_proof) on docslurp_deploy.release_ledger to docslurp_release_deploy; grant usage on schema docslurp_deploy to docslurp_app; grant select on docslurp_deploy.release_ledger to docslurp_app");
     await reconcileRoleGrants(client, { log: () => {} });
+    const [drift] = await sql`select has_schema_privilege('docslurp_app', 'docslurp_deploy', 'USAGE') as app_access,
+      has_schema_privilege('docslurp_release_deploy', 'docslurp_deploy', 'CREATE') as deploy_create`;
+    expect(drift).toEqual({ app_access: false, deploy_create: false });
+    await sql.unsafe("grant docslurp_app to docslurp_release_deploy");
+    await expect(reconcileRoleGrants(client, { log: () => {} })).rejects.toThrow(/elevated privileges/);
+    await sql.unsafe("revoke docslurp_app from docslurp_release_deploy");
     await sql.unsafe(migration);
     await reconcileRoleGrants(client, { log: () => {} });
 
