@@ -12,8 +12,9 @@ const url = process.env.DATABASE_URL ?? "";
 const enabled = process.env.NATIVE_PG_TESTS === "1" && url !== "";
 
 it.skipIf(!enabled)("keeps the run writable during vector storage and fences the ready transition", async () => {
-  const pg = postgres(url, { max: 3 });
   const prefix = randomUUID();
+  const applicationName = `summary-publication-${prefix}`;
+  const pg = postgres(url, { max: 3, connection: { application_name: applicationName } });
   const userId = `${prefix}-user`;
   const scope = { orgId: `${prefix}-org`, projectId: `${prefix}-project` };
   const runId = `${prefix}-run`;
@@ -68,7 +69,30 @@ it.skipIf(!enabled)("keeps the run writable during vector storage and fences the
     const ready = { scope, space, documentId, runId, execution, status: "ready", expectOwner: owner } as const;
     await expect(writeSummaryTreeState(pg, ready)).rejects.toBeInstanceOf(StaleExecutionError);
     await writeSummaryTreeState(pg, replacement);
-    await writeSummaryTreeState(pg, { ...ready, execution: replacement.execution, expectOwner: replacement.buildOwner });
+
+    let checkpointLocked!: () => void;
+    const locked = new Promise<void>((resolve) => { checkpointLocked = resolve; });
+    let releaseCheckpoint!: () => void;
+    const checkpointReleased = new Promise<void>((resolve) => { releaseCheckpoint = resolve; });
+    const checkpoint = pg.begin(async (tx) => {
+      await tx`update project_runs set last_heartbeat_at = now() where id = ${runId}`;
+      checkpointLocked();
+      await checkpointReleased;
+    });
+    await Promise.race([locked, checkpoint.then(() => { throw new Error("No heartbeat write"); })]);
+    const publication = writeSummaryTreeState(pg, { ...ready, execution: replacement.execution, expectOwner: replacement.buildOwner });
+    try {
+      await expect.poll(async () => {
+        const [row] = await pg<{ waiting: boolean }[]>`select exists (
+          select 1 from pg_stat_activity where application_name = ${applicationName} and wait_event_type = 'Lock'
+            and query like '%select id from project_runs where id%'
+        ) as waiting`;
+        return row?.waiting;
+      }).toBe(true);
+    } finally {
+      releaseCheckpoint();
+      await Promise.all([checkpoint, publication]);
+    }
     expect(await pg`select status from document_summary_trees where document_id = ${documentId}`).toEqual([{ status: "ready" }]);
   } finally {
     write.mockRestore();

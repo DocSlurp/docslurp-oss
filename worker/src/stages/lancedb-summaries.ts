@@ -83,6 +83,8 @@ export type WriteSummaryRowsArgs = {
  * check takes): deleting the document, purging or archiving a replaced version (`for update ... skip locked`) and a
  * correction reindex (`for update`) each wait for the write to finish or run before its check. So whichever of them
  * commits, its own cleanup starts after every row this call wrote, and nothing lands behind a sweep that already ran.
+ * Ingest uses `for no key update` so a replacement cannot take the document's tree while staged vectors are written.
+ * The write uses the existing Lance attempt deadlines and retry budget.
  */
 export async function writeSummaryRows(args: WriteSummaryRowsArgs): Promise<VectorLocation> {
   const location = projectSummariesLocation(args.scope, args.space, args.root);

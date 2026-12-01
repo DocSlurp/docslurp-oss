@@ -149,7 +149,7 @@ export async function assertSummaryTreeExecution(sql: Client, scope: SummaryTree
     select id from project_runs where id = ${execution.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
       and execution_generation is not distinct from ${execution.generation}
       and status in ('queued', 'processing') and control_state is distinct from 'dead-letter'
-    ${lock ? sql`for share nowait` : sql``}
+    ${lock ? sql`for share` : sql``}
   `;
   if (!run) throw new StaleExecutionError();
 }
@@ -157,6 +157,9 @@ export async function assertSummaryTreeExecution(sql: Client, scope: SummaryTree
 export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: SummaryTreeScope, documentId: string, owner: string | undefined, work: (tx: Client) => Promise<T>, execution?: SummaryTreeExecution): Promise<T> {
   assertScope(scope);
   const run = async (tx: Client): Promise<T> => {
+    // Billing and run retries take the run before the document. Never wait here on document storage while holding
+    // the run: a busy document causes a retry after the document becomes available.
+    if (execution) await assertSummaryTreeExecution(tx, scope, execution, true);
     const [document] = await tx<Array<{ id: string; status: string | null; pii: unknown; indexing_mode: string | null; withheld_count: number; redacted_detection: boolean; withdrawn: boolean }>>`
       select id, status, indexing_mode, metadata->'pii' as pii,
         coalesce(jsonb_array_length(case when jsonb_typeof(metadata->'pii'->'withheldArtifactUris') = 'array'
@@ -165,7 +168,7 @@ export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: Summary
         exists (select 1 from document_summary_trees t where t.document_id = documents.id and t.error = 'pii-withheld') as withdrawn
       from documents where id = ${documentId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
         and purged_at is null and superseded_at is null and archived_at is null
-        for no key update
+        for no key update ${execution ? tx`nowait` : tx``}
     `;
     if (document && !summaryTreePiiAllows(document)) throw new SummaryTreeStateRefused("The document is not live in this project");
     if (!document) throw new SummaryTreeStateRefused("The document is not live in this project");
@@ -175,15 +178,19 @@ export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: Summary
           and status = 'building' and build_owner = ${owner}`;
       if (!held) throw new SummaryTreeStateRefused("Another builder or withdrawal took the tree");
     }
-    // Wait for document storage work before locking the run. If a run writer already owns the run lock, release
-    // this document lock and retry so a writer that also needs the document cannot form a lock cycle.
-    if (execution) await assertSummaryTreeExecution(tx, scope, execution, true);
     return work(tx);
   };
   if (typeof (sql as { begin?: unknown }).begin !== "function") return run(sql);
-  const transaction = async () => await sql.begin((tx) => run(tx as unknown as Client)) as T;
+  const transaction = async (attempt = 1) => {
+    if (attempt > 1) {
+      await sql`select id from documents where id = ${documentId} and org_id = ${scope.orgId} and project_id = ${scope.projectId} for no key update`;
+    }
+    return await sql.begin((tx) => run(tx as unknown as Client)) as T;
+  };
   // A fenced callback only changes Postgres. Storage operations use the document lock on its own.
-  return execution ? retryTransaction("summary publication", transaction, { retryLockUnavailable: true }) : transaction();
+  return execution
+    ? retryTransaction("summary publication", transaction, { retryIf: (error) => (error as { code?: string } | null)?.code === "55P03" })
+    : transaction();
 }
 
 /** A durable recovery watch exists before the first object PUT. It survives document deletion,

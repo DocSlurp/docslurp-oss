@@ -8,8 +8,8 @@ export interface ExecutionOwner {
 }
 
 export class StaleExecutionError extends Error {
-  constructor() {
-    super("Run execution ownership does not match");
+  constructor(options?: ErrorOptions) {
+    super("Run execution ownership does not match", options);
     this.name = "StaleExecutionError";
   }
 }

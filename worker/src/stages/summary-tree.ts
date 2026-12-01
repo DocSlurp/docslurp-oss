@@ -616,6 +616,19 @@ export class SummaryTreeStage implements Stage {
         runStop = "run-replaced";
       });
     });
-    if (runStop === "run-replaced") throw new StaleExecutionError();
+    if (runStop === "run-replaced") {
+      // All in-flight callers have returned. Retry unsettled receipts without applying stale progress.
+      if (state.usageLedger.snapshot().length > 0) {
+        try {
+          await flush();
+        } catch (error) {
+          if (!(error instanceof StaleExecutionError)) {
+            console.warn(`[summary-tree] run=${state.run.id} stale-usage-settlement-failed error=${error instanceof Error ? error.name : "error"}`);
+            throw new StaleExecutionError({ cause: error });
+          }
+        }
+      }
+      throw new StaleExecutionError();
+    }
   }
 }

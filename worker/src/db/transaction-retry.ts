@@ -26,8 +26,8 @@ export interface TransactionRetryOptions {
   attempts?: number;
   /** Base backoff; each retry waits base * 2^n plus up to the same in jitter (default 20 ms). */
   baseDelayMs?: number;
-  /** Retry a transaction that deliberately used NOWAIT to avoid a lock-order cycle. */
-  retryLockUnavailable?: boolean;
+  /** Opt an idempotent caller into retrying additional transient errors. */
+  retryIf?: (error: unknown) => boolean;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   log?: (message: string) => void;
@@ -50,7 +50,7 @@ export async function retryTransaction<T>(
       return await run(attempt);
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
-      if (attempt >= attempts || (!isRetryableTransactionError(error) && !(options.retryLockUnavailable && code === "55P03"))) throw error;
+      if (attempt >= attempts || (!isRetryableTransactionError(error) && !options.retryIf?.(error))) throw error;
       const backoff = baseDelayMs * 2 ** (attempt - 1);
       const delay = Math.round(backoff + random() * backoff);
       log(

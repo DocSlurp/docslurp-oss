@@ -39,6 +39,7 @@ import { retryTransaction } from "./transaction-retry.js";
 import { finalizePageExtracts, logFinalizeOutcome, pageExtractStatements } from "../pipeline/page-extracts.js";
 import { consumeRunCreditLease, creditLeasesActive, RunCreditLeases, type LeaseObservation } from "./credit-lease.js";
 import { bindDocumentUpload, resolveDocumentSource } from "../lib/parse-source.js";
+import { isTransientNetworkError } from "../lib/transient-errors.js";
 import {
   debitRunUsageCredits,
   persistRunUsageEvents,
@@ -609,6 +610,7 @@ export class PostgresRunLedger implements CheckpointStore {
       const batch = state.usageLedger.checkpoint();
       if (batch.events.length === 0) return;
       const leases = await this.creditLeases.active();
+      // Receipt IDs remain stable across attempts, including when a disconnect obscures a commit.
       const result = await retryTransaction("summary usage checkpoint", () => this.sql.begin(async (tx) => {
         const client = tx as unknown as typeof this.sql;
         const [run] = await client<{ execution_generation: string | null; spent_cents: number | string; live: boolean }[]>`
@@ -636,7 +638,7 @@ export class PostgresRunLedger implements CheckpointStore {
           spendCheckDue = row?.due === true;
         }
         return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost };
-      }));
+      }), { retryIf: (error) => isTransientNetworkError(error, { includeTimeouts: false }) });
       batch.commit();
       if (result.stale) throw new StaleExecutionError();
       state.run.spentCents = result.spent;

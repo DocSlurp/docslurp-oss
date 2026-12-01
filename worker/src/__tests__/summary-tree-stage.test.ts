@@ -583,6 +583,35 @@ describe("billing: a deployment that charges for the tree", () => {
     }
   }, 60_000);
 
+  it.each([false, true])("settles a stale charge once after a connection loss (commit reached=%s)", async (committed) => {
+    charging();
+    const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    const client = (store as unknown as { sql: typeof sql }).sql;
+    const begin = client.begin.bind(client);
+    const connectionLost = Object.assign(new Error("summary checkpoint connection lost"), { code: "ECONNRESET" });
+    state.usageLedger.enqueue({
+      id: "late-summary-charge", provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      amount: 1, unit: "summary-call", costCents: UNIT, metadata: { billable: true, unitCharge: true },
+    });
+
+    try {
+      await sql`update project_runs set execution_generation = 'replacement', stage = 'index' where id = 'run-1'`;
+      vi.spyOn(client, "begin").mockImplementationOnce(async (...args: Parameters<typeof begin>) => {
+        if (committed) await begin(...args);
+        throw connectionLost;
+      });
+      await expect(store.flushSummaryUsage(state)).rejects.toThrow("ownership");
+      expect(state.usageLedger.snapshot()).toEqual([]);
+      expect(await sql`select id from usage_events`).toEqual([{ id: "late-summary-charge" }]);
+      expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: UNIT }]);
+      expect(await sql`select execution_generation, stage from project_runs where id = 'run-1'`)
+        .toEqual([{ execution_generation: "replacement", stage: "index" }]);
+    } finally {
+      await store.close();
+    }
+  });
+
   it("refuses an unidentified billable receipt before buffering or writing it in service deployments", async () => {
     charging();
     vi.stubEnv("DOCSLURP_SERVICE_PROFILE", "service");
