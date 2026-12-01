@@ -32,10 +32,10 @@ jobs:
         include:
           - suite: typecheck and build
           - suite: worker 1/2
-            run: DOCSLURP_REQUIRE_DOPPLER_TOOLS=1 pnpm --filter @docslurp/worker test --shard=1/2
+            run: RUN_TEMPORAL_PAYLOAD_INTEGRATION=1 DOCSLURP_REQUIRE_DOPPLER_TOOLS=1 pnpm --filter @docslurp/worker test --shard=1/2
             worker-tools: true
           - suite: worker 2/2
-            run: DOCSLURP_REQUIRE_DOPPLER_TOOLS=1 pnpm --filter @docslurp/worker test --shard=2/2
+            run: RUN_TEMPORAL_PAYLOAD_INTEGRATION=1 DOCSLURP_REQUIRE_DOPPLER_TOOLS=1 pnpm --filter @docslurp/worker test --shard=2/2
             worker-tools: true
           - suite: packages and scripts
             run: pnpm test:packages
