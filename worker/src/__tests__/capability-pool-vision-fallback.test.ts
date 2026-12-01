@@ -90,9 +90,9 @@ describe("vision capability pool: the deployment's default fallback", () => {
     ]);
   });
 
-  it("refuses the inherited default before sending a request if pricing cannot evaluate it", async () => {
+  it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {
     installTestPricing({ automaticCallValueUsd: () => Number.NaN });
-    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    const { result } = await readPage({ pageRead, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toBeInstanceOf(AutomaticCallRefusedError);
     expect(bodies).toHaveLength(0);
   });
@@ -107,9 +107,19 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
 
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
+    expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page" } });
     expect(bodies.map(body => body.model)).toEqual(["openai/gpt-6-luna"]);
     expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
+  });
+
+  it("keeps an explicitly pinned GLM read outside inherited-default admission", async () => {
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    installTestPricing({ automaticCallValueUsd });
+    const pinned = visionConfigSchema.parse({ modelUri: defaultVisionConfig.modelUri });
+    const { result } = await readPage({ pageRead: true }, pinned);
+
+    expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
+    expect(automaticCallValueUsd).not.toHaveBeenCalled();
   });
 
   it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {

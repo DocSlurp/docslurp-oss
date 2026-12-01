@@ -459,6 +459,7 @@ export class DocumentMapStage implements Stage {
             imagePath, mimeType: artifact.mimeType, outputPath: `${imagePath}.vision.json`, vision,
             cfg: this.config, runner: this.runner, privacyMode: state.run.pipeline.privacyMode,
             signal: args.signal, gate,
+            visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           }),
           // A map OCR read charges the page Rich: its request leaves the org's uncharged count.
           onResult: (result, gate) => {

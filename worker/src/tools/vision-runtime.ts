@@ -299,10 +299,11 @@ export class VisionRouteRegionError extends Error {
 }
 
 /** Stable codes for why a vision read fell back, the only fallback detail kept on tenant-visible results. */
-export type VisionFallbackReason = "routing" | "timeout" | "unavailable" | "rejected" | "route-overrun" | "error";
+export type VisionFallbackReason = "routing" | "timeout" | "unavailable" | "rejected" | "route-overrun" | "admission" | "error";
 
 /** The `VisionFallbackReason` for a primary read's failure. Never the error's text. */
 export function visionFallbackReasonCode(error: unknown, signal?: AbortSignal): VisionFallbackReason {
+  if (error instanceof AutomaticCallRefusedError) return "admission";
   if (findVisionGuardStop(error)?.reason === "route-overrun") return "route-overrun";
   const outage = visionOutageReason(error, signal);
   if (outage) return outage;
@@ -350,7 +351,7 @@ export async function executeVisionRuntime(args: {
    * a run (a gate) is region-checked, page read or not.
    */
   pageRead?: boolean;
-  /** The run inherited its vision model from the default profile. */
+  /** Set for billable page reads when the run inherited its vision model from the default profile. */
   visionModelFromProfile?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
@@ -427,7 +428,7 @@ export async function executeVisionRuntime(args: {
   // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
   // separate pool fallback route, which has a different host list and request ceiling.
   try {
-    const primaryDecision = args.gate && pageRead && inheritedDefault
+    const primaryDecision = args.gate && inheritedDefault
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
           kind: "page-transcription",
           route: visionAutomaticRoute(selected.modelUri),

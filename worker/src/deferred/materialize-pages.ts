@@ -184,6 +184,7 @@ function defaultOps(deps: PageMaterializerDeps): PageMaterializerOps {
           privacyMode: ctx.pipeline.privacyMode,
           signal: ctx.signal,
           gate: ctx.gate,
+          visionModelFromProfile: ctx.pipeline.visionModelFromProfile,
         });
         // Priced on the route that served it: 0 on a local, loopback or private route, list price on a billed one.
         const costCents = priceVisionResult(result, deps.config);
