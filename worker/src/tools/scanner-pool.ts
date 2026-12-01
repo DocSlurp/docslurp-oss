@@ -4,17 +4,17 @@ import type { SandboxSession, ScannerSessionSpec } from "../sandbox/types.js";
 /**
  * Warm reuse of malware scanner sessions (quarantine, DOCSLURP_QUARANTINE_SCANNER_REUSE, default on).
  *
- * One worker-wide scanner session per signature set serves the quarantine of every document of any run or organization
- * (AGENTS.md, owner 2026-11-17: compute that touches customer bytes is shared and reused). Its restored VMs scan many
- * documents; the provider replaces a VM on any scan error and after a bounded number of scans, and wipes the previous
- * document's job tree before the next document's command stages anything. What is not shared: every command still
- * carries its organization and document (the provider refuses one without), and each result returns only over the
- * command's own exec to the caller that asked.
+ * One worker-wide scanner session per signature set runs the malware scan of every document of any run or organization
+ * (AGENTS.md, owner 2026-11-17: compute that touches customer bytes is shared and reused). Only the scan command runs
+ * there; a document's other quarantine commands run on its activity's own parser VMs. The provider replaces a scanner
+ * VM on any scan error, on any integrity-check mismatch and after a bounded number of scans, and wipes the previous
+ * document's job tree before the next stages anything. Every command carries its organization and document (the
+ * provider refuses one without), and each result returns only over the command's own exec to the caller that asked.
  *
- * A signature update builds the new snapshot in the background (`prepare`) while the current session keeps serving, as
- * long as the current signatures are within the age limit (`fresh`); stale ones are never served: the new set is then
- * opened in the foreground. A session takes no new document after `maxAgeMs` or once retired (a document's sandbox
- * failure or latched teardown), and closes when its last document is done.
+ * A signature update builds the new snapshot in the background (`prepare`, with backoff after failures) while the
+ * current session keeps serving, as long as its signatures are within the age limit (`fresh`); stale ones are never
+ * served. A session takes no new document after `maxAgeMs`, once its signatures age out, once its open failed, or once
+ * retired by a session-level failure, and closes when its last document is done.
  */
 
 export interface ScannerCandidate {
@@ -32,6 +32,15 @@ export interface ScannerPoolDeps {
   maxAgeMs: number;
   now?: () => number;
   log?: (line: string) => void;
+  /** First retry delay after a failed background build (doubles per failure, at most 30 minutes). Default 60 s. */
+  backoffMs?: number;
+}
+
+/** Consecutive background build failures after which every further one is logged as an error (alertable). */
+export const BACKGROUND_FAILURE_ALERT = 3;
+
+function quietly(promise: Promise<unknown>, log: (line: string) => void, what: string): void {
+  promise.catch((error: unknown) => log(`[quarantine] status=scanner-pool-${what}-failed: ${error instanceof Error ? error.message : String(error)}`));
 }
 
 export class PooledScanner {
@@ -48,19 +57,29 @@ export class PooledScanner {
     private readonly staged: ScannerCandidate["staged"],
     open: (spec: ScannerSessionSpec) => Promise<SandboxSession>,
     readonly openedAt: number,
+    onOpenFailed: (entry: PooledScanner, error: unknown) => void,
+    private readonly log: (line: string) => void,
   ) {
-    this.scope = new SandboxSessionScope(() => open(spec));
+    // A failed open retires the session at the source (council #602 M1): the next document opens a new one.
+    this.scope = new SandboxSessionScope(() => open(spec).catch((error: unknown) => { onOpenFailed(this, error); throw error; }));
   }
 
-  /** Close once no document uses it (idempotent). */
+  /** Close once retired and no document uses it (idempotent; never rejects). */
   closeIfIdle(): Promise<void> | undefined {
     if (!this.retired || this.refs > 0) return undefined;
     this.closing ??= (async () => {
       await closeSandboxQuietly(() => this.scope.close(), `scanner-pool signature_set=${this.spec.signatureSetHash.slice(0, 16)}`);
-      await this.staged.release();
+      try { await this.staged.release(); } catch (error) { this.log(`[quarantine] status=scanner-pool-release-failed: ${error instanceof Error ? error.message : String(error)}`); }
+      this.log(`[quarantine] status=scanner-session-closed documents=${this.leases} age_s=${Math.round((Date.now() - this.openedAt) / 1000)} signature_set=${this.spec.signatureSetHash.slice(0, 16)}`);
     })();
     return this.closing;
   }
+}
+
+/** One document's hold on a pooled session; `release` is idempotent (council #602 L8). */
+export interface ScannerLease {
+  entry: PooledScanner;
+  release(failed?: boolean): Promise<void>;
 }
 
 /**
@@ -81,9 +100,13 @@ export function scannerPoolKey(spec: Pick<ScannerSessionSpec, "signatureSetHash"
 
 export class ScannerSessionPool {
   private current: PooledScanner | undefined;
+  /** Retired sessions some document may still hold (gauge, drain). */
+  private readonly draining = new Set<PooledScanner>();
   private preparing: string | undefined;
   /** Signature sets whose snapshot was prepared in the background, newest last (bounded). */
   private readonly ready: string[] = [];
+  /** Background build backoff: the failing key, how many times in a row, and when it may be tried again. */
+  private failure: { key: string; count: number; until: number } | undefined;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
 
@@ -101,11 +124,16 @@ export class ScannerSessionPool {
     return this.preparing;
   }
 
+  /** Retired sessions still held by documents. */
+  get retiredInUse(): number {
+    return this.draining.size;
+  }
+
   /**
-   * The pooled session for one document's quarantine, given the signature set staged on this host now. Synchronous, so
-   * two documents arriving together never open two sessions. The caller must `release` the entry when done.
+   * The pooled session for one document's scan, given the signature set staged on this host now. Synchronous, so two
+   * documents arriving together never open two sessions.
    */
-  acquire(candidate: ScannerCandidate): PooledScanner {
+  acquire(candidate: ScannerCandidate): ScannerLease {
     const spec: ScannerSessionSpec = { definitionsDir: candidate.staged.dir, signatureSetHash: candidate.staged.hash, expectedVersion: candidate.header.version };
     const key = scannerPoolKey(spec);
     let entry = this.current;
@@ -113,77 +141,109 @@ export class ScannerSessionPool {
       this.retire(entry, "max-age");
       entry = undefined;
     }
+    // Signatures that aged out while the session served are never served again (council #602 L4).
+    if (entry && !this.deps.fresh(entry.header)) {
+      this.retire(entry, "signatures-stale");
+      entry = undefined;
+    }
+    // A document that staged an older set than the one serving uses the newer one (council #602 L3).
+    if (entry && entry.key !== key && candidate.header.version < entry.header.version) {
+      this.releaseStaged(candidate);
+      return this.lease(entry);
+    }
     if (entry && entry.key !== key) {
-      // A new signature set. The current one keeps serving while its signatures are within the age limit and the new
-      // snapshot is built in the background; stale signatures are never served, and a ready new set takes over at once.
-      if (this.deps.prepare && this.deps.fresh(entry.header) && !this.ready.includes(key)) {
+      // A new signature set. The current one keeps serving while fresh and the new snapshot builds in the background; a
+      // ready new set takes over at once.
+      if (this.deps.prepare && !this.ready.includes(key)) {
         this.startBackground(key, candidate, spec);
         return this.lease(entry);
       }
-      this.retire(entry, this.deps.fresh(entry.header) ? "signatures-updated" : "signatures-stale");
+      this.retire(entry, "signatures-updated");
       entry = undefined;
     }
     if (entry) {
-      void candidate.staged.release();
+      this.releaseStaged(candidate);
       return this.lease(entry);
     }
-    entry = new PooledScanner(key, candidate.header, spec, candidate.staged, this.deps.openSession, this.now());
+    entry = new PooledScanner(key, candidate.header, spec, candidate.staged, this.deps.openSession, this.now(), (failed, error) => {
+      this.log(`[quarantine] status=scanner-session-open-failed metric=scanner_session_open_failed signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`);
+      this.retire(failed, "open-failed");
+    }, this.log);
     this.current = entry;
-    this.log(`[quarantine] status=scanner-session-opened signature_version=${spec.expectedVersion} signature_set=${spec.signatureSetHash.slice(0, 16)}`);
+    this.log(`[quarantine] status=scanner-session-opened metric=scanner_session_opened signature_version=${spec.expectedVersion} signature_set=${spec.signatureSetHash.slice(0, 16)}`);
     return this.lease(entry);
   }
 
-  /** Done with one document. `failed`: its sandbox failed (or a teardown latched), so the session takes no new document. */
-  async release(entry: PooledScanner, failed = false): Promise<void> {
-    entry.refs = Math.max(0, entry.refs - 1);
-    if (failed) this.retire(entry, "document-failure");
-    await entry.closeIfIdle();
-  }
-
-  /** Stop taking documents on every session (worker shutdown); each closes when its last document is done. */
+  /** Stop taking documents (worker shutdown); every session closes when its last document is done. */
   async drain(): Promise<void> {
-    const entry = this.current;
-    if (entry) {
-      this.retire(entry, "drain");
-      await entry.closeIfIdle();
-    }
+    if (this.current) this.retire(this.current, "drain");
+    await Promise.all([...this.draining].map((entry) => this.closeIfIdle(entry)));
   }
 
-  private lease(entry: PooledScanner): PooledScanner {
+  private lease(entry: PooledScanner): ScannerLease {
     entry.refs += 1;
     entry.leases += 1;
-    return entry;
+    let released = false;
+    return {
+      entry,
+      release: async (failed = false) => {
+        if (released) return;
+        released = true;
+        entry.refs = Math.max(0, entry.refs - 1);
+        if (failed) this.retire(entry, "session-failure");
+        await this.closeIfIdle(entry);
+      },
+    };
+  }
+
+  private async closeIfIdle(entry: PooledScanner): Promise<void> {
+    const closing = entry.closeIfIdle();
+    if (!closing) return;
+    await closing;
+    this.draining.delete(entry);
   }
 
   private retire(entry: PooledScanner, reason: string): void {
     if (!entry.retired) {
       entry.retired = true;
-      this.log(`[quarantine] status=scanner-session-retired reason=${reason} documents=${entry.leases} signature_set=${entry.spec.signatureSetHash.slice(0, 16)}`);
+      this.draining.add(entry);
+      this.log(`[quarantine] status=scanner-session-retired metric=scanner_session_retired reason=${reason} documents=${entry.leases} in_use=${entry.refs} signature_set=${entry.spec.signatureSetHash.slice(0, 16)}`);
     }
     if (this.current === entry) this.current = undefined;
-    void entry.closeIfIdle();
+    quietly(this.closeIfIdle(entry), this.log, "close");
+  }
+
+  private releaseStaged(candidate: ScannerCandidate): void {
+    quietly(candidate.staged.release(), this.log, "release");
   }
 
   private startBackground(key: string, candidate: ScannerCandidate, spec: ScannerSessionSpec): void {
-    if (this.preparing !== undefined) {
-      // One background build at a time; a later document retries once it is done.
-      void candidate.staged.release();
+    // One background build at a time, and none for a key still in its failure backoff (council #602 L2).
+    if (this.preparing !== undefined || (this.failure?.key === key && this.now() < this.failure.until)) {
+      this.releaseStaged(candidate);
       return;
     }
     this.preparing = key;
+    const started = this.now();
     this.log(`[quarantine] status=scanner-snapshot-background-build signature_version=${spec.expectedVersion} signature_set=${spec.signatureSetHash.slice(0, 16)}`);
     void (async () => {
       try {
         await this.deps.prepare!(spec);
         this.ready.push(key);
-        while (this.ready.length > 4) this.ready.shift();
-        this.log(`[quarantine] status=scanner-snapshot-background-ready signature_set=${spec.signatureSetHash.slice(0, 16)}`);
+        while (this.ready.length > 2) this.ready.shift();
+        if (this.failure?.key === key) this.failure = undefined;
+        this.log(`[quarantine] status=scanner-snapshot-background-ready build_ms=${this.now() - started} signature_set=${spec.signatureSetHash.slice(0, 16)}`);
       } catch (error) {
-        // The current set keeps serving while fresh; the next document retries (the provider backs off failed builds).
-        this.log(`[quarantine] status=scanner-snapshot-background-failed signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`);
+        const count = this.failure?.key === key ? this.failure.count + 1 : 1;
+        const delay = Math.min(30 * 60_000, (this.deps.backoffMs ?? 60_000) * 2 ** (count - 1));
+        this.failure = { key, count, until: this.now() + delay };
+        const line = `status=scanner-snapshot-background-failed metric=scanner_snapshot_background_failed failures=${count} retry_in_ms=${delay} signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`;
+        // The current set keeps serving while fresh; repeated failures are an alert (council #602 adversarial L1).
+        if (count >= BACKGROUND_FAILURE_ALERT) console.error(`[quarantine] ${line} (new signatures are not being served)`);
+        else this.log(`[quarantine] ${line}`);
       } finally {
         this.preparing = undefined;
-        await candidate.staged.release();
+        try { await candidate.staged.release(); } catch { /* removal of a retired copy is best effort */ }
       }
     })();
   }

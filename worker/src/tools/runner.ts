@@ -36,8 +36,8 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
-import { LeasedScannerScope, ScannerSessionPool } from "./scanner-pool.js";
+import { CLAM_SIGNATURE_NAME, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { LeasedScannerScope, ScannerSessionPool, type ScannerLease } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
 import { assertSandboxPolicy } from "../sandbox/policy.js";
@@ -1472,9 +1472,10 @@ export class CommandRunner {
   }
 
   /**
-   * Warm reuse (DOCSLURP_QUARANTINE_SCANNER_REUSE, default on): `fn` runs on the worker's shared scanner session for the
-   * signature set staged now (scanner-pool.ts), instead of a session and fresh VMs of its own. The document's commands
-   * still carry its organization and document, and their results come back only to this caller.
+   * Warm reuse (DOCSLURP_QUARANTINE_SCANNER_REUSE, default on): the document's malware scan runs on the worker's shared
+   * scanner session for the signature set staged now (scanner-pool.ts); its other quarantine commands run on its
+   * activity's own parser VMs, so no command that parses customer bytes runs beside the shared clamd (council #602 M3).
+   * The scan carries the document's organization and document; its result comes back only to this caller.
    */
   private async withPooledScanner<T>(
     sandbox: NonNullable<ReturnType<typeof registeredParserSandbox>>,
@@ -1482,12 +1483,17 @@ export class CommandRunner {
     fn: () => Promise<T>,
     env: NodeJS.ProcessEnv,
   ): Promise<T> {
-    const pool = (scannerPool ??= new ScannerSessionPool({
-      openSession: (spec) => sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, { activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`, scanner: spec }),
-      ...(sandbox.provider.prepareScanner ? { prepare: (spec) => sandbox.provider.prepareScanner!(sandbox.config, spec) } : {}),
-      fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy().maxSignatureAgeHours),
-      maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
-    }));
+    if (!scannerPool) {
+      scannerPool = new ScannerSessionPool({
+        openSession: (spec) => sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, { activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`, scanner: spec }),
+        ...(sandbox.provider.prepareScanner ? { prepare: (spec) => sandbox.provider.prepareScanner!(sandbox.config, spec) } : {}),
+        fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy(env).maxSignatureAgeHours),
+        maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
+      });
+      const pool = scannerPool;
+      // The provider's drain() (worker shutdown) closes the shared sessions too.
+      registerScannerDrain(() => pool.drain());
+    }
     const staged = await stageClamDefinitions(policy.databaseDirectory);
     let header: ClamDefinitionsHeader;
     try {
@@ -1496,23 +1502,28 @@ export class CommandRunner {
       await staged.release();
       throw error;
     }
-    const entry = pool.acquire({ staged, header });
-    const lease = new LeasedScannerScope(entry);
-    const parent = sandboxScopeStorage.getStore();
-    let failed = false;
+    const pool = scannerPool;
+    // Stale (or future-dated) signatures open nothing: the scan returns its stale error verdict without a VM.
+    if (!signaturesWithinAge(header.signatureTimeMs, policy.maxSignatureAgeHours)) {
+      await staged.release();
+      return await scannerDefinitionsStorage.run({ header }, fn);
+    }
+    // Each scan of the document takes its own lease; the first uses the set staged here, a later one stages afresh.
+    let unused: StagedClamDefinitions | undefined = staged;
+    const store: ScannerDefinitionsStore = {
+      header,
+      pool: async () => {
+        const next = unused ?? await stageClamDefinitions(policy.databaseDirectory);
+        const nextHeader = unused ? header : await readClamDefinitionsHeader(next.files).catch(async (error: unknown) => { await next.release(); throw error; });
+        unused = undefined;
+        return pool.acquire({ staged: next, header: nextHeader });
+      },
+    };
     try {
-      return await runWithSandboxScope(lease, () => scannerDefinitionsStorage.run({ header: entry.header }, fn));
-    } catch (error) {
-      // A sandbox failure takes the shared session out of service for new documents (fail closed); a document's own
-      // refusal (a detection, a policy refusal) does not.
-      if (findSandboxInfrastructureError(error) || error instanceof SandboxRunError) failed = true;
-      throw error;
+      return await scannerDefinitionsStorage.run(store, fn);
     } finally {
-      if (lease.teardownError) {
-        failed = true;
-        parent?.latchTeardown(lease.teardownError);
-      }
-      await pool.release(entry, failed);
+      // A document that never scanned (refused earlier) still releases its staged copy.
+      if (unused) await unused.release().catch(() => {});
     }
   }
 
@@ -1523,7 +1534,7 @@ export class CommandRunner {
   async scanForMalware(source: string, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
     const budget = normalizeClamScanBudgetMs(budgetMs);
     const scannerDefinitions = scannerDefinitionsStorage.getStore();
-    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions.header, signal, budget);
+    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions, signal, budget);
     if (!vmOnlyParsing()) return this.scanForMalwareWithDefinitions(source, signal, [], undefined, budget);
     // Copy only named signature assets, never host configuration or credentials. The host
     // updater keeps these fresh; the VM verifies the same staged definitions it will scan with.
@@ -1543,7 +1554,31 @@ export class CommandRunner {
    * verdict mapping is clamscan's (0 clean, 1 infected, anything else an error). Every failure is an error verdict, never
    * "skipped": the scanner path has no fail-open.
    */
-  private async scanWithScannerDaemon(source: string, definitions: ClamDefinitionsHeader, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+  private async scanWithScannerDaemon(source: string, store: ScannerDefinitionsStore, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+    // Pooled: one lease per scan.
+    const lease = store.pool ? await store.pool() : undefined;
+    if (!lease) return this.scanOnScannerSession(source, store.header, signal, budgetMs);
+    const leased = new LeasedScannerScope(lease.entry);
+    const parent = sandboxScopeStorage.getStore();
+    let failed = false;
+    try {
+      return await runWithSandboxScope(leased, () => this.scanOnScannerSession(source, lease.entry.header, signal, budgetMs));
+    } catch (error) {
+      // Only a session-level failure retires the shared session (council #602 M4); an abort, a timeout or a failure of
+      // one VM (the provider already replaced it) does not.
+      const infrastructure = findSandboxInfrastructureError(error);
+      if (infrastructure && !signal?.aborted && /session is closed|sandbox creation failed/.test(infrastructure.message)) failed = true;
+      throw error;
+    } finally {
+      if (leased.teardownError) {
+        failed = true;
+        parent?.latchTeardown(leased.teardownError);
+      }
+      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
     const policy = resolveMalwareScanPolicy();
     const databaseHealth = assessClamDatabaseHealth({
       maxSignatureAgeHours: policy.maxSignatureAgeHours,
@@ -1583,7 +1618,12 @@ export class CommandRunner {
     const { exitCode: code, stdout, stderr } = outcome;
     const result = { ...base, stdout, stderr, exitCode: code };
     if (code === 0) return { ...result, status: "clean", signature: null };
-    if (code === 1) return { ...result, ...clamDetection(stdout, stderr) };
+    if (code === 1) {
+      const detection = clamDetection(stdout, stderr);
+      // A detection name outside the strict charset is never relayed (council #602 H1): an error verdict.
+      if (detection.signature !== null && !CLAM_SIGNATURE_NAME.test(detection.signature)) return { ...result, stdout: "", stderr: "scanner returned a malformed detection name", status: "error", signature: null };
+      return { ...result, ...detection };
+    }
     return { ...result, status: "error", signature: null };
   }
 
@@ -3033,7 +3073,12 @@ export interface ClamDefinitionsHeader {
 }
 
 /** The definitions of the current scanner session (CommandRunner.withMalwareScanner). */
-const scannerDefinitionsStorage = new AsyncLocalStorage<{ header: ClamDefinitionsHeader }>();
+interface ScannerDefinitionsStore {
+  header: ClamDefinitionsHeader;
+  /** Warm reuse: take this document's lease on the shared scanner session (once). */
+  pool?: (() => Promise<ScannerLease>) | undefined;
+}
+const scannerDefinitionsStorage = new AsyncLocalStorage<ScannerDefinitionsStore>();
 
 /** The worker's shared scanner sessions (warm reuse), created on first use. */
 let scannerPool: ScannerSessionPool | undefined;

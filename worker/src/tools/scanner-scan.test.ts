@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { setDefaultParserSandbox } from "../sandbox/startup.js";
 import type { CommandExit, SupervisedChild } from "../sandbox/teardown.js";
-import { SandboxPolicyError, type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
+import { SandboxInfrastructureError, SandboxPolicyError, type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
 import { CLAM_DAEMON_COMMAND_TIMEOUT_MS, CLAM_SCAN_BUDGET, CLAM_SCAN_COMMAND_MARGIN_MS, CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamScanCommandTimeoutMs, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
 import { clamdConfig } from "../sandbox/providers/modal/scanner.js";
 import { CommandRunner, clamDetection, parseClamDefinitionsHeader, readClamDefinitionsHeader, resetScannerPoolForTests } from "./runner.js";
@@ -90,6 +90,7 @@ describe("malware scans in a scanner session", () => {
   let exit: number;
   let stdout: string;
   let closes: number;
+  let openFailures = 0;
   let prepared: string[];
   let prepareGate: Promise<void> | undefined;
   /** Per-command answer (the source path decides), else `exit` and `stdout`. */
@@ -100,6 +101,7 @@ describe("malware scans in a scanner session", () => {
       id,
       openSession: async (_config: unknown, context: SandboxSessionContext) => {
         contexts.push(context);
+        if (openFailures > 0) { openFailures--; throw new SandboxInfrastructureError("modal sandbox creation failed: no capacity"); }
         return {
           providerId: id,
           isolation: { filesystem: true, network: "full", processes: true, location: "remote" },
@@ -222,6 +224,29 @@ describe("malware scans in a scanner session", () => {
     expect(result.status === "thrown" || result.status === "error").toBe(true);
     expect(result.status).not.toBe("clean");
     expect(commands).toHaveLength(0);
+  });
+
+  it("warm reuse: a detection name outside the strict charset is an error verdict, never relayed", async () => {
+    exit = 1; stdout = "/tmp/upload.pdf: another-org's text FOUND\n";
+    const result = await scan();
+    expect(result).toMatchObject({ status: "error", signature: null, stdout: "" });
+  });
+
+  it("warm reuse: a failed session open retires it; the next document opens a new one (council #602 M1)", async () => {
+    openFailures = 1;
+    await expect(scan()).rejects.toThrow(/creation failed/);
+    expect((await scan()).status).toBe("clean");
+    expect(contexts).toHaveLength(2);
+  });
+
+  it("warm reuse: a document that scans twice takes two leases on the one shared session", async () => {
+    const source = path.join(dir, "two.pdf");
+    await writeFile(source, "%PDF-1.4");
+    const runner = new CommandRunner();
+    const results = await inOrg("org-a", () => runner.withMalwareScanner(async () => [await runner.scanForMalware(source), await runner.scanForMalware(source)]));
+    expect(results.map((result) => result.status)).toEqual(["clean", "clean"]);
+    expect(contexts).toHaveLength(1);
+    expect(commands).toHaveLength(2);
   });
 
   it("warm reuse: a clamd error is an error verdict, never clean", async () => {

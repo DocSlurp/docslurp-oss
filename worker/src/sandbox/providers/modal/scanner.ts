@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -169,9 +169,88 @@ export async function readDefinitionFiles(dir: string, limitBytes = 512 * 1024 *
   return files;
 }
 
-/** Cache key of a scanner snapshot: one per image, VM size, region and signature set. */
+/**
+ * Version of the scanner VM's hardening and build policy (image lock, control directory, clamd config, self-tests,
+ * restore checks). Bump it whenever any of those change: snapshots built under another policy are never reused.
+ */
+export const SCANNER_POLICY_VERSION = "scanner-policy@2";
+
+/** Cache key of a scanner snapshot: one per policy version, image, VM size, region and signature set. */
 export function scannerSnapshotKey(image: { image: string; imageId?: string }, size: { cpu: number; memoryMb: number }, regions: readonly string[], spec: Pick<ScannerSessionSpec, "signatureSetHash" | "expectedVersion">): string {
-  return [image.imageId ?? image.image, size.cpu, size.memoryMb, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
+  return [SCANNER_POLICY_VERSION, image.imageId ?? image.image, size.cpu, size.memoryMb, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
+}
+
+/** The sha256 of a job-root listing (jobRootsListingArgv output), carried with a snapshot and checked after each restore. */
+export function jobRootsListingDigest(listing: string): string {
+  return createHash("sha256").update([...new Set(listing.split("\n").filter(Boolean))].sort().join("\n")).digest("hex");
+}
+
+/**
+ * A detection name clamd may hand back: a strict, short charset (council #602 H1). A name outside it may be text a
+ * hijacked daemon chose (another document's bytes), so it is an error verdict and the VM is recycled, never relayed.
+ */
+export const CLAM_SIGNATURE_NAME = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Every `<path>: <name> FOUND` name in clamd output has the strict form (true when there is none). */
+export function clamOutputNamesValid(output: string): boolean {
+  for (const line of output.split("\n")) {
+    const match = /: (.*) FOUND\s*$/.exec(line);
+    if (match && !CLAM_SIGNATURE_NAME.test(match[1]!)) return false;
+  }
+  return true;
+}
+
+/**
+ * Root integrity probe of a scanner VM (council #602 H1): clamd's identity (pid, start time, executable) and every other
+ * process (pid, start time, executable), as JSON. Kernel threads and the probe's own ancestry are left out. Taken after
+ * restore as the baseline and after every scan: any difference recycles the VM.
+ */
+export function scannerIntegrityArgv(definitionsDir: string): string[] {
+  return ["python3", "-I", "-c", [
+    "# docslurp-clamd-integrity",
+    "import json, os",
+    "me = os.getpid(); skip = set(); p = me",
+    "while p > 1:",
+    "    skip.add(p)",
+    "    try: p = int(open('/proc/%d/stat' % p).read().rsplit(')', 1)[1].split()[1])",
+    "    except Exception: break",
+    "procs = []; clamd = []",
+    "for name in os.listdir('/proc'):",
+    "    if not name.isdigit(): continue",
+    "    pid = int(name)",
+    "    try:",
+    "        fields = open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()",
+    "        exe = os.readlink('/proc/%d/exe' % pid)",
+    "    except Exception: continue",
+    "    if pid in skip or int(fields[1]) == 2: continue",
+    "    entry = [pid, int(fields[19]), exe]",
+    "    procs.append(entry)",
+    "    if exe == '/usr/sbin/clamd': clamd.append(entry)",
+    "import sys",
+    "print(json.dumps({'clamd': clamd, 'procs': sorted(procs), 'defs': os.path.isdir(sys.argv[1]) and not os.path.islink(sys.argv[1])}))",
+  ].join("\n"), definitionsDir];
+}
+
+export interface ScannerIntegrity { clamd: Array<[number, number, string]>; procs: Array<[number, number, string]>; defs: boolean }
+
+/** Parse the probe's output; null when malformed, when clamd is not exactly one process, or the signature set is absent. */
+export function parseScannerIntegrity(stdout: string): ScannerIntegrity | null {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as ScannerIntegrity;
+    const ok = (list: unknown) => Array.isArray(list) && list.every((entry) => Array.isArray(entry) && entry.length === 3 && Number.isSafeInteger(entry[0]) && Number.isSafeInteger(entry[1]) && typeof entry[2] === "string");
+    if (!ok(parsed.clamd) || !ok(parsed.procs) || parsed.clamd.length !== 1 || parsed.defs !== true) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Why `now` differs from the restore baseline, or null when clamd is the same process and no process was added. */
+export function scannerIntegrityChanged(baseline: ScannerIntegrity, now: ScannerIntegrity): string | null {
+  if (JSON.stringify(baseline.clamd[0]) !== JSON.stringify(now.clamd[0])) return "clamd-replaced";
+  const known = new Set(baseline.procs.map((entry) => JSON.stringify(entry)));
+  const added = now.procs.filter((entry) => !known.has(JSON.stringify(entry)));
+  return added.length ? `unexpected-processes:${added.length}` : null;
 }
 
 /**
@@ -192,6 +271,8 @@ export class ScannerSnapshotCache<T> {
   private readonly entries = new Map<string, Promise<T>>();
   private readonly building = new Map<string, Promise<T>>();
   private readonly failures = new Map<string, { until: number; error: unknown }>();
+  /** Keys prepared for an upcoming switch: never evicted by the LRU bound (the two most recent pins). */
+  private readonly pinned: string[] = [];
 
   constructor(
     private readonly keep = 2,
@@ -227,7 +308,7 @@ export class ScannerSnapshotCache<T> {
         this.failures.delete(key);
         this.entries.delete(key);
         this.entries.set(key, started);
-        while (this.entries.size > Math.max(1, this.keep)) this.entries.delete(this.entries.keys().next().value!);
+        this.evict();
       },
       (error: unknown) => {
         if (this.building.get(key) !== started) return;
@@ -238,6 +319,21 @@ export class ScannerSnapshotCache<T> {
       },
     );
     return started;
+  }
+
+  /** Keep `key` cached until two newer keys are pinned (a background-prepared snapshot waiting for its switch). */
+  pin(key: string): void {
+    const index = this.pinned.indexOf(key);
+    if (index >= 0) this.pinned.splice(index, 1);
+    this.pinned.push(key);
+    while (this.pinned.length > 2) this.pinned.shift();
+  }
+
+  private evict(): void {
+    for (const key of [...this.entries.keys()]) {
+      if (this.entries.size <= Math.max(1, this.keep)) break;
+      if (!this.pinned.includes(key)) this.entries.delete(key);
+    }
   }
 
   /** Drop a snapshot that failed to restore, so the next scan builds a new one (no backoff: the build itself worked). */
@@ -297,9 +393,9 @@ function boundedInteger(raw: string | undefined, fallback: number, min: number, 
   return number >= min && number <= max ? number : fallback;
 }
 
-/** DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS (default 200, 1 to 100000): scans one restored VM runs before it is replaced. */
+/** DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS (default 50, 1 to 100000): scans one restored VM runs before it is replaced. */
 export function quarantineScannerVmMaxScans(env: NodeJS.ProcessEnv = process.env): number {
-  return boundedInteger(env.DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS, 200, 1, 100_000);
+  return boundedInteger(env.DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS, 50, 1, 100_000);
 }
 
 /** DOCSLURP_QUARANTINE_SCANNER_VMS (default 4, 1 to 32): restored VMs the worker's shared scanner session runs at once. */
@@ -316,22 +412,39 @@ export function quarantineScannerSessionMaxAgeMs(env: NodeJS.ProcessEnv = proces
 }
 
 /**
- * DOCSLURP_MODAL_SCANNER_REGISTRY (default `docslurp-scanner-snapshots`; `off` disables): the named Modal Queue in which
- * workers publish built scanner snapshots by cache key, so one build serves every worker process instead of one each.
+ * DOCSLURP_MODAL_SCANNER_REGISTRY (default `docslurp-scanner-snapshots-<environment>`, from DOCSLURP_ENVIRONMENT, else
+ * NODE_ENV, else `development`; `off` disables): the named Modal Queue in which workers publish built scanner snapshots by
+ * cache key, so one build serves every worker process of that environment instead of one each.
  */
 export function modalScannerRegistryName(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const raw = env.DOCSLURP_MODAL_SCANNER_REGISTRY?.trim() ?? "docslurp-scanner-snapshots";
-  if (!raw || raw.toLowerCase() === "off") return undefined;
+  const raw = env.DOCSLURP_MODAL_SCANNER_REGISTRY?.trim() ?? "";
+  if (raw.toLowerCase() === "off") return undefined;
+  if (!raw) {
+    const environment = (env.DOCSLURP_ENVIRONMENT?.trim() || env.NODE_ENV?.trim() || "development").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32);
+    return `docslurp-scanner-snapshots-${environment}`;
+  }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)) throw new Error("invalid DOCSLURP_MODAL_SCANNER_REGISTRY");
   return raw;
 }
 
-/** A registry record: the snapshot built for one cache key (scannerSnapshotKey). */
+/**
+ * DOCSLURP_MODAL_SCANNER_REGISTRY_KEY: the HMAC key that signs registry records (worker hosts only; never sent to a VM).
+ * Unset or shorter than 32 characters: the registry is off (each process builds its own snapshot), logged at startup.
+ */
+export function modalScannerRegistryKey(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.DOCSLURP_MODAL_SCANNER_REGISTRY_KEY?.trim() ?? "";
+  return raw.length >= 32 ? raw : undefined;
+}
+
+/** A registry record: the snapshot built for one cache key (scannerSnapshotKey), HMAC-signed by a worker. */
 export interface ScannerRegistryRecord {
-  v: 1;
+  v: 2;
   key: string;
   snapshotId: string;
   builtAt: number;
+  /** jobRootsListingDigest of the snapshot's job roots: every restore must list the same. */
+  listing: string;
+  mac: string;
 }
 
 /** The registry partition of a cache key: a hash, so the key (image, regions) never shapes a partition name. */
@@ -342,23 +455,44 @@ export function scannerRegistryPartition(key: string): string {
 /** Registry records live a day: a signature set is replaced about daily, and an older snapshot is rebuilt on demand. */
 export const SCANNER_REGISTRY_TTL_MS = 24 * 3_600_000;
 
-export function scannerRegistryRecord(key: string, snapshotId: string, builtAt = Date.now()): ScannerRegistryRecord {
-  return { v: 1, key, snapshotId, builtAt };
+function recordMac(secret: string, record: Omit<ScannerRegistryRecord, "mac">): string {
+  return createHmac("sha256", secret).update(JSON.stringify([record.v, SCANNER_POLICY_VERSION, record.key, record.snapshotId, record.builtAt, record.listing])).digest("hex");
+}
+
+export function scannerRegistryRecord(secret: string, key: string, snapshotId: string, listing: string, builtAt = Date.now()): ScannerRegistryRecord {
+  const record = { v: 2 as const, key, snapshotId, builtAt, listing };
+  return { ...record, mac: recordMac(secret, record) };
 }
 
 /**
  * The newest well-formed record for exactly `key`, built no longer than SCANNER_REGISTRY_TTL_MS ago and not in `skip`
  * (snapshots that failed to restore here). Anything else in the partition is ignored.
  */
-export function pickScannerRegistryRecord(items: readonly unknown[], key: string, now = Date.now(), skip: ReadonlySet<string> = new Set()): ScannerRegistryRecord | undefined {
+export function pickScannerRegistryRecord(secret: string, items: readonly unknown[], key: string, now = Date.now(), skip: ReadonlySet<string> = new Set()): ScannerRegistryRecord | undefined {
   let best: ScannerRegistryRecord | undefined;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const record = item as Partial<ScannerRegistryRecord>;
-    if (record.v !== 1 || record.key !== key || typeof record.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(record.snapshotId)) continue;
+    if (record.v !== 2 || record.key !== key || typeof record.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(record.snapshotId)) continue;
+    if (typeof record.listing !== "string" || !/^[0-9a-f]{64}$/.test(record.listing) || typeof record.mac !== "string" || !/^[0-9a-f]{64}$/.test(record.mac)) continue;
+    // Unsigned or wrongly signed records (anyone else with access to the queue) are never used (council #602 H2).
+    const expected = Buffer.from(recordMac(secret, record as ScannerRegistryRecord), "hex");
+    if (!timingSafeEqual(expected, Buffer.from(record.mac, "hex"))) continue;
     if (typeof record.builtAt !== "number" || !Number.isFinite(record.builtAt) || record.builtAt > now + 3_600_000 || now - record.builtAt > SCANNER_REGISTRY_TTL_MS) continue;
     if (skip.has(record.snapshotId)) continue;
     if (!best || record.builtAt > best.builtAt) best = record as ScannerRegistryRecord;
   }
   return best;
+}
+
+/** Drain hooks of the worker's shared scanner sessions (tools/scanner-pool.ts), run by the provider's drain(). */
+const scannerDrainHooks = new Set<() => Promise<void>>();
+
+export function registerScannerDrain(hook: () => Promise<void>): void {
+  scannerDrainHooks.add(hook);
+}
+
+export async function drainScannerHooks(): Promise<void> {
+  await Promise.all([...scannerDrainHooks].map((hook) => hook().catch((error: unknown) =>
+    console.warn(`[quarantine] status=scanner-pool-drain-failed: ${error instanceof Error ? error.message : String(error)}`))));
 }
