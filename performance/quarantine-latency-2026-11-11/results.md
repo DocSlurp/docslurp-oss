@@ -126,7 +126,7 @@ Times include about 15 s of signature loading. Peak RSS is about 0.96 GB for the
 
 In one scanner session, a second document's command and another organization's command were both refused. The restored VM passed the root egress check. No sandboxes were left running. Cost was about $0.02.
 
-## Q3: concurrent quarantine and extraction (designed, not implemented)
+## Q3: concurrent quarantine and extraction (core side implemented 2026-11-30, off by default)
 
 The smallest change that is safe under Temporal replay:
 
@@ -140,6 +140,15 @@ Why it is not implemented here:
 2. **Extraction already publishes servable bytes.** Extraction stores page images, figures and Markdown artifacts that server routes can serve. Gating every read path on a clean verdict, and deleting a refused document's outputs, is a wider security change than Q1/Q2.
 3. **Overlap with the fast first-search plan.** That plan (Task 11/12) inserts `planFirstPass` after `format-detect` and only takes "non-failed PDFs after quarantine". Reordering quarantine would change its preconditions.
 4. **Little is left to win.** With Q1 the scan is about 1–2 s and its inspection shares the VM, so Q3 would save at most about 2 s of a 34 s run.
+
+### Implementation (2026-11-30)
+
+- `quarantine` keeps the inspection (sniff, `verifyIntakeFileFacts`, archive checks, inline charts, text counts) and records the parse decision; with `quarantineConcurrent` it leaves `documents.scan_verdict = 'pending'` instead of scanning. A PDF that names `/Encrypt` still scans there, since parsers read its decrypted, scanned copy.
+- `quarantine:scan` (stages/quarantine-scan.ts) runs beside extraction and records `clean` or `refused`; `quarantine:release` runs after the workflow awaits it, before the first publishing stage, refuses anything not clean (a scan error or an unanswered scan included) and purges the refused document's pages, chunks, assets and artifacts.
+- Readers serve outputs only for `scan_verdict` null or `clean` (`scanVerdictServable`, `scanVerdictServableSql`; `piiWithholding` withholds the whole document when given a verdict that is not clean). The first pass waits for the verdict before it publishes.
+- The workflow side lives with the workflow host: `planConcurrentQuarantine` (temporal/quarantine-concurrent.ts) says where to start and await the scan; the host calls `registerQuarantineConcurrentWorkflow()` so workers advertise `workflow.quarantine-concurrent`.
+
+Expected gain (estimate, not measured live): the scan leaves the critical path. With a warm scanner that is about 0.3–2 s per document; with a cold scanner (snapshot build, about 34–44 s) it is most of that. The release stage adds one activity boundary (about 3 s in production) unless the host runs it in the same activity as the first publishing stage, so on a warm fleet the net gain is small or negative: group it.
 
 ## Warm reuse and background snapshot builds (2026-11-30, implemented, not yet measured)
 

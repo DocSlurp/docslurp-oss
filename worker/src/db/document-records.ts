@@ -1,4 +1,4 @@
-import { piiWithholding, type DerivedDocumentTitle, type FileFacts, type PiiWithholding } from "@docslurp/shared";
+import { piiWithholding, isScanVerdict, type ScanVerdict, type DerivedDocumentTitle, type FileFacts, type PiiWithholding } from "@docslurp/shared";
 import type { Sql } from "postgres";
 
 import { assertParseSourceRecord, PARSE_SOURCE_SCAN_VERSION, resolveDocumentSource, type ParseSourceDecisionRecord, type ResolvedDocumentSource } from "../lib/parse-source.js";
@@ -116,6 +116,57 @@ export class PostgresDocumentRecords {
       returning id
     `;
     return rows.length > 0;
+  }
+
+  /**
+   * Record concurrent quarantine's malware scan verdict on this run's own document (scan-verdict.ts). With `from`, only a
+   * row whose verdict is one of those moves (a refusal never turns back into `clean`). False when no row matched.
+   */
+  async setDocumentScanVerdict(runId: string, documentId: string, verdict: ScanVerdict, from?: readonly (ScanVerdict | null)[]): Promise<boolean> {
+    const allowNull = from?.includes(null) ?? true;
+    const states = (from ?? []).filter((value): value is ScanVerdict => value !== null);
+    const rows = from === undefined
+      ? await this.sql`update documents set scan_verdict = ${verdict}, updated_at = now() where id = ${documentId} and run_id = ${runId} returning id`
+      : await this.sql`
+        update documents set scan_verdict = ${verdict}, updated_at = now()
+        where id = ${documentId} and run_id = ${runId}
+          and (${allowNull ? this.sql`scan_verdict is null or ` : this.sql``}scan_verdict = any(${this.sql.array(states)}::text[]))
+        returning id`;
+    return rows.length > 0;
+  }
+
+  /**
+   * Each document's scan verdict for this run (scan-verdict.ts), null for today's ordering. A document outside the run, or
+   * a value this build does not know, reads as `refused` (fail closed).
+   */
+  async documentScanVerdicts(runId: string, documentIds: readonly string[]): Promise<Map<string, ScanVerdict | null>> {
+    const verdicts = new Map<string, ScanVerdict | null>(documentIds.map((id) => [id, "refused"]));
+    if (documentIds.length === 0) return verdicts;
+    const rows = await this.sql<{ id: string; scan_verdict: string | null }[]>`
+      select id, scan_verdict from documents where run_id = ${runId} and id = any(${this.sql.array([...documentIds])}::text[])`;
+    for (const row of rows) verdicts.set(row.id, row.scan_verdict === null ? null : isScanVerdict(row.scan_verdict) ? row.scan_verdict : "refused");
+    return verdicts;
+  }
+
+  /**
+   * Purge what extraction wrote for a document refused by its concurrent malware scan: page text, chunks, figures and
+   * other assets, extraction shards and kept model reads. Returns the asset storage keys to delete; the caller deletes them
+   * with the document's artifact objects. Scoped to the run's own document in its organization.
+   */
+  async purgeRefusedDocumentOutputs(scope: DocumentRowScope): Promise<{ assetKeys: string[] }> {
+    const { documentId, runId, orgId } = scope;
+    if (!orgId) throw new Error("purge needs the document's organization");
+    return await this.sql.begin(async (tx) => {
+      const owned = await tx`select 1 from documents where id = ${documentId} and run_id = ${runId} and org_id = ${orgId}`;
+      if (owned.length === 0) return { assetKeys: [] };
+      const assets = await tx<{ storage_key: string | null }[]>`
+        delete from document_assets where document_id = ${documentId} and org_id = ${orgId} returning storage_key`;
+      await tx`delete from document_extraction_shards where document_id = ${documentId} and org_id = ${orgId}`;
+      await tx`delete from document_chunks where document_id = ${documentId} and run_id = ${runId}`;
+      await tx`delete from document_pages where document_id = ${documentId} and run_id = ${runId}`;
+      await tx`update document_page_states set read_text = null where document_id = ${documentId} and read_text is not null`;
+      return { assetKeys: assets.map((row) => row.storage_key).filter((key): key is string => !!key) };
+    }) as { assetKeys: string[] };
   }
 
   async setDocumentTitleIfAbsent(scope: DocumentRowScope, title: DerivedDocumentTitle): Promise<boolean> {

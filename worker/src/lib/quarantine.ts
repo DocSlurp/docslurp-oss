@@ -61,7 +61,13 @@ export interface QuarantineArtifact {
   /** The bytes' facts as sniffed here: encoding, container and the declared-vs-sniffed verdict. */
   fileFacts: Pick<FileFacts, "sniffedMimeType" | "encoding" | "container" | "mismatch">;
   archive: ArchiveInspection | null;
-  malwareScan: MalwareScanResult;
+  /** `deferred` only on a concurrent-quarantine inspection (malwareScanDeferred): the verdict comes from quarantine:scan. */
+  malwareScan: MalwareScanResult | DeferredMalwareScan;
+  /**
+   * Concurrent quarantine: inspection accepted the file and its malware scan runs later (stages/quarantine-scan.ts), which
+   * reads `scanPageObjects` for its time budget. Absent on every artifact whose scan ran here.
+   */
+  malwareScanDeferred?: { scanPageObjects: number | null; bytes: number };
   /**
    * An encrypted PDF's in-VM decryption (CommandRunner.decryptPdfForScan) and the scan of its plaintext copy; null when
    * the file is not a PDF naming /Encrypt or its own scan was not clean.
@@ -89,6 +95,13 @@ export interface QuarantineArtifact {
   chartInline?: StoredInlineCharts;
 }
 
+
+export type DeferredMalwareScan = Omit<MalwareScanResult, "status"> & { status: "deferred" };
+
+export const DEFERRED_MALWARE_SCAN: DeferredMalwareScan = Object.freeze({
+  engine: null, available: false, status: "deferred", signature: null, databaseStatus: "unknown", databaseUpdatedAt: null,
+  databaseAgeHours: null, databaseSource: null, healthWarnings: [], stdout: "", stderr: "", exitCode: null,
+}) as DeferredMalwareScan;
 
 export type QuarantinePolicy = Pick<
   Config,
@@ -137,6 +150,11 @@ export async function scanDocumentForQuarantine(args: {
    * the scan read is the copy every parser reads (lib/parse-source.ts). Without it the copy is removed after the scan.
    */
   scannedCopyDir?: string;
+  /**
+   * Concurrent quarantine: record the intake checks only and leave the malware scan to quarantine:scan. Ignored (the scan
+   * runs here as always) for a PDF that names /Encrypt, whose parsers read the decrypted copy this scan writes.
+   */
+  deferMalwareScan?: boolean;
 }): Promise<QuarantineArtifact> {
   const reasons: QuarantineReason[] = [];
   // Production reads the bytes in the parser VM (MIME sniff, ZIP inspection); never in this process. Facts follow from the sniff.
@@ -212,6 +230,22 @@ export async function scanDocumentForQuarantine(args: {
   // Issue #842: the scan time budget grows with what we measured (this host's byte count, the guest's page-object count),
   // under a hard ceiling; past it the file is refused as unscanned, as before.
   const scanPages = measuredPdfPageObjects(inspected.pdf);
+  const base = {
+    documentId: args.documentId,
+    filename: args.filename,
+    declaredMimeType: args.declaredMimeType,
+    sniffedMimeType,
+    mimeMismatch,
+    fileFacts: { sniffedMimeType, encoding: facts.encoding, container: facts.container, mismatch: facts.mismatch },
+    archive,
+  };
+  if (args.deferMalwareScan && !encryptName) {
+    const decision = reasons.some((reason) => reason.severity === "error") ? "quarantined" as const : "accepted" as const;
+    return {
+      ...base, malwareScan: DEFERRED_MALWARE_SCAN, pdfDecryption: null, decision, reasons,
+      ...(decision === "accepted" ? { malwareScanDeferred: { scanPageObjects: scanPages, bytes: args.bytes.length } } : {}),
+    };
+  }
   const scanBudgetMs = clamScanBudgetMs({ bytes: args.bytes.length, pages: scanPages });
   const malwareScan = await args.runner.scanForMalware(args.tempFile, args.signal, scanBudgetMs);
   reasons.push(...malwareScanReasons(malwareScan, args.policy));
@@ -244,6 +278,19 @@ export async function scanDocumentForQuarantine(args: {
     }
   }
 
+  reasons.push(...malwareDefinitionReasons(malwareScan));
+  return {
+    ...base,
+    malwareScan,
+    pdfDecryption,
+    decision: reasons.some((reason) => reason.severity === "error") ? "quarantined" : "accepted",
+    reasons
+  };
+}
+
+/** The warnings (or, for a failed scan, errors) a scan's signature database and health give. Exported for quarantine:scan. */
+export function malwareDefinitionReasons(malwareScan: MalwareScanResult): QuarantineReason[] {
+  const reasons: QuarantineReason[] = [];
   if (malwareScan.databaseStatus === "stale" || malwareScan.databaseStatus === "missing") {
     reasons.push({
       code: malwareScan.databaseStatus === "stale" ? "malware-definitions-stale" : "malware-definitions-missing",
@@ -273,19 +320,7 @@ export async function scanDocumentForQuarantine(args: {
     });
   }
 
-  return {
-    documentId: args.documentId,
-    filename: args.filename,
-    declaredMimeType: args.declaredMimeType,
-    sniffedMimeType,
-    mimeMismatch,
-    fileFacts: { sniffedMimeType, encoding: facts.encoding, container: facts.container, mismatch: facts.mismatch },
-    archive,
-    malwareScan,
-    pdfDecryption,
-    decision: reasons.some((reason) => reason.severity === "error") ? "quarantined" : "accepted",
-    reasons
-  };
+  return reasons;
 }
 
 const PDF_MAGIC = Buffer.from("%PDF-", "latin1");
@@ -308,7 +343,7 @@ export function measuredPdfPageObjects(pdf: QuarantineInspection["pdf"] | undefi
 }
 
 /** The quarantine reasons one malware scan verdict gives (none for a clean scan). */
-function malwareScanReasons(malwareScan: MalwareScanResult, policy: QuarantinePolicy): QuarantineReason[] {
+export function malwareScanReasons(malwareScan: MalwareScanResult, policy: QuarantinePolicy): QuarantineReason[] {
   const reasons: QuarantineReason[] = [];
   if (malwareScan.status === "unscannable" || (malwareScan.status === "infected" && isClamEncryptedAlert(malwareScan.signature))) {
     // AlertEncryptedArchive/AlertEncryptedDoc (clam-limits.ts): encrypted archive members or a PDF that needs a user

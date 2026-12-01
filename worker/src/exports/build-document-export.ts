@@ -79,6 +79,8 @@ export interface ExportDocumentRow {
   id: string;
   project_id: string;
   run_id: string | null;
+  /** documents.scan_verdict (scan-verdict.ts); absent on rows built before it was selected reads as null. */
+  scan_verdict?: string | null;
   filename: string;
   mime_type: string;
   source_key: string;
@@ -218,12 +220,13 @@ export async function* documentExportEntries(
     const modifiedAt = new Date(row.updated_at);
     const prefix = `${row.id}:`;
     // Page-scoped PII: per-page artifacts of withheld pages (renders written after the scan included) are withheld too.
-    const piiState = piiWithholding({ status: row.status, metadata: row.metadata, indexingMode: row.indexing_mode });
+    // A concurrent-quarantine document whose malware scan has not passed is withheld whole (scan-verdict.ts).
+    const piiState = piiWithholding({ status: row.status, metadata: row.metadata, indexingMode: row.indexing_mode, scanVerdict: row.scan_verdict ?? null });
     const withheld = withheldUris(row.metadata);
     // The source and every artifact without a page: one shared rule (scan done, not withheld whole, every page scanned).
     const wholeServable = piiWholeDocumentServable({
       status: row.status, pii: (row.metadata as { pii?: unknown } | null)?.pii, indexingMode: row.indexing_mode,
-      piiPolicy: row.pii_policy, piiDetectCompleted: row.pii_detect_completed === true,
+      piiPolicy: row.pii_policy, piiDetectCompleted: row.pii_detect_completed === true, scanVerdict: row.scan_verdict ?? null,
     });
     for (const [slot, uri] of Object.entries(row.artifacts ?? {})) {
       if (!slot.startsWith(prefix)) continue;
@@ -480,7 +483,7 @@ function cell(value: string): string {
 
 const documentColumns = (sql: Sql) => sql`
   d.id, d.project_id, d.run_id, d.filename, d.mime_type, d.source_key, d.status, d.extraction_mode,
-  d.page_count, d.version_number, d.metadata, d.created_at::text, d.updated_at::text, d.indexing_mode,
+  d.page_count, d.version_number, d.metadata, d.created_at::text, d.updated_at::text, d.indexing_mode, d.scan_verdict,
   -- Only a missing run row (deleted: run_id set null) falls back to the project's current policy; a run without a
   -- policy key has none.
   case when exists (select 1 from project_runs r where r.id = d.run_id)

@@ -75,6 +75,12 @@ export const WORKER_CAPABILITIES = [
    * cannot count text refuses to start, so it never advertises this.
    */
   "inspection.text-pages",
+  /**
+   * Runs concurrent quarantine (quarantineConcurrent in workflow input, scan-verdict.ts): the malware scan beside
+   * extraction, awaited before the first publishing stage, with `documents.scan_verdict` gating every served output.
+   * Advertised only by a worker whose workflow host runs it and whose schema has the column.
+   */
+  "workflow.quarantine-concurrent",
 ] as const;
 
 export type WorkerCapability = (typeof WORKER_CAPABILITIES)[number];
@@ -136,6 +142,11 @@ export const GATED_FEATURES: readonly GatedFeature[] = [
     flag: "DOCSLURP_INTAKE_TEXT_ESTIMATE",
     capability: "inspection.text-pages",
     description: "intake estimates text pages from size and line feeds; the worker measures them in the parser VM",
+  },
+  {
+    flag: "DOCSLURP_QUARANTINE_CONCURRENT",
+    capability: "workflow.quarantine-concurrent",
+    description: "quarantineConcurrent recorded in workflow input: the malware scan runs beside extraction, gated before publishing",
   },
 ];
 

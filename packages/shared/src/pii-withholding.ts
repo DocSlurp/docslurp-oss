@@ -1,6 +1,7 @@
 import { DOPPLER_FIGURE_ID } from "./doppler-figures.js";
 import { piiPatternTypeSchema, type PiiPatternType } from "./pii.js";
 import { PII_BLOCKED_DOCUMENT_STATUS } from "./run.js";
+import { scanVerdictServable } from "./scan-verdict.js";
 
 /**
  * Page-scoped PII withholding.
@@ -165,7 +166,10 @@ function isPositiveInteger(value: unknown): value is number {
  * The withholding recorded for a document. Fails closed: status `pii_blocked`, `pii.blocked`, an unknown scope or a
  * malformed page list all withhold the whole document.
  */
-export function piiWithholding(document: { status?: string | null; metadata?: unknown; indexingMode?: string | null }): PiiWithholding {
+export function piiWithholding(document: { status?: string | null; metadata?: unknown; indexingMode?: string | null; scanVerdict?: unknown }): PiiWithholding {
+  // Concurrent quarantine (scan-verdict.ts): a caller that selected `documents.scan_verdict` passes it, and a document
+  // whose malware scan has not passed is withheld whole, through every page, image, hit and export rule below.
+  if ("scanVerdict" in document && !scanVerdictServable(document.scanVerdict)) return { scope: "document", reason: "malware-scan-not-clean" };
   if (document.status === PII_BLOCKED_DOCUMENT_STATUS) {
     const types = piiCategoryIds((document.metadata as { pii?: { patternTypes?: unknown } } | null | undefined)?.pii?.patternTypes);
     return { scope: "document", reason: "pii-blocked", ...(types.length > 0 ? { types } : {}) };
@@ -568,6 +572,8 @@ export type PiiServingDocument = {
   piiPolicy: unknown;
   /** Whether pii-detect completed for the document's run. */
   piiDetectCompleted: boolean;
+  /** `documents.scan_verdict` (scan-verdict.ts). Pass it whenever it was selected: a verdict that is not clean withholds all. */
+  scanVerdict?: unknown;
 };
 
 /**
@@ -589,6 +595,7 @@ export function piiScanPending(document: PiiServingDocument): boolean {
  * detail): served only when its scan is not pending, it is not withheld whole, and a deferred scan has covered every page.
  */
 export function piiWholeDocumentServable(document: PiiServingDocument): boolean {
+  if ("scanVerdict" in document && !scanVerdictServable(document.scanVerdict)) return false;
   if (piiScanPending(document)) return false;
   const withholding = piiWithholding({ status: document.status, metadata: document.pii === null || document.pii === undefined ? {} : { pii: document.pii }, indexingMode: document.indexingMode });
   return withholding.scope !== "document" && !piiScanIncomplete(withholding);

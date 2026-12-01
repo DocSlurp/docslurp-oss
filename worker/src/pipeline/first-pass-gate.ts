@@ -17,12 +17,27 @@ export interface FirstPassPublishGate {
   awaitClean(args: { state: WorkflowState; documentId: string; quarantineEnabled: boolean; signal?: AbortSignal }): Promise<boolean>;
 }
 
+/** How often, and for how long at most, the gate re-reads a concurrent scan's pending verdict. */
+export const SCAN_VERDICT_POLL_MS = 500;
+export const SCAN_VERDICT_WAIT_MS = 15 * 60_000;
+
 export const recordedVerdictGate: FirstPassPublishGate = {
-  async awaitClean({ state, documentId, quarantineEnabled }) {
+  async awaitClean({ state, documentId, quarantineEnabled, signal }) {
     const stages = state.documentStages.get(documentId);
     if (stages && [...stages.values()].some((stage) => stage.status === "failed")) return false;
     if (!quarantineEnabled) return true;
-    return stages?.get("quarantine")?.status === "completed";
+    if (stages?.get("quarantine")?.status !== "completed") return false;
+    // Concurrent quarantine (scan-verdict.ts): inspection completed `quarantine`, but the malware scan may still be running
+    // beside this batch. Wait for its verdict; only `clean` (or no deferred scan at all, null) publishes. Without a store
+    // there is no verdict to read: only a run that never deferred its scan (state.quarantineConcurrent unset) passes.
+    if (!state.store) return !state.quarantineConcurrent;
+    const deadline = Date.now() + SCAN_VERDICT_WAIT_MS;
+    for (;;) {
+      const verdict = (await state.store.records.documentScanVerdicts(state.run.id, [documentId])).get(documentId);
+      if (verdict === null || verdict === "clean") return true;
+      if (verdict !== "pending" || Date.now() >= deadline || signal?.aborted) return false;
+      await new Promise((resolve) => setTimeout(resolve, SCAN_VERDICT_POLL_MS));
+    }
   },
 };
 

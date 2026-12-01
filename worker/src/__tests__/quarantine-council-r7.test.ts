@@ -421,7 +421,7 @@ describe("R7-L2: no reader reaches the upload by building a name at runtime", ()
         if (!entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) continue;
         const relative = path.relative(root, full).split(path.sep).join("/");
         if (relative === "tools/storage.ts") continue;
-        if (/\.downloadSourceToTempFile\(/.test(await readFile(full, "utf8")) && relative !== "stages/quarantine.ts") offenders.push(relative);
+        if (/\.downloadSourceToTempFile\(/.test(await readFile(full, "utf8")) && relative !== "stages/quarantine.ts" && relative !== "stages/quarantine-scan.ts") offenders.push(relative);
       }
     };
     await walk(root);
@@ -823,6 +823,8 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     await walk(root);
     expect(named).toEqual({
       "src/stages/quarantine.ts": ["verifyQuarantineUpload", "QuarantineUpload"],
+      // Concurrent quarantine's deferred scan verifies the same upload against the hash inspection recorded.
+      "src/stages/quarantine-scan.ts": ["verifyQuarantineUpload", "QuarantineUpload"],
       "src/lib/parse-source.ts": ["claimQuarantineUploadIssuer", "QuarantineUpload"],
     });
   });

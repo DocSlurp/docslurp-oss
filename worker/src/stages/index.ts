@@ -28,6 +28,7 @@ import { PageIndexStage } from "./page-index.js";
 import { DocumentSummaryStage } from "./document-summary.js";
 import { PropositionIndexStage } from "./proposition-index.js";
 import { QuarantineStage } from "./quarantine.js";
+import { QuarantineReleaseStage, QuarantineScanStage } from "./quarantine-scan.js";
 import { GraphEnrichStage } from "./graph-enrich.js";
 import { PiiDetectStage } from "./pii-detect.js";
 import { PageEmbedStage } from "./page-embed.js";
@@ -99,5 +100,11 @@ export function createStages(args: {
     }),
   };
 
-  return pipelineStageOrder.map((stage) => stages[stage]());
+  // Concurrent quarantine's internal stages (stages/quarantine-scan.ts): never in a plan's stage order; the workflow runs them
+  // only for a run recorded with quarantineConcurrent (temporal/quarantine-concurrent.ts).
+  return [
+    ...pipelineStageOrder.map((stage) => stages[stage]()),
+    new QuarantineScanStage(args.runner, args.storage, args.config),
+    new QuarantineReleaseStage(args.storage, args.config),
+  ];
 }

@@ -33,6 +33,25 @@ export interface WorkerCapabilityProbes {
   fastPerDocumentSchema?: () => Promise<boolean>;
   /** The PII findings table exists (20261126T0225): this worker can run `block_document` and page withholding. */
   piiFindingsTable?: () => Promise<boolean>;
+  /** documents.scan_verdict exists (20261130T2350): this worker can record and gate concurrent quarantine verdicts. */
+  scanVerdictColumn?: () => Promise<boolean>;
+  /** This worker's workflow host runs concurrent quarantine (registerQuarantineConcurrentWorkflow). */
+  quarantineConcurrentWorkflow?: () => boolean;
+}
+
+let quarantineConcurrentWorkflow = false;
+
+/**
+ * Called by a workflow host whose pipeline workflow implements PipelineWorkflowInput.quarantineConcurrent
+ * (temporal/quarantine-concurrent.ts). Core's stages support it either way; the workflow lives with the host, so the
+ * capability is advertised only once the host says its workflow starts, awaits and releases the scan.
+ */
+export function registerQuarantineConcurrentWorkflow(): void {
+  quarantineConcurrentWorkflow = true;
+}
+
+export function quarantineConcurrentWorkflowRegistered(): boolean {
+  return quarantineConcurrentWorkflow;
 }
 
 /** Capabilities this build supports, given runtime config and schema. */
@@ -50,13 +69,15 @@ export async function resolveWorkerCapabilities(probes: WorkerCapabilityProbes):
     // refuses an image without inspection-text-pages), so intake need not decode text on the API host (app issue 599).
     "inspection.text-pages",
   ];
-  const [leases, lexical, ocrSettlement, fastPerDocument, piiFindings] = await Promise.all([
+  const [leases, lexical, ocrSettlement, fastPerDocument, piiFindings, scanVerdict] = await Promise.all([
     probes.creditLeasesActive().catch(() => false),
     probes.lexicalColumnPresent().catch(() => false),
     probes.ocrPageClassSettlement?.().catch(() => false) ?? Promise.resolve(false),
     probes.fastPerDocumentSchema?.().catch(() => false) ?? Promise.resolve(false),
     probes.piiFindingsTable?.().catch(() => false) ?? Promise.resolve(false),
+    probes.scanVerdictColumn?.().catch(() => false) ?? Promise.resolve(false),
   ]);
+  if (scanVerdict && probes.quarantineConcurrentWorkflow?.()) capabilities.push("workflow.quarantine-concurrent");
   // Handles block_document and fails closed on unknown PII actions; advertised only once its findings table exists, so
   // the migration lands before an API offers the action (deploy order: migration, workers, API and UI).
   if (piiFindings) capabilities.push("pii.block-document");
@@ -79,6 +100,19 @@ export function piiFindingsTableProbe(sql: Client): () => Promise<boolean> {
     const now = Date.now();
     if (state && (state.present || now - state.checkedAt < 5 * 60_000)) return state.present;
     const [row] = await sql<{ present: boolean }[]>`select to_regclass('public.pii_page_findings') is not null as present`;
+    state = { present: row?.present === true, checkedAt: now };
+    return state.present;
+  };
+}
+
+/** Whether documents.scan_verdict exists; cached once present, re-checked every 5 minutes while missing. */
+export function scanVerdictColumnProbe(sql: Client): () => Promise<boolean> {
+  let state: { present: boolean; checkedAt: number } | null = null;
+  return async () => {
+    const now = Date.now();
+    if (state && (state.present || now - state.checkedAt < 5 * 60_000)) return state.present;
+    const [row] = await sql<{ present: boolean }[]>`
+      select exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'documents' and column_name = 'scan_verdict') as present`;
     state = { present: row?.present === true, checkedAt: now };
     return state.present;
   };

@@ -111,6 +111,8 @@ describe("R6-H1: every parser reads the scanned copy of an encrypted PDF (lib/pa
     const allowed: Record<string, RegExp> = {
       "lib/parse-source.ts": /originalSource|source_key/,
       "stages/quarantine.ts": /originalSourceForQuarantine/,
+      // Concurrent quarantine's deferred malware scan of the same upload, bound to the recorded parse decision's hash.
+      "stages/quarantine-scan.ts": /originalSourceForQuarantine/,
       // Log field names only.
       "sandbox/source-integrity.ts": /source_key/,
       // Raw document rows: the loader, cleanup, retention, exports (download original) and vector relocation metadata.

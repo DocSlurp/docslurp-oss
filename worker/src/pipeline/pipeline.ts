@@ -168,6 +168,8 @@ export class WorkflowState {
    * the batch, which measures them in the same VM. Set by the stage runtime from recorded workflow input only.
    */
   firstPassRun?: boolean;
+  /** The workflow recorded concurrent quarantine: `quarantine` inspects only and defers the malware scan (quarantine:scan). */
+  quarantineConcurrent?: boolean;
   /** This activity is one of the first pass's own document shards: the checkpoints it writes are provisional. */
   firstPassShard?: boolean;
   /**

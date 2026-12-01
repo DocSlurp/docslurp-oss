@@ -140,7 +140,8 @@ See [the stage notes](docs/document-summaries.md#summary-tree-section-summaries-
   libclamav alone (no qpdf copy). Extractors never open nested members; they are only served back with the original.
 - [ ] Q3 (concurrent quarantine and extraction): split quarantine into the intake inspection (stays first: format-detect
   reads its verified file facts) and the malware scan, and gate every served artifact on a clean verdict before running
-  the scan beside extraction. Coordinate with the first-pass plan's quarantine precondition.
+  the scan beside extraction. Coordinate with the first-pass plan's quarantine precondition. Core side done (perf/quarantine-concurrent):
+  the workflow host still has to start, await and release the scan and gate its read paths on `scan_verdict`; then measure live.
 
 ## Compute reuse follow-ups (owner 2026-11-17: no per-organization, per-run or per-job compute isolation)
 

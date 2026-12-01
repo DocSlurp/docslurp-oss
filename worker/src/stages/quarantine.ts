@@ -153,7 +153,9 @@ export class QuarantineStage implements Stage {
                 runner: this.runner,
                 policy: this.config,
                 signal,
-                scannedCopyDir: copyDir
+                scannedCopyDir: copyDir,
+                // Concurrent quarantine (recorded workflow input): the scan runs as quarantine:scan beside extraction.
+                ...(state.quarantineConcurrent ? { deferMalwareScan: true } : {})
               });
 
               // Scan what we parse (council round 6, R6-H1): an accepted encrypted PDF is parsed from the copy its scan read,
@@ -174,6 +176,14 @@ export class QuarantineStage implements Stage {
               // parses a document without one (lib/parse-source.ts).
               const accepted = artifact.decision === "accepted";
               const decision = { copy: parseCopy, scannedSha256 };
+              if (accepted && artifact.malwareScanDeferred) {
+                // Fail closed: the verdict reads `pending` (nothing served, scan-verdict.ts) before any parser may read the
+                // file; only quarantine:scan moves it to clean, and quarantine:release refuses anything else.
+                if (!state.store) throw new Error("a deferred malware scan needs a store to record its pending verdict");
+                if (!(await state.store.records.setDocumentScanVerdict(state.run.id, document.id, "pending", [null, "pending"]))) {
+                  throw new Error(`scan verdict of document ${document.id} was not recorded as pending`);
+                }
+              }
               if (state.store) {
                 if (!(await state.store.records.setDocumentParseSource(state.run.id, document.id, accepted ? decision : null))) {
                   throw new Error(`parse decision of document ${document.id} was not recorded`);

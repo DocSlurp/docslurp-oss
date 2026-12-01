@@ -146,6 +146,8 @@ export function publicRunStage(raw: unknown): RunStage | null {
   const parsed = runStageSchema.safeParse(raw);
   if (parsed.success) return parsed.data;
   if (raw.startsWith(`${FIRST_PASS_PUBLIC_STAGE}:`)) return FIRST_PASS_PUBLIC_STAGE;
+  // Concurrent quarantine's internal stages (scan-verdict.ts: `quarantine:scan`, `quarantine:release`).
+  if (raw.startsWith("quarantine:")) return "quarantine";
   return null;
 }
 export type PipelineStagePhaseKey = "intake" | "prep" | "extract" | "index";

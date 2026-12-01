@@ -27,6 +27,8 @@ export interface StageInput {
   slotGate?: boolean;
   /** The workflow recorded the first pass (PipelineWorkflowInput.firstPass); absent on every other history. */
   firstPass?: boolean;
+  /** The workflow recorded concurrent quarantine (PipelineWorkflowInput.quarantineConcurrent); absent on every other history. */
+  quarantineConcurrent?: boolean;
 }
 
 export interface StageOutput {
@@ -225,6 +227,12 @@ export interface PipelineWorkflowInput {
    * Replaces LIGHT_STAGES grouping when set; absent on older histories.
    */
   groupableStages?: string[];
+  /**
+   * Concurrent quarantine (temporal/quarantine-concurrent.ts): `quarantine` only inspects, the malware scan runs beside
+   * extraction as `quarantine:scan` and is awaited, then `quarantine:release`, before the first publishing stage. Recorded;
+   * absent on older histories, which replay unchanged.
+   */
+  quarantineConcurrent?: boolean;
 }
 
 /** Several consecutive light stages run back to back in one activity. */
@@ -239,6 +247,8 @@ export interface StageGroupInput {
   yieldToControl?: boolean;
   /** The workflow recorded the first pass (PipelineWorkflowInput.firstPass); absent on every other history. */
   firstPass?: boolean;
+  /** The workflow recorded concurrent quarantine (PipelineWorkflowInput.quarantineConcurrent); absent on every other history. */
+  quarantineConcurrent?: boolean;
 }
 
 /** Recorded in workflow input when the run takes the first pass (pipeline/first-pass.ts); absent = today's stage loop only. */

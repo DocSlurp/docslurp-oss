@@ -3,7 +3,7 @@
  * database. Each records what it was asked to write so a test can assert on it; none models the Postgres adapters' SQL. Build
  * a whole store with `memoryCheckpointStore(overrides)` and replace only the ports or checkpoints a test is about.
  */
-import type { DerivedDocumentTitle, FileFacts, PiiWithholding, PrivacyAuditEntry } from "@docslurp/shared";
+import type { DerivedDocumentTitle, FileFacts, PiiWithholding, PrivacyAuditEntry, ScanVerdict } from "@docslurp/shared";
 
 import type { DocumentAssets } from "../db/document-asset-ledger.js";
 import type { DocumentContentWriter, RunScope } from "../db/document-content.js";
@@ -135,6 +135,10 @@ export interface MemoryDocumentRecord {
   withheldArtifactUris?: string[];
   /** The recorded page-scoped withholding (documentPiiWithholding); unset reads as none, or as the whole document when piiWithholds. */
   piiWithholding?: PiiWithholding;
+  /** documents.scan_verdict (unset: null). */
+  scanVerdict?: ScanVerdict | null;
+  /** Documents whose extraction outputs purgeRefusedDocumentOutputs removed. */
+  purged?: boolean;
 }
 
 /** Document rows by id. A read or write outside the document's run or organization matches no row. */
@@ -206,6 +210,27 @@ export class MemoryDocumentRecords implements DocumentRecords {
     if (!row || row.runId !== runId) return false;
     row.parseSource = decision;
     return true;
+  }
+
+  async setDocumentScanVerdict(runId: string, documentId: string, verdict: ScanVerdict, from?: readonly (ScanVerdict | null)[]): Promise<boolean> {
+    const row = this.documents.get(documentId);
+    if (!row || row.runId !== runId) return false;
+    if (from && !from.includes(row.scanVerdict ?? null)) return false;
+    row.scanVerdict = verdict;
+    return true;
+  }
+
+  async documentScanVerdicts(runId: string, documentIds: readonly string[]): Promise<Map<string, ScanVerdict | null>> {
+    return new Map(documentIds.map((id) => {
+      const row = this.documents.get(id);
+      return [id, row && row.runId === runId ? row.scanVerdict ?? null : "refused"] as const;
+    }));
+  }
+
+  async purgeRefusedDocumentOutputs(scope: DocumentRowScope): Promise<{ assetKeys: string[] }> {
+    const row = this.row(scope);
+    if (row) row.purged = true;
+    return { assetKeys: [] };
   }
 
   async setDocumentTitleIfAbsent(scope: DocumentRowScope, title: DerivedDocumentTitle): Promise<boolean> {

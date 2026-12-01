@@ -135,6 +135,8 @@ export interface StageRuntime {
   onStageFailure?(failure: { classification: StageFailureClass; ordinaryFailures: number | undefined }): void;
   /** The workflow recorded the first pass: format-detect leaves first-pass PDFs' page counts to the batch. */
   firstPassRun?: boolean;
+  /** The workflow recorded concurrent quarantine (PipelineWorkflowInput.quarantineConcurrent). */
+  quarantineConcurrent?: boolean;
   /** The pipeline this stage runs with, derived from the run's (the first pass's document shards). */
   pipelineOverride?: (pipeline: import("@docslurp/shared").PipelineFeatures) => import("@docslurp/shared").PipelineFeatures;
 }
@@ -392,6 +394,7 @@ export function createStageExecution(deps: {
     state.executionGeneration = input.executionGeneration;
     const shard = runtime.documentIds !== undefined;
     if (runtime.firstPassRun) state.firstPassRun = true;
+    if (runtime.quarantineConcurrent) state.quarantineConcurrent = true;
     if (runtime.pipelineOverride) {
       if (!shard) throw new Error("a pipeline override is only for document shards");
       // Only the first pass overrides the pipeline: its checkpoints are provisional (pipeline/checkpoints.ts).

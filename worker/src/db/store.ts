@@ -17,6 +17,8 @@ import {
   ocrPageClassSettlementProbe,
   fastPerDocumentSchemaProbe,
   piiFindingsTableProbe,
+  quarantineConcurrentWorkflowRegistered,
+  scanVerdictColumnProbe,
   resolveWorkerCapabilities,
   WorkerCapabilityRegistry,
   type WorkerCapabilityRegistryOptions,
@@ -84,6 +86,7 @@ export class Store extends PostgresRunLedger {
     const ocrSettlement = ocrPageClassSettlementProbe(this.sql);
     const fastPerDocumentSchema = fastPerDocumentSchemaProbe(this.sql);
     const piiFindingsTable = piiFindingsTableProbe(this.sql);
+    const scanVerdictColumn = scanVerdictColumnProbe(this.sql);
     return new WorkerCapabilityRegistry({
       ...options,
       sql: this.sql,
@@ -94,6 +97,8 @@ export class Store extends PostgresRunLedger {
         lexicalColumnPresent,
         piiFindingsTable,
         firstPassBatch: () => sandboxedPdfBatchProvider() !== null,
+        scanVerdictColumn,
+        quarantineConcurrentWorkflow: quarantineConcurrentWorkflowRegistered,
       }),
       config: () => advertisedWorkerConfig(),
     });

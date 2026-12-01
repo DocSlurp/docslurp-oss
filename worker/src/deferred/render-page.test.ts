@@ -8,8 +8,8 @@ function setup(options: { withheld?: boolean; deleted?: boolean; failCommit?: bo
   const artifacts: Record<string, string> = {};
   const sql = Object.assign(vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const query = strings.join("?");
-    if (query.includes("select d.org_id")) return [{ org_id: "org", project_id: "project", status: "completed", metadata: options.metadata ?? {}, withheld: options.withheld ?? false, page_images: options.pageImages ?? true, low:options.existing, high:options.existing }];
-    if (query.includes("for update of d")) return options.deleted ? [] : [{ status: "completed", metadata: options.lockedMetadata ?? options.metadata ?? {}, withheld: options.withheld ?? false }];
+    if (query.includes("select d.org_id")) return [{ org_id: "org", project_id: "project", status: "completed", metadata: options.metadata ?? {}, scan_verdict: null, withheld: options.withheld ?? false, page_images: options.pageImages ?? true, low:options.existing, high:options.existing }];
+    if (query.includes("for update of d")) return options.deleted ? [] : [{ status: "completed", metadata: options.lockedMetadata ?? options.metadata ?? {}, scan_verdict: null, withheld: options.withheld ?? false }];
     if (query.includes("update project_runs")) Object.assign(artifacts, values[0]);
     return [];
   }), { json: (value: unknown) => value, unsafe: (text: string) => ({ unsafe: text }), begin: vi.fn(async (fn: (sql: unknown) => Promise<void>) => { if (options.failCommit) throw new Error("transaction failed"); await fn(sql); }) });

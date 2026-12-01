@@ -44,6 +44,7 @@ export * from "./connectors.js";
 export * from "./artifacts.js";
 export * from "./pii.js";
 export * from "./pii-withholding.js";
+export * from "./scan-verdict.js";
 export * from "./temporal-connection.js";
 export * from "./vector-namespace.js";
 export * from "./summary-tree.js";
