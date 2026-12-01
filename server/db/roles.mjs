@@ -200,6 +200,7 @@ export const WORKER_DENIED_TABLES = Object.freeze({
   sso_domains: "SSO",
   sso_identity_links: "SSO",
   starter_credit_claims: "billing: starter credit claims",
+  starter_credit_hash_key: "billing: starter credit HMAC key",
   starter_credit_email_claims: "billing: durable starter credit claims",
   storage_meter_days: "billing: storage meter",
   stripe_credit_grant_voids: "billing: Stripe",
@@ -273,8 +274,8 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       `alter default privileges for role ${ownerIdent} in schema public grant usage, select, update on sequences to ${app}`,
       `alter default privileges for role ${ownerIdent} in schema public grant execute on functions to ${app}`,
     );
-    // Compute prices are operator-owned; measurements are append-only even after schema-wide reconciliation.
-    for (const table of ["compute_price_observations", "compute_calibration_observations"]) {
+    // Keep operator-owned prices and the starter HMAC key read-only. Calibration measurements are append-only.
+    for (const table of ["compute_price_observations", "compute_calibration_observations", "starter_credit_hash_key"]) {
       if (!relations.includes(table)) continue;
       const target = `public.${quoteIdent(table)}`;
       statements.push(`revoke all on ${target} from ${app}`, `grant select on ${target} to ${app}`);
