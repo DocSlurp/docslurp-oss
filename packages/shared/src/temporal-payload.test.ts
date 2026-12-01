@@ -79,7 +79,11 @@ describe("Temporal payload codec", () => {
     await expect(reader.decode([first], owner)).rejects.toThrow("authentication failed");
     objects.delete(secondKey);
     store.get.mockRejectedValueOnce(new Error("secret storage detail"));
-    await expect(reader.decode([second], owner)).rejects.toThrow(/^Temporal payload storage read failed$/);
+    await expect(reader.decode([second], owner)).rejects.toMatchObject({
+      message: "Temporal payload storage read failed",
+      type: "TemporalClaimStorageUnavailable",
+      nextRetryDelay: "30 seconds",
+    });
   });
 
   it("binds inline ciphertext to the workflow and rejects incomplete hosted writer config", async () => {
@@ -122,6 +126,35 @@ describe("Temporal payload codec", () => {
     const decoded = await Promise.all(encoded.map(payloads => codec.decode(payloads, owner)));
     expect(decoded.flat().map(asBytes)).toEqual(input.flat().map(asBytes));
     expect(peak).toBe(8);
+  });
+
+  it("keeps large writes queued and treats wait expiry as capacity, not a storage outage", async () => {
+    vi.useFakeTimers();
+    let unblock!: () => void;
+    const held = new Promise<void>(resolve => { unblock = resolve; });
+    const put = vi.fn(async () => { await held; });
+    const codec = createTemporalDataConverter({
+      ...nextKey, TEMPORAL_PAYLOAD_CLAIM_CHECK: "on", TEMPORAL_PAYLOAD_THRESHOLD_BYTES: "4096",
+    }, { scope: () => "system", store: { put, get: vi.fn() } }).payloadCodecs![0];
+    try {
+      const small = defaultPayloadConverter.toPayload("payload".repeat(800));
+      const oversized = defaultPayloadConverter.toPayload(Buffer.alloc(2 * 1024 * 1024));
+      const first = Array.from({ length: 8 }, () => codec.encode([small], owner));
+      const fallback = codec.encode([small], owner);
+      const largeWrite = codec.encode([oversized], owner);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(put).toHaveBeenCalledTimes(8);
+      const [inline] = await fallback;
+      expect(Buffer.from(inline.metadata!.encoding).toString()).toBe("binary/docslurp-aes256gcm-workflow-v1");
+      unblock();
+      await Promise.all([...first, largeWrite]);
+      expect(put).toHaveBeenCalledTimes(9);
+      await codec.encode([small], owner);
+      expect(put).toHaveBeenCalledTimes(10);
+    } finally {
+      unblock();
+      vi.useRealTimers();
+    }
   });
 
   it("stops retrying claim writes during an outage and never falls back above the inline limit", async () => {

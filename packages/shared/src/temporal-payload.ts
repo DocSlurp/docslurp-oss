@@ -30,6 +30,7 @@ const inlineFallbacks = meter.createCounter("temporal.payload.storage.inline_fal
 const STORAGE_SLOTS = 8;
 const CLAIM_QUEUE_TIMEOUT_MS = 1_000;
 const CLAIM_WRITE_BACKOFF_MS = 10_000;
+class ClaimQueueTimeout extends Error {}
 const MAX_CLAIM_BYTES = 512;
 const entityId = "[a-zA-Z0-9_-]{1,128}";
 const scopePattern = new RegExp(`^(?:org|run|document)/${entityId}$|^system$`);
@@ -214,7 +215,7 @@ export function createTemporalDataConverter(
   let activeOperations = 0;
   let claimsBlockedUntil = 0;
   const waiters = new Set<() => void>();
-  async function withStorageSlot<T>(operation: "put" | "get", run: () => Promise<T>): Promise<T> {
+  async function withStorageSlot<T>(operation: "put" | "get", run: () => Promise<T>, mayFallBack = false): Promise<T> {
     const started = performance.now();
     if (activeOperations < STORAGE_SLOTS) {
       activeOperations++;
@@ -226,10 +227,10 @@ export function createTemporalDataConverter(
         };
         // Claims already in history have no inline fallback. Queue them even
         // under burst load, while bounding individual requests in the store.
-        const timeout = operation === "put" ? setTimeout(() => {
+        const timeout = mayFallBack ? setTimeout(() => {
           waiters.delete(release);
           storageLatency.record(performance.now() - started, { operation, outcome: "queue_timeout" });
-          reject(new Error("Temporal payload storage queue timed out"));
+          reject(new ClaimQueueTimeout("Temporal payload storage queue timed out"));
         }, CLAIM_QUEUE_TIMEOUT_MS) : undefined;
         waiters.add(release);
       });
@@ -279,8 +280,9 @@ export function createTemporalDataConverter(
     const pointer = seal(reference, key, aad(CLAIM_ENCODING, "claim", id, owner.namespace, owner.workflowId));
     try {
       await withStorageSlot("put", () => claims.store.put(objectKey,
-        seal(bytes, key, aad(CLAIM_ENCODING, "object", id, objectKey))));
-    } catch {
+        seal(bytes, key, aad(CLAIM_ENCODING, "object", id, objectKey))), bytes.length <= INLINE_FALLBACK_MAX);
+    } catch (error) {
+      if (error instanceof ClaimQueueTimeout) return inlineAfterWriteFailure(bytes, key, owner, "queue_timeout");
       // Retain the encrypted inline path for payloads safely below Temporal's
       // per-payload limit. Large inputs fail without writing an invalid claim.
       claimsBlockedUntil = performance.now() + CLAIM_WRITE_BACKOFF_MS;
