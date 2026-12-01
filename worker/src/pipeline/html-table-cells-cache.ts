@@ -42,13 +42,17 @@ export function tableCellsCacheEnabled(env: NodeJS.ProcessEnv = process.env): bo
   return value === "on" || value === "1" || value === "true";
 }
 
-/** A PII policy on the run (any action, matches or not): its artifacts are scanned after extraction, so none is stored. */
-export function piiPolicyActive(pipeline: { piiPolicy?: { enabled?: boolean } | null } | null | undefined): boolean {
-  return pipeline?.piiPolicy?.enabled === true;
+/**
+ * A PII policy on the run (any action, matches or not): its artifacts are scanned after extraction, so none is stored.
+ * Fails closed: any `enabled` value other than absent or `false` counts as a policy (pii-detect scans on truthiness).
+ */
+export function piiPolicyActive(pipeline: { piiPolicy?: { enabled?: unknown } | null } | null | undefined): boolean {
+  const enabled = pipeline?.piiPolicy?.enabled;
+  return enabled !== undefined && enabled !== null && enabled !== false;
 }
 
 /** Whether this run should store or reuse table cells at all (fails closed on a missing pipeline). */
-export function tableCellsCacheActive(pipeline: { piiPolicy?: { enabled?: boolean } | null } | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+export function tableCellsCacheActive(pipeline: { piiPolicy?: { enabled?: unknown } | null } | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   return vmOnlyParsing(env) && tableCellsCacheEnabled(env) && !!pipeline && !piiPolicyActive(pipeline);
 }
 
@@ -86,6 +90,15 @@ export function tableCellsByteCap(sources: string[], memo?: HtmlTableStatsMemo):
   let bound = 1024;
   for (const source of vmTableSources(sources)) bound += htmlTableValueBound(source, memo) + 40 * htmlTableCellTagCount(source, memo) + 80;
   return Math.min(TABLE_CELLS_ARTIFACT_MAX_BYTES, bound);
+}
+
+/**
+ * Whether embed may read an artifact for these tables: the read reserves its byte cap times TABLE_PARSE_HEAP_FACTOR
+ * from the worker-wide table-parse budget and is not attempted above it. The writer checks the same predicate before
+ * parsing, so it never stores an artifact the reader would refuse.
+ */
+export function tableCellsReadFits(sources: string[], memo?: HtmlTableStatsMemo): boolean {
+  return tableCellsByteCap(sources, memo) * TABLE_PARSE_HEAP_FACTOR <= tableParseMemoryBudget().total;
 }
 
 /**
@@ -324,7 +337,11 @@ async function readArtifactBytes(storage: Pick<ArtifactStore, "openStream">, key
     const header = start.subarray(0, headerBytes);
     const tailMatches = header.subarray(head.length + LENGTH_DIGITS).toString("utf8") === HEADER_TAIL;
     if (!header.subarray(0, head.length).equals(head) || !tailMatches) {
-      return await stop(staleGeneration(header.subarray(0, head.length), head) ? "artifact written for other table sources" : "artifact header mismatch (schema, run, document or guest)", staleGeneration(header.subarray(0, head.length), head) && tailMatches);
+      if (staleGeneration(header.subarray(0, head.length), head) && tailMatches) return await stop("artifact written for other table sources", true);
+      // This run's and document's artifact from another schema or guest version (a worker of the previous release
+      // wrote it during a rollout): an expected miss, not a malformed or tampered artifact.
+      if (start.subarray(0, Math.min(start.length, 4096)).includes(scopeFragment(scope))) return await stop("artifact from another schema or guest version", true);
+      return await stop("artifact header mismatch (schema, run, document or guest)");
     }
     const digits = header.subarray(head.length, head.length + LENGTH_DIGITS).toString("utf8");
     if (!/^[0-9]{10}$/.test(digits)) return await stop("invalid artifact length");
@@ -338,6 +355,11 @@ async function readArtifactBytes(storage: Pick<ArtifactStore, "openStream">, key
   }
   if (!body || received !== body.length) throw new TableCellsRefused("artifact truncated");
   return body.toString("utf8");
+}
+
+/** The run and document part of a header, the same in every schema version that has carried one. */
+function scopeFragment(scope: Pick<TableCellsScope, "runId" | "documentId">): Buffer {
+  return Buffer.from(`"runId":${JSON.stringify(scope.runId)},"documentId":${JSON.stringify(scope.documentId)},`, "utf8");
 }
 
 /** Whether a header differs from the expected one only in its 64-hex generation. */
@@ -425,7 +447,7 @@ export async function readTableCellsArtifact(args: {
   // The read holds the worker budget for all it can cost: the bytes, the decoded string and JSON.parse's heap
   // (TABLE_PARSE_HEAP_FACTOR per byte). A read that could not fit is not attempted.
   const reservation = budget.bytes * TABLE_PARSE_HEAP_FACTOR;
-  if (reservation > tableParseMemoryBudget().total) return miss("unavailable", "artifact read would exceed the worker table-parse budget");
+  if (!tableCellsReadFits(unique)) return miss("unavailable", "artifact read would exceed the worker table-parse budget");
   const release = await tableParseMemoryBudget().reserve(reservation, args.signal);
   try {
     let body: string;
@@ -441,7 +463,8 @@ export async function readTableCellsArtifact(args: {
     try {
       bySha = parseArtifact(body, scope, budget);
     } catch (error) {
-      return miss("invalid", error instanceof Error ? error.message : String(error));
+      // A SyntaxError's message quotes the input (table text): logs and metrics get a fixed reason instead.
+      return miss("invalid", error instanceof SyntaxError ? "artifact is not valid JSON" : error instanceof Error ? error.message : String(error));
     }
     const cached = new Map<string, HtmlTableCell[] | null>();
     for (const source of unique) {

@@ -32,7 +32,7 @@ import { WorkflowState } from "../pipeline/pipeline.js";
 import { memoryCheckpointStore } from "../pipeline/checkpoint-store-memory.js";
 import { readTableCells } from "../pipeline/table-cells-guest.js";
 import {
-  embedHtmlTableSources, readTableCellsArtifact, tableCellsArtifactKey, tableCellsGeneration, tableCellsByteCap, tableCellsCacheEnabled, tableCellsGuestVersion, tableSourceSha256,
+  embedHtmlTableSources, readTableCellsArtifact, tableCellsArtifactKey, tableCellsGeneration, tableCellsByteCap, tableCellsCacheActive, tableCellsCacheEnabled, tableCellsReadFits, tableCellsGuestVersion, tableSourceSha256,
   TABLE_CELLS_ARTIFACT_SCHEMA, writeTableCellsArtifact,
 } from "../pipeline/html-table-cells-cache.js";
 import { effectiveHtmlTableBatchTarget, effectiveHtmlTableOutputCap, HTML_TABLE_BATCH_OUTPUT_TARGET, tableParseMemoryBudget, htmlTableCellsOutputBound, prepareHtmlTableCells, setTableParseMemoryBudgetForTests, TABLE_PARSE_HEAP_FACTOR, TableParseMemoryBudget, vmTableSources } from "../pipeline/html-table-vm.js";
@@ -330,6 +330,16 @@ describe("stored HTML table cells: identity with the VM path", () => {
 describe("stored HTML table cells: PII policy (H1)", () => {
   const pii: Scope = scope({ pipeline: { piiPolicy: { enabled: true } } });
 
+  it.each([["a truthy string", "yes"], ["a number", 1], ["an object", {}], ["true", true]])("treats `enabled` as %s as a policy: fails closed (council Low-1)", (_name, enabled) => {
+    expect(tableCellsCacheActive({ piiPolicy: { enabled } })).toBe(false);
+  });
+
+  it("only an absent policy or `enabled: false` lets the cache run", () => {
+    expect(tableCellsCacheActive({})).toBe(true);
+    expect(tableCellsCacheActive({ piiPolicy: null })).toBe(true);
+    expect(tableCellsCacheActive({ piiPolicy: { enabled: false } })).toBe(true);
+  });
+
   it("never writes on a run with a PII policy", async () => {
     const text = (await fixtureDocuments())["routing-table-clean-financial.pdf.md grown"]!;
     const storage = new MemoryStorage();
@@ -438,7 +448,8 @@ describe("stored HTML table cells: guest identity (M1)", () => {
     setDefaultParserSandbox(modalSandbox({ imageId: "im-guest2" }));
     const vm = vmRunner();
     const result = await embed(storage, "img", text, slots, vm);
-    expect(result.reuse?.metadata).toMatchObject({ status: "invalid" });
+    // The previous release's guest during a rollout: an expected miss (`stale`), not a tampered artifact.
+    expect(result.reuse?.metadata).toMatchObject({ status: "stale", reason: "artifact from another schema or guest version" });
     expect(vm.run).toHaveBeenCalled();
   });
 });
@@ -1018,6 +1029,18 @@ describe("stored HTML table cells: keys and limits", () => {
     expect(tableSourceSha256(lone)).not.toBe(tableSourceSha256(replaced));
   });
 
+  it("tables whose artifact embed could not read (worker table-parse budget): nothing parsed, nothing stored (council M1)", { timeout: 30_000 }, async () => {
+    // One table with 300,000 cell tags: a structural cap of ~12 MB, so the read reservation (x32) exceeds 256 MiB.
+    const markdown = `<table><tr>${"<td>".repeat(300_000)}x</tr></table>`;
+    expect(tableCellsReadFits(htmlTableSources(markdown))).toBe(false);
+    const storage = new MemoryStorage();
+    const slots = await seed(storage, "huge", markdown);
+    const vm = vmRunner();
+    expect(await storeEmbedTableCells(storeArgs(storage, "huge", markdown, slots.canonical, vm))).toEqual({ status: "too-large", tables: 1 });
+    expect(vm.run).not.toHaveBeenCalled();
+    expect(storage.writes).toEqual([]);
+  });
+
   it("more than 1,024 tables: nothing parsed, nothing built (F4)", async () => {
     const markdown = Array.from({ length: 1025 }, (_, i) => `<table><tr><td>${i}</td></tr></table>`).join("\n\n");
     const storage = new MemoryStorage();
@@ -1063,7 +1086,7 @@ describe("stored HTML table cells: fail closed to the VM path", () => {
   };
   const firstCells = (artifact: Artifact) => artifact.tables.find(([, cells]) => Array.isArray(cells) && cells.length > 0)![1] as unknown[][];
 
-  async function expectVmFallback(name: string, tamper: (key: string, storage: MemoryStorage) => void, status: "missing" | "invalid" | "partial") {
+  async function expectVmFallback(name: string, tamper: (key: string, storage: MemoryStorage) => void, status: "missing" | "invalid" | "partial" | "stale") {
     const body = await text();
     const id = `neg-${name}`;
     const before = await oldPath(id, body);
@@ -1098,8 +1121,6 @@ describe("stored HTML table cells: fail closed to the VM path", () => {
   it.each([
     ["another document", (artifact: Artifact) => { artifact.documentId = "someone-elses-document"; }],
     ["another run", (artifact: Artifact) => { artifact.runId = "another-run"; }],
-    ["another guest", (artifact: Artifact) => { artifact.guestVersion = "0".repeat(64); }],
-    ["unknown schema", (artifact: Artifact) => { artifact.schema = "docslurp.html-table-cells.v1"; }],
     ["an unexpected top-level field", (artifact: Artifact) => { (artifact as Record<string, unknown>).extra = 1; }],
     ["a malformed hash", (artifact: Artifact) => { artifact.tables[0]![0] = "ABC"; }],
     ["a duplicate hash", (artifact: Artifact) => { artifact.tables.push([...artifact.tables[0]!]); }],
@@ -1115,8 +1136,31 @@ describe("stored HTML table cells: fail closed to the VM path", () => {
     await expectVmFallback(`artifact-${name}`, edit(change), "invalid");
   });
 
+  it.each([
+    ["another guest", (artifact: Artifact) => { artifact.guestVersion = "0".repeat(64); }],
+    ["another schema", (artifact: Artifact) => { artifact.schema = "docslurp.html-table-cells.v1"; }],
+  ])("this run's and document's artifact from %s (a rollout's previous release) is a stale miss, parsed in a VM", async (name, change) => {
+    const after = await expectVmFallback(`stale-${name}`, edit(change), "stale");
+    expect(after.reuse?.metadata).toMatchObject({ reason: "artifact from another schema or guest version" });
+  });
+
+  it("another document's artifact with another guest is still invalid, not stale", async () => {
+    await expectVmFallback("foreign-guest", edit((artifact) => { artifact.documentId = "someone-elses-document"; artifact.guestVersion = "0".repeat(64); }), "invalid");
+  });
+
   it("truncated JSON discards the whole artifact", async () => {
     await expectVmFallback("json", (key, storage) => { storage.setText(key, storage.text(key)!.slice(0, -10)); }, "invalid");
+  });
+
+  it("malformed JSON is reported with a fixed reason that quotes no table text (Low-3)", async () => {
+    const storage = new MemoryStorage();
+    const a = "<table><tr><td>SECRET-CELL-TEXT</td></tr></table>";
+    await writeTableCellsArtifact({ storage: storage as unknown as ArtifactStore, key: "k", runId: "r", documentId: "d", generation: "g".repeat(64), guestVersion: "g", prepared: new Map([[a, readTableCells(a)]]), byteCap: 1 << 20 });
+    const raw = storage.text("k")!;
+    storage.setText("k", raw.replace("SECRET-CELL-TEXT\"", "SECRET-CELL-TEXT\\u00zz\""));
+    const lookup = await readTableCellsArtifact({ storage: storage as unknown as ArtifactStore, key: "k", runId: "r", documentId: "d", generation: "g".repeat(64), guestVersion: "g", sources: [a] });
+    expect(lookup.status).toBe("invalid");
+    expect((lookup as { reason: string }).reason).not.toContain("SECRET");
   });
 
   it("a foreign header is refused before the body is parsed", async () => {
