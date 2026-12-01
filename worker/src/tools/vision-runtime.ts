@@ -4,6 +4,7 @@ import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
 import { activeCapabilityPools, defaultVisionConfig, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
+import { automaticCallMarginDecision } from "@docslurp/shared";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { defaultVisionFallbackModel, recordPoolFailover, recordPoolServed, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
 import {
@@ -330,6 +331,12 @@ export function visionOutageReason(error: unknown, signal?: AbortSignal): "routi
     }
   }
   return null;
+}
+
+/** Skip paid preprocessing when the inherited primary would be refused. Dispatch still checks admission. */
+export function canOrientVisionRead(vision: VisionConfig, visionModelFromProfile?: true): boolean {
+  if (!visionModelFromProfile || vision.modelUri !== defaultVisionConfig.modelUri) return true;
+  return automaticCallMarginDecision("page-transcription", visionAutomaticRoute(vision.modelUri)).allowed;
 }
 
 export async function executeVisionRuntime(args: {

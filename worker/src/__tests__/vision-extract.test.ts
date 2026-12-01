@@ -2,7 +2,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { defaultPipelineFeatures, ModelCallRefusedError } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, defaultVisionConfig, ModelCallRefusedError } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -19,7 +19,7 @@ import {
 } from "../stages/vision-extract.js";
 import { buildAdaptiveRoutingDecisionSurface } from "../stages/classify-route.js";
 import { resolveVisionPromptTemplate } from "../tools/vision-runtime.js";
-import { buildSchemaAwareVisionPrompt } from "../tools/vision-runtime.js";
+import { buildSchemaAwareVisionPrompt, canOrientVisionRead } from "../tools/vision-runtime.js";
 import { VisionOutputRejectedError } from "../tools/vision-stream.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
 import { DocumentArtifactLedger } from "../pipeline/artifact-ledger.js";
@@ -32,8 +32,20 @@ import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } f
 
 describe("shouldFailOpenVisionError", () => {
   it("keeps page text when model policy refuses a request before dispatch", () => {
-    const refusal = new ModelCallRefusedError("vision model", "refused");
+    const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
+    const refusal = new AutomaticCallRefusedError("vision model", decision);
     expect(shouldFailOpenVisionError(new Error("wrapped", { cause: refusal }))).toBe(true);
+    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(false);
+  });
+
+  it("skips paid orientation for a refused inherited read while honoring explicit pins", () => {
+    installTestPricing({ automaticCallValueUsd: () => Number.NaN });
+    try {
+      expect(canOrientVisionRead(defaultVisionConfig, true)).toBe(false);
+      expect(canOrientVisionRead(defaultVisionConfig)).toBe(true);
+    } finally {
+      installTestPricing(DISTINCT_TEST_PRICING);
+    }
   });
 
   it("uses provider vision charges including fractional cents and prices hosted router fallbacks", () => {

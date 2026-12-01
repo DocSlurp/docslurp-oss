@@ -52,7 +52,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, visionCall, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { canOrientVisionRead, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, visionCall, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -1266,7 +1266,7 @@ export class VisionExtractStage implements Stage {
       const stop = findVisionGuardStop(error);
       const outcome: VisionPageSkip["outcome"] = stop
         ? stop.reason
-        : findVisionOutputRejected(error) ? "rejected" : "failed";
+        : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
       const previous = executorOutcomes.get(pageNumber);
       // A guard stop or rejection says more than a generic failure on another region of the page.
       if (previous && previous.outcome !== "failed" && outcome === "failed") return;
@@ -1992,13 +1992,15 @@ export class VisionExtractStage implements Stage {
     // run's attempt guard through this gate before it is sent.
     return await withVisionCall(state, { ...pageRef, purpose, ...limits }, async (gate) => {
       let skippedLimit = false;
-      const normalized = imageOrientationEnabled() ? await withOrientationAdmission(gate, async () => {
-        if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
-        if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
-        return await normalizeImageOrientation(imagePath, event => {
-        state.usageLedger.enqueue({ ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-orientation", pageNumber: image.pageNumber } });
-      }, signal);
-      }) : null;
+      const normalized = imageOrientationEnabled() && canOrientVisionRead(vision, state.run.pipeline.visionModelFromProfile)
+        ? await withOrientationAdmission(gate, async () => {
+          if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
+          if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
+          return await normalizeImageOrientation(imagePath, event => {
+            state.usageLedger.enqueue({ ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-orientation", pageNumber: image.pageNumber } });
+          }, signal);
+        })
+        : null;
       try {
         const result = await this.runVisionCall(state, document, vision,
           { ...image, imagePath: normalized?.path ?? imagePath, outputPath },
@@ -2792,7 +2794,7 @@ export function isVisionModelRefusal(error: unknown): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
     if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
-      || name === "AutomaticCallRefusedError" || name === "ModelCallRefusedError") return true;
+      || name === "AutomaticCallRefusedError") return true;
   }
   return false;
 }
