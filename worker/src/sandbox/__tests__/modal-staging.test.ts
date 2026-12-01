@@ -2023,6 +2023,30 @@ describe("modal provider session lifecycle", () => {
     const result = await opened.run!(command);
     expect(result.exitCode).toBeNull();
     expect(result.stderr).toContain("time limit");
+    expect(result.cpuSecondsMeasurement).toBe("provider-estimate");
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining("status=command-failed exit_code=unknown timed_out=true"));
+    await opened.close();
+  });
+
+  it("labels limit-based CPU estimates and logs a failed command with its resource size", async () => {
+    const start = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(start);
+    const { provider } = await open({
+      exec: async () => {
+        now.mockReturnValue(start + 1_000);
+        return finished("", 137);
+      },
+    });
+    const session = await provider.openSession({ ...config, cpuLimit: 2, memoryLimitMb: 4096 }, { activityId: "a" });
+    try {
+      expect(await session.run!(command)).toMatchObject({ exitCode: 137, cpuSeconds: 2, cpuSecondsMeasurement: "provider-estimate" });
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining(
+        "status=command-failed exit_code=137 timed_out=false cpu_request=1 cpu_limit=2 memory_request_mib=512 memory_limit_mib=4096",
+      ));
+      expect(usageLines()).toContainEqual(expect.stringMatching(/cpu_seconds=2\.000 .*basis=limit/));
+    } finally {
+      await session.close();
+    }
   });
 
   describe("parked VMs across sessions (compute reuse across activities, runs and organizations)", () => {

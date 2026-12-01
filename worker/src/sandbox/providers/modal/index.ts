@@ -876,7 +876,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     }
     const { cpuLimit, memoryLimitMiB } = modalResources(entry.config);
     const wallSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
-    console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)}`);
+    console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} basis=limit`);
     if (stopped) { vmBudget.release(); return; }
     // Unconfirmed: Modal's own lifetime limit stops it; its capacity stays taken until then (as an unconfirmed terminate).
     const lifetimeMs = entry.config.sessionTimeoutSeconds * 1000;
@@ -962,7 +962,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     },
     async openSession(config, context) {
       const resources = modalResources(config);
-      const { cpuLimit, memoryLimitMiB } = resources;
+      const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = resources;
+      const resourceLog = `cpu_request=${cpu} cpu_limit=${cpuLimit} memory_request_mib=${memoryMiB} memory_limit_mib=${memoryLimitMiB}`;
       const scanner = context.scanner;
       if (scanner) {
         if (!/^[0-9a-f]{64}$/.test(scanner.signatureSetHash) || !Number.isSafeInteger(scanner.expectedVersion) || scanner.expectedVersion <= 0) {
@@ -998,7 +999,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         const wallSeconds = lane.accountedAt === undefined ? 0 : Math.max(0, now - lane.accountedAt) / 1000;
         if (lane.accountedAt !== undefined) lane.accountedAt = now;
         console.log(
-          `[sandbox-usage] provider=modal kind=${kind} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} activity=${context.activityId}`,
+          `[sandbox-usage] provider=modal kind=${kind} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} activity=${context.activityId} basis=limit`,
         );
         if (context.unmetered) return undefined;
         return buildModalUsageEvent(config, context.activityId, wallSeconds);
@@ -1135,7 +1136,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           creating = Promise.resolve();
           const parkedSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
           console.log(`[parser-sandbox] provider=modal status=vm-adopted activity=${context.activityId} lane=${lane.id} parked_ms=${Date.now() - entry.parkedAt} age_s=${Math.round((Date.now() - entry.lifetimeStart) / 1000)}`);
-          console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=adopted cpu_seconds=${(cpuLimit * parkedSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * parkedSeconds).toFixed(3)}`);
+          console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=adopted cpu_seconds=${(cpuLimit * parkedSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * parkedSeconds).toFixed(3)} basis=limit`);
           return true;
         }
 
@@ -1679,6 +1680,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               throw error;
             }
             if (outcome.kind === "exited" && !signal?.aborted) {
+              if (outcome.output.exitCode !== 0) {
+                console.log(`[parser-sandbox] provider=modal status=command-failed exit_code=${outcome.output.exitCode ?? "unknown"} timed_out=false ${resourceLog}`);
+              }
               // Leftover processes die before anything is read back (council M #3).
               await killParserUserProcesses();
               markCleaned();
@@ -1687,18 +1691,20 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               await staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
               const usage = meterLane(lane);
               // This is an upper bound at the configured limit. The SDK reports no actual CPU time.
-              return { ...outcome.output, cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), usage };
+              return { ...outcome.output, cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), cpuSecondsMeasurement: "provider-estimate", usage };
             }
             // Aborted or timed out: its outputs may be partial. Never download them, and remove
             // them remotely so no later command's download copies them back.
             pendingDiscards.push(snapshot);
             if (outcome.kind !== "timeout") throw new CommandAborted();
+            console.log(`[parser-sandbox] provider=modal status=command-failed exit_code=unknown timed_out=true ${resourceLog}`);
             const usage = meterLane(lane);
             return {
               stdout: "",
               stderr: "command exceeded its time limit",
               exitCode: null,
               cpuSeconds: cpuLimit * ((Date.now() - started) / 1000),
+              cpuSecondsMeasurement: "provider-estimate",
               usage,
             };
           } catch (error) {

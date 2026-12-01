@@ -89,6 +89,7 @@ export interface SandboxResult {
   stderr: string;
   peakRssKb?: number;
   cpuSeconds?: number;
+  cpuSecondsMeasurement?: "provider-estimate";
   /** Provider cost of a remote run; the runner records it in the caller's usage scope. */
   usage?: UsageEvent;
 }
