@@ -15,6 +15,7 @@ import { runUsesOcrPageClass } from "./ocr-page-class.js";
 import { PageBasis, type PageBasisLedger } from "./page-basis.js";
 import {
   getPageProgressForDocumentStage,
+  PageProgressMap,
   type PageProgress,
   refreshRunProgressStats,
 } from "./run-ledger.js";
@@ -189,7 +190,7 @@ export class WorkflowState {
    */
   pageReaderBudget?: import("../ocr/page-reader-budget.js").PageReaderOrgBudget | null;
   /** Page-level progress for granular percent-complete computation */
-  pageProgress: Map<string, PageProgress> = new Map();
+  pageProgress: Map<string, PageProgress> = new PageProgressMap();
   /** Last time updateProgress was called (throttle granular flushes) */
   lastProgressFlushAt = 0;
   /**
@@ -273,11 +274,8 @@ export class WorkflowState {
   }
 
   getPageProgressForDocumentStage(documentId: string, stageName: string): { completed: number; failed: number; total: number } {
-    return getPageProgressForDocumentStage(
-      this.pageProgress.values(),
-      documentId,
-      stageName,
-    );
+    if (this.pageProgress instanceof PageProgressMap) return this.pageProgress.countsFor(documentId, stageName);
+    return getPageProgressForDocumentStage(this.pageProgress.values(), documentId, stageName);
   }
 
   /** Narrow this state to one shard's documents (see `shard`). */
