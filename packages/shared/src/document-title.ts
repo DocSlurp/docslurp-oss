@@ -212,7 +212,13 @@ type MarkdownHeading = { level: number; text: string };
 
 function markdownHeadings(markdown: string, maxLines: number): MarkdownHeading[] {
   const headings: MarkdownHeading[] = [];
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n").slice(0, maxLines);
+  const lines: string[] = [];
+  const lineBreak = /\r\n?|\n/g;
+  for (let start = 0; lines.length < maxLines; start = lineBreak.lastIndex) {
+    const end = lineBreak.exec(markdown);
+    lines.push(markdown.slice(start, end?.index));
+    if (!end) break;
+  }
   let fenced = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -221,10 +227,16 @@ function markdownHeadings(markdown: string, maxLines: number): MarkdownHeading[]
       continue;
     }
     if (fenced) continue;
-    const atx = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+    const atx = /^\s{0,3}(#{1,6})\s/.exec(line);
     if (atx) {
-      headings.push({ level: atx[1]!.length, text: atx[2]! });
-      continue;
+      const body = line.slice(atx[0].length).trim();
+      let end = body.length;
+      while (body[end - 1] === "#") end--;
+      const text = body.slice(0, end).trimEnd();
+      if (text && !/[\u2028\u2029]/.test(text)) {
+        headings.push({ level: atx[1]!.length, text });
+        continue;
+      }
     }
     const next = lines[i + 1];
     if (line.trim() && next && /^\s{0,3}(=+|-+)\s*$/.test(next) && !/^\s*[-*+]\s/.test(line)) {
@@ -268,14 +280,27 @@ export function titleFromMarkdownPages(
 /** `<meta property="og:title">` (preferred) or `<title>` from the head of an HTML document. */
 export function htmlDocumentTitle(html: string): string | null {
   const head = html.slice(0, 256 * 1024);
-  for (const tag of head.match(/<meta\b[^>]*>/gi) ?? []) {
+  const metaStart = /<meta\b/gi;
+  for (let meta = metaStart.exec(head); meta; meta = metaStart.exec(head)) {
+    const end = head.indexOf(">", metaStart.lastIndex);
+    if (end < 0) break;
+    const tag = head.slice(meta.index, end + 1);
+    metaStart.lastIndex = end + 1;
     if (!/\b(?:property|name)\s*=\s*["']?(?:og:title|twitter:title)["'\s>/]/i.test(tag)) continue;
     const content = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag);
     const value = content?.[1] ?? content?.[2];
     if (value?.trim()) return value;
   }
-  const title = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(head);
-  return title?.[1]?.trim() ? title[1] : null;
+  const titleStart = /<title\b/i.exec(head);
+  if (!titleStart) return null;
+  const openEnd = head.indexOf(">", titleStart.index + titleStart[0].length);
+  if (openEnd < 0) return null;
+  const titleEnd = /<\/title>/gi;
+  titleEnd.lastIndex = openEnd + 1;
+  const close = titleEnd.exec(head);
+  if (!close) return null;
+  const title = head.slice(openEnd + 1, close.index);
+  return title.trim() ? title : null;
 }
 
 /**

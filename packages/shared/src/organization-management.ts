@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { organizationRoleSchema } from "./pipeline.js";
 import { organizationMembershipSchema, organizationSchema } from "./project.js";
+import { organizationSlugSchema } from "./organization-slug.js";
 
 export const organizationAccessSchema = z.object({
   orgId: z.string(), userId: z.string(), role: organizationRoleSchema,
@@ -16,7 +17,7 @@ export const organizationMemberSchema = organizationMembershipSchema.extend({ em
 export type OrganizationMember = z.infer<typeof organizationMemberSchema>;
 export const updateOrganizationSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  slug: z.string().trim().min(2).max(120).regex(/^[a-z0-9-]+$/).nullable().optional(),
+  slug: organizationSlugSchema.nullable().optional(),
   /** Null returns to DEFAULT_RETAINED_VERSIONS. */
   retainDocumentVersions: z.number().int().min(1).max(100).nullable().optional(),
   /** False keeps China-based model providers out of every model request made for the org. */

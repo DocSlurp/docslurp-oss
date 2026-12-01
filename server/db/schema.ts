@@ -140,6 +140,10 @@ export const organizations = pgTable(
       name: "organizations_personal_owner_user_id_fkey",
     }).onDelete("set null"),
     unique("organizations_slug_key").on(table.slug),
+    check(
+      "organizations_slug_not_id_check",
+      sql`${table.slug} !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+    ),
     unique("organizations_personal_owner_user_id_key").on(
       table.personalOwnerUserId,
     ),
