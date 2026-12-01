@@ -128,11 +128,9 @@ See [the stage notes](docs/document-summaries.md#summary-tree-section-summaries-
 - [ ] Enable `DOCSLURP_QUARANTINE_SCAN_SNAPSHOT` on production (council reviewed in PR #339; batch flag removed) and
   measure `quality=fast` and `quality=auto` 1-page uploads before/after
   (performance/quarantine-latency-2026-11-11/results.md).
-- [ ] perf: warm reuse. Let one scanner session (and its restored VM) scan many documents of any run or organization
-  instead of restoring a VM from the snapshot for every document (AGENTS.md, owner 2026-11-17: no per-job compute
-  isolation; the per-document session binding was removed). Measure 1-page upload latency before and after.
-- [ ] Build the scanner snapshot in the background when freshclam updates the signatures (today the first scan after an
-  update waits about 34 s for the build), and share one snapshot across workers instead of one build per worker process.
+- [ ] Measure scanner warm reuse and the shared snapshot registry on Modal (not run when they landed): 1-page upload
+  latency with `DOCSLURP_QUARANTINE_SCANNER_REUSE` on and off, the per-document scan cost on a warm VM, and a second
+  worker restoring a registry snapshot without a build (performance/quarantine-latency-2026-11-11/results.md).
 - [ ] Residual after the nested-archive walk (PR #339, council round 4, 2026-11-11): a ZIP or RAR is now found behind up
   to 4 KiB of leading bytes, or by a ZIP end record in a member's last 64 KiB. One deeper inside a member, with no end
   record near its end, is still not walked, while libclamav's embedded-file scan may open it and skip a ZIP64 member

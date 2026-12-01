@@ -276,6 +276,18 @@ const LOCK_IMAGE_SCRIPT = [
   "sys.exit(0)",
 ].join("\n");
 
+/**
+ * Read-only variant of the image-lock check (council #602 r3 L1): changes nothing, only lists what uid 10001 can write
+ * outside the scratch and job roots and `skip` (a restored scanner VM's clamd socket directory). Exit 6 when any.
+ */
+export function lockCheckArgv(jobRoots: readonly string[], skip: readonly string[]): string[] {
+  const lines = LOCK_IMAGE_SCRIPT.split("\n");
+  const from = lines.findIndex((line) => line.startsWith("allowed = "));
+  const script = ["# docslurp-image-lock-check", "import os, stat, sys", `uid = ${PARSER_VM_UID}`, "if os.geteuid() != 0: sys.exit(6)", ...lines.slice(from)]
+    .join("\n").replace("[os.path.normpath(r) for r in sys.argv[1:]])", `[os.path.normpath(r) for r in sys.argv[1:]] + ${JSON.stringify(skip)})`);
+  return ["python3", "-I", "-c", script, ...jobRoots];
+}
+
 /** argv that locks the image paths and checks what uid 10001 can write (LOCK_IMAGE_SCRIPT). */
 export function lockImageArgv(jobRoots: readonly string[]): string[] {
   return ["python3", "-I", "-c", LOCK_IMAGE_SCRIPT, ...jobRoots];

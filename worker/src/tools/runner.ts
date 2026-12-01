@@ -36,12 +36,13 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { quarantineScanSnapshotEnabled, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { clamOutputNames, clamOutputNamesValid, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { LeasedScannerScope, ScannerSessionPool, type ScannerLease } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
 import { assertSandboxPolicy } from "../sandbox/policy.js";
 import { defaultParserSandbox, registeredParserSandbox } from "../sandbox/startup.js";
-import { SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
+import { findSandboxInfrastructureError, SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
 import {
   CommandTeardownError,
   containmentOf,
@@ -1447,6 +1448,7 @@ export class CommandRunner {
       return fn();
     }
     const policy = resolveMalwareScanPolicy(env);
+    if (quarantineScannerReuseEnabled(env)) return this.withPooledScanner(sandbox, policy, fn, env);
     const staged = await stageClamDefinitions(policy.databaseDirectory);
     try {
       const header = await readClamDefinitionsHeader(staged.files);
@@ -1455,10 +1457,10 @@ export class CommandRunner {
       const documentId = currentPerfContext()?.documentId ?? "none";
       const scope = new SandboxSessionScope(() => sandbox.provider.openSession(sandbox.config, {
         activityId: `scanner:${runId}:${documentId}`,
-        scanner: { definitionsDir: staged.dir, signatureSetHash: staged.hash, expectedVersion: header.version },
+        scanner: { definitionsDir: staged.dir, signatureSetHash: staged.hash, expectedVersion: header.version, knownName: knownNameChecker(staged.hash, staged.dir) },
       }));
       try {
-        return await runWithSandboxScope(scope, () => scannerDefinitionsStorage.run(header, fn));
+        return await runWithSandboxScope(scope, () => scannerDefinitionsStorage.run({ header, knownName: knownNameChecker(staged.hash, staged.dir) }, fn));
       } finally {
         await closeSandboxQuietly(() => scope.close(), `scanner run=${runId}`);
         // A teardown failure in the scanner session ends the activity like one in its own session.
@@ -1466,6 +1468,68 @@ export class CommandRunner {
       }
     } finally {
       await staged.release();
+    }
+  }
+
+  /**
+   * Warm reuse (DOCSLURP_QUARANTINE_SCANNER_REUSE, default on): the document's malware scan runs on the worker's shared
+   * scanner session for the signature set staged now (scanner-pool.ts); its other quarantine commands run on its
+   * activity's own parser VMs, so no command that parses customer bytes runs beside the shared clamd (council #602 M3).
+   * The scan carries the document's organization and document; its result comes back only to this caller.
+   */
+  private async withPooledScanner<T>(
+    sandbox: NonNullable<ReturnType<typeof registeredParserSandbox>>,
+    policy: MalwareScanPolicy,
+    fn: () => Promise<T>,
+    env: NodeJS.ProcessEnv,
+  ): Promise<T> {
+    if (!scannerPool) {
+      scannerPool = new ScannerSessionPool({
+        openSession: (spec) => sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, {
+          activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`,
+          // Detection names are checked against the loaded set's names, indexed on this host (council #602 r2 H1 a).
+          scanner: { ...spec, knownName: knownNameChecker(spec.signatureSetHash, spec.definitionsDir) },
+        }),
+        // The next set's snapshot and its detection-name index are both built in the background (council #602 r4 L-4).
+        ...(sandbox.provider.prepareScanner ? { prepare: async (spec) => { await Promise.all([sandbox.provider.prepareScanner!(sandbox.config, spec), signatureNameIndex(spec.signatureSetHash, spec.definitionsDir)]); } } : {}),
+        fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy(env).maxSignatureAgeHours),
+        maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
+      });
+      const pool = scannerPool;
+      // The worker host's shutdown calls the provider's drain() after activities drain, which closes the shared sessions.
+      registerScannerDrain(() => pool.drain());
+    }
+    const staged = await stageClamDefinitions(policy.databaseDirectory);
+    let header: ClamDefinitionsHeader;
+    try {
+      header = await readClamDefinitionsHeader(staged.files);
+    } catch (error) {
+      await staged.release();
+      throw error;
+    }
+    const pool = scannerPool;
+    // Stale (or future-dated) signatures open nothing: the scan returns its stale error verdict without a VM.
+    if (!signaturesWithinAge(header.signatureTimeMs, policy.maxSignatureAgeHours)) {
+      await staged.release();
+      return await scannerDefinitionsStorage.run({ header, knownName: async () => false }, fn);
+    }
+    // Each scan of the document takes its own lease; the first uses the set staged here, a later one stages afresh.
+    let unused: StagedClamDefinitions | undefined = staged;
+    const store: ScannerDefinitionsStore = {
+      header,
+      knownName: knownNameChecker(staged.hash, staged.dir),
+      pool: async () => {
+        const next = unused ?? await stageClamDefinitions(policy.databaseDirectory);
+        const nextHeader = unused ? header : await readClamDefinitionsHeader(next.files).catch(async (error: unknown) => { await next.release(); throw error; });
+        unused = undefined;
+        return pool.acquire({ staged: next, header: nextHeader });
+      },
+    };
+    try {
+      return await scannerDefinitionsStorage.run(store, fn);
+    } finally {
+      // A document that never scanned (refused earlier) still releases its staged copy.
+      if (unused) await unused.release().catch(() => {});
     }
   }
 
@@ -1496,7 +1560,31 @@ export class CommandRunner {
    * verdict mapping is clamscan's (0 clean, 1 infected, anything else an error). Every failure is an error verdict, never
    * "skipped": the scanner path has no fail-open.
    */
-  private async scanWithScannerDaemon(source: string, definitions: ClamDefinitionsHeader, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+  private async scanWithScannerDaemon(source: string, store: ScannerDefinitionsStore, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+    // Pooled: one lease per scan.
+    const lease = store.pool ? await store.pool() : undefined;
+    if (!lease) return this.scanOnScannerSession(source, store.header, store.knownName, signal, budgetMs);
+    const leased = new LeasedScannerScope(lease.entry);
+    const parent = sandboxScopeStorage.getStore();
+    let failed = false;
+    try {
+      return await runWithSandboxScope(leased, () => this.scanOnScannerSession(source, lease.entry.header, knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal, budgetMs));
+    } catch (error) {
+      // Only a session-level failure retires the shared session (council #602 M4); an abort, a timeout or a failure of
+      // one VM (the provider already replaced it) does not.
+      const infrastructure = findSandboxInfrastructureError(error);
+      if (infrastructure?.sessionLevel && !signal?.aborted) failed = true;
+      throw error;
+    } finally {
+      if (leased.teardownError) {
+        failed = true;
+        parent?.latchTeardown(leased.teardownError);
+      }
+      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
     const policy = resolveMalwareScanPolicy();
     const databaseHealth = assessClamDatabaseHealth({
       maxSignatureAgeHours: policy.maxSignatureAgeHours,
@@ -1536,7 +1624,16 @@ export class CommandRunner {
     const { exitCode: code, stdout, stderr } = outcome;
     const result = { ...base, stdout, stderr, exitCode: code };
     if (code === 0) return { ...result, status: "clean", signature: null };
-    if (code === 1) return { ...result, ...clamDetection(stdout, stderr) };
+    if (code === 1) {
+      // Checked again on this host, with the verdict's own parser (council #602 r3 H1): plain output only, and every
+      // detection record names a signature of the loaded set or a known heuristic. Otherwise an error verdict, never relayed.
+      const output = `${stdout}\n${stderr}`;
+      const names = clamOutputNames(output);
+      let trusted = clamOutputNamesValid(output);
+      for (const name of names) if (trusted && !(await knownName(name).catch(() => false))) trusted = false;
+      if (!trusted) return { ...result, stdout: "", stderr: "scanner returned a detection name outside the loaded signatures", status: "error", signature: null };
+      return { ...result, ...clamDetection(stdout, stderr) };
+    }
     return { ...result, status: "error", signature: null };
   }
 
@@ -2987,7 +3084,72 @@ export interface ClamDefinitionsHeader {
 }
 
 /** The definitions of the current scanner session (CommandRunner.withMalwareScanner). */
-const scannerDefinitionsStorage = new AsyncLocalStorage<ClamDefinitionsHeader>();
+interface ScannerDefinitionsStore {
+  header: ClamDefinitionsHeader;
+  /** Warm reuse: take this document's lease on the shared scanner session (once). */
+  pool?: (() => Promise<ScannerLease>) | undefined;
+  /** Whether a detection name is in the loaded set or a known heuristic, checked on this host (council #602 r3 H1). */
+  knownName: (name: string) => Promise<boolean>;
+}
+const scannerDefinitionsStorage = new AsyncLocalStorage<ScannerDefinitionsStore>();
+
+/** The worker's shared scanner sessions (warm reuse), created on first use. */
+let scannerPool: ScannerSessionPool | undefined;
+
+/**
+ * Worker shutdown, after activities drained: the shared scanner session takes no new document and closes once its last
+ * one is done (its VMs are terminated). Call beside the parser sandbox provider's drain().
+ */
+export async function drainScannerPool(): Promise<void> {
+  await scannerPool?.drain();
+}
+
+/** Tests only: forget the shared scanner pool (its sessions close when their documents are done). */
+export async function resetScannerPoolForTests(): Promise<void> {
+  const pool = scannerPool;
+  scannerPool = undefined;
+  await pool?.drain();
+}
+
+/** A host-side name check for one signature set; a failed index is rebuilt once per call (council #602 r3 L-2). */
+function knownNameChecker(hash: string, dir: string): (name: string) => Promise<boolean> {
+  return async (name) => {
+    if (knownDetectionName(new Float64Array(0), name)) return true; // heuristics need no index
+    let index: Float64Array;
+    try {
+      index = await signatureNameIndex(hash, dir);
+    } catch {
+      index = await signatureNameIndex(hash, dir);
+    }
+    return knownDetectionName(index, name);
+  };
+}
+
+/** Detection-name indexes of staged signature sets, by set hash (the latest two). */
+const signatureNameIndexes = new Map<string, Promise<Float64Array>>();
+
+function signatureNameIndex(hash: string, dir: string): Promise<Float64Array> {
+  let index = signatureNameIndexes.get(hash);
+  if (!index) {
+    const started = Date.now();
+    index = (async () => {
+      const files = (await readdir(dir)).filter((name) => /^(?:main|daily|bytecode)\.(?:cvd|cld)$/.test(name)).map((name) => path.join(dir, name));
+      const hashes = await signatureNameHashes(files);
+      console.log(`[quarantine] status=signature-names-indexed names=${hashes.length} ms=${Date.now() - started} signature_set=${hash.slice(0, 16)}`);
+      return hashes;
+    })();
+    // A failed index is retried by the next session (its scans' detections are error verdicts meanwhile).
+    index.catch(() => signatureNameIndexes.delete(hash));
+    signatureNameIndexes.set(hash, index);
+    while (signatureNameIndexes.size > 2) signatureNameIndexes.delete(signatureNameIndexes.keys().next().value!);
+  }
+  return index;
+}
+
+/** Whether signatures dated `signatureTimeMs` are within `maxAgeHours` (and not dated more than an hour ahead). */
+export function signaturesWithinAge(signatureTimeMs: number, maxAgeHours: number, now = Date.now()): boolean {
+  return Number.isFinite(signatureTimeMs) && signatureTimeMs <= now + 3_600_000 && now - signatureTimeMs <= maxAgeHours * 3_600_000;
+}
 
 /**
  * Parse a ClamAV database header: the first 512 bytes of a .cvd or .cld, `ClamAV-VDB:<built>:<version>:<signatures>:
