@@ -4,7 +4,7 @@ import { recordDocumentMilestone } from "../pipeline/run-milestones.js";
 import { createHash } from "node:crypto";
 
 import { RunPolicyError } from "../lib/document-failure.js";
-import { calculateAiUsageCostCents, buildPricedAiUsageLedgerEvent, embeddingRequestConfig, resolveAllowedPipelineTextModel, pipelineVersionFeatures, withoutPiiPlaceholders, lexicalIndexKey, resolveChunkPreamble } from "@docslurp/shared";
+import { buildPricedAiUsageLedgerEvent, embeddingRequestConfig, pipelineVersionFeatures, withoutPiiPlaceholders, lexicalIndexKey, resolveChunkPreamble } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
@@ -21,7 +21,6 @@ import { projectVectorLocation } from "./lancedb-location.js";
 import { detectLanguage, detectScript, resolveEmbeddingModel, resolveVectorBackends } from "../embeddings/resolver.js";
 import { chunkTokenBudget, embeddingInputTokenLimit } from "../embeddings/input-limits.js";
 import {
-  documentContextKey,
   EMBEDDING_REUSE_KEY_VERSION,
   embeddingInputKey,
   embeddingVectorFingerprint,
@@ -30,15 +29,12 @@ import {
   type ReusableEmbeddingArtifact,
 } from "../embeddings/embedding-reuse.js";
 import { buildCanonicalChunksFromDocument, type CanonicalChunk } from "../lib/canonical-document.js";
-import { allowHostedCall, openRouterTextCall } from "../lib/privacy-guard.js";
 import { createConcurrencyLimiter, createSerialQueue, createThrottledWriter, runBounded, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
-import { textModelApiKey } from "../lib/text-model-route.js";
 import {
   buildChunksCooperative,
   contextualizeChunksForEmbedding,
   embedTextChunks,
   estimateTokens,
-  resolveDocumentContext,
   type DocumentContext,
   extractTextForEmbedding,
   resolveLocalTransformersJsDtype,
@@ -157,96 +153,18 @@ export class EmbedStage implements Stage {
             seedArtifactUris: [priorEmbeddingsUri],
           });
           const artifactKey = `${runArtifactRoot(state.run, document.userId)}/embeddings/${document.id}.json`;
-          // contextual: one model-written Context line per document; structural: Document, Section and Pages with no
-          // model call; none: the chunk text alone.
+          // structural: Document, Section and Pages with no model call; none: the chunk text alone.
           const preambleMode = resolveChunkPreamble(state.run.pipeline);
-          const preamblesEnabled = preambleMode === "contextual";
-          let contextKey: string | undefined;
-          let reusedDocumentContext: string | undefined;
-          const lookupReusableContext = async () => {
-            const contextModel = resolveAllowedPipelineTextModel(state.run.pipeline, "contextual-chunk-preamble", this.config.textGenerationModel);
-            if (!textModelApiKey(this.config.openRouterApiKey, contextModel)) return;
-            // Logs/audits a privacy block; contextualize then uses the local heuristic.
-            const hostedContextAllowed = await allowHostedCall(
-              state,
-              openRouterTextCall("contextual-chunk-preamble", contextModel),
-              [document.id],
-            );
-            if (!hostedContextAllowed) return;
-            // The hosted document context prefixes every chunk's embedding
-            // input; regenerating it would change every key, so reuse it too.
-            contextKey = documentContextKey({
-              model: contextModel,
-              textGeneration: state.run.pipeline.textGeneration,
-              documentTitle: document.filename,
-              documentText: extracted.text,
-            });
-            reusedDocumentContext = await reuseLookup.findDocumentContext(contextKey);
-          };
-          const startDocumentContext = async (): Promise<DocumentContext> => {
-            await lookupReusableContext();
-            return await resolveDocumentContext({
-              textGeneration: state.run.pipeline.textGeneration,
-              privacyMode: state.run.pipeline.privacyMode,
-              documentTitle: document.filename,
-              documentText: extracted.text,
-              config: this.config,
-              signal,
-              reusedDocumentContext,
-            });
-          };
-          // The context summary is the one LLM call ahead of embedding. In
-          // `concurrent` mode it starts before chunking: the reuse lookup is
-          // awaited (it decides whether to call at all), the request is sent,
-          // and the event loop gets one turn to dispatch it before the
-          // synchronous chunking and hashing run beside the remote call.
-          let contextTask: Promise<DocumentContext> | undefined;
           // HTML tables are parsed into cells in a parser VM before chunking (a fresh VM per
           // embed activity: ~4.8 s p50 in production, 2026-11-11). extract-markdown and
           // vision-extract store those cells from their already-warm VM lanes
           // (DOCSLURP_TABLE_CELLS_CACHE); only tables missing from that artifact go to a VM here.
-          // `auto` overlaps the summary call with any VM round trip left and keeps the inline
-          // order when there is nothing to wait on.
           const tableSources = embedHtmlTableSources(extracted);
           let tableCells: TableCellsLookup | undefined;
           const cachedCellRetention = new TableCellRetention();
-          let contextRecorded = false;
-          const recordContextUsage = (context: DocumentContext, chunkCount: number, extra: Record<string, unknown> = {}) => {
-            contextRecorded = true;
-            const usage = context.usage;
-            if ((usage?.inputTokens ?? 0) <= 0 && (usage?.outputTokens ?? 0) <= 0) return;
-            // Recorded as soon as the call returns, so the spend is billed even
-            // if embedding later fails and the cost cap sees it before embedding.
-            state.usageLedger.record({
-                provider: usage?.provider ?? "anthropic",
-                model: usage?.model ?? "unknown",
-                metric: "contextual-chunk-preamble",
-                amount: chunkCount,
-                unit: "chunk",
-                costCents: usage?.costCents ?? calculateAiUsageCostCents({
-                  inputTokens: usage?.inputTokens,
-                  outputTokens: usage?.outputTokens,
-                  costPer1kInputTokens: this.config.costPer1kInputTokens,
-                  costPer1kOutputTokens: this.config.costPer1kOutputTokens,
-                }),
-                inputTokens: usage?.inputTokens ?? 0,
-                outputTokens: usage?.outputTokens ?? 0,
-                metadata: {
-                  documentId: document.id,
-                  artifact: this.storage.uri(artifactKey),
-                  chunks: chunkCount,
-                  ...usage?.metadata,
-                  source: usage?.source ?? "heuristic",
-                  ...extra,
-                },
-              },
-            );
-          };
-
           let chunkDrafts: CanonicalChunk[] = [];
           let contentHash = "";
           let existingUri: string | undefined;
-          let prepFailed = true;
           try {
             // Never on a PII-policy run (tableCellsCacheActive): stored cells predate pii-detect's redaction or block.
             if (hasVmHtmlTableWork(tableSources) && tableCellsCacheActive(state.run.pipeline) && document.runId === state.run.id) {
@@ -283,25 +201,6 @@ export class EmbedStage implements Stage {
               });
             }
             const tableVmWork = hasVmHtmlTableWork(tableSources) && (tableCells === undefined || tableCells.misses > 0);
-            const preambleMode = embedPreambleMode();
-            const startContextEarly = preambleMode === "concurrent"
-              || (preambleMode === "auto" && tableVmWork);
-            if (preamblesEnabled && startContextEarly) {
-              await lookupReusableContext();
-              contextTask = resolveDocumentContext({
-                textGeneration: state.run.pipeline.textGeneration,
-                privacyMode: state.run.pipeline.privacyMode,
-                documentTitle: document.filename,
-                documentText: extracted.text,
-                config: this.config,
-                signal,
-                reusedDocumentContext,
-              });
-              // It never rejects today; guard the macrotask turn below anyway so a
-              // future rejection cannot surface as unhandled before it is awaited.
-              contextTask.catch(() => undefined);
-              await new Promise<void>((resolve) => setImmediate(resolve));
-            }
             chunkDrafts = await withPreparedHtmlTables(tableSources, this.runner, async () => extracted.canonicalDocument
               ? buildCanonicalChunksFromDocument(extracted.canonicalDocument, document.filename, {
                   chunkOverlap: state.run.pipeline.chunkOverlap,
@@ -325,16 +224,9 @@ export class EmbedStage implements Stage {
               })
             );
             existingUri = checkDedup(state, contentHash, artifactSlot);
-            prepFailed = false;
           } finally {
             tableCells?.cached.clear();
             cachedCellRetention.release();
-            // A summary call already started is paid for even when this
-            // document stops here (an in-run duplicate or a chunking error).
-            if (contextTask && (prepFailed || existingUri)) {
-              const settled = await contextTask.catch(() => undefined);
-              if (settled) recordContextUsage(settled, chunkDrafts.length, { discarded: existingUri ? "deduplicated" : "failed" });
-            }
           }
           if (existingUri) {
             const artifactUri = await this.materializeChunksFromArtifact({
@@ -350,12 +242,8 @@ export class EmbedStage implements Stage {
               stats: { deduplicated: true }
             };
           }
-          if (preamblesEnabled && !contextTask) contextTask = startDocumentContext();
-          const documentContext = contextTask ? await contextTask : undefined;
-          if (documentContext && !contextRecorded) recordContextUsage(documentContext, chunkDrafts.length);
-          // Structural preambles: the same Document, Section and Pages lines with an empty context, so no model call.
-          const preambleContext: DocumentContext | undefined = documentContext
-            ?? (preambleMode === "structural" ? { summary: "" } : undefined);
+          // Structural preambles: the Document, Section and Pages lines with an empty context, so no model call.
+          const preambleContext: DocumentContext | undefined = preambleMode === "structural" ? { summary: "" } : undefined;
           const contextualized: Awaited<ReturnType<typeof contextualizeChunksForEmbedding>> = !preambleContext
             ? {
                 chunks: chunkDrafts.map((chunk) => {
@@ -678,7 +566,7 @@ export class EmbedStage implements Stage {
           const reuseMisses = embeddingKeys.length - reuseHits;
           console.log(
             `[embed-reuse] document=${document.id} hits=${reuseHits} misses=${reuseMisses} provider_inputs=${embeddedChunkCount}` +
-            ` context_reused=${reusedDocumentContext !== undefined} model=${tunedProfile.model} dimensions=${tunedProfile.dimensions}` +
+            ` model=${tunedProfile.model} dimensions=${tunedProfile.dimensions}` +
             ` lookup_ms=${reuseLookup.stats.lookupMs} artifacts_loaded=${reuseLookup.stats.artifactsLoaded}`
           );
 
@@ -743,16 +631,12 @@ export class EmbedStage implements Stage {
               keyVersion: EMBEDDING_REUSE_KEY_VERSION,
               fingerprint: vectorFingerprint,
               hits: reuseHits,
-              misses: reuseMisses,
-              documentContextReused: reusedDocumentContext !== undefined
-            },
-            ...(contextKey && (contextualized.usage?.source === "openrouter" || contextualized.usage?.source === "reused")
-              ? { documentContext: { key: contextKey, summary: contextualized.documentContext, source: contextualized.usage.source } }
-              : {})
+              misses: reuseMisses
+            }
           };
           await this.storage.putJson(key, artifact);
           registerHash(state, contentHash, this.storage.uri(key));
-          await this.recordReuseRefs(state, this.storage.uri(key), chunks, artifact.documentContext?.key);
+          await this.recordReuseRefs(state, this.storage.uri(key), chunks);
 
           if (!publishBeforeEmbedding) {
             await this.materializeChunks({ state, document, chunks, contentHash, pipelineVersion, vectorSpace: tunedProfile });
@@ -851,7 +735,6 @@ export class EmbedStage implements Stage {
             provider: tunedProfile.provider,
             model: tunedProfile.model,
             dimensions: tunedProfile.dimensions,
-            documentContextReused: reusedDocumentContext !== undefined,
             seededFromPriorArtifact: Boolean(priorEmbeddingsUri),
             ...reuseLookup.stats
           };
@@ -884,8 +767,7 @@ export class EmbedStage implements Stage {
               costCents,
               reuseHits,
               reuseMisses,
-              providerInputs: embeddedChunkCount,
-              documentContextReused: reusedDocumentContext !== undefined
+              providerInputs: embeddedChunkCount
             }
           };
         },
@@ -899,7 +781,6 @@ export class EmbedStage implements Stage {
     state: WorkflowState,
     artifactUri: string,
     chunks: EmbeddingArtifact["chunks"],
-    documentContextKey: string | undefined,
   ): Promise<void> {
     const store = state.store?.content;
     if (!store || !state.run.orgId) return;
@@ -908,7 +789,6 @@ export class EmbedStage implements Stage {
       const key = chunk.metadata?.embeddingInputKey;
       if (typeof key === "string" && chunk.vector.length > 0) refs.push({ key, artifactUri, chunkIndex: chunk.index });
     }
-    if (documentContextKey) refs.push({ key: documentContextKey, artifactUri, chunkIndex: -1 });
     try {
       await store.recordEmbeddingReuseRefs(state.run.orgId, refs);
     } catch (error) {
@@ -1176,22 +1056,6 @@ export function embedBatchConcurrency(env: NodeJS.ProcessEnv = process.env): num
 export function embedProgressIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
   const parsed = Number.parseInt(env.EMBED_PROGRESS_INTERVAL_MS ?? "", 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_EMBED_PROGRESS_INTERVAL_MS;
-}
-
-/**
- * When the document-context summary call starts (EMBED_PREAMBLE_MODE):
- * - `auto` (default): before chunking when the document has HTML tables that
- *   chunking first parses in a parser VM (a multi-second round trip the call
- *   can overlap), otherwise inline;
- * - `inline`: after the in-run dedup check (plain chunking and hashing take
- *   ~20-30 ms for 100-500 pages, so starting early saves little there);
- * - `concurrent`: always before chunking.
- * Starting early pays for the call on an in-run duplicate; the usage is still
- * recorded (`discarded: "deduplicated"`).
- */
-export function embedPreambleMode(env: NodeJS.ProcessEnv = process.env): "auto" | "inline" | "concurrent" {
-  const mode = env.EMBED_PREAMBLE_MODE?.trim().toLowerCase();
-  return mode === "concurrent" || mode === "inline" ? mode : "auto";
 }
 
 function maxEmbedWindowPages(): number {

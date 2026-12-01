@@ -21,7 +21,7 @@ const alternatives: Record<(typeof INDEX_IDENTITY_SETTINGS)[number], Partial<Pip
   embedding: { embedding: normalizePipelineFeatures({ ...base, embedding: { profile: "fastest-local" } } as never).embedding },
   chunkOverlap: { chunkOverlap: !base.chunkOverlap },
   contextualChunkPreambles: { contextualChunkPreambles: !base.contextualChunkPreambles },
-  chunkPreamble: { chunkPreamble: "structural" },
+  chunkPreamble: { chunkPreamble: "none" },
   vectorBackends: { vectorBackends: ["lancedb", "orama"] as never },
 };
 

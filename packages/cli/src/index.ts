@@ -150,7 +150,7 @@ function usage(): void {
   docslurp extract-status <extractId> [--json]
   docslurp extract-download <extractId>
   docslurp full-index [--project <id|slug|name>] [--document <id>] [--estimate] [--watch]
-  docslurp reindex [--project <id|slug|name>] [--embedding-profile <profile>] [--late-chunking <on|off>] [--late-chunking-window <1-6>] [--chunk-overlap <on|off>] [--contextual-preambles <on|off>] [--chunk-preamble <contextual|structural|none>] [--vector-backends <a,b>] [--confirm <signature>] [--estimate] [--json]
+  docslurp reindex [--project <id|slug|name>] [--embedding-profile <profile>] [--late-chunking <on|off>] [--late-chunking-window <1-6>] [--chunk-overlap <on|off>] [--contextual-preambles <on|off>] [--chunk-preamble <structural|none>] [--vector-backends <a,b>] [--confirm <signature>] [--estimate] [--json]
   docslurp reprocess <runId> [--stage-from <stage>] [--quality <fastest|auto|smartest>] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch]
   docslurp summary-tree backfill [--project <id|slug|name>] --max-cost-cents <n> [--estimate] [--watch] [--json]
   docslurp summary-tree status [--project <id|slug|name>] [--json]
@@ -1328,7 +1328,7 @@ export function reindexBody(flags: Record<string, string | boolean>): { pipeline
   if (preambles !== undefined) pipeline.contextualChunkPreambles = preambles;
   if (flags.chunkPreamble !== undefined) {
     const mode = String(flags.chunkPreamble);
-    if (!["contextual", "structural", "none"].includes(mode)) throw new Error("--chunk-preamble must be contextual, structural or none.");
+    if (!["contextual", "structural", "none"].includes(mode)) throw new Error("--chunk-preamble must be structural or none.");
     pipeline.chunkPreamble = mode;
   }
   return {

@@ -106,7 +106,8 @@ export interface EmbeddingReuseArtifactFields {
     fingerprint: string;
     hits: number;
     misses: number;
-    documentContextReused: boolean;
+    /** Written before contextual preambles were retired (2026-12-01). */
+    documentContextReused?: boolean;
   };
   documentContext?: {
     key: string;
