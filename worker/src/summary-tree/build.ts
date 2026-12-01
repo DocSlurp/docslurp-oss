@@ -156,11 +156,13 @@ export interface SummaryTreeModelRequest {
 /** One model call. Throws on failure; throws `SummaryContentRefusalError` (or returns `finishReason: "content-filter"`) on a content refusal. */
 export type SummaryTreeModel = (request: SummaryTreeModelRequest) => Promise<SummaryCallResult>;
 /** Embeds summary texts into the project's embedding space, one vector per text. */
-export type SummaryTreeEmbedder = (texts: string[], signal?: AbortSignal) => Promise<ArrayLike<number>[]>;
+export type SummaryTreeEmbedder = (texts: string[], signal?: AbortSignal, nodeKeys?: readonly string[]) => Promise<ArrayLike<number>[]>;
 
 export interface SummaryTreeUsageDetail {
   nodeId: string;
+  nodeHash: string;
   level: number;
+  groupAttempt: number;
   attempt: number;
   finishReason: string;
 }
@@ -605,7 +607,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         // The summaries it would have embedded stay in the artifact, and a later build embeds them.
         if (windowInFlight) signal?.throwIfAborted();
         else beforeCall();
-        const embedded = await deps.embed(distinct, signal);
+        const embedded = await deps.embed(distinct, signal, batch.flatMap((nodeIndex) => [nodeIds[nodeIndex]!, hashes[nodeIndex]!]));
         if (embedded.length !== distinct.length) throw new Error(`summary embedding returned ${embedded.length} vectors for ${distinct.length} texts`);
         const byText = new Map<string, ArrayLike<number>>();
         embedded.forEach((vector, position) => {
@@ -713,7 +715,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
               // A reusable object is never published before its usage debit is durable.
               // Failure is fatal to the build, not a reason to buy the same model call again.
               try {
-                deps.recordUsage(response.usage, { nodeId: nodeIds[nodeIndex]!, level: node.level, attempt, finishReason: response.finishReason });
+                deps.recordUsage(response.usage, { nodeId: nodeIds[nodeIndex]!, nodeHash: item.hash, level: node.level, groupAttempt, attempt, finishReason: response.finishReason });
                 await deps.flushUsage?.();
               }
               catch (error) { throw new SummaryTreeUsagePersistenceError(error); }

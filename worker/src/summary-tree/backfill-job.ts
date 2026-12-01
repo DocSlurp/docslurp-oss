@@ -549,16 +549,16 @@ async function runClaimedJob(
     if (isModelCall) { callsThisClaim += 1; unsettledCalls -= 1; }
     persisting = persisting.then(async () => {
       try {
-        await sql.begin(async (tx) => {
+        const persistedCost = await sql.begin(async (tx) => {
           const client = tx as unknown as Client;
           // The call's own usage (provider cost, never billed) and its unit charge, with the organization's credit
           // debit for the unit, in one transaction: the same write the knowledge graph rebuild's charge goes through.
-          await persistScopedUsageEvents({
+          const debited = await persistScopedUsageEvents({
             client,
             userId: job.user_id,
             scope,
             usageEvents: [{
-              id: randomUUID(),
+              id: input.id,
               provider: input.provider,
               model: input.model,
               metric: input.metric,
@@ -568,13 +568,14 @@ async function runClaimedJob(
               inputTokens,
               outputTokens,
               metadata: { ...input.metadata, summaryTreeJobId: job.id },
-            }, ...(charge ? [{ ...charge, id: charge.id ?? randomUUID(), metadata: { ...charge.metadata, summaryTreeJobId: job.id } }] : [])],
+            }, ...(charge ? [{ ...charge, metadata: { ...charge.metadata, summaryTreeJobId: job.id } }] : [])],
             debitMetadata: { summaryTreeJobId: job.id },
           });
-          // Not fenced by the lease: the call was paid for, whoever holds the job now.
+          const settledCost = charge ? debited : costCents;
+          // Not fenced by the lease: the call returned, whoever holds the job now.
           const [row] = await client<{ cancel_requested_at: Date | null; lease_owner: string | null }[]>`
             update summary_tree_jobs
-            set cost_cents = cost_cents + ${costCents}, input_tokens = input_tokens + ${inputTokens},
+            set cost_cents = cost_cents + ${settledCost}, input_tokens = input_tokens + ${inputTokens},
                 output_tokens = output_tokens + ${outputTokens}, model_calls = model_calls + ${isModelCall ? 1 : 0},
                 outstanding_calls = outstanding_calls - ${isModelCall ? 1 : 0}, updated_at = now()
             where id = ${job.id}
@@ -582,7 +583,9 @@ async function runClaimedJob(
           `;
           if (row?.cancel_requested_at) cancelRequested = true;
           if (row && row.lease_owner !== workerId) leaseLost = true;
+          return settledCost;
         });
+        spentCents += persistedCost - costCents;
       } catch (error) {
         // A call whose usage could not be recorded ends the job: nothing more is spent unrecorded.
         persistError ??= error;
@@ -686,6 +689,7 @@ async function runClaimedJob(
             pipeline,
             scope,
             runId: document.run_id,
+            backfillJobId: job.id,
             runRoot,
             document: {
               id: document.id,

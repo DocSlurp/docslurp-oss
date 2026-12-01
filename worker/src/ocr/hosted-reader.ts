@@ -242,11 +242,11 @@ export function createHostedOcrReader(args: {
             // Every billed request behind a failed read is recorded on the route that billed it, and persisted with the call.
             const failed: Array<UsageEvent | null> = [];
             for (const [index, usage] of visionFailureUsages(error, vision, args.cfg, { ...pageRef, purpose }).entries()) {
+              // Separate each reader's actual provider cost, with the same receipt id in the ledger and durable replay.
+              const input = { ...usage.input, id: `${callId}:${candidate.route.optionId}:failed:${index}` };
               const event = usage.kind === "rejected"
-                ? state.usageLedger.record(usage.input)
-                : state.usageLedger.enqueue({ ...usage.input, amount: usage.input.amount ?? 1, unit: usage.input.unit ?? "attempt", costCents: usage.input.costCents ?? 0, inputTokens: usage.input.inputTokens ?? 0, outputTokens: usage.input.outputTokens ?? 0 }, { logAiUsage: true });
-              // Per reader: a failed GLM read and a failed Qwen read of one page never share an id (both costs are kept).
-              if (event) event.id = `${callId}:${candidate.route.optionId}:failed:${index}`;
+                ? state.usageLedger.record(input)
+                : state.usageLedger.enqueue({ ...input, amount: input.amount ?? 1, unit: input.unit ?? "attempt", costCents: input.costCents ?? 0, inputTokens: input.inputTokens ?? 0, outputTokens: input.outputTokens ?? 0 }, { logAiUsage: true });
               failed.push(event);
             }
             if (failed.some((event) => event !== null)) await persist("failed", null, candidate.route.model, failed);
@@ -265,6 +265,7 @@ export function createHostedOcrReader(args: {
           // A Rich page read, once per run and page (the recogniser's read of the same page already charged it); the
           // provider's actual tokens and cost are recorded on the served route.
           const read = recordVisionRead(state.usageLedger, gate, pageRef, {
+            id: callId,
             provider: result.route.provider,
             model: result.model,
             metric: purpose,
@@ -286,7 +287,6 @@ export function createHostedOcrReader(args: {
               ...(result.servedModel ? { servedModel: result.servedModel } : {}),
             },
           });
-          if (read) read.id = callId;
           await persist("completed", result.text, result.model, [read]);
           recordPoolServed("ocr", candidate.memberId);
           return { text: result.text, model: result.model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents,
@@ -300,12 +300,12 @@ export function createHostedOcrReader(args: {
             recordPoolFailover("ocr", candidate.memberId, null, "timeout");
             // The possible charge stays visible: a usage event of unknown cost, flagged, on the route that was sent.
             const unknown = state.usageLedger.enqueue({
+              id: `${callId}:${candidate.route.optionId}:timeout`,
               provider: "openrouter", model: candidate.route.model.replace(/^llm:\/\/[^/]+\//, ""), metric: purpose, amount: 1, unit: "attempt",
               costCents: 0, inputTokens: 0, outputTokens: 0,
               metadata: { documentId: page.documentId, pageNumber: page.pageNumber, purpose, outcome: "timeout", costSource: "unknown", possiblyBilled: true,
                 ...(candidate.memberId ? { poolMemberId: candidate.memberId } : {}) },
             }, { logAiUsage: true });
-            if (unknown) unknown.id = `${callId}:${candidate.route.optionId}:timeout`;
             await persist("failed", null, candidate.route.model, [unknown]);
             throw new HostedOcrSkipped("unknown-billed", `${purpose}: the read timed out after it was sent; it may have been billed`);
           }

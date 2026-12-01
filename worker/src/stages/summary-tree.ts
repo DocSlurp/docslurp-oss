@@ -28,6 +28,7 @@ import { allowHostedCall, openRouterTextCall } from "../lib/privacy-guard.js";
 import { runWithProviderRateLimit } from "../lib/provider-rate-limit.js";
 import { toProviderRetryableError } from "../lib/provider-retry.js";
 import { textFallbackCost, textModelApiKey, textUsageLabels } from "../lib/text-model-route.js";
+import { workerUsageId } from "../lib/usage-id.js";
 import { noteWorkProgress } from "../lib/work-progress.js";
 import { isCostCapExceeded, runDocumentStage, runDocuments, runSpentCents } from "../pipeline/checkpoints.js";
 import { hasFailedDocumentStage } from "../pipeline/document-health.js";
@@ -193,6 +194,10 @@ export interface SummaryTreeDocumentRun {
   scope: { orgId: string; projectId: string };
   /** The run the summary rows are stamped with: the run that indexed the document's current chunks. */
   runId: string;
+  /** Stable across activity attempts. A user-initiated retry has its own generation. */
+  executionGeneration?: string | null;
+  /** A backfill is billed under its own job even though it uses the document's ingest run. */
+  backfillJobId?: string;
   /** `<run root>` of that run (`runArtifactRoot` / `documentArtifactRoot`); the text artifact goes under it. */
   runRoot: string;
   document: { id: string; normalizedFormat?: string | null; mimeType?: string | null; chunkCount?: number | null; piiBlocked?: boolean };
@@ -262,6 +267,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
   });
   const labels = model ? textUsageLabels(model) : { provider: "openrouter", model: "" };
   const usageMetadata = { orgId: scope.orgId, projectId: scope.projectId, runId: args.runId, documentId: document.id, operation: SUMMARY_TREE_TEXT_OPERATION };
+  const receiptScope = [scope.orgId, scope.projectId, args.runId, args.executionGeneration ?? null, args.backfillJobId ?? null, document.id] as const;
 
   /** The last price a call of this build was admitted under (`spendRefusal` reads the price before every window). */
   let admittedCredits: number | null = null;
@@ -273,11 +279,15 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
   };
 
   const recordUsage = (usage: SummaryCallUsage, detail: SummaryTreeUsageDetail) => {
+    const { nodeHash, ...attemptMetadata } = detail;
+    // A backfill can rebuild this range with new project settings while the job is still running.
+    const callKey = [args.backfillJobId ? nodeHash : detail.nodeId, detail.groupAttempt, detail.attempt] as const;
     // The billable unit of this call: one per summary model call that returned, kept or not, at the deployment's price
     // read now. A deployment that does not charge records none. A call whose price went missing while it was in flight
     // bills the price it was admitted under, and the next window's check stops the build (`unpriced`).
     const credits = unitCreditsNow();
     const charge: UsageEvent | undefined = credits !== null ? {
+      id: workerUsageId(...receiptScope, BILLABLE_UNIT_METRICS.summaryTree, ...callKey),
       provider: UNIT_CHARGE_PROVIDER,
       model: "price-card",
       metric: BILLABLE_UNIT_METRICS.summaryTree,
@@ -286,9 +296,10 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       costCents: credits,
       inputTokens: 0,
       outputTokens: 0,
-      metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, attempt: detail.attempt }),
+      metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, groupAttempt: detail.groupAttempt, attempt: detail.attempt }),
     } : undefined;
     args.usage.record({
+      id: workerUsageId(...receiptScope, SUMMARY_TREE_USAGE_METRIC, ...callKey),
       ...labels,
       metric: SUMMARY_TREE_USAGE_METRIC,
       amount: 1,
@@ -302,7 +313,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       }).costCents,
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
-      metadata: { ...usage.metadata, ...usageMetadata, nodeId: detail.nodeId, level: detail.level, attempt: detail.attempt, finishReason: detail.finishReason },
+      metadata: { ...usage.metadata, ...usageMetadata, ...attemptMetadata },
     }, charge);
   };
 
@@ -340,7 +351,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
     return { text: result.text, finishReason: result.finishReason, usage: result.usage };
   });
 
-  const embed: SummaryTreeEmbedder = async (texts, signal) => {
+  const embed: SummaryTreeEmbedder = async (texts, signal, nodeKeys) => {
     if (!profile) throw new Error("summary tree embedding has no profile");
     // An override replaces the provider request only: the usage of every embedding request is recorded here.
     const embedded = overrides.embed
@@ -348,6 +359,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       : await embedTextChunks({ chunks: texts, profile, config: args.config, privacyMode: args.pipeline.privacyMode, signal, runner: args.runner });
     const tokens = embedded.totalTokens ?? texts.reduce((sum, text) => sum + estimateTokens(text), 0);
     args.usage.record({
+      ...(nodeKeys && { id: workerUsageId(...receiptScope, SUMMARY_TREE_EMBEDDING_USAGE_METRIC, profile.model, profile.dimensions, ...nodeKeys) }),
       provider: profile.provider,
       model: profile.model,
       metric: SUMMARY_TREE_EMBEDDING_USAGE_METRIC,
@@ -553,6 +565,7 @@ export class SummaryTreeStage implements Stage {
             pipeline,
             scope: { orgId, projectId },
             runId: state.run.id,
+            executionGeneration: state.run.executionGeneration,
             runRoot: runArtifactRoot(state.run, document.userId),
             document: {
               id: document.id,

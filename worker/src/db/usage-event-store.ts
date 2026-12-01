@@ -1,11 +1,10 @@
 import { applySpeedBoostUnitCharge } from "@docslurp/shared";
 import { withModelProvenance } from "@docslurp/shared";
-import { randomUUID } from "node:crypto";
 
 import type { JSONValue, PendingQuery, Sql } from "postgres";
 
 import type { UsageEvent } from "../models.js";
-import { billableCents } from "../pipeline/usage-ledger.js";
+import { billableCents, receiptId } from "../pipeline/usage-ledger.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 
 /** Minimal immutable run snapshot needed to scope and price persisted events. */
@@ -83,7 +82,7 @@ function runUsageRows(client: Sql<Record<string, unknown>>, state: RunUsageState
   return inPageOrder(usageEvents).map((event) => {
     const usage = applySpeedBoostUnitCharge(event, state.usageLedger.speedBoost);
     return ({
-    id: usage.id ?? randomUUID(),
+    id: receiptId(usage),
     user_id: state.run.userId,
     run_id: state.run.id,
     // Tenant columns (migration 0041): spend outlives run and project deletion.
@@ -256,7 +255,7 @@ export async function persistScopedUsageEvents(args: {
   const { client, scope, usageEvents, userId } = args;
   if (usageEvents.length === 0) return 0;
   const rows = usageEvents.map((usage) => ({
-    id: usage.id ?? randomUUID(),
+    id: receiptId(usage),
     user_id: userId,
     run_id: null,
     provider: usage.provider,
@@ -276,27 +275,28 @@ export async function persistScopedUsageEvents(args: {
     project_id: scope.projectId,
     api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId ?? null,
   }));
-  const billableIds = new Set(rows.filter((row) => Number(row.cost_cents) > 0).map((row) => row.id));
   let cost = 0;
   for (const batch of batchedRows(rows)) {
-    const inserted = await client<{ id: string; cost_cents: number }[]>`
-      insert into usage_events ${client(
-        batch,
-        "id", "user_id", "run_id", "provider", "model", "metric", "amount", "unit",
-        "cost_cents", "input_tokens", "output_tokens", "metadata", "org_id", "project_id", "api_key_id",
-      )}
+    const insert = client`
+      insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
       on conflict (id) do nothing
-      returning id, cost_cents
+      returning cost_cents
     `;
-    cost += inserted.reduce((total, row) => total + (billableIds.has(row.id) ? Number(row.cost_cents ?? 0) : 0), 0);
-  }
-  if (cost > 0 && scope.orgId) {
-    await client`
-      select enqueue_org_credit_debit(
-        ${scope.orgId}, ${cost}, ${userId}, 'usage', null, ${scope.projectId},
-        ${toJson(client, args.debitMetadata ?? {})}
-      )
-    `;
+    const [total] = scope.orgId
+      ? await client<{ cents: number }[]>`
+        with inserted as (${insert}), total as (select coalesce(sum(cost_cents), 0) as cents from inserted),
+        debit as (
+          select enqueue_org_credit_debit(
+            ${scope.orgId}, total.cents, ${userId}, 'usage', null, ${scope.projectId},
+            ${toJson(client, args.debitMetadata ?? {})}
+          ) from total where total.cents > 0
+        )
+        select cents, (select count(*) from debit) as debits from total
+      `
+      : await client<{ cents: number }[]>`
+        with inserted as (${insert}) select coalesce(sum(cost_cents), 0) as cents from inserted
+      `;
+    cost += Number(total?.cents ?? 0);
   }
   return cost;
 }

@@ -8,9 +8,10 @@ import {
 } from "@docslurp/shared";
 import type { JsonMap } from "../models.js";
 
-export type WorkerAiUsageEvent = AiUsageLedgerEvent;
+export type WorkerAiUsageEvent = AiUsageLedgerEvent & { id?: string };
 
 export interface WorkerAiUsageInput {
+  id?: string;
   provider: string;
   model: string;
   metric: string;
@@ -30,9 +31,8 @@ export interface WorkerAiUsageInput {
 export function buildWorkerAiUsageEvent(
   input: WorkerAiUsageInput,
 ): WorkerAiUsageEvent {
-  return priceAiUsageEvent(buildPricedAiUsageLedgerEvent(input, {
-    fallback: input.pricing,
-  }));
+  const event = priceAiUsageEvent(buildPricedAiUsageLedgerEvent(input, { fallback: input.pricing }));
+  return input.id === undefined ? event : { ...event, id: input.id };
 }
 
 export function hasWorkerAiUsage(event: WorkerAiUsageEvent): boolean {

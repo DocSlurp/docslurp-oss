@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -28,7 +29,7 @@ import { orgSpendRefusal, setSpendCheckConfig } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { artifactExportPath } from "../exports/build-document-export.js";
 import type { Document, ProjectRun } from "../models.js";
-import { runUsageEventStatements } from "../db/usage-event-store.js";
+import { persistScopedUsageEvents, runUsageEventStatements } from "../db/usage-event-store.js";
 import { runSpentCents } from "../pipeline/checkpoints.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import type { CommandRunner } from "../tools/runner.js";
@@ -65,14 +66,16 @@ const ON = { DOCSLURP_SUMMARY_TREE_BUILD: "on" };
 let db: PGlite;
 let server: PGLiteSocketServer;
 let sql: postgres.Sql<Record<string, unknown>>;
+let databaseUrl: string;
 let lanceRoot: string;
 let spoolRoot: string;
 
 beforeAll(async () => {
   db = await createMigratedDatabase();
-  const served = await serveOnRandomPort(db);
+  const served = await serveOnRandomPort(db, { maxConnections: 2 });
   server = served.server;
-  sql = postgres(`postgres://postgres@127.0.0.1:${served.port}/postgres`, { max: 1, prepare: false, onnotice: () => {} });
+  databaseUrl = `postgres://postgres@127.0.0.1:${served.port}/postgres`;
+  sql = postgres(databaseUrl, { max: 1, prepare: false, onnotice: () => {} });
   await sql`insert into "user"(id, name, email) values ('u1', 'A', 'a@example.com')`;
   await sql`insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'Org', 'org', 'u1')`;
 }, 60_000);
@@ -444,6 +447,66 @@ describe("billing: a deployment that charges for the tree", () => {
     expect(debit).toMatchObject({ orgs: ["o1"], runs: ["run-1"] });
     expect(debit!.credits).toBeCloseTo(36 * UNIT, 9);
   }, 60_000);
+
+  it("dedupes a call across workers after a debit commits before its result, and bills a new generation", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const artifactFile = path.join(spoolRoot, "embedding.json");
+    await writeFile(artifactFile, await storage.getBytes("u1/run-1/embeddings/long.json"));
+    const runOnWorker = async (executionGeneration: string) => {
+      await sql`update project_runs set execution_generation = ${executionGeneration} where id = 'run-1'`;
+      return await new Promise<{ nodeId: string; inserted: number }>((resolve, reject) => {
+        const child = fork(new URL("fixtures/summary-tree-checkpoint-process.ts", import.meta.url),
+          [databaseUrl, executionGeneration, artifactFile, String(UNIT)], {
+            execArgv: ["--import", "tsx"],
+            env: { PATH: process.env.PATH, NODE_ENV: "test", TMPDIR: spoolRoot },
+            stdio: ["ignore", "ignore", "pipe", "ipc"],
+          });
+        let receipt: { nodeId: string; inserted: number } | undefined;
+        let stderr = "";
+        const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+        child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+        child.once("error", reject);
+        child.once("message", (message) => {
+          receipt = message as typeof receipt;
+          child.kill("SIGKILL");
+        });
+        child.once("close", (code, signal) => {
+          clearTimeout(timer);
+          if (receipt && signal === "SIGKILL") resolve(receipt);
+          else reject(new Error(`Worker stopped before checkpoint (code=${code}, signal=${signal}): ${stderr}`));
+        });
+      });
+    };
+
+    const first = await runOnWorker("first");
+    expect(first).toEqual({ nodeId: expect.any(String), inserted: 2 });
+    expect(await runOnWorker("first")).toEqual({ ...first, inserted: 0 });
+    expect(await runOnWorker("retry")).toEqual(first);
+    expect(await sql`select count(*)::int as n from usage_events where metric = ${BILLABLE_UNIT_METRICS.summaryTree}`).toEqual([{ n: 2 }]);
+    expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: 2 * UNIT }]);
+  }, 60_000);
+
+  it("refuses an unidentified billable receipt before buffering or writing it in service deployments", async () => {
+    charging();
+    vi.stubEnv("DOCSLURP_SERVICE_PROFILE", "service");
+    try {
+      const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);
+      const charge = {
+        provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+        amount: 1, unit: "summary-call", costCents: UNIT, metadata: { billable: true, unitCharge: true },
+      };
+      expect(() => state.usageLedger.enqueue(charge)).toThrow("requires a stable receipt id");
+      expect(() => runUsageEventStatements({ client: sql, state, usageEvents: [charge] })).toThrow("requires a stable receipt id");
+      await expect(persistScopedUsageEvents({
+        client: sql, userId: "u1", scope: { orgId: "o1", projectId: "w" }, usageEvents: [charge],
+      })).rejects.toThrow("requires a stable receipt id");
+      expect(await sql`select count(*)::int as n from usage_events`).toEqual([{ n: 0 }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("never bills past the run's cost cap by more than one unit, with four calls in flight", async () => {
     charging();

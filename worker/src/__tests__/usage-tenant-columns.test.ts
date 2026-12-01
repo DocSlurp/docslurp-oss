@@ -135,7 +135,7 @@ describe("worker usage writers", () => {
   });
 
   it("stamps run-less job usage and debits its org", async () => {
-    const cost = await persistScopedUsageEvents({
+    const usage: Parameters<typeof persistScopedUsageEvents>[0] = {
       client: sql,
       userId: "u1",
       scope: { orgId: "org-2", projectId: "ws-c" },
@@ -143,11 +143,26 @@ describe("worker usage writers", () => {
         { id: "g-1", provider: "docslurp", model: "price-card", metric: "ingest-page-fast", amount: 400, unit: "page", costCents: 2, metadata: { billable: true, unitCharge: true } },
         { id: "g-2", provider: "openrouter", model: "m", metric: "graph-extract", amount: 10, unit: "token", costCents: 2, inputTokens: 10 },
       ],
-    });
-    expect(cost).toBe(2);
+    };
+    expect(await persistScopedUsageEvents(usage)).toBe(2);
+    expect(await persistScopedUsageEvents(usage)).toBe(0);
     expect((await sqlColumns(sql))["g-1"]).toEqual({ org_id: "org-2", project_id: "ws-c", api_key_id: null });
     const rows = await sql<{ credits: string }[]>`
       select credits::text from credit_debits_pending where org_id = 'org-2'`;
     expect(rows.map((row) => Number(row.credits))).toEqual([2]);
+  });
+
+  it("leaves no usage receipts when the associated debit fails", async () => {
+    await expect(persistScopedUsageEvents({
+      client: sql,
+      userId: "u1",
+      scope: { orgId: "org-2", projectId: "ws-c" },
+      // Each cost fits the ledger column, but their combined debit overflows.
+      usageEvents: [1, 2].map((number) => ({
+        id: `failed-scoped-${number}`, provider: "docslurp", model: "price-card", metric: "ingest-page-fast",
+        amount: 1, unit: "page", costCents: 600_000_000_000, metadata: { billable: true, unitCharge: true },
+      })),
+    })).rejects.toThrow("numeric field overflow");
+    expect(await sql`select id from usage_events where id like 'failed-scoped-%'`).toEqual([]);
   });
 });
