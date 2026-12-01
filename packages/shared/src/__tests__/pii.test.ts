@@ -20,6 +20,34 @@ describe("PII scanning", () => {
     const [match] = scanForPii("SSN 123-45-6789", ["ssn"], { pageNumber: 4 });
     expect(match?.pageNumber).toBe(4);
   });
+
+  it("uses aligned Markdown separator cells to find a passport column in a wide table", () => {
+    const header = `| Passport number |${" Notes |".repeat(4_096)}`;
+    const separator = `  | :---: |${" ---: |".repeat(4_096)}\r`;
+    const row = "| AB1234567 |";
+    const started = performance.now();
+    const matches = scanForPii([header, separator, row].join("\n"), ["passport"]);
+
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.patternType).toBe("passport");
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(scanForPii([header, "| :---: | |", row].join("\n"), ["passport"])).toEqual([]);
+  });
+
+  it("uses the right labels for multiple candidates in each wide table row", () => {
+    const group = " Account number | Driver's License number | Reference |";
+    const header = `  |${group.repeat(256)}`;
+    const separator = `  |${" --- |".repeat(3 * 256)}`;
+    const firstRow = `  |${" 1234567890 | AB123456 | 8765432100 |".repeat(256)}`;
+    const secondRow = "  | 2345678910 | CD234567 | 7654321000 |";
+    const started = performance.now();
+    const matches = scanForPii([header, separator, firstRow, secondRow].join("\n"), ["bank-account", "drivers-license"]);
+
+    expect(matches.map(({ patternType }) => patternType)).toEqual(Array.from(
+      { length: 257 }, () => ["bank-account", "drivers-license"],
+    ).flat());
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
 });
 
 describe("PII allowlist", () => {

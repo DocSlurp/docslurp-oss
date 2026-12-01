@@ -7,6 +7,7 @@ import { z } from "zod";
 import { piiPolicyActionSchema } from "./pii.js";
 import { documentTagsSchema } from "./document-tags.js";
 import { indexingModeSchema } from "./deferred-indexing.js";
+import { organizationSlugSchema } from "./organization-slug.js";
 import {
   defaultSummaryTreePipelineConfig,
   SUMMARY_TREE_SUMMARIZE_LOCKED_CODE,
@@ -877,13 +878,7 @@ export function customerSearchSettingsView<T extends { retrievalDefaults?: { rer
 export const createOrganizationSchema = z.object({
   userId: z.string().default("demo-user"),
   name: z.string().trim().min(1).max(120),
-  slug: z
-    .string()
-    .trim()
-    .min(2)
-    .max(120)
-    .regex(/^[a-z0-9-]+$/)
-    .optional(),
+  slug: organizationSlugSchema.optional(),
 });
 export type CreateOrganizationInput = z.infer<typeof createOrganizationSchema>;
 

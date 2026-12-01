@@ -71,7 +71,7 @@ import {
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { requestedUnsafeOverrides, unsafeOverrideEnabled } from "../lib/unsafe-overrides.js";
 import { CLAM_DAEMON_COMMAND_TIMEOUT_MS, clamScanCommandTimeoutMs, clamscanLimitArgs, isClamEncryptedAlert, normalizeClamScanBudgetMs } from "./clam-limits.js";
-import { ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
+import { clamFoundLines, ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
 
 export interface CommandPlan {
   /** Isolated-VM PDF extraction through the registered provider plugin; dispatched before any local provider or backend. */
@@ -1680,19 +1680,27 @@ export class CommandRunner {
   ): Promise<SandboxResult> {
     return new Promise<SandboxResult>((resolve, reject) => {
       const monitor = this.startCommandMonitor(plan, child, supervised, { metricPrefix });
-      let stdout = "";
-      let stderr = "";
-      child.stdout?.on("data", (chunk) => {
-        stdout += chunk.toString();
-      });
-      child.stderr?.on("data", (chunk) => {
-        stderr += chunk.toString();
-      });
+      const output = { stdout: "", stderr: "" };
+      const bytes = { stdout: 0, stderr: 0 };
+      const maxOutputBytes = readPositiveNumber(process.env.WORKER_COMMAND_MAX_OUTPUT_BYTES) ?? DEFAULT_MAX_COMMAND_OUTPUT_BYTES;
+      let outputLimitError: Error | null = null;
+      for (const stream of ["stdout", "stderr"] as const) {
+        child[stream]?.on("data", (chunk: Buffer | string) => {
+          if (outputLimitError) return;
+          bytes[stream] += Buffer.byteLength(chunk);
+          if (bytes[stream] > maxOutputBytes) {
+            outputLimitError = new Error(`${plan.binary} ${stream} exceeded ${maxOutputBytes} bytes`);
+            supervised.terminate(outputLimitError, { immediate: true });
+            return;
+          }
+          output[stream] += chunk.toString();
+        });
+      }
       supervised.done.then(({ code, reason }) => {
         const budgetError = monitor.finish(code);
-        if (budgetError) reject(budgetError);
-        else if (reason) reject(reason);
-        else resolve({ exitCode: code, stdout, stderr });
+        const error = budgetError ?? reason ?? outputLimitError;
+        if (error) reject(error);
+        else resolve({ exitCode: code, ...output });
       }, (error: Error) => reject(commandFailure(error, monitor.finish())));
     });
   }
@@ -2893,21 +2901,18 @@ export function isVectorBackendCommand(commandArgs: string[], scriptsDir: string
  * limit alert) is "infected" and reported in preference to an encryption alert. No signature at all stays "infected".
  */
 export function clamDetection(stdout: string, stderr: string): { status: "infected" | "unscannable"; signature: string | null } {
-  const found = [...`${stdout}\n${stderr}`.matchAll(/:\s+(.+?)\s+FOUND$/gm)].map((match) => match[1]!.trim());
-  const other = found.find((signature) => !isClamEncryptedAlert(signature));
-  if (other) return { status: "infected", signature: other };
-  if (found.length) return { status: "unscannable", signature: found[0]! };
+  let encrypted: string | null = null;
+  for (const { signature } of clamFoundLines(`${stdout}\n${stderr}`)) {
+    if (!isClamEncryptedAlert(signature)) return { status: "infected", signature };
+    encrypted ??= signature;
+  }
+  if (encrypted !== null) return { status: "unscannable", signature: encrypted };
   return { status: "infected", signature: parseClamSignature(stdout) ?? parseClamSignature(stderr) };
 }
 
 export function parseClamSignature(output: string): string | null {
-  const trimmed = output.trim();
-  if (!trimmed) {
-    return null;
-  }
-
-  const match = trimmed.match(/:\s+(.+?)\s+FOUND$/m);
-  return match?.[1]?.trim() ?? null;
+  for (const { signature } of clamFoundLines(output.trim())) return signature;
+  return null;
 }
 
 /** clamdscan's config for the local daemon path (non-production). */

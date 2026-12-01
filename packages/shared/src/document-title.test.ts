@@ -121,6 +121,14 @@ describe("titleFromMarkdownPages", () => {
     expect(titleFromMarkdownPages(["```\n# not a title\n```\nplain", "plain", "# Third Page Heading"])).toBeNull();
   });
 
+  it("cleans a padded heading and respects the line limit with mixed line endings", () => {
+    const started = performance.now();
+    expect(titleFromMarkdownPages([`preamble\r\n# Quarterly Results${" ".repeat(16_384)}###\rappendix`]))
+      .toBe("Quarterly Results");
+    expect(titleFromMarkdownPages(["plain\r".repeat(400) + "# Outside the scan window"])).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("returns null when nothing qualifies", () => {
     expect(titleFromMarkdownPages([])).toBeNull();
     expect(titleFromMarkdownPages(["just a paragraph of text with no headings at all"])).toBeNull();
@@ -133,6 +141,18 @@ describe("htmlDocumentTitle", () => {
       .toBe("Open Graph Title");
     expect(htmlDocumentTitle("<html><head><title>\n  Plain Title </title></head>")).toBe("\n  Plain Title ");
     expect(htmlDocumentTitle("<html><body>none</body></html>")).toBeNull();
+  });
+
+  it("finds metadata within the scan window and ignores an incomplete tag at its end", () => {
+    const opening = "<head><TITLE lang=en>  Plain Title </TITLE>";
+    const padding = `<meta name="viewport" content="width=device-width">`.repeat(4_000);
+    const metadata = `<META content='Twitter Title' name='twitter:title'>`;
+    const started = performance.now();
+
+    expect(htmlDocumentTitle(opening + padding + metadata)).toBe("Twitter Title");
+    expect(htmlDocumentTitle(opening + " ".repeat(256 * 1024 - opening.length - 8) + metadata))
+      .toBe("  Plain Title ");
+    expect(performance.now() - started).toBeLessThan(1_000);
   });
 });
 
