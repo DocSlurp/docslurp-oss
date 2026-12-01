@@ -68,6 +68,20 @@ describe("run-level stage provider scope", () => {
     )).rejects.toThrow("ownership");
     expect(run).not.toHaveBeenCalled();
   });
+  it.each([["failed", "dead-letter"], ["completed", null]])(
+    "refuses summary work on a %s run even when the generation matches", async (status, control) => {
+      await db.query("update project_runs set execution_generation = 'current', status = $1, control_state = $2 where id = 'r1'", [status, control]);
+      const run = vi.fn(async () => {});
+      const execution = createStageExecution({
+        store, stages: [{ name: "summary-tree", run }], config: { workerDocConcurrency: 1 } as Config,
+      });
+      await expect(execution.runStage(
+        { stageName: "summary-tree", runId: "r1", totalStages: 1, artifacts: {}, executionGeneration: "current" },
+        { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1 },
+      )).rejects.toThrow("ownership");
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
   it("carries the run's org and allows China-based providers only when the org and project both do", async () => {
     await db.exec(`update organizations set allow_china_providers = true; update projects set allow_china_providers = true;`);
     expect(await observedScope()).toEqual({ policy: { allowChinaProviders: true, speedBoost: false }, org: "o1" });

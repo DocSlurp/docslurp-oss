@@ -553,6 +553,20 @@ describe("controls", () => {
     expect(await stateOf("d1")).toMatchObject({ status: "building", error: null });
   });
 
+  it("keeps an existing tree when a replaced execution reaches the short-document skip", async () => {
+    const h = harness();
+    const runId = await seedDocument("d1", W);
+    h.putArtifact("d1", W, book());
+    expect(await h.build("d1", W)).toMatchObject({ status: "ready" });
+    const saved = await stateOf("d1");
+    await sql`update project_runs set execution_generation = 'replacement' where id = ${runId}`;
+    await expect(h.build("d1", W, {
+      document: { normalizedFormat: "markdown", chunkCount: 1 },
+      input: { executionGeneration: "obsolete" },
+    })).rejects.toThrow("ownership");
+    expect(await stateOf("d1")).toEqual(saved);
+  });
+
   it("asks the spend check again before every commit window: a balance that flips mid-build stops it there", async () => {
     const h = harness();
     let asked = 0;

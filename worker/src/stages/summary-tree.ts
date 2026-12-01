@@ -506,17 +506,18 @@ export class SummaryTreeStage implements Stage {
       };
     };
     const gate = async (): Promise<string | null> => {
-      const [row] = await sql<{ enabled: boolean | null; control_state: string | null; execution_generation: string | null }[]>`
-        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state, r.execution_generation
+      const [row] = await sql<{ enabled: boolean | null; control_state: string | null; execution_generation: string | null; live: boolean }[]>`
+        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state, r.execution_generation,
+          r.status in ('queued', 'processing') and r.control_state is distinct from 'dead-letter' as live
         from projects p
         join project_runs r on r.id = ${state.run.id} and r.project_id = p.id and r.org_id = p.org_id
         where p.id = ${projectId} and p.org_id = ${orgId}
       `;
-      if (row && row.execution_generation !== (state.executionGeneration ?? null)) {
+      if (!row?.live || row.execution_generation !== (state.executionGeneration ?? null)) {
         runStop = "run-replaced";
         throw new StaleExecutionError();
       }
-      if (row?.enabled !== true) runStop ??= "project-setting-off";
+      if (row.enabled !== true) runStop ??= "project-setting-off";
       else if (row.control_state === "cancel_requested" || row.control_state === "cancelled") runStop ??= "run-cancelled";
       else if (row.control_state === "pause_requested" || row.control_state === "paused") runStop ??= "run-paused";
       return runStop;

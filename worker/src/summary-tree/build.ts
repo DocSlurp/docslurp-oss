@@ -422,10 +422,18 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   let holding = false;
   /** Whether this build ever held the row, i.e. may have written text parts or summary rows. */
   let everHeld = false;
+  const execution = input.executionGeneration === undefined ? undefined : { runId, generation: input.executionGeneration };
   const stopReason = (): string | null => {
     const reason = deps.stopReason?.() ?? null;
     if (reason === "run-replaced") throw new StaleExecutionError();
     return reason;
+  };
+  // Unstarted builds do not own a tree row yet, but still need live execution ownership to mutate one.
+  const assertLiveExecution = async (sql = deps.sql): Promise<void> => {
+    stopReason();
+    if (!execution) return;
+    const standing = await summaryTreeBuildStanding(sql, scope, documentId, owner, execution);
+    if (standing === "stale") throw new StaleExecutionError();
   };
   const writeSummaryTreeState = async (_sql: Client, write: SummaryTreeStateWrite): Promise<void> => {
     await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner,
@@ -474,6 +482,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (!prior) return;
     await writeSummaryTreeState(deps.sql, { scope, documentId, runId: prior.runId ?? runId, status: "building", configHash: prior.configHash, space: priorSpace });
     await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      await assertLiveExecution(tx);
       if (priorSpace) await deps.deleteDocumentRows({ sql: tx, scope, space: priorSpace, documentIds: [documentId], root: deps.lanceRoot });
       await deleteSummaryTreeNodes(tx, scope, documentId, "all");
     });
@@ -482,6 +491,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   const skip = async (detail: NonNullable<SummaryTreeBuildStats["summaryTreeSkipDetail"]>, skipReason: SummaryTreeSkipReason): Promise<SummaryTreeBuildResult> => {
     stats.summaryTreeSkipDetail = detail;
     try {
+      await assertLiveExecution();
       // A document that had a tree and no longer qualifies keeps none of it.
       if (prior && prior.status !== "skipped") await wipeEarlierTree();
       await writeSummaryTreeState(deps.sql, { scope, documentId, runId, status: "skipped", skipReason });
@@ -667,7 +677,6 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
      * another one took the tree over.
      */
     const assertMayWrite = async (sql = deps.sql): Promise<void> => {
-      const execution = input.executionGeneration === undefined ? undefined : { runId, generation: input.executionGeneration };
       const standing = await summaryTreeBuildStanding(sql, scope, documentId, owner, execution);
       if (standing === "stale" || deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
       if (standing === "holding") return;
@@ -883,6 +892,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           return;
         }
         if (failedNodes.length > 0) {
+          await assertMayWrite();
           await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: failedNodes.map((nodeIndex) => nodeRecord(nodeIndex, "failed")) });
         }
         await deps.flushUsage?.();
@@ -1023,7 +1033,11 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     }
   } catch (error) {
     if (error instanceof StaleExecutionError || deps.stopReason?.() === "run-replaced") {
-      await deps.flushUsage?.().catch(() => undefined);
+      await deps.flushUsage?.().catch((flushError: unknown) => {
+        if (!(flushError instanceof StaleExecutionError)) {
+          console.warn(`[summary-tree] document=${documentId} stale-usage-settlement-failed error=${flushError instanceof Error ? flushError.name : "error"}`);
+        }
+      });
       throw error instanceof StaleExecutionError ? error : new StaleExecutionError();
     }
     // The document left the project (deleted, superseded, archived) or another build took the row while this one
@@ -1073,6 +1087,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   async function endWithoutCalls(status: "blocked" | "partial", reason: string, leafCount?: number): Promise<SummaryTreeBuildResult> {
     try {
       if (status === "partial" || !prior) {
+        await assertLiveExecution();
         await writeSummaryTreeState(deps.sql, {
           scope, documentId, runId, status: status === "partial" ? "partial" : "pending", error: reason, leafCount,
           configHash: prior?.configHash ?? null, space: priorSpace,

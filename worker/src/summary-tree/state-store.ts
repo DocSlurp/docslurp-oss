@@ -361,7 +361,8 @@ export async function summaryTreeBuildStanding(
     select (d.purged_at is null and d.superseded_at is null and d.archived_at is null) as live,
       (t.status = 'building' and t.build_owner = ${owner}) as holding,
       (t.skip_reason = ${SUMMARY_TREE_CORRECTED_SKIP_REASON}) as corrected,
-      ${execution ? sql`r.id is not null and r.execution_generation is not distinct from ${execution.generation}` : sql`true`} as current
+      ${execution ? sql`r.id is not null and r.execution_generation is not distinct from ${execution.generation}
+        and r.status in ('queued', 'processing') and r.control_state is distinct from 'dead-letter'` : sql`true`} as current
     from documents d
     left join document_summary_trees t on t.document_id = d.id and t.org_id = d.org_id and t.project_id = d.project_id
     ${execution ? sql`left join project_runs r on r.id = ${execution.runId} and r.org_id = d.org_id and r.project_id = d.project_id` : sql``}

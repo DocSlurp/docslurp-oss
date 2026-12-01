@@ -611,14 +611,16 @@ export class PostgresRunLedger implements CheckpointStore {
       const leases = await this.creditLeases.active();
       const result = await retryTransaction("summary usage checkpoint", () => this.sql.begin(async (tx) => {
         const client = tx as unknown as typeof this.sql;
-        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string }[]>`
-          select execution_generation, spent_cents from project_runs
+        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string; live: boolean }[]>`
+          select execution_generation, spent_cents,
+            status in ('queued', 'processing') and control_state is distinct from 'dead-letter' as live
+          from project_runs
           where id = ${state.run.id} and org_id = ${state.run.orgId ?? null} and project_id = ${state.run.projectId ?? null}
           for no key update
         `;
         // A missing scoped run cannot authorize a customer debit.
         if (!run) throw new StaleExecutionError();
-        const stale = run.execution_generation !== (state.executionGeneration ?? null);
+        const stale = !run.live || run.execution_generation !== (state.executionGeneration ?? null);
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
         const cost = usage.cost(await Promise.all(usage.statements));
         // The lease belongs to the run, so a late charge consumes it too, without renewing it.
@@ -1458,9 +1460,7 @@ export class PostgresRunLedger implements CheckpointStore {
       const afterCommit: Array<() => void> = [];
       try {
         await this.sql.begin(async tx => {
-          // The summary gate handles pause and cancellation after establishing execution ownership.
-          if (stage === "summary-tree") await assertExecutionOwnership(tx, owner);
-          else await assertPlanningOwnership(tx, owner);
+          await assertPlanningOwnership(tx, owner);
           await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit });
         });
       } catch (error) {
