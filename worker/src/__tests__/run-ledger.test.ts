@@ -6,6 +6,7 @@ import {
   calculateRunProgressLedger,
   getPageProgressForDocumentStage,
   type PageProgress,
+  PageProgressMap,
   type RunProgressState,
   recordPageProgress,
   refreshRunProgressStats,
@@ -293,5 +294,76 @@ describe("run progress ledger", () => {
         totalDocuments: 2,
       },
     });
+  });
+
+  it("keeps incremental page counts equal to a full rescan, including status changes", () => {
+    const docs = [document("doc-1", 50), document("doc-2", 30)];
+    const documentStages = new Map<string, Map<string, StageState>>([
+      ["doc-1", new Map([["extract", stage("doc-1", "extract", "processing")]])],
+      ["doc-2", new Map([["extract", stage("doc-2", "extract", "processing")]])],
+    ]);
+    const incremental = progressState(docs, { documentStages, pageProgress: new PageProgressMap() });
+    const plain = progressState(docs, { documentStages, pageProgress: new Map() });
+    const statuses = ["processing", "completed", "failed"] as const;
+    for (let i = 0; i < 400; i += 1) {
+      const doc = docs[i % 2]!;
+      const update = {
+        documentId: doc.id, stageName: i % 3 === 0 ? "embed" : "extract",
+        pageNumber: 1 + ((i * 7) % doc.pageCount), pageCount: doc.pageCount, status: statuses[i % 3]!,
+      };
+      recordPageProgress(incremental, update);
+      recordPageProgress(plain, update);
+      expect(incremental.run.stats).toEqual(plain.run.stats);
+    }
+    const map = incremental.pageProgress as PageProgressMap;
+    for (const doc of docs) for (const name of ["extract", "embed"]) {
+      expect(map.countsFor(doc.id, name)).toEqual(getPageProgressForDocumentStage(plain.pageProgress.values(), doc.id, name));
+    }
+  });
+
+  it("refreshes the ledger per page without rescanning every recorded page", () => {
+    const docs = [document("doc-1", 20_000)];
+    const documentStages = new Map([["doc-1", new Map([["extract", stage("doc-1", "extract", "processing")]])]]);
+    const big = progressState(docs, { documentStages, pageProgress: new PageProgressMap() });
+    let walked = 0;
+    const values = big.pageProgress.values.bind(big.pageProgress);
+    big.pageProgress.values = () => {
+      const inner = values();
+      return Object.assign(Object.create(inner), { next: () => { walked += 1; return inner.next(); }, [Symbol.iterator]() { return this; } });
+    };
+    for (let page = 1; page <= 20_000; page += 1) {
+      recordPageProgress(big, { documentId: "doc-1", stageName: "extract", pageNumber: page, pageCount: 20_000, status: "completed" });
+    }
+    expect(big.run.stats).toMatchObject({ currentStagePageProgress: { totalPages: 20_000, completedPages: 20_000, percentPages: 100 } });
+    // Counts are kept on write, so no refresh walks the recorded pages (a rescan would walk ~200 million entries).
+    expect(walked).toBe(0);
+  });
+
+  it("matches the current entries when a retry lowers the reported page count", () => {
+    const documentStages = new Map([["doc-1", new Map([["extract", stage("doc-1", "extract", "processing")]])]]);
+    const state = progressState([document("doc-1", 12)], { documentStages, pageProgress: new PageProgressMap() });
+    const update = { documentId: "doc-1", stageName: "extract", pageNumber: 1, pageCount: 20, status: "processing" } as const;
+    recordPageProgress(state, update);
+    recordPageProgress(state, { ...update, pageCount: 12, status: "completed" });
+
+    const rescan = refreshRunProgressStats({ ...state, pageProgress: new Map(state.pageProgress) });
+    expect(rescan.currentStagePageProgress).toMatchObject({ totalPages: 12, completedPages: 1 });
+    expect(refreshRunProgressStats(state)).toEqual(rescan);
+  });
+
+  it("indexes seeded entries and drops the old maximum only when its last occurrence is removed", () => {
+    const first = { documentId: "doc-1", stageName: "extract", pageNumber: 1, pageCount: 20, status: "completed" } as const;
+    const map = new PageProgressMap([
+      ["first", first],
+      ["second", { ...first, pageNumber: 2, status: "failed" }],
+      ["third", { ...first, pageNumber: 3, pageCount: 12 }],
+    ]);
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 2, failed: 1, total: 20 });
+    map.delete("first");
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 1, failed: 1, total: 20 });
+    map.delete("second");
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 1, failed: 0, total: 12 });
+    map.clear();
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 0, failed: 0, total: 0 });
   });
 });
