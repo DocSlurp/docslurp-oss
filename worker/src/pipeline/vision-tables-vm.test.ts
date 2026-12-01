@@ -27,7 +27,7 @@ function vmRunner(transform?: (result: unknown[]) => unknown) {
       expect(plan.binary).toBe("node");
       expect(plan.args[GUEST_NODE_FLAGS.length + 0]).toMatch(/vision-tables\.mjs$/);
       const pages = JSON.parse(await readFile(plan.args[GUEST_NODE_FLAGS.length + 1]!, "utf8"));
-      const result = actual.readVisionTablesBatch(pages, plan.args.at(-1) === "--keep-empty-rows");
+      const result = actual.readVisionTablesBatch(pages, plan.args.at(-1) === "--strict-region");
       await writeFile(plan.args[GUEST_NODE_FLAGS.length + 2]!, JSON.stringify(transform ? transform(result) : result));
       return { stdout: "", stderr: "" };
     }),
@@ -71,6 +71,7 @@ describe("raster table reconstruction from seeded bounds", () => {
       crop, pageNumber: 2, prompt: expect.stringContaining("rowspan and colspan"), signal: undefined,
     });
     expect(deps.runner.run).toHaveBeenCalledTimes(1);
+    expect(deps.runner.run).toHaveBeenCalledWith(expect.objectContaining({ maxOutputBytes: 512 * 1024 }), undefined);
     const cell = (t: string, h: boolean, rs = 1, cs = 1) => ({ t, h, rs, cs });
     expect(result?.rows).toEqual([
       { head: true, cells: [cell("Station", true, 2), cell("Readings", true, 1, 2)] },
@@ -89,6 +90,9 @@ describe("raster table reconstruction from seeded bounds", () => {
     table + table,
     "<table><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>",
     '<table><tr><td rowspan="2">A</td></tr></table>',
+    '<table><tr><td rowspan="0">A</td></tr></table>',
+    '<table><tr><td colspan="101">A</td></tr></table>',
+    '<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>',
     "x".repeat(256 * 1024 + 1),
   ])("refuses output without one complete rectangular table (%#)", async (text) => {
     expect(await reconstructRasterTable(region, reader(text))).toBeNull();
@@ -99,6 +103,23 @@ describe("raster table reconstruction from seeded bounds", () => {
     deps.runner.run.mockRejectedValueOnce(new Error("parser VM unavailable"));
     await expect(reconstructRasterTable(region, deps)).rejects.toThrow("parser VM unavailable");
     expect(guest.hostCalls).toBe(0);
+  });
+
+  it("refuses a region guest response over the byte limit before parsing it", async () => {
+    const deps = reader(table);
+    deps.runner.run.mockImplementationOnce(async (plan) => {
+      await writeFile(plan.args[GUEST_NODE_FLAGS.length + 2]!, "x".repeat(512 * 1024 + 1));
+      return { stdout: "", stderr: "" };
+    });
+    await expect(reconstructRasterTable(region, deps)).rejects.toThrow("vision table result exceeds limit");
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it("refuses a table whose escaped markup exceeds the renderer limit", async () => {
+    const cell = "<td>" + "&amp;".repeat(8_000) + "</td>";
+    const deps = reader(`<table><tr>${cell}${cell}</tr></table>`);
+    expect(await reconstructRasterTable(region, deps)).toBeNull();
+    expect(deps.runner.run).toHaveBeenCalledTimes(1);
   });
 
   it("refuses invalid bounds before obtaining a raster", async () => {

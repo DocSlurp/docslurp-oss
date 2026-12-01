@@ -51,6 +51,7 @@ import {
   VISION_TABLE_MAX_EXTRA,
   VISION_TABLE_MAX_PAGES,
   VISION_TABLE_MAX_REGION_CHARS,
+  VISION_TABLE_MAX_REGION_RESULT_BYTES,
   VISION_TABLE_MAX_ROWS,
   VISION_TABLE_RAW_REASONS,
   VISION_TABLE_MAX_SPAN,
@@ -180,16 +181,36 @@ function buildGrid(sections: VisionTableRow[][]): (Grid & { sections: Placed[][]
   return null;
 }
 
-function renderHtml(sections: Placed[][], rowCounts?: number[]): string {
-  const section = (placed: Placed[], index: number) => {
-    const rows: string[][] = Array.from({ length: rowCounts?.[index] ?? 0 }, () => []);
-    for (const p of placed) (rows[p.row] ??= []).push(`<${p.cell.h ? "th" : "td"}${p.rs > 1 ? ` rowspan="${p.rs}"` : ""}${p.cs > 1 ? ` colspan="${p.cs}"` : ""}>${escapeHtmlText(cleanCellText(p.cell.t))}</${p.cell.h ? "th" : "td"}>`);
-    return Array.from(rows, (cells) => `<tr>${(cells ?? []).join("")}</tr>`).join("\n");
-  };
-  let html = "<table>\n";
-  if (sections[0]!.length) html += `<thead>\n${section(sections[0]!, 0)}\n</thead>\n`;
-  if (sections[1]!.length) html += `<tbody>\n${section(sections[1]!, 1)}\n</tbody>\n`;
-  return `${html}</table>`;
+function renderHtml(sections: Placed[][], rowCounts?: number[]): string | null {
+  const parts = ["<table>\n"];
+  let remaining = RENDER_MAX_CHARS - "<table>\n</table>".length;
+  let tags = 2;
+  for (const [index, placed] of sections.entries()) {
+    if (!placed.length) continue;
+    const tag = index === 0 ? "thead" : "tbody";
+    const rowCount = rowCounts?.[index];
+    if (rowCount !== undefined) {
+      remaining -= `<${tag}>\n</${tag}>\n`.length + rowCount * "<tr></tr>\n".length;
+      tags += 2 + 2 * rowCount + 2 * placed.length;
+      if (remaining < 0 || tags > RENDER_MAX_TAGS) return null;
+    }
+
+    const rows: string[][] = Array.from({ length: rowCount ?? 0 }, () => []);
+    for (const { row, rs, cs, cell } of placed) {
+      const cellTag = cell.h ? "th" : "td";
+      const html = `<${cellTag}${rs > 1 ? ` rowspan="${rs}"` : ""}${cs > 1 ? ` colspan="${cs}"` : ""}>${escapeHtmlText(cleanCellText(cell.t))}</${cellTag}>`;
+      if (rowCount !== undefined) {
+        remaining -= html.length;
+        if (remaining < 0) return null;
+      }
+      (rows[row] ??= []).push(html);
+    }
+    parts.push(`<${tag}>\n`);
+    for (const cells of rows) parts.push(`<tr>${(cells ?? []).join("")}</tr>\n`);
+    parts.push(`</${tag}>\n`);
+  }
+  parts.push("</table>");
+  return parts.join("");
 }
 
 const gfmCell = (text: string) => escapeMarkdownText(cleanCellText(text));
@@ -224,7 +245,7 @@ function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
   }
   if (grid.spansDropped) stats.spansDropped += 1;
   const html = renderHtml(grid.sections);
-  if (html.length <= RENDER_MAX_CHARS && (html.match(/</g)?.length ?? 0) <= RENDER_MAX_TAGS) return html;
+  if (html !== null && html.length <= RENDER_MAX_CHARS && (html.match(/</g)?.length ?? 0) <= RENDER_MAX_TAGS) return html;
   stats.gfm += 1;
   return renderGfm(grid.width, grid.sections, grid.padded.map((s) => s.length));
 }
@@ -305,13 +326,21 @@ export function renderVisionTablePages(texts: string[], results: unknown, stats:
   });
 }
 
-async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal, keepEmptyRows = false): Promise<unknown[]> {
+async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal, strictRegion = false): Promise<unknown[]> {
   const dir = await mkdtemp(path.join(tmpdir(), "docslurp-vision-tables-"));
   try {
     const input = path.join(dir, "pages.json"), output = path.join(dir, "tables.json");
     await writeFile(input, JSON.stringify(pages), { mode: 0o600 });
-    await runner.run({ binary: "node", args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output, ...(keepEmptyRows ? ["--keep-empty-rows"] : [])], available: true, readOnlyInputs: true, timeoutMs: 60_000 }, signal);
-    const parsed = JSON.parse(await readGuestResultText(output, MAX_RESULT_BYTES, () => new Error("vision table result exceeds limit"))) as unknown;
+    const maxResultBytes = strictRegion ? VISION_TABLE_MAX_REGION_RESULT_BYTES : MAX_RESULT_BYTES;
+    await runner.run({
+      binary: "node",
+      args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output, ...(strictRegion ? ["--strict-region"] : [])],
+      available: true,
+      readOnlyInputs: true,
+      timeoutMs: 60_000,
+      ...(strictRegion ? { maxOutputBytes: maxResultBytes } : {}),
+    }, signal);
+    const parsed = JSON.parse(await readGuestResultText(output, maxResultBytes, () => new Error("vision table result exceeds limit"))) as unknown;
     if (!Array.isArray(parsed) || parsed.length !== pages.length) throw new Error("invalid vision table result");
     return parsed;
   } finally {
@@ -357,8 +386,7 @@ export async function readVisionRegionTable(
     const width = Math.max(...placed.map((section) => section?.width ?? 0));
     if (!width || placed.some((section) => !section || section.filled.some((count) => count !== width))) return null;
     const markup = renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
-    if (markup.length > RENDER_MAX_CHARS || (markup.match(/</g)?.length ?? 0) > RENDER_MAX_TAGS) return null;
-    return { rows, markup };
+    return markup === null ? null : { rows, markup };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;
     console.error("[vision-tables] invalid region table rows; table refused");
