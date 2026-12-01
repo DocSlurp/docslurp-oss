@@ -22,7 +22,6 @@ export const MAX_IMAGE_ANCHOR_ALT_CHARS = 200;
 export const MAX_MERGED_IMAGE_TEXT_CHARS = 65_536;
 
 const ID_SAFE = /^[A-Za-z0-9._:-]+$/;
-const ANCHOR_LINE = /^!\[((?:[^\]\\]|\\.)*)\]\(docslurp-artifact:([^)\s#]+)#(p[0-9]+o[0-9]+)\)$/;
 const GENERIC_ALT = /^(?:image|img|picture|pic|graphic|figure|photo|untitled|logo|scan)?[\s_.-]*[0-9]*(?:\.(?:png|jpe?g|gif|bmp|tiff?|webp|svg))?$/i;
 
 export type ImageResultKind = "ocr" | "vision" | "caption";
@@ -52,9 +51,14 @@ export interface ParsedImageAnchor { alt: string; artifactId: string; anchor: st
 
 /** Parse a whole line that is an image reference, or null. */
 export function parseImageAnchorLine(line: string): ParsedImageAnchor | null {
-  const m = ANCHOR_LINE.exec(line.trim());
-  if (!m) return null;
-  const [, alt = "", target = "", anchor = ""] = m;
+  const text = line.trim();
+  if (!text.startsWith("![")) return null;
+  const match = inlineImageAnchors(text).next();
+  if (match.done || match.value.open !== 0 || match.value.anchorEnd !== text.length) return null;
+  const { close, targetStart, targetEnd, anchorEnd } = match.value;
+  const alt = text.slice(2, close);
+  const target = text.slice(targetStart, targetEnd);
+  const anchor = text.slice(targetEnd + 1, anchorEnd - 1);
   const parts = /^p([0-9]+)o([0-9]+)$/.exec(anchor);
   if (!parts) return null;
   let artifactId: string;
@@ -188,12 +192,53 @@ export function imageAnchorsToAltText(markdown: string): string {
     const alt = imageAnchorLineText(line);
     if (alt !== null) return alt ? [alt] : [];
     // A reference inside a line (not where the producer puts them, but untrusted text may) becomes its alt text too.
-    const text = line.replace(INLINE_ANCHOR, (_match, raw: string) => raw.replace(/\\([\\[\]])/g, "$1"));
+    const text = replaceInlineImageAnchors(line);
     return [doppler ? stripDopplerImageMarkers(text) : text];
   }).join("\n")).join("\f");
 }
 
-const INLINE_ANCHOR = /!\[((?:[^\]\\]|\\.)*)\]\(docslurp-artifact:[^)\s#]+#p[0-9]+o[0-9]+\)/g;
+function replaceInlineImageAnchors(line: string): string {
+  const parts: string[] = [];
+  let copied = 0;
+  for (const { open, close, anchorEnd } of inlineImageAnchors(line)) {
+    parts.push(line.slice(copied, open), line.slice(open + 2, close).replace(/\\([\\[\]])/g, "$1"));
+    copied = anchorEnd;
+  }
+  return parts.length ? parts.join("") + line.slice(copied) : line;
+}
+
+function* inlineImageAnchors(line: string): Generator<{
+  open: number; close: number; targetStart: number; targetEnd: number; anchorEnd: number;
+}, void> {
+  const prefix = `](${IMAGE_ANCHOR_SCHEME}`;
+  const target = /[^)\s#]+/y;
+  const fragment = /#p[0-9]+o[0-9]+\)/y;
+  let search = 0;
+  let targetEnd = 0;
+  let anchorEnd = 0;
+  for (let open = line.indexOf("![", search); open >= 0; open = line.indexOf("![", search)) {
+    let close = open + 2;
+    while (close < line.length && line[close] !== "]") {
+      if (line[close++] !== "\\") continue;
+      if (close === line.length || /[\r\n\u2028\u2029]/.test(line[close]!)) break;
+      close++;
+    }
+    // All openings inside this alt text share its first unescaped closing bracket.
+    search = close + 1;
+    if (!line.startsWith(prefix, close)) continue;
+    const targetStart = close + prefix.length;
+    // A later opener can occur in a malformed target. Reuse the end of that same character run.
+    if (targetStart >= targetEnd) {
+      target.lastIndex = targetStart;
+      targetEnd = target.test(line) ? target.lastIndex : targetStart;
+      fragment.lastIndex = targetEnd;
+      anchorEnd = targetEnd > targetStart && fragment.test(line) ? fragment.lastIndex : 0;
+    }
+    if (!anchorEnd) continue;
+    yield { open, close, targetStart, targetEnd, anchorEnd };
+    search = anchorEnd;
+  }
+}
 
 /** Remove every image reference line (and nothing else), for consumers that want the text alone. */
 export function stripImageAnchors(markdown: string): string {
