@@ -4,7 +4,7 @@ import { recordDocumentMilestone } from "../pipeline/run-milestones.js";
 import { createHash } from "node:crypto";
 
 import { RunPolicyError } from "../lib/document-failure.js";
-import { calculateAiUsageCostCents, buildPricedAiUsageLedgerEvent, embeddingRequestConfig, resolveAllowedPipelineTextModel, pipelineVersionFeatures, withoutPiiPlaceholders, lexicalIndexKey } from "@docslurp/shared";
+import { calculateAiUsageCostCents, buildPricedAiUsageLedgerEvent, embeddingRequestConfig, resolveAllowedPipelineTextModel, pipelineVersionFeatures, withoutPiiPlaceholders, lexicalIndexKey, resolveChunkPreamble } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
@@ -157,7 +157,10 @@ export class EmbedStage implements Stage {
             seedArtifactUris: [priorEmbeddingsUri],
           });
           const artifactKey = `${runArtifactRoot(state.run, document.userId)}/embeddings/${document.id}.json`;
-          const preamblesEnabled = state.run.pipeline.contextualChunkPreambles !== false;
+          // contextual: one model-written Context line per document; structural: Document, Section and Pages with no
+          // model call; none: the chunk text alone.
+          const preambleMode = resolveChunkPreamble(state.run.pipeline);
+          const preamblesEnabled = preambleMode === "contextual";
           let contextKey: string | undefined;
           let reusedDocumentContext: string | undefined;
           const lookupReusableContext = async () => {
@@ -350,7 +353,10 @@ export class EmbedStage implements Stage {
           if (preamblesEnabled && !contextTask) contextTask = startDocumentContext();
           const documentContext = contextTask ? await contextTask : undefined;
           if (documentContext && !contextRecorded) recordContextUsage(documentContext, chunkDrafts.length);
-          const contextualized: Awaited<ReturnType<typeof contextualizeChunksForEmbedding>> = !documentContext
+          // Structural preambles: the same Document, Section and Pages lines with an empty context, so no model call.
+          const preambleContext: DocumentContext | undefined = documentContext
+            ?? (preambleMode === "structural" ? { summary: "" } : undefined);
+          const contextualized: Awaited<ReturnType<typeof contextualizeChunksForEmbedding>> = !preambleContext
             ? {
                 chunks: chunkDrafts.map((chunk) => {
                   const rawText = chunk.text.trim();
@@ -382,7 +388,7 @@ export class EmbedStage implements Stage {
                 })),
                 config: this.config,
                 signal,
-                documentContext,
+                documentContext: preambleContext,
                 maxInputTokens: inputTokenLimit,
               });
           const embeddingInputs = buildLateChunkedEmbeddingInputs(
