@@ -382,18 +382,6 @@ export function pricing(): PricingProvider {
   return OPEN_PRICING;
 }
 
-/** An unavailable or invalid rate leaves transcription unpriced. */
-export function chatTranscriptionUnitPrice(provider = pricing()): { creditsPerMinute: number; minimumBillableSeconds: number } | undefined {
-  try {
-    const price = provider.chatTranscriptionPrice?.();
-    if (!price || !Number.isFinite(price.creditsPerMinute) || price.creditsPerMinute <= 0 ||
-        !Number.isSafeInteger(price.minimumBillableSeconds) || price.minimumBillableSeconds < 1) return undefined;
-    return { creditsPerMinute: price.creditsPerMinute, minimumBillableSeconds: price.minimumBillableSeconds };
-  } catch {
-    return undefined;
-  }
-}
-
 /** Whether a deployment provider (not the open default) is installed. */
 export function pricingProviderInstalled(): boolean {
   return installed !== null;

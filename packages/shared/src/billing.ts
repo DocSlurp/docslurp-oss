@@ -2,7 +2,6 @@ import { z } from "zod";
 
 import {
   DOCUMENT_FEATURES,
-  chatTranscriptionUnitPrice,
   pricing,
   pricingProviderInstalled,
   pricingRequired,
@@ -11,7 +10,9 @@ import {
   type IngestEstimate,
   type IngestEstimateInput,
   type PageMode,
+  type PricingProvider,
 } from "./pricing-provider.js";
+import { CHAT_VOICE_MAX_SECONDS } from "./chat-voice.js";
 import type { SearchPriceOptions } from "./pricing-provider.js";
 import { effectiveLadder, pageReadingQuality } from "./auto-ladder.js";
 import type { QualityMode } from "./quality.js";
@@ -494,11 +495,49 @@ export function buildBillingForecast(input: {
   };
 }
 
+type TranscriptionRate = { creditsPerMinute: number; minimumBillableSeconds: number };
+const reportedTranscriptionPriceErrors = new WeakSet<PricingProvider>();
+
+function transcriptionRate(value: unknown): TranscriptionRate | undefined {
+  if (typeof value !== "object" || value === null) return;
+  const { creditsPerMinute, minimumBillableSeconds } = value as Partial<TranscriptionRate>;
+  // A full clip must fit in the credit ledger's numeric(24,12) column.
+  if (typeof creditsPerMinute !== "number" || !Number.isFinite(creditsPerMinute) ||
+      creditsPerMinute <= 0 || creditsPerMinute * CHAT_VOICE_MAX_SECONDS / 60 >= 1e12 ||
+      typeof minimumBillableSeconds !== "number" || !Number.isSafeInteger(minimumBillableSeconds) ||
+      minimumBillableSeconds < 1 || minimumBillableSeconds > CHAT_VOICE_MAX_SECONDS) return;
+  return { creditsPerMinute, minimumBillableSeconds };
+}
+
+export type ChatTranscriptionUnitPrice = { billing: "active"; rate: TranscriptionRate }
+  | { billing: "inactive" | "unpriced" };
+
+/** The open default does not price transcription. A configured deployment must supply a valid billing rate. */
+export function chatTranscriptionUnitPrice(provider = pricing()): ChatTranscriptionUnitPrice {
+  if (!provider.chatTranscriptionPrice) {
+    return { billing: provider.id === "open" && !isBillingEnforced() ? "inactive" : "unpriced" };
+  }
+  try {
+    const rate = transcriptionRate(provider.chatTranscriptionPrice());
+    if (rate) return { billing: "active", rate };
+  } catch {
+    // A failing provider leaves the unit unpriced.
+  }
+  if (!reportedTranscriptionPriceErrors.has(provider)) {
+    reportedTranscriptionPriceErrors.add(provider);
+    console.warn(`[pricing] provider ${provider.id} supplied no valid transcription rate`);
+  }
+  return { billing: "unpriced" };
+}
+
 /** Public price list (`GET /v1/billing/prices`): the provider's published prices plus plans and payment bounds. */
 export function billingPrices() {
   const provider = pricing();
-  const chatVoice = chatTranscriptionUnitPrice(provider);
-  const { chatVoice: _chatVoice, ...publicPrices } = provider.publicPrices();
+  const price = chatTranscriptionUnitPrice(provider);
+  const { chatVoice: legacyVoicePrice, ...publicPrices } = provider.publicPrices();
+  // The optional billing hook takes precedence. Older plugins may still advertise a valid rate.
+  const chatVoice = price.billing === "active" ? price.rate
+    : provider.chatTranscriptionPrice ? undefined : transcriptionRate(legacyVoicePrice);
   return {
     ...publicPrices,
     ...(chatVoice ? { chatVoice } : {}),

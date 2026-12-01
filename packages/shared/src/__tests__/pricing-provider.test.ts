@@ -132,12 +132,20 @@ describe("installed pricing provider", () => {
     () => { throw new Error("No price available"); },
   ])("omits missing or invalid transcription prices", (getPrice) => {
     const provider = installTestPricing({ chatTranscriptionPrice: getPrice });
-    expect(chatTranscriptionUnitPrice(provider)).toBeUndefined();
+    expect(chatTranscriptionUnitPrice(provider)).toEqual({ billing: "unpriced" });
     expect(billingPrices()).not.toHaveProperty("chatVoice");
   });
 
   it("refuses a malformed transcription pricing hook at install", () => {
     expect(() => installTestPricing({ chatTranscriptionPrice: 1 as never })).toThrow(/chatTranscriptionPrice/);
+  });
+
+  it("preserves valid public pricing from legacy providers", () => {
+    installTestPricing({ publicPrices: () => ({
+      chatVoice: { creditsPerMinute: 2, minimumBillableSeconds: 1, privateField: "omit" },
+    }) });
+    expect(billingPrices().chatVoice).toEqual({ creditsPerMinute: 2, minimumBillableSeconds: 1 });
+    expect(chatTranscriptionUnitPrice(OPEN_PRICING)).toEqual({ billing: "inactive" });
   });
 
   it("prices every delegate through the provider", () => {
