@@ -2175,6 +2175,10 @@ def layout_facts(path, listing_text, xhtml_text, page_markdowns, first, last, de
         if walk is not None:
             vx0, vy0, vx1, vy1 = visible_box(walk)
             entry['widthPt'], entry['heightPt'] = round(vx1 - vx0, 2), round(vy1 - vy0, 2)
+            # Placements and word boxes use displayed media coordinates. The crop reader can
+            # use them directly only when the visible page is the same box.
+            if walk.rotate == 0 and (walk.crop is None or walk.crop == walk.media) and walk.media[:2] == [0.0, 0.0]:
+                entry['rasterCropFrame'] = True
         if not entry['known']:
             entry['reason'] = whole_unknown or (walk.unknown if walk is not None else 'not-walked')
         images = []

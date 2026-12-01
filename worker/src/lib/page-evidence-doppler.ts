@@ -88,6 +88,8 @@ function placements(page: DopplerPageFacts, repeated: Set<number>): PageLayoutIm
     bytesPerPixel: item.bytesPerPixel ?? null,
     repeated: item.obj !== undefined && repeated.has(item.obj),
     wordsInside: wordsInside(item),
+    ...(item.visibleWordsCentredInside !== undefined && item.invisibleWordsCentredInside !== undefined
+      ? { cropWordsInside: item.visibleWordsCentredInside + item.invisibleWordsCentredInside } : {}),
   }));
 }
 
@@ -259,7 +261,12 @@ export function documentEvidenceFromDoppler(facts: Pick<DopplerPageFactsDocument
 
 /** One page's layout facts, or null when the page is unknown (failed). `repeated`: furniture image objects of the document. */
 export function pageLayoutFactsFromDopplerPage(page: DopplerPageFacts, repeated: Set<number> = new Set(), options: { mathRead?: boolean } = {}): PageLayoutFacts | null {
-  return pageLayoutFactsFromEvidence(pageEvidenceFromDopplerPage(page, { repeated, mathRead: options.mathRead }));
+  const layout = pageLayoutFactsFromEvidence(pageEvidenceFromDopplerPage(page, { repeated, mathRead: options.mathRead }));
+  // The facts omit both boxes when the displayed dimensions and media-relative placements share a frame.
+  const geometry = page.geometry;
+  if (layout?.images?.some((image) => image.cropWordsInside === 0) && geometry?.rotation === 0 && geometry.userUnit === 1 &&
+      !geometry.rasterCropFrameUnknown && !geometry.cropBox && !geometry.mediaBox) layout.rasterCropFrame = true;
+  return layout;
 }
 
 /** Every known page's layout facts, keyed by page number. Pages that are unknown in the facts are absent here too. */

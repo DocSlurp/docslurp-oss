@@ -1,3 +1,4 @@
+import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -5,6 +6,9 @@ import {
   DRAWN_CONTENT_SIGNAL,
   GARBLED_TEXT_LAYER_SIGNAL,
   ladderForbidsVision,
+  ladderSkipsOcr,
+  effectiveLadder,
+  MIXED_SCAN_IMAGE_SIGNAL,
   PAGE_RASTER_ROUTING,
   SPARSE_FULL_PAGE_IMAGE_SIGNAL,
   STAMPED_RASTER_SIGNAL,
@@ -49,6 +53,9 @@ import { pageTextYield } from "../lib/page-yield-evidence.js";
 import { resolveRunRoutingV2, routingVersion, type RoutingVersionOptions } from "../lib/vision-routing-v2.js";
 import { scanDocumentTables } from "../pipeline/table-routing-vm.js";
 import type { CommandRunner } from "../tools/runner.js";
+import { isPageTranscription } from "../tools/vision-runtime.js";
+import { effectivePageRouterMode } from "../routing/runtime.js";
+import type { Config } from "../config.js";
 import { routingPageTags, tagPageExtracts } from "../pipeline/page-extracts.js";
 
 /**
@@ -78,7 +85,11 @@ export const TABLE_LEAK_CAPPED_SIGNAL = "table:leak-capped";
 export class ClassifyRouteStage implements Stage {
   readonly name = "classify-route";
 
-  constructor(private readonly storage: ArtifactStore, private readonly runner: Pick<CommandRunner, "run"> | null = null) {}
+  constructor(
+    private readonly storage: ArtifactStore,
+    private readonly runner: Pick<CommandRunner, "run"> | null = null,
+    private readonly cfg?: Pick<Config, "pageRouterMode">,
+  ) {}
 
   /**
    * Every candidate page text's HTML tables, scanned in the parser VM in one batched job per document (none when no page
@@ -132,6 +143,10 @@ export class ClassifyRouteStage implements Stage {
             ...(pageLayout ? { pageLayout } : {}),
             tableScans,
             routingV2,
+            mixedRasterRegions: mixedRasterRegionsEnabled() && document.mimeType === "application/pdf"
+              && state.run.pipeline.visionFallback && ladderSkipsOcr(state.run.pipeline)
+              && !effectiveLadder(state.run.pipeline).active && effectivePageRouterMode(state, this.cfg) !== "active"
+              && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
             encodingRouting: !ladderForbidsVision(state.run.pipeline) && readEncodingFactsRouting(),
             tableRescue: !ladderForbidsVision(state.run.pipeline),
@@ -395,6 +410,7 @@ export function buildAdaptiveRoutingDecisionSurface(args: {
    * DOCSLURP_ENCODING_FACTS_ROUTING setting (routing/flags.ts readEncodingFactsRouting).
    */
   encodingRouting?: boolean;
+  mixedRasterRegions?: boolean;
   /** Native table repair can request a model read only when the pipeline permits vision. */
   tableRescue?: boolean;
   /**
@@ -515,6 +531,7 @@ function buildEvidencePages(
   const documentWithoutText = allPagesKnown && nativeWordTotal / pageCount < DRAWN_TEXT_MAX_WORDS_PER_PAGE;
   const drawnBytes = args.drawnBytesPerPage != null && args.drawnBytesPerPage >= DRAWN_CONTENT_MIN_BYTES_PER_PAGE;
   const encodingRouting = args.encodingRouting ?? readEncodingFactsRouting();
+  let remainingRegions = MAX_MIXED_RASTER_REGIONS;
   return texts.map((text, index) => {
     const pageNumber = index + 1;
     const layout = args.pageLayout?.get(pageNumber);
@@ -526,7 +543,7 @@ function buildEvidencePages(
     const pageWithoutEncodings = encodings ? classify(null) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
     const imageEvidence = evidence?.get(pageNumber);
-    const layoutKnown = layout !== undefined && layout.images !== null;
+    const layoutKnown = layout !== undefined && (layout.images !== null || layout.mixedRasterRegion !== undefined);
     if (!complexity && !imageEvidence && !layoutKnown) return aligned ? page : { ...page, signals: [...page.signals, "page-text-unknown"] };
     const nativeText = aligned ? text : "";
     const words = imageEvidence?.wordCount ?? (complexity || layoutKnown ? (layout?.words ?? pageEvidenceWordCount(nativeText)) : null);
@@ -548,6 +565,10 @@ function buildEvidencePages(
       drawnContent: ocrWordsOnBarePage || uncoveredVectors || (documentWithoutText && drawnBytes),
       layoutImages: layout?.images ?? null,
     });
+    const region = args.mixedRasterRegions && aligned !== null && nativeText.trim() && layout
+      && (!textLayer || textLayer.verdict === "ok")
+      && (!decision.read || decision.signals.includes(MIXED_SCAN_IMAGE_SIGNAL))
+      ? layout.mixedRasterRegion ?? discoverMixedRasterRegion(layout) : null;
     const yieldEvidence = complexity && aligned !== null && !decision.read
       ? pageTextYield(nativeText, complexity.textLength) : null;
     const yieldDeficit = yieldEvidence?.substantialDeficit === true && complexity !== undefined && !complexity.isGarbled &&
@@ -567,6 +588,14 @@ function buildEvidencePages(
     // without the encodings (its route, hint and decision), so it neither reads nor carries their vision-rescue hint.
     const withEncoding = encodingReadDecision(baseDecision, encodings);
     const finished = finishEvidencePage(page, withEncoding);
+    if (region && (!withEncoding.authorized || withEncoding.signals.every((signal) => signal === MIXED_SCAN_IMAGE_SIGNAL))
+        && (!finished.ocrDecision?.authorized || withEncoding.authorized)) {
+      // A crop never authorizes whole-page OCR or vision, even after the crop budget is exhausted.
+      const ocrDecision = { authorized: false, confidence: 0.9, signals: ["ocr-not-authorized:scoped-raster"] };
+      if (remainingRegions <= 0) return { ...page, ocrDecision, signals: [...page.signals, "mixed-raster-region-capped"] };
+      remainingRegions -= 1;
+      return { ...page, ocrDecision, mixedRasterRegion: region, signals: [...page.signals, MIXED_RASTER_REGION_SIGNAL] };
+    }
     if (!encodings) return finished;
     const declined = finishEvidencePage(pageWithoutEncodings, baseDecision);
     // A read the page has without the encodings is independent of them only when it is not itself capped: a leak-only

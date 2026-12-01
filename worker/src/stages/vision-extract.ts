@@ -1,3 +1,7 @@
+import { isDocumentLevelFailure } from "../lib/document-failure.js";
+import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
@@ -124,6 +128,7 @@ import {
 
 export interface VisionPageOutput {
   pageNumber: number;
+  mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   runtime: string;
   model: string;
   prompt: string;
@@ -376,10 +381,11 @@ export class VisionExtractStage implements Stage {
       if (!routing.needed) continue;
       // Pages the vision page reader will read are not fanned out: run() reads them in batched reader jobs (one job per
       // page would pay the reader's admission and reservation per page). The document's other pages still fan out.
-      const readerPages = new Set(await this.plannedReaderPages(state, document, vision, routing.selectedPages, routing.hints));
+      const wholePages = routing.selectedPages.filter((page) => !routing.regions?.has(page));
+      const readerPages = new Set(await this.plannedReaderPages(state, document, vision, wholePages, routing.hints));
       // The document pass batches mixed-scan OCR into VM jobs. Single-page tasks cannot share that dispatch.
       const batchOcr = resolveOcrMode() === "vm" || (resolveOcrMode() === "local" && ladderForbidsVision(state.run.pipeline));
-      const pages = [...routing.selectedPages].filter((page) =>
+      const pages = wholePages.filter((page) =>
         !readerPages.has(page) && !(batchOcr && routing.hints.vmOcrPages?.has(page)),
       ).sort((a, b) => a - b);
       for (const pageNumber of pages) {
@@ -650,7 +656,7 @@ export class VisionExtractStage implements Stage {
                   state,
                   document,
                   selection,
-                  needsVision.selectedPages,
+                  needsVision.selectedPages.filter((page) => !needsVision.regions?.has(page)),
                   signal,
                   key,
                   undefined,
@@ -659,6 +665,10 @@ export class VisionExtractStage implements Stage {
                   // page tasks always keep the hosted route they were planned on.
                   { hints: needsVision.hints, skips, pageReader: true },
                 );
+                if (needsVision.regions?.size) {
+                  outputs.push(...await this.readMixedRasterRegions(state, document, selection, needsVision.regions, skips, signal));
+                  outputs.sort((left, right) => left.pageNumber - right.pageNumber);
+                }
               }
             } catch (error) {
               if (!shouldFailOpenVisionError(error)) {
@@ -759,6 +769,7 @@ export class VisionExtractStage implements Stage {
               pages,
               selectedPages: needsVision.selectedPages,
               routing: needsVision.routing,
+              ...(needsVision.regions?.size ? { mixedRasterRegions: [...needsVision.regions].map(([pageNumber, region]) => ({ pageNumber, ...region })) } : {}),
               ...(routed ? { pageRouter: this.routedSummary(routed, routedResult, routedValidation) } : {}),
               routingVersion: routingVersion(routingV2),
               ...(needsVision.ladder ? { ladder: needsVision.ladder } : {}),
@@ -893,6 +904,57 @@ export class VisionExtractStage implements Stage {
     );
   }
 
+  private async readMixedRasterRegions(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    selection: VisionConfig,
+    regions: ReadonlyMap<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>,
+    skips: Map<number, VisionPageSkip>,
+    signal?: AbortSignal,
+  ): Promise<VisionPageOutput[]> {
+    const outputs: VisionPageOutput[] = [];
+    // Sequential within the document so each read observes the latest spend and attempt state.
+    for (const [pageNumber, region] of regions) {
+      signal?.throwIfAborted();
+      const skip = (outcome: VisionPageSkip["outcome"]) => skips.set(pageNumber, { pageNumber, outcome, fallbackText: true });
+      if (isCostCapExceeded(state) || visionGuardFor(state).stop) {
+        skip(visionGuardFor(state).stop?.reason ?? "cost-cap");
+        continue;
+      }
+      try {
+        const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal });
+        if (!raster || raster.customerOriginal || raster.mimeType !== "image/png") {
+          skip("unverified-render");
+          continue;
+        }
+        const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
+        const crop = `${image}.region.png`;
+        try {
+          const facts = await readPngFileFacts(image);
+          const pixels = facts?.widthPx && facts.heightPx ? mixedRasterPixelCrop(region, facts.widthPx, facts.heightPx) : null;
+          if (!pixels) {
+            skip("unverified-render");
+            continue;
+          }
+          await chartSharp(image).extract(pixels).png().toFile(crop);
+          const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "mixed-raster-region" },
+            { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height }, signal, undefined, "region");
+          if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region });
+          else skip("rejected");
+        } finally {
+          await cleanupTempFile(image);
+        }
+      } catch (error) {
+        rethrowIfTeardown(error);
+        if (!isDocumentLevelFailure(error, signal)) throw error;
+        const stop = findVisionGuardStop(error);
+        skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"));
+        console.warn(`[vision-extract] mixed raster region unavailable document=${document.id} page=${pageNumber} error=${toError(error).name}`);
+      }
+    }
+    return outputs;
+  }
+
   private async rebuildModelTables<T extends { text?: string | null }>(
     state: WorkflowState, document: import("../models.js").Document, outputs: T[], signal?: AbortSignal,
   ): Promise<T[]> {
@@ -926,6 +988,7 @@ export class VisionExtractStage implements Stage {
       dominantRoutes: string[];
     } | null;
     hints: LegacyPageHints;
+    regions?: ReadonlyMap<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>;
     /** The document's Auto ladder plan (auto quality on the triage path): each page's rung and why. */
     ladder?: { summary: Record<string, unknown>; decisions: LadderPlan["decisions"] };
   }> {
@@ -972,6 +1035,22 @@ export class VisionExtractStage implements Stage {
       }
     }
 
+    const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>();
+    if (routingV2 && mixedRasterRegionsEnabled() && routing && document.mimeType === "application/pdf" &&
+        ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active &&
+        isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })) {
+      const wholePages = new Set(selectedPages);
+      for (const page of routing.pages) {
+        if (regions.size === MAX_MIXED_RASTER_REGIONS) break;
+        if (page.mixedRasterRegion && page.pageNumber <= pageCount && !wholePages.has(page.pageNumber)) {
+          regions.set(page.pageNumber, page.mixedRasterRegion);
+        }
+      }
+      selectedPages.push(...regions.keys());
+      if (regions.size && !needed) reason = "mixed-raster-region";
+      needed ||= regions.size > 0;
+    }
+
     if (needed && !this.visionAllowed_(state, document.id)) {
       needed = false;
       reason = "playbook-disallows-vision";
@@ -981,6 +1060,7 @@ export class VisionExtractStage implements Stage {
     const ocrFailed = ocrFailedPages(state.artifactLedger, document.id);
     if (ocrFailed.size > 0) {
       selectedPages = selectedPages.filter((page) => !ocrFailed.has(page));
+      for (const page of ocrFailed) regions.delete(page);
       needed = needed && selectedPages.length > 0;
       console.warn(`[ocr] vision skips pages whose OCR failed document=${document.id} pages=${[...ocrFailed].join(",")}`);
     }
@@ -1041,6 +1121,7 @@ export class VisionExtractStage implements Stage {
       selectedPages,
       reason,
       hints,
+      ...(needed && regions.size ? { regions } : {}),
       ...(ladder ? { ladder } : {}),
       routing: routing
         ? {
@@ -2610,6 +2691,7 @@ export class VisionExtractStage implements Stage {
         return {
           pageNumber: output.pageNumber,
           markdown: output.text,
+          ...(output.mixedRasterRegion ? { append: true } : {}),
           source: {
             adapter: "vision",
             model: output.model,
@@ -2636,7 +2718,7 @@ export class VisionExtractStage implements Stage {
       pageCount: reconciled.changedPages.length,
     };
     for (const output of outputs) {
-      if (!output.text.trim()) continue;
+      if (output.mixedRasterRegion || !output.text.trim()) continue;
       const imageId = `vision-${output.pageNumber}`;
       if (reconciled.extractionContract.images.some((image) => image.id === imageId)) continue;
       reconciled.extractionContract.images.push({

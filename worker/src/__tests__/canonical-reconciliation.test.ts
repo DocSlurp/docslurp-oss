@@ -26,6 +26,23 @@ function baseline() {
 }
 
 describe("Canonical Reconciliation Module", () => {
+  it("appends a scoped read while retaining native block IDs and prose", () => {
+    const existing = baseline();
+    const result = reconcileCanonicalArtifacts({
+      ...existing,
+      replacements: [{ pageNumber: 2, markdown: "Printed crop data: 17", append: true, source: {
+        adapter: "vision", model: "synthetic", confidence: 0.9,
+        confidenceBasis: "page-triage", reason: "mixed-raster-region",
+      } }],
+    });
+    expect(result.markdown.match(/keep this/g)).toHaveLength(1);
+    expect(result.markdown.split("\f")[1]).toContain("Printed crop data: 17");
+    expect(result.decisions[0]?.replacedBlockIds).toEqual([]);
+    for (const block of existing.canonicalDocument.blocks) {
+      expect(result.canonicalDocument.blocks.find((entry) => entry.id === block.id)?.text).toBe(block.text);
+    }
+  });
+
   it("preserves explicit visual relationships through canonical and contract rebuilding", () => {
     const markdown = [
       "## Chart", "", "Horizontal axis: elapsed time (s); ticks: 0, 5, 10.",
