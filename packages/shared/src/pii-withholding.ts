@@ -398,7 +398,21 @@ export function pageOffsets(text: string, pageCount: number | null | undefined):
   return ranges.length === pageCount ? ranges : null;
 }
 
-/** Pages a match covers (both pages of a match that spans a break), or null when attribution is unknown. */
+function firstRangeWhere(
+  ranges: readonly { start: number; end: number }[],
+  predicate: (range: { start: number; end: number }) => boolean,
+): number {
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (predicate(ranges[middle]!)) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
+/** Pages a match covers in the sorted `pageOffsets` ranges, or null when attribution is unknown. */
 export function pagesOfMatch(
   offsets: Array<{ start: number; end: number }> | null,
   charOffset: number,
@@ -407,10 +421,9 @@ export function pagesOfMatch(
   if (!offsets || !Number.isSafeInteger(charOffset) || charOffset < 0) return null;
   const last = charOffset + Math.max(1, length) - 1;
   const pages: number[] = [];
-  offsets.forEach((range, index) => {
-    // A page owns [start, end]; its trailing `\f` (at `end`) counts with it.
-    if (charOffset <= range.end && last >= range.start) pages.push(index + 1);
-  });
+  // A page owns [start, end]; its trailing `\f` at `end` counts with it.
+  const first = firstRangeWhere(offsets, (range) => range.end >= charOffset);
+  for (let index = first; index < offsets.length && offsets[index]!.start <= last; index++) pages.push(index + 1);
   return pages.length > 0 ? pages : null;
 }
 
@@ -459,20 +472,11 @@ export function withholdTextSections(
   const sections = markdownSections(text);
   // Mark just the ends of each overlapping interval, then render in one pass.
   const changes = new Int32Array(sections.length + 1);
-  const firstAfter = (offset: number, boundary: "start" | "end"): number => {
-    let low = 0;
-    let high = sections.length;
-    while (low < high) {
-      const middle = low + Math.floor((high - low) / 2);
-      if (sections[middle]![boundary] <= offset) low = middle + 1;
-      else high = middle;
-    }
-    return low;
-  };
   for (const match of matches) {
     const last = match.charOffset + Math.max(1, match.length) - 1;
-    const start = firstAfter(match.charOffset, "end");
-    const end = firstAfter(last, "start");
+    if (Number.isNaN(last)) continue;
+    const start = firstRangeWhere(sections, (range) => range.end > match.charOffset);
+    const end = firstRangeWhere(sections, (range) => range.start > last);
     if (start >= end) continue;
     changes[start]!++;
     changes[end]!--;

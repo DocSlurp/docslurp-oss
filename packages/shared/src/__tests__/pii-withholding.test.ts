@@ -100,6 +100,17 @@ describe("page attribution", () => {
     expect(pagesOfMatch(pageOffsets("a\fb", 5), 0, 1)).toBeNull();
     expect(pageOffsets("a\fb\f\f", 2)).toEqual([{ start: 0, end: 1 }, { start: 2, end: 3 }]);
   });
+
+  it("preserves page-break ownership and attributes matches across many pages", () => {
+    const offsets = pageOffsets("a\f\fb", 3);
+    expect(pagesOfMatch(offsets, 1, 2)).toEqual([1, 2]);
+    expect(pagesOfMatch(offsets, 2, 2)).toEqual([2, 3]);
+    expect(pagesOfMatch(offsets, 2, NaN)).toBeNull();
+    const count = 12_000;
+    const many = pageOffsets(Array.from({ length: count }, (_, index) => `Page ${index + 1}`).join("\f"), count)!;
+    expect(many.map((range) => pagesOfMatch(many, range.start, 1)?.[0]))
+      .toEqual(Array.from({ length: count }, (_, index) => index + 1));
+  });
   it("replaces withheld pages with a placeholder and leaves the rest", () => {
     const out = withholdTextPages(text, new Set([2]));
     expect(out.split("\f")).toEqual(["page one", piiWithheldPageText(2), "page three"]);
@@ -143,7 +154,7 @@ describe("sections (unpaged)", () => {
       ? [{ charOffset: section.start, length: sections[index + 1]!.end - section.start },
         { charOffset: section.start + 1, length: 1 }]
       : []).reverse();
-    const result = withholdTextSections(text, matches);
+    const result = withholdTextSections(text, [...matches, { charOffset: 0, length: NaN }]);
     expect(result.withheldSectionCount).toBe(2_048);
     expect(result.text).toBe(rows.map((row, i) => i % 4 === 1 || i % 4 === 2
       ? `${PII_WITHHELD_SECTION_TEXT} \n\n` : row).join(""));
