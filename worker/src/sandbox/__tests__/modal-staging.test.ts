@@ -1977,6 +1977,10 @@ describe("modal provider session lifecycle", () => {
     });
     const opened = await session();
     await expect(opened.run!(command)).rejects.toThrow("container crashed");
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(
+      /status=command-failed activity=a lane=\d+ binary=true exit_code=unknown timed_out=false cpu_request=1 cpu_limit=1 memory_request_mib=512 memory_limit_mib=512 reason=exec-error/,
+    ));
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("container crashed"));
   });
 
   it("returns the command's provider cost as a usage event, and attaches it to failures", async () => {

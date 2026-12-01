@@ -1721,6 +1721,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               commandRan = true;
               outcome = await runRemote(command, control, signal);
             } catch (error) {
+              if (!(error instanceof SandboxOutputError)) logResourceFailure(command.binary, null, false);
               pendingDiscards.push(snapshot);
               throw error;
             }
@@ -1787,7 +1788,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         function logResourceFailure(binary: string, exitCode: number | null, timedOut: boolean): void {
           const basename = path.basename(binary);
           const tool = /^[a-zA-Z0-9_.+-]{1,64}$/.test(basename) ? basename : "unknown";
-          console.log(`[parser-sandbox] provider=modal status=command-failed activity=${context.activityId} lane=${lane.id} binary=${tool} exit_code=${exitCode ?? "unknown"} timed_out=${timedOut} ${resourceLog}`);
+          const reason = timedOut ? "timeout" : exitCode === null ? "exec-error" : "signal-exit";
+          console.log(`[parser-sandbox] provider=modal status=command-failed activity=${context.activityId} lane=${lane.id} binary=${tool} exit_code=${exitCode ?? "unknown"} timed_out=${timedOut} ${resourceLog} reason=${reason}`);
         }
 
         return lane;
