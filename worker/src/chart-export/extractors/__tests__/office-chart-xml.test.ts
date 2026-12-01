@@ -86,6 +86,19 @@ describe("office-chart-xml", () => {
     expect(v!.confidence).toBeLessThan(0.98);
   });
 
+  it.each([
+    { name: "cached string", ref: "<c:strRef><c:f>Sheet1!$A$2</c:f><c:strCache><c:pt idx=\"0\"><c:v>Cached</c:v></c:pt></c:strCache></c:strRef>", label: "Cached" },
+    { name: "cached numeric", ref: "<c:numRef><c:f>Sheet1!$A$2</c:f><c:numCache><c:pt idx=\"0\"><c:v>42</c:v></c:pt></c:numCache></c:numRef>", label: "42" },
+    { name: "uncached numeric", ref: "<c:numRef><c:f>Sheet1!$A$2</c:f></c:numRef>", label: "27" },
+    { name: "unresolvable", ref: "<c:numRef><c:f>Missing!$A$2</c:f></c:numRef>", label: "1" },
+  ])("preserves $name category behavior with cached series values", ({ ref, label }) => {
+    const plot = barPlot([{ name: "Units", cats: ["Placeholder"], vals: [18] }])
+      .replace(/<c:cat>.*?<\/c:cat>/, `<c:cat>${ref}</c:cat>`);
+    const bytes = xlsx("Sheet1", [["Period"], [27]], chartXml({ plots: [plot] }));
+    const [v] = office(bytes);
+    expect(spec(v!).series[0]!.points).toEqual([{ x: label, y: 18 }]);
+  });
+
   it("drops a series whose cache is missing and cannot be resolved, lowering confidence", () => {
     const xml = chartXml({ plots: [barPlot([{ name: "Known", cats: Q, vals: [1, 2, 3, 4] }, { name: "Lost", cats: Q, vals: [], noCache: true, valRef: "Elsewhere!$C$2:$C$5" }])] });
     const [v] = office(docx([xml]));
