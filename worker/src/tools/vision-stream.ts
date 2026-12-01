@@ -455,7 +455,7 @@ async function consumeStream(response: Response, abort: () => void): Promise<Vis
   return attempt;
 }
 
-async function consumeJson(response: Response): Promise<VisionAttempt> {
+async function consumeJson(response: Response, guardTranscription = false): Promise<VisionAttempt> {
   const attempt = blankAttempt(false);
   // A body that is not JSON fails with a fixed message: the parser's own message quotes the start of the body.
   const body = await response.text();
@@ -472,7 +472,16 @@ async function consumeJson(response: Response): Promise<VisionAttempt> {
   attempt.usage = payload.usage && typeof payload.usage === "object" ? payload.usage : null;
   const choice = payload.choices?.[0];
   attempt.hadChoices = Boolean(choice);
-  attempt.text = chatText(choice?.message?.content).trim();
+  const text = chatText(choice?.message?.content);
+  // Read windows of the parsed string directly, including the last fragment before trimming.
+  if (guardTranscription) {
+    for (let end = CHECK_EVERY_CHARS; end < text.length && !attempt.degenerate; end += CHECK_EVERY_CHARS) {
+      const signal = detectDegeneration(text.slice(Math.max(0, end - TAIL_CHARS), end));
+      if (signal) attempt.degenerate = { ...signal, atChars: end };
+    }
+    attempt.degenerate ??= detectDegeneration(text);
+  }
+  attempt.text = text.trim();
   attempt.finishReason = choice?.finish_reason ? readRemoteLabel(choice.finish_reason) ?? "other" : null;
   attempt.error = (choice?.error && typeof choice.error === "object" ? choice.error : null)
     ?? (payload.error && typeof payload.error === "object" ? payload.error : null);
@@ -606,7 +615,10 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
     }
     const isSse = streaming && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     try {
-      attempt = isSse ? await consumeStream(response, () => controller.abort(new Error("degenerate vision output"))) : await consumeJson(response);
+      // Single-attempt chart extraction can return valid long runs of identical values.
+      attempt = isSse
+        ? await consumeStream(response, () => controller.abort(new Error("degenerate vision output")))
+        : await consumeJson(response, !args.singleAttempt);
     } catch (error) {
       args.gate?.failed();
       // The provider accepted the request: it may bill the input even though no usage came back.
