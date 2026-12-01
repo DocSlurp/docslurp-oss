@@ -1,10 +1,15 @@
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import postgres from "postgres";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { chargeComparison, observeDuplicateBilling } from "../db/duplicate-billing-observation.js";
+import { BILLABLE_UNIT_METRICS, unitChargeMetadata } from "@docslurp/shared";
+import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 
-import { persistRunUsageEvents, persistScopedUsageEvents } from "../db/usage-event-store.js";
+import { persistRunUsageEvents, persistScopedUsageEvents, runUsageEventStatements } from "../db/usage-event-store.js";
 import type { RunUsageState } from "../db/usage-event-store.js";
+import { workerUsageId } from "../lib/usage-id.js";
+import type { UsageEvent } from "../models.js";
 import { applyRemainingMigrations, createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
@@ -13,6 +18,8 @@ import { serveOnRandomPort } from "../test/migrated-postgres.js";
  * and API key at write time, and the migration backfills older rows with the
  * previous read-time rule, so spend survives run and project deletion.
  */
+vi.mock("@docslurp/shared/observability", { spy: true });
+
 const TENANT_MIGRATION = "usage_event_tenant_columns";
 
 async function seedTenants(db: PGlite, legacy = false) {
@@ -150,6 +157,95 @@ describe("worker usage writers", () => {
     const rows = await sql<{ credits: string }[]>`
       select credits::text from credit_debits_pending where org_id = 'org-2'`;
     expect(rows.map((row) => Number(row.credits))).toEqual([2]);
+  });
+
+  it("observes only contradictory same-org run charges and keeps spend idempotent", async () => {
+    const telemetry = vi.mocked(recordPipelineTelemetry);
+    telemetry.mockClear();
+    const state: RunUsageState = {
+      usageLedger: { speedBoost: false },
+      run: { id: "run-a", userId: "u1", orgId: "org-1", projectId: "ws-a", stats: {} },
+    };
+    const charge: UsageEvent = {
+      id: workerUsageId("run-a", "doc", "node", 1, 1),
+      provider: "docslurp", model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      amount: 1, unit: "call", costCents: 2,
+      metadata: unitChargeMetadata({ documentId: "doc", nodeId: "node", groupAttempt: 1, attempt: 1 }),
+    };
+    async function persist(events: UsageEvent[], run = state.run) {
+      const { write, rows } = await sql.begin(async (tx) => {
+        const write = runUsageEventStatements({ client: tx as unknown as typeof sql, state: { ...state, run }, usageEvents: events });
+        return { write, rows: await Promise.all(write.statements) };
+      });
+      await write.observe(sql, rows);
+      return write.cost(rows);
+    }
+
+    const [before] = await sql`select spent_cents from project_runs where id = 'run-a'`;
+    // The second occurrence in a single INSERT is skipped even though its ID was returned.
+    const otherPosition = { ...charge, metadata: { ...charge.metadata, groupAttempt: 2 } };
+    expect(await persist([charge, otherPosition])).toBe(2);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 1, { reason: "duplicate_billing" }]]);
+    telemetry.mockClear();
+
+    expect(await persist([{ ...charge, provider: "alternate", model: "other", inputTokens: 29, outputTokens: 8, costCents: 9 }])).toBe(0);
+    expect(await persist([{ ...otherPosition, metadata: { ...otherPosition.metadata, documentId: "different" } }], {
+      ...state.run, orgId: "org-2", projectId: "ws-c",
+    })).toBe(0);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }]]);
+    telemetry.mockClear();
+    // Receipt metadata from before a dimension was captured cannot establish a mismatch.
+    await sql`update usage_events set metadata = metadata - 'groupAttempt' where id = ${charge.id!}`;
+    expect(await persist([otherPosition])).toBe(0);
+    expect(telemetry).not.toHaveBeenCalled();
+
+    expect(await persist([{ ...charge, unit: "contradictory" }, { ...charge, metadata: { ...charge.metadata, nodeId: "other" } }])).toBe(0);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 2, { reason: "duplicate_billing" }]]);
+    telemetry.mockClear();
+    const backfill = chargeComparison(charge.id!, {
+      ...charge, metadata: { ...charge.metadata, runId: "run-a", summaryTreeJobId: "backfill-job" },
+    }, null);
+    if (!backfill) throw new Error("Expected backfill comparison");
+    await observeDuplicateBilling(sql, { orgId: "org-1", projectId: "ws-a" }, [backfill]);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 1, { reason: "duplicate_billing" }]]);
+    const [after] = await sql`select spent_cents from project_runs where id = 'run-a'`;
+    expect(Number(after?.spent_cents) - Number(before?.spent_cents)).toBe(2);
+    const debits = await sql`select credits from credit_debits_pending where run_id = 'run-a'`;
+    expect(debits.map(({ credits }) => Number(credits))).toEqual([2]);
+  });
+
+  it("reports comparison errors and dropped comparisons without exporting receipt data", async () => {
+    const telemetry = vi.mocked(recordPipelineTelemetry);
+    telemetry.mockClear();
+    const charge = chargeComparison(workerUsageId("run", "doc", "node", 1, 1), {
+      provider: "docslurp", model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      unit: "call", amount: 1, costCents: 2,
+      metadata: unitChargeMetadata({ documentId: "doc", summaryTreeJobId: "job" }),
+    }, null);
+    if (!charge) throw new Error("Expected a synthetic billable receipt");
+
+    const failed = { begin: vi.fn(async () => { throw new Error("withheld database exception"); }) } as unknown as typeof sql;
+    const scope = { orgId: "org-1", projectId: "ws-a" };
+    await observeDuplicateBilling(failed, scope, [charge]);
+    expect(failed.begin).toHaveBeenCalledTimes(1);
+    await observeDuplicateBilling(failed, scope, Array.from({ length: 1_001 }, () => charge));
+    expect(failed.begin).toHaveBeenCalledTimes(1);
+    let resolveRead!: (rows: { count: number; matched: number }[]) => void;
+    const startedRead = new Promise<{ count: number; matched: number }[]>((resolve) => { resolveRead = resolve; });
+    const blocked = { begin: vi.fn(() => startedRead) } as unknown as typeof sql;
+    vi.useFakeTimers();
+    const active = observeDuplicateBilling(blocked, scope, [charge]);
+    try {
+      await vi.advanceTimersByTimeAsync(3_000);
+      await observeDuplicateBilling(blocked, scope, [charge]);
+      expect(blocked.begin).toHaveBeenCalledTimes(1);
+    } finally {
+      resolveRead([{ count: 0, matched: 1 }]);
+      await active;
+      vi.useRealTimers();
+    }
+    expect(telemetry.mock.calls).toEqual(Array.from({ length: 4 },
+      () => ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }]));
   });
 
   it("leaves no usage receipts when the associated debit fails", async () => {

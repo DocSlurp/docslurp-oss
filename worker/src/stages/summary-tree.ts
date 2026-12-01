@@ -296,7 +296,11 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       costCents: credits,
       inputTokens: 0,
       outputTokens: 0,
-      metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, groupAttempt: detail.groupAttempt, attempt: detail.attempt }),
+      metadata: unitChargeMetadata({
+        ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level,
+        groupAttempt: detail.groupAttempt, attempt: detail.attempt,
+        ...(args.backfillJobId ? { summaryTreeNodeIdentity: workerUsageId("summary-backfill-node", scope.orgId, nodeHash) } : {}),
+      }),
     } : undefined;
     args.usage.record({
       ...labels,
