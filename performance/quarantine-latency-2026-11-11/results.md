@@ -140,3 +140,14 @@ Why it is not implemented here:
 2. **Extraction already publishes servable bytes.** Extraction stores page images, figures and Markdown artifacts that server routes can serve. Gating every read path on a clean verdict, and deleting a refused document's outputs, is a wider security change than Q1/Q2.
 3. **Overlap with the fast first-search plan.** That plan (Task 11/12) inserts `planFirstPass` after `format-detect` and only takes "non-failed PDFs after quarantine". Reordering quarantine would change its preconditions.
 4. **Little is left to win.** With Q1 the scan is about 1–2 s and its inspection shares the VM, so Q3 would save at most about 2 s of a 34 s run.
+
+## Warm reuse and background snapshot builds (2026-11-30, implemented, not yet measured)
+
+Measured above: a warm Q1 document costs 1.82–1.86 s, of which about 0.3 s is the scan; the rest is the restore, the egress check and the session's open and close. The council's per-document VM rule (M1, Q2 removed) is superseded by the owner's 2026-11-17 decision that compute touching customer bytes is shared across jobs, runs and organizations.
+
+- `DOCSLURP_QUARANTINE_SCANNER_REUSE` (default on) keeps one scanner session per signature set per worker. Its restored VMs scan documents of any run or organization until a scan error, 200 scans, the idle window or the lifetime bound replaces them. Expected per-document cost on a warm VM: the scan plus staging, about 0.3–0.5 s instead of about 1.9 s (estimate).
+- A signature update no longer makes a document wait for the build (about 34 s) while the previous set is within the age limit: the build runs in the background.
+- Workers share built snapshots through a named Modal Queue keyed by image, size, regions and signature set, so a fleet builds once per signature set instead of once per worker process. Every restore checks egress and the daemon's signature version.
+
+Not run: the Modal live test (`worker/src/sandbox/__tests__/scanner-modal.live.test.ts`), so these numbers are estimates until measured (TODO.md).
+
