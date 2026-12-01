@@ -129,6 +129,8 @@ describe("installed pricing provider", () => {
     () => ({ creditsPerMinute: Number.NaN, minimumBillableSeconds: 1 }),
     () => ({ creditsPerMinute: -1, minimumBillableSeconds: 1 }),
     () => ({ creditsPerMinute: 1, minimumBillableSeconds: 0 }),
+    () => ({ creditsPerMinute: 1e-13, minimumBillableSeconds: 1 }),
+    () => ({ creditsPerMinute: 1e12, minimumBillableSeconds: 1 }),
     () => { throw new Error("No price available"); },
   ])("omits missing or invalid transcription prices", (getPrice) => {
     const provider = installTestPricing({ chatTranscriptionPrice: getPrice });
@@ -141,11 +143,22 @@ describe("installed pricing provider", () => {
   });
 
   it("preserves valid public pricing from legacy providers", () => {
-    installTestPricing({ publicPrices: () => ({
+    const provider = installTestPricing({ publicPrices: () => ({
       chatVoice: { creditsPerMinute: 2, minimumBillableSeconds: 1, privateField: "omit" },
     }) });
     expect(billingPrices().chatVoice).toEqual({ creditsPerMinute: 2, minimumBillableSeconds: 1 });
-    expect(chatTranscriptionUnitPrice(OPEN_PRICING)).toEqual({ billing: "inactive" });
+    expect(chatTranscriptionUnitPrice(provider)).toEqual({
+      billing: "active", rate: { creditsPerMinute: 2, minimumBillableSeconds: 1 },
+    });
+  });
+
+  it("does not use the open default for transcription when billing is enforced", () => {
+    vi.stubEnv("DOCSLURP_BILL_TEST", "true");
+    try {
+      expect(chatTranscriptionUnitPrice(OPEN_PRICING)).toEqual({ billing: "unpriced" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("prices every delegate through the provider", () => {
