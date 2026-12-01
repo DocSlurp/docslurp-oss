@@ -92,6 +92,7 @@ describe("raster table reconstruction from seeded bounds", () => {
     '<table><tr><td rowspan="2">A</td></tr></table>',
     '<table><tr><td rowspan="0">A</td></tr></table>',
     '<table><tr><td colspan="101">A</td></tr></table>',
+    '<table><tbody><tr><td rowspan="2">A</td></tr></tbody><tbody><tr></tr></tbody></table>',
     '<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>',
     "x".repeat(256 * 1024 + 1),
   ])("refuses output without one complete rectangular table (%#)", async (text) => {

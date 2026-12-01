@@ -48,7 +48,7 @@ export const VISION_TABLE_MAX_NESTING = 16;
 export const VISION_TABLE_MAX_EXTRA = 4096;
 
 /** Why a region is kept as its own source (escaped) instead of rebuilt. */
-export const VISION_TABLE_RAW_REASONS = ["cell-text", "extra-text", "rows", "cells", "extra-count", "nesting", "region-size", "span"] as const;
+export const VISION_TABLE_RAW_REASONS = ["cell-text", "extra-text", "rows", "cells", "extra-count", "nesting", "region-size", "span", "row-group"] as const;
 export type VisionTableRawReason = (typeof VISION_TABLE_RAW_REASONS)[number];
 
 export interface VisionTableCell { h: boolean; rs: number; cs: number; t: string }
@@ -291,6 +291,7 @@ function pushExtra(extra: string[], node: Tree.Node): void {
 /** Rows of one parsed table, in source order; text outside cells goes to `extra`. Throws RegionLimit past a cap. */
 function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): VisionTableRow[] {
   const rows: VisionTableRow[] = [];
+  const groups = strictRegion ? new Set<string>() : null;
   let cells = 0;
   const visitRow = (tr: Tree.Element, head: boolean) => {
     const row: VisionTableRow = { head, cells: [] };
@@ -309,6 +310,12 @@ function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): 
   for (const child of table.childNodes) {
     if (!isElement(child) || child.tagName === "caption") { pushExtra(extra, child); continue; }
     if (child.tagName === "thead" || child.tagName === "tbody" || child.tagName === "tfoot") {
+      // The row representation can express one header and one body. Keep their rowspan boundaries intact.
+      if (groups) {
+        if (groups.has(child.tagName) || child.tagName === "tfoot" ||
+            (child.tagName === "thead" && groups.has("tbody"))) throw new RegionLimit("row-group");
+        groups.add(child.tagName);
+      }
       for (const tr of child.childNodes) {
         if (isElement(tr) && tr.tagName === "tr") visitRow(tr, child.tagName === "thead");
         else pushExtra(extra, tr);
