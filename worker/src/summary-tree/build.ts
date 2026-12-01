@@ -436,7 +436,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (standing === "stale") throw new StaleExecutionError();
   };
   const writeSummaryTreeState = async (_sql: Client, write: SummaryTreeStateWrite): Promise<void> => {
-    await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner,
+    stopReason();
+    await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner, execution,
       refuseLiveOwner: !holding && input.takeOverLiveBuild === false, buildStaleMs: input.buildStaleMs,
       ...(holding ? { expectOwner: owner } : {}) });
     holding = write.status === "building";
@@ -491,7 +492,6 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   const skip = async (detail: NonNullable<SummaryTreeBuildStats["summaryTreeSkipDetail"]>, skipReason: SummaryTreeSkipReason): Promise<SummaryTreeBuildResult> => {
     stats.summaryTreeSkipDetail = detail;
     try {
-      await assertLiveExecution();
       // A document that had a tree and no longer qualifies keeps none of it.
       if (prior && prior.status !== "skipped") await wipeEarlierTree();
       await writeSummaryTreeState(deps.sql, { scope, documentId, runId, status: "skipped", skipReason });
@@ -1087,7 +1087,6 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   async function endWithoutCalls(status: "blocked" | "partial", reason: string, leafCount?: number): Promise<SummaryTreeBuildResult> {
     try {
       if (status === "partial" || !prior) {
-        await assertLiveExecution();
         await writeSummaryTreeState(deps.sql, {
           scope, documentId, runId, status: status === "partial" ? "partial" : "pending", error: reason, leafCount,
           configHash: prior?.configHash ?? null, space: priorSpace,

@@ -567,6 +567,24 @@ describe("controls", () => {
     expect(await stateOf("d1")).toEqual(saved);
   });
 
+  it.each([false, true])("keeps the ready tree when generation changes before a build claim (wipe=%s)", async (wipe) => {
+    const h = harness();
+    const runId = await seedDocument("d1", W);
+    await sql`update project_runs set execution_generation = 'first' where id = ${runId}`;
+    h.putArtifact("d1", W, book());
+    expect(await h.build("d1", W)).toMatchObject({ status: "ready" });
+    const saved = await stateOf("d1");
+    await expect(h.build("d1", W, {
+      hashContext: wipe ? { ...HASH_CONTEXT, modelId: "synthetic/replacement" } : HASH_CONTEXT,
+      input: { executionGeneration: "first" },
+      deps: { spendRefusal: async () => {
+        await sql`update project_runs set execution_generation = 'replacement' where id = ${runId}`;
+        return null;
+      } },
+    })).rejects.toThrow("ownership");
+    expect(await stateOf("d1")).toEqual(saved);
+  });
+
   it("asks the spend check again before every commit window: a balance that flips mid-build stops it there", async () => {
     const h = harness();
     let asked = 0;

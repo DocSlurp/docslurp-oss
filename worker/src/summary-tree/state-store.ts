@@ -9,6 +9,7 @@ import {
   type SummaryTreeSkipReason,
 } from "@docslurp/shared";
 import type { Sql } from "postgres";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 
 /*
  * Postgres side of one document's summary tree: the state row (`document_summary_trees`), the node registry
@@ -98,6 +99,7 @@ export interface SummaryTreeStateWrite {
    * over cannot write its outcome over the newer build's state.
    */
   expectOwner?: string;
+  execution?: { runId: string; generation: string | null };
   /** Refuse a fresh different builder at the atomic claim, not only the earlier scan. */
   refuseLiveOwner?: boolean;
   buildStaleMs?: number;
@@ -200,6 +202,11 @@ export async function writeSummaryTreeState(sql: Client, write: SummaryTreeState
       from documents d
       where d.id = ${write.documentId} and d.org_id = ${write.scope.orgId} and d.project_id = ${write.scope.projectId}
         and d.purged_at is null and d.superseded_at is null and d.archived_at is null
+        ${write.execution ? sql`and exists (
+          select 1 from project_runs r where r.id = ${write.execution.runId} and r.org_id = d.org_id and r.project_id = d.project_id
+            and r.execution_generation is not distinct from ${write.execution.generation}
+            and r.status in ('queued', 'processing') and r.control_state is distinct from 'dead-letter'
+        )` : sql``}
       on conflict (document_id) do update set
         run_id = excluded.run_id, status = excluded.status, skip_reason = excluded.skip_reason,
         tree_key_version = excluded.tree_key_version, config_hash = excluded.config_hash,
@@ -215,6 +222,9 @@ export async function writeSummaryTreeState(sql: Client, write: SummaryTreeState
       returning document_id
     `;
     if (rows.length !== 1) {
+      if (write.execution && await summaryTreeBuildStanding(sql, write.scope, write.documentId, write.buildOwner ?? "", write.execution) === "stale") {
+        throw new StaleExecutionError();
+      }
       throw new SummaryTreeStateRefused(write.expectOwner
         ? "The document is not a live document of this project, was corrected, or another build took its tree over"
         : "The document is not a live document of this project, or was corrected");
