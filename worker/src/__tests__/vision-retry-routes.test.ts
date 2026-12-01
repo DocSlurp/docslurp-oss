@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { CHINA_PROVIDER_SLUGS, NON_CHINA_PROVIDER_SLUGS, providerRegion, visionConfigSchema } from "@docslurp/shared";
+import { CHINA_PROVIDER_SLUGS, NON_CHINA_PROVIDER_SLUGS, providerRegion, speedBoostMaxPrice, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { CommandRunner } from "../tools/runner.js";
@@ -208,7 +208,13 @@ describe("served model and provider from a streamed result", () => {
 it("routes opted-in vision through Nitro with bounded prices and actual route attribution", async () => {
   const { bodies, result } = await run(GLM, [sse([{ id: "g", model: GLM, provider: "Together", choices: [{ delta: { content: "# Page" }, finish_reason: "stop" }], usage: { prompt_tokens: 1000, completion_tokens: 20, cost: 0.01 } }])], { allowChinaProviders: false, speedBoost: true });
   expect(bodies[0]).toMatchObject({ model: GLM, provider: { sort: "price", quantizations: ["fp8", "fp16", "bf16", "fp32", "unknown"], preferred_max_latency: { p50: 1, p90: 2.5 } } });
-  expect(bodies[0]!.provider.max_price).toEqual({ prompt: 0.15, completion: 0.5 });
+  const visionCap = visionMaxPrice(GLM);
+  const speedBoostCap = speedBoostMaxPrice(GLM);
+  expect(bodies[0]!.provider.max_price).toEqual({
+    ...visionCap,
+    prompt: Math.min(visionCap.prompt, speedBoostCap.prompt),
+    completion: Math.min(visionCap.completion, speedBoostCap.completion),
+  });
   // Speed boost keeps the profile's evidenced US hosts (never the whole non-China list).
   expect(bodies[0]!.provider.only).toEqual(["wafer/us", "friendli", "inference-net/us"]);
   expect(result.route.model).toBe(`${GLM}:nitro`);
