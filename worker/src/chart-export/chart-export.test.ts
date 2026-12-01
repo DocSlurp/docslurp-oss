@@ -22,6 +22,8 @@ import { createPolicyEstimator } from "../routing/policy.js";
 import { createBaselineEstimator } from "../routing/routers/baseline.js";
 import { makePage, testCatalog, testPack } from "../routing/testing.js";
 import { CHART_EXPORT_LIMITS, chartExportActive, chartExportConfigOf, chartExportModelsActive, DETERMINISTIC_HIGH_CONFIDENCE, repairOutputTokenCap } from "./config.js";
+import { barPlot, chartXml, xlsx } from "./extractors/__tests__/fixtures.js";
+import { extractDeterministicVisuals } from "./extractors/index.js";
 import { CHART_EXPORT_USAGE_METRIC, exportVisual, parseSpecAnswer, type ExportVisualArgs } from "./generator.js";
 import { stripVisualGroups, visualBlock, visualBody, wrapVisualGroup } from "./markdown.js";
 import { DISTINCT_TEST_PRICING, installTestPricing, isAutomaticSelectionDenied, resetPricingProviderForTests, visionImageTokens, visionModelTokenPricing } from "@docslurp/shared";
@@ -82,6 +84,35 @@ function args(overrides: Partial<ExportVisualArgs> & { client?: ChartModelClient
 }
 
 describe("chart export ladder", () => {
+  it("exports uncached XLSX month labels and both series without model calls", async () => {
+    const months = ["Jan", "Feb", "Mar", "Apr"];
+    const series = [
+      { name: "East", vals: [3, 5, 7, 9], valRef: "'Monthly totals'!$B$2:$B$5" },
+      { name: "West", vals: [2, 4, 6, 8], valRef: "'Monthly totals'!$C$2:$C$5" },
+    ];
+    const plot = barPlot(series.map((s) => ({
+      ...s, cats: months, catRef: "'Monthly totals'!$A$2:$A$5", noCache: true,
+    }))).replaceAll("<c:cat><c:strRef>", "<c:cat><c:numRef>").replaceAll("</c:strRef></c:cat>", "</c:numRef></c:cat>");
+    const bytes = xlsx("Monthly totals", [
+      ["Month", "East", "West"],
+      ...months.map((month, i) => [month, series[0]!.vals[i]!, series[1]!.vals[i]!]),
+    ], chartXml({ plots: [plot] }));
+    const extracted = extractDeterministicVisuals({ kind: "office", bytes });
+    expect(extracted.refusals).toEqual([]);
+    const [deterministic] = extracted.visuals;
+    expect(deterministic?.source).toBe("office-chart-xml");
+
+    const client = fakeClient([]);
+    const a = args({ client, image: null, deterministic: deterministic! });
+    const { visual, calls } = await exportVisual(a);
+    expect(calls).toEqual([]);
+    expect(client.requests).toEqual([]);
+    expect(a.usage).toEqual([]);
+    expect(visual?.spec?.kind === "chart" && visual.spec.series.map((s) => s.points)).toEqual(
+      series.map((s) => months.map((x, i) => ({ x, y: s.vals[i] }))),
+    );
+  });
+
   it("uses a confident deterministic spec without calling a model", async () => {
     const client = fakeClient([]);
     const partial: DeterministicVisualPartial = { source: "office-chart-xml", confidence: 0.99, spec: BAR_SPEC as never, digest: null };
