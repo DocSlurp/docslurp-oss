@@ -2047,7 +2047,7 @@ export class VisionExtractStage implements Stage {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
         // request refused by the guard was never sent; requests before it are recorded if billed.
         const error = caught instanceof Object ? caught : toError(caught);
-        if (!findVisionGuardStop(error) && !isVisionModelRefusal(error)) {
+        if (!findVisionGuardStop(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error);
         } else {
           // Refused before this request was sent: record only what was billed before it, once (the route's own

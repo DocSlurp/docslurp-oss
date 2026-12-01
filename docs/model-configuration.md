@@ -210,6 +210,9 @@ DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
 after an eligible outage or an automatic admission refusal. This covers the main
 vision stage, document-map OCR, and deferred materialization. A configured project
 fallback takes precedence. Each attempted route must pass its admission checks.
+The flag defaults to off. Enable it on the worker and the API/app when relying on
+pool fallback so the cost preview includes the same route. A hard model-policy
+denial surfaces as an extraction error or a deferred page failure.
 
 ### Global default override and kill switch
 

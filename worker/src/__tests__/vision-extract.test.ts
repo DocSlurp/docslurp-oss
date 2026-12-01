@@ -32,11 +32,11 @@ import type { Config } from "../config.js";
 import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } from "../lib/vision-pricing.js";
 
 describe("shouldFailOpenVisionError", () => {
-  it("keeps page text when model policy refuses a request before dispatch", () => {
+  it("keeps page text after an automatic admission refusal and surfaces a hard policy denial", () => {
     const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
     const refusal = new AutomaticCallRefusedError("vision model", decision);
     expect(shouldFailOpenVisionError(new Error("wrapped", { cause: refusal }))).toBe(true);
-    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(true);
+    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(false);
   });
 
   it("uses provider vision charges including fractional cents and prices hosted router fallbacks", () => {
@@ -264,9 +264,13 @@ describe("buildSchemaAwareVisionPrompt", () => {
 
 
 describe("legacy vision page cost admission", () => {
-  it("skips inherited vision after admission refuses, without recording an attempt", async () => {
+  it.each(["inherited", "pinned"] as const)("handles a pre-dispatch refusal on %s vision without recording an attempt", async modelSource => {
     const document = { id: "refused-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf", pageCount: 1 } as Document;
-    const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const inherited = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const pipeline = modelSource === "inherited" ? inherited : normalizePipelineFeatures({
+      ladder: inherited.ladder,
+      vision: { modelUri: inherited.vision.modelUri },
+    });
     const state = WorkflowState.create({ id: "refused-run", orgId: "org-test", pipeline } as never, [document]);
     const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
     const rasters = { renderSelectedPages: async () => [
@@ -278,15 +282,27 @@ describe("legacy vision page cost admission", () => {
     const automaticCallValueUsd = vi.fn(() => Number.NaN);
     vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd });
+    const policy = modelSource === "pinned"
+      ? vi.spyOn(await import("@docslurp/shared"), "assertAutomaticModelCallAllowed").mockImplementation(() => {
+          throw new ModelCallRefusedError("vision model", "prohibited model");
+        })
+      : undefined;
     try {
-      const result = await stage["extractVisionPagesFromCache"](
+      const result = stage["extractVisionPagesFromCache"](
         state, document, pipeline.vision, [1], undefined, undefined, undefined, false, { skips },
       );
-      expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
-      expect(result).toEqual([]);
-      expect(skips.get(1)).toMatchObject({ outcome: "model-refused" });
+      if (modelSource === "pinned") {
+        await expect(result).rejects.toThrow(/vision extraction failed:.*prohibited model/);
+        expect(automaticCallValueUsd).not.toHaveBeenCalled();
+        expect(skips.size).toBe(0);
+      } else {
+        await expect(result).resolves.toEqual([]);
+        expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
+        expect(skips.get(1)).toMatchObject({ outcome: "model-refused" });
+      }
       expect(state.usageLedger.snapshot()).toEqual([]);
     } finally {
+      policy?.mockRestore();
       vi.unstubAllEnvs();
       installTestPricing(DISTINCT_TEST_PRICING);
       await rm(dir, { recursive: true, force: true });

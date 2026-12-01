@@ -333,15 +333,15 @@ export function visionOutageReason(error: unknown, signal?: AbortSignal): "routi
 }
 
 /**
- * A refusal of the run's vision route before anything was sent: an unadmitted or unpriced model, an unproven host
- * region, or a model endpoint this deployment refuses (`TenantModelEndpointRefusedError`, for example a local server
- * route while tenant local endpoints are off). The page keeps its own text; the document does not fail.
+ * A refusal the worker can handle by keeping a page's own text: an unadmitted or unpriced route, an unproven host
+ * region, or a refused tenant endpoint. A hard model-policy denial still fails the stage. Include policy denials only
+ * when recording the refusal without a send or assigning a failure reason to a deferred page.
  */
-export function isVisionModelRefusal(error: unknown): boolean {
+export function isVisionModelRefusal(error: unknown, { includePolicyDenials = false } = {}): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
     if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
-      || name === "AutomaticCallRefusedError" || name === "ModelCallRefusedError") return true;
+      || name === "AutomaticCallRefusedError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
   }
   return false;
 }

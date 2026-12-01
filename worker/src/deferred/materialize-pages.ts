@@ -536,7 +536,7 @@ export async function materializePageRange(
       });
 
     } catch (error) {
-      if (isVisionModelRefusal(error)) {
+      if (isVisionModelRefusal(error, { includePolicyDenials: true })) {
         failed.set(page, "model-refused");
         return;
       }
