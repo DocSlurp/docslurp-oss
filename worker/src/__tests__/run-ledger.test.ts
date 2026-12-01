@@ -338,4 +338,32 @@ describe("run progress ledger", () => {
     // Counts are kept on write, so no refresh walks the recorded pages (a rescan would walk ~200 million entries).
     expect(walked).toBe(0);
   });
+
+  it("matches the current entries when a retry lowers the reported page count", () => {
+    const documentStages = new Map([["doc-1", new Map([["extract", stage("doc-1", "extract", "processing")]])]]);
+    const state = progressState([document("doc-1", 12)], { documentStages, pageProgress: new PageProgressMap() });
+    const update = { documentId: "doc-1", stageName: "extract", pageNumber: 1, pageCount: 20, status: "processing" } as const;
+    recordPageProgress(state, update);
+    recordPageProgress(state, { ...update, pageCount: 12, status: "completed" });
+
+    const rescan = refreshRunProgressStats({ ...state, pageProgress: new Map(state.pageProgress) });
+    expect(rescan.currentStagePageProgress).toMatchObject({ totalPages: 12, completedPages: 1 });
+    expect(refreshRunProgressStats(state)).toEqual(rescan);
+  });
+
+  it("indexes seeded entries and drops the old maximum only when its last occurrence is removed", () => {
+    const first = { documentId: "doc-1", stageName: "extract", pageNumber: 1, pageCount: 20, status: "completed" } as const;
+    const map = new PageProgressMap([
+      ["first", first],
+      ["second", { ...first, pageNumber: 2, status: "failed" }],
+      ["third", { ...first, pageNumber: 3, pageCount: 12 }],
+    ]);
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 2, failed: 1, total: 20 });
+    map.delete("first");
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 1, failed: 1, total: 20 });
+    map.delete("second");
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 1, failed: 0, total: 12 });
+    map.clear();
+    expect(map.countsFor("doc-1", "extract")).toEqual({ completed: 0, failed: 0, total: 0 });
+  });
 });
