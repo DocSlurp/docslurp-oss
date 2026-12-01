@@ -537,31 +537,39 @@ function buildRemoteFs(sdk: ModalSdk, sandbox: import("modal").Sandbox): RemoteF
   };
 }
 
-/**
- * Provider cost of one command as a usage event. The SDK reports no cpu/memory consumption
- * for a sandbox, so usage is the requested cpu x wall seconds and requested memory GiB x wall
- * seconds (what Modal bills for, at max(request, usage)). It is priced at the pricing provider's sandbox
- * rates (`internalCost.sandboxCostCents`; 0 under the open default), not the worker host's, and the
- * cost rides as `providerCostCents` so the provider-cost loss alert sees it. It is provider cost only:
- * `costRollup: "included"` and `billable: false` keep it out of customer credits.
- *
- * `amount` is NOT provider cost: it is the local-compute rate-card estimate for the same CPU and memory seconds
- * (buildLocalComputeUsageEvent), several times lower than Modal's price. Provider cost is `metadata.providerCostCents`
- * only; the loss alert and spend attribution read that, and `amount` is summed only for billable page and minute metrics.
- */
-/**
- * Request and limit. A limit below the request is raised to it. Usage and cost estimates use the limit: the SDK reports
- * no consumption, and a sandbox bills at most max(request, usage) <= limit, so the estimate stays an upper bound.
- */
+/** Modal request and hard limit in SDK units. A limit below the request is raised to it. */
 export function modalResources(config: Pick<ModalConfig, "cpu" | "memoryMb" | "cpuLimit" | "memoryLimitMb">) {
-  const cpuLimit = Math.max(config.cpu, config.cpuLimit ?? config.cpu);
-  const memoryLimitMb = Math.max(config.memoryMb, config.memoryLimitMb ?? config.memoryMb);
-  return { cpu: config.cpu, cpuLimit, memoryMiB: config.memoryMb, memoryLimitMiB: memoryLimitMb, billedCpu: cpuLimit, billedMemoryMb: memoryLimitMb };
+  if (!Number.isFinite(config.cpu) || config.cpu < 0.125) {
+    throw new SandboxConfigError("DOCSLURP_MODAL_CPU must be at least 0.125 physical CPU cores");
+  }
+  if (!Number.isSafeInteger(config.memoryMb) || config.memoryMb < 128) {
+    throw new SandboxConfigError("DOCSLURP_MODAL_MEMORY_MB must be a whole number of at least 128 MiB");
+  }
+  if (config.cpuLimit !== undefined && (!Number.isFinite(config.cpuLimit) || config.cpuLimit <= 0)) {
+    throw new SandboxConfigError("DOCSLURP_MODAL_CPU_LIMIT must be a positive number");
+  }
+  if (config.memoryLimitMb !== undefined && (!Number.isSafeInteger(config.memoryLimitMb) || config.memoryLimitMb <= 0)) {
+    throw new SandboxConfigError("DOCSLURP_MODAL_MEMORY_LIMIT_MB must be a positive whole number of MiB");
+  }
+  return {
+    cpu: config.cpu,
+    cpuLimit: Math.max(config.cpu, config.cpuLimit ?? config.cpu),
+    memoryMiB: config.memoryMb,
+    memoryLimitMiB: Math.max(config.memoryMb, config.memoryLimitMb ?? config.memoryMb),
+  };
 }
 
+/**
+ * Estimate provider cost at the configured CPU and memory limits. Modal bills the higher of request or consumption,
+ * and the SDK does not report consumption. The limit gives an upper bound per resource for the metered time.
+ * The existing allocation fields describe the size used to compute that bound. The request fields describe reservation.
+ * The event records provider cost separately from customer credits via costRollup: "included" and billable: false.
+ */
 export function buildModalUsageEvent(config: ModalConfig, activityId: string, wallSeconds: number): UsageEvent {
-  const cpuSeconds = modalResources(config).billedCpu * wallSeconds;
-  const memoryGbSeconds = (modalResources(config).billedMemoryMb / 1024) * wallSeconds;
+  const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = modalResources(config);
+  const memoryGib = memoryLimitMiB / 1024;
+  const cpuSeconds = cpuLimit * wallSeconds;
+  const memoryGbSeconds = memoryGib * wallSeconds;
   const base = resolveWorkerDeploymentProfile();
   const event = buildLocalComputeUsageEvent({
     metric: "sandbox_compute",
@@ -572,14 +580,13 @@ export function buildModalUsageEvent(config: ModalConfig, activityId: string, wa
       workerClass: "modal-sandbox",
       region: "modal",
       image: config.image,
-      allocatedVcpu: modalResources(config).billedCpu,
-      allocatedMemoryGb: modalResources(config).billedMemoryMb / 1024,
+      allocatedVcpu: cpuLimit,
+      allocatedMemoryGb: memoryGib,
     },
     costRollup: "included",
     metadata: { activityId, sandboxProvider: "modal", billable: false },
   });
-  const memoryGib = modalResources(config).billedMemoryMb / 1024;
-  const providerCostCents = pricing().internalCost.sandboxCostCents({ provider: "modal", cores: modalResources(config).billedCpu, memoryGib, seconds: wallSeconds });
+  const providerCostCents = pricing().internalCost.sandboxCostCents({ provider: "modal", cores: cpuLimit, memoryGib, seconds: wallSeconds });
   return {
     ...event,
     provider: "modal",
@@ -591,7 +598,11 @@ export function buildModalUsageEvent(config: ModalConfig, activityId: string, wa
       costSource: "estimate",
       rateSource: "modal-sandbox",
       rateObservedAt: pricing().internalCost.sandboxRatesObservedAt("modal"),
-      physicalCores: modalResources(config).billedCpu,
+      physicalCores: cpuLimit,
+      cpuRequest: cpu,
+      cpuLimit,
+      memoryRequestMiB: memoryMiB,
+      memoryLimitMiB,
       memoryGib,
       wallSeconds,
     },
@@ -652,8 +663,7 @@ export async function buildScannerSnapshot(
       command: [...PARSER_VM_IDLE_COMMAND],
       includeOidcIdentityToken: false,
       env: {}, secrets: [], volumes: {}, cloudBucketMounts: {},
-      cpu: modalResources(config).cpu, cpuLimit: modalResources(config).cpuLimit,
-      memoryMiB: modalResources(config).memoryMiB, memoryLimitMiB: modalResources(config).memoryLimitMiB,
+      ...modalResources(config),
       // Restored VMs keep this lifetime bound (measured on Modal: it runs from the restore), like every parser VM.
       timeoutMs: config.sessionTimeoutSeconds * 1000,
       blockNetwork: true,
@@ -864,8 +874,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     } finally {
       fresh.close();
     }
+    const { cpuLimit, memoryLimitMiB } = modalResources(entry.config);
     const wallSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
-    console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(modalResources(entry.config).billedCpu * wallSeconds).toFixed(3)} memory_gb_seconds=${((modalResources(entry.config).billedMemoryMb / 1024) * wallSeconds).toFixed(3)}`);
+    console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)}`);
     if (stopped) { vmBudget.release(); return; }
     // Unconfirmed: Modal's own lifetime limit stops it; its capacity stays taken until then (as an unconfirmed terminate).
     const lifetimeMs = entry.config.sessionTimeoutSeconds * 1000;
@@ -886,6 +897,14 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         throw new SandboxConfigError("production parser VM images must be pinned by sha256 digest");
       }
       if (config.imageId && !/^im-[A-Za-z0-9]+$/.test(config.imageId)) throw new SandboxConfigError("invalid DOCSLURP_MODAL_IMAGE_ID");
+      const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = modalResources(config);
+      if (config.cpuLimit !== undefined && config.cpuLimit < cpu) {
+        console.warn("[parser-sandbox] provider=modal DOCSLURP_MODAL_CPU_LIMIT is below DOCSLURP_MODAL_CPU; using the request as the limit");
+      }
+      if (config.memoryLimitMb !== undefined && config.memoryLimitMb < memoryMiB) {
+        console.warn("[parser-sandbox] provider=modal DOCSLURP_MODAL_MEMORY_LIMIT_MB is below DOCSLURP_MODAL_MEMORY_MB; using the request as the limit");
+      }
+      console.log(`[parser-sandbox] provider=modal status=resource-config cpu_request=${cpu} cpu_limit=${cpuLimit} memory_request_mib=${memoryMiB} memory_limit_mib=${memoryLimitMiB}`);
       return { ...config, image, vmsPerActivity: modalVmsPerActivity(env), vmsPerWorker: modalVmsPerWorker(env), vmIdleSeconds: modalVmIdleSeconds(env), vmParkSeconds: modalVmParkSeconds(env), scannerRegions: modalScannerRegions(env) };
     },
     async probe(config) {
@@ -942,6 +961,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       await Promise.all(parked.splice(0).map((entry) => { clearTimeout(entry.timer); return terminateParked(entry, "drain", vmBudget); }));
     },
     async openSession(config, context) {
+      const resources = modalResources(config);
+      const { cpuLimit, memoryLimitMiB } = resources;
       const scanner = context.scanner;
       if (scanner) {
         if (!/^[0-9a-f]{64}$/.test(scanner.signatureSetHash) || !Number.isSafeInteger(scanner.expectedVersion) || scanner.expectedVersion <= 0) {
@@ -977,7 +998,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         const wallSeconds = lane.accountedAt === undefined ? 0 : Math.max(0, now - lane.accountedAt) / 1000;
         if (lane.accountedAt !== undefined) lane.accountedAt = now;
         console.log(
-          `[sandbox-usage] provider=modal kind=${kind} cpu_seconds=${(modalResources(config).billedCpu * wallSeconds).toFixed(3)} memory_gb_seconds=${((modalResources(config).billedMemoryMb / 1024) * wallSeconds).toFixed(3)} activity=${context.activityId}`,
+          `[sandbox-usage] provider=modal kind=${kind} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} activity=${context.activityId}`,
         );
         if (context.unmetered) return undefined;
         return buildModalUsageEvent(config, context.activityId, wallSeconds);
@@ -1114,7 +1135,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           creating = Promise.resolve();
           const parkedSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
           console.log(`[parser-sandbox] provider=modal status=vm-adopted activity=${context.activityId} lane=${lane.id} parked_ms=${Date.now() - entry.parkedAt} age_s=${Math.round((Date.now() - entry.lifetimeStart) / 1000)}`);
-          console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=adopted cpu_seconds=${(modalResources(config).billedCpu * parkedSeconds).toFixed(3)} memory_gb_seconds=${((modalResources(config).billedMemoryMb / 1024) * parkedSeconds).toFixed(3)}`);
+          console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=adopted cpu_seconds=${(cpuLimit * parkedSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * parkedSeconds).toFixed(3)}`);
           return true;
         }
 
@@ -1251,7 +1272,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             let scannerKey: string | undefined;
             let scannerSnapshot: Promise<import("modal").SandboxSnapshot> | undefined;
             if (scanner) {
-              scannerKey = scannerSnapshotKey(config, config, config.scannerRegions ?? ["us"], scanner);
+              scannerKey = scannerSnapshotKey(config, resources, config.scannerRegions ?? ["us"], scanner);
               // The build serves every later organization's scans, so its VM time is platform cost, logged for SigNoz, never
               // recorded against the organization whose scan happened to trigger it (council L3).
               scannerSnapshot = scannerSnapshots.get(scannerKey, () => buildScannerSnapshot(sdk, client, config, scanner, (event) => {
@@ -1286,8 +1307,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               command: [...PARSER_VM_IDLE_COMMAND],
               includeOidcIdentityToken: false,
               env: {}, secrets: [], volumes: clamMount ? { [CLAM_VOLUME_MOUNT]: clamMount.volume } : {}, cloudBucketMounts: {},
-              cpu: modalResources(config).cpu, cpuLimit: modalResources(config).cpuLimit,
-              memoryMiB: modalResources(config).memoryMiB, memoryLimitMiB: modalResources(config).memoryLimitMiB,
+              ...resources,
               timeoutMs: config.sessionTimeoutSeconds * 1000,
               blockNetwork: true,
             });
@@ -1666,7 +1686,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               if (closed || lane.dead) throw new Error("parser VM session closed before download");
               await staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
               const usage = meterLane(lane);
-              return { ...outcome.output, cpuSeconds: modalResources(config).billedCpu * ((Date.now() - started) / 1000), usage };
+              // This is an upper bound at the configured limit. The SDK reports no actual CPU time.
+              return { ...outcome.output, cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), usage };
             }
             // Aborted or timed out: its outputs may be partial. Never download them, and remove
             // them remotely so no later command's download copies them back.
@@ -1677,7 +1698,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               stdout: "",
               stderr: "command exceeded its time limit",
               exitCode: null,
-              cpuSeconds: modalResources(config).billedCpu * ((Date.now() - started) / 1000),
+              cpuSeconds: cpuLimit * ((Date.now() - started) / 1000),
               usage,
             };
           } catch (error) {

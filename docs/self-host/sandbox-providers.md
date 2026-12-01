@@ -92,8 +92,10 @@ Variables each provider reads. Secret values are never logged or included in err
 | `DOCSLURP_MODAL_IMAGE` | modal | `ghcr.io/docslurp/worker-full:<DOCSLURP_VERSION>` in release images; required otherwise | Image the sandboxes run. It must contain the parser binaries. Accepts a digest-pinned reference (`repo@sha256:<digest>`). |
 | `DOCSLURP_MODAL_IMAGE_DIGEST` | modal | unset | `sha256:<digest>` that pins the image (the default or `DOCSLURP_MODAL_IMAGE`) by digest instead of its mutable tag. Must match a digest already in `DOCSLURP_MODAL_IMAGE`. |
 | `DOCSLURP_MODAL_REGISTRY_SECRET` | modal | unset | Name of a Modal Secret holding `REGISTRY_USERNAME` and `REGISTRY_PASSWORD`, for pulling a private image. |
-| `DOCSLURP_MODAL_CPU` | modal | `2` | Requested CPU cores per sandbox. |
-| `DOCSLURP_MODAL_MEMORY_MB` | modal | `4096` | Requested memory in MiB per sandbox. |
+| `DOCSLURP_MODAL_CPU` | modal | `2` | Requested physical CPU cores per sandbox, at least 0.125. |
+| `DOCSLURP_MODAL_CPU_LIMIT` | modal | CPU request | Hard CPU limit. A positive limit below the request is raised to the request with a startup warning. |
+| `DOCSLURP_MODAL_MEMORY_MB` | modal | `4096` | Requested memory per sandbox in whole MiB, at least 128. |
+| `DOCSLURP_MODAL_MEMORY_LIMIT_MB` | modal | Memory request | Hard memory limit in whole MiB. A positive limit below the request is raised to the request with a startup warning. |
 | `DOCSLURP_MODAL_SESSION_TIMEOUT_SECONDS` | modal | `900` | Maximum sandbox lifetime. Bounds billing if a session leaks. |
 | `DOCSLURP_MODAL_VMS_PER_ACTIVITY` | modal | `WORKER_DOC_CONCURRENCY` × 2 (× 1 with `WORKER_SERIALIZE_PDF_CANDIDATES`), at most 16 | Sandbox VMs one activity may run at once. Each runs one command at a time. |
 | `DOCSLURP_MODAL_VMS_PER_WORKER` | modal | `WORKER_ACTIVITY_CONCURRENCY`, at most 64 | Sandbox VMs one worker process may run at once, across its activities. The fleet's worst case is workers × this. |
@@ -116,6 +118,8 @@ Modal runs each activity's parser commands in a remote sandbox. Use it when the 
 2. Set `DOCSLURP_PARSER_SANDBOX=modal`.
 3. Choose the image. Release worker images set `DOCSLURP_VERSION`, and the default image is `ghcr.io/docslurp/worker-full:<DOCSLURP_VERSION>`, which `.github/workflows/worker-images.yml` publishes on the same release tag (see [Releases](../releases.md)). A worker run from source or a local image build has no `DOCSLURP_VERSION`, so `DOCSLURP_MODAL_IMAGE` is required there; without it the worker stops at start with `Invalid sandbox configuration; missing required: DOCSLURP_MODAL_IMAGE`. Modal pulls the image without credentials, so the GHCR package must be public. For a private image, create a Modal Secret with `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` and set `DOCSLURP_MODAL_REGISTRY_SECRET` to its name. For production, verify the release image's cosign signature and pin it by digest with `DOCSLURP_MODAL_IMAGE_DIGEST=sha256:<digest>` (the image becomes `ghcr.io/docslurp/worker-full@sha256:<digest>`, so a re-pushed tag cannot change what runs); see [Verifying worker images](security.md#verifying-worker-images).
 4. Start the worker. The probe loads the `modal` package and opens the app (`DOCSLURP_MODAL_APP`, created if it does not exist).
+
+The worker logs the effective request and limit at startup. CPU above the request depends on available host capacity, so a lower request can cause command timeouts under load. Memory above the request can be evicted under pressure, and hitting the hard limit can kill the sandbox. Start with requests equal to limits. Before lowering requests across a fleet, try a canary worker with representative large parses and scanner workloads. Check parser timeouts, CPU pressure, memory usage and sandbox exit reasons. Restore the previous requests and limits if those regress. The worker estimates compute cost at the limits. [Modal Sandbox resources and pricing](https://modal.com/docs/guide/sandbox-resources)
 
 How it behaves. The VM boundary keeps customer bytes away from the worker's secrets; it is not a separation between jobs, runs or organizations (`AGENTS.md`). The per-command and between-document wipes below are current behavior that also keeps disks clean, not an isolation requirement, and may be relaxed for latency.
 

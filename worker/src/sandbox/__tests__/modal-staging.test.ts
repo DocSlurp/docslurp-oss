@@ -2097,6 +2097,33 @@ describe("modal provider session lifecycle", () => {
       expect(state.terminate).toBe(1);
     });
 
+    it("reuses a parked VM with equivalent limits and creates one when the limits change", async () => {
+      const { sdk, state } = fakeSdk({ exec: async () => finished() });
+      const provider = createModalProvider(async () => sdk);
+      try {
+        const a = await provider.openSession(parkConfig, { activityId: "a" });
+        await a.run!({ ...command, affinityKey: "doc-a" });
+        await a.close();
+
+        const equal = { ...parkConfig, cpuLimit: parkConfig.cpu, memoryLimitMb: parkConfig.memoryMb };
+        const b = await provider.openSession(equal, { activityId: "b" });
+        expect(state.reattached).toEqual(["sb-1"]);
+        await b.close();
+
+        const split = { ...parkConfig, cpuLimit: 2, memoryLimitMb: 4096 };
+        const c = await provider.openSession(split, { activityId: "c" });
+        expect(state.reattached).toEqual(["sb-1"]);
+        expect(state.createOptions).toHaveLength(2);
+        expect(state.createOptions[1]).toMatchObject({
+          cpu: parkConfig.cpu, cpuLimit: 2, memoryMiB: parkConfig.memoryMb, memoryLimitMiB: 4096,
+          runtime: "vm", blockNetwork: true, env: {}, secrets: [], includeOidcIdentityToken: false,
+        });
+        await c.close();
+      } finally {
+        await provider.drain!();
+      }
+    });
+
     it("a parked VM whose wipe fails is stopped, and the adopting session starts a fresh VM (no token leaked)", async () => {
       const { sdk, state } = fakeSdk({ exec: async () => finished(), resetFailFrom: 2 });
       const provider = createModalProvider(async () => sdk);
@@ -2211,15 +2238,46 @@ describe("modal usage event", () => {
 });
 
 describe("modal request and limit", () => {
+  const env = { MODAL_TOKEN_ID: "test-token", MODAL_TOKEN_SECRET: "test-secret", DOCSLURP_VERSION: "1.2.3" };
+
   it("defaults the limit to the request and never lets it fall below", () => {
     expect(modalResources({ cpu: 2, memoryMb: 4096 })).toMatchObject({ cpu: 2, cpuLimit: 2, memoryMiB: 4096, memoryLimitMiB: 4096 });
     expect(modalResources({ cpu: 2, memoryMb: 4096, cpuLimit: 1, memoryLimitMb: 1024 })).toMatchObject({ cpuLimit: 2, memoryLimitMiB: 4096 });
   });
+
+  it.each([
+    ["DOCSLURP_MODAL_CPU", "0.1"],
+    ["DOCSLURP_MODAL_CPU_LIMIT", "0"],
+    ["DOCSLURP_MODAL_MEMORY_MB", "127"],
+    ["DOCSLURP_MODAL_MEMORY_LIMIT_MB", "1024.5"],
+  ])("refuses an invalid %s at configuration time", (variable, value) => {
+    const provider = createModalProvider(async () => { throw new Error("SDK should not load"); });
+    expect(() => provider.readConfig({ ...env, [variable]: value })).toThrow(variable);
+  });
+
+  it("warns when a configured limit is raised and logs the effective size", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const provider = createModalProvider(async () => { throw new Error("SDK should not load"); });
+      provider.readConfig({ ...env, DOCSLURP_MODAL_CPU_LIMIT: "1", DOCSLURP_MODAL_MEMORY_LIMIT_MB: "1024" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("DOCSLURP_MODAL_CPU_LIMIT is below"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("DOCSLURP_MODAL_MEMORY_LIMIT_MB is below"));
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("cpu_request=2 cpu_limit=2 memory_request_mib=4096 memory_limit_mib=4096"));
+    } finally {
+      warn.mockRestore();
+      log.mockRestore();
+    }
+  });
+
   it("estimates cost at the limit, an upper bound on max(request, usage)", () => {
     const small = buildModalUsageEvent({ ...lifecycleConfig, cpu: 0.25, memoryMb: 512, cpuLimit: 2, memoryLimitMb: 4096 }, "a", 10);
     const full = buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 4096 }, "a", 10);
+    expect(Number(small.metadata?.providerCostCents)).toBeGreaterThan(0);
     expect(Number(small.metadata?.providerCostCents)).toBeCloseTo(Number(full.metadata?.providerCostCents), 10);
-    expect(small.metadata).toMatchObject({ physicalCores: 2, memoryGib: 4 });
+    expect(small.metadata).toMatchObject({
+      physicalCores: 2, memoryGib: 4, cpuRequest: 0.25, cpuLimit: 2, memoryRequestMiB: 512, memoryLimitMiB: 4096,
+    });
   });
 });
 
@@ -2308,7 +2366,10 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const { sdk, state } = fakeSdk({ exec: async () => finished(""), ...opts });
     const provider = createModalProvider(async () => sdk);
     const spec = (signatureSetHash = hash) => ({ definitionsDir: sigDir, signatureSetHash, expectedVersion: 28180 });
-    return { state, provider, scanner: (signatureSetHash?: string) => provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec(signatureSetHash) }) };
+    return {
+      state, provider,
+      scanner: (signatureSetHash?: string, config = lifecycleConfig) => provider.openSession(config, { activityId: "q", scanner: spec(signatureSetHash) }),
+    };
   }
 
   it("takes the snapshot before any job input exists: the build VM runs no job command and is terminated; jobs run only in restored VMs", async () => {
@@ -2351,6 +2412,22 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     // Every restored VM was terminated with its session.
     const restored = state.scannerEvents.filter((event) => event.startsWith("restore:")).map((event) => event.split(":")[1]);
     for (const vm of restored) expect(state.scannerEvents).toContain(`terminate:${vm}`);
+  });
+
+  it("rebuilds scanner snapshots when the resource limits change", async () => {
+    const { state, scanner } = open();
+    const a = await scanner();
+    await a.close();
+    const split = { ...lifecycleConfig, cpuLimit: 2, memoryLimitMb: 4096 };
+    const b = await scanner(undefined, split);
+    await b.close();
+    expect(state.snapshots).toBe(2);
+    expect(state.restores).toBe(2);
+    expect(state.createOptions[2]).toMatchObject({
+      cpu: lifecycleConfig.cpu, cpuLimit: 2, memoryMiB: lifecycleConfig.memoryMb, memoryLimitMiB: 4096,
+      runtime: "vm", blockNetwork: true, env: {}, secrets: [], includeOidcIdentityToken: false,
+    });
+    expect(state.createOptions[3]).toMatchObject({ restoredFrom: "sn-3" });
   });
 
   it("a scanner session runs commands of any organization and document (no per-organization compute binding)", async () => {
