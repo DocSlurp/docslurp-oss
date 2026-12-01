@@ -6,6 +6,7 @@ import { fromEnv } from "../config.js";
 import { createConcurrencyLimiter } from "../lib/bounded-concurrency.js";
 import type { EmbeddingProfile } from "../models.js";
 import {
+  buildHeuristicDocumentSummary,
   contextualizeChunksForEmbedding,
   embedTextChunks,
   remoteEmbeddingProviderOptions,
@@ -59,6 +60,20 @@ vi.mock("@ai-sdk/openai", () => ({
 }));
 
 const originalDtype = process.env.DOCSLURP_LOCAL_TRANSFORMERSJS_DTYPE;
+
+describe("buildHeuristicDocumentSummary", () => {
+  it("selects the first sentence through normalized whitespace", () => {
+    expect(buildHeuristicDocumentSummary("Brief", "# Brief\nVersion 3.1 is ready!\nDetails follow.")).toBe("Version 3.1 is ready!");
+    expect(buildHeuristicDocumentSummary("Brief", "? A prose summary. Second sentence.")).toBe("? A prose summary.");
+  });
+
+  it("truncates long text without a sentence terminator", () => {
+    const text = "quarterly results by region ".repeat(1_280);
+    const started = performance.now();
+    expect(buildHeuristicDocumentSummary("Brief", text)).toBe(`${text.slice(0, 237).trimEnd()}...`);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
 
 describe("embedTextChunks", () => {
   beforeEach(() => {

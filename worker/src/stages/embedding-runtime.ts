@@ -1555,8 +1555,9 @@ export function buildHeuristicDocumentSummary(
     return `Content from ${documentTitle}`;
   }
 
-  const firstSentence =
-    normalized.match(/.+?[.!?](?:\s|$)/)?.[0]?.trim() ?? normalized;
+  // A sentence ending after the summary limit cannot change the truncated result.
+  const ending = normalized.slice(1, CONTEXTUAL_CHUNK_SUMMARY_LIMIT + 1).search(/[.!?](?= |$)/);
+  const firstSentence = ending < 0 ? normalized : normalized.slice(0, ending + 2);
   return truncateText(firstSentence, CONTEXTUAL_CHUNK_SUMMARY_LIMIT);
 }
 
