@@ -107,7 +107,7 @@ describe("hosted vision catalog", () => {
 
     it("lets an explicit project model, profile or privacy mode win", () => {
       const env = { DOCSLURP_VISION_MODEL_URI: luna };
-      const explicitModel = pipeline(visionConfigSchema.parse({ modelUri: "llm://openrouter/anthropic/claude-haiku-5.5" }));
+      const explicitModel = pipeline(visionConfigSchema.parse({ modelUri: defaultUri }));
       const explicitProfile = pipeline(visionConfigSchema.parse({ profile: "cheapest-hosted" }));
       const local = pipeline(visionConfigSchema.parse({ profile: "cheapest-local" }));
       for (const input of [explicitModel, explicitProfile, local]) expect(applyDefaultVisionOverride(input, env)).toBe(input);

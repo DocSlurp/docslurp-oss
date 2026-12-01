@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { activeCapabilityPools, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
+import { activeCapabilityPools, defaultVisionConfig, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { defaultVisionFallbackModel, recordPoolFailover, recordPoolServed, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -350,6 +350,8 @@ export async function executeVisionRuntime(args: {
    * a run (a gate) is region-checked, page read or not.
    */
   pageRead?: boolean;
+  /** The run inherited its vision model from the default profile. */
+  visionModelFromProfile?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -421,8 +423,23 @@ export async function executeVisionRuntime(args: {
     ? defaultVisionFallbackModel(selected.modelUri)
     : null;
   const fallbackUri = selected.remoteFallbackModelUri ?? poolDefault;
+  // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
+  // separate pool fallback route, which has a different host list and request ceiling.
+  const primaryDecision = args.gate && pageRead && args.visionModelFromProfile && selected.modelUri === defaultVisionConfig.modelUri
+    ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
+        kind: "page-transcription",
+        route: visionAutomaticRoute(selected.modelUri),
+      })
+    : null;
   try {
     const served = await runRouteVisionRequest(selected, selected.prompt, routeArgs);
+    if (primaryDecision) {
+      reportAutomaticCallOutcome(primaryDecision, {
+        costUsd: served.costCents !== undefined ? served.costCents / 100 : null,
+        inputTokens: served.inputTokens,
+        outputTokens: served.outputTokens,
+      }, "default vision model");
+    }
     if (primaryMember) recordPoolServed("vision", primaryMember);
     return primaryMember ? { ...served, poolMemberId: primaryMember } : served;
   } catch (error) {

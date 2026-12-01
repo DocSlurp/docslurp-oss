@@ -162,6 +162,7 @@ const PRIVACY_RANK = { standard: 0, "local-only": 1, "strict-privacy": 2 } as co
  */
 export const PIPELINE_FIELD_IMPACT: Record<keyof PipelineFeatures, FieldImpact> = {
   speedBoost: "new-uploads",
+  visionModelFromProfile: "none",
   firstPass: "new-uploads",
   afterFirstPass: "new-uploads",
   // Resume scheduling only: no stored document is re-run.

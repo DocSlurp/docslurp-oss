@@ -154,10 +154,18 @@ describe("forecastRunCost", () => {
   it("forecasts the DOCSLURP_VISION_MODEL_URI model, matching the server preview", () => {
     const docs = [makeDoc(10)];
     const base = forecast(docs, defaultPipelineFeatures);
-    const overridden = applyDefaultVisionOverride(defaultPipelineFeatures, { DOCSLURP_VISION_MODEL_URI: "llm://openrouter/z-ai/glm-5.3-flash" });
-    expect(overridden.vision.modelUri).toBe("llm://openrouter/z-ai/glm-5.3-flash");
+    const glmUri = "llm://openrouter/z-ai/glm-5.3-flash";
+    const lunaUri = "llm://openrouter/openai/gpt-6-luna";
+    const overrideUri = defaultPipelineFeatures.vision.modelUri === glmUri ? lunaUri : glmUri;
+    const overridden = applyDefaultVisionOverride(defaultPipelineFeatures, {
+      DOCSLURP_VISION_MODEL_URI: overrideUri,
+    });
+    expect(overridden.vision.modelUri).toBe(overrideUri);
     // The override is forecast exactly as if the project had picked that model, and differs from the default's forecast.
-    const picked = { ...defaultPipelineFeatures, vision: { ...defaultPipelineFeatures.vision, modelUri: "llm://openrouter/z-ai/glm-5.3-flash" } };
+    const picked = {
+      ...defaultPipelineFeatures,
+      vision: { ...defaultPipelineFeatures.vision, modelUri: overrideUri },
+    };
     expect(forecast(docs, overridden).maxCents).toBe(forecast(docs, picked).maxCents);
     expect(forecast(docs, overridden).maxCents).not.toBe(base.maxCents);
   });

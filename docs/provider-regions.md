@@ -9,12 +9,9 @@ region is decided, and what DocSlurp records.
 
 China-based providers are **allowed** by default (`allowChinaProviders: true` on organizations and projects).
 
-- **Vision (Vision pages):** the default model is `openai/gpt-6-luna`, served by OpenAI (never its Flex tier), with Amazon
-  Bedrock us-east-1 and Azure US as fallbacks and as the retry route for content-filter stops; `max_price` is their
-  $0.11 / $0.55 per million tokens. When a project picks `deepseek/deepseek-v4.1-flash-1017`, it is served by Fireworks
-  or Parasail. OpenRouter picks the one with the lowest recent latency at request time
-  (`provider.only` plus `provider.sort: "latency"`). Together is omitted (see below). Every request carries `provider.max_price`, so no host can
-  bill above the route's price ceiling ($0.30 / $1.20 per million tokens).
+- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli and
+  InferenceNet US. GPT-6 Luna uses Amazon Bedrock us-east-1 and Azure US. When a project picks
+  `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses Fireworks or Parasail based on recent latency.
 - **Text and chat:** GLM and DeepSeek models are sorted by price among hosts serving FP8 or better weights
   (`packages/shared/src/openrouter-routing.ts`). Other models use OpenRouter's default routing.
 
