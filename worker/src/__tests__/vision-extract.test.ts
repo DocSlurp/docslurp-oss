@@ -1,8 +1,8 @@
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, ModelCallRefusedError } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, ModelCallRefusedError, normalizePipelineFeatures } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -14,6 +14,7 @@ import { chartExportVmUsageEvent } from "../chart-export/vm-extractor.js";
 import {
   buildFailedVisionAttemptUsage,
   shouldFailOpenVisionError,
+  type VisionPageSkip,
   visionPricingSource,
   VisionExtractStage,
 } from "../stages/vision-extract.js";
@@ -263,6 +264,35 @@ describe("buildSchemaAwareVisionPrompt", () => {
 
 
 describe("legacy vision page cost admission", () => {
+  it("skips inherited vision after admission refuses, without recording an attempt", async () => {
+    const document = { id: "refused-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf", pageCount: 1 } as Document;
+    const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+    const state = WorkflowState.create({ id: "refused-run", orgId: "org-test", pipeline } as never, [document]);
+    const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
+    const rasters = { renderSelectedPages: async () => [
+      { pageNumber: 1, artifactKey: "p1", artifactUri: "s3://bucket/p1", mimeType: "image/png" },
+    ] };
+    const storage = { downloadToTempFile: async () => join(dir, "page.png") };
+    const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, rasters as never);
+    const skips = new Map<number, VisionPageSkip>();
+    const automaticCallValueUsd = vi.fn(() => Number.NaN);
+    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd });
+    try {
+      const result = await stage["extractVisionPagesFromCache"](
+        state, document, pipeline.vision, [1], undefined, undefined, undefined, false, { skips },
+      );
+      expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
+      expect(result).toEqual([]);
+      expect(skips.get(1)).toMatchObject({ outcome: "model-refused" });
+      expect(state.usageLedger.snapshot()).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      installTestPricing(DISTINCT_TEST_PRICING);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([[0, 0.5, 2], [0.25, 0.5, 1], [0.5, 0.5, 0], [0, 0.1, 1], [0, null, 40]])("admits pages for spent=%s cap=%s expected=%s", async (spentCents, maxCostCents, expected) => {
     const rendered: number[] = [];
     const document = { id: "budget-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf" } as Document;

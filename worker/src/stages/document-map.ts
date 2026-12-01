@@ -476,22 +476,21 @@ export class DocumentMapStage implements Stage {
           // Refused: the page stays without text; a sticky refusal stops the remaining pages too.
           console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: ${guarded.stop.reason}`);
           pageTexts.push("");
-          if (guarded.stop.sticky) {
-            while (pageTexts.length < pageNumbers.length) pageTexts.push("");
-            break;
-          }
+          if (guarded.stop.sticky) break;
           continue;
         }
         pageTexts.push(guarded.result.text);
       } catch (error) {
         if (!isVisionModelRefusal(error)) throw error;
         console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`);
-        pageTexts.push("");
+        // A route-level refusal applies to this OCR window. A later window can retry admission.
+        break;
       } finally {
         await rm(`${imagePath}.vision.json`, { force: true });
         await rm(path.dirname(imagePath), { recursive: true, force: true });
       }
     }
+    while (pageTexts.length < pageNumbers.length) pageTexts.push("");
     return { pageTexts, costCents };
   }
 

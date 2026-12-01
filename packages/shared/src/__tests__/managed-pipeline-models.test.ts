@@ -37,6 +37,21 @@ describe("managed pipeline model fields", () => {
     expect(publicPipelineFeatureOverridesSchema.safeParse({ visionModelFromProfile: true }).success).toBe(false);
   });
 
+  it("distinguishes inherited vision from pinned run snapshots across normalization and merges", () => {
+    const inherited = normalizePipelineFeatures({});
+    const oldSnapshot = { vision: { ...inherited.vision } };
+    const env = { DOCSLURP_VISION_MODEL_URI: "llm://openrouter/openai/gpt-6-luna" };
+
+    expect(normalizePipelineFeatures(JSON.parse(JSON.stringify(inherited))).visionModelFromProfile).toBe(true);
+    expect(mergePipelineFeatures(inherited, { summarize: true }).visionModelFromProfile).toBe(true);
+    expect(mergePipelineFeatures(inherited, { vision: { profile: defaultVisionConfig.profile } }).visionModelFromProfile).toBe(true);
+    expect(mergePipelineFeatures(inherited, { vision: { profile: "open-weights-hosted" } }).visionModelFromProfile).toBeUndefined();
+    expect(mergePipelineFeatures(inherited, { vision: { modelUri: inherited.vision.modelUri } }).visionModelFromProfile).toBeUndefined();
+    expect(normalizePipelineFeatures(oldSnapshot).visionModelFromProfile).toBeUndefined();
+    expect(normalizePipelineFeatures({ vision: { modelUri: env.DOCSLURP_VISION_MODEL_URI } }).visionModelFromProfile).toBeUndefined();
+    expect(applyDefaultVisionOverride(inherited, env).vision.modelUri).toBe(env.DOCSLURP_VISION_MODEL_URI);
+  });
+
   it("finds every backend model, provider and route a raw request sets", () => {
     expect(managedPipelineModelPaths({
       textGeneration: { model: "qwen/qwen3.5-flash-02-23", models: { "document-summary": "x/y" } },
