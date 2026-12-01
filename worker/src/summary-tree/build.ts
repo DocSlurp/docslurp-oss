@@ -422,6 +422,11 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   let holding = false;
   /** Whether this build ever held the row, i.e. may have written text parts or summary rows. */
   let everHeld = false;
+  const stopReason = (): string | null => {
+    const reason = deps.stopReason?.() ?? null;
+    if (reason === "run-replaced") throw new StaleExecutionError();
+    return reason;
+  };
   const writeSummaryTreeState = async (_sql: Client, write: SummaryTreeStateWrite): Promise<void> => {
     await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner,
       refuseLiveOwner: !holding && input.takeOverLiveBuild === false, buildStaleMs: input.buildStaleMs,
@@ -677,7 +682,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       signal?.throwIfAborted();
       if (takenOver) throw new SummaryTreeStopped("build-taken-over");
       if (!deps.buildActive()) throw new SummaryTreeStopped("build-switch-off");
-      const reason = deps.stopReason?.() ?? null;
+      const reason = stopReason();
       if (reason) throw new SummaryTreeStopped(reason);
     };
 
@@ -806,7 +811,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         }
         // Every window, with model calls or without: the switch, the caller's cap or budget, then whether the build
         // may still spend. The first window of the build was just asked (before the `building` row was written).
-        const stop = !deps.buildActive() ? "build-switch-off" : deps.stopReason?.() ?? null;
+        const requestedStop = stopReason();
+        const stop = !deps.buildActive() ? "build-switch-off" : requestedStop;
         if (stop) {
           stopped = stop;
           return;
@@ -930,11 +936,13 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     stats.levels = builder.nodes.reduce((top, node) => Math.max(top, node.level), 0);
 
     const writePartial = async (reason: string): Promise<SummaryTreeBuildResult> => {
+      stopReason();
       // Another build holds the row now: its state is not this build's to write.
       if (takenOver) {
         await deps.flushUsage?.();
         return finish("partial", { reason: "stopped:build-taken-over", artifactUri });
       }
+      if (input.executionGeneration !== undefined) await assertMayWrite();
       await writeSummaryTreeState(deps.sql, {
         scope, documentId, runId, status: "partial", configHash: contextKey, space, error: reason,
         leafCount: index.leaves.length, nodeCount: [...registry.values()].filter((node) => node.status === "ready").length, levelCount: stats.levels,
@@ -1014,7 +1022,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       };
     }
   } catch (error) {
-    if (error instanceof StaleExecutionError) throw error;
+    if (error instanceof StaleExecutionError || deps.stopReason?.() === "run-replaced") {
+      await deps.flushUsage?.().catch(() => undefined);
+      throw error instanceof StaleExecutionError ? error : new StaleExecutionError();
+    }
     // The document left the project (deleted, superseded, archived) or another build took the row while this one
     // ran: what was paid for is recorded, nothing more is written, and the caller is told instead of failed.
     // `SummaryRowsRefused` is the row writer's refusal (stages/lancedb-summaries.ts), matched by name: this module

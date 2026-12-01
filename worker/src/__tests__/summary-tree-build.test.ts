@@ -540,6 +540,19 @@ describe("controls", () => {
     expect(await stateOf("d1")).toMatchObject({ status: "partial" });
   });
 
+  it("leaves tree state alone when a sibling reports a replaced run between windows", async () => {
+    const h = harness();
+    await seedDocument("d1", W);
+    h.putArtifact("d1", W, book());
+    await expect(h.build("d1", W, { concurrency: 1, deps: {
+      noteProgress: (label) => {
+        if (label === "summary-tree:commit") h.env.stopReason = "run-replaced";
+      },
+    } })).rejects.toThrow("ownership");
+    expect(h.model.requests).toHaveLength(1);
+    expect(await stateOf("d1")).toMatchObject({ status: "building", error: null });
+  });
+
   it("asks the spend check again before every commit window: a balance that flips mid-build stops it there", async () => {
     const h = harness();
     let asked = 0;
