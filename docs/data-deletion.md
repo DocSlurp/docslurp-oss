@@ -311,6 +311,9 @@ anonymized tombstones.
 - Stripe keeps its own customer and invoice records, which DocSlurp does not
   delete.
 
+The normalized email hash used for starter credit is kept independently of
+the account so an address can claim starter credit only once.
+
 Migration `0036_tenant_offboarding.sql` enforces this in the schema. Deleting
 an org's creator no longer deletes the org (`created_by_user_id` is now `ON
 DELETE SET NULL`). A hard `delete from "user"` is refused (`RESTRICT`) while

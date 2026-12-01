@@ -200,6 +200,7 @@ export const WORKER_DENIED_TABLES = Object.freeze({
   sso_domains: "SSO",
   sso_identity_links: "SSO",
   starter_credit_claims: "billing: starter credit claims",
+  starter_credit_email_claims: "billing: durable starter credit claims",
   storage_meter_days: "billing: storage meter",
   stripe_credit_grant_voids: "billing: Stripe",
   stripe_webhook_events: "billing: Stripe",
