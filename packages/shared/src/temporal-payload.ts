@@ -8,7 +8,9 @@ import type { DataConverter, Payload, PayloadCodec, SerializationContext } from 
 // Resolve from the workspace package in both the worker and the bundled web
 // server. This also shares the SDK's Node protobuf module with other clients.
 const sharedManifest = createRequire(import.meta.url).resolve("@docslurp/shared/package.json");
-const proto = createRequire(sharedManifest)("@temporalio/proto") as typeof import("@temporalio/proto");
+const sdkRequire = createRequire(sharedManifest);
+const proto = sdkRequire("@temporalio/proto") as typeof import("@temporalio/proto");
+const { ApplicationFailure } = sdkRequire("@temporalio/common") as typeof import("@temporalio/common");
 const PayloadMessage = proto.temporal.api.common.v1.Payload;
 const ENCODING = "binary/docslurp-aes256gcm-v1";
 const encodingBytes = Buffer.from(ENCODING);
@@ -219,14 +221,16 @@ export function createTemporalDataConverter(
     } else {
       await new Promise<void>((resolve, reject) => {
         const release = () => {
-          clearTimeout(timeout);
+          if (timeout) clearTimeout(timeout);
           resolve();
         };
-        const timeout = setTimeout(() => {
+        // Claims already in history have no inline fallback. Queue them even
+        // under burst load, while bounding individual requests in the store.
+        const timeout = operation === "put" ? setTimeout(() => {
           waiters.delete(release);
           storageLatency.record(performance.now() - started, { operation, outcome: "queue_timeout" });
           reject(new Error("Temporal payload storage queue timed out"));
-        }, CLAIM_QUEUE_TIMEOUT_MS);
+        }, CLAIM_QUEUE_TIMEOUT_MS) : undefined;
         waiters.add(release);
       });
     }
@@ -301,7 +305,11 @@ export function createTemporalDataConverter(
     const objectKey = storageKey(scope, token);
     return withStorageSlot("get", async () => {
       const ciphertext = await claims.store.get(objectKey, expectedBytes).catch(() => {
-        throw new Error("Temporal payload storage read failed");
+        throw ApplicationFailure.create({
+          message: "Temporal payload storage read failed",
+          type: "TemporalClaimStorageUnavailable",
+          nextRetryDelay: "30 seconds",
+        });
       });
       if (ciphertext.length !== expectedBytes) throw new Error("Temporal claim object length mismatch");
       return PayloadMessage.decode(open(ciphertext, key, aad(CLAIM_ENCODING, "object", id, objectKey)));
