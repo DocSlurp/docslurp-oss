@@ -23,6 +23,8 @@ type Attempt = { id: string; comparison: Charge | undefined };
 type Scope = { orgId: string | null; projectId: string | null };
 const maxObservedReceipts = 1_000;
 let observing = false;
+let closing = false;
+let pendingEvidence: { done: Promise<void>; reportUnavailable: () => void } | undefined;
 
 function text(value: unknown): string | null {
   return typeof value === "string" && value !== "" ? value : null;
@@ -69,6 +71,14 @@ function reportBillingObservation(reason: "duplicate_billing" | "duplicate_billi
   });
 }
 
+/** Finish or flag the last comparison before the worker stops exporting telemetry. */
+export async function finishDuplicateBillingObservations({ backfillPending = false, force = false } = {}): Promise<void> {
+  closing = true;
+  if (backfillPending) reportBillingObservation("duplicate_billing_unverified", 1);
+  if (force) pendingEvidence?.reportUnavailable();
+  await pendingEvidence?.done;
+}
+
 /**
  * Run after settlement commits. At READ COMMITTED an insert can lose to a
  * row outside its statement snapshot. Older receipts may lack individual
@@ -78,11 +88,12 @@ function reportBillingObservation(reason: "duplicate_billing" | "duplicate_billi
 export async function observeDuplicateBilling(client: Client, scope: Scope, skipped: Iterable<Charge>): Promise<void> {
   if (!scope.orgId) return;
   let timer: NodeJS.Timeout | undefined;
+  let resolveEvidence: (() => void) | undefined;
   let expired = false;
   try {
     const charges: Charge[] = [];
     for (const charge of skipped) {
-      if (observing || charges.length === maxObservedReceipts) {
+      if (closing || observing || charges.length === maxObservedReceipts) {
         reportBillingObservation("duplicate_billing_unverified", 1);
         return;
       }
@@ -90,10 +101,14 @@ export async function observeDuplicateBilling(client: Client, scope: Scope, skip
     }
     if (!charges.length) return;
     observing = true;
-    timer = setTimeout(() => {
+    const reportUnavailable = () => {
+      if (expired) return;
       expired = true;
       reportBillingObservation("duplicate_billing_unverified", 1);
-    }, 3_000).unref();
+      resolveEvidence?.();
+    };
+    pendingEvidence = { reportUnavailable, done: new Promise<void>(resolve => { resolveEvidence = resolve; }) };
+    timer = setTimeout(reportUnavailable, 3_000).unref();
     const [result] = await client.begin("read only", async (reader) => {
       if (expired) return [];
       await reader`set local statement_timeout = '2s'`;
@@ -147,6 +162,8 @@ export async function observeDuplicateBilling(client: Client, scope: Scope, skip
   } finally {
     if (timer) {
       clearTimeout(timer);
+      resolveEvidence?.();
+      pendingEvidence = undefined;
       observing = false;
     }
   }
