@@ -513,6 +513,7 @@ describe("billing: a deployment that charges for the tree", () => {
       }
       await put(key, bytes);
     });
+    // A time-based flush throttle must not pass this test, even on a slow machine.
     const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
     try {
       await stageOf(storage, { ...overrides(ON), concurrency: 1 }).run(state);

@@ -91,7 +91,6 @@ export const SUMMARY_TREE_DEFAULT_CONCURRENCY = 4;
 export const SUMMARY_TREE_DEFAULT_STAGE_BUDGET_MS = 20 * 60_000;
 /** Documents built at once inside one stage activity. */
 const SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY = 4;
-/** The stage flushes its usage to the run at most this often; the run's stage checkpoint flushes the rest. */
 /** A tree artifact object larger than this is not read (a pack holds a few kilobytes per node). */
 const ARTIFACT_MAX_BYTES = 64 * 1024 * 1024;
 /** Requests the fleet limiter retries inline on a throttled or unavailable provider before the group fails. */
@@ -277,7 +276,8 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
 
   const recordUsage = (usage: SummaryCallUsage, detail: SummaryTreeUsageDetail) => {
     const { nodeHash, ...attemptMetadata } = detail;
-    // A backfill can rebuild this range with new project settings while the job is still running.
+    // An ingest run bills the node's range once, even if a retry changes its summary.
+    // A backfill job can rebuild the same range under new project settings.
     const callKey = [args.backfillJobId ? nodeHash : detail.nodeId, detail.groupAttempt, detail.attempt] as const;
     // The billable unit of this call: one per summary model call that returned, kept or not, at the deployment's price
     // read now. A deployment that does not charge records none. A call whose price went missing while it was in flight
@@ -516,7 +516,10 @@ export class SummaryTreeStage implements Stage {
     let flushing: Promise<void> | null = null;
     const flush = async () => {
       const store = state.store;
-      if (!store) return;
+      if (!store) {
+        if (state.usageLedger.pendingBillableCents > 0) throw new Error("Cannot commit a summary charge without a checkpoint store");
+        return;
+      }
       const previous = flushing;
       const next = (async () => {
         await previous?.catch(() => undefined);
