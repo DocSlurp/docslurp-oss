@@ -243,7 +243,7 @@ interface BuildOptions {
   deps?: Partial<SummaryTreeBuildDeps>;
   register?: boolean;
   /** Ownership and heartbeat settings of the build. */
-  input?: Pick<SummaryTreeBuildInput, "owner" | "takeOverLiveBuild" | "buildStaleMs" | "heartbeatMs">;
+  input?: Pick<SummaryTreeBuildInput, "owner" | "takeOverLiveBuild" | "buildStaleMs" | "heartbeatMs" | "executionGeneration">;
 }
 
 const runRootOf = (scope: Scope, runId: string) => `${userOf(scope)}/${runId}`;
