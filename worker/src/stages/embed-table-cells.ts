@@ -17,6 +17,7 @@ import {
   tableCellsArtifactKey,
   tableCellsByteCap,
   tableCellsCacheActive,
+  tableCellsReadFits,
   tableCellsGeneration,
   tableCellsGuestVersion,
   writeTableCellsArtifact,
@@ -40,7 +41,8 @@ export interface StoreEmbedTableCellsStats {
   error?: string;
 }
 
-const diagnostic = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
+// A SyntaxError from parsing VM output quotes that output (table text): a fixed message instead.
+const diagnostic = (error: unknown) => (error instanceof SyntaxError ? "parser VM output is not valid JSON" : error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
 
 /**
  * The table sources embed will chunk for the Markdown and canonical document a stage just wrote, and their generation
@@ -68,7 +70,7 @@ export function writerTableSources(markdown: string, canonicalDocument: Canonica
 }
 
 /** Why this run stores no table cells at all (`off`, `pii-policy`), or null when it may. Checked before anything else. */
-export function tableCellsInactiveStatus(pipeline: { piiPolicy?: { enabled?: boolean } | null } | null | undefined): "off" | "pii-policy" | null {
+export function tableCellsInactiveStatus(pipeline: { piiPolicy?: { enabled?: unknown } | null } | null | undefined): "off" | "pii-policy" | null {
   if (tableCellsCacheActive(pipeline)) return null;
   return pipeline && tableCellsCacheActive({}) ? "pii-policy" : "off";
 }
@@ -101,6 +103,8 @@ export async function storeEmbedTableCells(args: {
   if (!hasVmHtmlTableWork(sources)) return { status: "no-tables" };
   const tables = vmTableSources(sources).length;
   if (tables > HTML_TABLE_DOCUMENT_LIMITS.tables) return { status: "too-large", tables };
+  // Embed would refuse to read an artifact this large (worker table-parse budget): parse nothing, store nothing.
+  if (!tableCellsReadFits(sources)) return { status: "too-large", tables };
   const guest = tableCellsGuestVersion();
   if (guest.version === null) { reportUnknownGuest(guest.reason); return { status: "unavailable", error: guest.reason }; }
   // The deadline covers the VM command and the upload (the signal reaches the storage request).
