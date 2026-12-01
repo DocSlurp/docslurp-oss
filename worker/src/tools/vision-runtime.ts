@@ -173,6 +173,8 @@ export const visionPromptTemplates = {
     "Convert the visible document page into concise GitHub-flavored markdown. Preserve tables, headings, lists, formulas, and code blocks." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   layout:
     "Extract visible document content with layout-aware structure. Preserve section order, table rows, captions, and page-local labels." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
+  "mixed-raster-region":
+    "Read only this cropped raster. Return the visible data as Markdown. For a chart, preserve axis labels, units and series, and distinguish printed values from estimates. For other content, transcribe visible text. Do not add page context.",
   "chart-data":
     "This image is a chart or graph. Transcribe its title, axis labels and units, and every data series as a GitHub-flavored markdown table of the plotted values. Keep printed values distinct from visual readings." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   diagram:

@@ -22,6 +22,7 @@ export type PageVisionStatus = "extracted" | "failed" | "rejected" | "guarded" |
 /** Why a selected page has no vision output (vision-extract `VisionPageSkip`). */
 export interface VisionPageOutcome {
   outcome:
+    | "cost-cap"
     | "rejected"
     | "failed"
     | "page-attempt-limit"
@@ -54,6 +55,8 @@ export interface VisionPageOutcome {
 
 export function visionStatusForOutcome(outcome: VisionPageOutcome): PageVisionStatus {
   switch (outcome.outcome) {
+    case "cost-cap":
+      return "cost-cap";
     case "rejected":
       return outcome.fallbackText ? "rejected" : "failed";
     case "page-attempt-limit":

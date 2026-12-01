@@ -114,6 +114,8 @@ export interface PageLayoutImage {
   repeated: boolean;
   /** Native words whose centres sit inside the image's box; null when the word boxes are unknown. */
   wordsInside: number | null;
+  /** Native word centres inside the clipped crop, when the provider measures that box. */
+  cropWordsInside?: number;
 }
 
 /**

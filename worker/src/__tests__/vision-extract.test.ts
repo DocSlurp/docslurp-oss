@@ -29,6 +29,8 @@ import type { Document } from "../models.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import type { Config } from "../config.js";
+import { SpendCheckUnavailableError } from "../db/spend-check.js";
+import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } from "../lib/vision-pricing.js";
 
 describe("shouldFailOpenVisionError", () => {
@@ -714,5 +716,67 @@ describe("chart export in vision-extract (real pass, fake model client)", () => 
     for (const [slot, uri] of Object.entries(second.artifactLedger.all())) third.artifactLedger.record(slot, uri);
     await first.stage.run(third);
     expect(first.storage.reads).toEqual([]);
+  });
+});
+
+describe("mixed PDF raster crop dispatch", () => {
+  it.each(["crop", "vm-required", "spend-unavailable"])("dispatches or refuses a scoped read (%s)", async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), "vision-inset-"));
+    const original = join(dir, "page.png");
+    const spy = vi.fn(async (_state, _document, _selection, image: { imagePath: string }) => {
+      const { width, height } = await sharpForTest(image.imagePath).metadata();
+      expect([width, height]).toEqual([300, 200]);
+      return { text: "Scoped content" };
+    });
+    try {
+      await sharpForTest({ create: { width: 600, height: 800, channels: 3, background: "white" } }).png().toFile(original);
+      const document = { id: "region-doc", filename: "inset.pdf", mimeType: "application/pdf", pageCount: 1 } as Document;
+      const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+      const state = WorkflowState.create({ id: "region-run", orgId: "org-test", pipeline } as never, [document]);
+      const stage = new VisionExtractStage(
+        {} as CommandRunner,
+        { downloadToTempFile: async () => original } as unknown as ArtifactStore,
+        {} as Config,
+        { renderSelectedPages: async () => {
+          if (scenario === "spend-unavailable") throw new SpendCheckUnavailableError("Test spend check");
+          return [{ artifactKey: "page", mimeType: "image/png" }];
+        } } as never,
+      );
+      const scoped = stage as unknown as {
+        callVisionOnImage: typeof spy;
+        readMixedRasterRegions: (
+          state: WorkflowState, document: Document, selection: typeof pipeline.vision,
+          regions: ReadonlyMap<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>,
+          skips: Map<number, VisionPageSkip>,
+        ) => Promise<Array<{ text: string }>>;
+      };
+      scoped.callVisionOnImage = spy;
+      if (scenario === "vm-required") {
+        vi.stubEnv("NODE_ENV", "production");
+        vi.stubEnv("DOCSLURP_PARSER_SANDBOX", "none");
+        vi.stubEnv("DOCSLURP_PROFILE", "service");
+      }
+      const skips = new Map<number, VisionPageSkip>();
+      const region = { bbox: { x: 150, y: 250, width: 300, height: 200 }, widthPt: 600, heightPt: 800 };
+      const read = scoped.readMixedRasterRegions(state, document, pipeline.vision, new Map([[1, region]]), skips);
+      if (scenario === "spend-unavailable") {
+        await expect(read).rejects.toBeInstanceOf(SpendCheckUnavailableError);
+        expect(spy).not.toHaveBeenCalled();
+        return;
+      }
+      const outputs = await read;
+      if (scenario === "vm-required") {
+        expect(spy).not.toHaveBeenCalled();
+        expect(outputs).toEqual([]);
+        expect(skips.get(1)).toMatchObject({ outcome: "failed", fallbackText: true });
+      } else {
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(outputs).toEqual([{ text: "Scoped content", mixedRasterRegion: region }]);
+        expect(skips.size).toBe(0);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

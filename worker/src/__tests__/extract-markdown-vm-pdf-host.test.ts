@@ -505,6 +505,44 @@ describe("Doppler page facts as routing evidence on the sandboxed route", () => 
     } finally { await h.cleanup(); }
   });
 
+  it.each(["matching", "offset", "invalid"] as const)("uses the validated VM crop frame for batch layouts (%s)", async (frame) => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");
+    vi.stubEnv("DOCSLURP_MIXED_RASTER_REGIONS", "on");
+    const native = "Native text describes the equipment used to record measurements at the site. ".repeat(8);
+    const bbox = [52, 210, 540, 535];
+    const image = {
+      index: 1, bbox, coverage: 0.32, px: [1020, 675], dpi: [150, 150], filter: "flate", bpc: 8, colorSpace: "rgb",
+      imageMask: false, softMask: false, mask: false, decode: false, inline: false, obj: 82, copy: "render",
+      bytesPerPixel: 0.08, visibleWordsCentredInside: 0, invisibleWordsCentredInside: 0,
+    };
+    const baseline = textPage(2);
+    const inset = {
+      ...baseline,
+      geometry: { ...(baseline.geometry as object), ...(frame !== "matching" ? { cropBox: frame === "offset" ? [10, 10, 600, 780] : "bad box" } : {}) },
+      images: { ...(baseline.images as object), items: [image], imageCoverage: 0.32, largestImageCoverage: 0.32 },
+    };
+    const h = await pinned({
+      markdown: [native, native, native].join("\f"),
+      pageFacts: jsonl([docLine(), textPage(1), inset, textPage(3), runLine()]),
+      layoutFacts: { version: "pdf-layout-facts@1", pages: [1, 2, 3].map((pageNumber) => ({
+        pageNumber, known: true, words: 100, widthPt: 612, heightPt: 792, textLayer: "visible",
+        images: pageNumber === 2 ? [{ bbox, coverage: 0.32, widthPx: 1020, heightPx: 675 }] : [],
+        grids: [], tables: [], tableCoverage: 0,
+      })) },
+    });
+    h.state.run.pipeline.ladder = { maxRung: "intelligent" };
+    try {
+      await h.stage.run(h.state);
+      await new ClassifyRouteStage(h.storage as never).run(h.state);
+      const surface = [...h.json.entries()].find(([key]) => key.endsWith("/classify/doc-1.json"))?.[1] as
+        AdaptiveRoutingDecisionSurface;
+      const regions = surface.pages.flatMap((page) => page.mixedRasterRegion ? [page.pageNumber] : []);
+      expect(regions).toEqual(frame === "matching" ? [2] : []);
+      expect(h.hostPdf()).toEqual([]);
+    } finally { await h.cleanup(); }
+  });
+
   it.each([
     { mode: "store", pilot: "off", maxRung: "intelligent", alreadyRead: false, textDisagrees: false, selected: [] },
     { mode: "store", pilot: "on", maxRung: "intelligent", alreadyRead: false, textDisagrees: false, selected: [2, 3] },
