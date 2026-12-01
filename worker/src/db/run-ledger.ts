@@ -616,12 +616,13 @@ export class PostgresRunLedger implements CheckpointStore {
           where id = ${state.run.id} and org_id = ${state.run.orgId ?? null} and project_id = ${state.run.projectId ?? null}
           for no key update
         `;
+        // A missing scoped run cannot authorize a customer debit.
         if (!run) throw new StaleExecutionError();
         const stale = run.execution_generation !== (state.executionGeneration ?? null);
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
         const cost = usage.cost(await Promise.all(usage.statements));
-        // An obsolete execution settles its usage without modifying the replacement's spend controls.
-        const lease = leases && !stale && cost > 0 ? await consumeRunCreditLease(client, state.run, cost) : undefined;
+        // The lease belongs to the run, so a late charge consumes it too, without renewing it.
+        const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, !stale) : undefined;
         let spendCheckDue = false;
         if (!leases && !stale && cost > 0) {
           const counter = spendCounterSql(client, state.run.id, client`0`, cost);
@@ -1457,7 +1458,9 @@ export class PostgresRunLedger implements CheckpointStore {
       const afterCommit: Array<() => void> = [];
       try {
         await this.sql.begin(async tx => {
-          await assertPlanningOwnership(tx, owner);
+          // The summary gate handles pause and cancellation after establishing execution ownership.
+          if (stage === "summary-tree") await assertExecutionOwnership(tx, owner);
+          else await assertPlanningOwnership(tx, owner);
           await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit });
         });
       } catch (error) {

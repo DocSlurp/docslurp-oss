@@ -24,7 +24,7 @@ import { generateOpenRouterText } from "../lib/ai.js";
 import type { WorkerAiUsageInput } from "../lib/ai-usage.js";
 import { artifactReadFailureKind } from "../lib/artifact-read-error.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
-import { createConcurrencyLimiter, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
+import { createConcurrencyLimiter, createSerialQueue, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
 import { allowHostedCall, openRouterTextCall } from "../lib/privacy-guard.js";
 import { runWithProviderRateLimit } from "../lib/provider-rate-limit.js";
 import { toProviderRetryableError } from "../lib/provider-retry.js";
@@ -519,7 +519,8 @@ export class SummaryTreeStage implements Stage {
       else if (row.control_state === "pause_requested" || row.control_state === "paused") runStop ??= "run-paused";
       return runStop;
     };
-    const flush = async () => {
+    const queueFlush = createSerialQueue();
+    const flush = () => queueFlush(async () => {
       const store = state.store;
       if (!store) {
         if (state.usageLedger.pendingBillableCents > 0) throw new Error("Cannot commit a summary charge without a checkpoint store");
@@ -528,11 +529,13 @@ export class SummaryTreeStage implements Stage {
       // Model output becomes reusable as soon as its artifact is written.
       try {
         await store.flushSummaryUsage(state);
+        // A sibling may already have committed this call's usage and detected replacement.
+        if (runStop === "run-replaced") throw new StaleExecutionError();
       } catch (error) {
         if (error instanceof StaleExecutionError) runStop = "run-replaced";
         throw error;
       }
-    };
+    });
 
     await runDocuments(documents, Math.min(state.docConcurrency, SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY), async (document) => {
       if (runStop === "run-replaced") return;

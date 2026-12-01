@@ -659,6 +659,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
      */
     const assertMayWrite = async (): Promise<void> => {
       const standing = await summaryTreeBuildStanding(deps.sql, scope, documentId, owner);
+      if (deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
       if (standing === "holding") return;
       if (standing === "taken-over") {
         takenOver = true;
@@ -827,6 +828,9 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           for (const record of records) own.entries.set(record.hash, { title: record.title, text: record.text });
         }
         const settled = await Promise.allSettled(window.filter((item) => item.origin === "model").map((item) => generate(item)));
+        const stale = settled.find((outcome): outcome is PromiseRejectedResult =>
+          outcome.status === "rejected" && outcome.reason instanceof StaleExecutionError);
+        if (stale) throw stale.reason;
         // A part of this window may have landed behind a delete whose sweep had already run: asked again once the
         // window's parts are written, before anything is committed. A refusal here ends in the removal of everything
         // the build wrote (the catch below).
