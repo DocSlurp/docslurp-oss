@@ -3,6 +3,7 @@ import { z } from "zod";
 import { PUBLIC_ERROR_MESSAGES } from "./public-errors.js";
 import { PARSE_SOURCE_RESCAN_MESSAGE } from "./parse-source-decision.js";
 import { SUMMARY_TREE_REQUIRES_VECTORS_MESSAGE, SUMMARY_TREE_SUMMARIZE_LOCKED_MESSAGE, SUMMARY_TREE_UNPRICED_MESSAGE } from "./summary-tree.js";
+import { RESERVED_ORGANIZATION_SLUG, RESERVED_ORGANIZATION_SLUG_MESSAGE } from "./organization-slug.js";
 
 /**
  * The one refusal for work that needs edit access to the project: reprocessing, re-indexing, full index, figure resume,
@@ -43,6 +44,7 @@ export const API_ERROR_CODES = [
   "organization_not_found",
   "organization_forbidden",
   "organization_conflict",
+  "slug_locked_by_sso",
   "user_already_in_org",
   "personal_organization",
   "membership_exists",
@@ -179,6 +181,7 @@ export const API_ERROR_PUBLIC_MESSAGES: Record<ApiErrorCode, string> = {
   web_scope_required: PUBLIC_ERROR_MESSAGES.forbidden,
   mfa_required: "Your organization requires two-factor authentication. Set up an authenticator app or a passkey in Settings, Security.",
   organization_conflict: PUBLIC_ERROR_MESSAGES.conflict,
+  slug_locked_by_sso: "Remove the organization’s SSO configuration before changing its slug.",
   user_already_in_org: "You already belong to an organization. Leave it before joining or creating another one.",
   personal_organization: PUBLIC_ERROR_MESSAGES.personalOrganization,
   membership_exists: PUBLIC_ERROR_MESSAGES.conflict,
@@ -389,7 +392,12 @@ export function publicValidationIssue(value: unknown): Record<string, unknown> {
     code: "invalid_value",
   };
   const types = ["string", "number", "boolean", "array", "object", "date", "bigint", "null"];
-  if (issue.code === "invalid_type" && typeof issue.expected === "string" && types.includes(issue.expected)) {
+  const params = issue.params && typeof issue.params === "object" ? issue.params as Record<string, unknown> : {};
+  if (safe.path === "slug" && (issue.code === RESERVED_ORGANIZATION_SLUG
+    || (issue.code === "custom" && params.reason === RESERVED_ORGANIZATION_SLUG))) {
+    safe.code = RESERVED_ORGANIZATION_SLUG;
+    safe.message = RESERVED_ORGANIZATION_SLUG_MESSAGE;
+  } else if (issue.code === "invalid_type" && typeof issue.expected === "string" && types.includes(issue.expected)) {
     safe.code = "invalid_type";
     safe.expected = issue.expected;
   } else if (issue.code === "too_small" || issue.code === "too_big") {
@@ -446,7 +454,7 @@ export function publicApiErrorDetails(details: unknown): ApiErrorDetails | undef
 }
 
 /** Lockable settings (`REINDEX_SETTINGS` in config-change.ts; repeated here so this module stays leaf-level). */
-const LOCKED_INDEX_SETTINGS: ReadonlySet<string> = new Set(["embedding", "chunkOverlap", "contextualChunkPreambles", "vectorBackends", "embed", "indexVectors"]);
+const LOCKED_INDEX_SETTINGS: ReadonlySet<string> = new Set(["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends", "embed", "indexVectors"]);
 
 /**
  * A `reindex_required` refusal's `details.reindex`: the locked settings the change altered, the re-index work it

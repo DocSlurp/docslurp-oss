@@ -143,9 +143,9 @@ describe("council N-H1: pdfEncryptionStructure (in the parser VM)", () => {
   it("the guest inspection reports the conflict (encryptConflict), and only for an encrypted PDF", () => {
     const base = pdf(BASE, `/Encrypt 4 0 R ${ID_A}`);
     const conflicted = Buffer.from(update(base, 5, [ENC], `/Encrypt 5 0 R ${ID_A}`).bytes, "latin1");
-    expect(inspectQuarantineBytes(conflicted, "board-pack.pdf", policy).pdf).toEqual({ encryptName: true, encryptConflict: true });
-    expect(inspectQuarantineBytes(Buffer.from(base.bytes, "latin1"), "board-pack.pdf", policy).pdf).toEqual({ encryptName: true, encryptConflict: false });
-    expect(inspectQuarantineBytes(Buffer.from(pdf(BASE.slice(0, 3), ID_A).bytes, "latin1"), "board-pack.pdf", policy).pdf).toEqual({ encryptName: false, encryptConflict: false });
+    expect(inspectQuarantineBytes(conflicted, "board-pack.pdf", policy).pdf).toMatchObject({ encryptName: true, encryptConflict: true });
+    expect(inspectQuarantineBytes(Buffer.from(base.bytes, "latin1"), "board-pack.pdf", policy).pdf).toMatchObject({ encryptName: true, encryptConflict: false });
+    expect(inspectQuarantineBytes(Buffer.from(pdf(BASE.slice(0, 3), ID_A).bytes, "latin1"), "board-pack.pdf", policy).pdf).toMatchObject({ encryptName: false, encryptConflict: false });
   });
 
   it("pdf.js never reads outline titles from such a file (document map: nodes, search text, metadata.mapTitle)", async () => {

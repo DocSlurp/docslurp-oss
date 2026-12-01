@@ -7,6 +7,9 @@
  */
 
 import { foldFullWidthAscii, normalizeExtractedText } from "./text-normalization.js";
+import { isUuidShaped as isProjectUuid } from "./uuid-shape.js";
+
+export { isProjectUuid };
 
 export const PROJECT_SLUG_MAX_LENGTH = 63;
 
@@ -23,12 +26,7 @@ export const RESERVED_PROJECT_SLUGS: ReadonlySet<string> = new Set([
   "default", "new", "settings", "api", "app", "admin", "projects", "search", "docs",
 ]);
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-
-export function isProjectUuid(value: string): boolean {
-  return UUID_PATTERN.test(value);
-}
 
 /** Lowercases, strips accents, and joins words with single hyphens. */
 export function slugifyProjectName(value: string): string {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import { compilePiiAllowlist, fingerprintPiiMatch, piiPatternTypeSchema, processPii, redactPii, scanAndRedactPii, scanForPii, type PiiPatternType } from "../pii.js";
@@ -48,9 +49,40 @@ describe("PII scanning", () => {
     ).flat());
     expect(performance.now() - started).toBeLessThan(1_000);
   });
+
+  it("checks email boundaries and preserves offsets in a large contact list", () => {
+    const body = "Operations record pending verification\n".repeat(16_384);
+    const content = body + "Contacts: person+group@example.com, invalid.@example.com and another@example.org.";
+    const started = performance.now();
+    const matches = scanForPii(content, ["email"]);
+    expect(matches.map(({ charOffset, length }) => content.slice(charOffset, charOffset + length)))
+      .toEqual(["person+group@example.com", "another@example.org"]);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it("withholds the complete span of oversized credential-shaped fields", () => {
+    const body = "x".repeat(4_096);
+    const fields = [`sk-proj-${body}`, `sk-ant-${body}`, `api_key='${body}'`, `eyJ${body}.eyJ${body}.${body}`];
+    const content = fields.join("\n");
+    const matches = scanForPii(content, ["openai-api-key", "anthropic-api-key", "generic-api-key", "jwt"], {
+      allowlistPatterns: [".*"],
+    });
+    expect(matches.map(({ charOffset, length }) => content.slice(charOffset, charOffset + length))).toEqual(fields);
+    for (const [index, match] of matches.entries()) {
+      const expected = createHash("sha256").update(`${match.patternType}\0${fields[index]!}`).digest("hex");
+      expect(match.matchedPrefix).toBe(`sha256:${expected}`);
+    }
+  });
 });
 
 describe("PII allowlist", () => {
+  it("still allows an ordinary-sized credential recognized by the project allowlist", () => {
+    const sample = ["M4tQ7yU2", "pZ8sJ6vX"].join("");
+    const content = `api_key='${sample}'`;
+    expect(scanForPii(content, ["generic-api-key"])).toHaveLength(1);
+    expect(scanForPii(content, ["generic-api-key"], { allowlistPatterns: ["api_key=.*"] })).toEqual([]);
+  });
+
   it("suppresses values that fully match an allowlist expression", () => {
     const content = "Support: help@example.com. Personal: jane.doe@private.test.";
     const matches = scanForPii(content, ["email"], { allowlistPatterns: [".*@example\\.com"] });
