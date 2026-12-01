@@ -17,6 +17,7 @@ import {
 import type { Sql } from "postgres";
 
 import type { Config } from "../config.js";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 import { orgSpendRefusal } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { generateOpenRouterText } from "../lib/ai.js";
@@ -502,36 +503,38 @@ export class SummaryTreeStage implements Stage {
       };
     };
     const gate = async (): Promise<string | null> => {
-      const [row] = await sql<{ enabled: boolean | null; control_state: string | null }[]>`
-        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state
+      const [row] = await sql<{ enabled: boolean | null; control_state: string | null; execution_generation: string | null }[]>`
+        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state, r.execution_generation
         from projects p
-        left join project_runs r on r.id = ${state.run.id} and r.project_id = p.id
+        join project_runs r on r.id = ${state.run.id} and r.project_id = p.id and r.org_id = p.org_id
         where p.id = ${projectId} and p.org_id = ${orgId}
       `;
+      if (row && row.execution_generation !== (state.executionGeneration ?? null)) {
+        runStop = "run-replaced";
+        throw new StaleExecutionError();
+      }
       if (row?.enabled !== true) runStop ??= "project-setting-off";
       else if (row.control_state === "cancel_requested" || row.control_state === "cancelled") runStop ??= "run-cancelled";
       else if (row.control_state === "pause_requested" || row.control_state === "paused") runStop ??= "run-paused";
       return runStop;
     };
-    let flushing: Promise<void> | null = null;
     const flush = async () => {
       const store = state.store;
       if (!store) {
         if (state.usageLedger.pendingBillableCents > 0) throw new Error("Cannot commit a summary charge without a checkpoint store");
         return;
       }
-      const previous = flushing;
-      const next = (async () => {
-        await previous?.catch(() => undefined);
-        // Model output is reusable as soon as its artifact is written.
-        // Wait for its debit to commit before letting the build write it.
-        if (state.usageLedger.pendingCount > 0) await store.updateProgress(state);
-      })();
-      flushing = next;
-      await next;
+      // Model output becomes reusable as soon as its artifact is written.
+      try {
+        await store.flushSummaryUsage(state);
+      } catch (error) {
+        if (error instanceof StaleExecutionError) runStop = "run-replaced";
+        throw error;
+      }
     };
 
     await runDocuments(documents, Math.min(state.docConcurrency, SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY), async (document) => {
+      if (runStop === "run-replaced") return;
       await runDocumentStage(
         state,
         document,
@@ -585,6 +588,7 @@ export class SummaryTreeStage implements Stage {
             signal,
             overrides: this.overrides,
           });
+          if (runStop === "run-replaced") throw new StaleExecutionError();
           console.log(
             `[summary-tree] run=${state.run.id} document=${document.id} status=${result.status}` +
               `${result.skipReason ? ` skip=${result.skipReason}` : ""}${result.reason ? ` reason=${result.reason}` : ""}` +
@@ -598,7 +602,12 @@ export class SummaryTreeStage implements Stage {
           };
         },
         signal,
-      );
+      ).catch((error: unknown) => {
+        // Let sibling workers settle calls already in flight before returning a stale activity.
+        if (!(error instanceof StaleExecutionError)) throw error;
+        runStop = "run-replaced";
+      });
     });
+    if (runStop === "run-replaced") throw new StaleExecutionError();
   }
 }

@@ -28,6 +28,7 @@ import {
  */
 export interface CheckpointStore {
   updateProgress(state: WorkflowState): Promise<void>;
+  flushSummaryUsage(state: WorkflowState): Promise<void>;
   startRunStage(state: WorkflowState, stage: string): Promise<void>;
   completeRunStage(
     state: WorkflowState,

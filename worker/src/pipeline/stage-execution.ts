@@ -565,6 +565,11 @@ export function createStageExecution(deps: {
       if (shard) {
         // The unsharded pass owns the stage checkpoint; a shard only does documents.
       } else if (stageName === "vision-extract" && state.distributedVisionPages.size) await store.updateProgress(state);
+      else if (stageName === "summary-tree" && state.run.orgId && state.run.projectId) {
+        await store.startRunStage(state, stageName, {
+          runId, orgId: state.run.orgId, projectId: state.run.projectId, executionGeneration: input.executionGeneration,
+        });
+      }
       else await store.startRunStage(state, stageName);
 
       console.log(

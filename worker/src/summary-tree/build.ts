@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { SUMMARY_TREE_BUILD_HEARTBEAT_MS, SUMMARY_TREE_BUILD_STALE_MS, SUMMARY_TREE_CORRECTED_SKIP_REASON, summaryTreeNodeCap, type SummaryRow, type SummaryTreeSkipReason } from "@docslurp/shared";
 import type { Sql } from "postgres";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 
 import {
   appendSummaryTreeRecords,
@@ -718,7 +719,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
                 deps.recordUsage(response.usage, { nodeId: nodeIds[nodeIndex]!, nodeHash: item.hash, level: node.level, groupAttempt, attempt, finishReason: response.finishReason });
                 await deps.flushUsage?.();
               }
-              catch (error) { throw new SummaryTreeUsagePersistenceError(error); }
+              catch (error) {
+                if (error instanceof StaleExecutionError) throw error;
+                throw new SummaryTreeUsagePersistenceError(error);
+              }
               outcome = "returned";
               stats.inputTokens += response.usage.inputTokens;
               stats.outputTokens += response.usage.outputTokens;
@@ -751,7 +755,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           return;
         }
         if (result.status === "error") {
-          if (result.error instanceof SummaryTreeStopped || result.error instanceof SummaryTreeUsagePersistenceError) throw result.error;
+          if (result.error instanceof SummaryTreeStopped || result.error instanceof SummaryTreeUsagePersistenceError
+            || result.error instanceof StaleExecutionError) throw result.error;
           if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : result.error;
           item.failure = isSummaryContentRefusal(result.error) ? "content-refusal" : "model-error";
         } else {
@@ -999,6 +1004,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       };
     }
   } catch (error) {
+    if (error instanceof StaleExecutionError) throw error;
     // The document left the project (deleted, superseded, archived) or another build took the row while this one
     // ran: what was paid for is recorded, nothing more is written, and the caller is told instead of failed.
     // `SummaryRowsRefused` is the row writer's refusal (stages/lancedb-summaries.ts), matched by name: this module

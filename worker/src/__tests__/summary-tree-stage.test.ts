@@ -149,12 +149,13 @@ function embedArtifact(documentId: string, leaves: number): Buffer {
 }
 
 async function seed(storage: MemoryStorage, pipeline: PipelineFeatures, documents: Array<{ id: string; leaves: number; mimeType?: string; format?: string }>) {
-  await sql`insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline)
-    values (100, 'run-1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'summary-tree', '{}')`;
+  const [inserted] = await sql<{ execution_generation: string | null }[]>`insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline)
+    values (100, 'run-1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'summary-tree', '{}') returning execution_generation`;
   const run = {
     id: "run-1", orgId: "o1", userId: "u1", projectId: "w", kind: "bulk-upload", status: "processing", stage: SUMMARY_TREE_STAGE,
     totalDocuments: documents.length, processedDocuments: 0, pagesTotal: 1, pagesProcessed: 0, spentCents: 0,
-    pipeline, error: null, stats: {}, artifacts: {}, claimId: null, createdAt: new Date(), updatedAt: new Date(),
+    pipeline, executionGeneration: inserted!.execution_generation,
+    error: null, stats: {}, artifacts: {}, claimId: null, createdAt: new Date(), updatedAt: new Date(),
   } as ProjectRun;
   const rows: Document[] = [];
   for (const document of documents) {
@@ -169,6 +170,7 @@ async function seed(storage: MemoryStorage, pipeline: PipelineFeatures, document
     } as Document);
   }
   const state = new WorkflowState(run, rows);
+  state.executionGeneration = run.executionGeneration;
   for (const document of documents) {
     state.artifactLedger.recordDocument(document.id, "normalizedFormat", document.format ?? "markdown");
     state.setDocumentStage({
@@ -520,6 +522,34 @@ describe("billing: a deployment that charges for the tree", () => {
       expect(checked).toBe(true);
     } finally {
       clock.mockRestore();
+      await store.close();
+    }
+  }, 60_000);
+
+  it("settles a returned call without publishing or overwriting the replacement generation", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides, requests } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const base = overrides(ON);
+    try {
+      await expect(stageOf(storage, {
+        ...base, concurrency: 1,
+        summarize: async (request) => {
+          const response = await base.summarize!(request);
+          await sql`update project_runs set execution_generation = 'replacement', stage = 'index' where id = 'run-1'`;
+          return response;
+        },
+      }).run(state)).rejects.toThrow("ownership");
+      expect(requests).toHaveLength(1);
+      expect([...storage.objects.keys()].some((key) => key.includes("/parts/"))).toBe(false);
+      expect(await sql`select execution_generation, stage from project_runs where id = 'run-1'`)
+        .toEqual([{ execution_generation: "replacement", stage: "index" }]);
+      expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`)
+        .toEqual([{ credits: UNIT }]);
+    } finally {
       await store.close();
     }
   }, 60_000);

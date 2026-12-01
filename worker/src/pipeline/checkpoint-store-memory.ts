@@ -340,6 +340,10 @@ export class MemoryCheckpointStore implements CheckpointStore {
   readonly shardObservations = new Map<string, Array<{ pages: number; ms: number; maxRssMiB?: number }>>();
   progressWrites = 0;
 
+  async flushSummaryUsage(): Promise<void> {
+    await this.updateProgress();
+  }
+
   async updateProgress(): Promise<void> {
     this.progressWrites += 1;
   }

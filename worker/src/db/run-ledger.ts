@@ -603,6 +603,33 @@ export class PostgresRunLedger implements CheckpointStore {
     return creditLeasesActive() && this.creditLeases.wouldExhaust(state.run.id, state.usageLedger.pendingBillableCents);
   }
 
+  /** Commit returned calls without replacing the run's progress or artifacts. */
+  async flushSummaryUsage(state: WorkflowState): Promise<void> {
+    await this.queueProgress(state, async () => {
+      const batch = state.usageLedger.checkpoint();
+      if (batch.events.length === 0) return;
+      const leases = await this.creditLeases.active();
+      const result = await retryTransaction("summary usage checkpoint", () => this.sql.begin(async (tx) => {
+        const client = tx as unknown as typeof this.sql;
+        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string }[]>`
+          select execution_generation, spent_cents from project_runs
+          where id = ${state.run.id} and org_id = ${state.run.orgId ?? null} and project_id = ${state.run.projectId ?? null}
+          for no key update
+        `;
+        if (!run) throw new StaleExecutionError();
+        const stale = run.execution_generation !== (state.executionGeneration ?? null);
+        const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
+        const cost = usage.cost(await Promise.all(usage.statements));
+        const lease = leases && !stale && cost > 0 ? await consumeRunCreditLease(client, state.run, cost) : undefined;
+        return { stale, lease, spent: Number(run.spent_cents) + cost };
+      }));
+      batch.commit();
+      if (result.stale) throw new StaleExecutionError();
+      state.run.spentCents = result.spent;
+      if (result.lease !== undefined) await this.creditLeases.afterConsume(state.run, result.lease, "checkpoint-interval");
+    });
+  }
+
   /**
    * One transaction per progress checkpoint: the run row, buffered usage
    * events and their credit debit, vector registrations, performance samples
@@ -626,13 +653,17 @@ export class PostgresRunLedger implements CheckpointStore {
     prelude?: (client: Sql<Record<string, unknown>>) => readonly PendingQuery<any>[],
     options: { stageBoundary?: boolean; readControlState?: boolean; preloadRunState?: boolean } = {},
   ): Promise<ProgressWrite> {
-    const previous = this.progressQueues.get(state) ?? Promise.resolve();
     // The asset ledger goes after the checkpoint commits: it may only describe Markdown and slots that are durable.
-    const next = previous.then(async () => {
+    return this.queueProgress(state, async () => {
       const written = await this.writeProgressGuarded(state, prelude, options);
       if (state.pendingAssetLedger.size > 0) await flushAssetLedger(state, (write) => writeDocumentAssetLedger(this.sql, write));
       return written;
     });
+  }
+
+  private queueProgress<T>(state: WorkflowState, write: () => Promise<T>): Promise<T> {
+    const previous = this.progressQueues.get(state) ?? Promise.resolve();
+    const next = previous.then(write);
     const tail = next.catch(() => undefined);
     this.progressQueues.set(state, tail);
     void tail.then(() => {
