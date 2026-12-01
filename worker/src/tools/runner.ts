@@ -2047,7 +2047,8 @@ export class CommandRunner {
       const tags = ["process", "subprocess", "remote", context.scope];
       pushPerfMetric({ metric: `${metricPrefix}-duration`, value: Date.now() - startedAt, unit: "ms", tags, metadata });
       if (result.cpuSeconds !== undefined) {
-        pushPerfMetric({ metric: `${metricPrefix}-cpu-time`, value: roundMetric(result.cpuSeconds), unit: "second", tags, metadata });
+        const cpuMetadata = { ...metadata, measurement: result.cpuSecondsMeasurement ?? metadata.measurement };
+        pushPerfMetric({ metric: `${metricPrefix}-cpu-time`, value: roundMetric(result.cpuSeconds), unit: "second", tags, metadata: cpuMetadata });
       }
       if (result.peakRssKb !== undefined) {
         pushPerfMetric({

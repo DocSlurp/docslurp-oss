@@ -166,8 +166,8 @@ export async function readDefinitionFiles(dir: string, limitBytes = 512 * 1024 *
 }
 
 /** Cache key of a scanner snapshot: one per image, VM size, region and signature set. */
-export function scannerSnapshotKey(image: { image: string; imageId?: string }, size: { cpu: number; memoryMb: number }, regions: readonly string[], spec: Pick<ScannerSessionSpec, "signatureSetHash" | "expectedVersion">): string {
-  return [image.imageId ?? image.image, size.cpu, size.memoryMb, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
+export function scannerSnapshotKey(image: { image: string; imageId?: string }, size: { cpu: number; cpuLimit: number; memoryMiB: number; memoryLimitMiB: number }, regions: readonly string[], spec: Pick<ScannerSessionSpec, "signatureSetHash" | "expectedVersion">): string {
+  return [image.imageId ?? image.image, size.cpu, size.cpuLimit, size.memoryMiB, size.memoryLimitMiB, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
 }
 
 /**
