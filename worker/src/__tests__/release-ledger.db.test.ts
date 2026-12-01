@@ -20,6 +20,8 @@ it("enforces release ownership, preserves history, and reconciles grants for a l
       await expect(sql`select holder from docslurp_deploy.release_lock`).rejects.toThrow(/permission denied/);
       await sql.unsafe("reset role");
     }
+    // Real migration sessions can retain a temp namespace after ON COMMIT DROP.
+    await sql.unsafe("create temporary table migration_scratch (id integer)");
     await sql.unsafe("grant create on schema docslurp_deploy to docslurp_release_deploy; grant update (holder) on docslurp_deploy.release_lock to docslurp_release_deploy; grant select (owner_proof) on docslurp_deploy.release_ledger to docslurp_release_deploy; grant usage on schema docslurp_deploy to docslurp_app; grant select on docslurp_deploy.release_ledger to docslurp_app");
     await reconcileRoleGrants(client, { log: () => {} });
     const [drift] = await sql`select has_schema_privilege('docslurp_app', 'docslurp_deploy', 'USAGE') as app_access,
@@ -28,6 +30,15 @@ it("enforces release ownership, preserves history, and reconciles grants for a l
     await sql.unsafe("grant docslurp_app to docslurp_release_deploy");
     await expect(reconcileRoleGrants(client, { log: () => {} })).rejects.toThrow(/elevated privileges/);
     await sql.unsafe("revoke docslurp_app from docslurp_release_deploy");
+    await sql.unsafe("grant docslurp_release_deploy to docslurp_worker");
+    await expect(reconcileRoleGrants(client, { log: () => {} })).rejects.toThrow(/elevated privileges/);
+    await sql.unsafe("revoke docslurp_release_deploy from docslurp_worker");
+    await sql.unsafe("create table public.private_rows (id integer); grant select on public.private_rows to docslurp_release_deploy");
+    await expect(reconcileRoleGrants(client, { log: () => {} })).rejects.toThrow(/elevated privileges/);
+    await sql.unsafe("revoke select on public.private_rows from docslurp_release_deploy");
+    await sql.unsafe("alter table public.private_rows owner to docslurp_release_deploy");
+    await expect(reconcileRoleGrants(client, { log: () => {} })).rejects.toThrow(/elevated privileges/);
+    await sql.unsafe("alter table public.private_rows owner to postgres");
     await sql.unsafe(migration);
     await reconcileRoleGrants(client, { log: () => {} });
 

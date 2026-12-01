@@ -411,13 +411,35 @@ export const RELEASE_DEPLOY_ROLE = "docslurp_release_deploy";
 
 export const RELEASE_ROLE_REQUIREMENTS_SQL = `
   select not (rolsuper or rolcreatedb or rolcreaterole or rolreplication or rolbypassrls)
-    and not exists (select 1 from pg_catalog.pg_auth_members where member = pg_roles.oid)
+    and not exists (select 1 from pg_catalog.pg_auth_members where member = pg_roles.oid or roleid = pg_roles.oid)
     and not exists (
       select 1 from pg_catalog.pg_shdepend
       where refclassid = 'pg_catalog.pg_authid'::regclass and refobjid = pg_roles.oid and deptype = 'o'
     )
+    and not exists (
+      select 1 from pg_catalog.pg_shdepend d
+      where d.refclassid = 'pg_catalog.pg_authid'::regclass and d.refobjid = pg_roles.oid and d.deptype = 'a'
+        and d.dbid in (0, (select oid from pg_catalog.pg_database where datname = current_database()))
+        and not coalesce(
+          (d.classid = 'pg_catalog.pg_namespace'::regclass and d.objid = to_regnamespace('docslurp_deploy')) or
+          (d.classid = 'pg_catalog.pg_class'::regclass and d.objid in (
+            to_regclass('docslurp_deploy.release_lock'), to_regclass('docslurp_deploy.release_ledger')
+          )) or
+          (d.classid = 'pg_catalog.pg_proc'::regclass and d.objid in (
+            to_regprocedure('docslurp_deploy.acquire_release(text,text,text,text,jsonb,jsonb,jsonb)'),
+            to_regprocedure('docslurp_deploy.finish_release(text,text,text)'),
+            to_regprocedure('docslurp_deploy.clear_stale_release(text,text,text)')
+          )) or
+          (d.classid = 'pg_catalog.pg_database'::regclass and d.objid = (select oid from pg_catalog.pg_database where datname = current_database())),
+          false
+        )
+    )
     and not pg_catalog.has_database_privilege(oid, current_database(), 'CREATE')
-    and not exists (select 1 from pg_catalog.pg_namespace n where pg_catalog.has_schema_privilege(pg_roles.oid, n.oid, 'CREATE'))
+    and not exists (
+      select 1 from pg_catalog.pg_namespace n
+      where n.nspname not like 'pg_temp_%' and n.nspname not like 'pg_toast_temp_%'
+        and pg_catalog.has_schema_privilege(pg_roles.oid, n.oid, 'CREATE')
+    )
     as allowed
   from pg_catalog.pg_roles where rolname = $1
 `;
