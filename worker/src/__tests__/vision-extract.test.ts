@@ -2,7 +2,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { defaultPipelineFeatures } from "@docslurp/shared";
+import { defaultPipelineFeatures, ModelCallRefusedError } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -31,6 +31,11 @@ import type { Config } from "../config.js";
 import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } from "../lib/vision-pricing.js";
 
 describe("shouldFailOpenVisionError", () => {
+  it("keeps page text when model policy refuses a request before dispatch", () => {
+    const refusal = new ModelCallRefusedError("vision model", "refused");
+    expect(shouldFailOpenVisionError(new Error("wrapped", { cause: refusal }))).toBe(true);
+  });
+
   it("uses provider vision charges including fractional cents and prices hosted router fallbacks", () => {
     const cfg = { openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03 } as Config;
     const at = (model: string, baseUrl = "https://openrouter.ai/api/v1") =>

@@ -1717,6 +1717,9 @@ export class VisionExtractStage implements Stage {
         if (stop) {
           return { output: null, error: null, skip: skip(page.pageNumber, stop.reason) };
         }
+        if (isVisionModelRefusal(error)) {
+          return { output: null, error: null, skip: skip(page.pageNumber, "model-refused") };
+        }
         // A failed provider call was recorded by callVisionOnImage; anything else (download,
         // progress) is recorded here as a zero-cost attempt.
         if (!(error instanceof Object && recordedVisionErrors.has(error))) {
@@ -1724,7 +1727,7 @@ export class VisionExtractStage implements Stage {
         }
         if (!shouldFailOpenVisionError(error)) return { output: null, error, skip: null };
         // Fail open: the page keeps its native or OCR text, never the rejected model text.
-        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed") };
+        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed") };
       } finally {
         await cleanupTempFile(imagePath);
       }
@@ -2039,7 +2042,7 @@ export class VisionExtractStage implements Stage {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
         // request refused by the guard was never sent; requests before it are recorded if billed.
         const error = caught instanceof Object ? caught : toError(caught);
-        if (!findVisionGuardStop(error)) {
+        if (!findVisionGuardStop(error) && !isVisionModelRefusal(error)) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error);
         } else {
           // Refused before this request was sent: record only what was billed before it, once (the route's own
@@ -2788,7 +2791,8 @@ export function buildFailedVisionAttemptUsage(args: {
 export function isVisionModelRefusal(error: unknown): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
-    if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError") return true;
+    if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
+      || name === "AutomaticCallRefusedError" || name === "ModelCallRefusedError") return true;
   }
   return false;
 }

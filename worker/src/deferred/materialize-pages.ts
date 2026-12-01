@@ -7,6 +7,7 @@ import path from "node:path";
 import type { JSONValue, Sql } from "postgres";
 
 import {
+  AutomaticCallRefusedError,
   buildPricedAiUsageLedgerEvent,
   calculateAiUsageCostCents,
   embeddingRequestConfig,
@@ -536,6 +537,11 @@ export async function materializePageRange(
       });
 
     } catch (error) {
+      if (error instanceof AutomaticCallRefusedError) {
+        released.push(page);
+        failed.set(page, "model-refused");
+        return;
+      }
       // A page rejected on every attempt (or failed after billing) was recorded with its provider
       // spend by the guarded call (unbilled: no customer credits); the guard bounds that spend.
       failed.set(page, error instanceof Error ? error.message : String(error));

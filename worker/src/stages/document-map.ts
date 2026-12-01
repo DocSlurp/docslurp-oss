@@ -3,6 +3,7 @@ import path from "node:path";
 
 import type { Sql } from "postgres";
 import {
+  AutomaticCallRefusedError,
   calculateAiUsageCostCents,
   DEFAULT_SERVER_MATERIALIZATION_POLICY,
   narrowMaterializationPolicy,
@@ -483,6 +484,10 @@ export class DocumentMapStage implements Stage {
           continue;
         }
         pageTexts.push(guarded.result.text);
+      } catch (error) {
+        if (!(error instanceof AutomaticCallRefusedError)) throw error;
+        console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`);
+        pageTexts.push("");
       } finally {
         await rm(`${imagePath}.vision.json`, { force: true });
         await rm(path.dirname(imagePath), { recursive: true, force: true });

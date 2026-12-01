@@ -6,7 +6,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { connect } from "@lancedb/lancedb";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { defaultPipelineFeatures, isPageWithheld, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, isPageWithheld, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
@@ -336,6 +336,18 @@ describe("materializePageRange", () => {
     expect(result.failed).toEqual([{ page: 2, reason: "vision down" }]);
     const state = await db.query<{ state: string; failure_reason: string }>(`select state, failure_reason from document_page_states where page_number = 2`);
     expect(state.rows[0]).toEqual({ state: "failed", failure_reason: "vision down" });
+  });
+
+  it("releases a page refused by admission and reports a stable reason", async () => {
+    const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
+    const h = harness({ 1: LONG, 2: "" }, {
+      async ocrPage() { throw new AutomaticCallRefusedError("vision model", decision); },
+    });
+    const result = await claimAndMaterialize(h.deps, input(h, [1, 2]));
+    expect(result.indexed).toEqual([1]);
+    expect(result.failed).toEqual([{ page: 2, reason: "model-refused" }]);
+    const state = await db.query<{ state: string }>("select state from document_page_states where page_number = 2");
+    expect(state.rows[0]?.state).toBe("unseen");
   });
 
   it("fails the pages instead of writing vectors whose size differs from the recorded model", async () => {
