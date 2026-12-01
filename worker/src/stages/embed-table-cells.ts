@@ -41,7 +41,8 @@ export interface StoreEmbedTableCellsStats {
   error?: string;
 }
 
-const diagnostic = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
+// A SyntaxError from parsing VM output quotes that output (table text): a fixed message instead.
+const diagnostic = (error: unknown) => (error instanceof SyntaxError ? "parser VM output is not valid JSON" : error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
 
 /**
  * The table sources embed will chunk for the Markdown and canonical document a stage just wrote, and their generation

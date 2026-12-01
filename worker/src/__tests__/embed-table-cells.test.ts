@@ -1144,6 +1144,17 @@ describe("stored HTML table cells: fail closed to the VM path", () => {
     expect(after.reuse?.metadata).toMatchObject({ reason: "artifact from another schema or guest version" });
   });
 
+  it("a corrupt length or tail on an otherwise exact header is invalid, not stale", async () => {
+    await expectVmFallback("corrupt-digits", (key, storage) => { storage.setText(key, storage.text(key)!.replace(/"bytes":"([0-9]{10})"/, '"bytes":"x$1"').replace(/,"tables":\[/, ',"tables"[')); }, "invalid");
+  });
+
+  it("this run's and document's fields inside cell text never make a foreign header stale", async () => {
+    await expectVmFallback("fragment-in-cells", edit((artifact) => {
+      artifact.documentId = "someone-elses-document";
+      firstCells(artifact)[0]![5] = `"runId":"run","documentId":"neg-fragment-in-cells",`;
+    }), "invalid");
+  });
+
   it("another document's artifact with another guest is still invalid, not stale", async () => {
     await expectVmFallback("foreign-guest", edit((artifact) => { artifact.documentId = "someone-elses-document"; artifact.guestVersion = "0".repeat(64); }), "invalid");
   });
@@ -1156,11 +1167,16 @@ describe("stored HTML table cells: fail closed to the VM path", () => {
     const storage = new MemoryStorage();
     const a = "<table><tr><td>SECRET-CELL-TEXT</td></tr></table>";
     await writeTableCellsArtifact({ storage: storage as unknown as ArtifactStore, key: "k", runId: "r", documentId: "d", generation: "g".repeat(64), guestVersion: "g", prepared: new Map([[a, readTableCells(a)]]), byteCap: 1 << 20 });
-    const raw = storage.text("k")!;
-    storage.setText("k", raw.replace("SECRET-CELL-TEXT\"", "SECRET-CELL-TEXT\\u00zz\""));
+    // Same length (the recorded length still matches), so the body reaches JSON.parse, whose own message quotes it.
+    const corrupted = storage.text("k")!.replace("\"SECRET-CELL-TEXT\"", "xSECRET-CELL-TEXTx");
+    storage.setText("k", corrupted);
+    let raw = "";
+    try { JSON.parse(corrupted); } catch (error) { raw = (error as Error).message; }
+    expect(raw).toContain("SECRET");
+    const parse = vi.spyOn(JSON, "parse");
     const lookup = await readTableCellsArtifact({ storage: storage as unknown as ArtifactStore, key: "k", runId: "r", documentId: "d", generation: "g".repeat(64), guestVersion: "g", sources: [a] });
-    expect(lookup.status).toBe("invalid");
-    expect((lookup as { reason: string }).reason).not.toContain("SECRET");
+    expect(parse).toHaveBeenCalled();
+    expect(lookup).toMatchObject({ status: "invalid", reason: "artifact is not valid JSON" });
   });
 
   it("a foreign header is refused before the body is parsed", async () => {

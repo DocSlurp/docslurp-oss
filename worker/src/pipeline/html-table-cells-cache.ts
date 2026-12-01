@@ -98,7 +98,10 @@ export function tableCellsByteCap(sources: string[], memo?: HtmlTableStatsMemo):
  * parsing, so it never stores an artifact the reader would refuse.
  */
 export function tableCellsReadFits(sources: string[], memo?: HtmlTableStatsMemo): boolean {
-  return tableCellsByteCap(sources, memo) * TABLE_PARSE_HEAP_FACTOR <= tableParseMemoryBudget().total;
+  return tableCellsReadFitsBytes(tableCellsByteCap(sources, memo));
+}
+function tableCellsReadFitsBytes(byteCap: number): boolean {
+  return byteCap * TABLE_PARSE_HEAP_FACTOR <= tableParseMemoryBudget().total;
 }
 
 /**
@@ -340,7 +343,7 @@ async function readArtifactBytes(storage: Pick<ArtifactStore, "openStream">, key
       if (staleGeneration(header.subarray(0, head.length), head) && tailMatches) return await stop("artifact written for other table sources", true);
       // This run's and document's artifact from another schema or guest version (a worker of the previous release
       // wrote it during a rollout): an expected miss, not a malformed or tampered artifact.
-      if (start.subarray(0, Math.min(start.length, 4096)).includes(scopeFragment(scope))) return await stop("artifact from another schema or guest version", true);
+      if (!header.subarray(0, head.length).equals(head) && otherVersionSameScope(start, scope)) return await stop("artifact from another schema or guest version", true);
       return await stop("artifact header mismatch (schema, run, document or guest)");
     }
     const digits = header.subarray(head.length, head.length + LENGTH_DIGITS).toString("utf8");
@@ -357,9 +360,14 @@ async function readArtifactBytes(storage: Pick<ArtifactStore, "openStream">, key
   return body.toString("utf8");
 }
 
-/** The run and document part of a header, the same in every schema version that has carried one. */
-function scopeFragment(scope: Pick<TableCellsScope, "runId" | "documentId">): Buffer {
-  return Buffer.from(`"runId":${JSON.stringify(scope.runId)},"documentId":${JSON.stringify(scope.documentId)},`, "utf8");
+/**
+ * Whether a header is this run's and document's under any schema version: anchored at the start of the artifact
+ * (`{"schema":"docslurp.html-table-cells.vN",` then the run and document fields), never matched inside cell text.
+ */
+function otherVersionSameScope(start: Buffer, scope: Pick<TableCellsScope, "runId" | "documentId">): boolean {
+  const text = start.subarray(0, Math.min(start.length, 4096)).toString("utf8");
+  const schema = /^\{"schema":"docslurp\.html-table-cells\.v[0-9]{1,4}",/.exec(text);
+  return !!schema && text.startsWith(`"runId":${JSON.stringify(scope.runId)},"documentId":${JSON.stringify(scope.documentId)},`, schema[0].length);
 }
 
 /** Whether a header differs from the expected one only in its 64-hex generation. */
@@ -447,7 +455,7 @@ export async function readTableCellsArtifact(args: {
   // The read holds the worker budget for all it can cost: the bytes, the decoded string and JSON.parse's heap
   // (TABLE_PARSE_HEAP_FACTOR per byte). A read that could not fit is not attempted.
   const reservation = budget.bytes * TABLE_PARSE_HEAP_FACTOR;
-  if (!tableCellsReadFits(unique)) return miss("unavailable", "artifact read would exceed the worker table-parse budget");
+  if (!tableCellsReadFitsBytes(budget.bytes)) return miss("unavailable", "artifact read would exceed the worker table-parse budget");
   const release = await tableParseMemoryBudget().reserve(reservation, args.signal);
   try {
     let body: string;
