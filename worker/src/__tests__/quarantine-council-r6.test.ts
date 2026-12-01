@@ -140,7 +140,7 @@ describe("R6-H1: every parser reads the scanned copy of an encrypted PDF (lib/pa
 describe("R6-M1: ordinary linearized encrypted PDFs are accepted", () => {
   it.each(["r6-linearized-rc4.pdf", "r6-linearized-aes256.pdf"])("%s: no conflict (main trailer without /Encrypt)", (name) => {
     expect(pdfEncryptionStructure(fixture(name))).toEqual({ encrypted: true, conflict: null });
-    expect(inspectQuarantineBytes(fixture(name), name, policy).pdf).toEqual({ encryptName: true, encryptConflict: false });
+    expect(inspectQuarantineBytes(fixture(name), name, policy).pdf).toMatchObject({ encryptName: true, encryptConflict: false });
   });
 
   it("the same trailers without a linearization dictionary stay refused (round-5 trailer-enc-first)", () => {

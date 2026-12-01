@@ -70,7 +70,7 @@ import {
 } from "../pipeline/local-compute-cost.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { requestedUnsafeOverrides, unsafeOverrideEnabled } from "../lib/unsafe-overrides.js";
-import { CLAM_SCAN_COMMAND_TIMEOUT_MS, clamscanLimitArgs, isClamEncryptedAlert } from "./clam-limits.js";
+import { CLAM_DAEMON_COMMAND_TIMEOUT_MS, clamScanCommandTimeoutMs, clamscanLimitArgs, isClamEncryptedAlert, normalizeClamScanBudgetMs } from "./clam-limits.js";
 import { clamFoundLines, ClamdPolicyCache, type ClamdPolicyVerdict, type ClamdProbeResult } from "./clamd-policy.js";
 
 export interface CommandPlan {
@@ -1257,21 +1257,30 @@ export class CommandRunner {
     return await this.plan("tiffcp", "-s", source, outputPattern);
   }
 
-  /** clamscan with CLAM_SCAN_LIMITS: files up to the quarantine download cap are scanned, and a limit hit is a detection. */
-  async clamScan(source: string): Promise<CommandPlan> {
-    const plan = await this.plan("clamscan", ...clamscanLimitArgs(), "--no-summary", "--infected", source);
-    plan.timeoutMs = clamScanTimeoutMs();
+  /**
+   * clamscan with CLAM_SCAN_LIMITS: files up to the quarantine download cap are scanned, and a limit hit is a detection.
+   * The scan time limit is the file's budget (clamScanBudgetMs; the floor when none is given).
+   */
+  async clamScan(source: string, budgetMs?: number): Promise<CommandPlan> {
+    const plan = await this.plan("clamscan", ...clamscanLimitArgs(normalizeClamScanBudgetMs(budgetMs)), "--no-summary", "--infected", source);
+    plan.timeoutMs = clamScanCommandTimeoutMs(normalizeClamScanBudgetMs(budgetMs));
     return plan;
   }
 
-  async clamDaemonScan(source: string): Promise<CommandPlan> {
-    return await this.plan(
+  /**
+   * clamdscan against the worker image's clamd. clamd takes MaxScanTime from its config only (the ceiling); the client
+   * waits for clamd's verdict (CLAM_DAEMON_COMMAND_TIMEOUT_MS, council M1) so no scan outlives its refusal.
+   */
+  async clamDaemonScan(source: string, _budgetMs?: number): Promise<CommandPlan> {
+    const plan = await this.plan(
       "clamdscan",
       "--no-summary",
       "--fdpass",
       `--config-file=${localClamdConfigFile()}`,
       source,
     );
+    plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
+    return plan;
   }
 
   /**
@@ -1460,10 +1469,15 @@ export class CommandRunner {
     }
   }
 
-  async scanForMalware(source: string, signal?: AbortSignal): Promise<MalwareScanResult> {
+  /**
+   * `budgetMs` is the file's scan time budget from measured facts (clam-limits.ts clamScanBudgetMs); absent or malformed,
+   * the floor (the conservative, pre-#842 limit). It is clamped to the ceiling the daemons are configured with.
+   */
+  async scanForMalware(source: string, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+    const budget = normalizeClamScanBudgetMs(budgetMs);
     const scannerDefinitions = scannerDefinitionsStorage.getStore();
-    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions, signal);
-    if (!vmOnlyParsing()) return this.scanForMalwareWithDefinitions(source, signal);
+    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions, signal, budget);
+    if (!vmOnlyParsing()) return this.scanForMalwareWithDefinitions(source, signal, [], undefined, budget);
     // Copy only named signature assets, never host configuration or credentials. The host
     // updater keeps these fresh; the VM verifies the same staged definitions it will scan with.
     const policy = resolveMalwareScanPolicy();
@@ -1471,7 +1485,7 @@ export class CommandRunner {
     const staged = await stageClamDefinitions(policy.databaseDirectory);
     try {
       const databaseArgs = staged.files.flatMap((file) => ["--database", file]);
-      return await this.scanForMalwareWithDefinitions(source, signal, databaseArgs, staged.dir);
+      return await this.scanForMalwareWithDefinitions(source, signal, databaseArgs, staged.dir, budget);
     } finally {
       await staged.release();
     }
@@ -1482,7 +1496,7 @@ export class CommandRunner {
    * verdict mapping is clamscan's (0 clean, 1 infected, anything else an error). Every failure is an error verdict, never
    * "skipped": the scanner path has no fail-open.
    */
-  private async scanWithScannerDaemon(source: string, definitions: ClamDefinitionsHeader, signal?: AbortSignal): Promise<MalwareScanResult> {
+  private async scanWithScannerDaemon(source: string, definitions: ClamDefinitionsHeader, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
     const policy = resolveMalwareScanPolicy();
     const databaseHealth = assessClamDatabaseHealth({
       maxSignatureAgeHours: policy.maxSignatureAgeHours,
@@ -1507,8 +1521,9 @@ export class CommandRunner {
     if (!plan.available) return { ...base, available: false, status: "error", signature: null, stdout: "", stderr: "clamdscan unavailable in the scanner VM", exitCode: null };
     plan.readOnlyInputs = true;
     plan.requiresScanner = true;
-    // clamd applies CLAM_SCAN_LIMITS from its config (scanner.ts clamdConfig); this bounds the command around it.
-    plan.timeoutMs = clamScanTimeoutMs();
+    // clamd applies CLAM_SCAN_LIMITS from its config (scanner.ts clamdConfig), MaxScanTime at the ceiling. clamd has no
+    // per-scan limit and killing the client would orphan its thread (council M1), so the client waits for clamd's verdict.
+    plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     const launched = await this.launch(plan, signal);
     let outcome: SandboxResult;
     try {
@@ -1530,6 +1545,7 @@ export class CommandRunner {
     signal?: AbortSignal,
     databaseArgs: string[] = [],
     assetDir?: string,
+    budgetMs?: number,
   ): Promise<MalwareScanResult> {
     const policy = resolveMalwareScanPolicy();
     const databaseHealth = process.env.NODE_ENV === "production"
@@ -1537,8 +1553,8 @@ export class CommandRunner {
       : inspectClamDatabaseHealth(policy);
     let daemonPlan = process.env.NODE_ENV === "production"
       ? { binary: "clamdscan", args: [], available: false }
-      : await this.clamDaemonScan(source);
-    const directPlan = await this.clamScan(source);
+      : await this.clamDaemonScan(source, budgetMs);
+    const directPlan = await this.clamScan(source, budgetMs);
     directPlan.args.unshift(...databaseArgs);
     directPlan.readOnlyInputs = true;
     if (assetDir) directPlan.readOnlyAssetDir = assetDir;
@@ -2958,11 +2974,6 @@ export async function localClamdSocketIdentity(configFile: string, procNet = "/p
   } catch {
     return null;
   }
-}
-
-/** A scan's wall-clock budget: the page-based one, but never less than the scan time limit allows (clam-limits.ts). */
-function clamScanTimeoutMs(): number {
-  return Math.max(resolveCommandTimeoutMs(currentPerfContext()?.pageCount), CLAM_SCAN_COMMAND_TIMEOUT_MS);
 }
 
 export { quarantineScanSnapshotEnabled };
