@@ -462,7 +462,7 @@ export async function runDocumentStage(
       // with another strategy, never persisted as a Document failure, rethrown below.
       const error = latchedTeardownError() ?? caught;
       dropAttemptLedger();
-      if (error instanceof StaleExecutionError) throw error;
+      if (stageName === "summary-tree" && error instanceof StaleExecutionError) throw error;
       initializeWorkerErrorReporting();
       reportException(error, { runId: state.run.id, documentId: document.id, stage: stageName });
       lastFailure = documentStageFailure(error);

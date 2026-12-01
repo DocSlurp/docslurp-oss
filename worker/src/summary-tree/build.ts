@@ -40,6 +40,7 @@ import {
   upsertSummaryTreeNodes,
   writeSummaryTreeState as writeSummaryTreeStateRow,
   type SummaryTreeStateWrite,
+  type SummaryTreeExecution,
   type StoredSummaryTreeNode,
   type SummaryTreeNodeRecord,
   type SummaryTreeScope,
@@ -173,6 +174,7 @@ export type SummaryTreeRowWriter = (args: {
   documentId: string; runId: string; rows: SummaryRow[];
   /** The builder writing; the writer refuses once this builder no longer holds the document's tree. */
   owner?: string;
+  execution?: SummaryTreeExecution;
   root?: string; signal?: AbortSignal;
 }) => Promise<unknown>;
 
@@ -428,13 +430,6 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (reason === "run-replaced") throw new StaleExecutionError();
     return reason;
   };
-  // Unstarted builds do not own a tree row yet, but still need live execution ownership to mutate one.
-  const assertLiveExecution = async (sql = deps.sql): Promise<void> => {
-    stopReason();
-    if (!execution) return;
-    const standing = await summaryTreeBuildStanding(sql, scope, documentId, owner, execution);
-    if (standing === "stale") throw new StaleExecutionError();
-  };
   const writeSummaryTreeState = async (_sql: Client, write: SummaryTreeStateWrite): Promise<void> => {
     stopReason();
     await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner, execution,
@@ -483,10 +478,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (!prior) return;
     await writeSummaryTreeState(deps.sql, { scope, documentId, runId: prior.runId ?? runId, status: "building", configHash: prior.configHash, space: priorSpace });
     await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
-      await assertLiveExecution(tx);
+      stopReason();
       if (priorSpace) await deps.deleteDocumentRows({ sql: tx, scope, space: priorSpace, documentIds: [documentId], root: deps.lanceRoot });
       await deleteSummaryTreeNodes(tx, scope, documentId, "all");
-    });
+    }, execution);
   };
 
   const skip = async (detail: NonNullable<SummaryTreeBuildStats["summaryTreeSkipDetail"]>, skipReason: SummaryTreeSkipReason): Promise<SummaryTreeBuildResult> => {
@@ -580,7 +575,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     heartbeat.unref?.();
 
     const registry: Map<string, StoredSummaryTreeNode> = sameBuild ? await loadSummaryTreeNodes(deps.sql, scope, documentId) : new Map();
-    await watchSummaryTreeArtifact(deps.sql, { scope, documentId, artifactRoot });
+    await watchSummaryTreeArtifact(deps.sql, { scope, documentId, artifactRoot, owner, execution });
     const own = await readSummaryTreeArtifact(deps.artifacts, artifactRoot);
     const ownSource: SummaryReuseSource = {
       entries: own.entries,
@@ -646,12 +641,13 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         return !(stored && stored.status === "ready" && stored.nodeHash === hashes[nodeIndex] && stored.runId === runId);
       });
       if (pending.length === 0) return;
+      stopReason();
       await embedSummaries(pending, true);
       await deps.flushUsage?.();
       await assertMayWrite();
       // The registry row exists before the summary row does, so a row in the table always has a registry row that
       // names it: a later rebuild finds and removes it even if this build dies between the two writes.
-      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "pending")) });
+      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "pending")) });
       const rows: SummaryRow[] = pending.map((nodeIndex) => {
         const node = builder.nodes[nodeIndex]!;
         return {
@@ -663,10 +659,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           vector: Array.from(vectors.get(nodeIndex)!),
         };
       });
-      await deps.writeRows({ sql: deps.sql, scope, space, documentId, runId, rows, owner, root: deps.lanceRoot, signal });
+      await deps.writeRows({ sql: deps.sql, scope, space, documentId, runId, rows, owner, execution, root: deps.lanceRoot, signal });
       // The writer checks under a lock; this covers a writer that holds none and a document that left right after.
       await assertMayWrite();
-      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "ready")) });
+      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "ready")) });
       for (const nodeIndex of pending) registry.set(nodeIds[nodeIndex]!, { id: nodeIds[nodeIndex]!, nodeHash: hashes[nodeIndex]!, status: "ready", runId });
       stats.rowsWritten += rows.length;
     };
@@ -676,8 +672,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
      * the project or was corrected (the caller's catch removes what the build wrote), and stops the build when
      * another one took the tree over.
      */
-    const assertMayWrite = async (sql = deps.sql): Promise<void> => {
-      const standing = await summaryTreeBuildStanding(sql, scope, documentId, owner, execution);
+    const assertMayWrite = async (): Promise<void> => {
+      const standing = await summaryTreeBuildStanding(deps.sql, scope, documentId, owner, execution);
       if (standing === "stale" || deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
       if (standing === "holding") return;
       if (standing === "taken-over") {
@@ -893,7 +889,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         }
         if (failedNodes.length > 0) {
           await assertMayWrite();
-          await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: failedNodes.map((nodeIndex) => nodeRecord(nodeIndex, "failed")) });
+          await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: failedNodes.map((nodeIndex) => nodeRecord(nodeIndex, "failed")) });
         }
         await deps.flushUsage?.();
         await beat();
@@ -970,7 +966,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
 
     // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
     const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
-      if (input.executionGeneration !== undefined) await assertMayWrite(tx);
+      stopReason();
       const keep = nodeIds.slice(0, tree.nodes.length);
       const stale = await staleSummaryTreeNodeIds(tx, scope, documentId, keep);
       if (stale.length > 0) {
@@ -995,7 +991,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       leafCount: index.leaves.length, nodeCount: tree.nodes.length, levelCount: stats.levels, rootNodeId: nodeIds[tree.root!]!,
     });
     return [];
-    });
+    }, execution);
     if (finalProblems.length > 0) return await writePartial(`coverage:${finalProblems.join(",")}`);
     await deps.flushUsage?.();
     if (stats.rowsWritten > 0 || stats.staleRowsDeleted > 0) deps.tableChanged?.({ scope, space, root: deps.lanceRoot });

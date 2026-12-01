@@ -10,6 +10,7 @@ import {
 import type { Sql } from "postgres";
 
 import { deleteLanceDbDocumentRows, type DeleteVectorRows } from "../db/superseded-purge.js";
+import { lockSummaryTreeExecution, type SummaryTreeExecution } from "../summary-tree/state-store.js";
 import type { VectorBackendRecord } from "./embedding-runtime.js";
 import { connectLanceDb } from "./lancedb-connection.js";
 import type { VectorScope } from "./lancedb-location.js";
@@ -59,6 +60,7 @@ export type WriteSummaryRowsArgs = {
   rows: SummaryRow[];
   /** The builder writing (`document_summary_trees.build_owner`): the rows are refused once another build, a correction or a cleanup took the tree. */
   owner?: string;
+  execution?: SummaryTreeExecution;
   root?: string;
   signal?: AbortSignal;
   retry?: LanceWriteRetryOptions;
@@ -93,6 +95,7 @@ export async function writeSummaryRows(args: WriteSummaryRowsArgs): Promise<Vect
   }
   if (new Set(rows.map((row) => row.id)).size !== rows.length) throw new SummaryRowsRefused("Summary row ids must be unique");
   const guarded = async (client: Sql<Record<string, unknown>>): Promise<void> => {
+    if (args.execution) await lockSummaryTreeExecution(client, args.scope, args.execution);
     const [owner] = await client<{ indexed: boolean; tracked: boolean }[]>`
       select
         exists (
