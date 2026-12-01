@@ -192,6 +192,8 @@ describe("worker usage writers", () => {
     expect(await persist([{ ...otherPosition, metadata: { ...otherPosition.metadata, documentId: "different" } }], {
       ...state.run, orgId: "org-2", projectId: "ws-c",
     })).toBe(0);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }]]);
+    telemetry.mockClear();
     // Receipt metadata from before a dimension was captured cannot establish a mismatch.
     await sql`update usage_events set metadata = metadata - 'groupAttempt' where id = ${charge.id!}`;
     expect(await persist([otherPosition])).toBe(0);
@@ -199,6 +201,13 @@ describe("worker usage writers", () => {
 
     expect(await persist([{ ...charge, unit: "contradictory" }, { ...charge, metadata: { ...charge.metadata, nodeId: "other" } }])).toBe(0);
     expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 2, { reason: "duplicate_billing" }]]);
+    telemetry.mockClear();
+    const backfill = chargeComparison(charge.id!, {
+      ...charge, metadata: { ...charge.metadata, runId: "run-a", summaryTreeJobId: "backfill-job" },
+    }, null);
+    if (!backfill) throw new Error("Expected backfill comparison");
+    await observeDuplicateBilling(sql, { orgId: "org-1", projectId: "ws-a" }, [backfill]);
+    expect(telemetry.mock.calls).toEqual([["rollout.stop.events", 1, { reason: "duplicate_billing" }]]);
     const [after] = await sql`select spent_cents from project_runs where id = 'run-a'`;
     expect(Number(after?.spent_cents) - Number(before?.spent_cents)).toBe(2);
     const debits = await sql`select credits from credit_debits_pending where run_id = 'run-a'`;
@@ -221,22 +230,22 @@ describe("worker usage writers", () => {
     expect(failed.begin).toHaveBeenCalledTimes(1);
     await observeDuplicateBilling(failed, scope, Array.from({ length: 1_001 }, () => charge));
     expect(failed.begin).toHaveBeenCalledTimes(1);
-    let resolveRead!: (rows: { count: number }[]) => void;
-    const startedRead = new Promise<{ count: number }[]>((resolve) => { resolveRead = resolve; });
+    let resolveRead!: (rows: { count: number; matched: number }[]) => void;
+    const startedRead = new Promise<{ count: number; matched: number }[]>((resolve) => { resolveRead = resolve; });
     const blocked = { begin: vi.fn(() => startedRead) } as unknown as typeof sql;
+    vi.useFakeTimers();
     const active = observeDuplicateBilling(blocked, scope, [charge]);
     try {
+      await vi.advanceTimersByTimeAsync(3_000);
       await observeDuplicateBilling(blocked, scope, [charge]);
       expect(blocked.begin).toHaveBeenCalledTimes(1);
     } finally {
-      resolveRead([{ count: 0 }]);
+      resolveRead([{ count: 0, matched: 1 }]);
       await active;
+      vi.useRealTimers();
     }
-    expect(telemetry.mock.calls).toEqual([
-      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
-      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
-      ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }],
-    ]);
+    expect(telemetry.mock.calls).toEqual(Array.from({ length: 4 },
+      () => ["rollout.stop.events", 1, { reason: "duplicate_billing_unverified" }]));
   });
 
   it("leaves no usage receipts when the associated debit fails", async () => {

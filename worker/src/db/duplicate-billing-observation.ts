@@ -9,10 +9,12 @@ type Charge = {
   id: string;
   metric: string;
   unit: string;
+  billing_mode: "ingest" | "backfill" | null;
   run_id: string | null;
   document_id: string | null;
   node_id: string | null;
   summary_tree_job_id: string | null;
+  summary_tree_node_identity: string | null;
   group_attempt: number | null;
   attempt: number | null;
 };
@@ -40,11 +42,13 @@ export function chargeComparison(id: string, event: UsageEvent, runId: string | 
     id,
     metric: event.metric,
     unit: event.unit,
+    billing_mode: summary ? runId !== null ? "ingest" : text(metadata?.summaryTreeJobId) ? "backfill" : null : null,
     run_id: runId ?? text(metadata?.runId),
     document_id: text(metadata?.documentId),
     // Backfill uses the node hash, which can be reused at a different position.
     node_id: summary && runId !== null ? text(metadata?.nodeId) : null,
     summary_tree_job_id: summary ? text(metadata?.summaryTreeJobId) : null,
+    summary_tree_node_identity: summary ? text(metadata?.summaryTreeNodeIdentity) : null,
     group_attempt: summary ? position(metadata?.groupAttempt) : null,
     attempt: summary ? position(metadata?.attempt) : null,
   };
@@ -73,7 +77,8 @@ function reportBillingObservation(reason: "duplicate_billing" | "duplicate_billi
  */
 export async function observeDuplicateBilling(client: Client, scope: Scope, skipped: Iterable<Charge>): Promise<void> {
   if (!scope.orgId) return;
-  let ownsObservationSlot = false;
+  let timer: NodeJS.Timeout | undefined;
+  let expired = false;
   try {
     const charges: Charge[] = [];
     for (const charge of skipped) {
@@ -85,45 +90,64 @@ export async function observeDuplicateBilling(client: Client, scope: Scope, skip
     }
     if (!charges.length) return;
     observing = true;
-    ownsObservationSlot = true;
+    timer = setTimeout(() => {
+      expired = true;
+      reportBillingObservation("duplicate_billing_unverified", 1);
+    }, 3_000).unref();
     const [result] = await client.begin("read only", async (reader) => {
+      if (expired) return [];
       await reader`set local statement_timeout = '2s'`;
-      return reader<{ count: number }[]>`
-        select count(*)::int as count
+      if (expired) return [];
+      return reader<{ count: number; matched: number }[]>`
+        select count(winner.id) filter (where candidate.summary_tree_node_identity is null
+            or (jsonb_typeof(winner.metadata -> 'summaryTreeNodeIdentity') = 'string'
+              and winner.metadata ->> 'summaryTreeNodeIdentity' <> ''))::int as matched,
+          count(*) filter (where winner.id is not null and winner.metric <> all(${reader.array([...PAGE_READ_METRICS])}::text[])
+            and (
+              winner.project_id is distinct from ${scope.projectId}::text
+              or winner.metric <> candidate.metric
+              or winner.unit <> candidate.unit
+              or (candidate.billing_mode = 'backfill' and winner.run_id is not null)
+              or (candidate.billing_mode = 'ingest'
+                and jsonb_typeof(winner.metadata -> 'summaryTreeJobId') = 'string'
+                and winner.metadata ->> 'summaryTreeJobId' <> '')
+              or coalesce(winner.run_id, case when jsonb_typeof(winner.metadata -> 'runId') = 'string'
+                then nullif(winner.metadata ->> 'runId', '') end) <> candidate.run_id
+              or coalesce(winner.document_id, case when jsonb_typeof(winner.metadata -> 'documentId') = 'string'
+                then nullif(winner.metadata ->> 'documentId', '') end) <> candidate.document_id
+              or (winner.metadata -> 'nodeId' <> to_jsonb(candidate.node_id)
+                and jsonb_typeof(winner.metadata -> 'nodeId') = 'string' and winner.metadata ->> 'nodeId' <> '')
+              or (winner.metadata -> 'summaryTreeJobId' <> to_jsonb(candidate.summary_tree_job_id)
+                and jsonb_typeof(winner.metadata -> 'summaryTreeJobId') = 'string' and winner.metadata ->> 'summaryTreeJobId' <> '')
+              or (winner.metadata -> 'summaryTreeNodeIdentity' <> to_jsonb(candidate.summary_tree_node_identity)
+                and jsonb_typeof(winner.metadata -> 'summaryTreeNodeIdentity') = 'string'
+                and winner.metadata ->> 'summaryTreeNodeIdentity' <> '')
+              or (winner.metadata -> 'groupAttempt' <> to_jsonb(candidate.group_attempt)
+                and jsonb_typeof(winner.metadata -> 'groupAttempt') = 'number')
+              or (winner.metadata -> 'attempt' <> to_jsonb(candidate.attempt)
+                and jsonb_typeof(winner.metadata -> 'attempt') = 'number')
+            ))::int as count
         from jsonb_to_recordset(${reader.json(charges)}::jsonb) as candidate(
-          id text, metric text, unit text, run_id text, document_id text, node_id text,
-          summary_tree_job_id text, group_attempt bigint, attempt bigint
+          id text, metric text, unit text, billing_mode text, run_id text, document_id text, node_id text,
+          summary_tree_job_id text, summary_tree_node_identity text, group_attempt bigint, attempt bigint
         )
-        join usage_events winner on winner.id = candidate.id and winner.org_id = ${scope.orgId}
-        where winner.metric <> all(${reader.array([...PAGE_READ_METRICS])}::text[])
-          and (
-            winner.project_id is distinct from ${scope.projectId}::text
-            or winner.metric <> candidate.metric
-            or winner.unit <> candidate.unit
-            or coalesce(winner.run_id, case when jsonb_typeof(winner.metadata -> 'runId') = 'string'
-              then nullif(winner.metadata ->> 'runId', '') end) <> candidate.run_id
-            or coalesce(winner.document_id, case when jsonb_typeof(winner.metadata -> 'documentId') = 'string'
-              then nullif(winner.metadata ->> 'documentId', '') end) <> candidate.document_id
-            or (winner.metadata -> 'nodeId' <> to_jsonb(candidate.node_id)
-              and jsonb_typeof(winner.metadata -> 'nodeId') = 'string' and winner.metadata ->> 'nodeId' <> '')
-            or (winner.metadata -> 'summaryTreeJobId' <> to_jsonb(candidate.summary_tree_job_id)
-              and jsonb_typeof(winner.metadata -> 'summaryTreeJobId') = 'string' and winner.metadata ->> 'summaryTreeJobId' <> '')
-            or (winner.metadata -> 'groupAttempt' <> to_jsonb(candidate.group_attempt)
-              and jsonb_typeof(winner.metadata -> 'groupAttempt') = 'number')
-            or (winner.metadata -> 'attempt' <> to_jsonb(candidate.attempt)
-              and jsonb_typeof(winner.metadata -> 'attempt') = 'number')
-          )
+        left join usage_events winner on winner.id = candidate.id and winner.org_id = ${scope.orgId}
       `;
     });
-    if (!result || !Number.isSafeInteger(result.count) || result.count < 0) {
+    if (expired) return;
+    if (!result || result.matched !== charges.length || !Number.isSafeInteger(result.count) || result.count < 0) {
       reportBillingObservation("duplicate_billing_unverified", 1);
-    } else if (result.count > 0) {
+    }
+    if (result && Number.isSafeInteger(result.count) && result.count > 0) {
       reportBillingObservation("duplicate_billing", result.count);
     }
   } catch {
     // Keep failed observations out of settlement and avoid logging database error bodies.
-    reportBillingObservation("duplicate_billing_unverified", 1);
+    if (!expired) reportBillingObservation("duplicate_billing_unverified", 1);
   } finally {
-    if (ownsObservationSlot) observing = false;
+    if (timer) {
+      clearTimeout(timer);
+      observing = false;
+    }
   }
 }

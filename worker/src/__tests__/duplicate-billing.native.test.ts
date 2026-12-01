@@ -23,7 +23,7 @@ it.skipIf(!url)("compares a backfill charge that lost to a concurrent commit", a
     id: workerUsageId(key, "run", "doc", "hash", 1, 1),
     provider: "docslurp", model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
     amount: 1, unit: "call", costCents: 2,
-    metadata: unitChargeMetadata({ runId: "run", documentId: "doc", nodeId: "node", summaryTreeJobId: "job-a", groupAttempt: 1, attempt: 1 }),
+    metadata: unitChargeMetadata({ runId: "run", documentId: "doc", nodeId: "node", summaryTreeJobId: "job-a", summaryTreeNodeIdentity: workerUsageId("node-hash-a"), groupAttempt: 1, attempt: 1 }),
   };
   async function insert(event: UsageEvent, hold?: () => Promise<void>) {
     const callbacks: Array<() => Promise<void>> = [];
@@ -75,6 +75,9 @@ it.skipIf(!url)("compares a backfill charge that lost to a concurrent commit", a
     expect(await insert({ ...charge, metadata: { ...charge.metadata, summaryTreeJobId: "job-b" } })).toBe(0);
     expect(recordPipelineTelemetry).toHaveBeenLastCalledWith("rollout.stop.events", 1, { reason: "duplicate_billing" });
     expect(recordPipelineTelemetry).toHaveBeenCalledTimes(2);
+    expect(await insert({ ...charge, metadata: { ...charge.metadata, summaryTreeNodeIdentity: workerUsageId("node-hash-b") } })).toBe(0);
+    expect(recordPipelineTelemetry).toHaveBeenLastCalledWith("rollout.stop.events", 1, { reason: "duplicate_billing" });
+    expect(recordPipelineTelemetry).toHaveBeenCalledTimes(3);
     expect(await sql`select count(*)::int as receipts from usage_events where org_id = ${key}`).toEqual([{ receipts: 1 }]);
     const debits = await sql`select credits from credit_debits_pending where org_id = ${key}`;
     expect(debits.map(({ credits }) => Number(credits))).toEqual([2]);
