@@ -603,6 +603,32 @@ describe("billing: a deployment that charges for the tree", () => {
     }
   });
 
+  it("does not publish vector rows after the run is replaced during embedding", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const base = overrides(ON);
+    const writeRows = vi.fn(async () => {});
+    try {
+      await expect(stageOf(storage, {
+        ...base, concurrency: 1, writeRows,
+        embed: async (texts) => {
+          const vectors = await base.embed!(texts);
+          await sql`update project_runs set execution_generation = 'replacement' where id = 'run-1'`;
+          return vectors;
+        },
+      }).run(state)).rejects.toThrow("ownership");
+      expect(writeRows).not.toHaveBeenCalled();
+      expect(await sql`select count(*)::int as n from usage_events where metric = ${SUMMARY_TREE_EMBEDDING_USAGE_METRIC}`)
+        .toEqual([{ n: 1 }]);
+    } finally {
+      await store.close();
+    }
+  }, 60_000);
+
   it("refuses summary usage when the run and ledger scopes disagree", async () => {
     charging();
     const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);

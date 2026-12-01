@@ -228,6 +228,8 @@ export interface SummaryTreeBuildInput {
   scope: SummaryTreeScope;
   documentId: string;
   runId: string;
+  /** Ingest activity fence. Backfill jobs own their builds independently. */
+  executionGeneration?: string | null;
   document: {
     normalizedFormat?: string | null;
     mimeType?: string | null;
@@ -630,6 +632,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       });
       if (pending.length === 0) return;
       await embedSummaries(pending, true);
+      await deps.flushUsage?.();
+      await assertMayWrite();
       // The registry row exists before the summary row does, so a row in the table always has a registry row that
       // names it: a later rebuild finds and removes it even if this build dies between the two writes.
       await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "pending")) });
@@ -657,9 +661,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
      * the project or was corrected (the caller's catch removes what the build wrote), and stops the build when
      * another one took the tree over.
      */
-    const assertMayWrite = async (): Promise<void> => {
-      const standing = await summaryTreeBuildStanding(deps.sql, scope, documentId, owner);
-      if (deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
+    const assertMayWrite = async (sql = deps.sql): Promise<void> => {
+      const execution = input.executionGeneration === undefined ? undefined : { runId, generation: input.executionGeneration };
+      const standing = await summaryTreeBuildStanding(sql, scope, documentId, owner, execution);
+      if (standing === "stale" || deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
       if (standing === "holding") return;
       if (standing === "taken-over") {
         takenOver = true;
@@ -947,6 +952,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
 
     // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
     const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      if (input.executionGeneration !== undefined) await assertMayWrite(tx);
       const keep = nodeIds.slice(0, tree.nodes.length);
       const stale = await staleSummaryTreeNodeIds(tx, scope, documentId, keep);
       if (stale.length > 0) {

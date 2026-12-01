@@ -193,6 +193,7 @@ export interface SummaryTreeDocumentRun {
   scope: { orgId: string; projectId: string };
   /** The run the summary rows are stamped with: the run that indexed the document's current chunks. */
   runId: string;
+  executionGeneration?: string | null;
   /** A backfill is billed under its own job even though it uses the document's ingest run. */
   backfillJobId?: string;
   /** `<run root>` of that run (`runArtifactRoot` / `documentArtifactRoot`); the text artifact goes under it. */
@@ -418,6 +419,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
     scope,
     documentId: document.id,
     runId: args.runId,
+    executionGeneration: args.executionGeneration,
     document,
     runRoot: args.runRoot,
     space: { model: profile?.model ?? "", dimensions: profile?.dimensions ?? 0 },
@@ -571,6 +573,7 @@ export class SummaryTreeStage implements Stage {
             pipeline,
             scope: { orgId, projectId },
             runId: state.run.id,
+            executionGeneration: state.executionGeneration ?? null,
             runRoot: runArtifactRoot(state.run, document.userId),
             document: {
               id: document.id,
