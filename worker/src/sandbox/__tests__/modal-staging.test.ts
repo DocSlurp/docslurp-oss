@@ -313,6 +313,8 @@ const lifecycleConfig = {
   cpu: 1,
   memoryMb: 512,
   sessionTimeoutSeconds: 60,
+  // Deterministic tests: no random canaries (the restore canary always runs).
+  scannerCanaryRate: 0,
 };
 
 class NotFound extends Error {}
@@ -353,6 +355,8 @@ function fakeSdk(
     killFailsInVm?: number;
     /** The scanner VM's root process check output (vm, nth check in that VM); default: one clamd, unchanged. */
     integrity?: (vm: number, nth: number) => string;
+    /** The canary's exit on restored VMs (number, or by the nth canary on that VM). */
+    selfTestExitFromRestore?: number | ((nth: number) => number);
     /** The image lock fails on restored VMs only. */
     lockFailsFromRestore?: boolean;
     /** Restored VMs list job roots other than the build's. */
@@ -448,6 +452,7 @@ function fakeSdk(
     scannerEvents: [] as string[],
     integrityChecks: [] as number[],
     restoredVms: [] as number[],
+    canaries: [] as number[],
     jobRootListings: 0,
     /** When each VM was created and terminated (index = VM number - 1). */
     createdAt: [] as number[],
@@ -511,7 +516,7 @@ function fakeSdk(
       if (argv[0] === "python3" && argv[3]?.startsWith("# docslurp-clamd-integrity")) {
         const nth = (state.integrityChecks[vm] = (state.integrityChecks[vm] ?? 0) + 1);
         state.scannerEvents.push(`integrity:${vm}`);
-        return finished(opts.integrity?.(vm, nth) ?? JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [[1, 1, "/init"], [100, 5, "/usr/sbin/clamd"]], defs: true }));
+        return finished(opts.integrity?.(vm, nth) ?? JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd", 3, ["/usr/sbin/clamd"]]], procs: [[1, 1, "/init"], [100, 5, "/usr/sbin/clamd"]], defs: true }));
       }
       if (argv[0] === "python3" && argv[3]?.includes("egress blocked")) { state.scannerEvents.push(`egress:${vm}`); return finished(opts.egressOpen ? "egress open 1.1.1.1" : "egress blocked", opts.egressOpen ? 3 : 0); }
       if (argv[0] === "/bin/sh" && argv[2]?.startsWith("set -eu\ninstall")) { state.scannerEvents.push(`setup:${vm}`); return finished("", 0); }
@@ -519,6 +524,11 @@ function fakeSdk(
       if (argv[0] === "clamdscan" && argv.includes("--version")) return finished(`ClamAV 1.4.6/${opts.scannerVersion ?? 28180}/Wed Nov 11 06:24:27 2026\n`);
       if (argv[0] === "clamdscan" && argv.at(-1)?.endsWith("self-test.txt")) {
         state.scannerEvents.push(`self-test:${vm}`);
+        if (state.restoredVms.includes(vm) && opts.selfTestExitFromRestore !== undefined) {
+          const nth = (state.canaries[vm] = (state.canaries[vm] ?? 0) + 1);
+          const exit = typeof opts.selfTestExitFromRestore === "function" ? opts.selfTestExitFromRestore(nth) : opts.selfTestExitFromRestore;
+          return finished(exit === 0 ? "" : `${argv.at(-1)}: Eicar-Test-Signature FOUND`, exit);
+        }
         return finished(opts.selfTestExit === 0 ? "" : `${argv.at(-1)}: Eicar-Test-Signature FOUND`, opts.selfTestExit ?? 1);
       }
       if (argv[0] === "clamdscan" && /-canary\.\w+$/.test(argv.at(-1) ?? "")) {
@@ -2303,8 +2313,14 @@ describe("modal image default", () => {
   });
 });
 
+function integrityJson(opts: { pid?: number; start?: number; threads?: number; maps?: string[]; extra?: boolean }): string {
+  const pid = opts.pid ?? 100, start = opts.start ?? 5;
+  return JSON.stringify({ clamd: [[pid, start, "/usr/sbin/clamd", opts.threads ?? 3, opts.maps ?? ["/usr/sbin/clamd"]]], procs: [[1, 1, "/init"], [pid, start, "/usr/sbin/clamd"], ...(opts.extra ? [[300, 50, "/usr/bin/nc"]] : [])], defs: true });
+}
+
 const REGISTRY_KEY = "k".repeat(40);
-const registryConfig = { scannerRegistry: "docslurp-scanner-snapshots-test", scannerRegistryKey: REGISTRY_KEY };
+const REGISTRY_SCOPE = "docslurp-scanner-snapshots-test|";
+const registryConfig = { scannerRegistry: "docslurp-scanner-snapshots-test", scannerRegistryKey: REGISTRY_KEY, scannerRegistryScope: REGISTRY_SCOPE, scannerCanaryRate: 0 };
 /** The fake VM's job-root listing, as a snapshot built in it records. */
 const LISTING = jobRootsListingDigest("/tmp 40000 0 0");
 
@@ -2436,17 +2452,17 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const config = { ...lifecycleConfig, ...registryConfig };
     const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28181 };
     const key = scannerSnapshotKey(config, config, ["us"], spec);
-    registry.set(scannerRegistryPartition(key), [scannerRegistryRecord(REGISTRY_KEY, key, "sn-mismatched", LISTING)]);
+    registry.set(scannerRegistryPartition(key), [scannerRegistryRecord(REGISTRY_KEY, REGISTRY_SCOPE, key, "sn-mismatched", LISTING)]);
     // The restored daemon answers 28180.
     const { state, sdk } = fakeSdk({ exec: async () => finished(""), registry });
     const provider = createModalProvider(async () => sdk);
     await expect(provider.openSession(config, { activityId: "q", scanner: spec })).rejects.toThrow(/reports signature version 28180, expected 28181/);
     expect(state.scannerEvents).toContain("restore:1:sn-mismatched");
     expect(state.commands).toHaveLength(0);
-    // M2: never restored again here: the next open builds locally (whose daemon then fails the version check at build).
+    // M2: never restored again here, and (r2 M-B) the rebuild backs off: the next open fails at once, without a build.
     await expect(provider.openSession(config, { activityId: "q", scanner: spec })).rejects.toThrow(/expected 28181/);
     expect(state.scannerEvents.filter((event) => event.startsWith("restore:") && event.endsWith(":sn-mismatched"))).toHaveLength(1);
-    expect(state.scannerEvents.some((event) => event.startsWith("build-create:"))).toBe(true);
+    expect(state.scannerEvents.some((event) => event.startsWith("build-create:"))).toBe(false);
   });
 
   it("H2: unsigned or wrongly signed registry records are ignored: the worker builds its own snapshot", async () => {
@@ -2456,7 +2472,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const key = scannerSnapshotKey(config, config, ["us"], spec);
     registry.set(scannerRegistryPartition(key), [
       { v: 2, key, snapshotId: "sn-unsigned", builtAt: Date.now(), listing: LISTING },
-      scannerRegistryRecord("y".repeat(40), key, "sn-other-key", LISTING),
+      scannerRegistryRecord("y".repeat(40), REGISTRY_SCOPE, key, "sn-other-key", LISTING),
       { v: 1, key, snapshotId: "sn-v1", builtAt: Date.now() },
     ]);
     const { state, sdk } = fakeSdk({ exec: async () => finished(""), registry });
@@ -2477,10 +2493,13 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   });
 
   it.each([
-    ["clamd was replaced (another pid)", (nth: number) => JSON.stringify({ clamd: [[nth > 1 ? 101 : 100, 5, "/usr/sbin/clamd"]], procs: [[1, 1, "/init"], [nth > 1 ? 101 : 100, 5, "/usr/sbin/clamd"]], defs: true }), "clamd-replaced"],
-    ["clamd restarted (another start time)", (nth: number) => JSON.stringify({ clamd: [[100, nth > 1 ? 9 : 5, "/usr/sbin/clamd"]], procs: [[100, nth > 1 ? 9 : 5, "/usr/sbin/clamd"]], defs: true }), "clamd-replaced"],
-    ["a new process appeared", (nth: number) => JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [[100, 5, "/usr/sbin/clamd"], ...(nth > 1 ? [[300, 50, "/usr/bin/nc"]] : [])], defs: true }), "unexpected-processes:1"],
-    ["the check output is malformed", (nth: number) => (nth > 1 ? "not json" : JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [[100, 5, "/usr/sbin/clamd"]], defs: true })), "check-malformed"],
+    // The first two checks are the restore's (before and after its canary); the third follows the scan.
+    ["clamd was replaced (another pid)", (nth: number) => integrityJson({ pid: nth > 2 ? 101 : 100 }), "clamd-replaced"],
+    ["clamd restarted (another start time)", (nth: number) => integrityJson({ start: nth > 2 ? 9 : 5 }), "clamd-replaced"],
+    ["a new process appeared", (nth: number) => integrityJson({ extra: nth > 2 }), "unexpected-processes:1"],
+    ["clamd grew threads past its pool", (nth: number) => integrityJson({ threads: nth > 2 ? 40 : 3 }), "clamd-threads:40"],
+    ["clamd mapped new executable code (a memfd)", (nth: number) => integrityJson({ maps: nth > 2 ? ["/usr/sbin/clamd", "/memfd:x (deleted)"] : ["/usr/sbin/clamd"] }), "clamd-mappings"],
+    ["the check output is malformed", (nth: number) => (nth > 2 ? "not json" : integrityJson({})), "check-malformed"],
   ])("H1: after a scan, %s: error verdict, VM recycled", async (_label, integrity, reason) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const { state, scanner } = open({ integrity: (_vm, nth) => integrity(nth), exec: async () => finished("") });
@@ -2509,15 +2528,108 @@ describe("modal scanner sessions (quarantine Q1)", () => {
 
   it.each([
     ["the restored job roots differ from the snapshot's", { restoreListingDiffers: true }, /job roots differ/],
-    ["this signature set's definitions are absent", { integrity: () => JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [], defs: false }) }, /not this signature set/],
+    ["this signature set's definitions are absent", { integrity: () => JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd", 3, []]], procs: [], defs: false }) }, /not this signature set/],
   ])("M1/L9: a restored VM is refused when %s, and its snapshot is never restored again", async (_label, opts, message) => {
     const { state, provider } = open({ exec: async () => finished(""), ...opts });
     const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
     await expect(provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec })).rejects.toThrow(message);
-    await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec }).catch(() => {});
-    // The second open rebuilt (M2): two builds, never two restores of the first snapshot.
-    expect(state.snapshots).toBe(2);
-    expect(state.scannerEvents.filter((event) => event === "restore:2:sn-1")).toHaveLength(1);
+    // The snapshot is dropped (M2) and its rebuild backs off (r2 M-B): the next open fails at once, no build, no restore.
+    await expect(provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec })).rejects.toThrow(message);
+    expect(state.snapshots).toBe(1);
+    expect(state.restores).toBe(1);
+  });
+
+  it("r2 M-B: a transient restore failure keeps the snapshot: the next VM restores from it without a rebuild", async () => {
+    let fail = true;
+    const { state, sdk } = fakeSdk({ exec: async () => finished("") });
+    const restore = (sdk as unknown as { ModalClient: new () => { sandboxes: { experimentalFromSnapshot: unknown } } }).ModalClient;
+    const provider = createModalProvider(async () => {
+      const Patched = class extends (restore as unknown as new () => { sandboxes: { experimentalFromSnapshot: (...args: unknown[]) => Promise<unknown> } }) {
+        constructor() {
+          super();
+          const original = this.sandboxes.experimentalFromSnapshot;
+          this.sandboxes.experimentalFromSnapshot = async (...args: unknown[]) => { if (fail) { fail = false; throw new Error("deadline exceeded"); } return original(...args); };
+        }
+      };
+      return { ...sdk, ModalClient: Patched } as unknown as ModalSdk;
+    });
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
+    await expect(provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec })).rejects.toThrow(/deadline/);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec });
+    expect(state.snapshots).toBe(1);
+    await session.close();
+  });
+
+  it("r2 H1 b: every restore scans an EICAR canary first; a VM that misses it is refused and its snapshot retired", async () => {
+    const { state, provider } = open({ exec: async () => finished("") });
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec });
+    // The build's self-test (VM 1) and the restore's canary (VM 2).
+    expect(state.scannerEvents).toContain("self-test:2");
+    await session.close();
+    const missed = open({ exec: async () => finished(""), selfTestExitFromRestore: 0 });
+    await expect(missed.provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec })).rejects.toThrow(/canary/);
+    expect(missed.state.snapshots).toBe(1);
+  });
+
+  it("r2 H1 b: a random canary after a scan that the daemon misses: error verdict, VM recycled, snapshot retired", async () => {
+    const { state, sdk } = fakeSdk({ exec: async () => finished(""), selfTestExitFromRestore: (n: number) => (n > 1 ? 0 : 1) });
+    const provider = createModalProvider(async () => sdk);
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
+    const session = await provider.openSession({ ...lifecycleConfig, scannerCanaryRate: 1 }, { activityId: "q", scanner: spec });
+    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(result.exitCode).toBe(2);
+    expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
+    await session.close();
+  });
+
+  it("r2 H1 a: a detection name that is not in the loaded set is an error verdict and recycles the VM", async () => {
+    const { state, sdk } = fakeSdk({ exec: async () => finished("/tmp/x: Made.Up.Name FOUND\n", 1) });
+    const provider = createModalProvider(async () => sdk);
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, knownName: async (name: string) => name === "Eicar-Test-Signature" };
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec });
+    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(result).toMatchObject({ exitCode: 2, stdout: "" });
+    expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
+    await session.close();
+  });
+
+  it("r2: two documents scan at once on two VMs of one shared session, each with its own result", async () => {
+    const gates: Array<() => void> = [];
+    const { state, sdk } = fakeSdk({ exec: async (argv) => { await new Promise<void>((resolve) => gates.push(resolve)); return finished(argv.at(-1) === "/tmp/b" ? "/tmp/b: Eicar-Test-Signature FOUND\n" : "", argv.at(-1) === "/tmp/b" ? 1 : 0); } });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession({ ...lifecycleConfig, vmsPerActivity: 2, vmsPerWorker: 4 }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 } });
+    const a = session.run!({ ...command, args: ["--fdpass", "/tmp/a"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    const b = session.run!({ ...command, args: ["--fdpass", "/tmp/b"], requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
+    while (gates.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+    gates.forEach((open) => open());
+    const [ra, rb] = await Promise.all([a, b]);
+    expect([ra.exitCode, rb.exitCode]).toEqual([0, 1]);
+    expect(rb.stdout).toContain("/tmp/b");
+    expect(ra.stdout).toBe("");
+    expect(new Set(state.commandVms).size).toBe(2);
+    await session.close();
+  });
+
+  it("r2 M-E: past the waiter cap a scan is refused at once (retryable)", async () => {
+    const gates: Array<() => void> = [];
+    const { sdk } = fakeSdk({ exec: async () => { await new Promise<void>((resolve) => gates.push(resolve)); return finished(""); } });
+    const provider = createModalProvider(async () => sdk);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const session = await provider.openSession({ ...lifecycleConfig, vmsPerActivity: 1, scannerMaxWaiters: 1 }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 } });
+    const run = (doc: string) => session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: doc });
+    const first = run("d1");
+    while (gates.length < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = run("d2");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await expect(run("d3")).rejects.toThrow(/queue is full/);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("scanner_queue_full"));
+    gates.shift()!();
+    await first;
+    while (gates.length < 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    gates.shift()!();
+    await second;
+    await session.close();
   });
 
   it("M3: any non-scan command in a scanner session recycles that VM before the next scan", async () => {

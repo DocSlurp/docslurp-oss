@@ -102,8 +102,11 @@ async function record(row: Record<string, unknown>): Promise<void> {
     const error = vi.spyOn(console, "error");
     const log = vi.spyOn(console, "log");
     const docs = 6;
+    const count = (pattern: string) => log.mock.calls.filter(([line]) => String(line).includes(pattern)).length;
+    const perArm: Record<string, { restores: number; recycles: number }> = {};
     for (const reuse of ["off", "on"] as const) {
       process.env.DOCSLURP_QUARANTINE_SCANNER_REUSE = reuse;
+      const [restoresBefore, recyclesBefore] = [count("status=scanner-vm-restored"), count("status=scanner-vm-recycled")];
       for (let i = 0; i < docs; i++) {
         const source = await file(`${reuse}-${i}.pdf`, i === 2 ? EICAR : PDF);
         const started = Date.now();
@@ -111,7 +114,11 @@ async function record(row: Record<string, unknown>): Promise<void> {
         await record({ arm: `reuse-${reuse}`, doc: i, status: result.status, ms: Date.now() - started, exitCode: result.exitCode, stderr: result.stderr?.slice(0, 300), stdout: result.stdout?.slice(0, 300) });
         expect(result.status).toBe(i === 2 ? "infected" : "clean");
       }
+      perArm[reuse] = { restores: count("status=scanner-vm-restored") - restoresBefore, recycles: count("status=scanner-vm-recycled") - recyclesBefore };
+      await record({ arm: `reuse-${reuse}-vms`, ...perArm[reuse] });
     }
+    // Reuse: one restore and no recycle across every sequential scan (council #602 r2 M-D).
+    expect(perArm.on).toEqual({ restores: 1, recycles: 0 });
     const integrity = error.mock.calls.filter(([line]) => String(line).includes("scanner-vm-integrity"));
     const restores = log.mock.calls.filter(([line]) => String(line).includes("status=scanner-vm-restored")).length;
     await record({ arm: "integrity", falsePositives: integrity.map(([line]) => String(line)), restores });

@@ -36,7 +36,7 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { CLAM_SIGNATURE_NAME, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { CLAM_SIGNATURE_NAME, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
 import { LeasedScannerScope, ScannerSessionPool, type ScannerLease } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
@@ -1485,14 +1485,22 @@ export class CommandRunner {
   ): Promise<T> {
     if (!scannerPool) {
       scannerPool = new ScannerSessionPool({
-        openSession: (spec) => sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, { activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`, scanner: spec }),
+        openSession: (spec) => {
+          // Detection names are checked against the loaded set's names, indexed on this host (council #602 r2 H1 a).
+          const names = signatureNameIndex(spec.signatureSetHash, spec.definitionsDir);
+          return sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, {
+            activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`,
+            scanner: { ...spec, knownName: async (name) => knownDetectionName(await names, name) },
+          });
+        },
         ...(sandbox.provider.prepareScanner ? { prepare: (spec) => sandbox.provider.prepareScanner!(sandbox.config, spec) } : {}),
         fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy(env).maxSignatureAgeHours),
         maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
       });
       const pool = scannerPool;
-      // The provider's drain() (worker shutdown) closes the shared sessions too.
+      // The provider's drain() closes the shared sessions too, and so does process shutdown (no host calls drain today).
       registerScannerDrain(() => pool.drain());
+      installScannerShutdownDrain(() => pool.drain());
     }
     const staged = await stageClamDefinitions(policy.databaseDirectory);
     let header: ClamDefinitionsHeader;
@@ -1567,7 +1575,7 @@ export class CommandRunner {
       // Only a session-level failure retires the shared session (council #602 M4); an abort, a timeout or a failure of
       // one VM (the provider already replaced it) does not.
       const infrastructure = findSandboxInfrastructureError(error);
-      if (infrastructure && !signal?.aborted && /session is closed|sandbox creation failed/.test(infrastructure.message)) failed = true;
+      if (infrastructure?.sessionLevel && !signal?.aborted) failed = true;
       throw error;
     } finally {
       if (leased.teardownError) {
@@ -3096,6 +3104,53 @@ export async function resetScannerPoolForTests(): Promise<void> {
   const pool = scannerPool;
   scannerPool = undefined;
   await pool?.drain();
+}
+
+/** Detection-name indexes of staged signature sets, by set hash (the latest two). */
+const signatureNameIndexes = new Map<string, Promise<Float64Array>>();
+
+function signatureNameIndex(hash: string, dir: string): Promise<Float64Array> {
+  let index = signatureNameIndexes.get(hash);
+  if (!index) {
+    const started = Date.now();
+    index = (async () => {
+      const files = (await readdir(dir)).filter((name) => /^(?:main|daily|bytecode)\.(?:cvd|cld)$/.test(name)).map((name) => path.join(dir, name));
+      const hashes = await signatureNameHashes(files);
+      console.log(`[quarantine] status=signature-names-indexed names=${hashes.length} ms=${Date.now() - started} signature_set=${hash.slice(0, 16)}`);
+      return hashes;
+    })();
+    // A failed index is retried by the next session (its scans' detections are error verdicts meanwhile).
+    index.catch(() => signatureNameIndexes.delete(hash));
+    signatureNameIndexes.set(hash, index);
+    while (signatureNameIndexes.size > 2) signatureNameIndexes.delete(signatureNameIndexes.keys().next().value!);
+  }
+  return index;
+}
+
+const shutdownDrainInstalled = new WeakSet<object>();
+
+/**
+ * Close the shared scanner sessions at process shutdown (council #602 r2 M-A): once, on SIGTERM, SIGINT and beforeExit,
+ * bounded to 10 s. Other handlers keep their behaviour; when this was the only handler of a signal, the signal is raised
+ * again after the drain so the process still exits as it would have.
+ */
+export function installScannerShutdownDrain(drain: () => Promise<void>, proc: NodeJS.Process = process, boundMs = 10_000): void {
+  if (shutdownDrainInstalled.has(proc)) return;
+  shutdownDrainInstalled.add(proc);
+  let draining: Promise<void> | undefined;
+  const run = () => (draining ??= Promise.race([
+    drain().catch((error: unknown) => console.warn(`[quarantine] status=scanner-shutdown-drain-failed: ${error instanceof Error ? error.message : String(error)}`)),
+    new Promise<void>((resolve) => setTimeout(resolve, boundMs).unref()),
+  ]));
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    const handler = () => {
+      const alone = proc.listenerCount(signal) === 1;
+      proc.removeListener(signal, handler);
+      void run().then(() => { if (alone) proc.kill(proc.pid, signal); });
+    };
+    proc.on(signal, handler);
+  }
+  proc.once("beforeExit", () => { void run(); });
 }
 
 /** Whether signatures dated `signatureTimeMs` are within `maxAgeHours` (and not dated more than an hour ahead). */

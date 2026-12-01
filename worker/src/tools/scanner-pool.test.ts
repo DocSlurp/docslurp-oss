@@ -11,7 +11,11 @@ import {
   clamOutputNamesValid,
   parseScannerIntegrity,
   scannerIntegrityChanged,
+  scannerIntegrityArgv,
+  signatureNameHashes,
+  knownDetectionName,
 } from "../sandbox/providers/modal/scanner.js";
+import path from "node:path";
 import type { SandboxSession, ScannerSessionSpec } from "../sandbox/types.js";
 import { ScannerSessionPool, type ScannerCandidate } from "./scanner-pool.js";
 
@@ -65,6 +69,7 @@ describe("scanner session pool (warm reuse)", () => {
     const c = pool.acquire(candidate("a"));
     expect(c.entry).not.toBe(a.entry);
     await b.release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(closed).toHaveLength(1);
     expect(one.release).toHaveBeenCalled();
     expect(pool.retiredInUse).toBe(0);
@@ -81,6 +86,7 @@ describe("scanner session pool (warm reuse)", () => {
     await a.release();
     expect(closed).toEqual([]);
     await b.release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(closed).toHaveLength(1);
   });
 
@@ -96,6 +102,15 @@ describe("scanner session pool (warm reuse)", () => {
     const b = pool.acquire(candidate("a"));
     expect(b.entry).not.toBe(a.entry);
     await expect(b.entry.scope.get()).resolves.toBeDefined();
+  });
+
+  it("r2 M-A: after drain no session opens: acquire refuses (retryable) and releases the staged copy", async () => {
+    const { pool, opened } = harness();
+    await pool.drain();
+    const late = candidate("a");
+    expect(() => pool.acquire(late)).toThrow(/draining/);
+    expect(late.release).toHaveBeenCalled();
+    expect(opened).toHaveLength(0);
   });
 
   it("drain retires the current session and closes it when idle", async () => {
@@ -224,48 +239,131 @@ describe("scanner settings and registry records", () => {
   it("picks the newest record for exactly the key, ignoring other keys, malformed, expired and unrestorable ones", () => {
     const now = 10 * SCANNER_REGISTRY_TTL_MS;
     const secret = "s".repeat(40);
+    const scope = "queue-prod|main";
     const listing = "0".repeat(64);
-    const forged = { ...scannerRegistryRecord(secret, "k", "sn-forged", listing, now), snapshotId: "sn-swapped" };
+    const forged = { ...scannerRegistryRecord(secret, scope, "k", "sn-forged", listing, now), snapshotId: "sn-swapped" };
     const records = [
-      scannerRegistryRecord(secret, "k", "sn-old", listing, now - 1000),
-      scannerRegistryRecord(secret, "k", "sn-new", listing, now - 10),
-      scannerRegistryRecord(secret, "other", "sn-other", listing, now),
-      scannerRegistryRecord(secret, "k", "sn-expired", listing, now - SCANNER_REGISTRY_TTL_MS - 1),
-      scannerRegistryRecord("w".repeat(40), "k", "sn-wrong-key", listing, now),
+      scannerRegistryRecord(secret, scope, "k", "sn-old", listing, now - 1000),
+      scannerRegistryRecord(secret, scope, "k", "sn-new", listing, now - 10),
+      scannerRegistryRecord(secret, scope, "other", "sn-other", listing, now),
+      scannerRegistryRecord(secret, scope, "k", "sn-expired", listing, now - SCANNER_REGISTRY_TTL_MS - 1),
+      scannerRegistryRecord("w".repeat(40), scope, "k", "sn-wrong-key", listing, now),
       forged,
       { v: 2, key: "k", snapshotId: "sn-unsigned", builtAt: now, listing },
       { v: 1, key: "k", snapshotId: "sn-v1", builtAt: now },
       "garbage",
       null,
     ];
-    expect(pickScannerRegistryRecord(secret, records, "k", now)?.snapshotId).toBe("sn-new");
-    expect(pickScannerRegistryRecord(secret, records, "k", now, new Set(["sn-new"]))?.snapshotId).toBe("sn-old");
-    expect(pickScannerRegistryRecord(secret, records, "missing", now)).toBeUndefined();
+    expect(pickScannerRegistryRecord(secret, scope, records, "k", now)?.snapshotId).toBe("sn-new");
+    expect(pickScannerRegistryRecord(secret, scope, records, "k", now, new Set(["sn-new"]))?.snapshotId).toBe("sn-old");
+    expect(pickScannerRegistryRecord(secret, scope, records, "missing", now)).toBeUndefined();
+    // r2 M2: a record signed for another queue or Modal environment never verifies here, even with the same key.
+    expect(pickScannerRegistryRecord(secret, "queue-dev|dev", records, "k", now)).toBeUndefined();
     expect(scannerRegistryPartition("k")).toMatch(/^s[0-9a-f]{40}$/);
     expect(scannerRegistryPartition("k")).not.toBe(scannerRegistryPartition("other"));
   });
 });
 
 describe("scanner VM integrity probe", () => {
-  const base = { clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [[1, 1, "/init"], [100, 5, "/usr/sbin/clamd"]], defs: true };
+  const clamd = (over: Partial<{ pid: number; start: number; threads: number; maps: string[] }> = {}) => [over.pid ?? 100, over.start ?? 5, "/usr/sbin/clamd", over.threads ?? 3, over.maps ?? ["/usr/sbin/clamd"]];
+  const base = { clamd: [clamd()], procs: [[1, 1, "/init"], [100, 5, "/usr/sbin/clamd"]], defs: true };
   it("parses one clamd with its signature set present, and refuses anything else", () => {
     expect(parseScannerIntegrity(JSON.stringify(base))).not.toBeNull();
     expect(parseScannerIntegrity(JSON.stringify({ ...base, clamd: [] }))).toBeNull();
-    expect(parseScannerIntegrity(JSON.stringify({ ...base, clamd: [...base.clamd, [101, 6, "/usr/sbin/clamd"]] }))).toBeNull();
+    expect(parseScannerIntegrity(JSON.stringify({ ...base, clamd: [clamd(), clamd({ pid: 101 })] }))).toBeNull();
     expect(parseScannerIntegrity(JSON.stringify({ ...base, defs: false }))).toBeNull();
     expect(parseScannerIntegrity("junk")).toBeNull();
   });
-  it("reports a replaced clamd and added processes; a process that exited is fine", () => {
+  it("reports a replaced clamd, extra threads, new executable mappings and added processes; an exited process is fine", () => {
     const was = parseScannerIntegrity(JSON.stringify(base))!;
+    const with_ = (over: object) => ({ ...was, ...over }) as typeof was;
     expect(scannerIntegrityChanged(was, was)).toBeNull();
-    expect(scannerIntegrityChanged(was, { ...was, procs: [[100, 5, "/usr/sbin/clamd"]] })).toBeNull();
-    expect(scannerIntegrityChanged(was, { ...was, clamd: [[100, 6, "/usr/sbin/clamd"]] })).toBe("clamd-replaced");
-    expect(scannerIntegrityChanged(was, { ...was, procs: [...was.procs, [200, 9, "/bin/sh"]] })).toBe("unexpected-processes:1");
+    expect(scannerIntegrityChanged(was, with_({ procs: [[100, 5, "/usr/sbin/clamd"]] }))).toBeNull();
+    expect(scannerIntegrityChanged(was, with_({ clamd: [clamd({ threads: 6 })] }))).toBeNull();
+    expect(scannerIntegrityChanged(was, with_({ clamd: [clamd({ start: 6 })] }))).toBe("clamd-replaced");
+    expect(scannerIntegrityChanged(was, with_({ clamd: [clamd({ threads: 40 })] }))).toBe("clamd-threads:40");
+    expect(scannerIntegrityChanged(was, with_({ clamd: [clamd({ maps: ["/usr/sbin/clamd", "/memfd:x (deleted)"] })] }))).toBe("clamd-mappings");
+    expect(scannerIntegrityChanged(was, with_({ procs: [...was.procs, [200, 9, "/bin/sh"]] }))).toBe("unexpected-processes:1");
   });
   it("accepts only short, plain detection names", () => {
     expect(clamOutputNamesValid("/tmp/a: Eicar-Test-Signature FOUND\n")).toBe(true);
     expect(clamOutputNamesValid("/tmp/a: Heuristics.Limits.Exceeded.MaxFileSize FOUND")).toBe(true);
     expect(clamOutputNamesValid("/tmp/a: secret text FOUND")).toBe(false);
     expect(clamOutputNamesValid(`/tmp/a: ${"A".repeat(129)} FOUND`)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "linux")("the real probe script runs and reports the same state twice (no self or zombie false positives)", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(path.join(tmpdir(), "docslurp-integrity-"));
+    try {
+      const argv = scannerIntegrityArgv(dir);
+      const run = () => JSON.parse(execFileSync(argv[0]!, argv.slice(1), { encoding: "utf8" })) as { clamd: unknown[]; procs: unknown[]; defs: boolean };
+      const first = run();
+      const second = run();
+      expect(first.defs).toBe(true);
+      expect(second.procs).toEqual(first.procs);
+      // The probe never lists itself or its parent (this process).
+      expect((first.procs as Array<[number]>).some(([pid]) => pid === process.pid)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("detection names of a signature set", () => {
+  it("indexes the names of a database's hash, body and logical files, and knows the heuristics", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { gzipSync } = await import("node:zlib");
+    const dir = mkdtempSync(path.join(tmpdir(), "docslurp-names-"));
+    const entry = (name: string, body: string) => {
+      const header = Buffer.alloc(512);
+      header.write(name, 0, "latin1");
+      header.write(body.length.toString(8).padStart(11, "0") + "\0", 124, "latin1");
+      const data = Buffer.alloc(Math.ceil(body.length / 512) * 512);
+      data.write(body, 0, "latin1");
+      return Buffer.concat([header, data]);
+    };
+    const tar = Buffer.concat([entry("daily.hdb", "44d88612fea8a8f36de82e1278abb02f:68:Eicar-Test-Signature\n"), entry("daily.ndb", "Win.Trojan.Body-1:0:*:deadbeef\n"), entry("daily.ldb", "Doc.Macro.Logic-2;Engine:51-255,Target:2;0;41\n"), Buffer.alloc(1024)]);
+    const file = path.join(dir, "daily.cvd");
+    writeFileSync(file, Buffer.concat([Buffer.alloc(512, 32), gzipSync(tar)]));
+    try {
+      const names = await signatureNameHashes([file]);
+      expect(names.length).toBe(3);
+      for (const name of ["Eicar-Test-Signature", "Win.Trojan.Body-1", "Doc.Macro.Logic-2", "Heuristics.Encrypted.Zip", "Heuristics.Limits.Exceeded.MaxRecursion"]) expect(knownDetectionName(names, name)).toBe(true);
+      for (const name of ["Made.Up", "Eicar-Test-Signaturf", "Heuristics.Encrypted.Anything"]) expect(knownDetectionName(names, name)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("scanner shutdown drain (council #602 r2 M-A)", () => {
+  it("drains once on SIGTERM, then re-raises the signal when it was the only handler", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { installScannerShutdownDrain } = await import("./runner.js");
+    const proc = Object.assign(new EventEmitter(), { pid: 4242, kill: vi.fn() }) as unknown as NodeJS.Process;
+    const drain = vi.fn(async () => {});
+    installScannerShutdownDrain(drain, proc, 1_000);
+    installScannerShutdownDrain(drain, proc, 1_000);
+    proc.emit("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(drain).toHaveBeenCalledTimes(1);
+    expect(proc.kill).toHaveBeenCalledWith(4242, "SIGTERM");
+  });
+
+  it("leaves other handlers in charge: no re-raise when another SIGINT handler exists, and a hung drain is bounded", async () => {
+    const { EventEmitter } = await import("node:events");
+    const { installScannerShutdownDrain } = await import("./runner.js");
+    const proc = Object.assign(new EventEmitter(), { pid: 4243, kill: vi.fn() }) as unknown as NodeJS.Process;
+    const other = vi.fn();
+    proc.on("SIGINT", other);
+    installScannerShutdownDrain(() => new Promise<void>(() => {}), proc, 20);
+    proc.emit("SIGINT");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(other).toHaveBeenCalled();
+    expect(proc.kill).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
 import { closeSandboxQuietly, SandboxSessionScope } from "../sandbox/session-context.js";
-import type { SandboxSession, ScannerSessionSpec } from "../sandbox/types.js";
+import { SandboxInfrastructureError, type SandboxSession, type ScannerSessionSpec } from "../sandbox/types.js";
 
 /**
  * Warm reuse of malware scanner sessions (quarantine, DOCSLURP_QUARANTINE_SCANNER_REUSE, default on).
@@ -100,6 +100,7 @@ export function scannerPoolKey(spec: Pick<ScannerSessionSpec, "signatureSetHash"
 
 export class ScannerSessionPool {
   private current: PooledScanner | undefined;
+  private drained = false;
   /** Retired sessions some document may still hold (gauge, drain). */
   private readonly draining = new Set<PooledScanner>();
   private preparing: string | undefined;
@@ -134,10 +135,16 @@ export class ScannerSessionPool {
    * documents arriving together never open two sessions.
    */
   acquire(candidate: ScannerCandidate): ScannerLease {
+    // After drain (worker shutdown) no session opens again: the scan fails retryably (council #602 r2 M-A).
+    if (this.drained) {
+      this.releaseStaged(candidate);
+      throw new SandboxInfrastructureError("scanner sessions are draining (worker shutdown); retry on another worker");
+    }
     const spec: ScannerSessionSpec = { definitionsDir: candidate.staged.dir, signatureSetHash: candidate.staged.hash, expectedVersion: candidate.header.version };
     const key = scannerPoolKey(spec);
     let entry = this.current;
-    if (entry && (entry.retired || this.now() - entry.openedAt >= this.deps.maxAgeMs)) {
+    if (entry && entry.retired) entry = undefined;
+    if (entry && this.now() - entry.openedAt >= this.deps.maxAgeMs) {
       this.retire(entry, "max-age");
       entry = undefined;
     }
@@ -147,7 +154,8 @@ export class ScannerSessionPool {
       entry = undefined;
     }
     // A document that staged an older set than the one serving uses the newer one (council #602 L3).
-    if (entry && entry.key !== key && candidate.header.version < entry.header.version) {
+    // Equal version with another hash (a partly written update): keep the serving set rather than flip between them (L-5).
+    if (entry && entry.key !== key && candidate.header.version <= entry.header.version) {
       this.releaseStaged(candidate);
       return this.lease(entry);
     }
@@ -176,6 +184,7 @@ export class ScannerSessionPool {
 
   /** Stop taking documents (worker shutdown); every session closes when its last document is done. */
   async drain(): Promise<void> {
+    this.drained = true;
     if (this.current) this.retire(this.current, "drain");
     await Promise.all([...this.draining].map((entry) => this.closeIfIdle(entry)));
   }
@@ -191,7 +200,8 @@ export class ScannerSessionPool {
         released = true;
         entry.refs = Math.max(0, entry.refs - 1);
         if (failed) this.retire(entry, "session-failure");
-        await this.closeIfIdle(entry);
+        // The last document of a retired session never waits for its VMs to stop (L-9).
+        quietly(this.closeIfIdle(entry), this.log, "close");
       },
     };
   }
