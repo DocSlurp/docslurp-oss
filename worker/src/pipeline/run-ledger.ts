@@ -9,11 +9,11 @@ import type {
 } from "../models.js";
 
 export interface PageProgress {
-  documentId: string;
-  stageName: string;
-  pageNumber: number;
-  pageCount: number;
-  status: "completed" | "failed" | "processing";
+  readonly documentId: string;
+  readonly stageName: string;
+  readonly pageNumber: number;
+  readonly pageCount: number;
+  readonly status: "completed" | "failed" | "processing";
 }
 
 export interface RunProgressLedgerInput {
@@ -23,6 +23,113 @@ export interface RunProgressLedgerInput {
   runStages: Iterable<StageState>;
   documentStages: Iterable<[string, Map<string, StageState>]>;
   pageProgress: Iterable<PageProgress>;
+  /** Use the incremental index when available. Otherwise index the iterable once. */
+  pageCounts?: PageProgressMap;
+}
+
+export interface PageStageCounts {
+  completed: number;
+  failed: number;
+  /** Largest page count reported for the document-stage. */
+  total: number;
+}
+
+function pageStageKey(documentId: string, stageName: string): string {
+  return `${documentId}\u0000${stageName}`;
+}
+
+function countStatus(counts: PageStageCounts, status: PageProgress["status"], delta: 1 | -1): void {
+  if (status === "completed") counts.completed += delta;
+  else if (status === "failed") counts.failed += delta;
+}
+
+/** One pass over page progress: counts per document-stage. */
+function indexPageProgress(pageProgress: Iterable<PageProgress>): Map<string, PageStageCounts> {
+  const counts = new Map<string, PageStageCounts>();
+  for (const progress of pageProgress) {
+    const key = pageStageKey(progress.documentId, progress.stageName);
+    let entry = counts.get(key);
+    if (!entry) {
+      entry = { completed: 0, failed: 0, total: 0 };
+      counts.set(key, entry);
+    }
+    countStatus(entry, progress.status, 1);
+    entry.total = Math.max(entry.total, progress.pageCount);
+  }
+  return counts;
+}
+
+interface PageStageBucket {
+  counts: PageStageCounts;
+  pageCountOccurrences: Map<number, number>;
+}
+
+/**
+ * Page progress keyed `document:stage:page` that keeps per document-stage counts current on every write, so a ledger
+ * refresh never has to rescan the recorded pages. To replace an entry, call set with a new progress record.
+ */
+export class PageProgressMap extends Map<string, PageProgress> {
+  readonly #buckets = new Map<string, PageStageBucket>();
+
+  constructor(entries?: Iterable<readonly [string, PageProgress]> | null) {
+    super();
+    if (entries) {
+      for (const [key, value] of entries) this.set(key, value);
+    }
+  }
+
+  override set(key: string, value: PageProgress): this {
+    const previous = this.get(key);
+    const bucketKey = pageStageKey(value.documentId, value.stageName);
+    let bucket = this.#buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { counts: { completed: 0, failed: 0, total: 0 }, pageCountOccurrences: new Map() };
+      this.#buckets.set(bucketKey, bucket);
+    }
+    countStatus(bucket.counts, value.status, 1);
+    bucket.counts.total = Math.max(bucket.counts.total, value.pageCount);
+    const occurrences = bucket.pageCountOccurrences;
+    occurrences.set(value.pageCount, (occurrences.get(value.pageCount) ?? 0) + 1);
+    // Add first so replacing an entry with the same page count keeps its maximum cached.
+    if (previous) this.#remove(previous);
+    return super.set(key, value);
+  }
+
+  override delete(key: string): boolean {
+    const previous = this.get(key);
+    if (previous) this.#remove(previous);
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    this.#buckets.clear();
+    super.clear();
+  }
+
+  countsFor(documentId: string, stageName: string): PageStageCounts {
+    const bucket = this.#buckets.get(pageStageKey(documentId, stageName));
+    return bucket ? { ...bucket.counts } : { completed: 0, failed: 0, total: 0 };
+  }
+
+  #remove(progress: PageProgress): void {
+    const key = pageStageKey(progress.documentId, progress.stageName);
+    const { counts, pageCountOccurrences } = this.#buckets.get(key)!;
+    countStatus(counts, progress.status, -1);
+    const occurrences = pageCountOccurrences.get(progress.pageCount)!;
+    if (occurrences > 1) {
+      pageCountOccurrences.set(progress.pageCount, occurrences - 1);
+      return;
+    }
+    pageCountOccurrences.delete(progress.pageCount);
+    if (pageCountOccurrences.size === 0) {
+      this.#buckets.delete(key);
+    } else if (progress.pageCount === counts.total || Number.isNaN(progress.pageCount)) {
+      counts.total = 0;
+      for (const pageCount of pageCountOccurrences.keys()) {
+        counts.total = Math.max(counts.total, pageCount);
+      }
+    }
+  }
 }
 
 export interface RunProgressLedger {
@@ -123,6 +230,7 @@ export function refreshRunProgressStats(
     runStages: state.runStages.values(),
     documentStages: state.documentStages.entries(),
     pageProgress: state.pageProgress.values(),
+    ...(state.pageProgress instanceof PageProgressMap ? { pageCounts: state.pageProgress } : {}),
   });
 
   Object.assign(state.run.stats, ledger);
@@ -269,8 +377,9 @@ export function calculateRunProgressLedger(
   let processingDocumentStages = 0;
 
   const documentStageEntries = Array.from(input.documentStages);
+  const stagesByDocument = new Map(documentStageEntries);
   const failedDocumentIds = new Set<string>();
-  const pageProgress = Array.from(input.pageProgress);
+  const pageCounts = input.pageCounts ?? indexPageProgress(input.pageProgress);
 
   for (const stageState of input.runStages) {
     if (stageState.status === "completed") {
@@ -304,13 +413,13 @@ export function calculateRunProgressLedger(
           completedDocumentStages,
           failedDocumentIds,
           expectedDocStagesPerDoc,
-          pageProgress,
+          pageCounts,
           totalDocWorkUnits,
         })
       : 0;
 
   const docsProgress = input.documents.map((doc) => {
-    const stages = documentStageEntries.find(([id]) => id === doc.id)?.[1];
+    const stages = stagesByDocument.get(doc.id);
     let docCompleted = 0;
     let currentStageName = input.stage;
     let currentStatus = isTerminalDocumentStatus(doc.status) ? doc.status : "queued";
@@ -326,11 +435,7 @@ export function calculateRunProgressLedger(
       }
     }
 
-    const pageProg = getPageProgressForDocumentStage(
-      pageProgress,
-      doc.id,
-      currentStageName,
-    );
+    const pageProg = countsOf(pageCounts, doc.id, currentStageName);
 
     return {
       documentId: doc.id,
@@ -348,11 +453,7 @@ export function calculateRunProgressLedger(
   let totalPagesCurrentStage = 0;
   let completedPagesCurrentStage = 0;
   for (const doc of input.documents) {
-    const progress = getPageProgressForDocumentStage(
-      pageProgress,
-      doc.id,
-      input.stage,
-    );
+    const progress = countsOf(pageCounts, doc.id, input.stage);
     if (progress.total > 0) {
       totalPagesCurrentStage += progress.total;
       completedPagesCurrentStage += progress.completed;
@@ -393,14 +494,14 @@ function calculatePercentComplete(args: {
   completedDocumentStages: number;
   failedDocumentIds: ReadonlySet<string>;
   expectedDocStagesPerDoc: number;
-  pageProgress: PageProgress[];
+  pageCounts: PageProgressMap | ReadonlyMap<string, PageStageCounts>;
   totalDocWorkUnits: number;
 }): number {
   let weightedCompleted = args.completedDocumentStages;
+  const documentIds = new Set(args.documents.map((doc) => doc.id));
 
   for (const [docId, stages] of args.documentStageEntries) {
-    const doc = args.documents.find((candidate) => candidate.id === docId);
-    if (!doc) {
+    if (!documentIds.has(docId)) {
       continue;
     }
 
@@ -417,11 +518,7 @@ function calculatePercentComplete(args: {
         continue;
       }
 
-      const pageProgress = getPageProgressForDocumentStage(
-        args.pageProgress,
-        docId,
-        stageName,
-      );
+      const pageProgress = countsOf(args.pageCounts, docId, stageName);
       if (pageProgress.total > 0) {
         weightedCompleted += Math.max(
           0.1,
@@ -435,6 +532,11 @@ function calculatePercentComplete(args: {
 
   const ratio = weightedCompleted / args.totalDocWorkUnits;
   return Math.max(0, Math.min(100, Math.round(ratio * 100)));
+}
+
+function countsOf(counts: PageProgressMap | ReadonlyMap<string, PageStageCounts>, documentId: string, stageName: string): PageStageCounts {
+  if (counts instanceof PageProgressMap) return counts.countsFor(documentId, stageName);
+  return counts.get(pageStageKey(documentId, stageName)) ?? { completed: 0, failed: 0, total: 0 };
 }
 
 export function getPageProgressForDocumentStage(
