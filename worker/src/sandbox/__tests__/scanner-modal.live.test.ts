@@ -97,6 +97,47 @@ async function record(row: Record<string, unknown>): Promise<void> {
     await record({ arm: "Q1-total", ms: Date.now() - coldStart });
   });
 
+  it("warm reuse vs one restore per document; integrity check false positives; drain leaves no sandbox running", async () => {
+    process.env.DOCSLURP_QUARANTINE_SCAN_SNAPSHOT = "on";
+    const error = vi.spyOn(console, "error");
+    const log = vi.spyOn(console, "log");
+    const docs = 6;
+    for (const reuse of ["off", "on"] as const) {
+      process.env.DOCSLURP_QUARANTINE_SCANNER_REUSE = reuse;
+      for (let i = 0; i < docs; i++) {
+        const source = await file(`${reuse}-${i}.pdf`, i === 2 ? EICAR : PDF);
+        const started = Date.now();
+        const result = await inContext(i % 2 ? "org-b" : "org-a", `${reuse}-${i}`, () => runner.withMalwareScanner(() => runner.scanForMalware(source)));
+        await record({ arm: `reuse-${reuse}`, doc: i, status: result.status, ms: Date.now() - started, exitCode: result.exitCode, stderr: result.stderr?.slice(0, 300), stdout: result.stdout?.slice(0, 300) });
+        expect(result.status).toBe(i === 2 ? "infected" : "clean");
+      }
+    }
+    const integrity = error.mock.calls.filter(([line]) => String(line).includes("scanner-vm-integrity"));
+    const restores = log.mock.calls.filter(([line]) => String(line).includes("status=scanner-vm-restored")).length;
+    await record({ arm: "integrity", falsePositives: integrity.map(([line]) => String(line)), restores });
+    expect(integrity).toHaveLength(0);
+    await provider.drain!();
+    // Every VM of the app is gone once drain returns (Modal may report a terminate a few seconds late).
+    const { ModalClient } = await import("modal");
+    const client = new ModalClient({ tokenId: config.tokenId, tokenSecret: config.tokenSecret });
+    let running: string[] = [];
+    try {
+      const app = await client.apps.fromName(config.app);
+      for (let attempt = 0; attempt < 10; attempt++) {
+        running = [];
+        for await (const sandbox of client.sandboxes.list({ appId: app.appId })) running.push(sandbox.sandboxId);
+        if (!running.length) break;
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+      }
+    } finally {
+      client.close();
+    }
+    await record({ arm: "after-drain", running: running.length });
+    expect(running).toEqual([]);
+    error.mockRestore();
+    log.mockRestore();
+  });
+
   it("shared scanner session: another document and another organization scan on it; the restored VM is network-blocked", async () => {
     process.env.DOCSLURP_QUARANTINE_SCAN_SNAPSHOT = "on";
     const log = vi.spyOn(console, "log");

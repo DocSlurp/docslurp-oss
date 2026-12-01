@@ -2508,7 +2508,6 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   });
 
   it.each([
-    ["the image lock no longer holds", { lockFailsFromRestore: true }, /writable by the parser user/],
     ["the restored job roots differ from the snapshot's", { restoreListingDiffers: true }, /job roots differ/],
     ["this signature set's definitions are absent", { integrity: () => JSON.stringify({ clamd: [[100, 5, "/usr/sbin/clamd"]], procs: [], defs: false }) }, /not this signature set/],
   ])("M1/L9: a restored VM is refused when %s, and its snapshot is never restored again", async (_label, opts, message) => {

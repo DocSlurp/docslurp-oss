@@ -151,3 +151,17 @@ Measured above: a warm Q1 document costs 1.82–1.86 s, of which about 0.3 s is 
 
 Not run: the Modal live test (`worker/src/sandbox/__tests__/scanner-modal.live.test.ts`), so these numbers are estimates until measured (TODO.md).
 
+### Live check (2026-11-30, Modal, 2 vCPU / 4 GiB, ClamAV signatures 28197, debian-slim test image)
+
+`worker/src/sandbox/__tests__/scanner-modal.live.test.ts`, "warm reuse vs one restore per document": 6 sequential documents per arm, alternating two organizations, one EICAR.
+
+| Arm | First document | Later documents | Restores |
+|---|---|---|---|
+| Reuse off (restore per document) | 44.1 s (includes the 39.4 s snapshot build) | 1.88–2.04 s | 6 |
+| Reuse on (one shared session) | 1.84 s (restore) | 0.75–0.93 s | 1 |
+
+- The post-scan integrity check (clamd pid, start time and executable, no added processes) raised no false positives across 12 scans, and nothing was recycled on the reuse arm. `/proc` start times and the process list stay stable across Modal's exec helper.
+- `drain()` closed the shared session: no sandbox of the app was left running.
+- Found and fixed: re-running the image lock after restore also re-locked clamd's socket, and every scan failed with "Permission denied". The restore now re-checks the job-root listing digest only; the lock is part of the snapshot.
+- Spend: one snapshot build (0.24 cents) plus about a minute of VM time, well under $0.05.
+

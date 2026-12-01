@@ -1466,10 +1466,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 // The image lock and the control directory are part of the snapshot, taken before any command could change
                 // them (scanner.ts); the restored VM is that state, byte for byte.
                 staging = new SessionStaging(buildRemoteFs(sdk, opened));
-                // The build's hardening, re-proven as root on the restored VM (council #602 M1): the image lock holds and the
-                // job roots are exactly the snapshot's (the digest built, or signed, with it).
-                const relocked = await withDeadline(opened.exec(lockImageArgv(parserJobRoots()), { timeoutMs: 120_000 }).then((proc) => proc.wait()), 125_000);
-                if (relocked !== 0) throw new Error("restored scanner VM image paths are writable by the parser user; refusing it");
+                // The build's job roots, re-proven as root on the restored VM (council #602 M1): exactly the snapshot's (the digest
+                // built, or signed, with it). The image lock is not re-run: it would also re-lock clamd's socket, which the
+                // parser user must reach (measured on Modal: clamdscan got "Permission denied"); the lock is in the snapshot.
                 const listing = await rootExecChecked(opened, jobRootsListingArgv(parserJobRoots()), "restored scanner VM job roots could not be listed", 30_000);
                 if (jobRootsListingDigest(listing) !== (await scannerSnapshot!).listing) throw new Error("restored scanner VM job roots differ from its snapshot's; refusing it");
                 // clamd's identity and every process, as the baseline each later scan is compared with (council #602 H1); the
