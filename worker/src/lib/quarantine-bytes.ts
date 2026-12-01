@@ -21,7 +21,7 @@ export interface QuarantineInspection {
    * PDFs (by libclamav's own test): whether an /Encrypt name appears, which sends the file to the in-VM decryption check,
    * and whether its readers could disagree on the encryption (pdf-encryption-structure.ts, council N-H1): refused.
    */
-  pdf: { encryptName: boolean; encryptConflict: boolean } | null;
+  pdf: { encryptName: boolean; encryptConflict: boolean; pageObjects?: number } | null;
   /**
    * The text page count (lib/text-pages-guest.ts inspectTextPages), when the host asked for it: null when not measured;
    * absent from an image older than the count (the host reads that as unavailable). Validated by the host.
@@ -36,7 +36,30 @@ export function inspectQuarantineBytes(bytes: Buffer, filename: string, policy: 
   const sniffed = sniffFileBytes(bytes, filename);
   const archive = inspectArchive(bytes, filename, policy)
     ?? (sniffed.container === null ? embeddedContainerInspection(bytes, embeddedDocumentAllowed(sniffed, encryptName !== null)) : null);
-  return { sniffed, archive, pdf: encryptName === null ? null : { encryptName, encryptConflict: encryptName && pdfEncryptionStructure(bytes).conflict !== null } };
+  return {
+    sniffed,
+    archive,
+    pdf: encryptName === null ? null : { encryptName, encryptConflict: encryptName && pdfEncryptionStructure(bytes).conflict !== null, pageObjects: countPdfPageNames(bytes) },
+  };
+}
+
+/** Most `/Page` names counted: past every scan budget's ceiling (clam-limits.ts), so a larger count changes nothing. */
+export const PDF_PAGE_NAME_COUNT_CAP = 1_000_000;
+
+/**
+ * How many `/Page` name tokens the bytes hold (`/Type /Page` of each page object; never `/Pages`, `/PageLabels` or a
+ * declared /Count): the size of the work a scanner does, measured from the bytes, for the malware scan's time budget
+ * (clam-limits.ts clamScanBudgetMs). Page objects inside compressed object streams are not seen, so the count can only
+ * understate; that costs the file budget (it may be refused as unscanned), never a pass. Capped at PDF_PAGE_NAME_COUNT_CAP.
+ */
+export function countPdfPageNames(bytes: Buffer): number {
+  let count = 0;
+  for (let slash = bytes.indexOf("/Page", 0, "latin1"); slash >= 0; slash = bytes.indexOf("/Page", slash + 5, "latin1")) {
+    const next = bytes[slash + 5];
+    if (next === undefined || PDF_NAME_END[next]) count += 1;
+    if (count >= PDF_PAGE_NAME_COUNT_CAP) return PDF_PAGE_NAME_COUNT_CAP;
+  }
+  return count;
 }
 
 /**

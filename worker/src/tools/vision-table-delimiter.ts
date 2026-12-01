@@ -1,7 +1,13 @@
 /** General Markdown repair for page transcriptions whose pipe tables lost their header delimiter row. */
 
-const DELIMITER_ROW = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
 const PIPE_ROW = /^\s*\|.*\|\s*$/;
+const DELIMITER_CELL = /^:?-+:?$/;
+
+/** Called for rows that start and end with a pipe. */
+function isDelimiterRow(row: string): boolean {
+  if (/[^\s|:-]/.test(row)) return false;
+  return row.trim().slice(1, -1).split("|").every((cell) => DELIMITER_CELL.test(cell.trim()));
+}
 
 function cellCount(row: string): number {
   const inner = row.trim().replace(/^\|/, "").replace(/\|$/, "");
@@ -26,12 +32,14 @@ export function insertMissingTableDelimiters(markdown: string): string {
       continue;
     }
     let end = i;
-    while (end < lines.length && PIPE_ROW.test(lines[end]!)) end++;
-    const run = lines.slice(i, end);
-    out.push(...run);
-    if (run.length >= 2 && !run.some((row) => DELIMITER_ROW.test(row))) {
-      out.splice(out.length - run.length + 1, 0, `|${" --- |".repeat(cellCount(run[0]!))}`);
+    let hasDelimiter = false;
+    while (end < lines.length && PIPE_ROW.test(lines[end]!)) {
+      hasDelimiter ||= isDelimiterRow(lines[end]!);
+      end++;
     }
+    out.push(line);
+    if (end - i >= 2 && !hasDelimiter) out.push(`|${" --- |".repeat(cellCount(line))}`);
+    for (let row = i + 1; row < end; row++) out.push(lines[row]!);
     i = end;
   }
   return out.join("\n");
