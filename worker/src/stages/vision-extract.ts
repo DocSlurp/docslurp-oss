@@ -52,7 +52,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { canOrientVisionRead, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -1992,21 +1992,22 @@ export class VisionExtractStage implements Stage {
     // run's attempt guard through this gate before it is sent.
     return await withVisionCall(state, { ...pageRef, purpose, ...limits }, async (gate) => {
       let skippedLimit = false;
-      const normalized = imageOrientationEnabled() && canOrientVisionRead(vision, state.run.pipeline.visionModelFromProfile)
-        ? await withOrientationAdmission(gate, async () => {
+      const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> } = { normalized: null };
+      const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
+        orientation.normalized = await withOrientationAdmission(gate, async () => {
           if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
           if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
           return await normalizeImageOrientation(imagePath, event => {
             state.usageLedger.enqueue({ ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-orientation", pageNumber: image.pageNumber } });
           }, signal);
-        })
-        : null;
+        });
+        return { imagePath: orientation.normalized?.path ?? imagePath, mimeType: orientation.normalized ? "image/png" : page.mimeType };
+      };
       try {
-        const result = await this.runVisionCall(state, document, vision,
-          { ...image, imagePath: normalized?.path ?? imagePath, outputPath },
-          { ...page, mimeType: normalized ? "image/png" : page.mimeType }, gate, signal, usageSink);
-        return normalized ? { ...result, orientation: normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
-      } finally { await normalized?.release(); }
+        const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
+          page, gate, signal, usageSink, prepareImage);
+        return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
+      } finally { await orientation.normalized?.release(); }
     });
   }
 
@@ -2019,6 +2020,7 @@ export class VisionExtractStage implements Stage {
     gate: import("../lib/vision-attempt-guard.js").VisionCallGate,
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
+    prepareImage?: Parameters<typeof executeVisionRuntime>[0]["prepareImage"],
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
     const pageRef = { documentId: document.id, pageNumber: page.pageNumber };
@@ -2028,6 +2030,7 @@ export class VisionExtractStage implements Stage {
         result = await executeVisionRuntime({
           imagePath,
           mimeType: page.mimeType,
+          prepareImage,
           privacyMode: state.run.pipeline.privacyMode,
           outputPath,
           vision,

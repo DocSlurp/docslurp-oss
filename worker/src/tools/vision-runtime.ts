@@ -4,7 +4,6 @@ import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
 import { activeCapabilityPools, defaultVisionConfig, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
-import { automaticCallMarginDecision } from "@docslurp/shared";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { defaultVisionFallbackModel, recordPoolFailover, recordPoolServed, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
 import {
@@ -347,12 +346,6 @@ export function isVisionModelRefusal(error: unknown): boolean {
   return false;
 }
 
-/** Skip paid preprocessing when the inherited primary would be refused. Dispatch still checks admission. */
-export function canOrientVisionRead(vision: VisionConfig, visionModelFromProfile?: true): boolean {
-  if (!visionModelFromProfile || vision.modelUri !== defaultVisionConfig.modelUri) return true;
-  return automaticCallMarginDecision("page-transcription", visionAutomaticRoute(vision.modelUri)).allowed;
-}
-
 export async function executeVisionRuntime(args: {
   imagePath: string;
   mimeType?: string;
@@ -372,6 +365,8 @@ export async function executeVisionRuntime(args: {
    * a run (a gate) is region-checked, page read or not.
    */
   pageRead?: boolean;
+  /** Prepare the shared input once, after a route qualifies to read it. */
+  prepareImage?: () => Promise<{ imagePath: string; mimeType?: string }>;
   /** Set for billable page reads when the run inherited its vision model from the default profile. */
   visionModelFromProfile?: true;
   /**
@@ -431,7 +426,8 @@ export async function executeVisionRuntime(args: {
   args = { ...args, requestText: schemaLabelsRequestText(selected.prompt), cacheOrderedPrompt: args.promptText === undefined };
   // Request profiles describe plain page transcription only; the fallback route is judged the same way.
   const routeArgs: RouteRequestArgs = { ...args, transcription: isPageTranscription(args) };
-  const pageRead = args.pageRead === true;
+  const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
+  const pageRead = args.pageRead === true || inheritedDefault;
   // Customer content goes only to hosts with a stated US or EU region: inside a run (every call has a gate), a route that
   // cannot prove it is refused before anything is sent (fail closed), whatever the call (page read, critique, chart,
   // document map, materialize, second read). Benchmarks (no gate) name their hosts themselves.
@@ -440,12 +436,14 @@ export async function executeVisionRuntime(args: {
     if (problem) throw new VisionRouteRegionError(problem);
   }
   const primaryMember = pageRead ? visionPoolMemberId(selected.modelUri) : null;
-  const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
   // The project's fallback, else (page reads in a run only, behind the flag) the deployment's pool default.
   const poolDefault = !selected.remoteFallbackModelUri && pageRead && args.gate && selected.runtime !== "remote-openai"
     ? defaultVisionFallbackModel(selected.modelUri, process.env, undefined, inheritedDefault)
     : null;
   const fallbackUri = selected.remoteFallbackModelUri ?? poolDefault;
+  let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
+  const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
+  let preparingPrimary = false;
   // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
   // separate pool fallback route, which has a different host list and request ceiling.
   try {
@@ -455,7 +453,10 @@ export async function executeVisionRuntime(args: {
           route: visionAutomaticRoute(selected.modelUri),
         })
       : null;
-    const served = await runRouteVisionRequest(selected, selected.prompt, routeArgs);
+    preparingPrimary = true;
+    const image = await prepareImage();
+    preparingPrimary = false;
+    const served = await runRouteVisionRequest(selected, selected.prompt, { ...routeArgs, ...image });
     if (primaryDecision) {
       reportAutomaticCallOutcome(primaryDecision, {
         costUsd: served.costCents !== undefined ? served.costCents / 100 : null,
@@ -466,6 +467,7 @@ export async function executeVisionRuntime(args: {
     if (primaryMember) recordPoolServed("vision", primaryMember);
     return primaryMember ? { ...served, poolMemberId: primaryMember } : served;
   } catch (error) {
+    if (preparingPrimary) throw error;
     // A refused request is not a route failure: the fallback route would be refused the same way. A route refused
     // for billing above its bound is the exception: the fallback is a different route with its own count.
     const stop = findVisionGuardStop(error);
@@ -549,7 +551,7 @@ export async function executeVisionRuntime(args: {
         remoteFallbackModelUri: null,
       }, args.cfg, args.outputSchema);
       assertProviderAllowed(args.privacyMode, visionCall(fallbackConfig));
-      fallback = await runRouteVisionRequest(fallbackConfig, selected.prompt, fallbackArgs);
+      fallback = await runRouteVisionRequest(fallbackConfig, selected.prompt, { ...fallbackArgs, ...await prepareImage() });
     } catch (fallbackError) {
       if (primaryFailure && fallbackError && typeof fallbackError === "object") primaryFailures.set(fallbackError, primaryFailure);
       throw fallbackError;

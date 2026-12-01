@@ -206,11 +206,10 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses Wafer US, Friendli and InferenceNet US. |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
-In the main vision stage, `DOCSLURP_VISION_POOL_FALLBACK=on` allows inherited GLM
-reads to try Luna after an eligible outage or a refusal before dispatch. A
-configured project fallback takes precedence. Both routes must pass the applicable
-admission checks. Map OCR and deferred materialization use the project's configured
-fallback when present.
+`DOCSLURP_VISION_POOL_FALLBACK=on` allows inherited GLM page reads to try Luna
+after an eligible outage or an automatic admission refusal. This covers the main
+vision stage, document-map OCR, and deferred materialization. A configured project
+fallback takes precedence. Each attempted route must pass its admission checks.
 
 ### Global default override and kill switch
 

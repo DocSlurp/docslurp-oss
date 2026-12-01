@@ -61,14 +61,16 @@ afterEach(() => {
   resetPricingProviderForTests();
 });
 
-async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
+async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
+  const { onPrepareImage, ...routeOptions } = options;
+  const prepareImage = onPrepareImage && (async () => { await onPrepareImage(); return { imagePath }; });
   const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend() };
   const result = await guardedVisionCall({
     host, vision, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "page" }, record: () => null,
-    call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...options }),
+    call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...routeOptions, prepareImage }),
   }).catch((error: unknown) => error);
   return { result, host };
 }
@@ -79,8 +81,10 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const calls: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
 
-    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
 
+    expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
     expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_LUNA_HOSTS]);
@@ -92,12 +96,14 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
   it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {
     installTestPricing({ automaticCallValueUsd: () => Number.NaN });
-    const { result } = await readPage({ pageRead, visionModelFromProfile: true }, defaultVisionConfig);
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
+    expect(onPrepareImage).not.toHaveBeenCalled();
     expect(result).toBeInstanceOf(AutomaticCallRefusedError);
     expect(bodies).toHaveLength(0);
   });
 
-  it("tries only an admitted fallback after refusing the inherited default before dispatch", async () => {
+  it.each([true, false])("tries and prepares an admitted fallback after refusing the inherited default (explicit page routing %s)", async pageRead => {
     glmOutage = true;
     const calls: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: call => {
@@ -105,8 +111,10 @@ describe("vision capability pool: the deployment's default fallback", () => {
       return call.role === "fallback" ? 1 : Number.NaN;
     } });
 
-    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ pageRead, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
 
+    expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page" } });
     expect(bodies.map(body => body.model)).toEqual(["openai/gpt-6-luna"]);
     expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
