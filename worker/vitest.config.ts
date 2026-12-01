@@ -35,6 +35,8 @@ export default defineConfig({
       "@docslurp/shared/lancedb-session": path.resolve(__dirname, "../packages/shared/src/lancedb-session.ts"),
       "@docslurp/shared/lancedb-hydration": path.resolve(__dirname, "../packages/shared/src/lancedb-hydration.ts"),
       "@docslurp/shared/lancedb-ddb": path.resolve(__dirname, "../packages/shared/src/lancedb-ddb.ts"),
+      "@docslurp/shared/temporal-payload": path.resolve(__dirname, "../packages/shared/src/temporal-payload.ts"),
+      "@docslurp/shared/temporal-claim-s3": path.resolve(__dirname, "../packages/shared/src/temporal-claim-s3.ts"),
       "@docslurp/shared": path.resolve(__dirname, "../packages/shared/src/index.ts"),
     },
   },
