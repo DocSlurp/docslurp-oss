@@ -1992,7 +1992,7 @@ export class VisionExtractStage implements Stage {
     // run's attempt guard through this gate before it is sent.
     return await withVisionCall(state, { ...pageRef, purpose, ...limits }, async (gate) => {
       let skippedLimit = false;
-      const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> } = { normalized: null };
+      const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null } = { normalized: null };
       const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
         orientation.normalized = await withOrientationAdmission(gate, async () => {
           if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");

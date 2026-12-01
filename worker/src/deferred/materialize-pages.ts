@@ -7,6 +7,7 @@ import path from "node:path";
 import type { JSONValue, Sql } from "postgres";
 
 import {
+  AutomaticCallRefusedError,
   buildPricedAiUsageLedgerEvent,
   calculateAiUsageCostCents,
   embeddingRequestConfig,
@@ -537,7 +538,7 @@ export async function materializePageRange(
 
     } catch (error) {
       if (isVisionModelRefusal(error)) {
-        released.push(page);
+        if (error instanceof AutomaticCallRefusedError) released.push(page);
         failed.set(page, "model-refused");
         return;
       }

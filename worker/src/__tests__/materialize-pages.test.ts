@@ -343,7 +343,7 @@ describe("materializePageRange", () => {
     new AutomaticCallRefusedError("vision model", automaticCallMarginDecision("page-transcription", { model: "test-model" })),
     new VisionRouteRegionError("unverified endpoint"),
     new ModelCallRefusedError("vision model", "refused"),
-  ])("releases a refused page with a stable reason (%s)", async refusal => {
+  ])("reports a stable reason and releases only temporary admission refusals (%s)", async refusal => {
     const h = harness({ 1: LONG, 2: "" }, {
       async ocrPage() { throw refusal; },
     });
@@ -351,7 +351,7 @@ describe("materializePageRange", () => {
     expect(result.indexed).toEqual([1]);
     expect(result.failed).toEqual([{ page: 2, reason: "model-refused" }]);
     const state = await db.query<{ state: string }>("select state from document_page_states where page_number = 2");
-    expect(state.rows[0]?.state).toBe("unseen");
+    expect(state.rows[0]?.state).toBe(refusal instanceof AutomaticCallRefusedError ? "unseen" : "failed");
   });
 
   it("fails the pages instead of writing vectors whose size differs from the recorded model", async () => {
