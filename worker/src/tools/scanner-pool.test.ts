@@ -333,9 +333,25 @@ describe("detection names of a signature set", () => {
       const names = await signatureNameHashes([file]);
       expect(names.length).toBe(3);
       for (const name of ["Eicar-Test-Signature", "Win.Trojan.Body-1", "Doc.Macro.Logic-2", "Heuristics.Encrypted.Zip", "Heuristics.Limits.Exceeded.MaxRecursion"]) expect(knownDetectionName(names, name)).toBe(true);
-      for (const name of ["Made.Up", "Eicar-Test-Signaturf", "Heuristics.Bad Name", `Heuristics.${"A".repeat(65)}`, "Smuggled.Data.0123"]) expect(knownDetectionName(names, name)).toBe(false);
+      for (const name of ["Made.Up", "Eicar-Test-Signaturf", "Heuristics.Bad Name", `Heuristics.Limits.${"A".repeat(49)}`, "Smuggled.Data.0123"]) expect(knownDetectionName(names, name)).toBe(false);
       // Run-time names (heuristics, bytecode, phishing) are accepted by their short prefixed form (r3 M-1).
-      for (const name of ["Heuristics.Encrypted.Anything", "BC.Win.Exploit.Foo-1", "Phishing.Heuristics.Email.SpoofedDomain"]) expect(knownDetectionName(names, name)).toBe(true);
+      for (const name of ["Heuristics.Encrypted.Anything", "Heuristics.Phishing.Email.SSL-Spoof", "BC.Win.Exploit.Foo-1", "Phishing.Heuristics.Email.SpoofedDomain"]) expect(knownDetectionName(names, name)).toBe(true);
+      // Only known heuristic families, and BC names of at most 40 characters (r4 adv L1).
+      for (const name of ["Heuristics.Smuggled.Data", `BC.${"A".repeat(41)}`]) expect(knownDetectionName(names, name)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("name index (council #602 r4 M-2)", () => {
+  it("never returns a partial index: one unreadable database fails the whole build", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(path.join(tmpdir(), "docslurp-names-bad-"));
+    try {
+      writeFileSync(path.join(dir, "main.cvd"), Buffer.concat([Buffer.alloc(512, 32), Buffer.from("not gzip")]));
+      await expect(signatureNameHashes([path.join(dir, "main.cvd")])).rejects.toThrow();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

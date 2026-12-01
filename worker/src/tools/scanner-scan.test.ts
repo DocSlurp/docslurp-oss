@@ -134,7 +134,7 @@ describe("malware scans in a scanner session", () => {
 
   async function stage(stimeSeconds: number) {
     await writeFile(path.join(dir, "daily.cvd"), withNames(header(28180, stimeSeconds)));
-    await writeFile(path.join(dir, "main.cvd"), header(62, stimeSeconds));
+    await writeFile(path.join(dir, "main.cvd"), withNames(header(62, stimeSeconds)));
   }
 
   const inOrg = <T>(orgId: string, fn: () => Promise<T>) => runWithPerfContext({ runId: "run", documentId: "doc", orgId, scope: "document", stageName: "quarantine", pushPerformance: () => {}, pushUsage: () => {} }, fn);
@@ -292,7 +292,7 @@ describe("malware scans in a scanner session", () => {
     expect(contexts).toHaveLength(1);
     const first = contexts[0]!.scanner!.signatureSetHash;
     await stage(Math.floor(Date.now() / 1000) - 1800);
-    await writeFile(path.join(dir, "daily.cvd"), header(28181, Math.floor(Date.now() / 1000) - 1800));
+    await writeFile(path.join(dir, "daily.cvd"), withNames(header(28181, Math.floor(Date.now() / 1000) - 1800)));
     // The old set (fresh) still serves while the new snapshot builds.
     expect((await scan()).status).toBe("clean");
     expect(contexts).toHaveLength(1);
@@ -316,7 +316,7 @@ describe("malware scans in a scanner session", () => {
     // The old set ages past the limit; a new one is staged.
     const now = Date.now();
     vi.spyOn(Date, "now").mockReturnValue(now + 3600_000);
-    await writeFile(path.join(dir, "daily.cvd"), header(28181, Math.floor(now / 1000)));
+    await writeFile(path.join(dir, "daily.cvd"), withNames(header(28181, Math.floor(now / 1000))));
     expect((await scan()).status).toBe("clean");
     expect(prepared).toHaveLength(0);
     expect(contexts).toHaveLength(2);

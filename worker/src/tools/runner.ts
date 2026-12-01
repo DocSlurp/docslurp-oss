@@ -1490,7 +1490,8 @@ export class CommandRunner {
           // Detection names are checked against the loaded set's names, indexed on this host (council #602 r2 H1 a).
           scanner: { ...spec, knownName: knownNameChecker(spec.signatureSetHash, spec.definitionsDir) },
         }),
-        ...(sandbox.provider.prepareScanner ? { prepare: (spec) => sandbox.provider.prepareScanner!(sandbox.config, spec) } : {}),
+        // The next set's snapshot and its detection-name index are both built in the background (council #602 r4 L-4).
+        ...(sandbox.provider.prepareScanner ? { prepare: async (spec) => { await Promise.all([sandbox.provider.prepareScanner!(sandbox.config, spec), signatureNameIndex(spec.signatureSetHash, spec.definitionsDir)]); } } : {}),
         fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy(env).maxSignatureAgeHours),
         maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
       });

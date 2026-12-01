@@ -74,9 +74,9 @@ import {
 import { deflatedZipCanary, EICAR_TEST_FILE, flatePdfCanary, judgeCanary, policyCanaries, storedZip } from "../../../tools/clamd-policy.js";
 
 /** A detectable EICAR in a random wrapper: a deflated ZIP, a stored ZIP among random members, or a Flate PDF stream. */
-function canaryPayload(): Buffer {
+export function canaryPayload(shape = randomBytes(1)[0]! % 3): Buffer {
   const name = () => `${randomBytes(5).toString("hex")}.${["txt", "bin", "dat", "com"][randomBytes(1)[0]! % 4]}`;
-  switch (randomBytes(1)[0]! % 3) {
+  switch (shape) {
     case 0: return deflatedZipCanary(EICAR_TEST_FILE, name());
     case 1: {
       const members = Array.from({ length: 1 + (randomBytes(1)[0]! % 3) }, () => ({ name: name(), data: randomBytes(64 + (randomBytes(1)[0]! % 512)) }));
@@ -656,6 +656,9 @@ let registryOffLogged = false;
 /** A restored scanner VM's own check found it is not what its snapshot promised: definitive, never retried soon. */
 class ScannerCheckMismatch extends Error {}
 
+/** Integrity failures that mean a probe could not run, not that the VM answered wrongly: the document is rescanned once. */
+const PROBE_CLASS = new Set(["check-failed", "check-malformed", "canary-error"]);
+
 /** Deadline of one scanner VM probe (process check, canary): short, so a stuck probe is a quick recycle. */
 const PROBE_MS = 5_000;
 
@@ -1233,10 +1236,18 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           if (result.exitCode !== 1) return `exit-${result.exitCode}`;
           if (!clamOutputNamesValid(output) || !clamOutputNames(output).length || !(await namesKnown(output))) return "names";
           return null;
-        } catch {
-          return "canary-failed";
         } finally {
           await rm(dir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
+      /** A random post-scan canary: "canary-missed" for a wrong answer, "canary-error" when it could not run, else null. */
+      async function postScanCanary(lane: Lane, command: SandboxCommand, signal?: AbortSignal): Promise<string | null> {
+        try {
+          return (await customerLikeCanary(lane, command, signal)) ? "canary-missed" : null;
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return "canary-error";
         }
       }
 
@@ -2101,11 +2112,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       });
 
       let closing: Promise<void> | undefined;
-      const session: SandboxSession = {
-        providerId: "modal",
-        isolation: ISOLATION,
-        reportsStart: true,
-        async run(command, signal, hooks) {
+      async function runOnce(command: SandboxCommand, signal: AbortSignal | undefined, hooks: Parameters<NonNullable<SandboxSession["run"]>>[2], retried: boolean): Promise<{ result: SandboxResult; rescan?: string }> {
           // A closed session is the sandbox's failure, never the document's (recheck R #2).
           if (closed) throw new SandboxInfrastructureError("modal sandbox session is closed", undefined, { sessionLevel: true });
           if (signal?.aborted) throw new SandboxRunError("modal sandbox command aborted");
@@ -2157,14 +2164,18 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             hooks?.onStart?.();
             // Metered as the VM's time since it was last metered (recheck R #3, VM pool follow-up): never this command's
             // wait for a VM, which is another command's time on it.
-            if (!scanner) return await lane.execute(command, Date.now(), signal);
+            if (!scanner) return { result: await lane.execute(command, Date.now(), signal) };
             // A restored scanner VM is replaced on any failure (a thrown error, a timeout, a scan that is neither clean nor
             // a detection) and after its scan budget: the next command restores a fresh one from the snapshot.
             let recycle: string | undefined = "error";
             try {
               // A VM's first customer scan is preceded by a customer-like canary (council #602 r2 H1 b, r3 M1).
               if (command.requiresScanner && !scannerScans.get(lane) && config.scannerFirstScanCanary !== false) {
+                // A canary that could not run (abort, transport, host error) recycles the VM and keeps its own error; only a
+                // wrong answer is a miss (council #602 r4 M-1).
+                recycle = "canary-error";
                 const missed = await customerLikeCanary(lane, command, signal);
+                recycle = "error";
                 if (missed) {
                   recycle = "canary-missed";
                   recordCanaryMiss(lane);
@@ -2188,35 +2199,54 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                   else {
                     recycle = undefined;
                     console.error(`[parser-sandbox] provider=modal status=scanner-vm-integrity metric=scanner_vm_integrity_failed reason=signature-name-capped lane=${lane.id} activity=${context.activityId}`);
-                    return { ...result, exitCode: 2, stdout: "", stderr: "scanner returned a detection name outside the loaded signatures" };
+                    return { result: { ...result, exitCode: 2, stdout: "", stderr: "scanner returned a detection name outside the loaded signatures" } };
                   }
                 }
                 else recycle = (await lane.scannerIntegrity())
                   // A random share of scans is followed by an EICAR canary: a daemon answering clean is caught (r2 H1 b).
-                  ?? (Math.random() < scannerCanaryRate ? (await customerLikeCanary(lane, command, signal)) && "canary-missed" : undefined)
+                  ?? (Math.random() < scannerCanaryRate ? await postScanCanary(lane, command, signal) : undefined)
                   ?? (scans >= scannerMaxScans ? "max-scans" : undefined);
                 // One miss recycles this VM; misses on two VMs retire the snapshot (council #602 r3 M2).
                 if (recycle === "canary-missed") recordCanaryMiss(lane);
                 if (recycle && recycle !== "max-scans" && recycle !== "scan-error") {
                   console.error(`[parser-sandbox] provider=modal status=scanner-vm-integrity metric=scanner_vm_integrity_failed reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
                   // The verdict of a VM that failed its checks is never returned as clean or a detection.
-                  return { ...result, exitCode: 2, stdout: "", stderr: `scanner VM failed its integrity check (${recycle})` };
+                  const failed = { ...result, exitCode: 2, stdout: "", stderr: `scanner VM failed its integrity check (${recycle})` };
+                  if (!retried && !signal?.aborted && PROBE_CLASS.has(recycle)) return { result: failed, rescan: recycle };
+                  return { result: failed };
                 }
               } else {
                 // Any other command in a scanner session handled customer bytes: that VM never scans again (council #602 M3).
                 recycle = "non-scan-command";
               }
-              return result;
+              return { result };
             } finally {
               if (recycle && !lane.dead) {
                 console.log(`[parser-sandbox] provider=modal status=scanner-vm-recycled metric=scanner_vm_recycled reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
                 // Marked dead at once; the terminate is not awaited, so the verdict and the lane are not held (council #602 r3 L-6).
-                void lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal scanner VM terminate: ${safeMessage(config, error)}`));
+                // Tracked, so settle() and close() wait for it before the client closes (council #602 r4 L-1).
+                const stopping = lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal scanner VM terminate: ${safeMessage(config, error)}`));
+                pendingReaps.add(stopping);
+                void stopping.finally(() => pendingReaps.delete(stopping));
               }
             }
           } finally {
             releaseLane(lane);
           }
+      }
+
+
+      const session: SandboxSession = {
+        providerId: "modal",
+        isolation: ISOLATION,
+        reportsStart: true,
+        async run(command, signal, hooks) {
+          const first = await runOnce(command, signal, hooks, false);
+          if (first.rescan === undefined) return first.result;
+          // A probe that could not run (not a mismatch) says nothing about the document: scan it once more on a fresh VM
+          // (council #602 r4 M-3), never more than once.
+          console.error(`[parser-sandbox] provider=modal status=scanner-rescan metric=scanner_vm_rescan reason=${first.rescan} activity=${context.activityId}`);
+          return (await runOnce(command, signal, hooks, true)).result;
         },
         async settle() {
           // The stage is done with the pool (VM pool follow-up): terminate idle VMs now, so their time after the last
@@ -2232,6 +2262,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             while (waiting.length > 0) waiting.shift()!();
             // Idle, healthy VMs are parked for the worker's next session; the rest (busy, unhealthy, old) are terminated.
             const results = await Promise.allSettled(lanes.map((lane) => (lane.park() ? Promise.resolve() : lane.terminate())));
+            await Promise.allSettled([...pendingReaps]);
             clientClosed = true;
             client.close();
             const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");

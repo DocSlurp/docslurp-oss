@@ -199,7 +199,10 @@ export const CLAM_SIGNATURE_NAME = /^[A-Za-z0-9._:-]{1,128}$/;
  */
 export function clamOutputNamesValid(output: string): boolean {
   if (!/^[\x20-\x7e\n]*$/.test(output)) return false;
-  for (const { signature } of clamFoundLines(output)) if (!CLAM_SIGNATURE_NAME.test(signature)) return false;
+  let records = 0;
+  for (const { signature } of clamFoundLines(output)) {
+    if (++records > CLAM_MAX_RECORDS || !CLAM_SIGNATURE_NAME.test(signature)) return false;
+  }
   return true;
 }
 
@@ -596,9 +599,9 @@ export async function signatureNameHashes(files: readonly string[]): Promise<Flo
       try {
         hashes = await fileSignatureNameHashes(file);
       } catch (error) {
-        // One unreadable database adds no names: its detections become error verdicts (fail closed), the rest still pass.
+        // Never a partial index (council #602 r4 M-2): the whole build fails, is not cached, and is retried.
         console.error(`[quarantine] status=signature-names-unreadable file=${path.basename(file)}: ${error instanceof Error ? error.message : String(error)}`);
-        continue;
+        throw error;
       }
       fileNameHashes.set(key, hashes);
       while (fileNameHashes.size > 6) fileNameHashes.delete(fileNameHashes.keys().next().value!);
@@ -714,7 +717,10 @@ export function nameHash(name: string): number {
  * Names libclamav sets at run time rather than from a database line (council #602 r3 M-1): its heuristics, bytecode
  * signatures and phishing checks. Short and prefix-bound, so a made-up name carries little.
  */
-export const CLAM_RUNTIME_NAME = /^(?:Heuristics\.[A-Za-z0-9.]{1,64}|BC\.[A-Za-z0-9._-]{1,64}|Phishing\.[A-Za-z0-9.]{1,64})$/;
+export const CLAM_RUNTIME_NAME = /^(?:Heuristics\.(?:Limits|Encrypted|Broken|OLE2|Structured|Phishing|PDF|Email|Zip|RAR|Macros|PE|ELF|Trusted|Exceeds)\.[A-Za-z0-9._-]{1,48}|BC\.[A-Za-z0-9._-]{1,40}|Phishing\.[A-Za-z0-9._-]{1,48})$/;
+
+/** At most this many detection records in one scan's output; one file yields a few at most (council #602 r4 adv L1). */
+export const CLAM_MAX_RECORDS = 8;
 
 export function knownDetectionName(hashes: Float64Array, name: string): boolean {
   if (CLAM_HEURISTIC_NAMES.has(name) || CLAM_RUNTIME_NAME.test(name)) return true;

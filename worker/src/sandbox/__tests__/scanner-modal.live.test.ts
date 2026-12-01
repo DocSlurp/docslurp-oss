@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { runWithPerfContext } from "../../lib/perf-context.js";
-import modal, { type ModalConfig } from "../providers/modal/index.js";
+import modal, { canaryPayload, type ModalConfig } from "../providers/modal/index.js";
 import { runWithSandboxScope, SandboxSessionScope, closeSandboxQuietly } from "../session-context.js";
 import { setDefaultParserSandbox } from "../startup.js";
 import type { ParserSandboxProvider } from "../types.js";
@@ -131,6 +131,14 @@ async function record(row: Record<string, unknown>): Promise<void> {
       await record({ arm: "detections", file: name, status: result.status, signature: result.signature, ms: Date.now() - started });
       expect(result.status).toBe(expected);
       expect(result.signature).toMatch(signature);
+    }
+    // Every canary wrapper shape is detected by real clamd under a loaded-set name (council #602 r4 L-5).
+    for (const shape of [0, 1, 2]) {
+      const source = path.join(dir, `canary-${shape}.${shape === 2 ? "pdf" : "zip"}`);
+      await writeFile(source, canaryPayload(shape));
+      const result = await inContext("org-c", `canary-${shape}`, () => runner.withMalwareScanner(() => runner.scanForMalware(source)));
+      await record({ arm: "canary-shape", shape, status: result.status, signature: result.signature });
+      expect(result.status).toBe("infected");
     }
     expect(count("status=scanner-vm-recycled") - recyclesBefore).toBe(0);
     const integrity = error.mock.calls.filter(([line]) => String(line).includes("scanner-vm-integrity"));

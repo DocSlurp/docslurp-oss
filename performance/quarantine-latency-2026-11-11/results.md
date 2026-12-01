@@ -189,3 +189,12 @@ The canary now runs before a VM's first scan through the same command path as a 
 
 On the reused VM an encrypted ZIP came back `unscannable` (`Heuristics.Encrypted.Zip`, 0.71 s) and a ZIP nested past MaxRecursion `infected` (`Heuristics.Limits.Exceeded.MaxRecursion`, 0.73 s), both through the name allowlist, with no recycle; `drain()` left no sandbox running. The canary does not catch a hijacked daemon that inspects each file and detects only EICAR; that residual stays accepted (see above).
 
+### Council round 4, measured live (2026-11-30, same setup)
+
+| Arm | First document | Later documents | Restores | Recycles |
+|---|---|---|---|---|
+| Reuse off | 42.8 s (includes the build) | 4.40–4.83 s | 6 | 0 |
+| Reuse on | 4.34 s | 1.02–1.14 s | 1 | 0 |
+
+All three canary wrapper shapes (deflated ZIP, stored ZIP among random members, Flate PDF) came back `infected` as `Eicar-Test-Signature` from real clamd; the encrypted ZIP was `unscannable` and the over-recursion ZIP `infected` (`Heuristics.Limits.Exceeded.MaxRecursion`), with no recycle and no integrity false positive. Timings ran higher than in round 3 for both arms on this run (Modal variance); reuse still saves about 3.5 s per document.
+

@@ -2610,6 +2610,58 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     expect(state.snapshots).toBe(2);
   });
 
+  it("r4 M-1: a canary that cannot run (transport error) recycles the VM and keeps its own error; it is never a miss", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    let throws = 2;
+    const aware = canaryAware(() => finished(""));
+    const { state, sdk } = fakeSdk({ exec: async (argv) => {
+      const file = argv.at(-1) ?? "";
+      if (/[0-9a-f]{12}\.pdf$/.test(file) && throws-- > 0) throw new Error("stream reset by peer");
+      return aware(argv);
+    } });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const scan = { ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/upload.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
+    await expect(session.run!(scan)).rejects.toThrow();
+    await expect(session.run!(scan)).rejects.toThrow();
+    expect(error).not.toHaveBeenCalledWith(expect.stringContaining("scanner_snapshot_canary_retired"));
+    expect((await session.run!(scan)).exitCode).toBe(0);
+    expect(state.snapshots).toBe(1);
+    await session.close();
+  });
+
+  it("r4 M-3: a probe that could not run is rescanned once on a fresh VM; the document gets that scan's verdict", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // VM 2's post-scan probe (its second check) prints garbage; VM 3 is clean.
+    const { state, sdk } = fakeSdk({ exec: async () => finished(""), integrity: (vm, nth) => (vm === 2 && nth === 2 ? "garbage" : integrityJson({})) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(result.exitCode).toBe(0);
+    expect(new Set(state.commandVms).size).toBe(2);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("scanner_vm_rescan reason=check-malformed"));
+    await session.close();
+  });
+
+  it("r4 M-3: a true mismatch is not rescanned (error verdict)", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { state, sdk } = fakeSdk({ exec: async () => finished(""), integrity: (_vm, nth) => integrityJson({ pid: nth > 1 ? 101 : 100 }) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    expect((await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" })).exitCode).toBe(2);
+    expect(state.commands).toHaveLength(1);
+    await session.close();
+  });
+
+  it("r4 adv L1: more than 8 detection records in one output is an error verdict", async () => {
+    const lines = Array.from({ length: 9 }, () => "/tmp/x: Eicar-Test-Signature FOUND").join("\n");
+    const { sdk } = fakeSdk({ exec: async () => finished(lines, 1) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    expect((await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" })).exitCode).toBe(2);
+    await session.close();
+  });
+
   it("r2 H1 b: a random canary after a scan that the daemon misses: error verdict, VM recycled", async () => {
     let canaries = 0;
     const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished(""), () => ++canaries === 1) });
