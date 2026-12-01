@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -10,8 +11,11 @@ import type { ScannerSessionSpec } from "../../types.js";
  * A scanner snapshot is a memory snapshot of a hardened, locked parser VM in which clamd has loaded one signature set and
  * nothing else has happened: it is built from the worker's own signature files before any job input exists, and no job
  * command ever runs in the VM it is taken from. Scan jobs restore fresh VMs from it, so the signature load (seconds of CPU
- * per VM) and the image lock happen once per signature set instead of once per document. A scanner session serves one
- * document of one organization, its VMs are terminated with it, and nothing a job wrote is ever in a snapshot.
+ * per VM) and the image lock happen once per signature set instead of once per document. With reuse on (the default) one
+ * worker-wide scanner session per signature set scans documents of any run or organization on a few restored VMs, each
+ * replaced after a bounded number of scans, on any scan error, and before its lifetime ends; the staged file and job
+ * tree of one document are wiped before the next document's command. Results go back only over the asking command's own
+ * exec. Nothing a job wrote is ever in a snapshot. Workers share snapshots through a named registry (by cache key).
  *
  * Every restored VM resumes the same memory, userspace random-number state included (council L2: a Python process started
  * before the snapshot printed the same random() in two restores; the kernel RNG is reseeded). The snapshot therefore holds
@@ -274,4 +278,87 @@ export function modalScannerRegions(env: NodeJS.ProcessEnv = process.env): strin
   const raw = (env.DOCSLURP_MODAL_SCANNER_REGIONS ?? "us").split(",").map((item) => item.trim()).filter(Boolean);
   for (const region of raw) if (!/^[a-z0-9-]{1,32}$/.test(region)) throw new Error(`invalid DOCSLURP_MODAL_SCANNER_REGIONS entry: ${region}`);
   return raw.length ? raw : ["us"];
+}
+
+/**
+ * DOCSLURP_QUARANTINE_SCANNER_REUSE (default on, read only with the snapshot flag on): one worker-wide scanner session per
+ * signature set, whose restored VMs scan many documents of any run or organization (AGENTS.md, owner 2026-11-17: compute
+ * is shared). `off` restores the earlier path: one scanner session, and fresh restored VMs, per document.
+ */
+export function quarantineScannerReuseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.DOCSLURP_QUARANTINE_SCANNER_REUSE?.trim().toLowerCase();
+  return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
+}
+
+function boundedInteger(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const value = raw?.trim() ?? "";
+  if (!/^\d{1,6}$/.test(value)) return fallback;
+  const number = Number(value);
+  return number >= min && number <= max ? number : fallback;
+}
+
+/** DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS (default 200, 1 to 100000): scans one restored VM runs before it is replaced. */
+export function quarantineScannerVmMaxScans(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS, 200, 1, 100_000);
+}
+
+/** DOCSLURP_QUARANTINE_SCANNER_VMS (default 4, 1 to 32): restored VMs the worker's shared scanner session runs at once. */
+export function quarantineScannerVms(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.DOCSLURP_QUARANTINE_SCANNER_VMS, 4, 1, 32);
+}
+
+/**
+ * DOCSLURP_QUARANTINE_SCANNER_SESSION_MAX_MINUTES (default 60, 1 to 1440): a shared scanner session takes no new document
+ * after this long; a new one opens (its VMs restored afresh), and the old one closes when its last document is done.
+ */
+export function quarantineScannerSessionMaxAgeMs(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedInteger(env.DOCSLURP_QUARANTINE_SCANNER_SESSION_MAX_MINUTES, 60, 1, 1440) * 60_000;
+}
+
+/**
+ * DOCSLURP_MODAL_SCANNER_REGISTRY (default `docslurp-scanner-snapshots`; `off` disables): the named Modal Queue in which
+ * workers publish built scanner snapshots by cache key, so one build serves every worker process instead of one each.
+ */
+export function modalScannerRegistryName(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.DOCSLURP_MODAL_SCANNER_REGISTRY?.trim() ?? "docslurp-scanner-snapshots";
+  if (!raw || raw.toLowerCase() === "off") return undefined;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw)) throw new Error("invalid DOCSLURP_MODAL_SCANNER_REGISTRY");
+  return raw;
+}
+
+/** A registry record: the snapshot built for one cache key (scannerSnapshotKey). */
+export interface ScannerRegistryRecord {
+  v: 1;
+  key: string;
+  snapshotId: string;
+  builtAt: number;
+}
+
+/** The registry partition of a cache key: a hash, so the key (image, regions) never shapes a partition name. */
+export function scannerRegistryPartition(key: string): string {
+  return `s${createHash("sha256").update(key).digest("hex").slice(0, 40)}`;
+}
+
+/** Registry records live a day: a signature set is replaced about daily, and an older snapshot is rebuilt on demand. */
+export const SCANNER_REGISTRY_TTL_MS = 24 * 3_600_000;
+
+export function scannerRegistryRecord(key: string, snapshotId: string, builtAt = Date.now()): ScannerRegistryRecord {
+  return { v: 1, key, snapshotId, builtAt };
+}
+
+/**
+ * The newest well-formed record for exactly `key`, built no longer than SCANNER_REGISTRY_TTL_MS ago and not in `skip`
+ * (snapshots that failed to restore here). Anything else in the partition is ignored.
+ */
+export function pickScannerRegistryRecord(items: readonly unknown[], key: string, now = Date.now(), skip: ReadonlySet<string> = new Set()): ScannerRegistryRecord | undefined {
+  let best: ScannerRegistryRecord | undefined;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Partial<ScannerRegistryRecord>;
+    if (record.v !== 1 || record.key !== key || typeof record.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(record.snapshotId)) continue;
+    if (typeof record.builtAt !== "number" || !Number.isFinite(record.builtAt) || record.builtAt > now + 3_600_000 || now - record.builtAt > SCANNER_REGISTRY_TTL_MS) continue;
+    if (skip.has(record.snapshotId)) continue;
+    if (!best || record.builtAt > best.builtAt) best = record as ScannerRegistryRecord;
+  }
+  return best;
 }

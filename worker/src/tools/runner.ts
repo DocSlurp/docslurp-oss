@@ -36,12 +36,13 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { quarantineScanSnapshotEnabled, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { LeasedScannerScope, ScannerSessionPool } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
 import { assertSandboxPolicy } from "../sandbox/policy.js";
 import { defaultParserSandbox, registeredParserSandbox } from "../sandbox/startup.js";
-import { SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
+import { findSandboxInfrastructureError, SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
 import {
   CommandTeardownError,
   containmentOf,
@@ -1438,6 +1439,7 @@ export class CommandRunner {
       return fn();
     }
     const policy = resolveMalwareScanPolicy(env);
+    if (quarantineScannerReuseEnabled(env)) return this.withPooledScanner(sandbox, policy, fn, env);
     const staged = await stageClamDefinitions(policy.databaseDirectory);
     try {
       const header = await readClamDefinitionsHeader(staged.files);
@@ -1449,7 +1451,7 @@ export class CommandRunner {
         scanner: { definitionsDir: staged.dir, signatureSetHash: staged.hash, expectedVersion: header.version },
       }));
       try {
-        return await runWithSandboxScope(scope, () => scannerDefinitionsStorage.run(header, fn));
+        return await runWithSandboxScope(scope, () => scannerDefinitionsStorage.run({ header }, fn));
       } finally {
         await closeSandboxQuietly(() => scope.close(), `scanner run=${runId}`);
         // A teardown failure in the scanner session ends the activity like one in its own session.
@@ -1460,9 +1462,54 @@ export class CommandRunner {
     }
   }
 
+  /**
+   * Warm reuse (DOCSLURP_QUARANTINE_SCANNER_REUSE, default on): `fn` runs on the worker's shared scanner session for the
+   * signature set staged now (scanner-pool.ts), instead of a session and fresh VMs of its own. The document's commands
+   * still carry its organization and document, and their results come back only to this caller.
+   */
+  private async withPooledScanner<T>(
+    sandbox: NonNullable<ReturnType<typeof registeredParserSandbox>>,
+    policy: MalwareScanPolicy,
+    fn: () => Promise<T>,
+    env: NodeJS.ProcessEnv,
+  ): Promise<T> {
+    const pool = (scannerPool ??= new ScannerSessionPool({
+      openSession: (spec) => sandbox.provider.openSession({ ...(sandbox.config as object), vmsPerActivity: quarantineScannerVms(env) }, { activityId: `scanner-pool:${spec.signatureSetHash.slice(0, 16)}`, scanner: spec }),
+      ...(sandbox.provider.prepareScanner ? { prepare: (spec) => sandbox.provider.prepareScanner!(sandbox.config, spec) } : {}),
+      fresh: (header) => signaturesWithinAge(header.signatureTimeMs, resolveMalwareScanPolicy().maxSignatureAgeHours),
+      maxAgeMs: quarantineScannerSessionMaxAgeMs(env),
+    }));
+    const staged = await stageClamDefinitions(policy.databaseDirectory);
+    let header: ClamDefinitionsHeader;
+    try {
+      header = await readClamDefinitionsHeader(staged.files);
+    } catch (error) {
+      await staged.release();
+      throw error;
+    }
+    const entry = pool.acquire({ staged, header });
+    const lease = new LeasedScannerScope(entry);
+    const parent = sandboxScopeStorage.getStore();
+    let failed = false;
+    try {
+      return await runWithSandboxScope(lease, () => scannerDefinitionsStorage.run({ header: entry.header }, fn));
+    } catch (error) {
+      // A sandbox failure takes the shared session out of service for new documents (fail closed); a document's own
+      // refusal (a detection, a policy refusal) does not.
+      if (findSandboxInfrastructureError(error) || error instanceof SandboxRunError) failed = true;
+      throw error;
+    } finally {
+      if (lease.teardownError) {
+        failed = true;
+        parent?.latchTeardown(lease.teardownError);
+      }
+      await pool.release(entry, failed);
+    }
+  }
+
   async scanForMalware(source: string, signal?: AbortSignal): Promise<MalwareScanResult> {
     const scannerDefinitions = scannerDefinitionsStorage.getStore();
-    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions, signal);
+    if (scannerDefinitions) return this.scanWithScannerDaemon(source, scannerDefinitions.header, signal);
     if (!vmOnlyParsing()) return this.scanForMalwareWithDefinitions(source, signal);
     // Copy only named signature assets, never host configuration or credentials. The host
     // updater keeps these fresh; the VM verifies the same staged definitions it will scan with.
@@ -2975,7 +3022,22 @@ export interface ClamDefinitionsHeader {
 }
 
 /** The definitions of the current scanner session (CommandRunner.withMalwareScanner). */
-const scannerDefinitionsStorage = new AsyncLocalStorage<ClamDefinitionsHeader>();
+const scannerDefinitionsStorage = new AsyncLocalStorage<{ header: ClamDefinitionsHeader }>();
+
+/** The worker's shared scanner sessions (warm reuse), created on first use. */
+let scannerPool: ScannerSessionPool | undefined;
+
+/** Tests only: forget the shared scanner pool (its sessions close when their documents are done). */
+export async function resetScannerPoolForTests(): Promise<void> {
+  const pool = scannerPool;
+  scannerPool = undefined;
+  await pool?.drain();
+}
+
+/** Whether signatures dated `signatureTimeMs` are within `maxAgeHours` (and not dated more than an hour ahead). */
+export function signaturesWithinAge(signatureTimeMs: number, maxAgeHours: number, now = Date.now()): boolean {
+  return Number.isFinite(signatureTimeMs) && signatureTimeMs <= now + 3_600_000 && now - signatureTimeMs <= maxAgeHours * 3_600_000;
+}
 
 /**
  * Parse a ClamAV database header: the first 512 bytes of a .cvd or .cld, `ClamAV-VDB:<built>:<version>:<signatures>:

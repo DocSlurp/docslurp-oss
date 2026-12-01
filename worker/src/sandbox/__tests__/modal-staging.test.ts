@@ -10,7 +10,7 @@ import { CommandRunner, resolveVenvBin, stageClamDefinitions } from "../../tools
 import { resolveScriptsDir } from "../../tools/scripts-dir.js";
 import { buildModalUsageEvent, buildScannerSnapshot, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
 import { CLAM_VOLUME_MOUNT } from "../providers/modal/clam-definition-volume.js";
-import { jobRootsChanged, modalScannerRegions, ScannerSnapshotCache } from "../providers/modal/scanner.js";
+import { jobRootsChanged, modalScannerRegions, ScannerSnapshotCache, scannerRegistryPartition, scannerRegistryRecord, scannerSnapshotKey } from "../providers/modal/scanner.js";
 import { SessionStaging, type RemoteFs } from "../providers/modal/staging.js";
 import { SandboxConfigError, SandboxInfrastructureError, SandboxOutputError, SandboxRunError } from "../types.js";
 
@@ -351,6 +351,8 @@ function fakeSdk(
     createFailsFrom?: number;
     /** The leftover kill fails only in this VM. */
     killFailsInVm?: number;
+    /** A shared scanner snapshot registry (a named Modal Queue), by partition; shared by every fake client given it. */
+    registry?: Map<string, unknown[]>;
     /** The post-command reset finds the VM's disk or job roots unusable (exit 5) in this VM. */
     resetUnhealthyInVm?: number;
     /** Every reset from the Nth on (1-based) reports an unusable VM (exit 5). */
@@ -580,6 +582,15 @@ function fakeSdk(
         return { withMountOptions: (mount: unknown) => ({ name, mount }) };
       } };
       secrets = { fromName: async (name: string) => ({ secret: name }) };
+      queues = { fromName: async () => {
+        if (!opts.registry) throw new ModalNotFound("no registry");
+        const registry = opts.registry;
+        return {
+          put: async (value: unknown, params: { partition: string }) => { registry.set(params.partition, [...(registry.get(params.partition) ?? []), value]); },
+          iterate: async function* (params: { partition: string }) { for (const item of registry.get(params.partition) ?? []) yield item; },
+        };
+      } };
+      sandboxSnapshots = { fromId: async (snapshotId: string) => ({ snapshotId }) };
       sandboxes = {
         fromName: async (_app: string, name: string) => {
           state.lookups.push(name);
@@ -2345,9 +2356,92 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const session = await scanner();
     await session.run!({ ...command, tenantKey: "org-a", affinityKey: "doc-1" });
     await session.run!({ ...command, tenantKey: "org-b", affinityKey: "doc-2" });
-    await session.run!({ ...command });
+    await session.run!({ ...command, tenantKey: "org-c", affinityKey: "doc-3" });
     expect(state.commands).toHaveLength(3);
     await session.close();
+  });
+
+  it("refuses a scanner command without its organization or document (fail closed)", async () => {
+    const { state, scanner } = open();
+    const session = await scanner();
+    await expect(session.run!({ ...command, tenantKey: undefined })).rejects.toThrow(/organization and document/);
+    await expect(session.run!({ ...command, tenantKey: "org-a", affinityKey: undefined })).rejects.toThrow(/organization and document/);
+    expect(state.commands).toHaveLength(0);
+    await session.close();
+  });
+
+  it("warm reuse: one restored VM scans documents of several organizations, each command getting only its own result", async () => {
+    const { state, scanner } = open({ exec: async (argv) => finished(argv.at(-1) === "/tmp/doc-b" ? "/tmp/doc-b: Eicar FOUND\n" : "", argv.at(-1) === "/tmp/doc-b" ? 1 : 0) });
+    const session = await scanner();
+    const a = await session.run!({ ...command, args: ["--fdpass", "/tmp/doc-a"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    const b = await session.run!({ ...command, args: ["--fdpass", "/tmp/doc-b"], requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
+    const c = await session.run!({ ...command, args: ["--fdpass", "/tmp/doc-c"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-c" });
+    expect([a.exitCode, b.exitCode, c.exitCode]).toEqual([0, 1, 0]);
+    expect(a.stdout).toBe("");
+    expect(b.stdout).toContain("doc-b");
+    expect(c.stdout).toBe("");
+    // One restore for all three documents.
+    expect(state.restores).toBe(1);
+    expect(new Set(state.commandVms).size).toBe(1);
+    await session.close();
+  });
+
+  it.each([2, 137])("a clamd error (exit %s) recycles the restored VM: the next scan restores a fresh one", async (code) => {
+    let exits: number[] = [code, 0];
+    const { state, scanner } = open({ exec: async () => finished("", exits.shift() ?? 0) });
+    const session = await scanner();
+    const first = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(first.exitCode).toBe(code);
+    const vm = state.commandVms[0]!;
+    expect(state.scannerEvents).toContain(`terminate:${vm}`);
+    const second = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
+    expect(second.exitCode).toBe(0);
+    expect(state.commandVms[1]).not.toBe(vm);
+    expect(state.restores).toBe(2);
+    exits = [];
+    await session.close();
+  });
+
+  it("a restored VM is replaced after its scan budget", async () => {
+    const { state, sdk } = fakeSdk({ exec: async () => finished("") });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession({ ...lifecycleConfig, scannerVmMaxScans: 2 }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 } });
+    for (let i = 0; i < 5; i++) await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: `doc-${i}` });
+    expect(state.restores).toBe(3);
+    await session.close();
+  });
+
+  it("a restored VM whose daemon reports another signature version is refused (a registry record is never trusted alone)", async () => {
+    const registry = new Map<string, unknown[]>();
+    const config = { ...lifecycleConfig, scannerRegistry: "docslurp-scanner-snapshots" };
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28181 };
+    const key = scannerSnapshotKey(config, config, ["us"], spec);
+    registry.set(scannerRegistryPartition(key), [scannerRegistryRecord(key, "sn-mismatched")]);
+    // The restored daemon answers 28180.
+    const { state, sdk } = fakeSdk({ exec: async () => finished(""), registry });
+    await expect(createModalProvider(async () => sdk).openSession(config, { activityId: "q", scanner: spec })).rejects.toThrow(/reports signature version 28180, expected 28181/);
+    expect(state.scannerEvents).toContain("restore:1:sn-mismatched");
+    expect(state.commands).toHaveLength(0);
+  });
+
+  it("shares one snapshot across worker processes through the registry, and builds when the registry has none for the key", async () => {
+    const registry = new Map<string, unknown[]>();
+    const one = fakeSdk({ exec: async () => finished(""), registry });
+    const two = fakeSdk({ exec: async () => finished(""), registry });
+    const config = { ...lifecycleConfig, scannerRegistry: "docslurp-scanner-snapshots" };
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
+    await createModalProvider(async () => one.sdk).prepareScanner!(config, spec);
+    expect(one.state.snapshots).toBe(1);
+    expect([...registry.values()].flat()).toEqual([expect.objectContaining({ v: 1, snapshotId: "sn-1" })]);
+    // Another worker process restores the published snapshot without building.
+    const session = await createModalProvider(async () => two.sdk).openSession(config, { activityId: "q", scanner: spec });
+    await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(two.state.snapshots).toBe(0);
+    expect(two.state.scannerEvents).toContain("restore:1:sn-1");
+    await session.close();
+    // A different signature set is not served by that record.
+    await createModalProvider(async () => two.sdk).prepareScanner!(config, { ...spec, signatureSetHash: "b".repeat(64) });
+    expect(two.state.snapshots).toBe(1);
   });
 
   it("a plain parser session refuses a command that needs the scanner daemon", async () => {

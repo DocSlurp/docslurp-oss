@@ -253,6 +253,11 @@ export interface ParserSandboxProvider<C = Record<string, unknown>> {
   openSession(config: C, context: SandboxSessionContext): Promise<SandboxSession>;
   /** Stop warm compute the provider keeps between sessions (worker shutdown, after activities drained). Optional. */
   drain?(): Promise<void>;
+  /**
+   * Make the scanner snapshot for `scanner` ready (built, or found where workers share them) without opening a session:
+   * the background build when the signature set changes, while the previous snapshot keeps serving. Optional.
+   */
+  prepareScanner?(config: C, scanner: ScannerSessionSpec): Promise<void>;
 }
 
 /**

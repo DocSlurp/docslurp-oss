@@ -40,7 +40,14 @@ import {
   jobRootsListingArgv,
   RESTORED_EGRESS_CHECK_ARGV,
   modalScannerRegions,
+  modalScannerRegistryName,
   parseClamVersionLine,
+  pickScannerRegistryRecord,
+  quarantineScannerVmMaxScans,
+  quarantineScanSnapshotEnabled,
+  SCANNER_REGISTRY_TTL_MS,
+  scannerRegistryPartition,
+  scannerRegistryRecord,
   readDefinitionFiles,
   SCANNER_CONFIG_FILE,
   scannerDefinitionsDir,
@@ -88,6 +95,10 @@ export interface ModalConfig {
   clamDefinitionsVolume?: string;
   /** Regions scanner snapshot VMs run in (modalScannerRegions). */
   scannerRegions?: string[];
+  /** Scans one restored scanner VM runs before it is replaced (quarantineScannerVmMaxScans). */
+  scannerVmMaxScans?: number;
+  /** Named Modal Queue where workers share built scanner snapshots by cache key (modalScannerRegistryName); unset: none. */
+  scannerRegistry?: string;
 }
 
 /**
@@ -758,6 +769,72 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
   let budget: VmBudget | undefined;
   /** Scanner snapshots of this worker process, by image, size, region and signature set (scanner.ts). */
   const scannerSnapshots = new ScannerSnapshotCache<import("modal").SandboxSnapshot>();
+  /** Snapshot ids that failed to restore in this process: a registry record naming one is ignored (rebuilt instead). */
+  const unrestorableSnapshots = new Set<string>();
+
+  /**
+   * A snapshot another worker published for this exact key (scanner.ts registry), or undefined. Best effort: a registry
+   * that cannot be read means a local build, never a failed scan, and never a snapshot for another key.
+   */
+  async function lookupScannerSnapshot(client: InstanceType<ModalSdk["ModalClient"]>, config: ModalConfig, key: string): Promise<import("modal").SandboxSnapshot | undefined> {
+    if (!config.scannerRegistry) return undefined;
+    try {
+      const queue = await withDeadline(client.queues.fromName(config.scannerRegistry, { createIfMissing: true }), 10_000);
+      const items = await withDeadline((async () => {
+        const out: unknown[] = [];
+        for await (const item of queue.iterate({ partition: scannerRegistryPartition(key), itemPollTimeoutMs: 0 })) {
+          out.push(item);
+          if (out.length >= 64) break;
+        }
+        return out;
+      })(), 10_000);
+      const record = pickScannerRegistryRecord(items, key, Date.now(), unrestorableSnapshots);
+      if (!record) return undefined;
+      const snapshot = await withDeadline(client.sandboxSnapshots.fromId(record.snapshotId), 10_000);
+      console.log(`[parser-sandbox] provider=modal status=scanner-snapshot-shared age_s=${Math.round((Date.now() - record.builtAt) / 1000)} partition=${scannerRegistryPartition(key).slice(0, 12)}`);
+      return snapshot;
+    } catch (error) {
+      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=lookup: ${safeMessage(config, error)}; building locally`);
+      return undefined;
+    }
+  }
+
+  async function publishScannerSnapshot(client: InstanceType<ModalSdk["ModalClient"]>, config: ModalConfig, key: string, snapshot: import("modal").SandboxSnapshot): Promise<void> {
+    if (!config.scannerRegistry) return;
+    try {
+      const queue = await withDeadline(client.queues.fromName(config.scannerRegistry, { createIfMissing: true }), 10_000);
+      await withDeadline(queue.put(scannerRegistryRecord(key, snapshot.snapshotId), { partition: scannerRegistryPartition(key), partitionTtlMs: SCANNER_REGISTRY_TTL_MS, timeoutMs: 5_000 }), 10_000);
+    } catch (error) {
+      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=publish: ${safeMessage(config, error)}`);
+    }
+  }
+
+  /**
+   * The scanner snapshot for `scanner` (one per image, size, region and signature set): this process's cached one, else
+   * one another worker published under the same key, else a build (published for the others). One lookup or build per
+   * key at a time in this process (ScannerSnapshotCache).
+   */
+  function scannerSnapshotFor(sdk: ModalSdk, client: InstanceType<ModalSdk["ModalClient"]>, config: ModalConfig, scanner: ScannerSessionSpec): { key: string; snapshot: Promise<import("modal").SandboxSnapshot> } {
+    const key = scannerSnapshotKey(config, config, config.scannerRegions ?? ["us"], scanner);
+    // The build serves every later organization's scans, so its VM time is platform cost, logged for SigNoz, never
+    // recorded against the organization whose scan happened to trigger it (council L3).
+    const snapshot = scannerSnapshots.get(key, async () => {
+      const shared = await lookupScannerSnapshot(client, config, key);
+      if (shared) return shared;
+      const built = await buildScannerSnapshot(sdk, client, config, scanner, (event) => {
+        if (!event) return;
+        const metadata = event.metadata as { wallSeconds?: number; providerCostCents?: number } | undefined;
+        console.log(`[sandbox-usage] provider=modal status=platform kind=scanner-build wall_seconds=${(metadata?.wallSeconds ?? 0).toFixed(3)} provider_cost_cents=${(metadata?.providerCostCents ?? 0).toFixed(4)} signature_set=${scanner.signatureSetHash.slice(0, 16)}`);
+      });
+      await publishScannerSnapshot(client, config, key, built);
+      return built;
+    });
+    return { key, snapshot };
+  }
+
+  function validScannerSpec(scanner: ScannerSessionSpec): boolean {
+    return /^[0-9a-f]{64}$/.test(scanner.signatureSetHash) && Number.isSafeInteger(scanner.expectedVersion) && scanner.expectedVersion > 0;
+  }
 
   /**
    * Warm parser VMs between sessions (compute reuse, AGENTS.md: compute units may serve any organization's next job). When
@@ -859,7 +936,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         throw new SandboxConfigError("production parser VM images must be pinned by sha256 digest");
       }
       if (config.imageId && !/^im-[A-Za-z0-9]+$/.test(config.imageId)) throw new SandboxConfigError("invalid DOCSLURP_MODAL_IMAGE_ID");
-      return { ...config, image, vmsPerActivity: modalVmsPerActivity(env), vmsPerWorker: modalVmsPerWorker(env), vmIdleSeconds: modalVmIdleSeconds(env), vmParkSeconds: modalVmParkSeconds(env), scannerRegions: modalScannerRegions(env) };
+      return { ...config, image, vmsPerActivity: modalVmsPerActivity(env), vmsPerWorker: modalVmsPerWorker(env), vmIdleSeconds: modalVmIdleSeconds(env), vmParkSeconds: modalVmParkSeconds(env), scannerRegions: modalScannerRegions(env),
+        ...(quarantineScanSnapshotEnabled(env) ? { scannerVmMaxScans: quarantineScannerVmMaxScans(env), scannerRegistry: modalScannerRegistryName(env) } : {}) };
     },
     async probe(config) {
       let session: SandboxSession | undefined;
@@ -914,13 +992,19 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       if (!vmBudget) return;
       await Promise.all(parked.splice(0).map((entry) => { clearTimeout(entry.timer); return terminateParked(entry, "drain", vmBudget); }));
     },
+    async prepareScanner(config, scanner) {
+      // Background build (or registry lookup) of a new signature set's snapshot while the previous one keeps serving.
+      if (!validScannerSpec(scanner)) throw new SandboxPolicyError("invalid scanner session: a signature set hash and its version are required");
+      const { sdk, client } = await loadClient(config);
+      try {
+        await scannerSnapshotFor(sdk, client, config, scanner).snapshot;
+      } finally {
+        client.close();
+      }
+    },
     async openSession(config, context) {
       const scanner = context.scanner;
-      if (scanner) {
-        if (!/^[0-9a-f]{64}$/.test(scanner.signatureSetHash) || !Number.isSafeInteger(scanner.expectedVersion) || scanner.expectedVersion <= 0) {
-          throw new SandboxPolicyError("invalid scanner session: a signature set hash and its version are required");
-        }
-      }
+      if (scanner && !validScannerSpec(scanner)) throw new SandboxPolicyError("invalid scanner session: a signature set hash and its version are required");
       const { sdk, client } = await loadClient(config);
       const maxLanes = Math.max(1, Math.floor(config.vmsPerActivity ?? 1));
       const idleMs = Math.max(0.01, config.vmIdleSeconds ?? 20) * 1000;
@@ -988,6 +1072,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         /** How long until Modal's lifetime limit stops this lane's VM (Infinity before it has one). */
         remainingMs(): number;
       }
+
+      /** Scans each restored scanner VM has run (scanner sessions only). */
+      const scannerScans = new WeakMap<object, number>();
+      const scannerMaxScans = Math.max(1, Math.floor(config.scannerVmMaxScans ?? 200));
 
       let laneCount = 0;
       function createLane(): Lane {
@@ -1224,14 +1312,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             let scannerKey: string | undefined;
             let scannerSnapshot: Promise<import("modal").SandboxSnapshot> | undefined;
             if (scanner) {
-              scannerKey = scannerSnapshotKey(config, config, config.scannerRegions ?? ["us"], scanner);
-              // The build serves every later organization's scans, so its VM time is platform cost, logged for SigNoz, never
-              // recorded against the organization whose scan happened to trigger it (council L3).
-              scannerSnapshot = scannerSnapshots.get(scannerKey, () => buildScannerSnapshot(sdk, client, config, scanner, (event) => {
-                if (!event) return;
-                const metadata = event.metadata as { wallSeconds?: number; providerCostCents?: number } | undefined;
-                console.log(`[sandbox-usage] provider=modal status=platform kind=scanner-build wall_seconds=${(metadata?.wallSeconds ?? 0).toFixed(3)} provider_cost_cents=${(metadata?.providerCostCents ?? 0).toFixed(4)} signature_set=${scanner.signatureSetHash.slice(0, 16)}`);
-              }));
+              ({ key: scannerKey, snapshot: scannerSnapshot } = scannerSnapshotFor(sdk, client, config, scanner));
               await scannerSnapshot;
               if (closed || lane.dead) throw new Error("parser VM session closed during creation");
             }
@@ -1265,8 +1346,13 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               blockNetwork: true,
             });
             const create = (scanner
-              ? client.sandboxes.experimentalFromSnapshot(await scannerSnapshot!, { name }).catch((error: unknown) => {
-                // A snapshot that no longer restores (expired, region gone) is rebuilt by the next scan.
+              ? client.sandboxes.experimentalFromSnapshot(await scannerSnapshot!, { name }).catch(async (error: unknown) => {
+                // A snapshot that no longer restores (expired, region gone) is rebuilt by the next scan, never looked up again.
+                const failed = await scannerSnapshot!.catch(() => undefined);
+                if (failed?.snapshotId) {
+                  if (unrestorableSnapshots.size >= 256) unrestorableSnapshots.clear();
+                  unrestorableSnapshots.add(failed.snapshotId);
+                }
                 scannerSnapshots.forget(scannerKey!, scannerSnapshot);
                 throw error;
               })
@@ -1312,7 +1398,13 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               // option: prove from root that it cannot reach the internet before it runs anything (council L1).
               const egress = await withDeadline(opened.exec(RESTORED_EGRESS_CHECK_ARGV, { timeoutMs: 15_000 }).then((proc) => proc.wait()), 20_000);
               if (egress !== 0) throw new Error(`restored scanner VM is not network-blocked (egress check exit ${egress}); refusing it`);
-              console.log(`[parser-sandbox] provider=modal status=scanner-vm-restored egress=blocked activity=${context.activityId}`);
+              // The daemon answers with the expected signature version (a snapshot shared through the registry is checked
+              // like one built here), or the VM is refused before it scans anything.
+              const reported = parseClamVersionLine((await rootExecChecked(opened, CLAMD_VERSION_ARGV, "restored scanner VM malware daemon did not answer", 15_000)).split("\n")[0] ?? "");
+              if (!reported || reported.version !== scanner.expectedVersion) {
+                throw new Error(`restored scanner VM daemon reports signature version ${reported?.version ?? "unknown"}, expected ${scanner.expectedVersion}; refusing it`);
+              }
+              console.log(`[parser-sandbox] provider=modal status=scanner-vm-restored egress=blocked signature_version=${reported.version} activity=${context.activityId}`);
               // The image lock and the control directory are part of the snapshot, taken before any command could change
               // them (scanner.ts); the restored VM is that state, byte for byte.
               staging = new SessionStaging(buildRemoteFs(sdk, opened));
@@ -1821,6 +1913,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           // A command that needs the scanner daemon never runs on a plain parser VM. A scanner session itself may scan
           // documents of any run or organization (AGENTS.md: no per-organization or per-job compute isolation).
           if (!scanner && command.requiresScanner) throw new SandboxPolicyError("this command needs a malware scanner session");
+          // Every scanner command names its organization and document: the document key wipes the previous document's
+          // job tree before this one stages anything, and a command without an organization never runs (fail closed).
+          if (scanner && (!command.tenantKey || !command.affinityKey)) throw new SandboxPolicyError("a scanner session command needs its organization and document");
           let lane = await acquireLane(command.affinityKey, signal);
           if (hooks?.recordUsage) lane.recorder = hooks.recordUsage;
           try {
@@ -1856,7 +1951,27 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             hooks?.onStart?.();
             // Metered as the VM's time since it was last metered (recheck R #3, VM pool follow-up): never this command's
             // wait for a VM, which is another command's time on it.
-            return await lane.execute(command, Date.now(), signal);
+            if (!scanner) return await lane.execute(command, Date.now(), signal);
+            // A restored scanner VM is replaced on any failure (a thrown error, a timeout, a scan that is neither clean nor
+            // a detection) and after its scan budget: the next command restores a fresh one from the snapshot.
+            let recycle: string | undefined = "error";
+            try {
+              const result = await lane.execute(command, Date.now(), signal);
+              if (command.requiresScanner) {
+                const scans = (scannerScans.get(lane) ?? 0) + 1;
+                scannerScans.set(lane, scans);
+                if (result.exitCode !== 0 && result.exitCode !== 1) recycle = "scan-error";
+                else recycle = scans >= scannerMaxScans ? "max-scans" : undefined;
+              } else {
+                recycle = undefined;
+              }
+              return result;
+            } finally {
+              if (recycle && !lane.dead) {
+                console.log(`[parser-sandbox] provider=modal status=scanner-vm-recycled reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
+                await lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal scanner VM terminate: ${safeMessage(config, error)}`));
+              }
+            }
           } finally {
             releaseLane(lane);
           }

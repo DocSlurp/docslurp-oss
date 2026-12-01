@@ -9,10 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { setDefaultParserSandbox } from "../sandbox/startup.js";
 import type { CommandExit, SupervisedChild } from "../sandbox/teardown.js";
-import { type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
+import { SandboxPolicyError, type ParserSandboxProvider, type SandboxCommand, type SandboxSessionContext } from "../sandbox/types.js";
 import { CLAM_SCAN_COMMAND_TIMEOUT_MS, CLAM_SCAN_LIMITS, clamdLimitLines, clamscanLimitArgs, isClamEncryptedAlert, isClamLimitAlert } from "./clam-limits.js";
 import { clamdConfig } from "../sandbox/providers/modal/scanner.js";
-import { CommandRunner, clamDetection, parseClamDefinitionsHeader, readClamDefinitionsHeader } from "./runner.js";
+import { CommandRunner, clamDetection, parseClamDefinitionsHeader, readClamDefinitionsHeader, resetScannerPoolForTests } from "./runner.js";
 
 /** A ClamAV database header (cvd/cld layout), stime in seconds. */
 function header(version: number, stimeSeconds: number): string {
@@ -89,8 +89,13 @@ describe("malware scans in a scanner session", () => {
   let commands: SandboxCommand[];
   let exit: number;
   let stdout: string;
+  let closes: number;
+  let prepared: string[];
+  let prepareGate: Promise<void> | undefined;
+  /** Per-command answer (the source path decides), else `exit` and `stdout`. */
+  let answer: ((command: SandboxCommand) => { exitCode: number; stdout: string }) | undefined;
 
-  function register(id = "modal") {
+  function register(id = "modal", withPrepare = false) {
     const provider = {
       id,
       openSession: async (_config: unknown, context: SandboxSessionContext) => {
@@ -99,12 +104,16 @@ describe("malware scans in a scanner session", () => {
           providerId: id,
           isolation: { filesystem: true, network: "full", processes: true, location: "remote" },
           run: async (command: SandboxCommand) => {
+            // As the modal provider: a scanner command without its organization never runs.
+            if (context.scanner && !command.tenantKey) throw new SandboxPolicyError("a scanner session command needs its organization and document");
             commands.push(command);
-            return { exitCode: exit, stdout, stderr: "", cpuSeconds: 0 };
+            const answered = answer?.(command);
+            return { exitCode: answered?.exitCode ?? exit, stdout: answered?.stdout ?? stdout, stderr: "", cpuSeconds: 0 };
           },
-          close: async () => {},
+          close: async () => { closes++; },
         };
       },
+      ...(withPrepare ? { prepareScanner: async (_config: unknown, spec: { signatureSetHash: string }) => { prepared.push(spec.signatureSetHash); await prepareGate; } } : {}),
     } as unknown as ParserSandboxProvider;
     setDefaultParserSandbox({ provider, config: {}, isolation: { filesystem: true, network: "full", processes: true, location: "remote" }, tools: ["clamdscan", "clamscan"] });
   }
@@ -118,7 +127,8 @@ describe("malware scans in a scanner session", () => {
 
   beforeEach(async () => {
     dir = await mkdtemp(path.join(tmpdir(), "docslurp-scanner-scan-"));
-    contexts = []; commands = []; exit = 0; stdout = "";
+    await resetScannerPoolForTests();
+    contexts = []; commands = []; exit = 0; stdout = ""; closes = 0; prepared = []; prepareGate = undefined; answer = undefined;
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("DOCSLURP_CLAMAV_DB_DIR", dir);
     vi.stubEnv("DOCSLURP_QUARANTINE_SCAN_SNAPSHOT", "on");
@@ -126,16 +136,20 @@ describe("malware scans in a scanner session", () => {
     await stage(Math.floor(Date.now() / 1000) - 3600);
   });
   afterEach(async () => {
+    await resetScannerPoolForTests();
     setDefaultParserSandbox(undefined);
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await rm(dir, { recursive: true, force: true });
   });
 
-  async function scan(orgId = "org-a") {
-    const source = path.join(dir, "upload.pdf");
+  async function scan(orgId: string | null = "org-a", name = "upload.pdf") {
+    const source = path.join(dir, name);
     await writeFile(source, "%PDF-1.4");
-    return await inOrg(orgId, () => new CommandRunner().withMalwareScanner(() => new CommandRunner().scanForMalware(source)));
+    const run = () => new CommandRunner().withMalwareScanner(() => new CommandRunner().scanForMalware(source));
+    return orgId === null
+      ? await runWithPerfContext({ runId: "run", documentId: "doc", scope: "document", stageName: "quarantine", pushPerformance: () => {}, pushUsage: () => {} }, run)
+      : await inOrg(orgId, run);
   }
 
   it("opens a scanner session keyed by the staged signature set, and runs clamdscan --fdpass there with the run's organization", async () => {
@@ -166,9 +180,88 @@ describe("malware scans in a scanner session", () => {
     expect(await scan()).toMatchObject({ status: "unscannable", signature: "Heuristics.Encrypted.PDF" });
   });
 
-  it("M1: the scanner session is opened for one document (its activity names the document)", async () => {
+  it("reuse off (kill switch): the scanner session is opened for one document and closed with it", async () => {
+    vi.stubEnv("DOCSLURP_QUARANTINE_SCANNER_REUSE", "off");
     await scan();
-    expect(contexts[0]!.activityId).toBe("scanner:run:doc");
+    await scan();
+    expect(contexts.map((context) => context.activityId)).toEqual(["scanner:run:doc", "scanner:run:doc"]);
+    expect(closes).toBe(2);
+  });
+
+  it("warm reuse: one shared scanner session serves documents of several organizations, each getting only its own verdict", async () => {
+    answer = (command) => command.args.at(-1)!.endsWith("infected.pdf")
+      ? { exitCode: 1, stdout: `${command.args.at(-1)}: Eicar-Test-Signature FOUND\n` }
+      : { exitCode: 0, stdout: "" };
+    const [a, b, c] = await Promise.all([scan("org-a", "a.pdf"), scan("org-b", "infected.pdf"), scan("org-a", "c.pdf")]);
+    expect(a).toMatchObject({ status: "clean", signature: null });
+    expect(b).toMatchObject({ status: "infected", signature: "Eicar-Test-Signature" });
+    expect(c).toMatchObject({ status: "clean", signature: null });
+    expect(a.stdout).toBe("");
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]!.activityId).toMatch(/^scanner-pool:/);
+    expect(commands.map((command) => command.tenantKey).sort()).toEqual(["org-a", "org-a", "org-b"]);
+    // The shared session stays open for the next document.
+    expect(closes).toBe(0);
+  });
+
+  it("warm reuse: a scan without the run's organization is refused, never clean", async () => {
+    const result = await scan(null).catch((error: unknown) => ({ status: "thrown", error }));
+    expect(result.status === "thrown" || result.status === "error").toBe(true);
+    expect(result.status).not.toBe("clean");
+    expect(commands).toHaveLength(0);
+  });
+
+  it("warm reuse: a clamd error is an error verdict, never clean", async () => {
+    exit = 2;
+    expect((await scan()).status).toBe("error");
+    exit = 0;
+    expect((await scan()).status).toBe("clean");
+  });
+
+  it("warm reuse: stale signatures block scanning on the shared session too", async () => {
+    await stage(Math.floor(Date.now() / 1000) - 48 * 3600);
+    const result = await scan();
+    expect(result).toMatchObject({ status: "error", databaseStatus: "stale" });
+    expect(commands).toHaveLength(0);
+  });
+
+  it("warm reuse: a signature update builds the new snapshot in the background while the fresh old set keeps serving", async () => {
+    register("modal", true);
+    let open!: () => void;
+    prepareGate = new Promise<void>((resolve) => { open = resolve; });
+    await scan();
+    expect(contexts).toHaveLength(1);
+    const first = contexts[0]!.scanner!.signatureSetHash;
+    await stage(Math.floor(Date.now() / 1000) - 1800);
+    await writeFile(path.join(dir, "daily.cvd"), header(28181, Math.floor(Date.now() / 1000) - 1800));
+    // The old set (fresh) still serves while the new snapshot builds.
+    expect((await scan()).status).toBe("clean");
+    expect(contexts).toHaveLength(1);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0]).not.toBe(first);
+    open();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect((await scan()).status).toBe("clean");
+    expect(contexts).toHaveLength(2);
+    expect(contexts[1]!.scanner).toMatchObject({ signatureSetHash: prepared[0], expectedVersion: 28181 });
+    // The old session closed once its last document was done.
+    expect(closes).toBe(1);
+  });
+
+  it("warm reuse: stale old signatures are never served while a new set builds: the new set opens in the foreground", async () => {
+    register("modal", true);
+    vi.stubEnv("DOCSLURP_CLAMAV_MAX_DB_AGE_HOURS", "24");
+    await stage(Math.floor(Date.now() / 1000) - 23.99 * 3600);
+    await scan();
+    expect(contexts).toHaveLength(1);
+    // The old set ages past the limit; a new one is staged.
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 3600_000);
+    await writeFile(path.join(dir, "daily.cvd"), header(28181, Math.floor(now / 1000)));
+    expect((await scan()).status).toBe("clean");
+    expect(prepared).toHaveLength(0);
+    expect(contexts).toHaveLength(2);
+    expect(contexts[1]!.scanner).toMatchObject({ expectedVersion: 28181 });
   });
 
   it.each([2, null])("a scanner failure (exit %s) is an error verdict, never clean or skipped (fail closed)", async (code) => {

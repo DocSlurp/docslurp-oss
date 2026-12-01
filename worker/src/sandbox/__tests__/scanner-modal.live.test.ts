@@ -80,7 +80,7 @@ async function record(row: Record<string, unknown>): Promise<void> {
     }
   });
 
-  it("Q1: one restored scanner VM per document; EICAR infected, PDF clean; freshness from the host header", async () => {
+  it("Q1 (warm reuse by default): restored scanner VMs shared across documents; EICAR infected, PDF clean; freshness from the host header", async () => {
     process.env.DOCSLURP_QUARANTINE_SCAN_SNAPSHOT = "on";
     const coldStart = Date.now();
     let first = true;
@@ -97,7 +97,7 @@ async function record(row: Record<string, unknown>): Promise<void> {
     await record({ arm: "Q1-total", ms: Date.now() - coldStart });
   });
 
-  it("one document per scanner session: a second document and another organization are refused; the restored VM is network-blocked", async () => {
+  it("shared scanner session: another document and another organization scan on it; the restored VM is network-blocked", async () => {
     process.env.DOCSLURP_QUARANTINE_SCAN_SNAPSHOT = "on";
     const log = vi.spyOn(console, "log");
     const [first, second] = await Promise.all([file("one.pdf", PDF), file("two.pdf", PDF)]);
@@ -109,10 +109,11 @@ async function record(row: Record<string, unknown>): Promise<void> {
     // The root egress check ran on the restored VM and found no route out (council L1).
     const restored = log.mock.calls.filter(([line]) => String(line).includes("status=scanner-vm-restored egress=blocked"));
     log.mockRestore();
-    await record({ arm: "one-document-per-session", ...results, egressChecks: restored.length });
+    await record({ arm: "shared-session", ...results, egressChecks: restored.length });
     expect(results.status).toBe("clean");
-    expect(results.otherDocument).toMatch(/one document/);
-    expect(results.otherOrg).toMatch(/another organization/);
+    // No per-document or per-organization binding (AGENTS.md, owner 2026-11-17): both scan, each with its own result.
+    expect(results.otherDocument).toBe("ran");
+    expect(results.otherOrg).toBe("ran");
     expect(restored.length).toBeGreaterThanOrEqual(1);
   });
 });
