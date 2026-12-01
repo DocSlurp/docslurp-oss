@@ -156,7 +156,7 @@ export interface SummaryTreeModelRequest {
 /** One model call. Throws on failure; throws `SummaryContentRefusalError` (or returns `finishReason: "content-filter"`) on a content refusal. */
 export type SummaryTreeModel = (request: SummaryTreeModelRequest) => Promise<SummaryCallResult>;
 /** Embeds summary texts into the project's embedding space, one vector per text. */
-export type SummaryTreeEmbedder = (texts: string[], signal?: AbortSignal, nodeKeys?: readonly string[]) => Promise<ArrayLike<number>[]>;
+export type SummaryTreeEmbedder = (texts: string[], signal?: AbortSignal) => Promise<ArrayLike<number>[]>;
 
 export interface SummaryTreeUsageDetail {
   nodeId: string;
@@ -607,7 +607,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         // The summaries it would have embedded stay in the artifact, and a later build embeds them.
         if (windowInFlight) signal?.throwIfAborted();
         else beforeCall();
-        const embedded = await deps.embed(distinct, signal, batch.flatMap((nodeIndex) => [nodeIds[nodeIndex]!, hashes[nodeIndex]!]));
+        const embedded = await deps.embed(distinct, signal);
         if (embedded.length !== distinct.length) throw new Error(`summary embedding returned ${embedded.length} vectors for ${distinct.length} texts`);
         const byText = new Map<string, ArrayLike<number>>();
         embedded.forEach((vector, position) => {

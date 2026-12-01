@@ -299,7 +299,6 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, groupAttempt: detail.groupAttempt, attempt: detail.attempt }),
     } : undefined;
     args.usage.record({
-      id: workerUsageId(...receiptScope, SUMMARY_TREE_USAGE_METRIC, ...callKey),
       ...labels,
       metric: SUMMARY_TREE_USAGE_METRIC,
       amount: 1,
@@ -351,7 +350,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
     return { text: result.text, finishReason: result.finishReason, usage: result.usage };
   });
 
-  const embed: SummaryTreeEmbedder = async (texts, signal, nodeKeys) => {
+  const embed: SummaryTreeEmbedder = async (texts, signal) => {
     if (!profile) throw new Error("summary tree embedding has no profile");
     // An override replaces the provider request only: the usage of every embedding request is recorded here.
     const embedded = overrides.embed
@@ -359,7 +358,6 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       : await embedTextChunks({ chunks: texts, profile, config: args.config, privacyMode: args.pipeline.privacyMode, signal, runner: args.runner });
     const tokens = embedded.totalTokens ?? texts.reduce((sum, text) => sum + estimateTokens(text), 0);
     args.usage.record({
-      ...(nodeKeys && { id: workerUsageId(...receiptScope, SUMMARY_TREE_EMBEDDING_USAGE_METRIC, profile.model, profile.dimensions, ...nodeKeys) }),
       provider: profile.provider,
       model: profile.model,
       metric: SUMMARY_TREE_EMBEDDING_USAGE_METRIC,
@@ -565,7 +563,8 @@ export class SummaryTreeStage implements Stage {
             pipeline,
             scope: { orgId, projectId },
             runId: state.run.id,
-            executionGeneration: state.run.executionGeneration,
+            // Late usage still belongs to the activity that performed it, even if the run row advanced.
+            executionGeneration: state.executionGeneration,
             runRoot: runArtifactRoot(state.run, document.userId),
             document: {
               id: document.id,

@@ -28,6 +28,7 @@ import type { Config } from "../config.js";
 import { orgSpendRefusal, setSpendCheckConfig } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { artifactExportPath } from "../exports/build-document-export.js";
+import { workerUsageId } from "../lib/usage-id.js";
 import type { Document, ProjectRun } from "../models.js";
 import { persistScopedUsageEvents, runUsageEventStatements } from "../db/usage-event-store.js";
 import { runSpentCents } from "../pipeline/checkpoints.js";
@@ -417,6 +418,8 @@ describe("billing: a deployment that charges for the tree", () => {
     const storage = new MemoryStorage();
     const { requests, overrides } = fakes();
     const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    state.executionGeneration = "activity-generation";
+    state.run.executionGeneration = "newer-run-generation";
     await stageOf(storage, overrides(ON)).run(state);
     expect(state.documentStage("long", SUMMARY_TREE_STAGE)?.stats).toMatchObject({ summaryTreeStatus: "ready", modelCalls: 36 });
     expect(requests).toHaveLength(36);
@@ -427,6 +430,10 @@ describe("billing: a deployment that charges for the tree", () => {
     for (const charge of charges) {
       expect(charge).toMatchObject({ provider: UNIT_CHARGE_PROVIDER, unit: "summary-call", amount: 1, costCents: UNIT });
       expect(charge.metadata).toMatchObject({ unitCharge: true, billable: true, feature: "summaryTree", orgId: "o1", projectId: "w", runId: "run-1", documentId: "long" });
+      expect(charge.id).toBe(workerUsageId(
+        "o1", "w", "run-1", "activity-generation", null, "long", BILLABLE_UNIT_METRICS.summaryTree,
+        String(charge.metadata?.nodeId), 1, 1,
+      ));
     }
     // The run's spend (what its cost cap reads) is the billed units; the model's own cost bills nothing.
     expect(state.usageLedger.pendingBillableCents).toBeCloseTo(36 * UNIT, 9);
@@ -482,9 +489,11 @@ describe("billing: a deployment that charges for the tree", () => {
 
     const first = await runOnWorker("first");
     expect(first).toEqual({ nodeId: expect.any(String), inserted: 2 });
-    expect(await runOnWorker("first")).toEqual({ ...first, inserted: 0 });
+    // The reissued provider call incurs its own cost, but the customer charge is already present.
+    expect(await runOnWorker("first")).toEqual({ ...first, inserted: 1 });
     expect(await runOnWorker("retry")).toEqual(first);
     expect(await sql`select count(*)::int as n from usage_events where metric = ${BILLABLE_UNIT_METRICS.summaryTree}`).toEqual([{ n: 2 }]);
+    expect(await sql`select count(*)::int as n from usage_events where metric = ${SUMMARY_TREE_USAGE_METRIC}`).toEqual([{ n: 3 }]);
     expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: 2 * UNIT }]);
   }, 60_000);
 
