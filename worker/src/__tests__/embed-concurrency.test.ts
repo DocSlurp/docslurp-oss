@@ -255,3 +255,25 @@ describe("EmbedStage concurrency", () => {
     expect(embedEvents.every((event) => event.costCents === 0 && event.metadata?.billable === false)).toBe(true);
   });
 });
+
+describe("EmbedStage chunk preamble modes", () => {
+  it("structural embeds Document, Section and Pages with no Context line and no model call", async () => {
+    const result = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { chunkPreamble: "structural", contextualChunkPreambles: false });
+    expect(result.calls.preamble).toBe(0);
+    expect(result.artifact.chunks.length).toBeGreaterThan(0);
+    for (const chunk of result.artifact.chunks) {
+      expect(chunk.text).toMatch(/^Document: manual\.pdf\n/);
+      expect(chunk.text).not.toContain("Context:");
+    }
+    expect(result.artifact.chunks.some((chunk) => /\nSection: .+\n/.test(chunk.text) && /\nPages: \d/.test(chunk.text))).toBe(true);
+  });
+
+  it("a config stored before modes existed keeps its behavior: true writes the Context line, false embeds bare text", async () => {
+    const on = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { contextualChunkPreambles: true });
+    expect(on.calls.preamble).toBe(1);
+    expect(on.artifact.chunks.every((chunk) => chunk.text.includes("Context: A test manual about procedures."))).toBe(true);
+    const off = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { contextualChunkPreambles: false });
+    expect(off.calls.preamble).toBe(0);
+    expect(off.artifact.chunks.some((chunk) => chunk.text.startsWith("Document:"))).toBe(false);
+  });
+});

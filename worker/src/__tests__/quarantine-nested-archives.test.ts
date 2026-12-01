@@ -369,7 +369,7 @@ describe("PDF /Encrypt detection (in the VM, by libclamav's PDF test)", () => {
     expect(pdfHasEncryptName(Buffer.concat([Buffer.alloc(900, 0x20), Buffer.from("%PDF-1.4 trailer<</Encrypt 1 0 R>>")]))).toBe(true);
     expect(pdfHasEncryptName(Buffer.concat([Buffer.alloc(1100, 0x20), Buffer.from("%PDF-1.4 trailer<</Encrypt 1 0 R>>")]))).toBeNull();
     expect(inspectQuarantineBytes(Buffer.from("hello"), "a.txt", policy).pdf).toBeNull();
-    expect(inspectQuarantineBytes(Buffer.from("%PDF-1.7\n<</Encrypt 1 0 R>>"), "a.pdf", policy).pdf).toEqual({ encryptName: true, encryptConflict: false });
+    expect(inspectQuarantineBytes(Buffer.from("%PDF-1.7\n<</Encrypt 1 0 R>>"), "a.pdf", policy).pdf).toMatchObject({ encryptName: true, encryptConflict: false });
   });
 });
 

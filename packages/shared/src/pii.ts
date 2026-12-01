@@ -112,22 +112,14 @@ function rotateRight(value: number, bits: number): number {
 }
 
 function sha256Hex(input: string): string {
-  const bytes = Array.from(new TextEncoder().encode(input));
-  const bitLength = bytes.length * 8;
-
-  bytes.push(0x80);
-  while (bytes.length % 64 !== 56) {
-    bytes.push(0);
-  }
-
-  const high = Math.floor(bitLength / 0x100000000);
-  const low = bitLength >>> 0;
-  for (let shift = 24; shift >= 0; shift -= 8) {
-    bytes.push((high >>> shift) & 0xff);
-  }
-  for (let shift = 24; shift >= 0; shift -= 8) {
-    bytes.push((low >>> shift) & 0xff);
-  }
+  const encoded = new TextEncoder().encode(input);
+  const bytes = new Uint8Array(Math.ceil((encoded.length + 9) / 64) * 64);
+  bytes.set(encoded);
+  bytes[encoded.length] = 0x80;
+  const bitLength = encoded.length * 8;
+  const view = new DataView(bytes.buffer);
+  view.setUint32(bytes.length - 8, Math.floor(bitLength / 0x100000000));
+  view.setUint32(bytes.length - 4, bitLength >>> 0);
 
   const hash = SHA256_INITIAL_HASH.slice();
   const words = new Array<number>(64);
@@ -194,7 +186,7 @@ export type PiiScanOptions = {
    * suppressed when it fully matches any entry. Entries are case-insensitive
    * regular expressions; an entry that is not a valid expression is compared
    * as a case-insensitive literal. Entries are only ever tested against the
-   * short detected value, never the whole document.
+   * short detected value. Oversized credentials remain flagged for redaction.
    */
   allowlistPatterns?: readonly string[];
 };
@@ -265,7 +257,7 @@ export function scanForPii(
     if (!detect) throw new Error(`PII scan has no detector for pattern "${patternType}"`);
     for (const span of detect(content)) {
       const value = content.slice(span.start, span.end);
-      if (allowlisted(value) || allowlisted(compactValue(value))) continue;
+      if (!span.oversized && (allowlisted(value) || allowlisted(compactValue(value)))) continue;
       found.push({ patternType, start: span.start, end: span.end, value });
     }
   }

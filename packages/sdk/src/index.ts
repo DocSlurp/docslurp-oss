@@ -310,7 +310,7 @@ export type UpdateProjectInput = JsonObject & {
  * project has indexed documents: change them with {@link DocSlurpClient.reindexProject}, or an update with
  * `apply: "reindex"`.
  */
-export const INDEX_IDENTITY_SETTINGS = ["embedding", "chunkOverlap", "contextualChunkPreambles", "vectorBackends"] as const;
+export const INDEX_IDENTITY_SETTINGS = ["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends"] as const;
 export type IndexIdentitySetting = (typeof INDEX_IDENTITY_SETTINGS)[number];
 /**
  * Every setting the reindex command takes and a `reindex_required` refusal may name: the index settings plus the vector

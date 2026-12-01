@@ -46,6 +46,24 @@ import {
   summaryTreeVectorProblem,
 } from "./summary-tree.js";
 
+/**
+ * The text embedded before each chunk:
+ * - `contextual`: Document, a model-written one-sentence Context, Section and Pages (one text-model call per document).
+ * - `structural`: Document, Section and Pages only (no model call).
+ * - `none`: the chunk text alone.
+ */
+export const CHUNK_PREAMBLE_MODES = ["contextual", "structural", "none"] as const;
+export type ChunkPreambleMode = (typeof CHUNK_PREAMBLE_MODES)[number];
+export const chunkPreambleSchema = z.enum(CHUNK_PREAMBLE_MODES);
+/** The mode new projects are created with. Existing projects keep their stored setting. */
+export const NEW_PROJECT_CHUNK_PREAMBLE: ChunkPreambleMode = "structural";
+
+/** The effective preamble mode; a config without `chunkPreamble` keeps its legacy boolean meaning. */
+export function resolveChunkPreamble(features: { chunkPreamble?: ChunkPreambleMode | null; contextualChunkPreambles?: boolean | null }): ChunkPreambleMode {
+  if (features.chunkPreamble && (CHUNK_PREAMBLE_MODES as readonly string[]).includes(features.chunkPreamble)) return features.chunkPreamble;
+  return features.contextualChunkPreambles === false ? "none" : "contextual";
+}
+
 export const organizationRoleSchema = z.enum([
   "owner",
   "admin",
@@ -560,6 +578,10 @@ const pipelineFeaturesObjectSchema = z
     summarize: z.boolean().default(false),
     chunkOverlap: z.boolean().default(false),
     contextualChunkPreambles: z.boolean().default(true),
+    // The text before each embedded chunk. Absent in configs stored before it existed: resolveChunkPreamble derives it
+    // from contextualChunkPreambles (true = contextual, false = none). When present it wins, and normalization keeps
+    // contextualChunkPreambles in step (true only for contextual).
+    chunkPreamble: chunkPreambleSchema.optional(),
     propositionIndex: z.boolean().default(false),
     graphRag: z.boolean().default(false),
     graphCommunitySummaries: z.boolean().default(false),
@@ -1127,7 +1149,7 @@ export function normalizePipelineFeatures(
         }
       : defaultPipelineFeatures.vision;
 
-  return pipelineFeaturesSchema.parse({
+  return withChunkPreambleInStep(pipelineFeaturesSchema.parse({
     ...defaultPipelineFeatures,
     ...(source ?? {}),
     textGeneration: {
@@ -1208,7 +1230,25 @@ export function normalizePipelineFeatures(
     ...(source && qualityLevelOfPipeline(source).quality === "smartest" ? { visionFallback: true } : {}),
     // Smartest always keeps page images: the reader and cited-page previews show what the vision model read.
     ...(source && smartestLocksPageImages(source) ? { pageImages: true } : {}),
-  });
+  }));
+}
+
+/**
+ * A new project's preamble mode: NEW_PROJECT_CHUNK_PREAMBLE unless the request chose one (`chunkPreamble`, or an older
+ * client's explicit `contextualChunkPreambles`) or the resolved pipeline already turned preambles off. Only project
+ * creation calls this; stored projects never gain the new default.
+ */
+export function withNewProjectChunkPreamble(features: PipelineFeatures, request?: unknown): PipelineFeatures {
+  if (features.chunkPreamble !== undefined || features.contextualChunkPreambles === false) return features;
+  if (isPlainRecord(request) && (request.chunkPreamble !== undefined || typeof request.contextualChunkPreambles === "boolean")) return features;
+  return { ...features, chunkPreamble: NEW_PROJECT_CHUNK_PREAMBLE, contextualChunkPreambles: false };
+}
+
+/** A stored `chunkPreamble` wins; `contextualChunkPreambles` is kept true only for contextual, for older readers. */
+function withChunkPreambleInStep(features: PipelineFeatures): PipelineFeatures {
+  if (features.chunkPreamble === undefined) return features;
+  features.contextualChunkPreambles = features.chunkPreamble === "contextual";
+  return features;
 }
 
 /**
@@ -1472,6 +1512,9 @@ export function mergePipelineFeatures(
       baseRecord[section] = rest;
     }
   }
+  // An older client toggles only contextualChunkPreambles: that switch then decides the mode (true = contextual,
+  // false = none), not a chunkPreamble stored on the base.
+  if ("contextualChunkPreambles" in overrides && !("chunkPreamble" in overrides)) delete baseRecord.chunkPreamble;
   return normalizePipelineFeatures(
     mergeOverrideRecord(
       baseRecord,
@@ -1482,7 +1525,7 @@ export function mergePipelineFeatures(
 }
 
 // `readScans` is input-only: mergePipelineFeatures converts it against the project (it is never stored).
-const pipelineFeatureKeys = new Set(Object.keys(defaultPipelineFeatures).concat(["outputSchema", "restartFromStage", "readScans"]));
+const pipelineFeatureKeys = new Set(Object.keys(defaultPipelineFeatures).concat(["outputSchema", "restartFromStage", "readScans", "chunkPreamble"]));
 
 /**
  * Validates partial pipeline overrides (as sent with an upload) without
@@ -1989,6 +2032,7 @@ const RESTRICTED_LOCAL_PROFILE = "cheapest-local";
  * | quality                     | "fast" (the cheapest reading level); "auto" when the row indexes in visual mode,  |
  * |                             | which refuses Fast                                                               |
  * | contextualChunkPreambles    | false (no model call per chunk)                                                  |
+ * | chunkPreamble               | "none" (no model call, no preamble)                                              |
  * | figures                     | false (no figure pass or chart reads)                                            |
  * | pii patterns                | unknown names dropped; a list with a non-name, or an enabled policy left with   |
  * |                             | none, is the strictest policy                                                    |
@@ -2270,6 +2314,8 @@ function guardedStoredSettings(stored: Record<string, unknown>): { values: Recor
   guard("quality", (value) => validAlone("quality", value), () => (stored.indexingMode === "visual" ? "auto" : strictest.quality));
   // One model call per chunk: an unreadable switch is off.
   guard("contextualChunkPreambles", (value) => typeof value === "boolean", () => false);
+  // The preamble mode: an unreadable mode makes no model call and adds no text.
+  guard("chunkPreamble", (value) => chunkPreambleSchema.safeParse(value).success, () => "none");
   // The figure pass and its chart reads: an unreadable switch is off.
   guard("figures", (value) => typeof value === "boolean", () => false);
   return { values, replaced };
@@ -2311,6 +2357,7 @@ const FIELD_SEED_STAGES: Record<keyof PipelineFeatures, readonly PipelineRunStag
   summarize: ["document-summary"],
   chunkOverlap: ["embed"],
   contextualChunkPreambles: ["embed"],
+  chunkPreamble: ["embed"],
   propositionIndex: ["proposition-index"],
   graphRag: ["graph-enrich"],
   graphCommunitySummaries: ["graph-enrich"],

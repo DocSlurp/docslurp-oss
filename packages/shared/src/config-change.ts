@@ -19,6 +19,8 @@ import {
   pipelineFeatureOverridesSchema,
   pipelineStageOrder,
   pipelineValuesEqual,
+  resolveChunkPreamble,
+  type ChunkPreambleMode,
   type PipelineFeatures,
   type PipelineRunStage,
 } from "./pipeline.js";
@@ -74,6 +76,8 @@ export type IndexConfig = {
   chunking: {
     chunkOverlap: boolean;
     contextualChunkPreambles: boolean;
+    /** Absent in records from before it existed; only `structural` changes the identity hash. */
+    chunkPreamble?: ChunkPreambleMode;
     lateChunking: boolean;
     lateChunkingWindow: number;
   };
@@ -92,11 +96,20 @@ export function indexConfigOf(features: PipelineFeatures): IndexConfig {
     chunking: {
       chunkOverlap: features.chunkOverlap,
       contextualChunkPreambles: features.contextualChunkPreambles,
+      chunkPreamble: resolveChunkPreamble(features),
       lateChunking: embedding.lateChunking,
       lateChunkingWindow: embedding.lateChunkingWindow,
     },
     vectorBackends: [...features.vectorBackends],
   };
+}
+
+/**
+ * The preamble's place in the identity hash. Contextual and none hash as the legacy boolean (true / false), so every
+ * hash stamped before chunk preamble modes existed is unchanged; structural is a new value.
+ */
+function preambleIdentity(chunking: IndexConfig["chunking"]): boolean | "structural" {
+  return chunking.chunkPreamble === "structural" ? "structural" : chunking.contextualChunkPreambles;
 }
 
 /** Stable identity of an index config, stored per document as `documents.index_config_hash`. */
@@ -105,7 +118,7 @@ export function indexConfigHash(config: IndexConfig): string {
   return sha256Hex(JSON.stringify([
     config.embeddingModel,
     config.dims,
-    [chunking.chunkOverlap, chunking.contextualChunkPreambles, chunking.lateChunking, chunking.lateChunkingWindow],
+    [chunking.chunkOverlap, preambleIdentity(chunking), chunking.lateChunking, chunking.lateChunkingWindow],
     [...config.vectorBackends].sort(),
     // Version the identity: legacy records did not record this material input.
     ["normalization-v1", config.normalize ?? null],
@@ -157,6 +170,7 @@ export const PIPELINE_FIELD_IMPACT: Record<keyof PipelineFeatures, FieldImpact> 
   embedding: "reindex-required",
   chunkOverlap: "reindex-required",
   contextualChunkPreambles: "reindex-required",
+  chunkPreamble: "reindex-required",
   vectorBackends: "reindex-required",
   piiPolicy: (before, after) => {
     const added = after.piiPolicy.patterns.some((pattern) => !before.piiPolicy.patterns.includes(pattern));
@@ -308,7 +322,7 @@ export function analyzePipelineChange(
  * with 409 `reindex_required`; `POST /v1/projects/:id/reindex` (or a PATCH with `apply: "reindex"`) applies the change
  * and re-indexes the existing documents in one step.
  */
-export const INDEX_IDENTITY_SETTINGS = ["embedding", "chunkOverlap", "contextualChunkPreambles", "vectorBackends"] as const satisfies readonly (keyof PipelineFeatures)[];
+export const INDEX_IDENTITY_SETTINGS = ["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends"] as const satisfies readonly (keyof PipelineFeatures)[];
 export type IndexIdentitySetting = (typeof INDEX_IDENTITY_SETTINGS)[number];
 
 export function isIndexIdentitySetting(value: unknown): value is IndexIdentitySetting {
@@ -337,7 +351,12 @@ export function isReindexSetting(value: unknown): value is ReindexSetting {
  */
 export function changedIndexIdentitySettings(before: PipelineFeatures, after: PipelineFeatures): IndexIdentitySetting[] {
   if (indexConfigHash(indexConfigOf(before)) === indexConfigHash(indexConfigOf(after))) return [];
-  return INDEX_IDENTITY_SETTINGS.filter((field) => !pipelineValuesEqual(before[field], after[field]));
+  // The two preamble fields are one setting: name the one the configs use (chunkPreamble once either side has it).
+  const preambleChanged = resolveChunkPreamble(before) !== resolveChunkPreamble(after);
+  const preambleField = before.chunkPreamble !== undefined || after.chunkPreamble !== undefined ? "chunkPreamble" : "contextualChunkPreambles";
+  return INDEX_IDENTITY_SETTINGS.filter((field) => field === "chunkPreamble" || field === "contextualChunkPreambles"
+    ? preambleChanged && field === preambleField
+    : !pipelineValuesEqual(before[field], after[field]));
 }
 
 /** The vector switches `after` turns back on. */

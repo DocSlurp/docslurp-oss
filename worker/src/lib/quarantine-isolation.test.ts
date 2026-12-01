@@ -44,7 +44,7 @@ describe("quarantine production boundary", () => {
   });
   it("refuses a guest result without the PDF encryption check (an older image), or a forged one, never reading it as not encrypted", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    for (const pdf of [undefined, { encryptName: "no" }, { encryptName: false, trusted: true }, [], "false"]) {
+    for (const pdf of [undefined, { encryptName: "no" }, { encryptName: false, trusted: true }, [], "false", { encryptName: false, encryptConflict: false, pageObjects: -1 }, { encryptName: false, encryptConflict: false, pageObjects: 1.5 }, { encryptName: false, encryptConflict: false, pageObjects: 2_000_000 }, { encryptName: false, encryptConflict: false, pageObjects: "9" }, { encryptName: false, encryptConflict: false, pageObjects: 3, trusted: true }]) {
       const run = vi.fn(async (plan) => writeFile(plan.args.filter((a: string) => !a.startsWith("--"))[3], JSON.stringify({ sniffed: { mimeType: "application/pdf", container: null, encoding: null }, archive: null, ...(pdf === undefined ? {} : { pdf }) })));
       await expect(scanDocumentForQuarantine(args(run)), JSON.stringify(pdf)).rejects.toThrow(/invalid quarantine PDF result/);
     }

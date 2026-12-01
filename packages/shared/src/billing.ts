@@ -10,7 +10,9 @@ import {
   type IngestEstimate,
   type IngestEstimateInput,
   type PageMode,
+  type PricingProvider,
 } from "./pricing-provider.js";
+import { CHAT_VOICE_MAX_SECONDS } from "./chat-voice.js";
 import type { SearchPriceOptions } from "./pricing-provider.js";
 import { effectiveLadder, pageReadingQuality } from "./auto-ladder.js";
 import type { QualityMode } from "./quality.js";
@@ -273,6 +275,7 @@ export const BILLABLE_UNIT_METRICS = {
   storage: "storage-daily",
   search: "search-query",
   chatAnswer: "chat-answer",
+  chatTranscription: "chat-transcription",
   documentSummary: "feature-document-summary",
   structuredFields: "feature-structured-fields",
   knowledgeGraph: "feature-knowledge-graph",
@@ -492,11 +495,57 @@ export function buildBillingForecast(input: {
   };
 }
 
+type TranscriptionRate = { creditsPerMinute: number; minimumBillableSeconds: number };
+const reportedTranscriptionPriceErrors = new WeakSet<PricingProvider>();
+
+function transcriptionRate(value: unknown): TranscriptionRate | undefined {
+  if (typeof value !== "object" || value === null) return;
+  const { creditsPerMinute, minimumBillableSeconds } = value as Partial<TranscriptionRate>;
+  // A full clip must fit in the credit ledger's numeric(24,12) column.
+  if (typeof creditsPerMinute !== "number" || !Number.isFinite(creditsPerMinute) ||
+      creditsPerMinute <= 0 || creditsPerMinute * CHAT_VOICE_MAX_SECONDS / 60 >= 1e12 ||
+      typeof minimumBillableSeconds !== "number" || !Number.isSafeInteger(minimumBillableSeconds) ||
+      minimumBillableSeconds < 1 || minimumBillableSeconds > CHAT_VOICE_MAX_SECONDS ||
+      creditsPerMinute * minimumBillableSeconds / 60 < 1e-12) return;
+  return { creditsPerMinute, minimumBillableSeconds };
+}
+
+export type ChatTranscriptionUnitPrice = { billing: "active"; rate: TranscriptionRate }
+  | { billing: "inactive" | "unpriced" };
+
+function resolveTranscriptionUnitPrice(provider: PricingProvider, publicPrices?: Record<string, unknown>): ChatTranscriptionUnitPrice {
+  try {
+    const rate = transcriptionRate(provider.chatTranscriptionPrice
+      ? provider.chatTranscriptionPrice()
+      : (publicPrices ?? provider.publicPrices())?.chatVoice);
+    if (rate) return { billing: "active", rate };
+  } catch {
+    // A failing provider leaves the unit unpriced.
+  }
+  if (!provider.chatTranscriptionPrice && provider.id === "open" && !isBillingEnforced() && !pricingRequired()) {
+    return { billing: "inactive" };
+  }
+  if (provider.chatTranscriptionPrice && !reportedTranscriptionPriceErrors.has(provider)) {
+    reportedTranscriptionPriceErrors.add(provider);
+    console.warn(`[pricing] provider ${provider.id} supplied no valid transcription rate`);
+  }
+  return { billing: "unpriced" };
+}
+
+/** Billing and public reporting use the same validated rate. `inactive` is the open default with billing off. */
+export function chatTranscriptionUnitPrice(provider = pricing()): ChatTranscriptionUnitPrice {
+  return resolveTranscriptionUnitPrice(provider);
+}
+
 /** Public price list (`GET /v1/billing/prices`): the provider's published prices plus plans and payment bounds. */
 export function billingPrices() {
   const provider = pricing();
+  const rawPrices = provider.publicPrices() ?? {};
+  const price = resolveTranscriptionUnitPrice(provider, rawPrices);
+  const { chatVoice: _chatVoice, ...publicPrices } = rawPrices;
   return {
-    ...provider.publicPrices(),
+    ...publicPrices,
+    ...(price.billing === "active" ? { chatVoice: price.rate } : {}),
     pricingVersion: provider.version,
     packsCents: [...provider.plans.creditPacksCents],
     minTopUpCents: MIN_TOPUP_CENTS,
