@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { ChildProcess } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -83,6 +84,17 @@ describe("local scanner process output", () => {
   });
 });
 
+/** A database header followed by a gzip'd tar holding one hash database line naming Eicar-Test-Signature. */
+function withNames(header: string): Buffer {
+  const body = "44d88612fea8a8f36de82e1278abb02f:68:Eicar-Test-Signature\n";
+  const entry = Buffer.alloc(512);
+  entry.write("daily.hdb", 0, "latin1");
+  entry.write(body.length.toString(8).padStart(11, "0") + "\0", 124, "latin1");
+  const data = Buffer.alloc(512);
+  data.write(body, 0, "latin1");
+  return Buffer.concat([Buffer.from(header, "latin1"), gzipSync(Buffer.concat([entry, data, Buffer.alloc(1024)]))]);
+}
+
 describe("malware scans in a scanner session", () => {
   let dir: string;
   let contexts: SandboxSessionContext[];
@@ -121,7 +133,7 @@ describe("malware scans in a scanner session", () => {
   }
 
   async function stage(stimeSeconds: number) {
-    await writeFile(path.join(dir, "daily.cvd"), header(28180, stimeSeconds));
+    await writeFile(path.join(dir, "daily.cvd"), withNames(header(28180, stimeSeconds)));
     await writeFile(path.join(dir, "main.cvd"), header(62, stimeSeconds));
   }
 
@@ -247,6 +259,15 @@ describe("malware scans in a scanner session", () => {
     expect(results.map((result) => result.status)).toEqual(["clean", "clean"]);
     expect(contexts).toHaveLength(1);
     expect(commands).toHaveLength(2);
+  });
+
+  it.each([
+    ["a tab separator", "fd[3]:\tLEAKED FOUND\n"],
+    ["a CR hiding the record", "x: LEAKED FOUND\rx: Eicar-Test-Signature FOUND\n"],
+    ["a name outside the loaded set", "/tmp/upload.pdf: Smuggled.Data.0123 FOUND\n"],
+  ])("r3 H1: on the host too, %s is an error verdict, never relayed", async (_label, output) => {
+    exit = 1; stdout = output;
+    expect(await scan()).toMatchObject({ status: "error", signature: null, stdout: "" });
   });
 
   it("warm reuse: a clamd error is an error verdict, never clean", async () => {

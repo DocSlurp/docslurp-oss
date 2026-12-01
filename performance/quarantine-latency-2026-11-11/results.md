@@ -177,3 +177,15 @@ Each restore now also runs an EICAR canary and two process checks (before and af
 No integrity false positive in 12 scans; `drain()` left no sandbox running. The checks cost about 0.3 s per warm scan and about 1.4 s per restore; reuse still saves about 2 s per document against restoring per document.
 
 **What the checks are.** The process check and the canaries are a tripwire, not proof: they run in a guest that a compromised daemon may influence, and code running inside clamd's own process, with no new thread past its pool, mapping or process, passes them. Such a daemon may answer for up to `DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS` (50) later scans on that VM, of any organization, and read their bytes. It cannot send them back through detection names (only names of the loaded set pass), and a random canary catches one that answers clean with a 5% chance per scan. The owner accepted this residual under the shared-compute decision (2026-11-17, confirmed for #602): VMs are not bound to an organization.
+
+### Council round 3, measured live (2026-11-30, same setup)
+
+The canary now runs before a VM's first scan through the same command path as a customer scan (random file, same argv), and each restore adds a read-only check of what the parser user can write.
+
+| Arm | First document | Later documents | Restores | Recycles |
+|---|---|---|---|---|
+| Reuse off | 40.5 s (includes the build) | 3.34–3.74 s | 6 | 0 |
+| Reuse on | 3.34 s | 0.66–0.80 s | 1 | 0 |
+
+On the reused VM an encrypted ZIP came back `unscannable` (`Heuristics.Encrypted.Zip`, 0.71 s) and a ZIP nested past MaxRecursion `infected` (`Heuristics.Limits.Exceeded.MaxRecursion`, 0.73 s), both through the name allowlist, with no recycle; `drain()` left no sandbox running. The canary does not catch a hijacked daemon that inspects each file and detects only EICAR; that residual stays accepted (see above).
+

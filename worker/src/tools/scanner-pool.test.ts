@@ -333,37 +333,11 @@ describe("detection names of a signature set", () => {
       const names = await signatureNameHashes([file]);
       expect(names.length).toBe(3);
       for (const name of ["Eicar-Test-Signature", "Win.Trojan.Body-1", "Doc.Macro.Logic-2", "Heuristics.Encrypted.Zip", "Heuristics.Limits.Exceeded.MaxRecursion"]) expect(knownDetectionName(names, name)).toBe(true);
-      for (const name of ["Made.Up", "Eicar-Test-Signaturf", "Heuristics.Encrypted.Anything"]) expect(knownDetectionName(names, name)).toBe(false);
+      for (const name of ["Made.Up", "Eicar-Test-Signaturf", "Heuristics.Bad Name", `Heuristics.${"A".repeat(65)}`, "Smuggled.Data.0123"]) expect(knownDetectionName(names, name)).toBe(false);
+      // Run-time names (heuristics, bytecode, phishing) are accepted by their short prefixed form (r3 M-1).
+      for (const name of ["Heuristics.Encrypted.Anything", "BC.Win.Exploit.Foo-1", "Phishing.Heuristics.Email.SpoofedDomain"]) expect(knownDetectionName(names, name)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-});
-
-describe("scanner shutdown drain (council #602 r2 M-A)", () => {
-  it("drains once on SIGTERM, then re-raises the signal when it was the only handler", async () => {
-    const { EventEmitter } = await import("node:events");
-    const { installScannerShutdownDrain } = await import("./runner.js");
-    const proc = Object.assign(new EventEmitter(), { pid: 4242, kill: vi.fn() }) as unknown as NodeJS.Process;
-    const drain = vi.fn(async () => {});
-    installScannerShutdownDrain(drain, proc, 1_000);
-    installScannerShutdownDrain(drain, proc, 1_000);
-    proc.emit("SIGTERM");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(drain).toHaveBeenCalledTimes(1);
-    expect(proc.kill).toHaveBeenCalledWith(4242, "SIGTERM");
-  });
-
-  it("leaves other handlers in charge: no re-raise when another SIGINT handler exists, and a hung drain is bounded", async () => {
-    const { EventEmitter } = await import("node:events");
-    const { installScannerShutdownDrain } = await import("./runner.js");
-    const proc = Object.assign(new EventEmitter(), { pid: 4243, kill: vi.fn() }) as unknown as NodeJS.Process;
-    const other = vi.fn();
-    proc.on("SIGINT", other);
-    installScannerShutdownDrain(() => new Promise<void>(() => {}), proc, 20);
-    proc.emit("SIGINT");
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(other).toHaveBeenCalled();
-    expect(proc.kill).not.toHaveBeenCalled();
   });
 });

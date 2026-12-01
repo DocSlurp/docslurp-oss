@@ -313,8 +313,9 @@ const lifecycleConfig = {
   cpu: 1,
   memoryMb: 512,
   sessionTimeoutSeconds: 60,
-  // Deterministic tests: no random canaries (the restore canary always runs).
+  // Deterministic tests: no random canaries, and no first-scan canary (tests that check canaries turn them on).
   scannerCanaryRate: 0,
+  scannerFirstScanCanary: false,
 };
 
 class NotFound extends Error {}
@@ -2341,7 +2342,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   function open(opts: Parameters<typeof fakeSdk>[0] = {}) {
     const { sdk, state } = fakeSdk({ exec: async () => finished(""), ...opts });
     const provider = createModalProvider(async () => sdk);
-    const spec = (signatureSetHash = hash) => ({ definitionsDir: sigDir, signatureSetHash, expectedVersion: 28180 });
+    const spec = (signatureSetHash = hash) => ({ definitionsDir: sigDir, signatureSetHash, expectedVersion: 28180, knownName: async (name: string) => name === "Eicar-Test-Signature" });
     return { state, provider, scanner: (signatureSetHash?: string) => provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec(signatureSetHash) }) };
   }
 
@@ -2407,7 +2408,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   });
 
   it("warm reuse: one restored VM scans documents of several organizations, each command getting only its own result", async () => {
-    const { state, scanner } = open({ exec: async (argv) => finished(argv.at(-1) === "/tmp/doc-b" ? "/tmp/doc-b: Eicar FOUND\n" : "", argv.at(-1) === "/tmp/doc-b" ? 1 : 0) });
+    const { state, scanner } = open({ exec: async (argv) => finished(argv.at(-1) === "/tmp/doc-b" ? "/tmp/doc-b: Eicar-Test-Signature FOUND\n" : "", argv.at(-1) === "/tmp/doc-b" ? 1 : 0) });
     const session = await scanner();
     const a = await session.run!({ ...command, args: ["--fdpass", "/tmp/doc-a"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     const b = await session.run!({ ...command, args: ["--fdpass", "/tmp/doc-b"], requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
@@ -2429,6 +2430,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const first = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     expect(first.exitCode).toBe(code);
     const vm = state.commandVms[0]!;
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${vm}`);
     const second = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
     expect(second.exitCode).toBe(0);
@@ -2493,13 +2495,13 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   });
 
   it.each([
-    // The first two checks are the restore's (before and after its canary); the third follows the scan.
-    ["clamd was replaced (another pid)", (nth: number) => integrityJson({ pid: nth > 2 ? 101 : 100 }), "clamd-replaced"],
-    ["clamd restarted (another start time)", (nth: number) => integrityJson({ start: nth > 2 ? 9 : 5 }), "clamd-replaced"],
-    ["a new process appeared", (nth: number) => integrityJson({ extra: nth > 2 }), "unexpected-processes:1"],
-    ["clamd grew threads past its pool", (nth: number) => integrityJson({ threads: nth > 2 ? 40 : 3 }), "clamd-threads:40"],
-    ["clamd mapped new executable code (a memfd)", (nth: number) => integrityJson({ maps: nth > 2 ? ["/usr/sbin/clamd", "/memfd:x (deleted)"] : ["/usr/sbin/clamd"] }), "clamd-mappings"],
-    ["the check output is malformed", (nth: number) => (nth > 2 ? "not json" : integrityJson({})), "check-malformed"],
+    // The first check is the restore's baseline; the second follows the scan.
+    ["clamd was replaced (another pid)", (nth: number) => integrityJson({ pid: nth > 1 ? 101 : 100 }), "clamd-replaced"],
+    ["clamd restarted (another start time)", (nth: number) => integrityJson({ start: nth > 1 ? 9 : 5 }), "clamd-replaced"],
+    ["a new process appeared", (nth: number) => integrityJson({ extra: nth > 1 }), "unexpected-processes:1"],
+    ["clamd grew threads past its pool", (nth: number) => integrityJson({ threads: nth > 1 ? 40 : 3 }), "clamd-threads:40"],
+    ["clamd mapped new executable code (a memfd)", (nth: number) => integrityJson({ maps: nth > 1 ? ["/usr/sbin/clamd", "/memfd:x (deleted)"] : ["/usr/sbin/clamd"] }), "clamd-mappings"],
+    ["the check output is malformed", (nth: number) => (nth > 1 ? "not json" : integrityJson({})), "check-malformed"],
   ])("H1: after a scan, %s: error verdict, VM recycled", async (_label, integrity, reason) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const { state, scanner } = open({ integrity: (_vm, nth) => integrity(nth), exec: async () => finished("") });
@@ -2508,6 +2510,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     expect(result.exitCode).toBe(2);
     expect(result.stdout).toBe("");
     expect(error).toHaveBeenCalledWith(expect.stringContaining(`reason=${reason}`));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
     await session.close();
   });
@@ -2517,6 +2520,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const session = await scanner();
     const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     expect(result).toMatchObject({ exitCode: 2, stdout: "" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
     await session.close();
   });
@@ -2560,26 +2564,87 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     await session.close();
   });
 
-  it("r2 H1 b: every restore scans an EICAR canary first; a VM that misses it is refused and its snapshot retired", async () => {
-    const { state, provider } = open({ exec: async () => finished("") });
-    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
-    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec });
-    // The build's self-test (VM 1) and the restore's canary (VM 2).
-    expect(state.scannerEvents).toContain("self-test:2");
+  /** A fake daemon that, like a real one, detects the canary's wrapped EICAR (it reads the staged host file). */
+  const canaryAware = (customer: () => FakeProcess, detects = () => true) => async (argv: string[]) => {
+    const file = argv.at(-1) ?? "";
+    let bytes: Buffer | undefined;
+    try { bytes = readFileSync(file); } catch { /* the customer's fake path */ }
+    if (bytes && (bytes.subarray(0, 2).toString() === "PK" || bytes.subarray(0, 4).toString() === "%PDF")) {
+      return detects() ? finished(`${file}: Eicar-Test-Signature FOUND\n`, 1) : finished("", 0);
+    }
+    return customer();
+  };
+  const withKnown = { knownName: async (name: string) => name === "Eicar-Test-Signature" };
+
+  it("r3 M1: before a VM's first scan, a customer-shaped canary runs through the same command path", async () => {
+    const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished("")) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const scan = { ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/upload.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
+    expect((await session.run!(scan)).exitCode).toBe(0);
+    // Two commands on one VM: the canary (same binary and flags, a random file of the same extension) then the scan.
+    expect(state.commands).toHaveLength(2);
+    expect(state.commands[0]![0]).toBe(state.commands[1]![0]);
+    expect(state.commands[0]!.at(-1)).toMatch(/\/docslurp-quarantine-[^/]+\/[0-9a-f]{12}\.pdf$/);
+    expect(new Set(state.commandVms).size).toBe(1);
     await session.close();
-    const missed = open({ exec: async () => finished(""), selfTestExitFromRestore: 0 });
-    await expect(missed.provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec })).rejects.toThrow(/canary/);
-    expect(missed.state.snapshots).toBe(1);
   });
 
-  it("r2 H1 b: a random canary after a scan that the daemon misses: error verdict, VM recycled, snapshot retired", async () => {
-    const { state, sdk } = fakeSdk({ exec: async () => finished(""), selfTestExitFromRestore: (n: number) => (n > 1 ? 0 : 1) });
+  it("r3 M2: a missed canary recycles only that VM; misses on two VMs retire the snapshot", async () => {
+    const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished(""), () => false) });
     const provider = createModalProvider(async () => sdk);
-    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
-    const session = await provider.openSession({ ...lifecycleConfig, scannerCanaryRate: 1 }, { activityId: "q", scanner: spec });
-    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const config = { ...lifecycleConfig, scannerFirstScanCanary: true };
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown };
+    const session = await provider.openSession(config, { activityId: "q", scanner: spec });
+    const scan = { ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/upload.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
+    await expect(session.run!(scan)).rejects.toThrow(/canary/);
+    expect(error).not.toHaveBeenCalledWith(expect.stringContaining("scanner_snapshot_canary_retired"));
+    await expect(session.run!(scan)).rejects.toThrow(/canary/);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("scanner_snapshot_canary_retired"));
+    // The customer file never reached a VM that missed its canary.
+    expect(state.commands.every((argv) => argv.at(-1) !== "/tmp/docslurp-quarantine-abc/upload.pdf")).toBe(true);
+    await session.close();
+    // No backoff window: the next open rebuilds at once (r3 M-2).
+    await provider.openSession(config, { activityId: "q", scanner: spec }).catch(() => {});
+    expect(state.snapshots).toBe(2);
+  });
+
+  it("r2 H1 b: a random canary after a scan that the daemon misses: error verdict, VM recycled", async () => {
+    let canaries = 0;
+    const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished(""), () => ++canaries === 1) });
+    const provider = createModalProvider(async () => sdk);
+    const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown };
+    const session = await provider.openSession({ ...lifecycleConfig, scannerCanaryRate: 1, scannerFirstScanCanary: true }, { activityId: "q", scanner: spec });
+    const result = await session.run!({ ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/a.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     expect(result.exitCode).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
+    await session.close();
+  });
+
+  it.each([
+    ["a tab separator", "fd[3]:\tLEAKED FOUND\n"],
+    ["a CR hiding the record", "x: LEAKED FOUND\rx: Eicar-Test-Signature FOUND\n"],
+    ["U+2028", "x: LEAKED FOUND\u2028x: Eicar-Test-Signature FOUND\n"],
+  ])("r3 H1: output with %s is an error verdict and recycles the VM", async (_label, output) => {
+    const { state, sdk } = fakeSdk({ exec: async () => finished(output, 1) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    expect(result).toMatchObject({ exitCode: 2, stdout: "" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
+    await session.close();
+  });
+
+  it("r3 M-1: unknown-name recycles are capped per session; the verdict stays an error", async () => {
+    const { state, sdk } = fakeSdk({ exec: async () => finished("/tmp/x: Made.Up FOUND\n", 1) });
+    const provider = createModalProvider(async () => sdk);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    for (let i = 0; i < 5; i++) expect((await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: `d${i}` })).exitCode).toBe(2);
+    expect(state.restores).toBe(4);
     await session.close();
   });
 
@@ -2590,6 +2655,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec });
     const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     expect(result).toMatchObject({ exitCode: 2, stdout: "" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
     await session.close();
   });
@@ -2598,7 +2664,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const gates: Array<() => void> = [];
     const { state, sdk } = fakeSdk({ exec: async (argv) => { await new Promise<void>((resolve) => gates.push(resolve)); return finished(argv.at(-1) === "/tmp/b" ? "/tmp/b: Eicar-Test-Signature FOUND\n" : "", argv.at(-1) === "/tmp/b" ? 1 : 0); } });
     const provider = createModalProvider(async () => sdk);
-    const session = await provider.openSession({ ...lifecycleConfig, vmsPerActivity: 2, vmsPerWorker: 4 }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 } });
+    const session = await provider.openSession({ ...lifecycleConfig, vmsPerActivity: 2, vmsPerWorker: 4 }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, knownName: async (name: string) => name === "Eicar-Test-Signature" } });
     const a = session.run!({ ...command, args: ["--fdpass", "/tmp/a"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     const b = session.run!({ ...command, args: ["--fdpass", "/tmp/b"], requiresScanner: true, tenantKey: "org-b", affinityKey: "doc-b" });
     while (gates.length < 2) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -2638,6 +2704,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     await session.run!({ ...command, binary: "qpdf", tenantKey: "org-a", affinityKey: "doc-a" });
     await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
     expect(state.commandVms[1]).not.toBe(state.commandVms[0]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(state.scannerEvents).toContain(`terminate:${state.commandVms[0]}`);
     await session.close();
   });

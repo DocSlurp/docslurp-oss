@@ -10,6 +10,7 @@ import { runWithSandboxScope, SandboxSessionScope, closeSandboxQuietly } from ".
 import { setDefaultParserSandbox } from "../startup.js";
 import type { ParserSandboxProvider } from "../types.js";
 import { CommandRunner } from "../../tools/runner.js";
+import { encryptedZipCanary, nestedZipCanary } from "../../tools/clamd-policy.js";
 
 /**
  * Live Modal check of the scanner snapshot path (Q1) against the per-command path it replaces. Runs only with
@@ -119,6 +120,19 @@ async function record(row: Record<string, unknown>): Promise<void> {
     }
     // Reuse: one restore and no recycle across every sequential scan (council #602 r2 M-D).
     expect(perArm.on).toEqual({ restores: 1, recycles: 0 });
+    // Real detections through the name allowlist on the reused VM (council #602 r3 M-1): an encrypted ZIP is unscannable,
+    // a ZIP nested past MaxRecursion is a limit detection; neither recycles the VM.
+    const recyclesBefore = count("status=scanner-vm-recycled");
+    for (const [name, body, expected, signature] of [["enc.zip", encryptedZipCanary(), "unscannable", /Heuristics\.Encrypted/], ["nested.zip", nestedZipCanary(), "infected", /Heuristics\.Limits\.Exceeded/]] as const) {
+      const source = path.join(dir, name);
+      await writeFile(source, body);
+      const started = Date.now();
+      const result = await inContext("org-c", name, () => runner.withMalwareScanner(() => runner.scanForMalware(source)));
+      await record({ arm: "detections", file: name, status: result.status, signature: result.signature, ms: Date.now() - started });
+      expect(result.status).toBe(expected);
+      expect(result.signature).toMatch(signature);
+    }
+    expect(count("status=scanner-vm-recycled") - recyclesBefore).toBe(0);
     const integrity = error.mock.calls.filter(([line]) => String(line).includes("scanner-vm-integrity"));
     const restores = log.mock.calls.filter(([line]) => String(line).includes("status=scanner-vm-restored")).length;
     await record({ arm: "integrity", falsePositives: integrity.map(([line]) => String(line)), restores });

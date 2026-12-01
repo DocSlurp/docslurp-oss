@@ -3,6 +3,7 @@ import { open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { clamdLimitLines } from "../../../tools/clam-limits.js";
+import { clamFoundLines } from "../../../tools/clamd-policy.js";
 import type { ScannerSessionSpec } from "../../types.js";
 
 /**
@@ -191,13 +192,20 @@ export function jobRootsListingDigest(listing: string): string {
  */
 export const CLAM_SIGNATURE_NAME = /^[A-Za-z0-9._:-]{1,128}$/;
 
-/** Every `<path>: <name> FOUND` name in clamd output has the strict form (true when there is none). */
+/**
+ * Scanner output is plain printable ASCII lines, and every detection record (read by clamFoundLines, the parser the
+ * verdict uses) names a signature in the strict form (council #602 r3 H1). A tab, CR, U+2028/2029 or any other control
+ * or non-ASCII character fails: no second parser can read a record the gate did not see.
+ */
 export function clamOutputNamesValid(output: string): boolean {
-  for (const line of output.split("\n")) {
-    const match = /: (.*) FOUND\s*$/.exec(line);
-    if (match && !CLAM_SIGNATURE_NAME.test(match[1]!)) return false;
-  }
+  if (!/^[\x20-\x7e\n]*$/.test(output)) return false;
+  for (const { signature } of clamFoundLines(output)) if (!CLAM_SIGNATURE_NAME.test(signature)) return false;
   return true;
+}
+
+/** The detection names in scanner output, by the verdict's own parser. */
+export function clamOutputNames(output: string): string[] {
+  return [...clamFoundLines(output)].map((record) => record.signature);
 }
 
 /**
@@ -567,7 +575,53 @@ export const CLAM_HEURISTIC_NAMES = new Set([
  * 53-bit hashes in a sorted Float64Array (about 30 MB for 3.6 million names). Text databases name a signature in a known
  * field (hash databases: the third; body, logical, container and icon databases: the first; YARA: `rule <name>`).
  */
+/** Name hashes per database file, keyed by its name, size and 512-byte header (version and digest): main.cvd and bytecode.cvd rarely change. */
+const fileNameHashes = new Map<string, Float64Array>();
+
 export async function signatureNameHashes(files: readonly string[]): Promise<Float64Array> {
+  const parts: Float64Array[] = [];
+  for (const file of files) {
+    if (!/\.(?:cvd|cld)$/.test(file)) continue;
+    const handle = await open(file, "r");
+    let key: string;
+    try {
+      const header = Buffer.alloc(512);
+      await handle.read(header, 0, 512, 0);
+      key = `${path.basename(file)}|${(await handle.stat()).size}|${header.toString("latin1")}`;
+    } finally {
+      await handle.close();
+    }
+    let hashes = fileNameHashes.get(key);
+    if (!hashes) {
+      try {
+        hashes = await fileSignatureNameHashes(file);
+      } catch (error) {
+        // One unreadable database adds no names: its detections become error verdicts (fail closed), the rest still pass.
+        console.error(`[quarantine] status=signature-names-unreadable file=${path.basename(file)}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      fileNameHashes.set(key, hashes);
+      while (fileNameHashes.size > 6) fileNameHashes.delete(fileNameHashes.keys().next().value!);
+    }
+    parts.push(hashes);
+  }
+  return mergeSorted(parts);
+}
+
+/** Merge sorted arrays into one exact-length sorted array (linear; no synchronous re-sort of millions of entries). */
+function mergeSorted(parts: Float64Array[]): Float64Array {
+  const out = new Float64Array(parts.reduce((sum, part) => sum + part.length, 0));
+  const at = parts.map(() => 0);
+  for (let i = 0; i < out.length; i++) {
+    let best = -1;
+    for (let p = 0; p < parts.length; p++) if (at[p]! < parts[p]!.length && (best < 0 || parts[p]![at[p]!]! < parts[best]![at[best]!]!)) best = p;
+    out[i] = parts[best]![at[best]!++]!;
+  }
+  return out;
+}
+
+async function fileSignatureNameHashes(file: string): Promise<Float64Array> {
+  const files = [file];
   const { createReadStream } = await import("node:fs");
   const { createGunzip } = await import("node:zlib");
   let hashes = new Float64Array(1 << 20);
@@ -641,7 +695,7 @@ export async function signatureNameHashes(files: readonly string[]): Promise<Flo
       pending = pending.subarray(at);
     }
   }
-  return hashes.subarray(0, count).sort();
+  return hashes.slice(0, count).sort();
 }
 
 /** A 53-bit hash of a detection name (two FNV-1a lanes): collisions among millions of names are negligible. */
@@ -656,8 +710,14 @@ export function nameHash(name: string): number {
 }
 
 /** Whether a detection name is a heuristic or one of the loaded set's names (`hashes` from signatureNameHashes). */
+/**
+ * Names libclamav sets at run time rather than from a database line (council #602 r3 M-1): its heuristics, bytecode
+ * signatures and phishing checks. Short and prefix-bound, so a made-up name carries little.
+ */
+export const CLAM_RUNTIME_NAME = /^(?:Heuristics\.[A-Za-z0-9.]{1,64}|BC\.[A-Za-z0-9._-]{1,64}|Phishing\.[A-Za-z0-9.]{1,64})$/;
+
 export function knownDetectionName(hashes: Float64Array, name: string): boolean {
-  if (CLAM_HEURISTIC_NAMES.has(name)) return true;
+  if (CLAM_HEURISTIC_NAMES.has(name) || CLAM_RUNTIME_NAME.test(name)) return true;
   // clamd may add a suffix for unofficial databases; the official sets carry none.
   const target = nameHash(name);
   let lo = 0, hi = hashes.length - 1;
