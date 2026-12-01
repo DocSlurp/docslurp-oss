@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import {
   DOCUMENT_FEATURES,
+  chatTranscriptionUnitPrice,
   pricing,
   pricingProviderInstalled,
   pricingRequired,
@@ -496,9 +497,10 @@ export function buildBillingForecast(input: {
 /** Public price list (`GET /v1/billing/prices`): the provider's published prices plus plans and payment bounds. */
 export function billingPrices() {
   const provider = pricing();
-  const chatVoice = provider.chatTranscriptionPrice?.();
+  const chatVoice = chatTranscriptionUnitPrice(provider);
+  const { chatVoice: _chatVoice, ...publicPrices } = provider.publicPrices();
   return {
-    ...provider.publicPrices(),
+    ...publicPrices,
     ...(chatVoice ? { chatVoice } : {}),
     pricingVersion: provider.version,
     packsCents: [...provider.plans.creditPacksCents],

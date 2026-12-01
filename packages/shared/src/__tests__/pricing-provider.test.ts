@@ -13,6 +13,7 @@ import {
   applySpeedBoostUnitCharge,
   billingPrices,
   chatAnswerCredits,
+  chatTranscriptionUnitPrice,
   DISTINCT_TEST_PRICING,
   estimateProfileFor,
   defaultPipelineFeatures,
@@ -121,6 +122,22 @@ describe("installed pricing provider", () => {
     installTestPricing(DISTINCT_TEST_PRICING);
     expect(isBillableUnitMetric("chat-transcription")).toBe(true);
     expect(billingPrices().chatVoice).toEqual({ creditsPerMinute: 1, minimumBillableSeconds: 1 });
+  });
+
+  it.each([
+    undefined,
+    () => ({ creditsPerMinute: Number.NaN, minimumBillableSeconds: 1 }),
+    () => ({ creditsPerMinute: -1, minimumBillableSeconds: 1 }),
+    () => ({ creditsPerMinute: 1, minimumBillableSeconds: 0 }),
+    () => { throw new Error("No price available"); },
+  ])("omits missing or invalid transcription prices", (getPrice) => {
+    const provider = installTestPricing({ chatTranscriptionPrice: getPrice });
+    expect(chatTranscriptionUnitPrice(provider)).toBeUndefined();
+    expect(billingPrices()).not.toHaveProperty("chatVoice");
+  });
+
+  it("refuses a malformed transcription pricing hook at install", () => {
+    expect(() => installTestPricing({ chatTranscriptionPrice: 1 as never })).toThrow(/chatTranscriptionPrice/);
   });
 
   it("prices every delegate through the provider", () => {

@@ -304,6 +304,9 @@ export function assertPricingProvider(value: unknown): asserts value is PricingP
   for (const method of REQUIRED_METHODS) {
     if (typeof provider[method] !== "function") throw new Error(`pricing provider ${provider.id} has no ${String(method)}()`);
   }
+  if (provider.chatTranscriptionPrice !== undefined && typeof provider.chatTranscriptionPrice !== "function") {
+    throw new Error(`pricing provider ${provider.id} has an invalid chatTranscriptionPrice()`);
+  }
   const plans = provider.plans;
   if (!Number.isSafeInteger(provider.pageEquivalentAllowance) || provider.pageEquivalentAllowance! < 1 || provider.pageEquivalentAllowance! > 64) {
     throw new Error(`pricing provider ${provider.id} has an invalid pageEquivalentAllowance`);
@@ -377,6 +380,18 @@ export function pricing(): PricingProvider {
     throw new Error("pricing is required here (DOCSLURP_SERVICE_PROFILE=service or DOCSLURP_PRICING_REQUIRED=1) but no pricing provider is installed (DOCSLURP_PRICING_PLUGIN); refusing to price with the open default");
   }
   return OPEN_PRICING;
+}
+
+/** An unavailable or invalid rate leaves transcription unpriced. */
+export function chatTranscriptionUnitPrice(provider = pricing()): { creditsPerMinute: number; minimumBillableSeconds: number } | undefined {
+  try {
+    const price = provider.chatTranscriptionPrice?.();
+    if (!price || !Number.isFinite(price.creditsPerMinute) || price.creditsPerMinute <= 0 ||
+        !Number.isSafeInteger(price.minimumBillableSeconds) || price.minimumBillableSeconds < 1) return undefined;
+    return { creditsPerMinute: price.creditsPerMinute, minimumBillableSeconds: price.minimumBillableSeconds };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Whether a deployment provider (not the open default) is installed. */
