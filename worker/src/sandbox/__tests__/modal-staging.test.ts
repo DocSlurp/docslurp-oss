@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CommandRunner, resolveVenvBin, stageClamDefinitions } from "../../tools/runner.js";
 import { resolveScriptsDir } from "../../tools/scripts-dir.js";
-import { buildModalUsageEvent, buildScannerSnapshot, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
+import { buildModalUsageEvent, buildScannerSnapshot, modalResources, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
 import { CLAM_VOLUME_MOUNT } from "../providers/modal/clam-definition-volume.js";
 import { jobRootsChanged, jobRootsListingDigest, modalScannerRegions, registerScannerDrain, ScannerSnapshotCache, scannerRegistryPartition, scannerRegistryRecord, scannerSnapshotKey } from "../providers/modal/scanner.js";
 import { SessionStaging, type RemoteFs } from "../providers/modal/staging.js";
@@ -506,6 +506,7 @@ function fakeSdk(
     },
     exec: async (argv: string[], params?: { timeoutMs?: number }, vm = 1) => {
       if (argv[0] === "/bin/sh" && argv[2]?.includes("protected_hardlinks")) { state.hardened++; return finished("", opts.hardeningFails ? 3 : 0); }
+      if (argv[0] === "/bin/sh" && argv[2]?.includes("/proc/meminfo")) return finished("4 4000000 max 100000 max");
       if (argv[0] === "python3" && argv[3]?.startsWith("# docslurp-clam-volume")) return finished("", opts.clamVolumeVerificationExit ?? 0);
       // Scanner snapshot build (root): job-root listings, daemon setup, start, version, self-test.
       if (argv[0] === "python3" && argv[3]?.includes("out.append('absent '")) {
@@ -2013,6 +2014,10 @@ describe("modal provider session lifecycle", () => {
     });
     const opened = await session();
     await expect(opened.run!(command)).rejects.toThrow("container crashed");
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(
+      /status=command-failed activity=a lane=\d+ binary=true exit_code=unknown timed_out=false cpu_request=1 cpu_limit=1 memory_request_mib=512 memory_limit_mib=512 reason=exec-error/,
+    ));
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("container crashed"));
   });
 
   it("returns the command's provider cost as a usage event, and attaches it to failures", async () => {
@@ -2060,6 +2065,43 @@ describe("modal provider session lifecycle", () => {
     const result = await opened.run!(command);
     expect(result.exitCode).toBeNull();
     expect(result.stderr).toContain("time limit");
+    expect(result.cpuSecondsMeasurement).toBe("provider-estimate");
+    expect(console.log).toHaveBeenCalledWith(expect.stringMatching(/status=command-failed activity=a lane=\d+ binary=true exit_code=unknown timed_out=true/));
+    await opened.close();
+  });
+
+  it("labels CPU estimates and logs signal-style exits without logging ordinary parser verdicts", async () => {
+    const start = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(start);
+    const statuses = [1, 137];
+    const { provider } = await open({
+      exec: async () => {
+        now.mockReturnValue(Date.now() + 1_000);
+        return finished("", statuses.shift());
+      },
+    });
+    const session = await provider.openSession({ ...config, cpuLimit: 2, memoryLimitMb: 4096 }, { activityId: "a" });
+    try {
+      expect(await session.run!(command)).toMatchObject({ exitCode: 1 });
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("status=command-failed"));
+      expect(await session.run!(command)).toMatchObject({ exitCode: 137, cpuSeconds: 2, cpuSecondsMeasurement: "provider-estimate" });
+      expect(console.log).toHaveBeenCalledWith(expect.stringMatching(
+        /status=command-failed activity=a lane=\d+ binary=true exit_code=137 timed_out=false cpu_request=1 cpu_limit=2 memory_request_mib=512 memory_limit_mib=4096/,
+      ));
+      expect(usageLines()).toContainEqual(expect.stringMatching(/cpu_seconds=2\.000 .*basis=limit/));
+    } finally {
+      await session.close();
+    }
+  });
+
+  it("reports guest sizing for an unmetered probe with split sizing", async () => {
+    const { provider } = await open();
+    const probe = await provider.openSession({ ...config, cpuLimit: 2 }, { activityId: "startup-probe", unmetered: true });
+    try {
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining("status=resource-readback kind=probe visible_cpus=4"));
+    } finally {
+      await probe.close();
+    }
   });
 
   describe("parked VMs across sessions (compute reuse across activities, runs and organizations)", () => {
@@ -2132,6 +2174,33 @@ describe("modal provider session lifecycle", () => {
       await a.close();
       await provider.drain!();
       expect(state.terminate).toBe(1);
+    });
+
+    it("reuses a parked VM with equivalent limits and creates one when the limits change", async () => {
+      const { sdk, state } = fakeSdk({ exec: async () => finished() });
+      const provider = createModalProvider(async () => sdk);
+      try {
+        const a = await provider.openSession(parkConfig, { activityId: "a" });
+        await a.run!({ ...command, affinityKey: "doc-a" });
+        await a.close();
+
+        const equal = { ...parkConfig, cpuLimit: parkConfig.cpu, memoryLimitMb: parkConfig.memoryMb };
+        const b = await provider.openSession(equal, { activityId: "b" });
+        expect(state.reattached).toEqual(["sb-1"]);
+        await b.close();
+
+        const split = { ...parkConfig, cpuLimit: 2, memoryLimitMb: 4096 };
+        const c = await provider.openSession(split, { activityId: "c" });
+        expect(state.reattached).toEqual(["sb-1"]);
+        expect(state.createOptions).toHaveLength(2);
+        expect(state.createOptions[1]).toMatchObject({
+          cpu: parkConfig.cpu, cpuLimit: 2, memoryMiB: parkConfig.memoryMb, memoryLimitMiB: 4096,
+          runtime: "vm", blockNetwork: true, env: {}, secrets: [], includeOidcIdentityToken: false,
+        });
+        await c.close();
+      } finally {
+        await provider.drain!();
+      }
     });
 
     it("a parked VM whose wipe fails is stopped, and the adopting session starts a fresh VM (no token leaked)", async () => {
@@ -2247,6 +2316,50 @@ describe("modal usage event", () => {
   });
 });
 
+describe("modal request and limit", () => {
+  const env = { MODAL_TOKEN_ID: "test-token", MODAL_TOKEN_SECRET: "test-secret", DOCSLURP_VERSION: "1.2.3" };
+
+  it("defaults the limit to the request and never lets it fall below", () => {
+    expect(modalResources({ cpu: 2, memoryMb: 4096 })).toMatchObject({ cpu: 2, cpuLimit: 2, memoryMiB: 4096, memoryLimitMiB: 4096 });
+    expect(modalResources({ cpu: 2, memoryMb: 4096, cpuLimit: 1, memoryLimitMb: 1024 })).toMatchObject({ cpuLimit: 2, memoryLimitMiB: 4096 });
+  });
+
+  it.each([
+    ["DOCSLURP_MODAL_CPU", "0.1"],
+    ["DOCSLURP_MODAL_CPU_LIMIT", "0"],
+    ["DOCSLURP_MODAL_MEMORY_MB", "127"],
+    ["DOCSLURP_MODAL_MEMORY_LIMIT_MB", "1024.5"],
+  ])("refuses an invalid %s at configuration time", (variable, value) => {
+    const provider = createModalProvider(async () => { throw new Error("SDK should not load"); });
+    expect(() => provider.readConfig({ ...env, [variable]: value })).toThrow(variable);
+  });
+
+  it("warns when a configured limit is raised and logs the effective size", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const provider = createModalProvider(async () => { throw new Error("SDK should not load"); });
+      provider.readConfig({ ...env, DOCSLURP_MODAL_CPU_LIMIT: "1", DOCSLURP_MODAL_MEMORY_LIMIT_MB: "1024" });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("DOCSLURP_MODAL_CPU_LIMIT is below"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("DOCSLURP_MODAL_MEMORY_LIMIT_MB is below"));
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("cpu_request=2 cpu_limit=2 memory_request_mib=4096 memory_limit_mib=4096"));
+    } finally {
+      warn.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it("estimates cost at the limit, an upper bound on max(request, usage)", () => {
+    const small = buildModalUsageEvent({ ...lifecycleConfig, cpu: 0.25, memoryMb: 512, cpuLimit: 2, memoryLimitMb: 4096 }, "a", 10);
+    const full = buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 4096 }, "a", 10);
+    expect(Number(small.metadata?.providerCostCents)).toBeGreaterThan(0);
+    expect(Number(small.metadata?.providerCostCents)).toBeCloseTo(Number(full.metadata?.providerCostCents), 10);
+    expect(small.metadata).toMatchObject({
+      physicalCores: 2, memoryGib: 4, cpuRequest: 0.25, cpuLimit: 2, memoryRequestMiB: 512, memoryLimitMiB: 4096,
+    });
+  });
+});
+
 describe("modal usage amount is not provider cost (real-Modal run)", () => {
   it.skipIf(!hasTestApplication())("the loss alert and spend attribution read providerCostCents, and amount only for billable metrics", async () => {
     const { readFileSync } = await import("node:fs");
@@ -2343,7 +2456,10 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const { sdk, state } = fakeSdk({ exec: async () => finished(""), ...opts });
     const provider = createModalProvider(async () => sdk);
     const spec = (signatureSetHash = hash) => ({ definitionsDir: sigDir, signatureSetHash, expectedVersion: 28180, knownName: async (name: string) => name === "Eicar-Test-Signature" });
-    return { state, provider, scanner: (signatureSetHash?: string) => provider.openSession(lifecycleConfig, { activityId: "q", scanner: spec(signatureSetHash) }) };
+    return {
+      state, provider,
+      scanner: (signatureSetHash?: string, config = lifecycleConfig) => provider.openSession(config, { activityId: "q", scanner: spec(signatureSetHash) }),
+    };
   }
 
   it("takes the snapshot before any job input exists: the build VM runs no job command and is terminated; jobs run only in restored VMs", async () => {
@@ -2386,6 +2502,31 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     // Every restored VM was terminated with its session.
     const restored = state.scannerEvents.filter((event) => event.startsWith("restore:")).map((event) => event.split(":")[1]);
     for (const vm of restored) expect(state.scannerEvents).toContain(`terminate:${vm}`);
+  });
+
+  it("rebuilds scanner snapshots when the resource limits change", async () => {
+    const { state, scanner } = open();
+    const a = await scanner();
+    await a.close();
+    expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining("status=resource-readback"));
+    const split = { ...lifecycleConfig, cpuLimit: 2, memoryLimitMb: 4096 };
+    const b = await scanner(undefined, split);
+    await b.close();
+    const c = await scanner(undefined, split);
+    await c.close();
+    const readbacks = vi.mocked(console.log).mock.calls.map(([line]) => String(line))
+      .filter((line) => line.includes("status=resource-readback"));
+    expect(readbacks).toEqual([
+      expect.stringMatching(/kind=scanner-source .* visible_cpus=4/),
+      expect.stringMatching(/kind=scanner-restore .* visible_cpus=4/),
+    ]);
+    expect(state.snapshots).toBe(2);
+    expect(state.restores).toBe(3);
+    expect(state.createOptions[2]).toMatchObject({
+      cpu: lifecycleConfig.cpu, cpuLimit: 2, memoryMiB: lifecycleConfig.memoryMb, memoryLimitMiB: 4096,
+      runtime: "vm", blockNetwork: true, env: {}, secrets: [], includeOidcIdentityToken: false,
+    });
+    expect(state.createOptions[3]).toMatchObject({ restoredFrom: "sn-3" });
   });
 
   it("a scanner session runs commands of any organization and document (no per-organization compute binding)", async () => {
@@ -2453,7 +2594,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const registry = new Map<string, unknown[]>();
     const config = { ...lifecycleConfig, ...registryConfig };
     const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28181 };
-    const key = scannerSnapshotKey(config, config, ["us"], spec);
+    const key = scannerSnapshotKey(config, modalResources(config), ["us"], spec);
     registry.set(scannerRegistryPartition(key), [scannerRegistryRecord(REGISTRY_KEY, REGISTRY_SCOPE, key, "sn-mismatched", LISTING)]);
     // The restored daemon answers 28180.
     const { state, sdk } = fakeSdk({ exec: async () => finished(""), registry });
@@ -2471,7 +2612,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const registry = new Map<string, unknown[]>();
     const config = { ...lifecycleConfig, ...registryConfig };
     const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
-    const key = scannerSnapshotKey(config, config, ["us"], spec);
+    const key = scannerSnapshotKey(config, modalResources(config), ["us"], spec);
     registry.set(scannerRegistryPartition(key), [
       { v: 2, key, snapshotId: "sn-unsigned", builtAt: Date.now(), listing: LISTING },
       scannerRegistryRecord("y".repeat(40), REGISTRY_SCOPE, key, "sn-other-key", LISTING),

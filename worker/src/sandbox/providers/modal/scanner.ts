@@ -177,8 +177,8 @@ export async function readDefinitionFiles(dir: string, limitBytes = 512 * 1024 *
 export const SCANNER_POLICY_VERSION = "scanner-policy@3";
 
 /** Cache key of a scanner snapshot: one per policy version, image, VM size, region and signature set. */
-export function scannerSnapshotKey(image: { image: string; imageId?: string }, size: { cpu: number; memoryMb: number }, regions: readonly string[], spec: Pick<ScannerSessionSpec, "signatureSetHash" | "expectedVersion">): string {
-  return [SCANNER_POLICY_VERSION, image.imageId ?? image.image, size.cpu, size.memoryMb, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
+export function scannerSnapshotKey(image: { image: string; imageId?: string }, size: { cpu: number; cpuLimit: number; memoryMiB: number; memoryLimitMiB: number }, regions: readonly string[], spec: Pick<ScannerSessionSpec, "signatureSetHash" | "expectedVersion">): string {
+  return [SCANNER_POLICY_VERSION, image.imageId ?? image.image, size.cpu, size.cpuLimit, size.memoryMiB, size.memoryLimitMiB, regions.join(","), spec.signatureSetHash, spec.expectedVersion].join("|");
 }
 
 /** The sha256 of a job-root listing (jobRootsListingArgv output), carried with a snapshot and checked after each restore. */
