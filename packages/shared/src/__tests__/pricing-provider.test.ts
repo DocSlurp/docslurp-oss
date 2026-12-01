@@ -114,12 +114,16 @@ describe("open pricing default", () => {
 
   it("publishes its rule on the price list", () => {
     expect(billingPrices()).toMatchObject({ rule: "flat", creditsPerPage: OPEN_CREDITS_PER_PAGE, pricingVersion: "open-1" });
+    expect(billingPrices()).not.toHaveProperty("chatVoice");
+    expect(chatTranscriptionUnitPrice()).toEqual({ billing: "inactive" });
   });
 });
 
 describe("installed pricing provider", () => {
   it("recognizes a chat transcription charge and publishes its configured rate", () => {
-    installTestPricing(DISTINCT_TEST_PRICING);
+    installTestPricing({ ...DISTINCT_TEST_PRICING, publicPrices: () => ({
+      chatVoice: { creditsPerMinute: 2, minimumBillableSeconds: 1 },
+    }) });
     expect(isBillableUnitMetric("chat-transcription")).toBe(true);
     expect(billingPrices().chatVoice).toEqual({ creditsPerMinute: 1, minimumBillableSeconds: 1 });
   });
@@ -129,6 +133,8 @@ describe("installed pricing provider", () => {
     () => ({ creditsPerMinute: Number.NaN, minimumBillableSeconds: 1 }),
     () => ({ creditsPerMinute: -1, minimumBillableSeconds: 1 }),
     () => ({ creditsPerMinute: 1, minimumBillableSeconds: 0 }),
+    () => ({ creditsPerMinute: 1, minimumBillableSeconds: 0.5 }),
+    () => ({ creditsPerMinute: 1, minimumBillableSeconds: 121 }),
     () => ({ creditsPerMinute: 1e-13, minimumBillableSeconds: 1 }),
     () => ({ creditsPerMinute: 1e12, minimumBillableSeconds: 1 }),
     () => { throw new Error("No price available"); },
@@ -158,6 +164,35 @@ describe("installed pricing provider", () => {
       expect(chatTranscriptionUnitPrice(OPEN_PRICING)).toEqual({ billing: "unpriced" });
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it("does not use the open default for transcription when pricing is required", () => {
+    vi.stubEnv("DOCSLURP_PRICING_REQUIRED", "1");
+    expect(chatTranscriptionUnitPrice(OPEN_PRICING)).toEqual({ billing: "unpriced" });
+    expect(() => chatTranscriptionUnitPrice()).toThrow(/pricing is required/);
+  });
+
+  it("omits an invalid legacy transcription price without a hook", () => {
+    const provider = installTestPricing({ publicPrices: () => ({
+      chatVoice: { creditsPerMinute: 1, minimumBillableSeconds: 0.5 },
+    }) });
+    expect(chatTranscriptionUnitPrice(provider)).toEqual({ billing: "unpriced" });
+    expect(billingPrices()).not.toHaveProperty("chatVoice");
+  });
+
+  it("refuses an invalid declared hook even when legacy pricing is valid and warns once", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = installTestPricing({
+        chatTranscriptionPrice: () => ({ creditsPerMinute: 0, minimumBillableSeconds: 1 }),
+        publicPrices: () => ({ chatVoice: { creditsPerMinute: 2, minimumBillableSeconds: 1 } }),
+      });
+      expect(chatTranscriptionUnitPrice(provider)).toEqual({ billing: "unpriced" });
+      expect(billingPrices()).not.toHaveProperty("chatVoice");
+      expect(warn).toHaveBeenCalledExactlyOnceWith("[pricing] provider test supplied no valid transcription rate");
+    } finally {
+      warn.mockRestore();
     }
   });
 
