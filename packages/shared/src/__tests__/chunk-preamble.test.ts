@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { analyzePipelineChange, changedIndexIdentitySettings, indexConfigHash, indexConfigOf } from "../config-change.js";
+import { analyzePipelineChange, changedIndexIdentitySettings, contextualPreambleTwin, indexConfigHash, indexConfigOf } from "../config-change.js";
 import { sha256Hex } from "../hash.js";
 import {
   defaultPipelineFeatures,
   mergePipelineFeatures,
   normalizePipelineFeatures,
   resolveChunkPreamble,
-  withNewProjectChunkPreamble,
   type PipelineFeatures,
 } from "../index.js";
 
@@ -27,47 +26,54 @@ function legacyHash(features: PipelineFeatures): string {
 }
 
 describe("chunk preamble modes", () => {
-  it("keeps configs stored before chunkPreamble on their old behavior and index identity", () => {
-    const on = stored({ contextualChunkPreambles: true });
-    const off = stored({ contextualChunkPreambles: false });
-    expect(on.chunkPreamble).toBeUndefined();
-    expect(resolveChunkPreamble(on)).toBe("contextual");
-    expect(resolveChunkPreamble(off)).toBe("none");
-    expect(indexConfigHash(indexConfigOf(on))).toBe(legacyHash(on));
-    expect(indexConfigHash(indexConfigOf(off))).toBe(legacyHash(off));
+  it("embeds every project with structural preambles, legacy stored configs included", () => {
+    expect(resolveChunkPreamble(stored({}))).toBe("structural");
+    expect(resolveChunkPreamble(stored({ contextualChunkPreambles: true }))).toBe("structural");
+    expect(resolveChunkPreamble({ contextualChunkPreambles: true })).toBe("structural");
+    expect(resolveChunkPreamble({})).toBe("structural");
+    // The retired mode is accepted on input and stored as structural.
+    const contextual = stored({ chunkPreamble: "contextual" });
+    expect(contextual.chunkPreamble).toBe("structural");
+    expect(contextual.contextualChunkPreambles).toBe(true);
   });
 
-  it("gives structural its own index identity, while explicit contextual and none hash like the old booleans", () => {
-    const structural = stored({ chunkPreamble: "structural" });
-    expect(structural.contextualChunkPreambles).toBe(false);
-    const hashes = new Set([stored({}), stored({ contextualChunkPreambles: false }), structural].map((f) => indexConfigHash(indexConfigOf(f))));
-    expect(hashes.size).toBe(3);
-    expect(indexConfigHash(indexConfigOf(stored({ chunkPreamble: "contextual" })))).toBe(legacyHash(stored({})));
-    expect(indexConfigHash(indexConfigOf(stored({ chunkPreamble: "none" })))).toBe(legacyHash(stored({ contextualChunkPreambles: false })));
+  it("keeps preambles off where a project turned them off", () => {
+    expect(resolveChunkPreamble(stored({ contextualChunkPreambles: false }))).toBe("none");
+    const none = stored({ chunkPreamble: "none" });
+    expect(resolveChunkPreamble(none)).toBe("none");
+    expect(none.contextualChunkPreambles).toBe(false);
+    // `none` keeps its pre-mode identity: those projects need no re-index.
+    expect(indexConfigHash(indexConfigOf(none))).toBe(legacyHash(stored({ contextualChunkPreambles: false })));
+    expect(indexConfigHash(indexConfigOf(stored({ contextualChunkPreambles: false })))).toBe(legacyHash(stored({ contextualChunkPreambles: false })));
   });
 
-  it("requires a re-index to move between modes", () => {
+  it("moves legacy contextual configs to the structural identity, and the twin names the identity their documents carry", () => {
+    const legacy = stored({ contextualChunkPreambles: true });
+    const config = indexConfigOf(legacy);
+    expect(indexConfigHash(config)).toBe(indexConfigHash(indexConfigOf(stored({ chunkPreamble: "structural" }))));
+    expect(indexConfigHash(config)).not.toBe(legacyHash(legacy));
+    const twin = contextualPreambleTwin(config);
+    expect(twin && indexConfigHash(twin)).toBe(legacyHash(legacy));
+    expect(twin?.embeddingModel).toBe(config.embeddingModel);
+    expect(contextualPreambleTwin(indexConfigOf(stored({ chunkPreamble: "none" })))).toBeNull();
+  });
+
+  it("requires a re-index to turn preambles on or off", () => {
     const before = stored({});
-    const after = mergePipelineFeatures(before, { chunkPreamble: "structural" } as never);
-    expect(resolveChunkPreamble(after)).toBe("structural");
+    expect(changedIndexIdentitySettings(before, mergePipelineFeatures(before, { chunkPreamble: "structural" } as never))).toEqual([]);
+    const after = mergePipelineFeatures(before, { chunkPreamble: "none" } as never);
+    expect(resolveChunkPreamble(after)).toBe("none");
     expect(changedIndexIdentitySettings(before, after)).toEqual(["chunkPreamble"]);
     expect(analyzePipelineChange(before, after, { documents: 3, pages: 10 }).kind).toMatch(/^reindex/);
   });
 
-  it("lets an older client's boolean toggle decide the mode on a project that stores chunkPreamble", () => {
+  it("lets an older client's boolean decide whether preambles are on", () => {
+    const none = stored({ chunkPreamble: "none" });
+    expect(resolveChunkPreamble(mergePipelineFeatures(none, { contextualChunkPreambles: true } as never))).toBe("structural");
     const structural = stored({ chunkPreamble: "structural" });
-    const on = mergePipelineFeatures(structural, { contextualChunkPreambles: true } as never);
-    expect(resolveChunkPreamble(on)).toBe("contextual");
-    const off = mergePipelineFeatures(structural, { contextualChunkPreambles: false } as never);
-    expect(resolveChunkPreamble(off)).toBe("none");
-    // An unrelated override leaves the stored mode alone.
+    expect(resolveChunkPreamble(mergePipelineFeatures(structural, { contextualChunkPreambles: false } as never))).toBe("none");
+    // An echoed `true` (what a structural project now reports) keeps structural.
+    expect(resolveChunkPreamble(mergePipelineFeatures(structural, { contextualChunkPreambles: structural.contextualChunkPreambles } as never))).toBe("structural");
     expect(resolveChunkPreamble(mergePipelineFeatures(structural, { summarize: true } as never))).toBe("structural");
-  });
-
-  it("creates new projects with structural preambles unless the request or a seed chose otherwise", () => {
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({})))).toBe("structural");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({}), { contextualChunkPreambles: true }))).toBe("contextual");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({ contextualChunkPreambles: false })))).toBe("none");
-    expect(resolveChunkPreamble(withNewProjectChunkPreamble(stored({ chunkPreamble: "contextual" })))).toBe("contextual");
   });
 });

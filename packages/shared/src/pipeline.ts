@@ -48,20 +48,23 @@ import {
 
 /**
  * The text embedded before each chunk:
- * - `contextual`: Document, a model-written one-sentence Context, Section and Pages (one text-model call per document).
- * - `structural`: Document, Section and Pages only (no model call).
+ * - `structural`: Document, Section and Pages lines (no model call). Every project embeds this unless preambles are off.
  * - `none`: the chunk text alone.
+ * - `contextual`: retired 2026-12-01 (it added a model-written Context line per document). Still accepted on input so
+ *   older clients are not refused, and resolved as `structural`, as is every stored config that predates `chunkPreamble`
+ *   with `contextualChunkPreambles` on.
  */
 export const CHUNK_PREAMBLE_MODES = ["contextual", "structural", "none"] as const;
 export type ChunkPreambleMode = (typeof CHUNK_PREAMBLE_MODES)[number];
+/** The modes the worker embeds with. */
+export type EffectiveChunkPreamble = Exclude<ChunkPreambleMode, "contextual">;
 export const chunkPreambleSchema = z.enum(CHUNK_PREAMBLE_MODES);
-/** The mode new projects are created with. Existing projects keep their stored setting. */
-export const NEW_PROJECT_CHUNK_PREAMBLE: ChunkPreambleMode = "structural";
 
-/** The effective preamble mode; a config without `chunkPreamble` keeps its legacy boolean meaning. */
-export function resolveChunkPreamble(features: { chunkPreamble?: ChunkPreambleMode | null; contextualChunkPreambles?: boolean | null }): ChunkPreambleMode {
-  if (features.chunkPreamble && (CHUNK_PREAMBLE_MODES as readonly string[]).includes(features.chunkPreamble)) return features.chunkPreamble;
-  return features.contextualChunkPreambles === false ? "none" : "contextual";
+/** The effective preamble mode: `none` only when preambles are turned off, otherwise `structural`. */
+export function resolveChunkPreamble(features: { chunkPreamble?: ChunkPreambleMode | null; contextualChunkPreambles?: boolean | null }): EffectiveChunkPreamble {
+  if (features.chunkPreamble === "none") return "none";
+  if (features.chunkPreamble === "structural" || features.chunkPreamble === "contextual") return "structural";
+  return features.contextualChunkPreambles === false ? "none" : "structural";
 }
 
 export const organizationRoleSchema = z.enum([
@@ -579,10 +582,10 @@ const pipelineFeaturesObjectSchema = z
     pageIndex: z.boolean().default(false),
     summarize: z.boolean().default(false),
     chunkOverlap: z.boolean().default(false),
+    // Whether chunks are embedded with a preamble at all (true = structural, false = none); older clients send only this.
     contextualChunkPreambles: z.boolean().default(true),
     // The text before each embedded chunk. Absent in configs stored before it existed: resolveChunkPreamble derives it
-    // from contextualChunkPreambles (true = contextual, false = none). When present it wins, and normalization keeps
-    // contextualChunkPreambles in step (true only for contextual).
+    // from contextualChunkPreambles. When present it wins, and normalization keeps contextualChunkPreambles in step.
     chunkPreamble: chunkPreambleSchema.optional(),
     propositionIndex: z.boolean().default(false),
     graphRag: z.boolean().default(false),
@@ -1240,21 +1243,11 @@ export function normalizePipelineFeatures(
   }));
 }
 
-/**
- * A new project's preamble mode: NEW_PROJECT_CHUNK_PREAMBLE unless the request chose one (`chunkPreamble`, or an older
- * client's explicit `contextualChunkPreambles`) or the resolved pipeline already turned preambles off. Only project
- * creation calls this; stored projects never gain the new default.
- */
-export function withNewProjectChunkPreamble(features: PipelineFeatures, request?: unknown): PipelineFeatures {
-  if (features.chunkPreamble !== undefined || features.contextualChunkPreambles === false) return features;
-  if (isPlainRecord(request) && (request.chunkPreamble !== undefined || typeof request.contextualChunkPreambles === "boolean")) return features;
-  return { ...features, chunkPreamble: NEW_PROJECT_CHUNK_PREAMBLE, contextualChunkPreambles: false };
-}
-
-/** A stored `chunkPreamble` wins; `contextualChunkPreambles` is kept true only for contextual, for older readers. */
+/** A stored `chunkPreamble` wins (the retired `contextual` is stored as `structural`); the boolean mirrors it. */
 function withChunkPreambleInStep(features: PipelineFeatures): PipelineFeatures {
   if (features.chunkPreamble === undefined) return features;
-  features.contextualChunkPreambles = features.chunkPreamble === "contextual";
+  features.chunkPreamble = resolveChunkPreamble(features);
+  features.contextualChunkPreambles = features.chunkPreamble !== "none";
   return features;
 }
 
@@ -1520,7 +1513,7 @@ export function mergePipelineFeatures(
       baseRecord[section] = rest;
     }
   }
-  // An older client toggles only contextualChunkPreambles: that switch then decides the mode (true = contextual,
+  // An older client toggles only contextualChunkPreambles: that switch then decides the mode (true = structural,
   // false = none), not a chunkPreamble stored on the base.
   if ("contextualChunkPreambles" in overrides && !("chunkPreamble" in overrides)) delete baseRecord.chunkPreamble;
   return normalizePipelineFeatures(

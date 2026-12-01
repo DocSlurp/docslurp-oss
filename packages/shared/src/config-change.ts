@@ -106,10 +106,21 @@ export function indexConfigOf(features: PipelineFeatures): IndexConfig {
 
 /**
  * The preamble's place in the identity hash. Contextual and none hash as the legacy boolean (true / false), so every
- * hash stamped before chunk preamble modes existed is unchanged; structural is a new value.
+ * hash stamped before chunk preamble modes existed is unchanged; structural is a new value. Contextual is retired
+ * (resolveChunkPreamble), so only documents embedded before 2026-12-01 carry a `true` identity.
  */
 function preambleIdentity(chunking: IndexConfig["chunking"]): boolean | "structural" {
   return chunking.chunkPreamble === "structural" ? "structural" : chunking.contextualChunkPreambles;
+}
+
+/**
+ * The identity a structural config had while it still embedded the retired contextual preamble: what documents
+ * embedded before the 2026-12-01 switch carry. Their vectors share the structural config's model and vector space, so
+ * search keeps serving them through this config until they are re-embedded. Null for any other config.
+ */
+export function contextualPreambleTwin(config: IndexConfig): IndexConfig | null {
+  if (config.chunking.chunkPreamble !== "structural") return null;
+  return { ...config, chunking: { ...config.chunking, contextualChunkPreambles: true, chunkPreamble: "contextual" } };
 }
 
 /** Stable identity of an index config, stored per document as `documents.index_config_hash`. */

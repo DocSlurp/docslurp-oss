@@ -45,7 +45,7 @@ import { fromEnv } from "../config.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import type { Document, ProjectRun } from "../models.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
-import { EmbedStage, embedPreambleMode } from "../stages/embed.js";
+import { EmbedStage } from "../stages/embed.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
@@ -120,7 +120,7 @@ afterEach(() => { vi.unstubAllEnvs(); });
 
 describe("EmbedStage concurrency", () => {
   it("gives in-run duplicates their own chunk ids and indexable artifact without changing the original", async () => {
-    const result = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["first", "second"], { contextualChunkPreambles: false });
+    const result = await embedOnce({}, ["first", "second"], { contextualChunkPreambles: false });
     const rows = [...result.materialized.values()];
     const first = rows.filter(chunk => chunk.documentId === "first");
     const second = rows.filter(chunk => chunk.documentId === "second");
@@ -147,8 +147,8 @@ describe("EmbedStage concurrency", () => {
   });
 
   it("produces the same chunks, ids and vectors at any concurrency, completing pages in order", async () => {
-    const serial = await embedOnce({ EMBED_BATCH_CONCURRENCY: "1", EMBED_PREAMBLE_MODE: "inline", EMBED_PROGRESS_INTERVAL_MS: "0", DOCSLURP_EMBED_MAX_WINDOW_CHUNKS: "5" });
-    const parallel = await embedOnce({ EMBED_BATCH_CONCURRENCY: "4", EMBED_PREAMBLE_MODE: "concurrent", EMBED_PROGRESS_INTERVAL_MS: "10000", DOCSLURP_EMBED_MAX_WINDOW_CHUNKS: "5" });
+    const serial = await embedOnce({ EMBED_BATCH_CONCURRENCY: "1", EMBED_PROGRESS_INTERVAL_MS: "0", DOCSLURP_EMBED_MAX_WINDOW_CHUNKS: "5" });
+    const parallel = await embedOnce({ EMBED_BATCH_CONCURRENCY: "4", EMBED_PROGRESS_INTERVAL_MS: "10000", DOCSLURP_EMBED_MAX_WINDOW_CHUNKS: "5" });
 
     expect(serial.calls.peak).toBe(1);
     expect(parallel.calls.peak).toBeGreaterThan(1);
@@ -163,11 +163,11 @@ describe("EmbedStage concurrency", () => {
     expect(completed).toEqual(Array.from({ length: PAGES }, (_, index) => index + 1));
     expect(serial.calls.pages.flat()).toEqual(completed);
 
-    // One preamble call, recorded once; every batch's usage is in the ledger.
+    // No preamble model call (structural preambles); every batch's usage is in the ledger.
     for (const result of [serial, parallel]) {
       const events = result.state.usageLedger.snapshot();
-      expect(result.calls.preamble).toBe(1);
-      expect(events.filter((event) => event.metric === "contextual-chunk-preamble")).toHaveLength(1);
+      expect(result.calls.preamble).toBe(0);
+      expect(events.filter((event) => event.metric === "contextual-chunk-preamble")).toHaveLength(0);
       expect(events.filter((event) => event.metric === "embedding-tokens")).toHaveLength(result.calls.embed);
     }
     // Progress checkpoints: one per batch when unthrottled, coalesced (plus a final write) when throttled.
@@ -175,70 +175,6 @@ describe("EmbedStage concurrency", () => {
     const stageCheckpoints = serial.calls.progress - serial.calls.embed - 1;
     expect(stageCheckpoints).toBeGreaterThanOrEqual(0);
     expect(parallel.calls.progress - stageCheckpoints).toBeLessThanOrEqual(2);
-  });
-
-  it("bills a concurrent preamble call even when the document is an in-run duplicate", async () => {
-    const result = await embedOnce({ EMBED_BATCH_CONCURRENCY: "4", EMBED_PREAMBLE_MODE: "concurrent" }, ["first", "second"]);
-    const preambles = result.state.usageLedger.snapshot().filter((event) => event.metric === "contextual-chunk-preamble");
-    expect(result.calls.preamble).toBe(2);
-    expect(preambles).toHaveLength(2);
-    expect(preambles.map((event) => event.metadata?.discarded ?? null)).toEqual([null, "deduplicated"]);
-    expect(result.state.documentStage("second", "embed")?.stats).toMatchObject({ deduplicated: true });
-  });
-
-  it("defaults to auto and accepts only known modes", () => {
-    expect(embedPreambleMode({})).toBe("auto");
-    expect(embedPreambleMode({ EMBED_PREAMBLE_MODE: " Inline " })).toBe("inline");
-    expect(embedPreambleMode({ EMBED_PREAMBLE_MODE: "concurrent" })).toBe("concurrent");
-    expect(embedPreambleMode({ EMBED_PREAMBLE_MODE: "bogus" })).toBe("auto");
-  });
-
-  it("auto mode keeps the inline order when chunking has no parser-VM table work", async () => {
-    const result = await embedOnce({}, ["first", "second"]);
-    expect(result.calls.preamble).toBe(1);
-  });
-
-  it("auto mode starts the summary call before the parser-VM table round trip", async () => {
-    const tableMarkdown = `${markdown}\n\n<table><tr><th>Region</th><th>Revenue</th></tr><tr><td>West</td><td>42</td></tr></table>\n`;
-    const order: string[] = [];
-    const runner = {
-      run: vi.fn(async (plan: { args: string[] }) => {
-        order.push(`vm:preamble-started=${calls.preamble}`);
-        const [, input, output] = plan.args.slice(GUEST_NODE_FLAGS.length);
-        const batch = JSON.parse(await readFile(input!, "utf8")) as string[];
-        await sleep(30);
-        await writeFile(output!, JSON.stringify(batch.map(() => null)));
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }),
-    };
-    const result = await embedOnce({ DOCSLURP_SERVICE_PROFILE: "service" }, ["doc"], {}, false, tableMarkdown, runner as never);
-    expect(runner.run).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["vm:preamble-started=1"]);
-    expect(result.calls.preamble).toBe(1);
-    expect(result.artifact.chunks.length).toBeGreaterThan(0);
-    const preambles = result.state.usageLedger.snapshot().filter((event) => event.metric === "contextual-chunk-preamble");
-    expect(preambles).toHaveLength(1);
-  });
-
-  it("inline mode still waits for the table round trip before the summary call", async () => {
-    const tableMarkdown = `${markdown}\n\n<table><tr><th>Region</th><th>Revenue</th></tr><tr><td>West</td><td>42</td></tr></table>\n`;
-    const order: string[] = [];
-    const runner = {
-      run: vi.fn(async (plan: { args: string[] }) => {
-        order.push(`vm:preamble-started=${calls.preamble}`);
-        const [, input, output] = plan.args.slice(GUEST_NODE_FLAGS.length);
-        const batch = JSON.parse(await readFile(input!, "utf8")) as string[];
-        await writeFile(output!, JSON.stringify(batch.map(() => null)));
-        return { exitCode: 0, stdout: "", stderr: "" };
-      }),
-    };
-    await embedOnce({ DOCSLURP_SERVICE_PROFILE: "service", EMBED_PREAMBLE_MODE: "inline" }, ["doc"], {}, false, tableMarkdown, runner as never);
-    expect(order).toEqual(["vm:preamble-started=0"]);
-  });
-
-  it("inline mode skips the preamble call for an in-run duplicate", async () => {
-    const result = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["first", "second"]);
-    expect(result.calls.preamble).toBe(1);
   });
 
   it("does not stop at the run cost cap: embedding is provider cost, not a customer charge", async () => {
@@ -258,7 +194,7 @@ describe("EmbedStage concurrency", () => {
 
 describe("EmbedStage chunk preamble modes", () => {
   it("structural embeds Document, Section and Pages with no Context line and no model call", async () => {
-    const result = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { chunkPreamble: "structural", contextualChunkPreambles: false });
+    const result = await embedOnce({}, ["doc"], { chunkPreamble: "structural" });
     expect(result.calls.preamble).toBe(0);
     expect(result.artifact.chunks.length).toBeGreaterThan(0);
     for (const chunk of result.artifact.chunks) {
@@ -268,11 +204,13 @@ describe("EmbedStage chunk preamble modes", () => {
     expect(result.artifact.chunks.some((chunk) => /\nSection: .+\n/.test(chunk.text) && /\nPages: \d/.test(chunk.text))).toBe(true);
   });
 
-  it("a config stored before modes existed keeps its behavior: true writes the Context line, false embeds bare text", async () => {
-    const on = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { contextualChunkPreambles: true });
-    expect(on.calls.preamble).toBe(1);
-    expect(on.artifact.chunks.every((chunk) => chunk.text.includes("Context: A test manual about procedures."))).toBe(true);
-    const off = await embedOnce({ EMBED_PREAMBLE_MODE: "inline" }, ["doc"], { contextualChunkPreambles: false });
+  it("embeds structural preambles for a config stored before modes existed, or one asking for the retired contextual mode", async () => {
+    for (const pipeline of [{ contextualChunkPreambles: true }, { chunkPreamble: "contextual" }, {}] as const) {
+      const on = await embedOnce({}, ["doc"], pipeline);
+      expect(on.calls.preamble).toBe(0);
+      expect(on.artifact.chunks.every((chunk) => chunk.text.startsWith("Document: manual.pdf\n") && !chunk.text.includes("Context:"))).toBe(true);
+    }
+    const off = await embedOnce({}, ["doc"], { contextualChunkPreambles: false });
     expect(off.calls.preamble).toBe(0);
     expect(off.artifact.chunks.some((chunk) => chunk.text.startsWith("Document:"))).toBe(false);
   });

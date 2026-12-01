@@ -630,26 +630,25 @@ describe("EmbedStage embedding reuse", () => {
 
   it("partial reprocess with unchanged text makes no embedding or context-model calls", async () => {
     const storage = new MemoryStorage();
-    const withContext = { contextualChunkPreambles: true };
-    const source = await embedDocument({ storage, runId: "run-src", documentId: "src", pipeline: withContext, openRouter: true });
-    expect(source.contextCalls).toBe(1);
-    expect(source.artifact.documentContext?.source).toBe("openrouter");
+    // A config stored with contextual preambles on now embeds structural preambles: no context-model call at all.
+    const legacy = { contextualChunkPreambles: true };
+    const source = await embedDocument({ storage, runId: "run-src", documentId: "src", pipeline: legacy, openRouter: true });
+    expect(source.contextCalls).toBe(0);
+    expect(source.artifact.documentContext).toBeUndefined();
 
     // No ref store and no org: the seeded source artifact alone is enough.
     const reprocessed = await embedDocument({
-      storage, orgId: null, runId: "run-re", documentId: "re", pipeline: withContext, openRouter: true,
+      storage, orgId: null, runId: "run-re", documentId: "re", pipeline: legacy, openRouter: true,
       seedEmbeddingsUri: source.artifactUri,
     });
 
     expect(reprocessed.contextCalls).toBe(0);
     expect(reprocessed.embedInputs).toEqual([]);
     expect(reprocessed.state.usageLedger.snapshot()).toEqual([]);
-    expect(reprocessed.stats).toMatchObject({ reuseMisses: 0, documentContextReused: true });
+    expect(reprocessed.stats).toMatchObject({ reuseMisses: 0 });
     expect(reprocessed.artifactUri).not.toBe(source.artifactUri);
     expect(reprocessed.artifact.chunks.map((chunk) => chunk.text)).toEqual(source.artifact.chunks.map((chunk) => chunk.text));
     expect(reprocessed.artifact.chunks.map((chunk) => chunk.vector)).toEqual(source.artifact.chunks.map((chunk) => chunk.vector));
-    // The new artifact keeps the context, so the next reprocess can reuse it too.
-    expect(reprocessed.artifact.documentContext).toMatchObject({ key: source.artifact.documentContext?.key, source: "reused" });
   });
 
   it("reuses local vectors under local-only privacy while provider misses stay blocked", async () => {

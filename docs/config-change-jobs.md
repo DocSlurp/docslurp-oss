@@ -24,8 +24,8 @@ The settings that define a project's search index are locked once the project ha
 | --- | --- |
 | `embedding` | Profile, model, dimensions, normalization, task, late chunking and its window |
 | `chunkOverlap` | Overlapping chunks |
-| `contextualChunkPreambles` | Contextual chunk preambles |
-| `chunkPreamble` | Text before each embedded chunk: `contextual` (Document, a model-written Context line, Section, Pages), `structural` (Document, Section, Pages; no model call; the default for new projects) or `none` |
+| `contextualChunkPreambles` | Older on/off switch for chunk preambles: `true` means `structural`, `false` means `none` |
+| `chunkPreamble` | Text before each embedded chunk: `structural` (Document, Section, Pages; no model call; the default) or `none`. The retired `contextual` is accepted and stored as `structural` |
 | `vectorBackends` | Where vectors are stored |
 
 They are exactly the inputs of the index identity (`INDEX_IDENTITY_SETTINGS` in `@docslurp/shared` and `@docslurp/sdk`). Vectors built under one value are not comparable with queries or chunks built under another, so changing one means re-indexing every document, and that costs credits.
