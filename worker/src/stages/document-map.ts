@@ -3,7 +3,6 @@ import path from "node:path";
 
 import type { Sql } from "postgres";
 import {
-  AutomaticCallRefusedError,
   calculateAiUsageCostCents,
   DEFAULT_SERVER_MATERIALIZATION_POLICY,
   narrowMaterializationPolicy,
@@ -34,7 +33,7 @@ import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { embedPageImages, withinCostCap, type PageEmbedDeps } from "./page-embed.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
-import { executeVisionRuntime, visionRenderLongEdge } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, visionGuardFor } from "../lib/vision-attempt-guard.js";
 
@@ -485,7 +484,7 @@ export class DocumentMapStage implements Stage {
         }
         pageTexts.push(guarded.result.text);
       } catch (error) {
-        if (!(error instanceof AutomaticCallRefusedError)) throw error;
+        if (!isVisionModelRefusal(error)) throw error;
         console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`);
         pageTexts.push("");
       } finally {

@@ -7,7 +7,6 @@ import path from "node:path";
 import type { JSONValue, Sql } from "postgres";
 
 import {
-  AutomaticCallRefusedError,
   buildPricedAiUsageLedgerEvent,
   calculateAiUsageCostCents,
   embeddingRequestConfig,
@@ -56,7 +55,7 @@ import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { readWithOcr } from "../ocr/engine.js";
 import { recordOcrReads } from "../ocr/ledger.js";
-import { executeVisionRuntime, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
@@ -537,7 +536,7 @@ export async function materializePageRange(
       });
 
     } catch (error) {
-      if (error instanceof AutomaticCallRefusedError) {
+      if (isVisionModelRefusal(error)) {
         released.push(page);
         failed.set(page, "model-refused");
         return;

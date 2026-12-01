@@ -6,7 +6,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { connect } from "@lancedb/lancedb";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, isPageWithheld, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, isPageWithheld, ModelCallRefusedError, pageCredits, piiWithholding, speedBoostMultiplier } from "@docslurp/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
@@ -18,6 +18,7 @@ import type { Document } from "../models.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
 import { deleteLanceDbRecords, writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import { attachVisionServedRoute } from "../lib/vision-pricing.js";
+import { VisionRouteRegionError } from "../tools/vision-runtime.js";
 import { VisionOutputRejectedError } from "../tools/vision-stream.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -338,10 +339,13 @@ describe("materializePageRange", () => {
     expect(state.rows[0]).toEqual({ state: "failed", failure_reason: "vision down" });
   });
 
-  it("releases a page refused by admission and reports a stable reason", async () => {
-    const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
+  it.each([
+    new AutomaticCallRefusedError("vision model", automaticCallMarginDecision("page-transcription", { model: "test-model" })),
+    new VisionRouteRegionError("unverified endpoint"),
+    new ModelCallRefusedError("vision model", "refused"),
+  ])("releases a refused page with a stable reason (%s)", async refusal => {
     const h = harness({ 1: LONG, 2: "" }, {
-      async ocrPage() { throw new AutomaticCallRefusedError("vision model", decision); },
+      async ocrPage() { throw refusal; },
     });
     const result = await claimAndMaterialize(h.deps, input(h, [1, 2]));
     expect(result.indexed).toEqual([1]);

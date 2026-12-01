@@ -35,7 +35,7 @@ describe("shouldFailOpenVisionError", () => {
     const decision = automaticCallMarginDecision("page-transcription", { model: "test-model" });
     const refusal = new AutomaticCallRefusedError("vision model", decision);
     expect(shouldFailOpenVisionError(new Error("wrapped", { cause: refusal }))).toBe(true);
-    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(false);
+    expect(shouldFailOpenVisionError(new ModelCallRefusedError("vision model", "refused"))).toBe(true);
   });
 
   it("skips paid orientation for a refused inherited read while honoring explicit pins", () => {

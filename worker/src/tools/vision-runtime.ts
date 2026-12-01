@@ -333,6 +333,20 @@ export function visionOutageReason(error: unknown, signal?: AbortSignal): "routi
   return null;
 }
 
+/**
+ * A refusal of the run's vision route before anything was sent: an unadmitted or unpriced model, an unproven host
+ * region, or a model endpoint this deployment refuses (`TenantModelEndpointRefusedError`, for example a local server
+ * route while tenant local endpoints are off). The page keeps its own text; the document does not fail.
+ */
+export function isVisionModelRefusal(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const name = (current as { name?: unknown }).name;
+    if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
+      || name === "AutomaticCallRefusedError" || name === "ModelCallRefusedError") return true;
+  }
+  return false;
+}
+
 /** Skip paid preprocessing when the inherited primary would be refused. Dispatch still checks admission. */
 export function canOrientVisionRead(vision: VisionConfig, visionModelFromProfile?: true): boolean {
   if (!visionModelFromProfile || vision.modelUri !== defaultVisionConfig.modelUri) return true;
@@ -353,8 +367,8 @@ export async function executeVisionRuntime(args: {
   /**
    * A page read of the run's vision route (vision capability), billed as a page: it counts as a vision pool serve, its
    * fallback is valued as the page's read, and, with DOCSLURP_VISION_POOL_FALLBACK=on and no project fallback, the vision
-   * pool's next member (or DOCSLURP_VISION_FALLBACK_MODEL) is its fallback, tried only after a routing refusal, a timeout or
-   * a server error. Chart calls, critique, document-map OCR, materialize and OCR second reads leave it unset. Every call in
+   * pool's next member (or DOCSLURP_VISION_FALLBACK_MODEL) is its fallback, tried after an eligible outage or
+   * a pre-dispatch admission refusal. Chart calls, critique, document-map OCR, materialize and OCR second reads leave it unset. Every call in
    * a run (a gate) is region-checked, page read or not.
    */
   pageRead?: boolean;
