@@ -140,3 +140,61 @@ Why it is not implemented here:
 2. **Extraction already publishes servable bytes.** Extraction stores page images, figures and Markdown artifacts that server routes can serve. Gating every read path on a clean verdict, and deleting a refused document's outputs, is a wider security change than Q1/Q2.
 3. **Overlap with the fast first-search plan.** That plan (Task 11/12) inserts `planFirstPass` after `format-detect` and only takes "non-failed PDFs after quarantine". Reordering quarantine would change its preconditions.
 4. **Little is left to win.** With Q1 the scan is about 1–2 s and its inspection shares the VM, so Q3 would save at most about 2 s of a 34 s run.
+
+## Warm reuse and background snapshot builds (2026-11-30, implemented, not yet measured)
+
+Measured above: a warm Q1 document costs 1.82–1.86 s, of which about 0.3 s is the scan; the rest is the restore, the egress check and the session's open and close. The council's per-document VM rule (M1, Q2 removed) is superseded by the owner's 2026-11-17 decision that compute touching customer bytes is shared across jobs, runs and organizations.
+
+- `DOCSLURP_QUARANTINE_SCANNER_REUSE` (default on) keeps one scanner session per signature set per worker. Its restored VMs scan documents of any run or organization until a scan error, 50 scans, the idle window or the lifetime bound replaces them. Expected per-document cost on a warm VM: the scan plus staging, about 0.3–0.5 s instead of about 1.9 s (estimate).
+- A signature update no longer makes a document wait for the build (about 34 s) while the previous set is within the age limit: the build runs in the background.
+- Workers share built snapshots through a named Modal Queue keyed by image, size, regions and signature set, so a fleet builds once per signature set instead of once per worker process. Every restore checks egress and the daemon's signature version.
+
+Not run: the Modal live test (`worker/src/sandbox/__tests__/scanner-modal.live.test.ts`), so these numbers are estimates until measured (TODO.md).
+
+### Live check (2026-11-30, Modal, 2 vCPU / 4 GiB, ClamAV signatures 28197, debian-slim test image)
+
+`worker/src/sandbox/__tests__/scanner-modal.live.test.ts`, "warm reuse vs one restore per document": 6 sequential documents per arm, alternating two organizations, one EICAR.
+
+| Arm | First document | Later documents | Restores |
+|---|---|---|---|
+| Reuse off (restore per document) | 44.1 s (includes the 39.4 s snapshot build) | 1.88–2.04 s | 6 |
+| Reuse on (one shared session) | 1.84 s (restore) | 0.75–0.93 s | 1 |
+
+- The post-scan integrity check (clamd pid, start time and executable, no added processes) raised no false positives across 12 scans, and nothing was recycled on the reuse arm. `/proc` start times and the process list stay stable across Modal's exec helper.
+- `drain()` closed the shared session: no sandbox of the app was left running.
+- Found and fixed: re-running the image lock after restore also re-locked clamd's socket, and every scan failed with "Permission denied". The restore now re-checks the job-root listing digest only; the lock is part of the snapshot.
+- Spend: one snapshot build (0.24 cents) plus about a minute of VM time, well under $0.05.
+
+### Council round 2 hardening, measured live (2026-11-30, same setup)
+
+Each restore now also runs an EICAR canary and two process checks (before and after the canary); every scan is followed by the process check (clamd pid, start time, executable, thread count, file-backed executable mappings, no added processes) and, at `DOCSLURP_QUARANTINE_SCANNER_CANARY_RATE` (5%), another canary. Detection names must be in the loaded signature set (indexed on the worker host: 3.64 million names, 2.3 s, about 200 MB peak, once per signature set) or a known heuristic.
+
+| Arm | First document | Later documents | Restores | Recycles |
+|---|---|---|---|---|
+| Reuse off | 42.0 s (includes the build) | 3.14–3.48 s | 6 | 0 |
+| Reuse on | 3.58 s (restore and its checks) | 1.07–1.16 s | 1 | 0 |
+
+No integrity false positive in 12 scans; `drain()` left no sandbox running. The checks cost about 0.3 s per warm scan and about 1.4 s per restore; reuse still saves about 2 s per document against restoring per document.
+
+**What the checks are.** The process check and the canaries are a tripwire, not proof: they run in a guest that a compromised daemon may influence, and code running inside clamd's own process, with no new thread past its pool, mapping or process, passes them. Such a daemon may answer for up to `DOCSLURP_QUARANTINE_SCANNER_VM_MAX_SCANS` (50) later scans on that VM, of any organization, and read their bytes. It cannot send them back through detection names (only names of the loaded set pass), and a random canary catches one that answers clean with a 5% chance per scan. The owner accepted this residual under the shared-compute decision (2026-11-17, confirmed for #602): VMs are not bound to an organization.
+
+### Council round 3, measured live (2026-11-30, same setup)
+
+The canary now runs before a VM's first scan through the same command path as a customer scan (random file, same argv), and each restore adds a read-only check of what the parser user can write.
+
+| Arm | First document | Later documents | Restores | Recycles |
+|---|---|---|---|---|
+| Reuse off | 40.5 s (includes the build) | 3.34–3.74 s | 6 | 0 |
+| Reuse on | 3.34 s | 0.66–0.80 s | 1 | 0 |
+
+On the reused VM an encrypted ZIP came back `unscannable` (`Heuristics.Encrypted.Zip`, 0.71 s) and a ZIP nested past MaxRecursion `infected` (`Heuristics.Limits.Exceeded.MaxRecursion`, 0.73 s), both through the name allowlist, with no recycle; `drain()` left no sandbox running. The canary does not catch a hijacked daemon that inspects each file and detects only EICAR; that residual stays accepted (see above).
+
+### Council round 4, measured live (2026-11-30, same setup)
+
+| Arm | First document | Later documents | Restores | Recycles |
+|---|---|---|---|---|
+| Reuse off | 42.8 s (includes the build) | 4.40–4.83 s | 6 | 0 |
+| Reuse on | 4.34 s | 1.02–1.14 s | 1 | 0 |
+
+All three canary wrapper shapes (deflated ZIP, stored ZIP among random members, Flate PDF) came back `infected` as `Eicar-Test-Signature` from real clamd; the encrypted ZIP was `unscannable` and the over-recursion ZIP `infected` (`Heuristics.Limits.Exceeded.MaxRecursion`), with no recycle and no integrity false positive. Timings ran higher than in round 3 for both arms on this run (Modal variance); reuse still saves about 3.5 s per document.
+
