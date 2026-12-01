@@ -50,6 +50,7 @@ import {
   VISION_TABLE_MAX_PAGE_CHARS,
   VISION_TABLE_MAX_EXTRA,
   VISION_TABLE_MAX_PAGES,
+  VISION_TABLE_MAX_REGION_CHARS,
   VISION_TABLE_MAX_ROWS,
   VISION_TABLE_RAW_REASONS,
   VISION_TABLE_MAX_SPAN,
@@ -179,15 +180,15 @@ function buildGrid(sections: VisionTableRow[][]): (Grid & { sections: Placed[][]
   return null;
 }
 
-function renderHtml(sections: Placed[][]): string {
-  const section = (placed: Placed[]) => {
-    const rows: string[][] = [];
+function renderHtml(sections: Placed[][], rowCounts?: number[]): string {
+  const section = (placed: Placed[], index: number) => {
+    const rows: string[][] = Array.from({ length: rowCounts?.[index] ?? 0 }, () => []);
     for (const p of placed) (rows[p.row] ??= []).push(`<${p.cell.h ? "th" : "td"}${p.rs > 1 ? ` rowspan="${p.rs}"` : ""}${p.cs > 1 ? ` colspan="${p.cs}"` : ""}>${escapeHtmlText(cleanCellText(p.cell.t))}</${p.cell.h ? "th" : "td"}>`);
     return Array.from(rows, (cells) => `<tr>${(cells ?? []).join("")}</tr>`).join("\n");
   };
   let html = "<table>\n";
-  if (sections[0]!.length) html += `<thead>\n${section(sections[0]!)}\n</thead>\n`;
-  if (sections[1]!.length) html += `<tbody>\n${section(sections[1]!)}\n</tbody>\n`;
+  if (sections[0]!.length) html += `<thead>\n${section(sections[0]!, 0)}\n</thead>\n`;
+  if (sections[1]!.length) html += `<tbody>\n${section(sections[1]!, 1)}\n</tbody>\n`;
   return `${html}</table>`;
 }
 
@@ -304,17 +305,64 @@ export function renderVisionTablePages(texts: string[], results: unknown, stats:
   });
 }
 
-async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal): Promise<unknown[]> {
+async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal, keepEmptyRows = false): Promise<unknown[]> {
   const dir = await mkdtemp(path.join(tmpdir(), "docslurp-vision-tables-"));
   try {
     const input = path.join(dir, "pages.json"), output = path.join(dir, "tables.json");
     await writeFile(input, JSON.stringify(pages), { mode: 0o600 });
-    await runner.run({ binary: "node", args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output], available: true, readOnlyInputs: true, timeoutMs: 60_000 }, signal);
+    await runner.run({ binary: "node", args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output, ...(keepEmptyRows ? ["--keep-empty-rows"] : [])], available: true, readOnlyInputs: true, timeoutMs: 60_000 }, signal);
     const parsed = JSON.parse(await readGuestResultText(output, MAX_RESULT_BYTES, () => new Error("vision table result exceeds limit"))) as unknown;
     if (!Array.isArray(parsed) || parsed.length !== pages.length) throw new Error("invalid vision table result");
     return parsed;
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+}
+
+export interface VisionRegionTable {
+  rows: VisionTableRow[];
+  /** An allow-listed HTML table rendered from the validated rows. */
+  markup: string;
+}
+
+/** Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. */
+export async function readVisionRegionTable(
+  transcription: string,
+  runner: Pick<CommandRunner, "run">,
+  signal?: AbortSignal,
+): Promise<VisionRegionTable | null> {
+  signal?.throwIfAborted();
+  if (transcription.length > VISION_TABLE_MAX_REGION_CHARS) return null;
+  const text = neutralizeReservedMarkers(transcription.trim());
+  if (!/^<table(?=[\s>])/i.test(text) || !/<\/table\s*>$/i.test(text)) return null;
+  const [result] = await runGuest([text], runner, signal, true);
+  signal?.throwIfAborted();
+  if (!Array.isArray(result) || result.length !== 1) return null;
+  const segment = result[0];
+  if (segment?.k !== "table" || segment.from !== 0 || segment.to !== text.length ||
+      !Array.isArray(segment.extra) || segment.extra.length !== 0) return null;
+
+  try {
+    const rows = validRows(segment.rows).map(({ head, cells }) => ({
+      head,
+      cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
+    }));
+    const firstBody = rows.findIndex((row) => !row.head);
+    const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
+    if (!rows.length || sections[1]!.some((row) => row.head)) return null;
+    const placed = sections.map((section) => {
+      if (section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index))) return null;
+      return place(section, true);
+    });
+    const width = Math.max(...placed.map((section) => section?.width ?? 0));
+    if (!width || placed.some((section) => !section || section.filled.some((count) => count !== width))) return null;
+    const markup = renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
+    if (markup.length > RENDER_MAX_CHARS || (markup.match(/</g)?.length ?? 0) > RENDER_MAX_TAGS) return null;
+    return { rows, markup };
+  } catch (error) {
+    if (!(error instanceof InvalidResult)) throw error;
+    console.error("[vision-tables] invalid region table rows; table refused");
+    return null;
   }
 }
 

@@ -283,7 +283,7 @@ function pushExtra(extra: string[], node: Tree.Node): void {
 }
 
 /** Rows of one parsed table, in source order; text outside cells goes to `extra`. Throws RegionLimit past a cap. */
-function readRows(table: Tree.Element, extra: string[]): VisionTableRow[] {
+function readRows(table: Tree.Element, extra: string[], keepEmptyRows: boolean): VisionTableRow[] {
   const rows: VisionTableRow[] = [];
   let cells = 0;
   const visitRow = (tr: Tree.Element, head: boolean) => {
@@ -295,7 +295,8 @@ function readRows(table: Tree.Element, extra: string[]): VisionTableRow[] {
       row.cells.push({ h: child.tagName === "th", rs: spanOf(child, "rowspan"), cs: spanOf(child, "colspan"), t: text });
       cells += 1;
     }
-    if (!row.cells.length) return;
+    // A region can have an explicit row whose slots are all occupied by rowspans from above.
+    if (!row.cells.length && !keepEmptyRows) return;
     if (rows.length >= VISION_TABLE_MAX_ROWS) throw new RegionLimit("rows");
     rows.push(row);
   };
@@ -314,13 +315,13 @@ function readRows(table: Tree.Element, extra: string[]): VisionTableRow[] {
   return rows;
 }
 
-function readRegion(region: string): { rows: VisionTableRow[]; extra: string[] } {
+function readRegion(region: string, keepEmptyRows: boolean): { rows: VisionTableRow[]; extra: string[] } {
   const extra: string[] = [];
   const root = parseFragment(region);
   let rows: VisionTableRow[] = [];
   let found = false;
   for (const node of root.childNodes) {
-    if (!found && isElement(node) && node.tagName === "table") { found = true; rows = readRows(node, extra); continue; }
+    if (!found && isElement(node) && node.tagName === "table") { found = true; rows = readRows(node, extra, keepEmptyRows); continue; }
     // Foster-parented or trailing content, and any further table, stays as text after the table.
     pushExtra(extra, node);
   }
@@ -328,7 +329,7 @@ function readRegion(region: string): { rows: VisionTableRow[]; extra: string[] }
 }
 
 /** Segments for one page, or null when it holds no table markup outside code. */
-export function readVisionTables(text: string): VisionTablePageResult {
+export function readVisionTables(text: string, keepEmptyRows = false): VisionTablePageResult {
   if (!HAS_TABLE_MARKUP.test(text)) return null;
   if (text.length > VISION_TABLE_MAX_PAGE_CHARS) return false;
   const lower = asciiLower(text);
@@ -356,7 +357,7 @@ export function readVisionTables(text: string): VisionTablePageResult {
     if (cut) segments.push({ k: "raw", from: at, to: end, reason: cut });
     else {
       try {
-        const { rows, extra } = readRegion(text.slice(at, end));
+        const { rows, extra } = readRegion(text.slice(at, end), keepEmptyRows);
         segments.push({ k: "table", from: at, to: end, rows, extra });
       } catch (error) {
         if (!(error instanceof RegionLimit)) throw error;
@@ -371,9 +372,9 @@ export function readVisionTables(text: string): VisionTablePageResult {
 }
 
 /** One VM job: every page of a document. */
-export function readVisionTablesBatch(pages: unknown): VisionTablePageResult[] {
+export function readVisionTablesBatch(pages: unknown, keepEmptyRows = false): VisionTablePageResult[] {
   if (!Array.isArray(pages) || pages.length > VISION_TABLE_MAX_PAGES || pages.some((page) => typeof page !== "string")) throw new Error("invalid vision table batch");
   return (pages as string[]).map((page) => {
-    try { return readVisionTables(page); } catch { return false; }
+    try { return readVisionTables(page, keepEmptyRows); } catch { return false; }
   });
 }
