@@ -39,6 +39,7 @@ import { retryTransaction } from "./transaction-retry.js";
 import { finalizePageExtracts, logFinalizeOutcome, pageExtractStatements } from "../pipeline/page-extracts.js";
 import { consumeRunCreditLease, creditLeasesActive, RunCreditLeases, type LeaseObservation } from "./credit-lease.js";
 import { bindDocumentUpload, resolveDocumentSource } from "../lib/parse-source.js";
+import { isTransientNetworkError } from "../lib/transient-errors.js";
 import {
   debitRunUsageCredits,
   persistRunUsageEvents,
@@ -603,6 +604,49 @@ export class PostgresRunLedger implements CheckpointStore {
     return creditLeasesActive() && this.creditLeases.wouldExhaust(state.run.id, state.usageLedger.pendingBillableCents);
   }
 
+  /** Commit returned calls without replacing the run's progress or artifacts. */
+  async flushSummaryUsage(state: WorkflowState): Promise<void> {
+    await this.queueProgress(state, async () => {
+      const batch = state.usageLedger.checkpoint();
+      if (batch.events.length === 0) return;
+      const leases = await this.creditLeases.active();
+      // Receipt IDs remain stable across attempts, including when a disconnect obscures a commit.
+      const result = await retryTransaction("summary usage checkpoint", () => this.sql.begin(async (tx) => {
+        const client = tx as unknown as typeof this.sql;
+        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string; live: boolean }[]>`
+          select execution_generation, spent_cents,
+            status in ('queued', 'processing') and control_state is distinct from 'dead-letter' as live
+          from project_runs
+          where id = ${state.run.id} and org_id = ${state.run.orgId ?? null} and project_id = ${state.run.projectId ?? null}
+          for no key update
+        `;
+        // A missing scoped run cannot authorize a customer debit.
+        if (!run) throw new StaleExecutionError();
+        const stale = !run.live || run.execution_generation !== (state.executionGeneration ?? null);
+        const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
+        const cost = usage.cost(await Promise.all(usage.statements));
+        // The lease belongs to the run, so a late charge consumes it too, without renewing it.
+        const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, !stale) : undefined;
+        let spendCheckDue = false;
+        if (!leases && !stale && cost > 0) {
+          const counter = spendCounterSql(client, state.run.id, client`0`, cost);
+          const [row] = await client<{ due: boolean }[]>`
+            update project_runs set ${counter.assignments}
+            from ${counter.from} where project_runs.id = spend_prev.id
+            returning ${counter.checkDue} as due
+          `;
+          spendCheckDue = row?.due === true;
+        }
+        return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost };
+      }), { retryIf: (error) => isTransientNetworkError(error, { includeTimeouts: false }) });
+      batch.commit();
+      if (result.stale) throw new StaleExecutionError();
+      state.run.spentCents = result.spent;
+      if (result.spendCheckDue) await enforceRunSpend(this.sql, state.run, "checkpoint-interval");
+      if (result.lease !== undefined) await this.creditLeases.afterConsume(state.run, result.lease, "checkpoint-interval");
+    });
+  }
+
   /**
    * One transaction per progress checkpoint: the run row, buffered usage
    * events and their credit debit, vector registrations, performance samples
@@ -626,13 +670,17 @@ export class PostgresRunLedger implements CheckpointStore {
     prelude?: (client: Sql<Record<string, unknown>>) => readonly PendingQuery<any>[],
     options: { stageBoundary?: boolean; readControlState?: boolean; preloadRunState?: boolean } = {},
   ): Promise<ProgressWrite> {
-    const previous = this.progressQueues.get(state) ?? Promise.resolve();
     // The asset ledger goes after the checkpoint commits: it may only describe Markdown and slots that are durable.
-    const next = previous.then(async () => {
+    return this.queueProgress(state, async () => {
       const written = await this.writeProgressGuarded(state, prelude, options);
       if (state.pendingAssetLedger.size > 0) await flushAssetLedger(state, (write) => writeDocumentAssetLedger(this.sql, write));
       return written;
     });
+  }
+
+  private queueProgress<T>(state: WorkflowState, write: () => Promise<T>): Promise<T> {
+    const previous = this.progressQueues.get(state) ?? Promise.resolve();
+    const next = previous.then(write);
     const tail = next.catch(() => undefined);
     this.progressQueues.set(state, tail);
     void tail.then(() => {

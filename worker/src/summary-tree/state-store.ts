@@ -9,6 +9,8 @@ import {
   type SummaryTreeSkipReason,
 } from "@docslurp/shared";
 import type { Sql } from "postgres";
+import { StaleExecutionError } from "../db/execution-ownership.js";
+import { retryTransaction } from "../db/transaction-retry.js";
 
 /*
  * Postgres side of one document's summary tree: the state row (`document_summary_trees`), the node registry
@@ -77,6 +79,11 @@ export async function loadSummaryTreeState(sql: Client, scope: SummaryTreeScope,
   } : null;
 }
 
+export interface SummaryTreeExecution {
+  runId: string;
+  generation: string | null;
+}
+
 export interface SummaryTreeStateWrite {
   scope: SummaryTreeScope;
   documentId: string;
@@ -98,6 +105,7 @@ export interface SummaryTreeStateWrite {
    * over cannot write its outcome over the newer build's state.
    */
   expectOwner?: string;
+  execution?: SummaryTreeExecution;
   /** Refuse a fresh different builder at the atomic claim, not only the earlier scan. */
   refuseLiveOwner?: boolean;
   buildStaleMs?: number;
@@ -136,9 +144,22 @@ function summaryTreePiiAllows(row: { status: string | null; pii: unknown; indexi
   return Number(row.withheld_count) === 0 && !row.withdrawn;
 }
 
-export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: SummaryTreeScope, documentId: string, owner: string | undefined, work: (tx: Client) => Promise<T>): Promise<T> {
+export async function assertSummaryTreeExecution(sql: Client, scope: SummaryTreeScope, execution: SummaryTreeExecution, lock = false): Promise<void> {
+  const [run] = await sql`
+    select id from project_runs where id = ${execution.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
+      and execution_generation is not distinct from ${execution.generation}
+      and status in ('queued', 'processing') and control_state is distinct from 'dead-letter'
+    ${lock ? sql`for share` : sql``}
+  `;
+  if (!run) throw new StaleExecutionError();
+}
+
+export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: SummaryTreeScope, documentId: string, owner: string | undefined, work: (tx: Client) => Promise<T>, execution?: SummaryTreeExecution): Promise<T> {
   assertScope(scope);
   const run = async (tx: Client): Promise<T> => {
+    // Billing and run retries take the run before the document. Never wait here on document storage while holding
+    // the run: a busy document causes a retry after the document becomes available.
+    if (execution) await assertSummaryTreeExecution(tx, scope, execution, true);
     const [document] = await tx<Array<{ id: string; status: string | null; pii: unknown; indexing_mode: string | null; withheld_count: number; redacted_detection: boolean; withdrawn: boolean }>>`
       select id, status, indexing_mode, metadata->'pii' as pii,
         coalesce(jsonb_array_length(case when jsonb_typeof(metadata->'pii'->'withheldArtifactUris') = 'array'
@@ -147,7 +168,7 @@ export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: Summary
         exists (select 1 from document_summary_trees t where t.document_id = documents.id and t.error = 'pii-withheld') as withdrawn
       from documents where id = ${documentId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
         and purged_at is null and superseded_at is null and archived_at is null
-        for no key update
+        for no key update ${execution ? tx`nowait` : tx``}
     `;
     if (document && !summaryTreePiiAllows(document)) throw new SummaryTreeStateRefused("The document is not live in this project");
     if (!document) throw new SummaryTreeStateRefused("The document is not live in this project");
@@ -159,21 +180,33 @@ export async function withSummaryTreeDocumentLock<T>(sql: Client, scope: Summary
     }
     return work(tx);
   };
-  return typeof (sql as { begin?: unknown }).begin === "function"
-    ? await sql.begin((tx) => run(tx as unknown as Client)) as T
-    : await run(sql);
+  if (typeof (sql as { begin?: unknown }).begin !== "function") return run(sql);
+  const transaction = async (attempt = 1) => {
+    if (attempt > 1) {
+      await sql`select id from documents where id = ${documentId} and org_id = ${scope.orgId} and project_id = ${scope.projectId} for no key update`;
+    }
+    return await sql.begin((tx) => run(tx as unknown as Client)) as T;
+  };
+  // A fenced callback only changes Postgres. Storage operations use the document lock on its own.
+  return execution
+    ? retryTransaction("summary publication", transaction, { retryIf: (error) => (error as { code?: string } | null)?.code === "55P03" })
+    : transaction();
 }
 
 /** A durable recovery watch exists before the first object PUT. It survives document deletion,
  * and its cleanup tombstone keeps catching PUTs that complete after a worker loses its DB connection. */
-export async function watchSummaryTreeArtifact(sql: Client, args: { scope: SummaryTreeScope; documentId: string; artifactRoot: string }): Promise<void> {
+export async function watchSummaryTreeArtifact(sql: Client, args: { scope: SummaryTreeScope; documentId: string; artifactRoot: string; owner?: string; execution?: SummaryTreeExecution }): Promise<void> {
   assertScope(args.scope);
-  await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
-    values (${SUMMARY_TREE_CLEANUP_KIND}, ${args.scope.orgId}, ${`${args.scope.orgId}|${args.scope.projectId}|${args.documentId}|artifact-watch`},
-      ${JSON.stringify({ projectId: args.scope.projectId, documentId: args.documentId, artifactWatch: true, artifactRoots: [args.artifactRoot] })}::text::jsonb,
-      'summary_tree_artifact_watch', now() + interval '1 day')
-    on conflict (kind, target) do update set payload = storage_cleanup_queue.payload || jsonb_build_object('artifactRoots',
-      (select jsonb_agg(distinct root) from jsonb_array_elements(coalesce(storage_cleanup_queue.payload->'artifactRoots', '[]'::jsonb) || excluded.payload->'artifactRoots') root))`;
+  const watch = async (tx: Client): Promise<void> => {
+    await tx`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values (${SUMMARY_TREE_CLEANUP_KIND}, ${args.scope.orgId}, ${`${args.scope.orgId}|${args.scope.projectId}|${args.documentId}|artifact-watch`},
+        ${JSON.stringify({ projectId: args.scope.projectId, documentId: args.documentId, artifactWatch: true, artifactRoots: [args.artifactRoot] })}::text::jsonb,
+        'summary_tree_artifact_watch', now() + interval '1 day')
+      on conflict (kind, target) do update set payload = storage_cleanup_queue.payload || jsonb_build_object('artifactRoots',
+        (select jsonb_agg(distinct root) from jsonb_array_elements(coalesce(storage_cleanup_queue.payload->'artifactRoots', '[]'::jsonb) || excluded.payload->'artifactRoots') root))`;
+  };
+  if (args.execution) await withSummaryTreeDocumentLock(sql, args.scope, args.documentId, args.owner, watch, args.execution);
+  else await watch(sql);
 }
 
 export async function writeSummaryTreeState(sql: Client, write: SummaryTreeStateWrite): Promise<void> {
@@ -219,7 +252,7 @@ export async function writeSummaryTreeState(sql: Client, write: SummaryTreeState
         ? "The document is not a live document of this project, was corrected, or another build took its tree over"
         : "The document is not a live document of this project, or was corrected");
     }
-  });
+  }, write.execution);
 }
 
 /**
@@ -350,18 +383,26 @@ export async function withdrawSummaryTreeForPii(sql: Client, documentId: string)
  * - `holding`: the document is a live document of this tenant and its `building` row is this builder's;
  * - `taken-over`: the document is live and uncorrected, but another build (or a cleanup) holds its tree now;
  * - `refused`: the document was deleted, purged, superseded, archived or corrected, or is not this tenant's.
+ * - `stale`: the scoped ingest execution has been replaced.
  */
-export async function summaryTreeBuildStanding(sql: Client, scope: SummaryTreeScope, documentId: string, owner: string): Promise<"holding" | "taken-over" | "refused"> {
+export async function summaryTreeBuildStanding(
+  sql: Client, scope: SummaryTreeScope, documentId: string, owner: string,
+  execution?: SummaryTreeExecution,
+): Promise<"holding" | "taken-over" | "refused" | "stale"> {
   assertScope(scope);
-  const [row] = await sql<{ live: boolean; holding: boolean | null; corrected: boolean | null }[]>`
+  const [row] = await sql<{ live: boolean; holding: boolean | null; corrected: boolean | null; current: boolean }[]>`
     select (d.purged_at is null and d.superseded_at is null and d.archived_at is null) as live,
       (t.status = 'building' and t.build_owner = ${owner}) as holding,
-      (t.skip_reason = ${SUMMARY_TREE_CORRECTED_SKIP_REASON}) as corrected
+      (t.skip_reason = ${SUMMARY_TREE_CORRECTED_SKIP_REASON}) as corrected,
+      ${execution ? sql`r.id is not null and r.execution_generation is not distinct from ${execution.generation}
+        and r.status in ('queued', 'processing') and r.control_state is distinct from 'dead-letter'` : sql`true`} as current
     from documents d
     left join document_summary_trees t on t.document_id = d.id and t.org_id = d.org_id and t.project_id = d.project_id
+    ${execution ? sql`left join project_runs r on r.id = ${execution.runId} and r.org_id = d.org_id and r.project_id = d.project_id` : sql``}
     where d.id = ${documentId} and d.org_id = ${scope.orgId} and d.project_id = ${scope.projectId}
   `;
   if (!row || !row.live || row.corrected === true) return "refused";
+  if (!row.current) return "stale";
   return row.holding === true ? "holding" : "taken-over";
 }
 
@@ -398,7 +439,7 @@ export async function loadSummaryTreeNodes(sql: Client, scope: SummaryTreeScope,
  * tree state row of this tenant, and an existing row is replaced only if it is this document's and this
  * tenant's. Parent links are written once, by `linkSummaryTreeNodes`, when the tree is complete.
  */
-export async function upsertSummaryTreeNodes(sql: Client, args: { scope: SummaryTreeScope; documentId: string; runId: string; owner?: string; rows: readonly SummaryTreeNodeRecord[] }): Promise<void> {
+export async function upsertSummaryTreeNodes(sql: Client, args: { scope: SummaryTreeScope; documentId: string; runId: string; owner?: string; execution?: SummaryTreeExecution; rows: readonly SummaryTreeNodeRecord[] }): Promise<void> {
   assertScope(args.scope);
   if (args.rows.length === 0) return;
   return withSummaryTreeDocumentLock(sql, args.scope, args.documentId, args.owner, async (sql) => {
@@ -433,7 +474,7 @@ export async function upsertSummaryTreeNodes(sql: Client, args: { scope: Summary
     if (written.length !== args.rows.length) {
       throw new SummaryTreeStateRefused("Summary tree nodes were not written: the document has no tree being built in this project, or a node id belongs elsewhere");
     }
-  });
+  }, args.execution);
 }
 
 /** Sets every node's parent and ordinal from the finished tree, in one statement. */

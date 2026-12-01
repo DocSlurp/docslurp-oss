@@ -243,7 +243,7 @@ interface BuildOptions {
   deps?: Partial<SummaryTreeBuildDeps>;
   register?: boolean;
   /** Ownership and heartbeat settings of the build. */
-  input?: Pick<SummaryTreeBuildInput, "owner" | "takeOverLiveBuild" | "buildStaleMs" | "heartbeatMs">;
+  input?: Pick<SummaryTreeBuildInput, "owner" | "takeOverLiveBuild" | "buildStaleMs" | "heartbeatMs" | "executionGeneration">;
 }
 
 const runRootOf = (scope: Scope, runId: string) => `${userOf(scope)}/${runId}`;
@@ -538,6 +538,51 @@ describe("controls", () => {
     expect(h.model.requests.length).toBeGreaterThanOrEqual(9);
     expect(h.model.requests.length).toBeLessThanOrEqual(12);
     expect(await stateOf("d1")).toMatchObject({ status: "partial" });
+  });
+
+  it("leaves tree state alone when a sibling reports a replaced run between windows", async () => {
+    const h = harness();
+    await seedDocument("d1", W);
+    h.putArtifact("d1", W, book());
+    await expect(h.build("d1", W, { concurrency: 1, deps: {
+      noteProgress: (label) => {
+        if (label === "summary-tree:commit") h.env.stopReason = "run-replaced";
+      },
+    } })).rejects.toThrow("ownership");
+    expect(h.model.requests).toHaveLength(1);
+    expect(await stateOf("d1")).toMatchObject({ status: "building", error: null });
+  });
+
+  it("keeps an existing tree when a replaced execution reaches the short-document skip", async () => {
+    const h = harness();
+    const runId = await seedDocument("d1", W);
+    h.putArtifact("d1", W, book());
+    expect(await h.build("d1", W)).toMatchObject({ status: "ready" });
+    const saved = await stateOf("d1");
+    await sql`update project_runs set execution_generation = 'replacement' where id = ${runId}`;
+    await expect(h.build("d1", W, {
+      document: { normalizedFormat: "markdown", chunkCount: 1 },
+      input: { executionGeneration: "obsolete" },
+    })).rejects.toThrow("ownership");
+    expect(await stateOf("d1")).toEqual(saved);
+  });
+
+  it.each([false, true])("keeps the ready tree when generation changes before a build claim (wipe=%s)", async (wipe) => {
+    const h = harness();
+    const runId = await seedDocument("d1", W);
+    await sql`update project_runs set execution_generation = 'first' where id = ${runId}`;
+    h.putArtifact("d1", W, book());
+    expect(await h.build("d1", W)).toMatchObject({ status: "ready" });
+    const saved = await stateOf("d1");
+    await expect(h.build("d1", W, {
+      hashContext: wipe ? { ...HASH_CONTEXT, modelId: "synthetic/replacement" } : HASH_CONTEXT,
+      input: { executionGeneration: "first" },
+      deps: { spendRefusal: async () => {
+        await sql`update project_runs set execution_generation = 'replacement' where id = ${runId}`;
+        return null;
+      } },
+    })).rejects.toThrow("ownership");
+    expect(await stateOf("d1")).toEqual(saved);
   });
 
   it("asks the spend check again before every commit window: a balance that flips mid-build stops it there", async () => {

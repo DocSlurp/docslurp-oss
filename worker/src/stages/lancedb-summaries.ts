@@ -10,6 +10,7 @@ import {
 import type { Sql } from "postgres";
 
 import { deleteLanceDbDocumentRows, type DeleteVectorRows } from "../db/superseded-purge.js";
+import { assertSummaryTreeExecution, type SummaryTreeExecution } from "../summary-tree/state-store.js";
 import type { VectorBackendRecord } from "./embedding-runtime.js";
 import { connectLanceDb } from "./lancedb-connection.js";
 import type { VectorScope } from "./lancedb-location.js";
@@ -59,6 +60,7 @@ export type WriteSummaryRowsArgs = {
   rows: SummaryRow[];
   /** The builder writing (`document_summary_trees.build_owner`): the rows are refused once another build, a correction or a cleanup took the tree. */
   owner?: string;
+  execution?: SummaryTreeExecution;
   root?: string;
   signal?: AbortSignal;
   retry?: LanceWriteRetryOptions;
@@ -81,6 +83,8 @@ export type WriteSummaryRowsArgs = {
  * check takes): deleting the document, purging or archiving a replaced version (`for update ... skip locked`) and a
  * correction reindex (`for update`) each wait for the write to finish or run before its check. So whichever of them
  * commits, its own cleanup starts after every row this call wrote, and nothing lands behind a sweep that already ran.
+ * Ingest uses `for no key update` so a replacement cannot take the document's tree while staged vectors are written.
+ * The write uses the existing Lance attempt deadlines and retry budget.
  */
 export async function writeSummaryRows(args: WriteSummaryRowsArgs): Promise<VectorLocation> {
   const location = projectSummariesLocation(args.scope, args.space, args.root);
@@ -93,6 +97,15 @@ export async function writeSummaryRows(args: WriteSummaryRowsArgs): Promise<Vect
   }
   if (new Set(rows.map((row) => row.id)).size !== rows.length) throw new SummaryRowsRefused("Summary row ids must be unique");
   const guarded = async (client: Sql<Record<string, unknown>>): Promise<void> => {
+    if (args.execution) {
+      // Keep the current builder's rows staged while storage is in flight. A replacement can change the run
+      // generation immediately, but must wait for this document lock before taking over its tree.
+      const [document] = await client`select id from documents
+        where id = ${args.documentId} and org_id = ${args.scope.orgId} and project_id = ${args.scope.projectId}
+        for no key update`;
+      if (!document) throw new SummaryRowsRefused("The document is not a live document of this project");
+      await assertSummaryTreeExecution(client, args.scope, args.execution);
+    }
     const [owner] = await client<{ indexed: boolean; tracked: boolean }[]>`
       select
         exists (

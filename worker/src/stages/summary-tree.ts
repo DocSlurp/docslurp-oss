@@ -17,17 +17,19 @@ import {
 import type { Sql } from "postgres";
 
 import type { Config } from "../config.js";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 import { orgSpendRefusal } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { generateOpenRouterText } from "../lib/ai.js";
 import type { WorkerAiUsageInput } from "../lib/ai-usage.js";
 import { artifactReadFailureKind } from "../lib/artifact-read-error.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
-import { createConcurrencyLimiter, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
+import { createConcurrencyLimiter, createSerialQueue, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
 import { allowHostedCall, openRouterTextCall } from "../lib/privacy-guard.js";
 import { runWithProviderRateLimit } from "../lib/provider-rate-limit.js";
 import { toProviderRetryableError } from "../lib/provider-retry.js";
 import { textFallbackCost, textModelApiKey, textUsageLabels } from "../lib/text-model-route.js";
+import { workerUsageId } from "../lib/usage-id.js";
 import { noteWorkProgress } from "../lib/work-progress.js";
 import { isCostCapExceeded, runDocumentStage, runDocuments, runSpentCents } from "../pipeline/checkpoints.js";
 import { hasFailedDocumentStage } from "../pipeline/document-health.js";
@@ -90,8 +92,6 @@ export const SUMMARY_TREE_DEFAULT_CONCURRENCY = 4;
 export const SUMMARY_TREE_DEFAULT_STAGE_BUDGET_MS = 20 * 60_000;
 /** Documents built at once inside one stage activity. */
 const SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY = 4;
-/** The stage flushes its usage to the run at most this often; the run's stage checkpoint flushes the rest. */
-const USAGE_FLUSH_INTERVAL_MS = 2_000;
 /** A tree artifact object larger than this is not read (a pack holds a few kilobytes per node). */
 const ARTIFACT_MAX_BYTES = 64 * 1024 * 1024;
 /** Requests the fleet limiter retries inline on a throttled or unavailable provider before the group fails. */
@@ -193,6 +193,9 @@ export interface SummaryTreeDocumentRun {
   scope: { orgId: string; projectId: string };
   /** The run the summary rows are stamped with: the run that indexed the document's current chunks. */
   runId: string;
+  executionGeneration?: string | null;
+  /** A backfill is billed under its own job even though it uses the document's ingest run. */
+  backfillJobId?: string;
   /** `<run root>` of that run (`runArtifactRoot` / `documentArtifactRoot`); the text artifact goes under it. */
   runRoot: string;
   document: { id: string; normalizedFormat?: string | null; mimeType?: string | null; chunkCount?: number | null; piiBlocked?: boolean };
@@ -262,6 +265,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
   });
   const labels = model ? textUsageLabels(model) : { provider: "openrouter", model: "" };
   const usageMetadata = { orgId: scope.orgId, projectId: scope.projectId, runId: args.runId, documentId: document.id, operation: SUMMARY_TREE_TEXT_OPERATION };
+  const receiptScope = [scope.orgId, scope.projectId, args.runId, args.backfillJobId ?? null, document.id] as const;
 
   /** The last price a call of this build was admitted under (`spendRefusal` reads the price before every window). */
   let admittedCredits: number | null = null;
@@ -273,11 +277,17 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
   };
 
   const recordUsage = (usage: SummaryCallUsage, detail: SummaryTreeUsageDetail) => {
+    const { nodeHash, ...attemptMetadata } = detail;
+    // Each returned call has its own position within the node's build. Replaying that
+    // position in an ingest run retains the charge, even if the summary changes.
+    // A backfill job can rebuild the same range under new project settings.
+    const callKey = [args.backfillJobId ? nodeHash : detail.nodeId, detail.groupAttempt, detail.attempt] as const;
     // The billable unit of this call: one per summary model call that returned, kept or not, at the deployment's price
     // read now. A deployment that does not charge records none. A call whose price went missing while it was in flight
     // bills the price it was admitted under, and the next window's check stops the build (`unpriced`).
     const credits = unitCreditsNow();
     const charge: UsageEvent | undefined = credits !== null ? {
+      id: workerUsageId(...receiptScope, BILLABLE_UNIT_METRICS.summaryTree, ...callKey),
       provider: UNIT_CHARGE_PROVIDER,
       model: "price-card",
       metric: BILLABLE_UNIT_METRICS.summaryTree,
@@ -286,7 +296,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       costCents: credits,
       inputTokens: 0,
       outputTokens: 0,
-      metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, attempt: detail.attempt }),
+      metadata: unitChargeMetadata({ ...usageMetadata, feature: "summaryTree", nodeId: detail.nodeId, level: detail.level, groupAttempt: detail.groupAttempt, attempt: detail.attempt }),
     } : undefined;
     args.usage.record({
       ...labels,
@@ -302,7 +312,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
       }).costCents,
       inputTokens: usage.inputTokens,
       outputTokens: usage.outputTokens,
-      metadata: { ...usage.metadata, ...usageMetadata, nodeId: detail.nodeId, level: detail.level, attempt: detail.attempt, finishReason: detail.finishReason },
+      metadata: { ...usage.metadata, ...usageMetadata, ...attemptMetadata },
     }, charge);
   };
 
@@ -409,6 +419,7 @@ export async function runSummaryTreeForDocument(args: SummaryTreeDocumentRun): P
     scope,
     documentId: document.id,
     runId: args.runId,
+    executionGeneration: args.executionGeneration,
     document,
     runRoot: args.runRoot,
     space: { model: profile?.model ?? "", dimensions: profile?.dimensions ?? 0 },
@@ -495,32 +506,42 @@ export class SummaryTreeStage implements Stage {
       };
     };
     const gate = async (): Promise<string | null> => {
-      const [row] = await sql<{ enabled: boolean | null; control_state: string | null }[]>`
-        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state
+      const [row] = await sql<{ enabled: boolean | null; control_state: string | null; execution_generation: string | null; live: boolean }[]>`
+        select (p.pipeline -> 'summaryTree' -> 'enabled') = 'true'::jsonb as enabled, r.control_state, r.execution_generation,
+          r.status in ('queued', 'processing') and r.control_state is distinct from 'dead-letter' as live
         from projects p
-        left join project_runs r on r.id = ${state.run.id} and r.project_id = p.id
+        join project_runs r on r.id = ${state.run.id} and r.project_id = p.id and r.org_id = p.org_id
         where p.id = ${projectId} and p.org_id = ${orgId}
       `;
-      if (row?.enabled !== true) runStop ??= "project-setting-off";
+      if (!row?.live || row.execution_generation !== (state.executionGeneration ?? null)) {
+        runStop = "run-replaced";
+        throw new StaleExecutionError();
+      }
+      if (row.enabled !== true) runStop ??= "project-setting-off";
       else if (row.control_state === "cancel_requested" || row.control_state === "cancelled") runStop ??= "run-cancelled";
       else if (row.control_state === "pause_requested" || row.control_state === "paused") runStop ??= "run-paused";
       return runStop;
     };
-    let lastFlushAt = Date.now();
-    let flushing: Promise<void> | null = null;
-    const flush = async () => {
-      if (!state.store || Date.now() - lastFlushAt < USAGE_FLUSH_INTERVAL_MS || state.usageLedger.pendingCount === 0) return;
-      lastFlushAt = Date.now();
-      const previous = flushing;
-      const next = (async () => {
-        await previous?.catch(() => undefined);
-        await state.store!.updateProgress(state);
-      })();
-      flushing = next;
-      await next;
-    };
+    const queueFlush = createSerialQueue();
+    const flush = () => queueFlush(async () => {
+      const store = state.store;
+      if (!store) {
+        if (state.usageLedger.pendingBillableCents > 0) throw new Error("Cannot commit a summary charge without a checkpoint store");
+        return;
+      }
+      // Model output becomes reusable as soon as its artifact is written.
+      try {
+        await store.flushSummaryUsage(state);
+        // A sibling may already have committed this call's usage and detected replacement.
+        if (runStop === "run-replaced") throw new StaleExecutionError();
+      } catch (error) {
+        if (error instanceof StaleExecutionError) runStop = "run-replaced";
+        throw error;
+      }
+    });
 
     await runDocuments(documents, Math.min(state.docConcurrency, SUMMARY_TREE_MAX_DOCUMENT_CONCURRENCY), async (document) => {
+      if (runStop === "run-replaced") return;
       await runDocumentStage(
         state,
         document,
@@ -553,6 +574,7 @@ export class SummaryTreeStage implements Stage {
             pipeline,
             scope: { orgId, projectId },
             runId: state.run.id,
+            executionGeneration: state.executionGeneration ?? null,
             runRoot: runArtifactRoot(state.run, document.userId),
             document: {
               id: document.id,
@@ -574,6 +596,7 @@ export class SummaryTreeStage implements Stage {
             signal,
             overrides: this.overrides,
           });
+          if (runStop === "run-replaced") throw new StaleExecutionError();
           console.log(
             `[summary-tree] run=${state.run.id} document=${document.id} status=${result.status}` +
               `${result.skipReason ? ` skip=${result.skipReason}` : ""}${result.reason ? ` reason=${result.reason}` : ""}` +
@@ -587,7 +610,25 @@ export class SummaryTreeStage implements Stage {
           };
         },
         signal,
-      );
+      ).catch((error: unknown) => {
+        // Let sibling workers settle calls already in flight before returning a stale activity.
+        if (!(error instanceof StaleExecutionError)) throw error;
+        runStop = "run-replaced";
+      });
     });
+    if (runStop === "run-replaced") {
+      // All in-flight callers have returned. Retry unsettled receipts without applying stale progress.
+      if (state.usageLedger.snapshot().length > 0) {
+        try {
+          await flush();
+        } catch (error) {
+          if (!(error instanceof StaleExecutionError)) {
+            console.warn(`[summary-tree] run=${state.run.id} stale-usage-settlement-failed error=${error instanceof Error ? error.name : "error"}`);
+            throw new StaleExecutionError({ cause: error });
+          }
+        }
+      }
+      throw new StaleExecutionError();
+    }
   }
 }

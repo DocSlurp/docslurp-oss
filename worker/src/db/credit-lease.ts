@@ -89,6 +89,7 @@ export async function consumeRunCreditLease(
   client: Client,
   run: Pick<LeaseRun, "id" | "orgId">,
   credits: number,
+  renew = true,
 ): Promise<LeaseObservation | null> {
   if (!run.orgId) return null;
   const amount = Number.isFinite(credits) ? Math.max(0, credits) : 0;
@@ -97,7 +98,7 @@ export async function consumeRunCreditLease(
     update credit_leases
     set consumed = consumed + ${amount}::numeric,
         expires_at = case
-          when status = 'active' and expires_at > now()
+          when ${renew} and status = 'active' and expires_at > now()
             then greatest(expires_at, now() + ${ttlSeconds} * interval '1 second')
           else expires_at
         end,

@@ -10,6 +10,7 @@ import {
   PAGE_READ_METRICS,
   priceAiUsageEvent,
   richPagesForOutputTokens,
+  serviceProfileActive,
   unitChargeMetadata,
 } from "@docslurp/shared";
 
@@ -426,7 +427,7 @@ export class PipelineUsageEventLedger {
     );
     // What ran: the model as one llm:// URI with its settings, and the level that selected it (model-provenance.ts).
     const named = withModelProvenance(priced, { modelClass: this.modelClass });
-    const stamped = { ...named, id: event.id ?? randomUUID(), metadata: { ...usageTraceContext(), ...named.metadata } };
+    const stamped = { ...named, id: receiptId(named), metadata: { ...usageTraceContext(), ...named.metadata } };
     recordUsageReceipt(stamped);
     this.pending.push(stamped);
     if (credit > 0) this.settleCredit.set(stamped, credit * speedBoostMultiplier(this.speedBoost));
@@ -444,6 +445,15 @@ export class PipelineUsageEventLedger {
  */
 export function billableCents(event: UsageEvent): number {
   return isUnitChargeEvent(event) && event.metadata?.billable !== false ? Math.max(0, Number(event.costCents) || 0) : 0;
+}
+
+/** Provider telemetry can describe a distinct invocation even when a billed unit is the same. */
+export function receiptId(event: UsageEvent): string {
+  if (event.id?.trim()) return event.id;
+  if (billableCents(event) > 0 && serviceProfileActive(process.env)) {
+    throw new Error("Billable worker usage requires a stable receipt id");
+  }
+  return randomUUID();
 }
 
 function pageOf(metadata: Record<string, unknown> | null | undefined): { documentId: string; pageNumber: number } | null {

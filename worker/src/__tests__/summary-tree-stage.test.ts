@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { fork } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -13,6 +14,7 @@ import {
   installTestPricing,
   normalizePipelineFeatures,
   resetPricingProviderForTests,
+  resolveCreditLeaseConfig,
   UNIT_CHARGE_PROVIDER,
   pipelineStageOrder,
   pipelineTextOperationSchema,
@@ -24,11 +26,14 @@ import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
+import { Store } from "../db/store.js";
+import { setCreditLeaseConfig } from "../db/credit-lease.js";
 import { orgSpendRefusal, setSpendCheckConfig } from "../db/spend-check.js";
 import { resolveEmbeddingModel } from "../embeddings/resolver.js";
 import { artifactExportPath } from "../exports/build-document-export.js";
+import { workerUsageId } from "../lib/usage-id.js";
 import type { Document, ProjectRun } from "../models.js";
-import { runUsageEventStatements } from "../db/usage-event-store.js";
+import { persistScopedUsageEvents, runUsageEventStatements } from "../db/usage-event-store.js";
 import { runSpentCents } from "../pipeline/checkpoints.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import type { CommandRunner } from "../tools/runner.js";
@@ -65,14 +70,16 @@ const ON = { DOCSLURP_SUMMARY_TREE_BUILD: "on" };
 let db: PGlite;
 let server: PGLiteSocketServer;
 let sql: postgres.Sql<Record<string, unknown>>;
+let databaseUrl: string;
 let lanceRoot: string;
 let spoolRoot: string;
 
 beforeAll(async () => {
   db = await createMigratedDatabase();
-  const served = await serveOnRandomPort(db);
+  const served = await serveOnRandomPort(db, { maxConnections: 2 });
   server = served.server;
-  sql = postgres(`postgres://postgres@127.0.0.1:${served.port}/postgres`, { max: 1, prepare: false, onnotice: () => {} });
+  databaseUrl = `postgres://postgres@127.0.0.1:${served.port}/postgres`;
+  sql = postgres(databaseUrl, { max: 1, prepare: false, onnotice: () => {} });
   await sql`insert into "user"(id, name, email) values ('u1', 'A', 'a@example.com')`;
   await sql`insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'Org', 'org', 'u1')`;
 }, 60_000);
@@ -144,12 +151,13 @@ function embedArtifact(documentId: string, leaves: number): Buffer {
 }
 
 async function seed(storage: MemoryStorage, pipeline: PipelineFeatures, documents: Array<{ id: string; leaves: number; mimeType?: string; format?: string }>) {
-  await sql`insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline)
-    values (100, 'run-1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'summary-tree', '{}')`;
+  const [inserted] = await sql<{ execution_generation: string | null }[]>`insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline)
+    values (100, 'run-1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'summary-tree', '{}') returning execution_generation`;
   const run = {
     id: "run-1", orgId: "o1", userId: "u1", projectId: "w", kind: "bulk-upload", status: "processing", stage: SUMMARY_TREE_STAGE,
     totalDocuments: documents.length, processedDocuments: 0, pagesTotal: 1, pagesProcessed: 0, spentCents: 0,
-    pipeline, error: null, stats: {}, artifacts: {}, claimId: null, createdAt: new Date(), updatedAt: new Date(),
+    pipeline, executionGeneration: inserted!.execution_generation,
+    error: null, stats: {}, artifacts: {}, claimId: null, createdAt: new Date(), updatedAt: new Date(),
   } as ProjectRun;
   const rows: Document[] = [];
   for (const document of documents) {
@@ -164,6 +172,7 @@ async function seed(storage: MemoryStorage, pipeline: PipelineFeatures, document
     } as Document);
   }
   const state = new WorkflowState(run, rows);
+  state.executionGeneration = run.executionGeneration;
   for (const document of documents) {
     state.artifactLedger.recordDocument(document.id, "normalizedFormat", document.format ?? "markdown");
     state.setDocumentStage({
@@ -424,6 +433,10 @@ describe("billing: a deployment that charges for the tree", () => {
     for (const charge of charges) {
       expect(charge).toMatchObject({ provider: UNIT_CHARGE_PROVIDER, unit: "summary-call", amount: 1, costCents: UNIT });
       expect(charge.metadata).toMatchObject({ unitCharge: true, billable: true, feature: "summaryTree", orgId: "o1", projectId: "w", runId: "run-1", documentId: "long" });
+      expect(charge.id).toBe(workerUsageId(
+        "o1", "w", "run-1", null, "long", BILLABLE_UNIT_METRICS.summaryTree,
+        String(charge.metadata?.nodeId), 1, 1,
+      ));
     }
     // The run's spend (what its cost cap reads) is the billed units; the model's own cost bills nothing.
     expect(state.usageLedger.pendingBillableCents).toBeCloseTo(36 * UNIT, 9);
@@ -444,6 +457,227 @@ describe("billing: a deployment that charges for the tree", () => {
     expect(debit).toMatchObject({ orgs: ["o1"], runs: ["run-1"] });
     expect(debit!.credits).toBeCloseTo(36 * UNIT, 9);
   }, 60_000);
+
+  it("dedupes a committed charge after worker loss, including when the run rotates its generation", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const artifactFile = path.join(spoolRoot, "embedding.json");
+    await writeFile(artifactFile, await storage.getBytes("u1/run-1/embeddings/long.json"));
+    const runOnWorker = async (executionGeneration: string) => {
+      await sql`update project_runs set execution_generation = ${executionGeneration} where id = 'run-1'`;
+      return await new Promise<{ nodeId: string; inserted: number }>((resolve, reject) => {
+        const child = fork(new URL("fixtures/summary-tree-checkpoint-process.ts", import.meta.url),
+          [databaseUrl, artifactFile, String(UNIT)], {
+            execArgv: ["--import", "tsx"],
+            env: { PATH: process.env.PATH, NODE_ENV: "test", TMPDIR: spoolRoot },
+            stdio: ["ignore", "ignore", "pipe", "ipc"],
+          });
+        let receipt: { nodeId: string; inserted: number } | undefined;
+        let stderr = "";
+        const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+        child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+        child.once("error", reject);
+        child.once("message", (message) => {
+          receipt = message as typeof receipt;
+          child.kill("SIGKILL");
+        });
+        child.once("close", (code, signal) => {
+          clearTimeout(timer);
+          if (receipt && signal === "SIGKILL") resolve(receipt);
+          else reject(new Error(`Worker stopped before checkpoint (code=${code}, signal=${signal}): ${stderr}`));
+        });
+      });
+    };
+
+    const first = await runOnWorker("first");
+    expect(first).toEqual({ nodeId: expect.any(String), inserted: 2 });
+    // The reissued provider call incurs its own cost, but the customer charge is already present.
+    expect(await runOnWorker("first")).toEqual({ ...first, inserted: 1 });
+    expect(await runOnWorker("retry")).toEqual({ ...first, inserted: 1 });
+    expect(await sql`select count(*)::int as n from usage_events where metric = ${BILLABLE_UNIT_METRICS.summaryTree}`).toEqual([{ n: 1 }]);
+    expect(await sql`select count(*)::int as n from usage_events where metric = ${SUMMARY_TREE_USAGE_METRIC}`).toEqual([{ n: 3 }]);
+    expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: UNIT }]);
+  }, 60_000);
+
+  it("commits the debit before the stage publishes a reusable summary", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const put = storage.putBytes.bind(storage);
+    let checked = false;
+    vi.spyOn(storage, "putBytes").mockImplementation(async (key, bytes) => {
+      if (!checked && key.includes("/parts/")) {
+        const [debit] = await sql`select credits::float8 as credits from credit_debits_pending where run_id = 'run-1'`;
+        expect(debit?.credits).toBe(UNIT);
+        const [counter] = await sql`select spend_unchecked_credits::float8 as credits from project_runs where id = 'run-1'`;
+        expect(counter?.credits).toBe(UNIT);
+        checked = true;
+      }
+      await put(key, bytes);
+    });
+    // A time-based flush throttle must not pass this test, even on a slow machine.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      await stageOf(storage, { ...overrides(ON), concurrency: 1 }).run(state);
+      expect(checked).toBe(true);
+    } finally {
+      clock.mockRestore();
+      await store.close();
+    }
+  }, 60_000);
+
+  it.each([false, true])("settles sibling calls without publishing into the replacement generation (leases=%s)", async (leases) => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides, requests } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const base = overrides(ON);
+    const [org] = await sql`select credit_balance_cents from organizations where id = 'o1'`;
+    let leaseExpiry: string | undefined;
+    if (leases) {
+      setSpendCheckConfig({ enabled: true, pages: 0, credits: 0 });
+      setCreditLeaseConfig(resolveCreditLeaseConfig({ WORKER_CREDIT_LEASES: "on" }));
+      await sql`update organizations set credit_balance_cents = 1000 where id = 'o1'`;
+      const [lease] = await sql`insert into credit_leases (org_id, holder_id, granted, lease_size, expires_at)
+        values ('o1', 'run-1', 20, 20, now() + interval '2 minutes') returning expires_at::text as expires`;
+      leaseExpiry = String(lease?.expires);
+    }
+    let release!: () => void;
+    const bothCallsReturned = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await expect(stageOf(storage, {
+        ...base, concurrency: 2,
+        summarize: async (request) => {
+          const response = await base.summarize!(request);
+          if (requests.length === 2) {
+            await sql`update project_runs set execution_generation = 'replacement', stage = 'index' where id = 'run-1'`;
+            release();
+          }
+          await bothCallsReturned;
+          return response;
+        },
+      }).run(state)).rejects.toThrow("ownership");
+      expect(requests).toHaveLength(2);
+      expect([...storage.objects.keys()].some((key) => key.includes("/parts/"))).toBe(false);
+      expect(await sql`select execution_generation, stage from project_runs where id = 'run-1'`)
+        .toEqual([{ execution_generation: "replacement", stage: "index" }]);
+      expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`)
+        .toEqual([{ credits: 2 * UNIT }]);
+      if (leases) {
+        expect(await sql`select consumed::float8 as used, expires_at::text as expires from credit_leases where holder_id = 'run-1'`)
+          .toEqual([{ used: 2 * UNIT, expires: leaseExpiry }]);
+      }
+    } finally {
+      if (leases) {
+        setCreditLeaseConfig(null);
+        await sql`delete from credit_leases where holder_id = 'run-1'`;
+        await sql`update organizations set credit_balance_cents = ${Number(org?.credit_balance_cents)} where id = 'o1'`;
+      }
+      await store.close();
+    }
+  }, 60_000);
+
+  it.each([false, true])("settles a stale charge once after a connection loss (commit reached=%s)", async (committed) => {
+    charging();
+    const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    const client = (store as unknown as { sql: typeof sql }).sql;
+    const begin = client.begin.bind(client);
+    const connectionLost = Object.assign(new Error("summary checkpoint connection lost"), { code: "ECONNRESET" });
+    state.usageLedger.enqueue({
+      id: "late-summary-charge", provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      amount: 1, unit: "summary-call", costCents: UNIT, metadata: { billable: true, unitCharge: true },
+    });
+
+    try {
+      await sql`update project_runs set execution_generation = 'replacement', stage = 'index' where id = 'run-1'`;
+      vi.spyOn(client, "begin").mockImplementationOnce(async (...args: Parameters<typeof begin>) => {
+        if (committed) await begin(...args);
+        throw connectionLost;
+      });
+      await expect(store.flushSummaryUsage(state)).rejects.toThrow("ownership");
+      expect(state.usageLedger.snapshot()).toEqual([]);
+      expect(await sql`select id from usage_events`).toEqual([{ id: "late-summary-charge" }]);
+      expect(await sql`select sum(credits)::float8 as credits from credit_debits_pending where org_id = 'o1'`).toEqual([{ credits: UNIT }]);
+      expect(await sql`select execution_generation, stage from project_runs where id = 'run-1'`)
+        .toEqual([{ execution_generation: "replacement", stage: "index" }]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("refuses an unidentified billable receipt before buffering or writing it in service deployments", async () => {
+    charging();
+    vi.stubEnv("DOCSLURP_SERVICE_PROFILE", "service");
+    try {
+      const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);
+      const charge = {
+        provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+        amount: 1, unit: "summary-call", costCents: UNIT, metadata: { billable: true, unitCharge: true },
+      };
+      expect(() => state.usageLedger.enqueue(charge)).toThrow("requires a stable receipt id");
+      expect(() => runUsageEventStatements({ client: sql, state, usageEvents: [charge] })).toThrow("requires a stable receipt id");
+      await expect(persistScopedUsageEvents({
+        client: sql, userId: "u1", scope: { orgId: "o1", projectId: "w" }, usageEvents: [charge],
+      })).rejects.toThrow("requires a stable receipt id");
+      expect(await sql`select count(*)::int as n from usage_events`).toEqual([{ n: 0 }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("does not publish vector rows after the run is replaced during embedding", async () => {
+    charging();
+    const storage = new MemoryStorage();
+    const { overrides } = fakes();
+    const { state } = await seed(storage, enabledPipeline(), [{ id: "long", leaves: 300 }]);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.bindStore(store);
+    const base = overrides(ON);
+    const writeRows = vi.fn(async () => {});
+    try {
+      await expect(stageOf(storage, {
+        ...base, concurrency: 1, writeRows,
+        embed: async (texts) => {
+          const vectors = await base.embed!(texts);
+          await sql`update project_runs set execution_generation = 'replacement' where id = 'run-1'`;
+          return vectors;
+        },
+      }).run(state)).rejects.toThrow("ownership");
+      expect(writeRows).not.toHaveBeenCalled();
+      expect(await sql`select count(*)::int as n from usage_events where metric = ${SUMMARY_TREE_EMBEDDING_USAGE_METRIC}`)
+        .toEqual([{ n: 1 }]);
+    } finally {
+      await store.close();
+    }
+  }, 60_000);
+
+  it("refuses summary usage when the run and ledger scopes disagree", async () => {
+    charging();
+    const { state } = await seed(new MemoryStorage(), enabledPipeline(), []);
+    const store = new Store(databaseUrl, 60_000, { poolMax: 1 });
+    state.usageLedger.enqueue({
+      id: "test-scope-charge", provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.summaryTree,
+      amount: 1, unit: "summary-call", costCents: UNIT, metadata: { billable: true, unitCharge: true },
+    });
+    try {
+      const run = state.run;
+      for (const scope of [{ orgId: "other-org" }, { projectId: "other-project" }]) {
+        state.run = { ...run, ...scope };
+        await expect(store.flushSummaryUsage(state)).rejects.toThrow("ownership");
+      }
+      expect(await sql`select id from usage_events`).toEqual([]);
+      expect(await sql`select id from credit_debits_pending`).toEqual([]);
+    } finally {
+      await store.close();
+    }
+  });
 
   it("never bills past the run's cost cap by more than one unit, with four calls in flight", async () => {
     charging();

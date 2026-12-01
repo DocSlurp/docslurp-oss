@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { SUMMARY_TREE_BUILD_HEARTBEAT_MS, SUMMARY_TREE_BUILD_STALE_MS, SUMMARY_TREE_CORRECTED_SKIP_REASON, summaryTreeNodeCap, type SummaryRow, type SummaryTreeSkipReason } from "@docslurp/shared";
 import type { Sql } from "postgres";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 
 import {
   appendSummaryTreeRecords,
@@ -35,10 +36,12 @@ import {
   SummaryTreeBuildInProgress,
   touchSummaryTreeBuild,
   watchSummaryTreeArtifact,
+  assertSummaryTreeExecution,
   withSummaryTreeDocumentLock,
   upsertSummaryTreeNodes,
   writeSummaryTreeState as writeSummaryTreeStateRow,
   type SummaryTreeStateWrite,
+  type SummaryTreeExecution,
   type StoredSummaryTreeNode,
   type SummaryTreeNodeRecord,
   type SummaryTreeScope,
@@ -160,7 +163,9 @@ export type SummaryTreeEmbedder = (texts: string[], signal?: AbortSignal) => Pro
 
 export interface SummaryTreeUsageDetail {
   nodeId: string;
+  nodeHash: string;
   level: number;
+  groupAttempt: number;
   attempt: number;
   finishReason: string;
 }
@@ -170,6 +175,7 @@ export type SummaryTreeRowWriter = (args: {
   documentId: string; runId: string; rows: SummaryRow[];
   /** The builder writing; the writer refuses once this builder no longer holds the document's tree. */
   owner?: string;
+  execution?: SummaryTreeExecution;
   root?: string; signal?: AbortSignal;
 }) => Promise<unknown>;
 
@@ -225,6 +231,8 @@ export interface SummaryTreeBuildInput {
   scope: SummaryTreeScope;
   documentId: string;
   runId: string;
+  /** Ingest activity fence. Backfill jobs own their builds independently. */
+  executionGeneration?: string | null;
   document: {
     normalizedFormat?: string | null;
     mimeType?: string | null;
@@ -417,8 +425,15 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
   let holding = false;
   /** Whether this build ever held the row, i.e. may have written text parts or summary rows. */
   let everHeld = false;
+  const execution = input.executionGeneration === undefined ? undefined : { runId, generation: input.executionGeneration };
+  const stopReason = (): string | null => {
+    const reason = deps.stopReason?.() ?? null;
+    if (reason === "run-replaced") throw new StaleExecutionError();
+    return reason;
+  };
   const writeSummaryTreeState = async (_sql: Client, write: SummaryTreeStateWrite): Promise<void> => {
-    await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner,
+    stopReason();
+    await writeSummaryTreeStateRow(_sql, { ...write, buildOwner: owner, execution,
       refuseLiveOwner: !holding && input.takeOverLiveBuild === false, buildStaleMs: input.buildStaleMs,
       ...(holding ? { expectOwner: owner } : {}) });
     holding = write.status === "building";
@@ -464,6 +479,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (!prior) return;
     await writeSummaryTreeState(deps.sql, { scope, documentId, runId: prior.runId ?? runId, status: "building", configHash: prior.configHash, space: priorSpace });
     await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      stopReason();
+      if (execution) await assertSummaryTreeExecution(tx, scope, execution);
       if (priorSpace) await deps.deleteDocumentRows({ sql: tx, scope, space: priorSpace, documentIds: [documentId], root: deps.lanceRoot });
       await deleteSummaryTreeNodes(tx, scope, documentId, "all");
     });
@@ -560,7 +577,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     heartbeat.unref?.();
 
     const registry: Map<string, StoredSummaryTreeNode> = sameBuild ? await loadSummaryTreeNodes(deps.sql, scope, documentId) : new Map();
-    await watchSummaryTreeArtifact(deps.sql, { scope, documentId, artifactRoot });
+    await watchSummaryTreeArtifact(deps.sql, { scope, documentId, artifactRoot, owner, execution });
     const own = await readSummaryTreeArtifact(deps.artifacts, artifactRoot);
     const ownSource: SummaryReuseSource = {
       entries: own.entries,
@@ -626,10 +643,13 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         return !(stored && stored.status === "ready" && stored.nodeHash === hashes[nodeIndex] && stored.runId === runId);
       });
       if (pending.length === 0) return;
+      stopReason();
       await embedSummaries(pending, true);
+      await deps.flushUsage?.();
+      await assertMayWrite();
       // The registry row exists before the summary row does, so a row in the table always has a registry row that
       // names it: a later rebuild finds and removes it even if this build dies between the two writes.
-      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "pending")) });
+      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "pending")) });
       const rows: SummaryRow[] = pending.map((nodeIndex) => {
         const node = builder.nodes[nodeIndex]!;
         return {
@@ -641,10 +661,10 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           vector: Array.from(vectors.get(nodeIndex)!),
         };
       });
-      await deps.writeRows({ sql: deps.sql, scope, space, documentId, runId, rows, owner, root: deps.lanceRoot, signal });
+      await deps.writeRows({ sql: deps.sql, scope, space, documentId, runId, rows, owner, execution, root: deps.lanceRoot, signal });
       // The writer checks under a lock; this covers a writer that holds none and a document that left right after.
       await assertMayWrite();
-      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "ready")) });
+      await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: pending.map((nodeIndex) => nodeRecord(nodeIndex, "ready")) });
       for (const nodeIndex of pending) registry.set(nodeIds[nodeIndex]!, { id: nodeIds[nodeIndex]!, nodeHash: hashes[nodeIndex]!, status: "ready", runId });
       stats.rowsWritten += rows.length;
     };
@@ -655,7 +675,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
      * another one took the tree over.
      */
     const assertMayWrite = async (): Promise<void> => {
-      const standing = await summaryTreeBuildStanding(deps.sql, scope, documentId, owner);
+      const standing = await summaryTreeBuildStanding(deps.sql, scope, documentId, owner, execution);
+      if (standing === "stale" || deps.stopReason?.() === "run-replaced") throw new StaleExecutionError();
       if (standing === "holding") return;
       if (standing === "taken-over") {
         takenOver = true;
@@ -668,7 +689,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       signal?.throwIfAborted();
       if (takenOver) throw new SummaryTreeStopped("build-taken-over");
       if (!deps.buildActive()) throw new SummaryTreeStopped("build-switch-off");
-      const reason = deps.stopReason?.() ?? null;
+      const reason = stopReason();
       if (reason) throw new SummaryTreeStopped(reason);
     };
 
@@ -713,10 +734,13 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
               // A reusable object is never published before its usage debit is durable.
               // Failure is fatal to the build, not a reason to buy the same model call again.
               try {
-                deps.recordUsage(response.usage, { nodeId: nodeIds[nodeIndex]!, level: node.level, attempt, finishReason: response.finishReason });
+                deps.recordUsage(response.usage, { nodeId: nodeIds[nodeIndex]!, nodeHash: item.hash, level: node.level, groupAttempt, attempt, finishReason: response.finishReason });
                 await deps.flushUsage?.();
               }
-              catch (error) { throw new SummaryTreeUsagePersistenceError(error); }
+              catch (error) {
+                if (error instanceof StaleExecutionError) throw error;
+                throw new SummaryTreeUsagePersistenceError(error);
+              }
               outcome = "returned";
               stats.inputTokens += response.usage.inputTokens;
               stats.outputTokens += response.usage.outputTokens;
@@ -749,7 +773,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           return;
         }
         if (result.status === "error") {
-          if (result.error instanceof SummaryTreeStopped || result.error instanceof SummaryTreeUsagePersistenceError) throw result.error;
+          if (result.error instanceof SummaryTreeStopped || result.error instanceof SummaryTreeUsagePersistenceError
+            || result.error instanceof StaleExecutionError) throw result.error;
           if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : result.error;
           item.failure = isSummaryContentRefusal(result.error) ? "content-refusal" : "model-error";
         } else {
@@ -793,7 +818,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         }
         // Every window, with model calls or without: the switch, the caller's cap or budget, then whether the build
         // may still spend. The first window of the build was just asked (before the `building` row was written).
-        const stop = !deps.buildActive() ? "build-switch-off" : deps.stopReason?.() ?? null;
+        const requestedStop = stopReason();
+        const stop = !deps.buildActive() ? "build-switch-off" : requestedStop;
         if (stop) {
           stopped = stop;
           return;
@@ -820,6 +846,9 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           for (const record of records) own.entries.set(record.hash, { title: record.title, text: record.text });
         }
         const settled = await Promise.allSettled(window.filter((item) => item.origin === "model").map((item) => generate(item)));
+        const stale = settled.find((outcome): outcome is PromiseRejectedResult =>
+          outcome.status === "rejected" && outcome.reason instanceof StaleExecutionError);
+        if (stale) throw stale.reason;
         // A part of this window may have landed behind a delete whose sweep had already run: asked again once the
         // window's parts are written, before anything is committed. A refusal here ends in the removal of everything
         // the build wrote (the catch below).
@@ -861,7 +890,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
           return;
         }
         if (failedNodes.length > 0) {
-          await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, rows: failedNodes.map((nodeIndex) => nodeRecord(nodeIndex, "failed")) });
+          await assertMayWrite();
+          await upsertSummaryTreeNodes(deps.sql, { scope, documentId, runId, owner, execution, rows: failedNodes.map((nodeIndex) => nodeRecord(nodeIndex, "failed")) });
         }
         await deps.flushUsage?.();
         await beat();
@@ -914,11 +944,13 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     stats.levels = builder.nodes.reduce((top, node) => Math.max(top, node.level), 0);
 
     const writePartial = async (reason: string): Promise<SummaryTreeBuildResult> => {
+      stopReason();
       // Another build holds the row now: its state is not this build's to write.
       if (takenOver) {
         await deps.flushUsage?.();
         return finish("partial", { reason: "stopped:build-taken-over", artifactUri });
       }
+      if (input.executionGeneration !== undefined) await assertMayWrite();
       await writeSummaryTreeState(deps.sql, {
         scope, documentId, runId, status: "partial", configHash: contextKey, space, error: reason,
         leafCount: index.leaves.length, nodeCount: [...registry.values()].filter((node) => node.status === "ready").length, levelCount: stats.levels,
@@ -934,8 +966,8 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       return await writePartial(`coverage:${[...new Set(violations.map((violation) => violation.kind))].sort().join(",") || "missing-root"}`);
     }
 
-    // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
-    const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+    const preparePublication = async (tx: Client): Promise<void> => {
+      // Rows of nodes this build did not produce (an earlier build of the same settings over other leaves).
       const keep = nodeIds.slice(0, tree.nodes.length);
       const stale = await staleSummaryTreeNodeIds(tx, scope, documentId, keep);
       if (stale.length > 0) {
@@ -943,24 +975,36 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         await deleteSummaryTreeNodes(tx, scope, documentId, stale);
         stats.staleRowsDeleted = stale.length;
       }
+      await compactSummaryTreeArtifact(deps.artifacts, artifactRoot, tree.nodes.map((_, nodeIndex) => ({ hash: hashes[nodeIndex]!, ...summaries.get(nodeIndex)! })));
+    };
+
+    // The document lock guards staged storage while a run retry can proceed. Only publishing ready for search
+    // needs the short Postgres transaction that also locks the run's generation.
+    if (execution) await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      stopReason();
+      await assertSummaryTreeExecution(tx, scope, execution);
+      await preparePublication(tx);
+    });
+    const finalProblems = await withSummaryTreeDocumentLock(deps.sql, scope, documentId, owner, async (tx) => {
+      stopReason();
+      if (!execution) await preparePublication(tx);
       await linkSummaryTreeNodes(tx, {
         scope, documentId,
         links: tree.nodes.map((node, nodeIndex) => ({ id: nodeIds[nodeIndex]!, parentId: node.parent === null ? null : nodeIds[node.parent]!, ordinal: nodeIndex })),
-    });
-    await compactSummaryTreeArtifact(deps.artifacts, artifactRoot, tree.nodes.map((_, nodeIndex) => ({ hash: hashes[nodeIndex]!, ...summaries.get(nodeIndex)! })));
+      });
 
-    // The invariant is read back from Postgres, after the last write, and decides whether the tree is served.
-    const coverage = await readSummaryTreeCoverage(tx, { scope, documentId, leafChunkIndexes: tree.leafChunkIndexes });
-    const problems = summaryTreeCoverageProblems(coverage, { nodes: tree.nodes.length, rootId: nodeIds[tree.root!]! });
-    if (problems.length > 0) return problems;
+      // The invariant is read back from Postgres, after the last write, and decides whether the tree is served.
+      const coverage = await readSummaryTreeCoverage(tx, { scope, documentId, leafChunkIndexes: tree.leafChunkIndexes });
+      const problems = summaryTreeCoverageProblems(coverage, { nodes: tree.nodes.length, rootId: nodeIds[tree.root!]! });
+      if (problems.length > 0) return problems;
 
-    await publishSummaryTreeRoot(tx, { scope, documentId, runId, owner, summary: summaries.get(tree.root!)! });
-    await writeSummaryTreeState(tx, {
-      scope, documentId, runId, status: "ready", configHash: contextKey, space,
-      leafCount: index.leaves.length, nodeCount: tree.nodes.length, levelCount: stats.levels, rootNodeId: nodeIds[tree.root!]!,
-    });
-    return [];
-    });
+      await publishSummaryTreeRoot(tx, { scope, documentId, runId, owner, summary: summaries.get(tree.root!)! });
+      await writeSummaryTreeState(tx, {
+        scope, documentId, runId, status: "ready", configHash: contextKey, space,
+        leafCount: index.leaves.length, nodeCount: tree.nodes.length, levelCount: stats.levels, rootNodeId: nodeIds[tree.root!]!,
+      });
+      return [];
+    }, execution);
     if (finalProblems.length > 0) return await writePartial(`coverage:${finalProblems.join(",")}`);
     await deps.flushUsage?.();
     if (stats.rowsWritten > 0 || stats.staleRowsDeleted > 0) deps.tableChanged?.({ scope, space, root: deps.lanceRoot });
@@ -997,6 +1041,14 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       };
     }
   } catch (error) {
+    if (error instanceof StaleExecutionError || deps.stopReason?.() === "run-replaced") {
+      await deps.flushUsage?.().catch((flushError: unknown) => {
+        if (!(flushError instanceof StaleExecutionError)) {
+          console.warn(`[summary-tree] document=${documentId} stale-usage-settlement-failed error=${flushError instanceof Error ? flushError.name : "error"}`);
+        }
+      });
+      throw error instanceof StaleExecutionError ? error : new StaleExecutionError();
+    }
     // The document left the project (deleted, superseded, archived) or another build took the row while this one
     // ran: what was paid for is recorded, nothing more is written, and the caller is told instead of failed.
     // `SummaryRowsRefused` is the row writer's refusal (stages/lancedb-summaries.ts), matched by name: this module

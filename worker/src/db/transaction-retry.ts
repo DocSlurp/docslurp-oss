@@ -26,6 +26,8 @@ export interface TransactionRetryOptions {
   attempts?: number;
   /** Base backoff; each retry waits base * 2^n plus up to the same in jitter (default 20 ms). */
   baseDelayMs?: number;
+  /** Opt an idempotent caller into retrying additional transient errors. */
+  retryIf?: (error: unknown) => boolean;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   log?: (message: string) => void;
@@ -47,11 +49,12 @@ export async function retryTransaction<T>(
     try {
       return await run(attempt);
     } catch (error) {
-      if (attempt >= attempts || !isRetryableTransactionError(error)) throw error;
+      const code = (error as { code?: string } | null)?.code;
+      if (attempt >= attempts || (!isRetryableTransactionError(error) && !options.retryIf?.(error))) throw error;
       const backoff = baseDelayMs * 2 ** (attempt - 1);
       const delay = Math.round(backoff + random() * backoff);
       log(
-        `[db-retry] ${label} attempt=${attempt}/${attempts} code=${(error as { code: string }).code} ` +
+        `[db-retry] ${label} attempt=${attempt}/${attempts} code=${code} ` +
           `retryInMs=${delay}`,
       );
       await sleep(delay);
