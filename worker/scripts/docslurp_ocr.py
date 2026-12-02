@@ -65,6 +65,7 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 PDF_PAGE_TIMEOUT_S = 120
 # RapidOCR's default: recognitions below this score are dropped from the text.
 TEXT_SCORE = 0.5
+OCR_ORIENTATION_MODEL_SHA256 = 'bc9412fe8faad59239b0999c2ae8e0a11fb909bb52124597205bd84e0ade2ad1'
 # Below this share of letters and digits (of the non-space characters read), a recogniser's read looks like the
 # wrong script and the next recogniser in the plan is tried, whatever its confidence.
 MIN_LETTER_SHARE = 0.5
@@ -827,6 +828,7 @@ def parse_args(argv):
     # --rendition-max-bytes.
     parser.add_argument('--rendition-max-edge', type=_bounded(int, 0, 2048), default=0)
     parser.add_argument('--rendition-max-bytes', type=_bounded(int, 1024, 16 * 1024 * 1024), default=4 * 1024 * 1024)
+    parser.add_argument('--normalize-orientation', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     return parser.parse_args(argv)
 
@@ -867,6 +869,8 @@ def self_test(args):
     det, recs = verify_job_models(args, manifest, families)
     rt = import_ocr_runtime(args.threads)
     check_engine_version(rt, manifest)
+    if args.normalize_orientation:
+        load_orientation_normalizer()
     print(json.dumps({
         'ok': True,
         'protocol': PROTOCOL,
@@ -875,6 +879,25 @@ def self_test(args):
         'recognisers': families,
         'rtl': rtl_available(),
     }))
+
+
+def load_orientation_normalizer():
+    import importlib.util
+
+    # Isolated Python excludes the script directory. Load the packaged module
+    # by its fixed sibling path, which the parser user cannot write.
+    path = os.path.join(os.path.dirname(__file__), 'image_orientation.py')
+    spec = importlib.util.spec_from_file_location('image_orientation', path)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+        # Page direction alone cannot safely distinguish upside-down pages from
+        # some upright right-to-left forms. Only correct sideways pages in OCR.
+        normalizer, _ = module.load_document_orientation(
+            expected_digest=OCR_ORIENTATION_MODEL_SHA256, sideways_only=True)
+    except (OSError, ValueError):
+        raise ModelRefused('orientation-model-invalid') from None
+    return normalizer
 
 
 def run(args):
@@ -911,6 +934,7 @@ def run(args):
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)
     escalate = set(args.escalate_recognisers)
+    normalizer = load_orientation_normalizer() if args.normalize_orientation else None
 
     state = {'truncated': False}
     frames = []
@@ -936,6 +960,8 @@ def run(args):
                     # bomb of empty pages cheap.
                     recogniser, attempts, lines, text, mean, text_truncated = None, [], [], '', None, False
                 else:
+                    if normalizer is not None:
+                        rgb, _, _, _, _ = normalizer(rgb)
                     recogniser, attempts, lines, text, mean, text_truncated = ocr_frame(rt, engines, rgb, families, args)
                 frame = {
                     'frame': frame_no,

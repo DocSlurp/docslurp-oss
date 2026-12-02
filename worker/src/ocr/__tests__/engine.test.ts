@@ -70,6 +70,19 @@ describe("readWithOcr", () => {
     expect(await leftovers()).toEqual([]);
   });
 
+  it("requests the orientation model only for opted-in scan-only PDF jobs", async () => {
+    const { runner, jobs } = fakeOcrRunner(() => [{ frame: 1, text: "Page text" }]);
+    const pdf = { source, kind: "pdf" as const, pages: [1], escalation: false };
+    const enabled = { ...env, DOCSLURP_OCR_NORMALIZE_ORIENTATION: "on" };
+
+    await (await readWithOcr(runner, { ...pdf, pdfShape: "scanned", env })).dispose();
+    await (await readWithOcr(runner, { ...pdf, pdfShape: "scanned", env: enabled })).dispose();
+    await (await readWithOcr(runner, { ...pdf, pdfShape: "mixed", env: enabled })).dispose();
+    await (await readWithOcr(runner, { source, kind: "image", escalation: false, env: enabled })).dispose();
+
+    expect(jobs.map((job) => job.normalizeOrientation)).toEqual([undefined, true, undefined, undefined]);
+  });
+
   it("reads every frame up to the frame cap when no pages are named", async () => {
     const { runner, jobs } = fakeOcrRunner(() => [{ frame: 1, text: "a" }, { frame: 2, text: "b" }, { frame: 3, text: "c" }]);
     const outcome = await readWithOcr(runner, { source, kind: "image", escalation: false, env });

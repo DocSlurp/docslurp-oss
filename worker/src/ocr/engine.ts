@@ -16,6 +16,7 @@ import { parseRawRendition } from "../lib/page-rendition.js";
 import type { CommandPlan, CommandRunner } from "../tools/runner.js";
 import { ESCALATE_RECOGNISERS, planOcrLanguages, type OcrLanguagePlan } from "./languages.js";
 import { classifyOcrRunError, OcrDeterministicFailure, OcrRefusedError, resolveOcrMode, type OcrMode } from "./mode.js";
+import { ocrOrientationPolicy } from "./orientation-policy.js";
 import { pinnedOcrModelEntries, type PinnedOcrModel } from "./models.js";
 
 /** Bound on the result JSON read back from the boundary. */
@@ -331,6 +332,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
       maxFrames,
       maxLongEdge: ocrMaxLongEdge(env),
       escalation: frameImagePolicy(input, language),
+      ...(mode === "vm" && input.kind === "pdf" && ocrOrientationPolicy(input.pdfShape, env) ? { normalizeOrientation: true } : {}),
       // Renditions only where the boundary makes them (local CLI, or a VM provider whose guest declares them).
       ...(input.rendition && input.kind === "image" && (mode === "local" || provider?.renditions === true) ? { rendition: { ...input.rendition } } : {}),
     };
