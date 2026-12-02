@@ -729,8 +729,8 @@ export class VisionExtractStage implements Stage {
               };
             }
 
-            // Model HTML tables are read in the parser VM, all of this document's pages in one job, and rebuilt on the host
-            // from the typed result (vision-tables-vm.ts); nothing reads the model's own table markup after this.
+            // The parser VM validates standalone crop tables individually and ordinary tables in batches. The host
+            // rebuilds their markup from the typed results.
             outputs = await this.rebuildModelTables(state, document, outputs, signal);
             if (routedResult) routedResult = { ...routedResult, outputs };
 
@@ -965,21 +965,36 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput[]> {
     const ordinary = outputs.map((page) => page.text);
     const regionTables = new Map<number, string>();
+    const regionStats = { attempted: 0, rebuilt: 0, inert: 0, errors: 0, latencyMs: 0 };
     for (const [index, page] of outputs.entries()) {
       if (!page.mixedRasterRegion || !isStandaloneVisionTable(page.text)) continue;
       // Only markup rendered from validated region rows skips the legacy table pass, which drops fully spanned rows.
       // Unsupported or unavailable tables stay visible as inert text. Ordinary output uses the normal batched sanitizer.
       let markup: string | undefined;
+      regionStats.attempted += 1;
+      const started = performance.now();
       try {
         markup = (await readVisionRegionTable(page.text, this.runner, signal))?.markup;
       } catch (error) {
         rethrowIfTeardown(error);
         if (!isDocumentLevelFailure(error, signal)) throw error;
+        regionStats.errors += 1;
         console.warn(`[vision-tables] region table unavailable document=${document.id} page=${page.pageNumber} error=${toError(error).name}`);
+      } finally {
+        regionStats.latencyMs += performance.now() - started;
       }
+      if (markup === undefined) regionStats.inert += 1;
+      else regionStats.rebuilt += 1;
       const text = markup ?? escapeMarkdownText(page.text.replace(/\f/g, "\n"));
       regionTables.set(index, text);
       ordinary[index] = "";
+    }
+    if (regionStats.attempted > 0) {
+      state.pendingPerformance.push({
+        documentId: document.id, scope: "document", stageName: this.name, metric: "vision-region-table-rebuild-latency",
+        value: regionStats.latencyMs, unit: "ms", tags: ["document", "vision", "tables"],
+        metadata: regionStats,
+      });
     }
     const { texts, stats } = await sanitizeVisionPageTables(ordinary, this.runner, { signal, documentId: document.id });
     if (stats.pages > 0) {
