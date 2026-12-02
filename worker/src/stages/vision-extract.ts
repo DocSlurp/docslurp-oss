@@ -117,7 +117,7 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -643,7 +643,7 @@ export class VisionExtractStage implements Stage {
               };
             }
 
-            let outputs: any[] = [];
+            let outputs: VisionPageOutput[] = [];
             let routedResult: RoutedVisionResult | null = null;
             const skips = new Map<number, VisionPageSkip>();
 
@@ -927,11 +927,16 @@ export class VisionExtractStage implements Stage {
           skip("unverified-render");
           continue;
         }
+        const pageSize = await this.rasters.pageSizeForCrop(document, state.run.id, pageNumber, signal);
+        if (!pageSize) {
+          skip("unverified-render");
+          continue;
+        }
         const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
         const crop = `${image}.region.png`;
         try {
           const facts = await readPngFileFacts(image);
-          const pixels = facts?.widthPx && facts.heightPx ? mixedRasterPixelCrop(region, facts.widthPx, facts.heightPx) : null;
+          const pixels = facts?.widthPx && facts.heightPx ? mixedRasterPixelCrop(region, pageSize, facts.widthPx, facts.heightPx) : null;
           if (!pixels) {
             skip("unverified-render");
             continue;
@@ -955,21 +960,43 @@ export class VisionExtractStage implements Stage {
     return outputs;
   }
 
-  private async rebuildModelTables<T extends { text?: string | null }>(
-    state: WorkflowState, document: import("../models.js").Document, outputs: T[], signal?: AbortSignal,
-  ): Promise<T[]> {
-    const { texts, stats } = await sanitizeVisionPageTables(outputs.map((page) => page.text ?? ""), this.runner, { signal, documentId: document.id });
-    if (stats.pages === 0) return outputs;
-    console.log(
-      `[vision-tables] document=${document.id} pages=${stats.pages} tables=${stats.tables} spansDropped=${stats.spansDropped} ` +
-        `gfm=${stats.gfm} textFallback=${stats.textFallback} escapedPages=${stats.escapedPages} rawRegions=${stats.rawRegions}${stats.rawRegions ? ` rawReasons=${JSON.stringify(stats.rawReasons)}` : ""} vmCalls=${stats.vmCalls} vmMs=${stats.vmMs}`,
-    );
-    state.pendingPerformance.push({
-      documentId: document.id, scope: "document", stageName: this.name, metric: "vision-table-rebuild-latency",
-      value: stats.vmMs, unit: "ms", tags: ["document", "vision", "tables"],
-      metadata: { ...stats },
+  private async rebuildModelTables(
+    state: WorkflowState, document: import("../models.js").Document, outputs: VisionPageOutput[], signal?: AbortSignal,
+  ): Promise<VisionPageOutput[]> {
+    const ordinary = outputs.map((page) => page.text);
+    const regionTables = new Map<number, string>();
+    for (const [index, page] of outputs.entries()) {
+      if (!page.mixedRasterRegion || !isStandaloneVisionTable(page.text)) continue;
+      // Only markup rendered from validated region rows skips the legacy table pass, which drops fully spanned rows.
+      // Unsupported or unavailable tables stay visible as inert text. Ordinary output uses the normal batched sanitizer.
+      let markup: string | undefined;
+      try {
+        markup = (await readVisionRegionTable(page.text, this.runner, signal))?.markup;
+      } catch (error) {
+        rethrowIfTeardown(error);
+        if (!isDocumentLevelFailure(error, signal)) throw error;
+        console.warn(`[vision-tables] region table unavailable document=${document.id} page=${page.pageNumber} error=${toError(error).name}`);
+      }
+      const text = markup ?? escapeMarkdownText(page.text.replace(/\f/g, "\n"));
+      regionTables.set(index, text);
+      ordinary[index] = "";
+    }
+    const { texts, stats } = await sanitizeVisionPageTables(ordinary, this.runner, { signal, documentId: document.id });
+    if (stats.pages > 0) {
+      console.log(
+        `[vision-tables] document=${document.id} pages=${stats.pages} tables=${stats.tables} spansDropped=${stats.spansDropped} ` +
+          `gfm=${stats.gfm} textFallback=${stats.textFallback} escapedPages=${stats.escapedPages} rawRegions=${stats.rawRegions}${stats.rawRegions ? ` rawReasons=${JSON.stringify(stats.rawReasons)}` : ""} vmCalls=${stats.vmCalls} vmMs=${stats.vmMs}`,
+      );
+      state.pendingPerformance.push({
+        documentId: document.id, scope: "document", stageName: this.name, metric: "vision-table-rebuild-latency",
+        value: stats.vmMs, unit: "ms", tags: ["document", "vision", "tables"],
+        metadata: { ...stats },
+      });
+    }
+    return outputs.map((page, index) => {
+      const text = regionTables.get(index) ?? (stats.pages > 0 ? texts[index]! : page.text);
+      return text === page.text ? page : { ...page, text };
     });
-    return outputs.map((page, index) => (texts[index] === (page.text ?? "") ? page : { ...page, text: texts[index]! }));
   }
 
   private async checkNeedsVision(

@@ -1,4 +1,5 @@
 import { PAGE_RASTER_ROUTING, scanLikeImage, type BBox, type AdaptivePageRoutingEntry } from "@docslurp/shared";
+import type { PdfPageSize } from "../pipeline/pdf-page-sizes.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 
 export const MIXED_RASTER_REGION_SIGNAL = "mixed-raster-region";
@@ -38,8 +39,12 @@ export function discoverMixedRasterRegion(layout: PageLayoutFacts): RasterRegion
 }
 
 /** Map the displayed CropBox to the actual bounded raster, including renderer downscaling. */
-export function mixedRasterPixelCrop(region: RasterRegion, width: number, height: number) {
-  const { bbox, widthPt, heightPt } = region;
+export function mixedRasterPixelCrop(region: RasterRegion, pageSize: PdfPageSize, width: number, height: number) {
+  const { bbox } = region;
+  const { widthPt, heightPt, rotate } = pageSize;
+  // The classifier accepts only unrotated frames. pdfinfo and placement facts round points independently.
+  if (rotate !== 0 || ![widthPt, heightPt, region.widthPt, region.heightPt, bbox.x, bbox.y, bbox.width, bbox.height].every(Number.isFinite) ||
+      Math.abs(region.widthPt - widthPt) > 0.1 || Math.abs(region.heightPt - heightPt) > 0.1) return null;
   const scaleX = width / widthPt;
   const scaleY = height / heightPt;
   if (!(width > 0 && height > 0 && scaleX > 0 && scaleY > 0) ||

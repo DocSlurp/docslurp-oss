@@ -174,7 +174,7 @@ export const visionPromptTemplates = {
   layout:
     "Extract visible document content with layout-aware structure. Preserve section order, table rows, captions, and page-local labels." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   "mixed-raster-region":
-    "Read only this cropped raster. Return the visible data as Markdown. For a chart, preserve axis labels, units and series, and distinguish printed values from estimates. For other content, transcribe visible text. Do not add page context.",
+    "Read only this cropped raster. If it is a table, output one HTML table without a caption, surrounding prose, or a code fence. Use thead for column header rows and th for header cells. Preserve rowspan and colspan. Emit empty cells for visible blanks and an empty tr for a row fully covered by earlier rowspans. For a chart, use Markdown and preserve axis labels, units and series, distinguishing printed values from estimates. For other content, transcribe visible text as Markdown. Do not add page context.",
   "chart-data":
     "This image is a chart or graph. Transcribe its title, axis labels and units, and every data series as a GitHub-flavored markdown table of the plotted values. Keep printed values distinct from visual readings." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   diagram:
