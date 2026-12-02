@@ -15,6 +15,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # The hosted runners use CPU. Keep the bundled runtime without pulling optional CUDA binaries.
+  ONNXRUNTIME_NODE_INSTALL_CUDA: 'skip'
+
 # Public CI: no deploys, no hosted evals, no paid provider keys, no secrets.
 jobs:
   # `pnpm test` runs worker then server serially (pnpm -r follows the dependency
