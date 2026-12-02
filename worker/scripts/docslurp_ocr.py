@@ -891,9 +891,7 @@ def load_orientation_normalizer():
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
-        normalizer, digest = module.load_document_orientation()
-        if digest != OCR_ORIENTATION_MODEL_SHA256:
-            raise ValueError('unexpected OCR orientation model hash')
+        normalizer, _ = module.load_document_orientation(expected_digest=OCR_ORIENTATION_MODEL_SHA256)
     except (OSError, ValueError):
         raise ModelRefused('orientation-model-invalid') from None
     return normalizer

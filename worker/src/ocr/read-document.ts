@@ -4,7 +4,8 @@
  * as uploaded. Every refusal throws; the caller fails the page or document and never substitutes another reader.
  */
 import { baseOcrCheckpoint, type OcrCheckpointStorage } from "./checkpoint.js";
-import { ocrMaxLongEdge, ocrOrientationPolicy } from "./engine.js";
+import { ocrMaxLongEdge } from "./engine.js";
+import { ocrOrientationPolicy } from "./orientation-policy.js";
 import { effectiveOcrLanguageSetting } from "./languages.js";
 import { pinnedOcrModelEntries } from "./models.js";
 import { lstat, readFile } from "node:fs/promises";

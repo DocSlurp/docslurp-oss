@@ -593,6 +593,7 @@ class MaliciousInputTest(OcrCliCase):
         self.assert_refused(proc, 4, 'input-refused', 'input-too-large')
 
 
+@unittest.skipUnless(HAVE_RUNTIME and Image is not None, 'OCR runtime is required')
 class DecodedFrames(unittest.TestCase):
     def test_requires_a_second_upright_prediction_and_reuses_one_session(self):
         from PIL import Image, ImageDraw
@@ -619,6 +620,9 @@ class DecodedFrames(unittest.TestCase):
                 probabilities(90), probabilities(90),
                 probabilities(90), probabilities(0),
             ]
+            with self.assertRaisesRegex(ValueError, 'unexpected OCR orientation model hash'):
+                orientation.load_document_orientation(model, expected_digest='0' * 64)
+            session.assert_not_called()
             correct, _ = orientation.load_document_orientation(model)
             unchanged, status, angle, _, _ = correct(image)
             self.assertIs(unchanged, image)

@@ -90,9 +90,11 @@ def _build_document_orientation(model_path):
     return correct
 
 
-def load_document_orientation(model_path=MODEL_PATH):
+def load_document_orientation(model_path=MODEL_PATH, *, expected_digest=None):
     """Load the pinned classifier once for use on already decoded frames."""
     digest = _verified_model_digest(model_path)
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError('unexpected OCR orientation model hash')
     return _build_document_orientation(model_path), digest
 
 

@@ -68,6 +68,15 @@ describe("resolveOcrMode", () => {
 });
 
 describe("assertOcrConfiguration", () => {
+  it("validates scan orientation at startup and requires VM OCR when enabled", () => {
+    expect(() => assertOcrConfiguration({ DOCSLURP_OCR_MODE: "off", DOCSLURP_OCR_NORMALIZE_ORIENTATION: "true" })).toThrow(/must be on or off/);
+    expect(() => assertOcrConfiguration({ DOCSLURP_OCR_MODE: "off", DOCSLURP_OCR_NORMALIZE_ORIENTATION: "on" })).toThrow(/requires.*VM|requires.*vm/);
+    const ocr = provider();
+    register(ocr);
+    expect(() => assertOcrConfiguration({ DOCSLURP_OCR_MODE: "vm", DOCSLURP_SERVICE_PROFILE: "service", DOCSLURP_OCR_NORMALIZE_ORIENTATION: "on" })).not.toThrow();
+    expect(ocr.assertConfigured).toHaveBeenCalledOnce();
+  });
+
   it("keeps the 2000 px long edge by default and warns at startup when an operator opts in above it", () => {
     expect(ocrMaxLongEdge({})).toBe(2000);
     expect(ocrLongEdgeOptIn({})).toBeNull();
