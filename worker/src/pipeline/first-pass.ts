@@ -422,7 +422,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
           const stages = fresh.documentStages.get(id);
           const extraction = stages?.get("extract-markdown");
           if (extraction?.status !== "completed") continue;
-          if (pipeline.piiPolicy?.enabled && stages.get("pii-detect")?.status !== "completed") continue;
+          if (pipeline.piiPolicy?.enabled && stages?.get("pii-detect")?.status !== "completed") continue;
           if (!(await firstPassPublishGate().awaitClean({ state: fresh, documentId: id, quarantineEnabled: deps.quarantineEnabled, signal: batch.signal }))) continue;
           cleared.add(id);
           const scanFill = extraction.stats?.firstPassScanFill as { pages: number[]; sha256: string } | undefined;
