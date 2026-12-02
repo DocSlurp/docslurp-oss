@@ -12,18 +12,19 @@
  * - Nothing becomes searchable before its publish gate passes (first-pass-gate.ts: a clean malware verdict).
  * - A failed file fails only itself (or is handed back); the batch result of one document never reaches another.
  */
+import { createHash } from "node:crypto";
 import { noteRunMilestone } from "./run-milestones.js";
 import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { dopplerImageLimits, figuresEnabled, isPageImageWithheld, type PipelineFeatures } from "@docslurp/shared";
+import { dopplerImageLimits, figuresEnabled, isPageImageWithheld, ocrPageHasWords, piiPolicyWithholds, splitTextIntoPagesStrict, type PipelineFeatures } from "@docslurp/shared";
 import { pageScopedTextVerified, perPageArtifactServable } from "../lib/pii-page-withholding.js";
 import {
   acceptSandboxedPdfBatchEvent, assertSingleScopeBatch, batchFileJob, batchUsageOf, sandboxedPdfBatchProvider, unfinishedBatchFiles,
   type SandboxedPdfBatchEvent, type SandboxedPdfBatchFile, type SandboxedPdfBatchJob, type SandboxedPdfBatchProvider,
 } from "../extractors/sandboxed-pdf-batch.js";
-import { markFirstPassServedFigures, sandboxedPdfLayoutFacts, sandboxedPdfProvider, type SandboxedPdfFigureOutcome, type SandboxedPdfJob, type SandboxedPdfResult } from "../extractors/plugins.js";
+import { markFirstPassServedFigures, SANDBOXED_PDF_MAX_MARKDOWN_BYTES, sandboxedPdfLayoutFacts, sandboxedPdfProvider, type SandboxedPdfFigureOutcome, type SandboxedPdfJob, type SandboxedPdfResult } from "../extractors/plugins.js";
 import type { PageLayoutFacts } from "../lib/page-layout-facts.js";
 import { pageFactsForResend } from "../extractors/sandboxed-pdf-page-facts.js";
 import { dopplerPageFactsRequest } from "../lib/doppler-page-facts.js";
@@ -271,6 +272,45 @@ function textlessPages(facts: Map<number, PageLayoutFacts> | undefined, pages: n
 }
 
 /** Document artifact holding a first-pass batch result, for an ordinary extract-markdown that runs again (C1). */
+/** Record where the first pass already stored its scan OCR, before ordinary extraction replaces the Markdown slot. */
+export async function recordFirstPassScanFill(
+  state: WorkflowState, document: Document, storage: Pick<ArtifactStore, "putJson" | "bucket">,
+  scanFill: { textUri: string; pages: number[]; sha256: string },
+): Promise<void> {
+  const root = runArtifactRoot(state.run, document.userId);
+  const textKey = keyFromStorageUri(scanFill.textUri, storage.bucket);
+  if (!textKey || !textKey.startsWith(`${root}/markdown/${document.id}.`) || !textKey.endsWith(".ocr.md")) return;
+  // Internal checkpoint: only the final Markdown may reach the artifact proxy after the PII gate.
+  await storage.putJson(`${root}/first-pass-scan-fill/${document.id}.json`, {
+    documentId: document.id, sourceSha256: document.sourceSha256 ?? null, textKey, pages: scanFill.pages, sha256: scanFill.sha256,
+  });
+}
+
+export async function readFirstPassScanFill(
+  state: WorkflowState, document: Document, storage: Pick<ArtifactStore, "getJson" | "getBytes" | "uri">,
+): Promise<{ uri: string; pages: Map<number, string> } | null> {
+  const root = runArtifactRoot(state.run, document.userId);
+  if (piiPolicyWithholds(state.run.pipeline.piiPolicy)) return null;
+  if (state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT) !== storage.uri(`${root}/first-pass/${document.id}.json`)) return null;
+  const saved = await storage.getJson<{ documentId?: unknown; sourceSha256?: unknown; textKey?: unknown; pages?: unknown; sha256?: unknown }>(
+    `${root}/first-pass-scan-fill/${document.id}.json`,
+  ).catch(() => null);
+  if (!saved || saved.documentId !== document.id || saved.sourceSha256 !== (document.sourceSha256 ?? null)
+      || typeof saved.textKey !== "string" || !saved.textKey.startsWith(`${root}/markdown/${document.id}.`)
+      || !saved.textKey.endsWith(".ocr.md") || !Array.isArray(saved.pages)) return null;
+  const text = await storage.getBytes(saved.textKey, { maxBytes: SANDBOXED_PDF_MAX_MARKDOWN_BYTES }).catch(() => null);
+  if (!text || createHash("sha256").update(text).digest("hex") !== saved.sha256) return null;
+  const split = splitTextIntoPagesStrict(text.toString("utf8"), document.pageCount);
+  if (!split) return null;
+  const pages = new Map<number, string>();
+  for (const page of saved.pages) {
+    if (!Number.isSafeInteger(page) || page < 1 || page > document.pageCount) continue;
+    const pageText = split[page - 1];
+    if (pageText && ocrPageHasWords(pageText)) pages.set(page, pageText);
+  }
+  return { uri: storage.uri(saved.textKey), pages };
+}
+
 export const FIRST_PASS_RESULT_ARTIFACT = "first-pass-result";
 
 /**
@@ -380,12 +420,16 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
         const publishable: string[] = [];
         for (const id of ids) {
           const stages = fresh.documentStages.get(id);
-          if (stages?.get("extract-markdown")?.status !== "completed") continue;
-          if (pipeline.piiPolicy?.enabled && stages.get("pii-detect")?.status !== "completed") continue;
+          const extraction = stages?.get("extract-markdown");
+          if (extraction?.status !== "completed") continue;
+          if (pipeline.piiPolicy?.enabled && stages?.get("pii-detect")?.status !== "completed") continue;
           if (!(await firstPassPublishGate().awaitClean({ state: fresh, documentId: id, quarantineEnabled: deps.quarantineEnabled, signal: batch.signal }))) continue;
           cleared.add(id);
-          if (extractOnly.has(id)) continue;
-          publishable.push(id);
+          const scanFill = extraction.stats?.firstPassScanFill as { pages: number[]; sha256: string } | undefined;
+          if (scanFill && extraction.artifactUri && !piiPolicyWithholds(pipeline.piiPolicy)) {
+            await recordFirstPassScanFill(fresh, documents.get(id)!, deps.storage, { ...scanFill, textUri: extraction.artifactUri });
+          }
+          if (!extractOnly.has(id)) publishable.push(id);
         }
         if (publishable.length) {
           usage = addUsage(usage, await deps.runStage("embed", publishable, batch.signal));
