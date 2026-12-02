@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 
 import { normalizePipelineFeatures } from "@docslurp/shared";
@@ -7,6 +8,7 @@ import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js
 import { buildExtractionContract } from "../lib/extraction-contract.js";
 import type { Document, ProjectRun } from "../models.js";
 import type { PdfRasterCache } from "../pipeline/pdf-asset-cache.js";
+import { FIRST_PASS_RESULT_ARTIFACT, recordFirstPassScanFill } from "../pipeline/first-pass.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { parsePageOffsets } from "../lib/page-offsets.js";
 import { buildSummaryEvidence } from "../stages/summary-evidence.js";
@@ -22,6 +24,7 @@ class MemoryStore {
   readonly bucket = BUCKET;
   readonly objects = new Map<string, Buffer>();
   uri(key: string) { return `s3://${BUCKET}/${key}`; }
+  async getBytes(key: string) { return this.objects.get(key)!; }
   async getJson<T>(key: string): Promise<T> { return JSON.parse(this.text(key)) as T; }
   async putJson(key: string, value: unknown) { this.objects.set(key, Buffer.from(JSON.stringify(value))); }
   async putBytes(key: string, data: Uint8Array) { this.objects.set(key, Buffer.from(data)); }
@@ -46,8 +49,7 @@ function setup() {
 }
 
 /** Extraction output as extract-markdown leaves it: markdown, canonical, contract and evidence bound to the markdown. */
-function seedExtraction({ storage, document, state }: ReturnType<typeof setup>) {
-  const markdown = "# Intake\n\nweak scan one\f# Notes\n\nkeep this page";
+function seedExtraction({ storage, document, state }: ReturnType<typeof setup>, markdown = "# Intake\n\nweak scan one\f# Notes\n\nkeep this page") {
   const canonicalDocument = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 2, extractor: "baseline" });
   const contract = buildExtractionContract({ documentId: document.id, markdown, extractor: "baseline", strategy: "fast",
     extractionTimeMs: 1, pageCount: 2, canonicalDocument });
@@ -64,6 +66,17 @@ function seedExtraction({ storage, document, state }: ReturnType<typeof setup>) 
   ledger.recordDocument(document.id, "extraction-contract", storage.uri("u1/run-1/extraction/doc-1.contract.json"));
   ledger.recordDocument(document.id, "summary-evidence", storage.uri(evidenceKey));
   return { evidenceKey };
+}
+
+async function seedScanFallback(ctx: ReturnType<typeof setup>) {
+  const key = "u1/run-1/markdown/doc-1.vm-pdf.md.ocr.md";
+  const text = "Scanned invoice OCR\fOlder reading of page two";
+  await ctx.storage.putBytes(key, Buffer.from(text));
+  ctx.state.artifactLedger.recordDocument(ctx.document.id, FIRST_PASS_RESULT_ARTIFACT, ctx.storage.uri("u1/run-1/first-pass/doc-1.json"));
+  await recordFirstPassScanFill(ctx.state, ctx.document, ctx.storage, {
+    textUri: ctx.storage.uri(key), pages: [1, 2], sha256: createHash("sha256").update(text).digest("hex"),
+  });
+  return key;
 }
 
 const summarySource = (ctx: ReturnType<typeof setup>) => readSummarySource(ctx.storage, ctx.document,
@@ -92,6 +105,66 @@ describe("summary evidence follows the current markdown", () => {
     expect(source?.coverage?.pageReferences).toBe("verified");
     expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("stale_summary_evidence"));
     warn.mockRestore();
+  });
+
+  it.each([false, true])("retains first-pass scan OCR when vision output is usable: %s", async (hasVision) => {
+    const ctx = setup();
+    seedExtraction(ctx, "\f# Native text\n\nkeep this");
+    await seedScanFallback(ctx);
+    const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+    const result = await (stage as unknown as { reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{ changedPages: number[]; markdown: string }> })
+      .reconcileExtractionArtifacts(ctx.state, ctx.document, { model: "vision-test" },
+        hasVision ? [{ pageNumber: 1, text: "Scanned invoice vision", model: "vision-test" }] : [], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+    expect(result.changedPages).toEqual([1]);
+    expect(result.markdown).toBe(`Scanned invoice ${hasVision ? "vision" : "OCR"}\f# Native text\n\nkeep this`);
+    expect((await summarySource(ctx))?.text).toContain(hasVision ? "Scanned invoice vision" : "Scanned invoice OCR");
+  });
+
+  it("restores saved OCR through the stage when the vision cost cap has been reached", async () => {
+    const ctx = setup();
+    seedExtraction(ctx, "\fNative page");
+    await seedScanFallback(ctx);
+    ctx.state.run.pipeline.visionFallback = true;
+    ctx.state.run.pipeline.maxCostCents = 2;
+    ctx.state.run.spentCents = 2;
+    const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+
+    await stage.run(ctx.state);
+    expect(ctx.state.documentStage(ctx.document.id, "vision-extract")?.stats).toMatchObject({ reason: "cost-cap" });
+    expect((await summarySource(ctx))?.text).toContain("Scanned invoice OCR");
+    expect((await summarySource(ctx))?.text).toContain("Native page");
+  });
+
+  it("keeps saved OCR across retries of an unusable vision result", async () => {
+    const ctx = setup();
+    seedExtraction(ctx, "\fNative page");
+    await seedScanFallback(ctx);
+    const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+    const reconcile = () => (stage as unknown as { reconcileExtractionArtifacts: (...args: unknown[]) => Promise<unknown> })
+      .reconcileExtractionArtifacts(ctx.state, ctx.document, { model: "vision-test" },
+        [{ pageNumber: 1, text: "---", model: "vision-test" }], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+    await reconcile();
+    const first = await summarySource(ctx);
+    await reconcile();
+    expect((await summarySource(ctx))?.text).toEqual(first?.text);
+    expect(first?.text).toContain("Scanned invoice OCR");
+  });
+
+  it.each(["changed-bytes", "withholding"] as const)("ignores the saved OCR under %s", async (condition) => {
+    const ctx = setup();
+    seedExtraction(ctx, "\fNative page");
+    const key = await seedScanFallback(ctx);
+    if (condition === "changed-bytes") await ctx.storage.putBytes(key, Buffer.from("Other bytes\fOther page"));
+    else ctx.state.run.pipeline.piiPolicy = { ...ctx.state.run.pipeline.piiPolicy, enabled: true, action: "block_indexing" };
+    const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+    const before = ctx.state.artifactLedger.readDocument(ctx.document.id, "markdown");
+    const result = await (stage as unknown as { reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{ changedPages: number[] }> })
+      .reconcileExtractionArtifacts(ctx.state, ctx.document, { model: "vision-test" }, [], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+    expect(result.changedPages).toEqual([]);
+    expect(ctx.state.artifactLedger.readDocument(ctx.document.id, "markdown")).toBe(before);
   });
 
   it("vision reconciliation issues its reads together and its writes together, and records the ledger after them", async () => {
