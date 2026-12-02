@@ -26,73 +26,105 @@ def decision(scores):
     return angle, confidence, margin, confidence >= MIN_CONFIDENCE and margin >= MIN_MARGIN
 
 
+def _verified_model_digest(model_path):
+    manifest = json.loads(model_path.with_name('manifest.json').read_text())
+    digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    if manifest['model'] != MODEL_ID or digest != manifest['onnxSha256']:
+        raise ValueError('orientation model hash mismatch')
+    return digest
+
+
+def _build_document_orientation(model_path):
+    import numpy as np
+    import onnxruntime as ort
+    from PIL import Image
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.log_severity_level = 3
+    session = ort.InferenceSession(str(model_path), sess_options=options, providers=['CPUExecutionProvider'])
+    means = np.array([.485, .456, .406], dtype=np.float32)
+    deviations = np.array([.229, .224, .225], dtype=np.float32)
+
+    def rgb_view(image):
+        if image.mode == 'RGBA':
+            background = Image.new('RGBA', image.size, (255, 255, 255, 255))
+            return Image.alpha_composite(background, image).convert('RGB')
+        return image if image.mode == 'RGB' else image.convert('RGB')
+
+    def classify(image):
+        image = rgb_view(image)
+        scale = 256 / min(image.size)
+        resized = image.resize((int(image.width * scale), int(image.height * scale)), Image.Resampling.BILINEAR)
+        x, y = (resized.width - 224) // 2, (resized.height - 224) // 2
+        pixels = np.asarray(resized.crop((x, y, x + 224, y + 224)), dtype=np.float32) / 255
+        values = ((pixels - means) / deviations).transpose(2, 0, 1)[None]
+        scores = session.run(None, {'x': values})[0].reshape(-1)
+        return decision(scores.tolist())
+
+    def correct(image):
+        # Keep unsupported frames unchanged. Bound the crop and the rotated copy.
+        if (min(image.size) < 64 or image.width * image.height > MAX_PIXELS
+                or max(image.size) / min(image.size) > 8):
+            return image, 'uncertain', 0, 0.0, 0.0
+        sample = np.asarray(rgb_view(image).resize((64, 64)).convert('L'))
+        if float(sample.std()) < 8:
+            return image, 'uncertain', 0, 0.0, 0.0
+
+        proposed, confidence, margin, confident = classify(image)
+        if not confident:
+            return image, 'uncertain', 0, confidence, margin
+        if proposed == 0:
+            return image, 'upright', 0, confidence, margin
+
+        # Labels describe clockwise input rotation. PIL transpose is counterclockwise.
+        transpose = {90: Image.Transpose.ROTATE_90, 180: Image.Transpose.ROTATE_180,
+                     270: Image.Transpose.ROTATE_270}
+        rotated = image.transpose(transpose[proposed])
+        check, _, _, accepted = classify(rotated)
+        if check == 0 and accepted:
+            return rotated, 'corrected', proposed, confidence, margin
+        return image, 'uncertain', 0, confidence, margin
+
+    return correct
+
+
+def load_document_orientation(model_path=MODEL_PATH):
+    """Load the pinned classifier once for use on already decoded frames."""
+    digest = _verified_model_digest(model_path)
+    return _build_document_orientation(model_path), digest
+
+
 def normalize(source, output, model_path=MODEL_PATH):
     # Set before loading BLAS/runtime; keep model inference at one CPU thread.
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
     os.environ['OMP_NUM_THREADS'] = '1'
-    import numpy as np
-    import onnxruntime as ort
     from PIL import Image, ImageOps
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
-    manifest = json.loads(model_path.with_name('manifest.json').read_text())
-    if manifest['model'] != MODEL_ID or hashlib.sha256(model_path.read_bytes()).hexdigest() != manifest['onnxSha256']:
-        raise ValueError('orientation model hash mismatch')
+    digest = _verified_model_digest(model_path)
     if Path(source).stat().st_size > MAX_BYTES:
         raise ValueError('orientation input exceeds byte limit')
-    with Image.open(source) as image:
-        if image.format not in ('PNG', 'JPEG', 'WEBP') or getattr(image, 'n_frames', 1) != 1:
+    with Image.open(source) as input_image:
+        if input_image.format not in ('PNG', 'JPEG', 'WEBP') or getattr(input_image, 'n_frames', 1) != 1:
             raise ValueError('unsupported orientation raster')
-        width, height = image.size
+        width, height = input_image.size
         if width < 1 or height < 1 or width * height > MAX_PIXELS:
             raise ValueError('orientation pixel limit')
-        # Classify displayed pixels, after EXIF orientation; never rotate twice.
-        exif_orientation = image.getexif().get(274, 1)
-        if exif_orientation not in range(1,9):
+        exif = input_image.getexif().get(274, 1)
+        if exif not in range(1, 9):
             raise ValueError('invalid EXIF orientation')
-        image = ImageOps.exif_transpose(image)
+        # Classify the displayed pixels. The OCR frame decoder has applied EXIF already.
+        image = ImageOps.exif_transpose(input_image)
         image = image.convert('RGBA' if 'A' in image.getbands() or 'transparency' in image.info else 'RGB')
         width, height = image.size
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 1
-        options.inter_op_num_threads = 1
-        options.log_severity_level = 3
-        session = ort.InferenceSession(str(model_path), sess_options=options, providers=['CPUExecutionProvider'])
-        def rgb_view(im):
-            if im.mode == 'RGBA':
-                background = Image.new('RGBA', im.size, (255,255,255,255))
-                return Image.alpha_composite(background, im).convert('RGB')
-            return im.convert('RGB')
-        def classify(im):
-            im = rgb_view(im)
-            scale = 256 / min(im.size)
-            # Bound intermediate allocation for hostile extreme aspect ratios.
-            if max(im.size) / min(im.size) > 8:
-                return None
-            resized = im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.BILINEAR)
-            x, y = (resized.width - 224) // 2, (resized.height - 224) // 2
-            array = np.asarray(resized.crop((x, y, x + 224, y + 224)), dtype=np.float32) / 255
-            array = (array - np.array([.485,.456,.406], dtype=np.float32)) / np.array([.229,.224,.225], dtype=np.float32)
-            scores = session.run(None, {'x': array.transpose(2,0,1)[None]})[0].reshape(-1)
-            return decision(scores.tolist())
-        angle, confidence, margin = 0, 0.0, 0.0
-        status = 'uncertain'
-        sample = np.asarray(rgb_view(image).resize((64,64)).convert('L'))
-        if min(image.size) >= 64 and float(sample.std()) >= 8:
-            result = classify(image)
-            if result:
-                proposed, confidence, margin, confident = result
-                if confident and proposed == 0:
-                    status = 'upright'
-                elif confident:
-                    # Labels describe clockwise input orientation. PIL transpose is CCW.
-                    rotated = image.transpose({90:Image.Transpose.ROTATE_90,180:Image.Transpose.ROTATE_180,270:Image.Transpose.ROTATE_270}[proposed])
-                    check = classify(rotated)
-                    if check and check[0] == 0 and check[3]:
-                        image, angle, status = rotated, proposed, 'corrected'
+        correct = _build_document_orientation(model_path)
+        image, status, angle, confidence, margin = correct(image)
         image.save(output, format='PNG')
         if Path(output).stat().st_size > 64 * 1024 * 1024:
             raise ValueError('orientation output exceeds limit')
-        return {'model': MODEL_ID, 'modelSha256': manifest['onnxSha256'], 'status': status,
+        return {'model': MODEL_ID, 'modelSha256': digest, 'status': status,
                 'inputClockwiseDegrees': angle, 'correctionClockwiseDegrees': (360-angle)%360,
                 'confidence': confidence, 'margin': margin, 'width': image.width, 'height': image.height,
-                'sourceWidth': width, 'sourceHeight': height, 'exifOrientation': exif_orientation, 'exifApplied': exif_orientation != 1, 'mimeType':'image/png'}
+                'sourceWidth': width, 'sourceHeight': height, 'exifOrientation': exif,
+                'exifApplied': exif != 1, 'mimeType': 'image/png'}

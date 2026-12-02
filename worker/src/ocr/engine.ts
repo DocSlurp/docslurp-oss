@@ -111,6 +111,23 @@ export function ocrMaxLongEdge(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isInteger(parsed) && parsed >= 640 && parsed <= 4000 ? parsed : OCR_DEFAULT_MAX_LONG_EDGE;
 }
 
+/**
+ * The operator can opt scanned PDFs into the pinned orientation preprocessing. The
+ * digest and policy version are part of the OCR retry identity.
+ */
+export function ocrOrientationPolicy(
+  pdfShape: "scanned" | "mixed" | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const value = env.DOCSLURP_OCR_NORMALIZE_ORIENTATION ?? "off";
+  if (value !== "on" && value !== "off") {
+    throw new Error("DOCSLURP_OCR_NORMALIZE_ORIENTATION must be on or off");
+  }
+  return value === "on" && pdfShape === "scanned"
+    ? "pp-lcnet-quarter-turn@1:bc9412fe8faad59239b0999c2ae8e0a11fb909bb52124597205bd84e0ade2ad1"
+    : null;
+}
+
 /** Concurrent OCR jobs this process runs (`DOCSLURP_OCR_MAX_CONCURRENT`): 1 by default, so one ~1.7 GB call per slot. */
 export function ocrMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
   const parsed = Number(env.DOCSLURP_OCR_MAX_CONCURRENT?.trim());
@@ -331,6 +348,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
       maxFrames,
       maxLongEdge: ocrMaxLongEdge(env),
       escalation: frameImagePolicy(input, language),
+      ...(mode === "vm" && input.kind === "pdf" && ocrOrientationPolicy(input.pdfShape, env) ? { normalizeOrientation: true } : {}),
       // Renditions only where the boundary makes them (local CLI, or a VM provider whose guest declares them).
       ...(input.rendition && input.kind === "image" && (mode === "local" || provider?.renditions === true) ? { rendition: { ...input.rendition } } : {}),
     };
