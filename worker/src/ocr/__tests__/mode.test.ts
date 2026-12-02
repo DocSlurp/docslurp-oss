@@ -75,6 +75,10 @@ describe("assertOcrConfiguration", () => {
     register(ocr);
     expect(() => assertOcrConfiguration({ DOCSLURP_OCR_MODE: "vm", DOCSLURP_SERVICE_PROFILE: "service", DOCSLURP_OCR_NORMALIZE_ORIENTATION: "on" })).not.toThrow();
     expect(ocr.assertConfigured).toHaveBeenCalledOnce();
+    expect(assertOcrConfiguration({
+      DOCSLURP_SERVICE_PROFILE: "service", DOCSLURP_OCR_MODE: "vm", DOCSLURP_OCR_NORMALIZE_ORIENTATION: "on", DOCSLURP_DISABLE: "ocr",
+    })).toBe("off");
+    expect(ocr.assertConfigured).toHaveBeenCalledOnce();
   });
 
   it("keeps the 2000 px long edge by default and warns at startup when an operator opts in above it", () => {

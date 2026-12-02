@@ -173,7 +173,7 @@ export function localOcrRefusal(env: NodeJS.ProcessEnv = process.env): string | 
  */
 export function assertOcrConfiguration(env: NodeJS.ProcessEnv = process.env): OcrMode {
   const mode = resolveOcrMode(env);
-  if (ocrOrientationEnabled(env) && mode !== "vm") {
+  if (ocrOrientationEnabled(env) && mode !== "vm" && !switchDisabled(env, "ocr")) {
     throw new Error("DOCSLURP_OCR_NORMALIZE_ORIENTATION=on requires VM OCR");
   }
   const profile = resolveServiceProfile(env);
