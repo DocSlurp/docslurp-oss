@@ -57,8 +57,13 @@ describe("mixed PDF raster regions", () => {
 
   it("scales to a bounded raster and refuses mismatched page geometry", () => {
     const region = discoverMixedRasterRegion(page)!;
-    expect(mixedRasterPixelCrop(region, 900, 1200)).toEqual({ left: 75, top: 300, width: 750, height: 450 });
-    expect(mixedRasterPixelCrop(region, 1200, 900)).toBeNull();
+    const trusted = { widthPt: 600, heightPt: 800, rotate: 0 as const };
+    expect(mixedRasterPixelCrop(region, trusted, 900, 1200)).toEqual({ left: 75, top: 300, width: 750, height: 450 });
+    expect(mixedRasterPixelCrop(region, trusted, 1200, 900)).toBeNull();
+    // The same aspect ratio cannot establish points without a source-bound measurement.
+    expect(mixedRasterPixelCrop(region, { ...trusted, widthPt: 300, heightPt: 400 }, 900, 1200)).toBeNull();
+    expect(mixedRasterPixelCrop(region, { ...trusted, rotate: 90 }, 900, 1200)).toBeNull();
+    expect(mixedRasterPixelCrop({ ...region, bbox: { ...region.bbox, x: 401 } }, trusted, 900, 1200)).toBeNull();
     // An offset CropBox can have the same aspect ratio as the media box.
     expect(discoverMixedRasterRegion({ ...page, rasterCropFrame: undefined })).toBeNull();
   });

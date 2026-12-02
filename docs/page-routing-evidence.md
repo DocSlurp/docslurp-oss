@@ -80,3 +80,11 @@ apply. A failed crop or refused read keeps the source page. Successful output
 is appended to the existing canonical blocks, and the vision manifest records
 the selected regions in top-left page points. Full-page reads still follow
 their existing evidence. A page with no qualified inset adds no crop or read.
+
+The crop path verifies the placement against source-bound page dimensions
+before converting points to pixels. A crop's standalone HTML table goes to the
+strict VM table reader. Only that reader's rebuilt markup preserves fully
+spanned rows in final page assembly. Unsupported tables are kept as inert
+text. Chart Markdown and ordinary model output keep their existing paths.
+A retry after a parser infrastructure failure can repeat a guarded crop read
+if the stage has yet to checkpoint.

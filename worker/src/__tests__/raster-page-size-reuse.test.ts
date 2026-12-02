@@ -125,6 +125,25 @@ function captureBilledAreas(): PageEquivalentRow[] {
 }
 
 describe("raster page size reuse (render-images then vision-extract)", () => {
+  it("checks a crop against source-bound page sizes even when the page raster is cached", async () => {
+    const storage = sharedStorage();
+    const first = worker(storage);
+    const second = worker(storage);
+    const document = makeDocument();
+    try {
+      await first.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [5] });
+      const [raster] = await second.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [5] });
+      expect(raster?.cacheHit).toBe(true);
+      await expect(second.cache.pageSizeForCrop(document, "run-1", 5)).resolves.toEqual(A4);
+      await expect(second.cache.pageSizeForCrop(document, "run-1", 31)).resolves.toBeNull();
+      expect(second.pdfinfo).toEqual([]);
+      expect(second.renders).toEqual([]);
+    } finally {
+      await first.sources.clear();
+      await second.sources.clear();
+    }
+  });
+
   it("runs one pdfinfo where it ran one per render call, and bills the same areas", async () => {
     const beforeRows = captureBilledAreas();
     const before = worker(sharedStorage(), { reuse: false });

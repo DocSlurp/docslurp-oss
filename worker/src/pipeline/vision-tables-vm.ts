@@ -354,6 +354,12 @@ export interface VisionRegionTable {
   markup: string;
 }
 
+/** Cheap envelope check only. The parser VM decides whether the response really is one table. */
+export function isStandaloneVisionTable(text: string): boolean {
+  const trimmed = text.trim();
+  return /^<table(?=[\s>])/i.test(trimmed) && /<\/table\s*>$/i.test(trimmed);
+}
+
 /** Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. */
 export async function readVisionRegionTable(
   transcription: string,
@@ -363,7 +369,7 @@ export async function readVisionRegionTable(
   signal?.throwIfAborted();
   if (transcription.length > VISION_TABLE_MAX_REGION_CHARS) return null;
   const text = neutralizeReservedMarkers(transcription.trim());
-  if (!/^<table(?=[\s>])/i.test(text) || !/<\/table\s*>$/i.test(text)) return null;
+  if (!isStandaloneVisionTable(text)) return null;
   const [result] = await runGuest([text], runner, signal, true);
   signal?.throwIfAborted();
   if (!Array.isArray(result) || result.length !== 1) return null;

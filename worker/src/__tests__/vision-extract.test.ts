@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
@@ -15,6 +15,7 @@ import {
   buildFailedVisionAttemptUsage,
   shouldFailOpenVisionError,
   type VisionPageSkip,
+  type VisionPageOutput,
   visionPricingSource,
   VisionExtractStage,
 } from "../stages/vision-extract.js";
@@ -29,6 +30,9 @@ import type { Document } from "../models.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import type { Config } from "../config.js";
+import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
+import { readVisionTablesBatch } from "../pipeline/vision-tables-guest.js";
+import { SandboxInfrastructureError } from "../sandbox/types.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { attachVisionServedRoute, priceVisionServedUsage, visionRouteBilling } from "../lib/vision-pricing.js";
@@ -720,7 +724,7 @@ describe("chart export in vision-extract (real pass, fake model client)", () => 
 });
 
 describe("mixed PDF raster crop dispatch", () => {
-  it.each(["crop", "vm-required", "spend-unavailable"])("dispatches or refuses a scoped read (%s)", async (scenario) => {
+  it.each(["crop", "vm-required", "spend-unavailable", "missing-page-size", "mismatched-page-size"])("dispatches or refuses a scoped read (%s)", async (scenario) => {
     const dir = await mkdtemp(join(tmpdir(), "vision-inset-"));
     const original = join(dir, "page.png");
     const spy = vi.fn(async (_state, _document, _selection, image: { imagePath: string }) => {
@@ -737,10 +741,17 @@ describe("mixed PDF raster crop dispatch", () => {
         {} as CommandRunner,
         { downloadToTempFile: async () => original } as unknown as ArtifactStore,
         {} as Config,
-        { renderSelectedPages: async () => {
-          if (scenario === "spend-unavailable") throw new SpendCheckUnavailableError("Test spend check");
-          return [{ artifactKey: "page", mimeType: "image/png" }];
-        } } as never,
+        {
+          pageSizeForCrop: async () => scenario === "missing-page-size" ? null : {
+            widthPt: scenario === "mismatched-page-size" ? 300 : 600,
+            heightPt: scenario === "mismatched-page-size" ? 400 : 800,
+            rotate: 0,
+          },
+          renderSelectedPages: async () => {
+            if (scenario === "spend-unavailable") throw new SpendCheckUnavailableError("Test spend check");
+            return [{ artifactKey: "page", mimeType: "image/png" }];
+          },
+        } as never,
       );
       const scoped = stage as unknown as {
         callVisionOnImage: typeof spy;
@@ -769,10 +780,142 @@ describe("mixed PDF raster crop dispatch", () => {
         expect(spy).not.toHaveBeenCalled();
         expect(outputs).toEqual([]);
         expect(skips.get(1)).toMatchObject({ outcome: "failed", fallbackText: true });
+      } else if (scenario !== "crop") {
+        expect(spy).not.toHaveBeenCalled();
+        expect(outputs).toEqual([]);
+        expect(skips.get(1)).toMatchObject({ outcome: "unverified-render", fallbackText: true });
       } else {
         expect(spy).toHaveBeenCalledTimes(1);
         expect(outputs).toEqual([{ text: "Scoped content", mixedRasterRegion: region }]);
         expect(skips.size).toBe(0);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("mixed raster tables through final page assembly", () => {
+  const native = "This paragraph explains how the station collects its readings during the morning and evening.";
+  const table = '<table><tbody><tr><td rowspan="2">Station</td></tr><tr></tr></tbody></table>';
+  function output(pageNumber: number, text: string): VisionPageOutput {
+    return {
+      pageNumber, text, runtime: "openai-compatible", model: "fixture", prompt: "fixture", baseUrl: null,
+      latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
+      fallbackReason: null, costCents: 0.01,
+    };
+  }
+
+  it.each(["table", "service", "invalid", "missing-vm", "vm-infrastructure", "chart", "flag-off"])("composes %s with the existing page output", async (kind) => {
+    const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
+    const { buildExtractionContract } = await import("../lib/extraction-contract.js");
+    vi.stubEnv("DOCSLURP_MIXED_RASTER_REGIONS", kind === "flag-off" ? "off" : "on");
+    vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
+    const dir = await mkdtemp(join(tmpdir(), "vision-region-assembly-"));
+    const download = join(dir, "page.png");
+    try {
+      await sharpForTest({ create: { width: 600, height: 800, channels: 3, background: "white" } }).png().toFile(download);
+      const document = {
+        id: "doc", userId: "user", filename: "source.pdf", mimeType: "application/pdf", pageCount: 2,
+        sourceKey: "source.pdf", sourceSha256: "a".repeat(64), parseSourceDecision: "original",
+      } as Document;
+      const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" } });
+      const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
+      state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const markdown = `${native}\f`;
+      const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 2, extractor: "test" });
+      const classification = buildAdaptiveRoutingDecisionSurface({
+        documentId: document.id, filename: document.filename, pageCount: 2, text: markdown, routingV2: true,
+        mixedRasterRegions: true, evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
+        pageLayout: new Map([[1, {
+          images: [], tables: [], grids: [], words: 15, tableCoverage: 0,
+          mixedRasterRegion: { bbox: { x: 120, y: 200, width: 300, height: 200 }, widthPt: 600, heightPt: 800 },
+        }]]),
+        pageImageEvidence: new Map([[2, { pageNumber: 2, wordCount: 0, imageCount: 1, imageCoverage: 1, largestImageCoverage: 1 }]]),
+      });
+      const stored = new Map<string, unknown>([
+        ["canonical", canonical], ["classification", classification],
+        ["contract", buildExtractionContract({ documentId: document.id, markdown, extractor: "test", strategy: "test",
+          extractionTimeMs: 0, pageCount: 2, canonicalDocument: canonical })],
+      ]);
+      const storage = {
+        bucket: "b", uri: (key: string) => `s3://b/${key}`, getJson: async (key: string) => stored.get(key),
+        putJson: async (key: string, value: unknown) => stored.set(key, value),
+        putBytes: async (key: string, value: Buffer) => stored.set(key, value.toString("utf8")),
+        downloadToTempFile: async () => download,
+      };
+      state.artifactLedger.recordDocument(document.id, "canonical-document", storage.uri("canonical"));
+      state.artifactLedger.recordDocument(document.id, "extraction-contract", storage.uri("contract"));
+      state.artifactLedger.recordDocument(document.id, "classification", storage.uri("classification"));
+      const tableModes: boolean[] = [];
+      const runner = { run: vi.fn(async (plan: { args: string[] }) => {
+        const strict = plan.args.at(-1) === "--strict-region";
+        expect(plan.args.at(strict ? -4 : -3)).toMatch(/vision-tables\.mjs$/);
+        tableModes.push(strict);
+        if (kind === "missing-vm") throw new Error("parser VM unavailable");
+        if (kind === "vm-infrastructure") throw new SandboxInfrastructureError("parser VM unavailable");
+        const pages = JSON.parse(await readFile(plan.args.at(strict ? -3 : -2)!, "utf8"));
+        await writeFile(plan.args.at(strict ? -2 : -1)!, JSON.stringify(readVisionTablesBatch(pages, strict)));
+        return { stdout: "", stderr: "" };
+      }) };
+      const renderSelectedPages = vi.fn(async () => [{ artifactKey: "p1", mimeType: "image/png" }]);
+      const stage = new VisionExtractStage(runner as unknown as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {
+        pageSizeForCrop: async () => ({ widthPt: 600, heightPt: 800, rotate: 0 }), renderSelectedPages,
+      } as never);
+      const cropText = kind === "chart" ? "| Month | Value |\n| --- | --- |\n| May | 7 |"
+        : kind === "invalid" ? '<table><tr><td rowspan="3">Invalid span</td></tr></table>' : table;
+      const crop = vi.fn(async () => output(1, cropText));
+      stage["callVisionOnImage"] = crop;
+      stage["extractVisionPagesFromCache"] = async (_state, _document, _vision, pages) => {
+        expect(pages).toEqual([2]);
+        return [output(2, table)];
+      };
+
+      if (kind === "service") {
+        vi.stubEnv("NODE_ENV", "production");
+        vi.stubEnv("DOCSLURP_PROFILE", "service");
+        // Supply the already-read crop while still running final assembly through both VM command modes.
+        stage["readMixedRasterRegions"] = async (_state, _document, _vision, regions) => [
+          { ...output(1, table), mixedRasterRegion: regions.get(1)! },
+        ];
+      }
+      if (kind === "vm-infrastructure") {
+        await expect(stage.run(state)).rejects.toThrow(/parser VM unavailable/);
+        expect(state.artifactLedger.readDocument(document.id, "canonical-document")).toBe(storage.uri("canonical"));
+        expect(state.artifactLedger.readDocument(document.id, "markdown")).toBeUndefined();
+        expect(crop).toHaveBeenCalledTimes(1);
+        expect(runner.run).toHaveBeenCalledTimes(1);
+        return;
+      }
+      await stage.run(state);
+      const uri = state.artifactLedger.readDocument(document.id, "markdown");
+      const [mixed, ordinary] = (stored.get(uri!.replace("s3://b/", "")) as string).split("\f");
+      expect(mixed?.match(new RegExp(native, "g"))).toHaveLength(1);
+      expect(ordinary).toContain("<table>");
+      expect(ordinary).not.toContain("<tr></tr>");
+      const dispatchesCrop = kind !== "flag-off" && kind !== "service";
+      expect(crop).toHaveBeenCalledTimes(Number(dispatchesCrop));
+      expect(renderSelectedPages).toHaveBeenCalledTimes(Number(dispatchesCrop));
+      expect(tableModes).toEqual(kind === "service" ? [true, false]
+        : ["table", "invalid", "missing-vm"].includes(kind) ? [true] : []);
+      const regionStats = state.pendingPerformance.find((event) => event.metric === "vision-region-table-rebuild-latency");
+      const rebuilt = kind === "table" || kind === "service";
+      if (rebuilt || ["invalid", "missing-vm"].includes(kind)) {
+        expect(regionStats?.metadata).toMatchObject({
+          attempted: 1, rebuilt: Number(rebuilt), inert: Number(!rebuilt), errors: Number(kind === "missing-vm"),
+        });
+      } else {
+        expect(regionStats).toBeUndefined();
+      }
+      if (rebuilt) {
+        expect(mixed).toContain('<td rowspan="2">Station</td>');
+        expect(mixed).toContain("<tr></tr>");
+      } else if (kind === "chart") {
+        expect(mixed).toContain("| May | 7 |");
+      } else if (kind !== "flag-off") {
+        expect(mixed).toContain("&lt;table&gt;");
+        expect(mixed).not.toContain("<table>");
       }
     } finally {
       vi.unstubAllEnvs();
