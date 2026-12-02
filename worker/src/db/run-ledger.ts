@@ -624,7 +624,8 @@ export class PostgresRunLedger implements CheckpointStore {
         if (!run) throw new StaleExecutionError();
         const stale = !run.live || run.execution_generation !== (state.executionGeneration ?? null);
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
-        const cost = usage.cost(await Promise.all(usage.statements));
+        const written = await Promise.all(usage.statements);
+        const cost = usage.cost(written);
         // The lease belongs to the run, so a late charge consumes it too, without renewing it.
         const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, !stale) : undefined;
         let spendCheckDue = false;
@@ -637,9 +638,11 @@ export class PostgresRunLedger implements CheckpointStore {
           `;
           spendCheckDue = row?.due === true;
         }
-        return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost };
+        return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost,
+          observe: () => { void usage.observe(this.sql, written); } };
       }), { retryIf: (error) => isTransientNetworkError(error, { includeTimeouts: false }) });
       batch.commit();
+      result.observe();
       if (result.stale) throw new StaleExecutionError();
       state.run.spentCents = result.spent;
       if (result.spendCheckDue) await enforceRunSpend(this.sql, state.run, "checkpoint-interval");
@@ -779,6 +782,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // reset per attempt and the usage batch commits only after success.
     // The independent writes go out as one pipelined transaction (one round
     // trip, transaction-pipeline.ts); only the credit lease needs a result.
+    let observeUsage = () => {};
     const write = async () => {
       spendCheckDue = false;
       unspentSinceCheck = true;
@@ -788,6 +792,7 @@ export class PostgresRunLedger implements CheckpointStore {
       let usageFrom = 0;
       let usageTo = 0;
       let usageCost: (results: readonly unknown[][]) => number = () => 0;
+      let usageObserve: ReturnType<typeof runUsageEventStatements>["observe"];
       let counterPath = false;
       let controlIndex = -1;
       let preloadIndex = -1;
@@ -886,6 +891,7 @@ export class PostgresRunLedger implements CheckpointStore {
         statements.push(...usage.statements);
         usageTo = statements.length;
         usageCost = usage.cost;
+        usageObserve = usage.observe;
 
         statements.push(...this.vectorIndexStatements(vectors, client));
         statements.push(...this.performanceRowStatements(client, state, performance));
@@ -909,6 +915,7 @@ export class PostgresRunLedger implements CheckpointStore {
         }
       } : undefined);
 
+      observeUsage = () => { void usageObserve(this.sql, results.slice(usageFrom, usageTo) as unknown[][]); };
       const runRow = (results[runUpdateIndex] as { spend_check_due?: boolean; no_unchecked_spend?: boolean; spent_cents?: number | string }[])[0];
       if (counterPath) {
         spendCheckDue = runRow?.spend_check_due === true;
@@ -928,6 +935,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // Synchronously together: the committed events leave the pending sum as
     // spent_cents takes them, so runSpentCents never counts them twice or 0 times.
     usageBatch.commit();
+    observeUsage();
     state.run.spentCents = spentCents;
     state.lastProgressFlushAt = Date.now();
     // Only what this checkpoint added leaves the pending count; documents indexed meanwhile wait for the next one.
@@ -1128,15 +1136,19 @@ export class PostgresRunLedger implements CheckpointStore {
     // Settle real usage without applying the obsolete progress snapshot.
     const batch = state.usageLedger.checkpoint();
     if (batch.events.length) {
+      const callbacks: Array<() => Promise<void>> = [];
       await this.sql.begin(async tx => {
         const client = tx as unknown as typeof this.sql;
         const [run] = await client`select id from project_runs where id = ${owner.runId}
           and org_id = ${owner.orgId} and project_id = ${owner.projectId} for update`;
         if (!run) throw new StaleExecutionError();
-        const costCents = await persistRunUsageEvents({ client, state, usageEvents: batch.events });
+        const costCents = await persistRunUsageEvents({
+          client, state, usageEvents: batch.events, afterCommit: { client: this.sql, callbacks },
+        });
         await debitRunUsageCredits({ client, state, costCents });
       });
       batch.commit();
+      for (const callback of callbacks) void callback();
     }
   }
 

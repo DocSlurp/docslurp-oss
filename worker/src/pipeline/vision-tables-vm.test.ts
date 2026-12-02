@@ -15,6 +15,8 @@ vi.mock("./vision-tables-guest.js", async (importOriginal) => {
 import * as guestModule from "./vision-tables-guest.js";
 import { renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
+import { reconstructRasterTable } from "../routing/raster-table.js";
+import type { ExecutorDeps } from "../routing/executors/types.js";
 
 const actual = (guestModule as unknown as { __actual: typeof import("./vision-tables-guest.js") }).__actual;
 
@@ -25,7 +27,7 @@ function vmRunner(transform?: (result: unknown[]) => unknown) {
       expect(plan.binary).toBe("node");
       expect(plan.args[GUEST_NODE_FLAGS.length + 0]).toMatch(/vision-tables\.mjs$/);
       const pages = JSON.parse(await readFile(plan.args[GUEST_NODE_FLAGS.length + 1]!, "utf8"));
-      const result = actual.readVisionTablesBatch(pages);
+      const result = actual.readVisionTablesBatch(pages, plan.args.at(-1) === "--strict-region");
       await writeFile(plan.args[GUEST_NODE_FLAGS.length + 2]!, JSON.stringify(transform ? transform(result) : result));
       return { stdout: "", stderr: "" };
     }),
@@ -33,6 +35,100 @@ function vmRunner(transform?: (result: unknown[]) => unknown) {
 }
 
 afterEach(() => { vi.unstubAllEnvs(); guest.hostCalls = 0; });
+
+describe("raster table reconstruction from seeded bounds", () => {
+  const region = { pageNumber: 2, bbox: { x: 32, y: 141, width: 360, height: 175 } };
+  const raster = { path: "page-2.png", mimeType: "image/png", pageNumber: 2 };
+  const crop = { path: "page-2-crop.png", mimeType: "image/png" };
+  const table = [
+    "<table><thead>",
+    '<tr><th rowspan="2">Station</th><th colspan="2">Readings</th></tr>',
+    "<tr><th>Morning</th><th>Evening</th></tr>",
+    "</thead><tbody>",
+    "<tr><th>North &amp; West</th><td>7.2</td><td></td></tr>",
+    '<tr><td rowspan="2" colspan="3">No further readings</td></tr><tr></tr>',
+    "</tbody></table>",
+  ].join("");
+
+  function reader(text: string) {
+    const withRaster: ExecutorDeps["withRaster"] = async (pageNumber, fn) => {
+      expect(pageNumber).toBe(region.pageNumber);
+      return fn(raster);
+    };
+    const withCrop: ExecutorDeps["withCrop"] = async (pageRaster, bbox, fn) => {
+      expect(pageRaster).toBe(raster);
+      expect(bbox).toEqual(region.bbox);
+      return fn(crop);
+    };
+    return { withRaster, withCrop, runner: vmRunner(), readCrop: vi.fn(async () => text) };
+  }
+
+  it("reads only the crop and preserves every cell, section, span and blank", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const deps = reader(table);
+    const result = await reconstructRasterTable(region, deps);
+    expect(deps.readCrop).toHaveBeenCalledExactlyOnceWith({
+      crop, pageNumber: 2, prompt: expect.stringContaining("rowspan and colspan"), signal: undefined,
+    });
+    expect(deps.runner.run).toHaveBeenCalledTimes(1);
+    expect(deps.runner.run).toHaveBeenCalledWith(expect.objectContaining({ maxOutputBytes: 512 * 1024 }), undefined);
+    const cell = (t: string, h: boolean, rs = 1, cs = 1) => ({ t, h, rs, cs });
+    expect(result?.rows).toEqual([
+      { head: true, cells: [cell("Station", true, 2), cell("Readings", true, 1, 2)] },
+      { head: true, cells: [cell("Morning", true), cell("Evening", true)] },
+      { head: false, cells: [cell("North & West", true), cell("7.2", false), cell("", false)] },
+      { head: false, cells: [cell("No further readings", false, 2, 3)] },
+      { head: false, cells: [] },
+    ]);
+    expect(result?.markup?.replaceAll("\n", "")).toBe(table);
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it.each([
+    "",
+    "Unrelated prose " + table,
+    table + table,
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>C</td></tr></table>",
+    '<table><tr><td rowspan="2">A</td></tr></table>',
+    '<table><tr><td rowspan="0">A</td></tr></table>',
+    '<table><tr><td colspan="101">A</td></tr></table>',
+    '<table><tbody><tr><td rowspan="2">A</td></tr></tbody><tbody><tr></tr></tbody></table>',
+    '<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>',
+    "x".repeat(256 * 1024 + 1),
+  ])("refuses output without one complete rectangular table (%#)", async (text) => {
+    expect(await reconstructRasterTable(region, reader(text))).toBeNull();
+  });
+
+  it("does not fall back when the parser VM refuses the job", async () => {
+    const deps = reader(table);
+    deps.runner.run.mockRejectedValueOnce(new Error("parser VM unavailable"));
+    await expect(reconstructRasterTable(region, deps)).rejects.toThrow("parser VM unavailable");
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it("refuses a region guest response over the byte limit before parsing it", async () => {
+    const deps = reader(table);
+    deps.runner.run.mockImplementationOnce(async (plan) => {
+      await writeFile(plan.args[GUEST_NODE_FLAGS.length + 2]!, "x".repeat(512 * 1024 + 1));
+      return { stdout: "", stderr: "" };
+    });
+    await expect(reconstructRasterTable(region, deps)).rejects.toThrow("vision table result exceeds limit");
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it("refuses a table whose escaped markup exceeds the renderer limit", async () => {
+    const cell = "<td>" + "&amp;".repeat(8_000) + "</td>";
+    const deps = reader(`<table><tr>${cell}${cell}</tr></table>`);
+    expect(await reconstructRasterTable(region, deps)).toBeNull();
+    expect(deps.runner.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses invalid bounds before obtaining a raster", async () => {
+    const deps = { ...reader(table), withRaster: vi.fn() };
+    expect(await reconstructRasterTable({ ...region, bbox: { ...region.bbox, x: NaN } }, deps)).toBeNull();
+    expect(deps.withRaster).not.toHaveBeenCalled();
+  });
+});
 
 describe("service profile: model HTML tables are parsed only in the VM", () => {
   it("sends every page of a document to one VM job and renders the typed result", async () => {

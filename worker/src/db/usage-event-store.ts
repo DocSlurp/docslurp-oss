@@ -6,6 +6,19 @@ import type { JSONValue, PendingQuery, Sql } from "postgres";
 import type { UsageEvent } from "../models.js";
 import { billableCents, receiptId } from "../pipeline/usage-ledger.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
+import { chargeComparison, observeDuplicateBilling, skippedCharges } from "./duplicate-billing-observation.js";
+
+type AfterCommit = { client: Sql<Record<string, unknown>>; callbacks: Array<() => Promise<void>> };
+
+function queueDuplicateBilling(
+  afterCommit: AfterCommit | undefined,
+  scope: { orgId: string | null; projectId: string | null },
+  skipped: ReturnType<typeof skippedCharges>,
+): void {
+  if (afterCommit && scope.orgId && skipped.length > 0) {
+    afterCommit.callbacks.push(() => observeDuplicateBilling(afterCommit.client, scope, skipped));
+  }
+}
 
 /** Minimal immutable run snapshot needed to scope and price persisted events. */
 export type RunUsageState = {
@@ -81,27 +94,29 @@ function runUsageRows(client: Sql<Record<string, unknown>>, state: RunUsageState
   const scope = runUsageScope(state);
   return inPageOrder(usageEvents).map((event) => {
     const usage = applySpeedBoostUnitCharge(event, state.usageLedger.speedBoost);
-    return ({
-    id: receiptId(usage),
-    user_id: state.run.userId,
-    run_id: state.run.id,
-    // Tenant columns (migration 0041): spend outlives run and project deletion.
-    org_id: scope.orgId,
-    project_id: scope.projectId,
-    api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId,
-    provider: usage.provider,
-    model: usage.model,
-    metric: usage.metric,
-    amount: usage.amount,
-    unit: usage.unit,
-    // Customer credits: only price-card unit charges bill (sub-cent precision kept);
-    // provider and compute cost stay in metadata for our own reports.
-    cost_cents: billableCents(usage),
-    input_tokens: usage.inputTokens ?? 0,
-    output_tokens: usage.outputTokens ?? 0,
-    // runId keeps the event classified as ingest spend after the run is deleted.
-    metadata: toJson(client, { ...persistedMetadata(usage), runId: state.run.id }),
-  });
+    const id = receiptId(usage);
+    return {
+      id,
+      comparison: chargeComparison(id, usage, state.run.id),
+      user_id: state.run.userId,
+      run_id: state.run.id,
+      // Tenant columns (migration 0041): spend outlives run and project deletion.
+      org_id: scope.orgId,
+      project_id: scope.projectId,
+      api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId,
+      provider: usage.provider,
+      model: usage.model,
+      metric: usage.metric,
+      amount: usage.amount,
+      unit: usage.unit,
+      // Customer credits: only price-card unit charges bill (sub-cent precision kept);
+      // provider and compute cost stay in metadata for our own reports.
+      cost_cents: billableCents(usage),
+      input_tokens: usage.inputTokens ?? 0,
+      output_tokens: usage.outputTokens ?? 0,
+      // runId keeps the event classified as ingest spend after the run is deleted.
+      metadata: toJson(client, { ...persistedMetadata(usage), runId: state.run.id }),
+    };
   });
 }
 
@@ -136,6 +151,8 @@ export async function persistRunUsageEvents(args: {
   client: Sql<Record<string, unknown>>;
   state: RunUsageState;
   usageEvents: UsageEvent[];
+  /** Supply the pool and invoke collected callbacks only after a successful commit. */
+  afterCommit?: AfterCommit;
 }): Promise<number> {
   const { client, state, usageEvents } = args;
   if (usageEvents.length === 0) {
@@ -145,13 +162,13 @@ export async function persistRunUsageEvents(args: {
   const rows = runUsageRows(client, state, usageEvents);
   const inserted: Array<{ id: string; cost_cents: number }> = [];
   for (const batch of batchedRows(rows)) {
-    inserted.push(
-      ...(await client<{ id: string; cost_cents: number }[]>`
-        insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
-        on conflict (id) do nothing
-        returning id, cost_cents
-      `),
-    );
+    const written = await client<{ id: string; cost_cents: number }[]>`
+      insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
+      on conflict (id) do nothing
+      returning id, cost_cents
+    `;
+    inserted.push(...written);
+    if (args.afterCommit) queueDuplicateBilling(args.afterCommit, runUsageScope(state), skippedCharges(batch, written));
   }
   const charged = chargedVisionTickets(usageEvents);
   const orgId = runUsageScope(state).orgId;
@@ -187,10 +204,16 @@ export function runUsageEventStatements(args: {
   client: Sql<Record<string, unknown>>;
   state: RunUsageState;
   usageEvents: UsageEvent[];
-}): { statements: PendingQuery<any>[]; cost: (results: readonly unknown[][]) => number } {
+}): {
+  statements: PendingQuery<any>[];
+  cost: (results: readonly unknown[][]) => number;
+  observe: (pool: Sql<Record<string, unknown>>, results: readonly unknown[][]) => Promise<void>;
+} {
   const { client, state, usageEvents } = args;
-  const orgId = state.run.orgId;
-  const statements = batchedRows(runUsageRows(client, state, usageEvents)).map((batch) => {
+  const scope = runUsageScope(state);
+  const orgId = scope.orgId;
+  const batches = batchedRows(runUsageRows(client, state, usageEvents));
+  const statements = batches.map((batch) => {
     // Rich charges this statement inserts remove their reading request from the org's uncharged count.
     const ids = new Set(batch.map((row) => row.id));
     const charged = chargedVisionTickets(usageEvents.filter((usage) => usage.id !== undefined && ids.has(usage.id)));
@@ -236,6 +259,14 @@ export function runUsageEventStatements(args: {
   });
   return {
     statements,
+    observe: (pool, results) => {
+      function* skipped() {
+        for (const [index, batch] of batches.entries()) {
+          yield* skippedCharges(batch, results[index] as { id: string }[]);
+        }
+      }
+      return observeDuplicateBilling(pool, scope, skipped());
+    },
     cost: (results) => results.reduce((sum: number, rows) => sum + rows.reduce((inner: number, row) => inner + Number((row as { cost_cents?: unknown }).cost_cents ?? 0), 0), 0),
   };
 }
@@ -251,39 +282,46 @@ export async function persistScopedUsageEvents(args: {
   scope: { orgId: string | null; projectId: string | null; apiKeyId?: string | null };
   usageEvents: UsageEvent[];
   debitMetadata?: Record<string, unknown>;
+  /** Supply the pool and invoke collected callbacks only after a successful commit. */
+  afterCommit?: AfterCommit;
 }): Promise<number> {
   const { client, scope, usageEvents, userId } = args;
   if (usageEvents.length === 0) return 0;
-  const rows = usageEvents.map((usage) => ({
-    id: receiptId(usage),
-    user_id: userId,
-    run_id: null,
-    provider: usage.provider,
-    model: usage.model,
-    metric: usage.metric,
-    amount: usage.amount,
-    unit: usage.unit,
-    cost_cents: billableCents(usage),
-    input_tokens: usage.inputTokens ?? 0,
-    output_tokens: usage.outputTokens ?? 0,
-    metadata: toJson(client, {
-      ...persistedMetadata(usage),
-      ...(scope.projectId ? { projectId: scope.projectId } : {}),
-      ...(scope.orgId ? { orgId: scope.orgId } : {}),
-    }),
-    org_id: scope.orgId,
-    project_id: scope.projectId,
-    api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId ?? null,
-  }));
+  const rows = usageEvents.map((usage) => {
+    const id = receiptId(usage);
+    return {
+      id,
+      comparison: args.afterCommit && scope.orgId ? chargeComparison(id, usage, null) : undefined,
+      user_id: userId,
+      run_id: null,
+      provider: usage.provider,
+      model: usage.model,
+      metric: usage.metric,
+      amount: usage.amount,
+      unit: usage.unit,
+      cost_cents: billableCents(usage),
+      input_tokens: usage.inputTokens ?? 0,
+      output_tokens: usage.outputTokens ?? 0,
+      metadata: toJson(client, {
+        ...persistedMetadata(usage),
+        ...(scope.projectId ? { projectId: scope.projectId } : {}),
+        ...(scope.orgId ? { orgId: scope.orgId } : {}),
+      }),
+      org_id: scope.orgId,
+      project_id: scope.projectId,
+      api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId ?? null,
+    };
+  });
   let cost = 0;
   for (const batch of batchedRows(rows)) {
+    const compare = batch.some((row) => row.comparison !== undefined);
     const insert = client`
       insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
       on conflict (id) do nothing
-      returning cost_cents
+      returning cost_cents ${compare ? client`, id` : client``}
     `;
     const [total] = scope.orgId
-      ? await client<{ cents: number }[]>`
+      ? await client<{ cents: number; inserted_ids?: string[] }[]>`
         with inserted as (${insert}), total as (select coalesce(sum(cost_cents), 0) as cents from inserted),
         debit as (
           select enqueue_org_credit_debit(
@@ -291,12 +329,17 @@ export async function persistScopedUsageEvents(args: {
             ${toJson(client, args.debitMetadata ?? {})}
           ) from total where total.cents > 0
         )
-        select cents, (select count(*) from debit) as debits from total
+        select cents, (select count(*) from debit) as debits
+          ${compare ? client`, array(select id from inserted) as inserted_ids` : client``}
+        from total
       `
       : await client<{ cents: number }[]>`
         with inserted as (${insert}) select coalesce(sum(cost_cents), 0) as cents from inserted
       `;
     cost += Number(total?.cents ?? 0);
+    if (total && "inserted_ids" in total && total.inserted_ids) {
+      queueDuplicateBilling(args.afterCommit, scope, skippedCharges(batch, total.inserted_ids.map((id) => ({ id }))));
+    }
   }
   return cost;
 }

@@ -73,7 +73,7 @@ function readCache(cache: XmlElement, numeric: boolean): CellValue[] {
   return out;
 }
 
-function readData(el: XmlElement | null, resolve: RefResolver | null): DataRead | null {
+function readData(el: XmlElement | null, resolve: RefResolver | null, categoryLabels = false): DataRead | null {
   if (!el) return null;
   for (const ref of elementChildren(el)) {
     const numeric = ref.local === "numRef" || ref.local === "numLit";
@@ -94,7 +94,13 @@ function readData(el: XmlElement | null, resolve: RefResolver | null): DataRead 
       }
       const formula = textContent(firstChild(ref, "f")).trim();
       const resolved = formula && resolve ? resolve(formula) : null;
-      if (resolved) return { values: numeric ? resolved.map((v) => finiteOrNull(typeof v === "number" ? v : v ?? "")) : resolved, formatCode: null, resolved: true, missing: false };
+      if (resolved) {
+        // An uncached category numRef can point to text cells. Use their worksheet types for axis labels.
+        const values = numeric && !categoryLabels
+          ? resolved.map((v) => finiteOrNull(typeof v === "number" ? v : v ?? ""))
+          : resolved;
+        return { values, formatCode: null, resolved: true, missing: false };
+      }
       return { values: [], formatCode: null, resolved: false, missing: true };
     }
   }
@@ -198,7 +204,7 @@ export function parseChartXml(xml: string, resolve: RefResolver | null = null): 
         const s = tx?.values.map((v) => (v === null ? "" : String(v))).join(" ") ?? "";
         return cleanLabel(s) || `Series ${totalSeries}`;
       })();
-      const cats = readData(firstChild(ser, xyPlot ? "xVal" : "cat"), resolve);
+      const cats = readData(firstChild(ser, xyPlot ? "xVal" : "cat"), resolve, !xyPlot);
       const vals = readData(firstChild(ser, xyPlot ? "yVal" : "val"), resolve);
       const sizes = plotEl.local === "bubbleChart" ? readData(firstChild(ser, "bubbleSize"), resolve) : null;
       if (!vals || vals.missing || !vals.values.length) { missingSeries++; continue; }

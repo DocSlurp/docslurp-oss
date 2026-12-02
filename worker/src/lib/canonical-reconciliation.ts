@@ -21,6 +21,8 @@ export interface CanonicalReplacementSource {
 export interface CanonicalPageReplacement {
   pageNumber: number;
   markdown: string;
+  /** Add specialist blocks while keeping the page’s existing blocks and provenance. */
+  append?: boolean;
   source: CanonicalReplacementSource;
 }
 
@@ -61,7 +63,7 @@ export function reconcileCanonicalArtifacts(args: {
   const pageCount = Math.max(1, canonicalDocument.stats.pageCount);
 
   for (const replacement of selectBestReplacementPerPage(args.replacements)) {
-    const replacedBlockIds = canonicalDocument.blocks
+    const replacedBlockIds = replacement.append ? [] : canonicalDocument.blocks
       .filter((block) => block.pageNumber === replacement.pageNumber)
       .map((block) => block.id);
     const rejectionReason = validateReplacement({
@@ -245,7 +247,10 @@ function reconcileBlocks(
       continue;
     }
 
-    const replacedBlocks = blocksByPage.get(pageNumber) ?? [];
+    const existingBlocks = blocksByPage.get(pageNumber) ?? [];
+    const prefix = `${document.documentId}:${replacement.append ? "region" : "reconciled"}:${pageNumber.toString().padStart(4, "0")}:`;
+    if (replacement.append) reconciled.push(...existingBlocks.filter((block) => !block.id.startsWith(prefix)));
+    const replacedBlocks = replacement.append ? [] : existingBlocks;
     const specialistDocument = buildCanonicalDocumentFromMarkdown({
       documentId: document.documentId,
       text: replacement.markdown,
@@ -256,9 +261,7 @@ function reconcileBlocks(
     specialistDocument.blocks.forEach((block, index) => {
       reconciled.push({
         ...block,
-        id: `${document.documentId}:reconciled:${pageNumber.toString().padStart(4, "0")}:${index
-          .toString()
-          .padStart(4, "0")}`,
+        id: `${prefix}${index.toString().padStart(4, "0")}`,
         pageNumber,
         bbox: null,
         metadata: {

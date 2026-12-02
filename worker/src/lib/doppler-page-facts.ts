@@ -94,6 +94,8 @@ export interface DopplerGeometry {
   userUnit: number;
   mediaBox?: Box;
   cropBox?: Box;
+  /** A producer supplied a box that failed validation. Its placement frame cannot authorize a crop. */
+  rasterCropFrameUnknown?: true;
 }
 
 export interface DopplerTextFacts {
@@ -507,11 +509,15 @@ function family<T>(source: unknown, required: Record<string, (v: unknown) => unk
 // ── Families ──
 
 function geometry(value: unknown): DopplerGeometry | undefined {
-  return family<DopplerGeometry>(value, {
+  const result = family<DopplerGeometry>(value, {
     // A page side is a size: negative is not a fact.
     widthPt: (v) => nonNegative(v, 1e9), heightPt: (v) => nonNegative(v, 1e9), rotation: (v) => oneOf([0, 90, 180, 270] as const, v),
     userUnit: (v) => typeof v === "number" && Number.isFinite(v) && v >= 0.0001 && v <= 1_000_000 ? v : undefined,
   }, { mediaBox: box, cropBox: box });
+  if (result && isObj(value) && (value.rasterCropFrameUnknown === true || (has(value, "mediaBox") && !result.mediaBox) || (has(value, "cropBox") && !result.cropBox))) {
+    result.rasterCropFrameUnknown = true;
+  }
+  return result;
 }
 
 function text(value: unknown): DopplerTextFacts | undefined {

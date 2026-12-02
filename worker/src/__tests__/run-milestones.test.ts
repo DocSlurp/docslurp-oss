@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const recorded: Array<{ name: string; value: number; labels: Record<string, string>; kind: string }> = [];
+const emitTelemetryLog = vi.fn<typeof import("@docslurp/shared/observability").emitTelemetryLog>();
 vi.mock("@docslurp/shared/observability", () => ({
+  emitTelemetryLog,
   pageCountBucket: (pages: number) => pages < 1 ? "unknown" : pages === 1 ? "1" : pages <= 10 ? "2-10" : pages <= 100 ? "11-100" : pages <= 1000 ? "101-1000" : "1001+",
   recordPipelineTelemetry: (name: string, value: number, labels: Record<string, string> = {}, kind = "counter") => {
     recorded.push({ name, value, labels, kind });
@@ -9,7 +11,7 @@ vi.mock("@docslurp/shared/observability", () => ({
 }));
 
 const {
-  finalPageStage, noteDocumentStageComplete, pageCountsFinal, noteRunMilestone, noteRunOutcome, noteRunPageStage, recordPagesRouted, recordRunOutcome,
+  finalPageStage, noteDocumentStageComplete, pageCountsFinal, noteRunMilestone, noteRunOutcome, noteRunPageStage, recordDocumentStageRetry, recordPagesRouted, recordRunOutcome,
   resetRunMilestoneMemory, workerStartKind,
 } = await import("../pipeline/run-milestones.js");
 const { defaultPipelineFeatures: DEFAULT_PIPELINE } = await import("@docslurp/shared");
@@ -29,7 +31,7 @@ function state(store: ReturnType<typeof fakeStore>, runId = "run-1") {
   return { run: { id: runId, pipeline: DEFAULT_PIPELINE, createdAt: new Date(Date.now() - 30_000), pagesTotal: 12 }, store } as never;
 }
 
-beforeEach(() => { recorded.length = 0; resetRunMilestoneMemory(); });
+beforeEach(() => { recorded.length = 0; emitTelemetryLog.mockClear(); resetRunMilestoneMemory(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("run milestones", () => {
@@ -90,6 +92,7 @@ describe("run milestones", () => {
     await noteRunOutcome(fakeStore({ outcome_recorded: null }), run, "failed", "embed");
     await noteRunOutcome(undefined, run, "failed", "embed");
     expect(recorded.filter((entry) => entry.name === "run.outcomes").map((entry) => entry.labels)).toEqual([{ outcome: "completed", pages: "2-10" }]);
+    expect(emitTelemetryLog.mock.calls.filter(([log]) => log.eventName === "docslurp.rollout.run.terminal")).toHaveLength(1);
   });
 
   it("stamps first-extracted on an extraction stage and first-completed on the plan's last page stage", async () => {
@@ -128,6 +131,32 @@ describe("run milestones", () => {
     expect(rates).toHaveLength(1);
     expect(rates[0]!.value).toBeGreaterThan(290);
     expect(rates[0]!.value).toBeLessThanOrEqual(300);
+  });
+
+  it.each(["completed", "completed_with_failures", "failed"] as const)("emits one fixed rollout event for a %s run", (outcome) => {
+    const run = { id: "run-9", createdAt: new Date(Number.NaN), pagesTotal: 600 };
+    recordRunOutcome(run, outcome, "customer.pdf");
+    expect(emitTelemetryLog.mock.calls).toStrictEqual([[{
+      severityText: "info",
+      body: "Worker rollout terminal run",
+      eventName: "docslurp.rollout.run.terminal",
+      attributes: { "docslurp.rollout.outcome": outcome },
+    }]]);
+  });
+
+  it("emits one fixed rollout event for a stage retry", () => {
+    recordDocumentStageRetry("embed", "provider_timeout");
+    expect(emitTelemetryLog.mock.calls).toStrictEqual([[{
+      severityText: "info",
+      body: "Worker rollout stage retry",
+      eventName: "docslurp.rollout.stage.retry",
+    }]]);
+    expect(recorded).toEqual([{
+      name: "document.stage.retries",
+      value: 1,
+      labels: { stage: "embed", reason: "provider_timeout" },
+      kind: "counter",
+    }]);
   });
 
   it("skips empty route counts and collapses unbounded reasons", () => {

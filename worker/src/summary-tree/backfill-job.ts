@@ -549,6 +549,7 @@ async function runClaimedJob(
     if (isModelCall) { callsThisClaim += 1; unsettledCalls -= 1; }
     persisting = persisting.then(async () => {
       try {
+        const callbacks: Array<() => Promise<void>> = [];
         const persistedCost = await sql.begin(async (tx) => {
           const client = tx as unknown as Client;
           // The call's own usage (provider cost, never billed) and its unit charge, with the organization's credit
@@ -570,6 +571,7 @@ async function runClaimedJob(
               metadata: { ...input.metadata, summaryTreeJobId: job.id },
             }, ...(charge ? [{ ...charge, metadata: { ...charge.metadata, summaryTreeJobId: job.id } }] : [])],
             debitMetadata: { summaryTreeJobId: job.id },
+            afterCommit: { client: sql, callbacks },
           });
           const settledCost = charge ? debited : costCents;
           // Not fenced by the lease: the call returned, whoever holds the job now.
@@ -586,6 +588,7 @@ async function runClaimedJob(
           return settledCost;
         });
         spentCents += persistedCost - costCents;
+        for (const callback of callbacks) void callback();
       } catch (error) {
         // A call whose usage could not be recorded ends the job: nothing more is spent unrecorded.
         persistError ??= error;

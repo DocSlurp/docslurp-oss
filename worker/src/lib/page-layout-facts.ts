@@ -1,4 +1,4 @@
-import type { PageLayoutImage, PageTable } from "@docslurp/shared";
+import { mixedRasterRegionSchema, type AdaptivePageRoutingEntry, type PageLayoutImage, type PageTable } from "@docslurp/shared";
 
 import { parsePageEncodingRoute, type PageEncodingRoute } from "./doppler-encoding-facts.js";
 import { pageSize } from "./page-evidence.js";
@@ -17,6 +17,10 @@ export interface PageLayoutFacts {
   tableCoverage: number | null;
   /** The page's visible box in points (the walker's measure of the page structure); null when unknown. */
   widthPt?: number | null;
+  /** The placements and page raster share the same displayed coordinate frame. */
+  rasterCropFrame?: true;
+  /** A crop derived independently from validated VM facts when the base layout lacks suitable placements. */
+  mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   heightPt?: number | null;
   /** Words of the text layer drawn invisibly (render mode 3: an OCR layer over a scan); absent when unknown. */
   invisibleWords?: number | null;
@@ -55,6 +59,8 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
         bitsPerComponent: num(image.bitsPerComponent), colorSpace: typeof image.colorSpace === "string" ? image.colorSpace : "other",
         encoding: typeof image.encoding === "string" ? image.encoding : "other", ppi, bytesPerPixel: num(image.bytesPerPixel),
         repeated: image.repeated === true, wordsInside: num(image.wordsInside),
+        ...(typeof image.cropWordsInside === "number" && Number.isSafeInteger(image.cropWordsInside) && image.cropWordsInside >= 0
+          ? { cropWordsInside: image.cropWordsInside } : {}),
       } satisfies PageLayoutImage;
     }) : null;
     const tables = Array.isArray(page.tables) ? (page.tables as Array<Record<string, unknown>>).slice(0, 64).map((table) => ({
@@ -71,9 +77,12 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
     const textLayer = typeof page.textLayer === "string" && TEXT_LAYERS.has(page.textLayer) ? page.textLayer as NonNullable<PageLayoutFacts["textLayer"]> : null;
     // Encodings stored with the page: re-derived from their flags (never trusted as a stored route), unknown when malformed.
     const encodings = page.encodings === undefined ? undefined : parsePageEncodingRoute(page.encodings);
+    const region = page.mixedRasterRegion === undefined ? null : mixedRasterRegionSchema.safeParse(page.mixedRasterRegion);
     out.set(pageNumber, { images, tables, words: num(page.words), grids, tableCoverage: num(page.tableCoverage),
       ...(grids === null && page.gridsUnknown === true ? { gridsUnknown: true as const } : {}),
       ...(size ? { widthPt: size.widthPt, heightPt: size.heightPt } : {}),
+      ...(page.rasterCropFrame === true ? { rasterCropFrame: true as const } : {}),
+      ...(region?.success ? { mixedRasterRegion: region.data } : {}),
       ...(invisibleWords !== null ? { invisibleWords } : {}), ...(textLayer !== null ? { textLayer } : {}),
       ...(encodings ? { encodings } : {}) });
   }

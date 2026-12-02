@@ -570,6 +570,19 @@ export class PdfRasterCache {
     }
   }
 
+  /** Source-bound point dimensions for checking a crop, including when the raster itself is cached. */
+  async pageSizeForCrop(document: Document, runId: string, pageNumber: number, signal?: AbortSignal): Promise<PdfPageSize | null> {
+    if (!sniffedPdf(document) || !Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > document.pageCount) return null;
+    const source = await this.sources.acquire(document);
+    try {
+      const lanes = this.options.pdftoppmConcurrency ?? defaultPdftoppmConcurrency();
+      const { sizes } = await this.measurePageSizes(document, runId, source, [pageNumber], lanes, signal);
+      return sizes.get(pageNumber) ?? null;
+    } finally {
+      await source.release();
+    }
+  }
+
   async renderSelectedPages(args: {
     document: Document;
     runId: string;

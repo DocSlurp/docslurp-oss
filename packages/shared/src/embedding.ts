@@ -1260,6 +1260,13 @@ export const adaptiveOcrDecisionSchema = z.object({
 });
 export type AdaptiveOcrDecision = z.infer<typeof adaptiveOcrDecisionSchema>;
 
+/** One crop in displayed CropBox points, with a top-left origin. */
+export const mixedRasterRegionSchema = z.object({
+  bbox: z.object({ x: z.number().nonnegative(), y: z.number().nonnegative(), width: z.number().positive(), height: z.number().positive() }),
+  widthPt: z.number().positive(),
+  heightPt: z.number().positive(),
+});
+
 export const adaptivePageRoutingEntrySchema = z.object({
   pageNumber: z.number().int().positive(),
   route: adaptivePageRouteSchema,
@@ -1271,6 +1278,7 @@ export const adaptivePageRoutingEntrySchema = z.object({
     .array(adaptiveSpecializedContentEntrySchema)
     .default([]),
   ocrDecision: adaptiveOcrDecisionSchema.optional(),
+  mixedRasterRegion: mixedRasterRegionSchema.optional(),
 });
 export type AdaptivePageRoutingEntry = z.infer<
   typeof adaptivePageRoutingEntrySchema

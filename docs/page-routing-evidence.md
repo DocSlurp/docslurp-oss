@@ -63,3 +63,28 @@ A page bills Rich only when a vision/OCR model read it, recorded per page in the
 per page: Rich reads outside `1..page_count` or repeated reads cannot cancel another page's Fast charge. The `scanned`
 (`text_bytes = 0 and image_count > 0`) and image-file rules are gone. An uploaded image the extractor OCR'd records its
 read on the ledger in extract-markdown, so it bills Rich through the same rule.
+
+### Embedded raster regions on pages with native text
+
+`DOCSLURP_MIXED_RASTER_REGIONS=on` enables a scoped read on the evidence-routing
+path when the run allows the Smartest rung without a ladder share cap, uses a
+page-transcription prompt, and has no active page router. The flag defaults to
+off. The classifier uses existing image placements and native word boxes to
+nominate the largest substantial, document-like inset per page. It requires
+native prose outside the inset, known empty word coverage inside it, and a
+valid displayed CropBox. It nominates at most four regions per document.
+
+The vision stage dispatches these as crops through existing isolated PDF
+raster and image codec paths. The usual privacy, attempt, and spend gates
+apply. A failed crop or refused read keeps the source page. Successful output
+is appended to the existing canonical blocks, and the vision manifest records
+the selected regions in top-left page points. Full-page reads still follow
+their existing evidence. A page with no qualified inset adds no crop or read.
+
+The crop path verifies the placement against source-bound page dimensions
+before converting points to pixels. A crop's standalone HTML table goes to the
+strict VM table reader. Only that reader's rebuilt markup preserves fully
+spanned rows in final page assembly. Unsupported tables are kept as inert
+text. Chart Markdown and ordinary model output keep their existing paths.
+A retry after a parser infrastructure failure can repeat a guarded crop read
+if the stage has yet to checkpoint.

@@ -1,3 +1,4 @@
+import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
 import { FIGURE_CHARTS_SCHEMA, FIGURE_CHARTS_SLOT, figureChartsHaveWork, figureChartsObjectName, figureChartsRequest, takeFigureCharts, validateFigureCharts, type TakenFigureCharts } from "../chart-export/figure-charts.js";
 import { createHash } from "node:crypto";
@@ -1997,11 +1998,23 @@ export class ExtractMarkdownStage implements Stage {
     await recordPageFacts(state, rows);
     console.log(`[doppler-page-facts] document=${document.id} evidence=built pages=${pageCount} evidencePages=${evidencePages} rows=${rows.length}${unpinned ? " rows-skipped=legacy-billing" : ""}`);
     const mathRead = candidate.plan.sandboxedPdf ? sandboxedPdfPageFactsMathRead(candidate.plan.sandboxedPdf) : false;
-    const layoutFacts = smartestRouting
+    let layoutFacts = smartestRouting
       ? candidate.layoutFacts
         ? withEncodingRoutes(candidate.layoutFacts, check.checked.facts, { mathRead }).layout
         : pageLayoutFactsFromDopplerFacts(check.checked.facts, { mathRead })
       : undefined;
+    if (mixedRasterRegionsEnabled() && ladderSkipsOcr(state.run.pipeline) && state.run.pipeline.visionFallback) {
+      const measured = pageLayoutFactsFromDopplerFacts(check.checked.facts);
+      const base = layoutFacts ?? candidate.layoutFacts ?? measured;
+      let enriched: typeof base | undefined;
+      for (const [pageNumber, layout] of measured) {
+        const region = !ocrPages.has(pageNumber) && discoverMixedRasterRegion(layout);
+        if (!region) continue;
+        enriched ??= new Map(base);
+        enriched.set(pageNumber, { ...(base.get(pageNumber) ?? layout), mixedRasterRegion: region });
+      }
+      layoutFacts = enriched ?? layoutFacts;
+    }
     return {
       pageImageEvidenceUri,
       layoutFacts,

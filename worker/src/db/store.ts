@@ -63,11 +63,29 @@ export class Store extends PostgresRunLedger {
 
   get mediaJournal(): PostgresMediaJournal { return new PostgresMediaJournal(this.sql); }
 
-  async close(): Promise<void> {
-    await this.runEvents.close().catch((error) => {
+  async close({ timeoutSeconds }: { timeoutSeconds?: number } = {}): Promise<void> {
+    const flush = this.runEvents.close().catch((error) => {
       console.warn(`[run-events] final flush failed: ${error instanceof Error ? error.message : String(error)}`);
     });
-    await this.sql.end();
+    if (timeoutSeconds === undefined) {
+      await flush;
+      await this.sql.end();
+      return;
+    }
+
+    const deadline = Date.now() + timeoutSeconds * 1_000;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([flush, new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn("[run-events] final flush exceeded the worker shutdown deadline");
+          resolve();
+        }, timeoutSeconds * 1_000).unref();
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+    await this.sql.end({ timeout: Math.max(0, deadline - Date.now()) / 1_000 });
   }
 
   get pageTasks(): PageTaskStore { return new PageTaskStore(this.sql, this.creditLeases); }
