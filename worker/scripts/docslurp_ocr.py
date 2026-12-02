@@ -891,7 +891,10 @@ def load_orientation_normalizer():
     module = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(module)
-        normalizer, _ = module.load_document_orientation(expected_digest=OCR_ORIENTATION_MODEL_SHA256)
+        # Page direction alone cannot safely distinguish upside-down pages from
+        # some upright right-to-left forms. Only correct sideways pages in OCR.
+        normalizer, _ = module.load_document_orientation(
+            expected_digest=OCR_ORIENTATION_MODEL_SHA256, sideways_only=True)
     except (OSError, ValueError):
         raise ModelRefused('orientation-model-invalid') from None
     return normalizer

@@ -633,6 +633,14 @@ class DecodedFrames(unittest.TestCase):
             self.assertEqual(corrected.tobytes(), image.transpose(Image.Transpose.ROTATE_90).tobytes())
             session.assert_called_once()
 
+            session.return_value.run.reset_mock()
+            session.return_value.run.side_effect = [probabilities(180)]
+            sideways_only, _ = orientation.load_document_orientation(model, sideways_only=True)
+            unchanged, status, angle, _, _ = sideways_only(image)
+            self.assertIs(unchanged, image)
+            self.assertEqual((status, angle), ('uncertain', 0))
+            session.return_value.run.assert_called_once()
+
 class PageBoundsTest(unittest.TestCase):
     """--pages bounds, checked before any model or decoder is touched."""
 
