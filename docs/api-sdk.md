@@ -885,6 +885,12 @@ for (const rec of report.recommendations) console.log(rec.severity, rec.title, r
 await client.getIngestReport("legal-contracts", { runId: run.id });
 ```
 
+A page with reason `vision-text-fallback` is searchable but was selected for a model read that every reader in the
+fallback ladder failed or refused, so it kept only its text layer or OCR text; its tables and layout may be incomplete.
+`report.visionFallback` lists those files and pages with a reviewed message (`visionTextFallbackMessage`); reprocess the
+file to read them again.
+
+
 ```bash
 curl --fail-with-body --silent --show-error \
   "$api_url/v1/projects/default/ingest-report?runId=$RUN_ID" \

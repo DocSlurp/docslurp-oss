@@ -13,7 +13,10 @@ export type IngestReportHistogram = {
   p95: number | null;
 };
 export type IngestReportPageReason =
-  | "scanned-no-vision" | "no-text" | "vision-failed" | "vision-page-limit" | "vision-cost-cap"
+  | "scanned-no-vision" | "kept-as-image" | "no-text" | "vision-failed" | "vision-page-limit" | "vision-cost-cap"
+  | "vision-stopped"
+  /** Selected for a model read, but every reader failed: searchable plain text whose tables and layout may be incomplete. */
+  | "vision-text-fallback"
   | "not-indexed" | "document-failed" | "processing";
 export type IngestReportPage = {
   documentId: string; filename: string; pageNumber: number;
