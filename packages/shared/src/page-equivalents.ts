@@ -10,7 +10,7 @@ import { measuredTextPages } from "./media-upload-estimate.js";
 
 /**
  * The largest area that still counts as one page, in square points: an A4 page (210 x 297 mm, 595.28 x 841.89 pt) plus
- * 3% (owner decision 2026-12-03). A4 is the larger of the two everyday page sizes, so A4 and US Letter pages, and scans
+ * 3%, rounded down (owner decision 2026-12-03). A4 is the larger of the two everyday page sizes, so A4 and US Letter pages, and scans
  * of them with a little overscan, are one page each. The Letter area used before made every A4 page (3.4% larger) count
  * as two.
  */
