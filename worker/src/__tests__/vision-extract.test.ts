@@ -893,7 +893,7 @@ describe("mixed raster tables through final page assembly", () => {
       const [mixed, ordinary] = (stored.get(uri!.replace("s3://b/", "")) as string).split("\f");
       expect(mixed?.match(new RegExp(native, "g"))).toHaveLength(1);
       expect(ordinary).toContain("<table>");
-      expect(ordinary).not.toContain("<tr></tr>");
+      expect(ordinary).toContain('<td rowspan="2">Station</td></tr>\n<tr></tr>');
       const dispatchesCrop = kind !== "flag-off" && kind !== "service";
       expect(crop).toHaveBeenCalledTimes(Number(dispatchesCrop));
       expect(renderSelectedPages).toHaveBeenCalledTimes(Number(dispatchesCrop));
