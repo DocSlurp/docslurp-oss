@@ -167,6 +167,7 @@ describe("forecastRunCost", () => {
       vision: { ...defaultPipelineFeatures.vision, modelUri: overrideUri },
     };
     expect(forecast(docs, overridden).maxCents).toBe(forecast(docs, picked).maxCents);
-    expect(forecast(docs, overridden).maxCents).not.toBe(base.maxCents);
+    // The ceiling can coincide (both bound a page by the same fallback step); the model's own estimate differs.
+    expect(forecast(docs, overridden).breakdown.vision).not.toBe(base.breakdown.vision);
   });
 });

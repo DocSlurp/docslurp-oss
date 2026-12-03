@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyIngestFailure, ingestReportFailuresSchema, publicFailureDetail } from "../ingest-report.js";
+import { classifyIngestFailure, ingestReportFailuresSchema, ingestReportPageReasonSchema, ingestReportVisionFallbackSchema, publicFailureDetail, visionTextFallbackMessage } from "../ingest-report.js";
 import { DOCUMENT_FAILURE_MARKERS, PUBLIC_ERROR_MESSAGES } from "../public-errors.js";
 
 const OCR_CRASH = "no extractor produced output: ocr=Error: OCR runtime unavailable for DOCSLURP_OCR_MODE=local: Error opening data file /opt/docslurp/ocr-models/pp-ocrv6-rec-small.onnx, poppler-text=Error: pdftotext failed";
@@ -84,5 +84,19 @@ describe("missing or unavailable converters classify as extractor failures, not 
   it("keeps OCR and unreadable-file causes ahead of it", () => {
     expect(classifyIngestFailure("OCR runtime unavailable for DOCSLURP_OCR_MODE=vm").reason).toBe("ocr_unavailable");
     expect(classifyIngestFailure("encrypted PDF: extractor unavailable").reason).toBe("unreadable_file");
+  });
+});
+
+describe("vision text fallback warning", () => {
+  it("names the pages, sorted and deduplicated, and never names a model or host", () => {
+    expect(visionTextFallbackMessage([3])).toBe("1 page (3) could not be read with the page reader and kept only plain text. Tables and layout on this page may be incomplete; reprocess the file to read it again.");
+    const many = visionTextFallbackMessage([12, 2, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    expect(many).toMatch(/^12 pages \(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, …\)/);
+    expect(many).not.toMatch(/glm|luna|haiku|openrouter|wafer/i);
+  });
+
+  it("reports the section by default so older reports still parse", () => {
+    expect(ingestReportVisionFallbackSchema.parse({ total: 1, pages: 2, examples: [{ documentId: "d", filename: "a.pdf", pages: [1, 2], pageCount: 2, message: "m" }] }).pages).toBe(2);
+    expect(ingestReportPageReasonSchema.parse("vision-text-fallback")).toBe("vision-text-fallback");
   });
 });

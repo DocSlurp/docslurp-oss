@@ -13,7 +13,10 @@ export type IngestReportHistogram = {
   p95: number | null;
 };
 export type IngestReportPageReason =
-  | "scanned-no-vision" | "no-text" | "vision-failed" | "vision-page-limit" | "vision-cost-cap"
+  | "scanned-no-vision" | "kept-as-image" | "no-text" | "vision-failed" | "vision-page-limit" | "vision-cost-cap"
+  | "vision-stopped"
+  /** Selected for a model read, but every reader failed: searchable plain text whose tables and layout may be incomplete. */
+  | "vision-text-fallback"
   | "not-indexed" | "document-failed" | "processing";
 export type IngestReportPage = {
   documentId: string; filename: string; pageNumber: number;
@@ -59,6 +62,11 @@ export type IngestReport = {
   stages: { failed: Array<{ stage: string; documents: number }>; skipped: Array<{ stage: string; reason: string; documents: number }> };
   media: { audioFiles: number; videoFiles: number; mediaSeconds: number | null; mediaFilesWithoutText: number };
   tables: { pages: number; documents: number };
+  /**
+   * Pages selected for a model read that every reader in the fallback ladder failed or refused: they kept only their
+   * text. Absent from reports of servers that predate it.
+   */
+  visionFallback?: { total: number; pages: number; examples: Array<{ documentId: string; filename: string; pages: number[]; pageCount: number; message: string }> };
   performance: { costCents: number | null; billedCostCents?: number | null; computeEstimated?: boolean; pagesPerMinute: number | null; minutesPer100Pages: number | null; pagesPerDollar: number | null; runs: number; basis: "run-wall-time-including-queue" };
   coverage: { factsSince: string; documentsWithFacts: number; documentsWithoutFacts: number; note: string | null };
   config: Array<{ key: string; label: string; value: string; note: string }>;

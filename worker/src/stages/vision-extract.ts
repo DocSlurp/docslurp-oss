@@ -2358,6 +2358,11 @@ export class VisionExtractStage implements Stage {
     }
     for (const page of failedPages) {
       if (page.outcome === "blank-render") continue;
+      // A page selected for a model read that keeps only its text (every ladder step failed or was refused): a failed
+      // read the ingest report warns about (page reason `vision-text-fallback`) and SigNoz alerts on.
+      if (page.fallbackText && page.outcome !== "ladder-capped" && page.outcome !== "unverified-render") {
+        console.warn(`[vision-ladder] text-fallback org=${state.run.orgId ?? "none"} run=${state.run.id} document=${document.id} page=${page.pageNumber} outcome=${page.outcome}`);
+      }
       recordPageEscalation("vision", page.outcome, 1);
       state.pendingPerformance.push({
         documentId: document.id,

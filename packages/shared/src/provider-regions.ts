@@ -107,6 +107,8 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "openai": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "parasail": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "pareto-alpha": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
+  // Listed 2026-12-03 (a GLM 5.3 Flash host): headquarters US, datacenters US.
+  "pareto-inference": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "particle-ai": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "perceptron": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "perplexity": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },

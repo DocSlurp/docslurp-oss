@@ -176,6 +176,29 @@ individual text stages no longer choose a fixed model.
 
 The default vision route is `llm://openrouter/z-ai/glm-5.3-flash` (profile
 `good-fast-hosted`). It uses Wafer US, Friendli and InferenceNet US.
+
+#### Vision host sets
+
+Each model DocSlurp sends pages to on its own (GLM 5.3 Flash, GPT-6 Luna) has one host set in
+`packages/shared/src/vision-host-sets.ts`. It is the single list behind the model's vision profile
+allowlist, its catalog route and its capability pool members, and it carries two per-request price
+ceilings:
+
+- **Best band:** the `max_price` of the default page read and of the GLM OCR second read. OpenRouter
+  routes only to listed hosts at or under it, so a host that lowers its price joins the band and one
+  that raises it leaves without a code change. When no host is under it, the request is refused
+  unbilled and the fallback ladder takes over.
+- **Wide band (the model's list price):** the `max_price` of the ladder's same-model step, so a read the
+  best band cannot serve tries the model's other hosts before another model. When the automatic-call
+  margin gate refuses that step at the wide band, it is sent under the best band instead.
+
+Neither band allows a per-image fee. Every host has a stated US or EU region
+([provider regions](provider-regions.md)) and is not China-owned. A host is sent pages only once it is
+measured on the page-OCR development split; a host with a stated region and no measurement is listed as
+a candidate and never routed. To promote one, measure it and add its composite and eval run. A host
+passes on two repeats against a same-run control of a measured host: composite within 0.01, each tolerant
+component within 0.03, no page lost. CoreWeave, Inceptron, DeepInfra and Venice were promoted this way on
+2026-12-03. Inceptron is in the EU, so the GLM pool member ids now end in `.eu+us`.
 GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
 `DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the
@@ -203,16 +226,35 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Fireworks and Parasail (US), lowest latency first ([provider regions](provider-regions.md)). |
 | `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
 | `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. |
-| `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses Wafer US, Friendli and InferenceNet US. |
+| `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
-`DOCSLURP_VISION_POOL_FALLBACK=on` allows inherited GLM page reads to try Luna
-after an eligible outage or an automatic admission refusal. This covers the main
-vision stage, document-map OCR, and deferred materialization. A configured project
-fallback takes precedence. Each attempted route must pass its admission checks.
-The flag defaults to off. Enable it on the worker and the API/app when relying on
-pool fallback so the cost preview includes the same route. A hard model-policy
-denial surfaces as an extraction error or a deferred page failure.
+A page read that fails or is refused steps down a fallback ladder before it keeps
+only its text: the same model on its pool route's other providers (inherited GLM
+reads only), then the vision pool's other automatic members (Luna is not one
+while no endpoint with its measured hosts' tags is listed), then the OCR pool's
+second-read models not already tried (Qwen3-VL). This covers the main vision
+stage, document-map OCR, and deferred materialization. A configured project
+fallback takes precedence and is the only step. The primary of a page read with
+a ladder is sent with no transport retries, so a failing host costs one request
+and the next step (the model's other hosts) still fits the page's attempt bound
+(`VISION_PAGE_ATTEMPTS`). Each step must pass its admission checks; a fallback
+step, the project's own named fallback included, is held to
+`DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN` (default 0.8: a bounded loss on one page
+beats dropping it to text). This makes the fallback margin, not
+`DOCSLURP_AUTOMATIC_MIN_MARGIN`, the floor for default page reads: raising only
+the main margin moves reads onto the ladder rather than stopping them. Only an
+unbilled outage or refusal moves to the next step. When every step is refused or
+unavailable the page keeps its text (`VisionLadderExhaustedError`, which never
+fails the document; a retryable outage is retried as a page task instead). A page
+that keeps only its text after every step is a failed read: the ingest report
+flags it (page reason `vision-text-fallback`) and the worker logs
+`[vision-ladder] text-fallback`.
+The ladder is on by default, also for self-hosted deployments;
+`DOCSLURP_VISION_POOL_FALLBACK=off` (or `0`, `false`, `no`, `disabled`) turns it off.
+Set the same value on the worker and the API/app so the cost preview prices the
+same route. A hard model-policy denial surfaces as an extraction error or a
+deferred page failure.
 
 ### Global default override and kill switch
 
@@ -334,7 +376,7 @@ route-tier pick, a chat failover or a Speed boost swap) is margin-checked at the
 - **Billed value:** what the call bills, from the pricing provider (`automaticCallValueUsd`). The open default bills
   nothing per call and checks nothing. Where pricing is required, a provider without the hook does not install
   (startup fails) and a null answer refuses the call.
-- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3). A
+- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a page-read fallback step uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0.8, 0.5 to 100, never above the main margin). A
   refused candidate is skipped (`[automatic-margin] skipped ... reason=...`) and the next one is tried. An unknown or
   stale price, or a deployment that must price but whose provider states no value, refuses the call (fail closed).
   Operator private routes (`llm://private/...`) are the operator's own cost and are not checked.

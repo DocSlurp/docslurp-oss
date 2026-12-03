@@ -300,6 +300,11 @@ export interface ProviderRetryOptions {
   label: string;
   signal?: AbortSignal;
   maxRetries?: number;
+  /**
+   * Retries after a failure that may have been billed (5xx other than overload, a network error or timeout after
+   * sending); unset: `maxRetries`. Unbilled throttles (429, 503/529) still retry up to `maxRetries`.
+   */
+  maxBilledRetries?: number;
   /** A Retry-After longer than this is handed to Temporal instead of sleeping in-process. */
   maxInlineWaitMs?: number;
   fetchImpl?: typeof fetch;
@@ -390,6 +395,7 @@ export async function fetchWithProviderRetry(url: string, init: RequestInit, opt
   const random = options.random ?? Math.random;
   const limiter = options.limiter ?? providerLimiter;
 
+  let billedFailures = 0;
   for (let attempt = 0; ; attempt++) {
     let status: number | null = null;
     let retryAfterMs: number | null = null;
@@ -443,6 +449,7 @@ export async function fetchWithProviderRetry(url: string, init: RequestInit, opt
       if (isUnbilledThrottleStatus(status) && !billedError && options.gate) {
         allowanceSpent = !(await options.gate.unbilled("throttle", { provider: options.provider, status }));
       } else options.gate?.failed();
+      if (!isUnbilledThrottleStatus(status) || billedError) billedFailures += 1;
       retryAfterMs = parseRetryAfterMs(response.headers);
       if (status === 429 && rateLimiter) {
         await rateLimiter.reportThrottle({ provider: options.provider, model: options.rateLimit!.model, retryAfterMs });
@@ -460,6 +467,7 @@ export async function fetchWithProviderRetry(url: string, init: RequestInit, opt
         throw error;
       }
       options.gate?.failed();
+      billedFailures += 1;
       if (options.signal?.aborted) throw error;
       // The fleet limiter already waited its budget; hand the wait to Temporal.
       if (isProviderRetryableError(error)) throw error;
@@ -471,7 +479,8 @@ export async function fetchWithProviderRetry(url: string, init: RequestInit, opt
       logProviderErrorDetail(options.provider, options.label, code, null, error instanceof Error ? error.message : String(error));
     }
 
-    const exhausted = attempt >= maxRetries || allowanceSpent;
+    const exhausted = attempt >= maxRetries || allowanceSpent
+      || (options.maxBilledRetries !== undefined && billedFailures > options.maxBilledRetries);
     const tooLong = retryAfterMs !== null && retryAfterMs > maxInlineWaitMs;
     if (exhausted || tooLong) {
       throw new ProviderRetryableError(

@@ -168,3 +168,4 @@ export type { ComputeAllocationAdmission, ComputeAllocationPending, ComputeAlloc
 export type { ComputeJobAdmission, ComputeJobAdmitResult, ComputeJobDemand, ComputeJobDemandCounts, ComputeJobTicket, ComputeJobTicketState } from "./compute-observations.js";
 export * from "./ocr-escalation-routes.js";
 export * from "./capability-pools.js";
+export * from "./vision-host-sets.js";

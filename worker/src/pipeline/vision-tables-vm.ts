@@ -65,8 +65,8 @@ import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 
 export const MAX_COLUMNS = 100;
 /** The app's chat/inspector/embed table renderer refuses a table above either bound (chat-html-tables.ts). */
-export const RENDER_MAX_CHARS = 65_536;
-export const RENDER_MAX_TAGS = 1_024;
+export const RENDER_MAX_CHARS = 524_288;
+export const RENDER_MAX_TAGS = 24_576;
 /** Grid slots a table's spans may cover before its spans are dropped (bounds host geometry work). */
 const MAX_SLOTS = 200_000;
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;
@@ -235,7 +235,7 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
 
 /**
  * Keep explicit covered rows only when the unmodified table forms a complete rectangle and fits the renderer's
- * 65,536-character and 1,024-tag bounds. Larger ordinary tables use the established repair/GFM fallback.
+ * RENDER_MAX_CHARS and RENDER_MAX_TAGS bounds. Larger ordinary tables use the established repair/GFM fallback.
  */
 function renderExactTable(rows: VisionTableRow[]): string | null {
   const firstBody = rows.findIndex((row) => !row.head);

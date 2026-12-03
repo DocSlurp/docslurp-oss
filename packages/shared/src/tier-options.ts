@@ -26,6 +26,7 @@
  *   the eval and disclosure review above.
  */
 import { defineTierOptions, type RouteTier, type TierOption } from "./provider-tiers.js";
+import { GLM_53_FLASH_HOST_SET, routedVisionHosts } from "./vision-host-sets.js";
 
 const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
 const MIMO = "llm://openrouter/xiaomi/mimo-v2.6-flash";
@@ -36,12 +37,13 @@ export const TIER_OPTIONS: readonly TierOption[] = defineTierOptions([
   {
     id: "page-ocr/glm-5.3-flash",
     capability: "page-ocr",
-    // Hosts with a stated US region only (capability-pools.ts VISION_GLM_HOSTS, 2026-11-17).
-    pool: [`${GLM}?_provider=wafer/us&_sort=price`, `${GLM}?_provider=friendli`, `${GLM}?_provider=inference-net/us`],
+    // The measured hosts of the GLM host set (vision-host-sets.ts), each with a stated US or EU region.
+    pool: routedVisionHosts(GLM_53_FLASH_HOST_SET).map((host, index) => `${GLM}?_provider=${host}${index === 0 ? "&_sort=price" : ""}`),
     tiers: ["fastest", "balanced", "smart"],
     // Tier benchmark v1, development page OCR (67 items), production pool: composite 0.934 (tolerant text 0.919,
     // tables 0.930, math 1.000). Pinned hosts of this pool: wafer/us 0.932, friendli 0.932, inference-net/us 0.927
-    // (dev-page-ocr-20261116-glm-wafer, dev-page-ocr-20261117-pool-candidates).
+    // (dev-page-ocr-20261116-glm-wafer, dev-page-ocr-20261117-pool-candidates); coreweave 0.931, inceptron 0.932,
+    // deepinfra 0.935, venice 0.934 (dev-page-ocr-20261203-glm-candidates).
     evalScore: 0.934,
     evalRef: "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261112-r2",
   },

@@ -137,8 +137,8 @@ describe("China-provider restriction (org or project opt-out)", () => {
       filtered("Wafer"),
       sse([{ id: "g", model: GLM, provider: "Friendli", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1 } }]),
     ], { allowChinaProviders: false });
-    expect(bodies[0]!.provider).toEqual({ only: ["wafer/us", "friendli", "inference-net/us"], sort: "price", allow_fallbacks: true, ignore: [...CHINA_PROVIDER_SLUGS], max_price: visionMaxPrice(GLM) });
-    expect(bodies[1]!.provider).toMatchObject({ only: ["wafer/us", "friendli", "inference-net/us"], ignore: ["Wafer", ...CHINA_PROVIDER_SLUGS] });
+    expect(bodies[0]!.provider).toEqual({ only: ["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"], sort: "price", allow_fallbacks: true, ignore: [...CHINA_PROVIDER_SLUGS], max_price: visionMaxPrice(GLM) });
+    expect(bodies[1]!.provider).toMatchObject({ only: ["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"], ignore: ["Wafer", ...CHINA_PROVIDER_SLUGS] });
     for (const body of bodies) expectRestricted(body.provider);
   });
 
@@ -178,7 +178,7 @@ describe("China-provider restriction (org or project opt-out)", () => {
     const { bodies } = await run(GLM, [
       sse([{ id: "g", model: GLM, provider: "Wafer", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1 } }]),
     ]);
-    expect(bodies[0]!.provider).toEqual({ only: ["wafer/us", "friendli", "inference-net/us"], sort: "price", allow_fallbacks: true, max_price: visionMaxPrice(GLM) });
+    expect(bodies[0]!.provider).toEqual({ only: ["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"], sort: "price", allow_fallbacks: true, max_price: visionMaxPrice(GLM) });
   });
 
   it("labels usage with the served host and its region", async () => {
@@ -216,7 +216,7 @@ it("routes opted-in vision through Nitro with bounded prices and actual route at
     completion: Math.min(visionCap.completion, speedBoostCap.completion),
   });
   // Speed boost keeps the profile's evidenced US hosts (never the whole non-China list).
-  expect(bodies[0]!.provider.only).toEqual(["wafer/us", "friendli", "inference-net/us"]);
+  expect(bodies[0]!.provider.only).toEqual(["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"]);
   expect(result.route.model).toBe(`${GLM}:nitro`);
   expect(result.costCents).toBe(1);
 });

@@ -117,8 +117,10 @@ describe("raster table reconstruction from seeded bounds", () => {
   });
 
   it("refuses a table whose escaped markup exceeds the renderer limit", async () => {
-    const cell = "<td>" + "&amp;".repeat(8_000) + "</td>";
-    const deps = reader(`<table><tr>${cell}${cell}</tr></table>`);
+    // A quote escapes to six characters: six 16,000-quote cells (under the guest's cell and region limits) render to
+    // 576,000 characters, past RENDER_MAX_CHARS (524,288).
+    const cell = "<td>" + '"'.repeat(16_000) + "</td>";
+    const deps = reader(`<table><tr>${cell.repeat(6)}</tr></table>`);
     expect(await reconstructRasterTable(region, deps)).toBeNull();
     expect(deps.runner.run).toHaveBeenCalledTimes(1);
   });
@@ -177,7 +179,8 @@ describe("service profile: model HTML tables are parsed only in the VM", () => {
 
   it("keeps text in the normal fallback when exact covered-row HTML exceeds the tag cap", async () => {
     const runner = vmRunner();
-    const ordinaryRows = Array.from({ length: 255 }, (_, index) => `<tr><td>Row ${index}</td></tr>`).join("");
+    // Ten cells a row render as 22 tags: 1,118 rows pass RENDER_MAX_TAGS (24,576) within the guest's row limit.
+    const ordinaryRows = Array.from({ length: 1_118 }, (_, index) => `<tr>${`<td>Row ${index}</td>`.repeat(10)}</tr>`).join("");
     const page = `<table><tbody>${ordinaryRows}<tr><td rowspan="2">Last row</td></tr><tr></tr></tbody></table>`;
     const { texts, stats } = await sanitizeVisionPageTables([page], runner, { vmOnly: true });
     expect(texts[0]).not.toContain("<tr>");
@@ -192,8 +195,9 @@ describe("service profile: model HTML tables are parsed only in the VM", () => {
     const nextGroup = repeated ? "</tbody><tbody>" : "";
     const page = `<table><tbody>${coveredRows}${nextGroup}<tr><td>Last row</td></tr></tbody></table>`;
     const { texts, stats } = await sanitizeVisionPageTables([page], runner, { vmOnly: true });
-    expect(texts[0]).toContain("| Last row |");
-    expect(stats).toMatchObject({ tables: 1, gfm: 1, rawRegions: 0 });
+    // The ordinary table fits the renderer: it stays HTML, every row kept.
+    expect(texts[0]).toContain("<td>Last row</td>");
+    expect(stats).toMatchObject({ tables: 1, gfm: 0, rawRegions: 0 });
   });
 
   it.each([

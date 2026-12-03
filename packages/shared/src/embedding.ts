@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { assertNoAutomaticSelectionDenied } from "./automatic-model-selection.js";
+import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, routedVisionHosts } from "./vision-host-sets.js";
 import { lookupPrivateModelRoute, parsePrivateModelUri, PRIVATE_MODEL_PROVIDER } from "./private-endpoints.js";
 import { hostedModelsAllowed } from "./private-model-mode.js";
 import { embeddingSpaceUri, type ModelCallConfig } from "./model-provenance.js";
@@ -794,7 +795,7 @@ export const visionModelCatalog = [
       outputUsdPerMillion: 0.55,
       checked: "2026-11-13",
       basis: "pinned-route",
-      providers: ["amazon-bedrock/us-east-1", "azure/us"],
+      providers: routedVisionHosts(GPT_6_LUNA_HOST_SET),
       // OpenAI caches prompts of 1,024+ tokens automatically and the route reports a cache write of about the whole
       // prompt on each call (2026-11-13): input is billed at the write rate, 1.25x base, $0.1375 at the dearest host.
       promptCacheWriteUsdPerMillion: 0.1375,
@@ -833,14 +834,15 @@ export const visionModelCatalog = [
       "Open-weights (MIT) Z.ai GLM multimodal model on OpenRouter for page extraction.",
     // Computed, not measured: ~3,000 input + 560 output tokens at current list price = 0.073 cents.
     estimatedCostPerPageCents: 0.073,
-    // Priced at the most expensive host its vision profile allows (`only`: Wafer us, Friendli, InferenceNet us; Friendli
-    // lists $0.15/$0.50 per 1M), so the guard weight and max_price hold on every host it can route to.
+    // Priced at the wide band of its host set (vision-host-sets.ts: the dearest host its vision profile allows, $0.15/$0.50
+    // per 1M), so the guard weight and max_price hold on every host it can route to. The default read is sent under
+    // the set's lower best band.
     tokenPricing: {
-      inputUsdPerMillion: 0.15,
-      outputUsdPerMillion: 0.5,
+      inputUsdPerMillion: GLM_53_FLASH_HOST_SET.wide.inputUsdPerMTok,
+      outputUsdPerMillion: GLM_53_FLASH_HOST_SET.wide.outputUsdPerMTok,
       checked: "2026-11-12",
       basis: "pinned-route",
-      providers: ["wafer/us", "friendli", "inference-net/us"],
+      providers: routedVisionHosts(GLM_53_FLASH_HOST_SET),
     },
     imageTokens: { kind: "fixed", tokens: 8_002, basis: "processor-max:glm5-next" },
   },

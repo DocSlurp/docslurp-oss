@@ -51,6 +51,11 @@ export const ingestReportPageReasonSchema = z.enum([
   "vision-cost-cap",
   /** The run's vision attempt guard (page bound, rejection breaker, org attempt limit) refused this page. */
   "vision-stopped",
+  /**
+   * The page was selected for a model read, every reader in its fallback ladder was unavailable or refused, and only its
+   * text layer or OCR text was kept. Searchable, but its tables and layout may be incomplete: a warning, not a success.
+   */
+  "vision-text-fallback",
   "not-indexed",
   "document-failed",
   "processing",
@@ -233,6 +238,34 @@ export const ingestReportPiiWithheldSchema = z.object({
   })),
 });
 export type IngestReportPiiWithheld = z.infer<typeof ingestReportPiiWithheldSchema>;
+
+/**
+ * Files with pages selected for a model read that ended as plain text (page reason `vision-text-fallback`): every reader in
+ * the vision fallback ladder (other hosts, a secondary model, the OCR pool) was unavailable or refused. The pages are
+ * searchable but may be missing tables and layout, so the report flags them like a failure. Page numbers only.
+ */
+export const ingestReportVisionFallbackSchema = z.object({
+  total: count,
+  pages: count,
+  /** Up to 20 files. */
+  examples: z.array(z.object({
+    documentId: z.string(),
+    filename: z.string(),
+    pages: z.array(z.number().int().positive()).max(1000),
+    pageCount: count,
+    /** Reviewed, user-facing explanation (visionTextFallbackMessage). */
+    message: z.string(),
+  })),
+});
+export type IngestReportVisionFallback = z.infer<typeof ingestReportVisionFallbackSchema>;
+
+/** The warning for pages a model should have read but that were kept as plain text. Never tool or provider text. */
+export function visionTextFallbackMessage(pages: readonly number[]): string {
+  const sorted = [...new Set(pages)].filter((page) => Number.isInteger(page) && page > 0).sort((a, b) => a - b);
+  const shown = sorted.slice(0, 10).join(", ") + (sorted.length > 10 ? ", …" : "");
+  const noun = sorted.length === 1 ? "page" : "pages";
+  return `${sorted.length} ${noun} (${shown}) could not be read with the page reader and kept only plain text. Tables and layout on ${sorted.length === 1 ? "this page" : "these pages"} may be incomplete; reprocess the file to read ${sorted.length === 1 ? "it" : "them"} again.`;
+}
 
 /** The warning for a partially extracted PDF: N of M pages, why, and what was billed. Never tool text. */
 export function partialExtractionMessage(extracted: number, inFile: number): string {
@@ -481,6 +514,8 @@ export const ingestReportSchema = z.object({
   partialExtraction: ingestReportPartialExtractionSchema.default({ total: 0, examples: [] }),
   /** Files with pages (or sections) withheld by the PII policy. Defaults to none for older reports. */
   piiWithheld: ingestReportPiiWithheldSchema.default({ total: 0, pages: 0, examples: [] }),
+  /** Files with pages kept as plain text after every page reader failed (a warning shown like a failure). */
+  visionFallback: ingestReportVisionFallbackSchema.default({ total: 0, pages: 0, examples: [] }),
   focus: ingestReportPageSchema.array().nullable(),
   languages: z.array(z.object({ code: z.string(), documents: count })),
   stages: z.object({
