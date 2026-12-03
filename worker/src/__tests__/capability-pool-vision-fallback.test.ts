@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AutomaticCallRefusedError, defaultVisionConfig, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
+import { AutomaticCallRefusedError, defaultVisionConfig, GLM_53_FLASH_HOST_SET, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
@@ -76,7 +76,7 @@ async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: 
 }
 
 describe("vision capability pool: the deployment's default fallback", () => {
-  it("steps down the ladder on a routing outage: GLM's profile hosts, GLM's pool hosts, then Luna", async () => {
+  it("steps down the ladder on a routing outage: GLM's best band, GLM at its list price, then Luna", async () => {
     glmOutage = true;
     const calls: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
@@ -87,7 +87,13 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.gpt-6-luna.us" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
-    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, ["wafer/us", "morph/fp8"], VISION_LUNA_HOSTS]);
+    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_GLM_HOSTS, VISION_LUNA_HOSTS]);
+    // The default read goes under GLM's best band, its fallback step under GLM's list price, Luna under its own; no image fee.
+    expect(bodies.map((body) => body.provider.max_price)).toEqual([
+      expect.objectContaining({ prompt: GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok, completion: GLM_53_FLASH_HOST_SET.best.outputUsdPerMTok, image: 0 }),
+      expect.objectContaining({ prompt: GLM_53_FLASH_HOST_SET.wide.inputUsdPerMTok, completion: GLM_53_FLASH_HOST_SET.wide.outputUsdPerMTok, image: 0 }),
+      expect.objectContaining({ image: 0 }),
+    ]);
     expect(calls).toEqual([
       expect.objectContaining({ kind: "page-transcription", role: "pick" }),
       expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
@@ -101,7 +107,22 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.us" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash"]);
-    expect(bodies[0]!.provider.only).toEqual(["wafer/us", "morph/fp8"]);
+    expect(bodies[0]!.provider.only).toEqual(VISION_GLM_HOSTS);
+  });
+
+  it("narrows a fallback step the gate refuses at the model's list price to its best band before moving on", async () => {
+    // A fallback valued below GLM's list-price worst case (a billed primary, say): refused there, admitted under the best band.
+    glmOutage = false;
+    const values: Array<{ role: string; primaryBilled?: boolean }> = [];
+    installTestPricing({ automaticCallValueUsd: (call) => {
+      values.push(call);
+      return call.role === "fallback" ? 0.0009 : Number.NaN;
+    } });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.us" } });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.provider.max_price).toMatchObject({ prompt: GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok, completion: GLM_53_FLASH_HOST_SET.best.outputUsdPerMTok });
+    expect(values.filter((call) => call.role === "fallback")).toHaveLength(2);
   });
 
   it("keeps a page's text only after every step is refused, and says so in the log", async () => {
@@ -154,8 +175,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.us", text: "# Page" });
     expect(bodies.map((body) => body.model)).toEqual(["openai/gpt-6-luna", "z-ai/glm-5.3-flash"]);
     expect(bodies[0]!.provider.only).toEqual(["amazon-bedrock/us-east-1", "azure/us"]);
-    // The fallback is sent on its pool member's route: the second read's GLM hosts under their price ceiling.
-    expect(bodies[1]!.provider.only).toEqual(["wafer/us", "morph/fp8"]);
+    // The fallback is sent on its pool member's route: GLM's measured hosts under its list price.
+    expect(bodies[1]!.provider.only).toEqual(VISION_GLM_HOSTS);
     expect(VISION_GLM_HOSTS).not.toContain("morph/fp8");
   });
 

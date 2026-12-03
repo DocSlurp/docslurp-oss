@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { automaticCallMarginDecision } from "../automatic-call-margin.js";
+import { VISION_GLM_HOSTS } from "../capability-pools.js";
 import { OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, ocrEscalationRoutes } from "../ocr-escalation-routes.js";
 import { pageUpgradeCredits } from "../billing.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
@@ -24,7 +25,7 @@ describe("OCR escalation readers", () => {
     expect(ocrEscalationRoutes("llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct").map((route) => route.optionId)).toEqual(["scan-ocr/hosted-escalation"]);
     expect(ocrEscalationRoutes("llm://openrouter/some/model")).toEqual([{ optionId: "scan-ocr/hosted-escalation-configured", model: "llm://openrouter/some/model", priceCeiling: null }]);
     // The capped reader sends pages only to a host whose region is stated (US); two readers keep escalation available.
-    expect(OCR_ESCALATION_ROUTES[0]!.priceCeiling!.hosts).toEqual(["wafer/us"]);
+    expect(OCR_ESCALATION_ROUTES[0]!.priceCeiling!.hosts).toEqual([...VISION_GLM_HOSTS]);
     expect(OCR_ESCALATION_ROUTES[1]!.priceCeiling!.hosts).toEqual(["morph/fp8"]);
     expect(OCR_ESCALATION_ROUTES).toHaveLength(3);
   });

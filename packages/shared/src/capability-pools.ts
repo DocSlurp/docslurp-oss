@@ -24,6 +24,7 @@
 import { automaticCallMarginDecision, visionAutomaticRoute, type AutomaticCallDecision, type AutomaticCallRoute } from "./automatic-call-margin.js";
 import { cappedVisionAutomaticRoute, OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, type OcrEscalationPriceCeiling, type OcrEscalationRoute } from "./ocr-escalation-routes.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
+import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, routedVisionHosts, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
 
 export const POOL_CAPABILITIES = ["text", "ocr", "vision"] as const;
 export type PoolCapability = (typeof POOL_CAPABILITIES)[number];
@@ -145,6 +146,14 @@ export const POOL_PROVIDER_REGIONS: Readonly<Record<string, PoolRegionEvidence>>
   fireworks: { region: "US", evidence: "provider-docs", source: "https://fireworks.ai/privacy-policy", checked: "2026-10-26" },
   gmicloud: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-10-26" },
   morph: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-10-26" },
+  // `datacenters` lists only the US (or only an EU country) for each of these. A provider listing a country outside the
+  // EU beside one inside (River: FI and IS) is not listed.
+  "pareto-inference": { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-12-03" },
+  coreweave: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-12-03" },
+  "particle-ai": { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-12-03" },
+  venice: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-12-03" },
+  // datacenters ["FI"].
+  inceptron: { region: "EU", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-12-03" },
 });
 
 /** The region an endpoint tag states (`wafer/us`, `amazon-bedrock/us-east-1`, `google-vertex/europe`), or null. */
@@ -233,28 +242,27 @@ function secondReadMembers(routes: readonly OcrEscalationRoute[]): LlmPoolMember
   });
 }
 
-/** GPT-6 Luna on its US hosts (worker vision-model-profiles.ts keeps the same allowlist). */
-export const VISION_LUNA_HOSTS = Object.freeze(["amazon-bedrock/us-east-1", "azure/us"]);
-/** GLM 5.3 Flash's vision hosts with a stated US region (worker vision-model-profiles.ts keeps the same allowlist). */
-export const VISION_GLM_HOSTS = Object.freeze(["wafer/us", "friendli", "inference-net/us"]);
+/** GPT-6 Luna's measured hosts (vision-host-sets.ts; the worker's vision profile and the catalog route use the same list). */
+export const VISION_LUNA_HOSTS = Object.freeze(routedVisionHosts(GPT_6_LUNA_HOST_SET));
+/** GLM 5.3 Flash's measured hosts (vision-host-sets.ts; the worker's vision profile and the catalog route use the same list). */
+export const VISION_GLM_HOSTS = Object.freeze(routedVisionHosts(GLM_53_FLASH_HOST_SET));
 
 /**
- * The vision fallback's GLM route: the two hosts of the OCR second read (wafer/us, morph/fp8) under the same per-request
- * ceiling as its first route, so the fallback is priced at that ceiling, not at the dearest host of GLM's vision profile.
+ * The vision pool's routes: each model's measured hosts under its wide band (its list price), so a read the default's
+ * best band could not serve tries the model's other hosts. The gate may still narrow a step to the best band
+ * (poolMemberCeilings).
  */
-const GLM_FALLBACK_CEILING: OcrEscalationPriceCeiling = (() => {
-  const glm = OCR_ESCALATION_ROUTES.filter((route) => route.optionId.startsWith("scan-ocr/hosted-escalation-glm") && route.priceCeiling);
-  const first = glm[0]!.priceCeiling!;
-  return Object.freeze({ ...first, hosts: Object.freeze(glm.flatMap((route) => [...route.priceCeiling!.hosts])) });
-})();
+const GLM_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GLM_53_FLASH_HOST_SET, "wide");
+const LUNA_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GPT_6_LUNA_HOST_SET, "wide");
 
 const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
   // Production vision prompt (page-markdown-latex), pinned Bedrock us-east-1: composite 0.931 (text 0.928, tables 0.904,
   // math 1.000). Azure us with the transcription prompt: 0.935.
-  llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: VISION_LUNA_HOSTS,
-    automaticFailover: true, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate" }),
-  // This member describes the GLM fallback route. The primary profile has a different host set.
-  // The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
+  llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: LUNA_FALLBACK_CEILING.hosts,
+    automaticFailover: true, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate",
+    priceCeiling: LUNA_FALLBACK_CEILING }),
+  // This member describes the GLM fallback route: the default read's hosts under the model's list price instead of its
+  // best band. The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
   llmMember({ capability: "vision", stage: "read", engine: "glm-5.3-flash", model: "llm://openrouter/z-ai/glm-5.3-flash", hosts: GLM_FALLBACK_CEILING.hosts,
     automaticFailover: true, quality: { value: 0.932, evalRef: GLM_WAFER_RUN }, pagesPerDollar: { value: 3454, evalRef: GLM_WAFER_RUN }, admission: "margin-gate",
     priceCeiling: GLM_FALLBACK_CEILING }),
@@ -490,9 +498,28 @@ export function nextAutomaticPoolMember(capability: PoolCapability, memberId: st
   return members.slice(at + 1).find((member) => member.stage === stage && member.automaticFailover) ?? null;
 }
 
-/** The automatic-call route an LLM member is priced on: its escalation route (price ceiling), else its vision route restricted to its hosts. */
-export function poolMemberAutomaticRoute(member: LlmPoolMember): AutomaticCallRoute {
+/**
+ * The price ceilings a member's request may be sent under, widest first: its own, then its model's best band
+ * (vision-host-sets.ts) when that is narrower. A fallback step is sent under the first the gate admits, so a step the
+ * gate refuses at the model's list price still reads the page on the best-priced hosts.
+ */
+export function poolMemberCeilings(member: LlmPoolMember): OcrEscalationPriceCeiling[] {
+  const own = member.priceCeiling ?? member.escalationRoute?.priceCeiling ?? null;
+  if (!own) return [];
+  const set = member.escalationRoute ? null : visionHostSet(member.model);
+  const best = set ? visionBandCeiling(set, "best") : null;
+  const narrower = best && (best.inputUsdPerMTok < own.inputUsdPerMTok || best.outputUsdPerMTok < own.outputUsdPerMTok)
+    && best.hosts.every((host) => own.hosts.includes(host));
+  return narrower ? [own, best] : [own];
+}
+
+/**
+ * The automatic-call route an LLM member is priced on: its escalation route (price ceiling), else its vision route under
+ * `ceiling` (one of poolMemberCeilings; default its own), else its vision route restricted to its hosts.
+ */
+export function poolMemberAutomaticRoute(member: LlmPoolMember, ceiling: OcrEscalationPriceCeiling | null = null): AutomaticCallRoute {
   if (member.escalationRoute) return ocrEscalationAutomaticRoute(member.escalationRoute);
+  if (ceiling) return cappedVisionAutomaticRoute(member.model, ceiling);
   if (member.priceCeiling) return cappedVisionAutomaticRoute(member.model, member.priceCeiling);
   const base = visionAutomaticRoute(member.model);
   if (base.billing !== "openrouter") return base;
@@ -507,7 +534,7 @@ export function poolMemberAutomaticRoute(member: LlmPoolMember): AutomaticCallRo
  * (`role`: `escalation` for a second read, `fallback` for a vision failover). Members a project chose (`admission:
  * none`) are not checked. Pure apart from the gate's price cache and pricing provider; never throws.
  */
-export function poolMemberAdmission(member: LlmPoolMember, role: "escalation" | "fallback" | "pick", options: Parameters<typeof automaticCallMarginDecision>[2] = {}): AutomaticCallDecision | null {
+export function poolMemberAdmission(member: LlmPoolMember, role: "escalation" | "fallback" | "pick", options: Parameters<typeof automaticCallMarginDecision>[2] = {}, ceiling: OcrEscalationPriceCeiling | null = null): AutomaticCallDecision | null {
   if (member.admission !== "margin-gate") return null;
-  return automaticCallMarginDecision("page-transcription", poolMemberAutomaticRoute(member), { ...options, role });
+  return automaticCallMarginDecision("page-transcription", poolMemberAutomaticRoute(member, ceiling), { ...options, role });
 }

@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   advertisedCapabilityPools, assertCapabilityPoolRegions, builtinLlmPoolMembers, capabilityPoolRegionProblems, capabilityPoolsLogLine,
   endpointTagRegion, localServiceMember, nextAutomaticPoolMember, parseAdvertisedCapabilityPools, poolHostRegion, poolMemberAdmission,
-  poolMemberAutomaticRoute, poolMemberForModel, registerServicePoolMember, resolveCapabilityPools, type CapabilityPoolServiceRegistration,
-  type LlmPoolMember,
+  poolMemberAutomaticRoute, poolMemberForModel, registerServicePoolMember, resolveCapabilityPools, VISION_GLM_HOSTS, VISION_LUNA_HOSTS,
+  type CapabilityPoolServiceRegistration, type LlmPoolMember,
 } from "../capability-pools.js";
 import { OCR_ESCALATION_ROUTES } from "../ocr-escalation-routes.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
@@ -42,7 +42,7 @@ describe("capability pools: resolution and order", () => {
   it("orders the ocr second read as the escalation routes, each with its own host and measurement", () => {
     const ocr = resolveCapabilityPools({ env: {} }).ocr as LlmPoolMember[];
     expect(ocr.map((member) => member.escalationRoute?.optionId)).toEqual(OCR_ESCALATION_ROUTES.map((route) => route.optionId));
-    expect(ocr.map((member) => member.hosts)).toEqual([["wafer/us"], ["morph/fp8"], ["deepinfra"]]);
+    expect(ocr.map((member) => member.hosts)).toEqual([[...VISION_GLM_HOSTS], ["morph/fp8"], ["deepinfra"]]);
     expect(ocr.every((member) => member.stage === "second-read" && member.automaticFailover && member.admission === "margin-gate")).toBe(true);
     expect(ocr.every((member) => member.quality && member.quality.evalRef.startsWith("tier-benchmark-v1/"))).toBe(true);
   });
@@ -133,10 +133,11 @@ describe("capability pools: admission per member", () => {
   it("checks each LLM member through the margin gate at its own route, and leaves a project-chosen member unchecked", () => {
     const pools = resolveCapabilityPools({ env: {} });
     const [wafer, morph, qwen] = pools.ocr as LlmPoolMember[];
-    expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual(["wafer/us"]);
+    expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual([...VISION_GLM_HOSTS]);
     expect(poolMemberAutomaticRoute(morph!).hosts).toEqual(["morph/fp8"]);
-    // The vision fallback is priced on its own ceiling and hosts (the second read's GLM hosts), not GLM's widest profile.
-    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: ["wafer/us", "morph/fp8"], capImageUsd: 0 });
+    // The vision members are priced on their own ceilings (each model's measured hosts, no per-image fee).
+    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_GLM_HOSTS], capImageUsd: 0 });
+    expect(poolMemberAutomaticRoute(pools.vision[0] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_LUNA_HOSTS], capImageUsd: 0 });
     // A member whose hosts fall outside its model's catalog route is refused, never widened.
     expect(() => poolMemberAutomaticRoute({ ...(pools.vision[1] as LlmPoolMember), priceCeiling: null, hosts: ["somewhere/us"] })).toThrow(/outside the model's catalog route/);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
@@ -150,6 +151,9 @@ describe("capability pools: admission per member", () => {
     expect([wafer!, morph!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
     const luna = pools.vision[0] as LlmPoolMember;
     expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(false);
+    // Priced at its ceiling with no per-image fee, Luna's fallback is admitted where its bills cover it.
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
+    expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(true);
     expect(poolMemberAdmission({ ...luna, admission: "none" }, "pick")).toBeNull();
   });
 });

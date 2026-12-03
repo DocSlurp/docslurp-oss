@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { defaultVisionConfig, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, type LlmPoolMember, type PoolFailoverReason } from "@docslurp/shared";
+import { defaultVisionConfig, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { recordPoolFailover, recordPoolServed, visionFallbackLadder, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -450,19 +450,22 @@ export async function executeVisionRuntime(args: {
   let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
   const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
   let preparingPrimary = false;
-  // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
-  // separate pool fallback route, which has a different host list and request ceiling.
+  // The built-in page reader is an automatic pick, sent under its model's best-priced band (vision-host-sets.ts:
+  // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
+  // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
+  const primaryCeiling = args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
+  const primaryArgs: RouteRequestArgs = primaryCeiling ? { ...routeArgs, priceCeiling: visionPriceCeiling(primaryCeiling) } : routeArgs;
   try {
     const primaryDecision = args.gate && inheritedDefault
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
           kind: "page-transcription",
-          route: visionAutomaticRoute(selected.modelUri),
+          route: primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri),
         })
       : null;
     preparingPrimary = true;
     const image = await prepareImage();
     preparingPrimary = false;
-    const served = await runRouteVisionRequest(selected, selected.prompt, { ...routeArgs, ...image });
+    const served = await runRouteVisionRequest(selected, selected.prompt, { ...primaryArgs, ...image });
     if (primaryDecision) {
       reportAutomaticCallOutcome(primaryDecision, {
         costUsd: served.costCents !== undefined ? served.costCents / 100 : null,
@@ -531,25 +534,35 @@ export async function executeVisionRuntime(args: {
         continue;
       }
       // A pool step is sent on its member's route: its hosts under its price ceiling (an OCR pool member: its escalation
-      // route's ceiling).
-      const ceiling = step.member ? step.member.priceCeiling ?? step.member.escalationRoute?.priceCeiling ?? null : null;
-      const stepArgs: RouteRequestArgs = ceiling
-        ? { ...routeArgs, priceCeiling: { inputUsdPerMillion: ceiling.inputUsdPerMTok, outputUsdPerMillion: ceiling.outputUsdPerMTok, imageUsd: ceiling.imageUsd, hosts: ceiling.hosts } }
-        : routeArgs;
+      // route's ceiling). A member may name a narrower ceiling (its model's best band, poolMemberCeilings): sent under
+      // the widest one the gate admits.
+      const ceilings: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
+      if (ceilings.length === 0) ceilings.push(null);
+      let ceiling: OcrEscalationPriceCeiling | null = ceilings[0] ?? null;
       // Every step is an automatic call: besides the call-time policy it must keep the fallback margin at the step's
-      // current price (automatic-call-margin.ts). Refused: the next step is tried.
+      // current price (automatic-call-margin.ts). Refused under every ceiling: the next step is tried.
       let decision: ReturnType<typeof assertAutomaticModelCallAllowed> = null;
       if (args.gate) {
-        const route = step.member ? poolMemberAutomaticRoute(step.member) : visionAutomaticRoute(step.uri);
-        await prepareAutomaticCallPrices("page-transcription", [route]);
-        try {
-          decision = assertAutomaticModelCallAllowed(step.uri, "vision fallback model", { kind: "page-transcription", route, role: "fallback", primaryBilled, billsPage: pageRead });
-        } catch (refusal) {
-          if (!(refusal instanceof AutomaticCallRefusedError) && !(refusal instanceof ModelCallRefusedError)) throw refusal;
+        let admitted = false;
+        for (const candidate of ceilings) {
+          const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : visionAutomaticRoute(step.uri);
+          await prepareAutomaticCallPrices("page-transcription", [route]);
+          try {
+            decision = assertAutomaticModelCallAllowed(step.uri, "vision fallback model", { kind: "page-transcription", route, role: "fallback", primaryBilled, billsPage: pageRead });
+          } catch (refusal) {
+            if (!(refusal instanceof AutomaticCallRefusedError) && !(refusal instanceof ModelCallRefusedError)) throw refusal;
+            continue;
+          }
+          ceiling = candidate;
+          admitted = true;
+          break;
+        }
+        if (!admitted) {
           skip("margin");
           continue;
         }
       }
+      const stepArgs: RouteRequestArgs = ceiling ? { ...routeArgs, priceCeiling: visionPriceCeiling(ceiling) } : routeArgs;
       recordPoolFailover("vision", from, stepMember, reason);
       let fallback: VisionExecutionResult;
       try {
@@ -602,6 +615,11 @@ export async function executeVisionRuntime(args: {
     if (lastError !== error && primaryFailure && lastError && typeof lastError === "object") primaryFailures.set(lastError, primaryFailure);
     throw lastError;
   }
+}
+
+/** A shared per-request price ceiling (USD per million tokens) as the runtime's request ceiling. */
+function visionPriceCeiling(ceiling: OcrEscalationPriceCeiling): VisionPriceCeiling {
+  return { inputUsdPerMillion: ceiling.inputUsdPerMTok, outputUsdPerMillion: ceiling.outputUsdPerMTok, imageUsd: ceiling.imageUsd, hosts: ceiling.hosts };
 }
 
 /** One step of a page read's fallback ladder: a pool member on its own route, or the project's named fallback. */
