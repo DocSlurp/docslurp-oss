@@ -62,7 +62,10 @@ afterEach(() => {
   setEndpointPricesForTests(null);
 });
 
-async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
+type ReadPageOptions = Pick<Parameters<typeof executeVisionRuntime>[0], "pageRead" | "visionModelFromProfile" | "outputSchema">
+  & { onPrepareImage?: () => Promise<void> };
+
+async function readPage(options: ReadPageOptions = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
@@ -95,16 +98,30 @@ describe("vision capability pool: the deployment's default fallback", () => {
     ]);
   });
 
-  it("admits the inherited GLM route on its enforced Wafer US ceiling when endpoint prices are unavailable", async () => {
+  it.each(["<OCR>", "page-markdown-latex", "markdown-transcription"])(
+    "admits the inherited GLM %s transcription on the enforced Wafer US ceiling when endpoint prices are unavailable",
+    async (prompt) => {
+      setEndpointPricesForTests(null);
+      installTestPricing({ automaticCallValueUsd: () => 0.0015 });
+      const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, visionConfigSchema.parse({ prompt }));
+      expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]?.provider).toMatchObject({
+        only: ["wafer/us"],
+        max_price: { prompt: 0.065, completion: 0.24, image: 0, request: 0 },
+      });
+    },
+  );
+
+  it.each([
+    { prompt: "Count visible form fields only" },
+    { prompt: "<OCR>", outputSchema: { type: "object", properties: { total: { type: "number" } } } },
+  ])("keeps the existing guard for a structured or custom inherited read (%o)", async ({ prompt, outputSchema }) => {
     setEndpointPricesForTests(null);
     installTestPricing({ automaticCallValueUsd: () => 0.0015 });
-    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
-    expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]?.provider).toMatchObject({
-      only: ["wafer/us"],
-      max_price: { prompt: 0.065, completion: 0.24, image: 0, request: 0 },
-    });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true, outputSchema }, visionConfigSchema.parse({ prompt }));
+    expect(result).toBeInstanceOf(AutomaticCallRefusedError);
+    expect(bodies).toHaveLength(0);
   });
 
   it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {

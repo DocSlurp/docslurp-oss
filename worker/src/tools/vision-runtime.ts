@@ -431,7 +431,8 @@ export async function executeVisionRuntime(args: {
   const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
   // Use the same quoted host and price limits for admission and dispatch. The broader GLM route stays available to
   // explicit model pins; its dearest endpoint can exceed the value of an ordinary page read.
-  const primaryCeiling = inheritedDefault && selected.modelUri === OCR_ESCALATION_GLM_MODEL
+  const primaryCeiling = inheritedDefault && routeArgs.transcription && !args.priceCeiling
+      && selected.modelUri === OCR_ESCALATION_GLM_MODEL
     ? GLM_WAFER_US_PAGE_PRICE_CEILING : null;
   const pageRead = args.pageRead === true || inheritedDefault;
   // Customer content goes only to hosts with a stated US or EU region: inside a run (every call has a gate), a route that
@@ -1194,8 +1195,8 @@ export async function runVisionRequest(args: {
         signal: args.signal,
         // Prompt plus a typical page image and transcription; each attempt settles with its actual usage.
         inputTokenEstimate: estimateTokens(args.prompt) + VISION_IMAGE_TOKEN_ESTIMATE,
-        // Profiles that measured a refusal-free route send refused or filtered pages there on the single retry.
-        preferredRetryRoute: contentFilterRetryProvider(args.model),
+        // A profile may change the retry route only when the call did not enforce its own host list.
+        preferredRetryRoute: args.providerOnly?.length ? undefined : contentFilterRetryProvider(args.model),
         // DeepInfra reports its charge as `usage.estimated_cost`; every other route reads `usage.cost`.
         ...(isDeepInfraVisionBaseUrl(args.baseUrl) ? { providerCharge: (usage: unknown) => readDeepInfraVisionCharge(args.model, usage) } : {}),
         gate: args.gate,

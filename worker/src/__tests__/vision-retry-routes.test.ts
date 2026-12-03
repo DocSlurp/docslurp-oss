@@ -7,7 +7,8 @@ import { CHINA_PROVIDER_SLUGS, NON_CHINA_PROVIDER_SLUGS, providerRegion, speedBo
 
 import type { Config } from "../config.js";
 import { CommandRunner } from "../tools/runner.js";
-import { executeVisionRuntime } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, type VisionPriceCeiling } from "../tools/vision-runtime.js";
+import * as visionModelProfiles from "../tools/vision-model-profiles.js";
 import { visionMaxPrice } from "../test/vision-max-price.js";
 import { alternateRouteBody } from "../tools/vision-stream.js";
 import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
@@ -75,7 +76,7 @@ async function run(model: string, responses: Response[], scope: { allowChinaProv
   return scope ? await runWithProviderRateScope({ orgId: "org", ...scope }, () => runUnscoped(model, responses)) : await runUnscoped(model, responses);
 }
 
-async function runUnscoped(model: string, responses: Response[]) {
+async function runUnscoped(model: string, responses: Response[], priceCeiling?: VisionPriceCeiling) {
   const bodies: Array<Record<string, any>> = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(String(init.body)));
@@ -87,7 +88,7 @@ async function runUnscoped(model: string, responses: Response[]) {
   const result = await executeVisionRuntime({
     imagePath, outputPath: `${imagePath}.json`, gate: null,
     vision: visionConfigSchema.parse({ modelUri: `llm://openrouter/${model}` }),
-    cfg, runner: new CommandRunner(), privacyMode: "standard",
+    cfg, runner: new CommandRunner(), privacyMode: "standard", priceCeiling,
   });
   return { bodies, result };
 }
@@ -112,6 +113,23 @@ describe("per-model provider preferences survive the generic retry", () => {
 
   it("MiMo is refused before anything is sent (no serving-level image-token evidence)", async () => {
     await expect(run(MIMO, [])).rejects.toThrow(/is not admitted/);
+  });
+
+  it("keeps an enforced host and price ceiling on a content-filter retry even when a profile prefers another route", async () => {
+    vi.spyOn(visionModelProfiles, "contentFilterRetryProvider").mockReturnValue({ order: ["together"], allow_fallbacks: true });
+    const priceCeiling = { inputUsdPerMillion: 0.065, outputUsdPerMillion: 0.24, imageUsd: 0, hosts: ["wafer/us", "morph/fp8"] };
+    const { bodies } = await runUnscoped(GLM, [
+      filtered("Wafer"),
+      sse([{ id: "g", model: GLM, provider: "Morph", choices: [{ delta: { content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 1 } }]),
+    ], priceCeiling);
+
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) {
+      expect(body.provider.only).toEqual(priceCeiling.hosts);
+      expect(body.provider.order).toBeUndefined();
+      expect(body.provider.max_price).toEqual({ prompt: 0.065, completion: 0.24, image: 0, request: 0 });
+    }
   });
 
   it("Luna's content-filter retry stays inside its US allowlist (no separate retry route: its hosts are the retry hosts)", async () => {
