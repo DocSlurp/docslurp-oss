@@ -84,7 +84,7 @@ With `DOCSLURP_EARLY_LEXICAL_INDEX=on` as well (exact value, default off; needs 
 
 ```json
 {
-  "q": ["quarterly revenue", "earnings beat", "guidance raised", "\"record bookings\""],
+  "q": ["export controls", "compliance training", "licence waived", "\"sales opportunities\""],
   "project": "board-materials",
   "limit": 20
 }
@@ -109,7 +109,7 @@ The array form also works inside a batch item (`queries: [{ q: [...] }]`).
 {
   "queries": [
     {"q": "support hours", "limit": 3},
-    {"q": "FY2027 earnings outlook", "project": "board-materials", "tags": "finance"}
+    {"q": "Hush-200 shipments", "project": "board-materials", "tags": "finance"}
   ],
   "concurrency": 4
 }
@@ -156,14 +156,14 @@ curl -N https://docslurp.io/v1/search/stream \
   -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H 'Content-Type: application/json' \
   -H 'Accept: text/event-stream' \
-  -d '{"q": "Which regions drove the Q3 earnings beat?", "stats": true}'
+  -d '{"q": "Where are our chips right now?", "stats": true}'
 ```
 
 ```ts
 import { createDocSlurpClient, mergeSearchStream, emptySearchStreamView } from "@docslurp/sdk";
 
 const client = createDocSlurpClient();
-const stream = client.searchStream({ q: "Which regions drove the Q3 earnings beat?", stats: true });
+const stream = client.searchStream({ q: "Where are our chips right now?", stats: true });
 
 let view = emptySearchStreamView();
 for await (const event of stream) {

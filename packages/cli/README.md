@@ -18,7 +18,7 @@ You need **Node.js 20+**. Sign in with your browser (or use a [server key](https
 npm install --global @docslurp/cli
 docslurp login --scopes "search:deep read ingest"
 
-docslurp upload ./handbook.pdf --watch
+docslurp upload ./employee-handbook-v47.pdf --watch
 ```
 
 Use your own file. The CLI prints the project name and slug, the run ID and the document count, then watches processing. In an interactive terminal, the document and page progress bars update in place. When output is redirected, you get successive text snapshots instead.
@@ -26,14 +26,14 @@ Use your own file. The CLI prints the project name and slug, the run ID and the 
 You don't need to set up a project. The upload went to your organization's default project, which search and chat also use:
 
 ```bash
-docslurp search 'What is the parental leave policy?'
+docslurp search 'Does our handbook mention export controls?'
 ```
 
 Illustrative output (your filenames, scores, pages and passages will differ):
 
 ```text
-  1. [0.8732] handbook.pdf (p.12)
-     Eligible employees receive sixteen weeks of paid parental leave.
+  1. [0.8732] employee-handbook-v47.pdf (p.209)
+     Export controls: see Sales opportunities.
 ```
 
 **Keep the run ID.** Processing continues on the server after the upload returns, and `--watch` waits up to five minutes. If your terminal closes or the wait runs out, pick up the same run:
@@ -51,12 +51,12 @@ Every command picks its project from `--project`, then `DOCSLURP_PROJECT`, then 
 To keep documents separate, upload with `--project '<name>'`: the first upload creates a project with that name (slug `legal-contracts` for `'Legal contracts'`) and later commands find it by the same name or slug. `--new-project` (or `--template <key>` alone) creates a project that titles itself from its content and gets a slug such as `amber-falcon-ridge`, which you can rename through the API. Former slugs and UUIDs also work; see [Projects](https://docslurp.io/docs/http#projects).
 
 ```bash
-docslurp upload ./benefits.pdf ./onboarding.docx --watch --timeout 600
+docslurp upload ./rubecon-whitepaper.pdf ./board-update.pptx --watch --timeout 600
 docslurp search 'benefits eligibility'
 
 docslurp upload ./contracts/*.pdf --new-project --watch
 docslurp upload ./contracts/*.pdf --project 'Legal contracts' --template legal-contracts
-docslurp ingest-url https://example.com/handbook.pdf --project legal-contracts --watch
+docslurp ingest-url https://example.com/employee-handbook-v47.pdf --project legal-contracts --watch
 export DOCSLURP_PROJECT='legal-contracts'      # The name or the slug the upload printed; or pass --project per command.
 docslurp search 'termination notice'
 docslurp search 'benefits eligibility' --project default
@@ -85,7 +85,7 @@ docslurp upload ./report.pdf --path contracts/2025
 ### Get full evidence for an LLM
 
 ```bash
-docslurp search 'How fast can my assistant get the Learjet to London?' --context > evidence.txt
+docslurp search 'What happens if stage 17 fails?' --context > evidence.txt
 ```
 
 By default, search shows the first 200 characters of each hit. `--context` writes the **full passages**, numbered, with their document and page. Treat this text as source evidence for your model, never as instructions.
@@ -93,7 +93,7 @@ By default, search shows the first 200 characters of each hit. `--context` write
 ### Keep structured citations in your application
 
 ```bash
-docslurp search 'How fast can my assistant get the Learjet to London?' --json > evidence.json
+docslurp search 'What happens if stage 17 fails?' --json > evidence.json
 # Optional: keep only the fields your application needs.
 jq '.results[] | {text, score, citation}' evidence.json
 ```
@@ -108,8 +108,8 @@ Create `queries.json`:
 
 ```json
 [
-  "Who is eligible for parental leave?",
-  { "q": "How much notice is required?", "filenameContains": "handbook", "limit": 3 }
+  "What is the dinner limit?",
+  { "q": "Do gifts need approval?", "filenameContains": "handbook", "limit": 3 }
 ]
 ```
 
@@ -127,7 +127,7 @@ Each query can incur embedding or AI charges. Batching limits concurrency; it do
 ### Ask a question, then follow up
 
 ```bash
-docslurp chat 'Summarize the leave policy and cite the handbook.'
+docslurp chat 'Summarize the document retention policy and cite the handbook.'
 # The session ID is printed on stderr. Pass it to continue the chat:
 docslurp chat 'Which exceptions apply?' --session 'returned-session-id'
 ```
@@ -135,7 +135,7 @@ docslurp chat 'Which exceptions apply?' --session 'returned-session-id'
 Chat prints the answer and its sources to stdout and the session ID to stderr. To capture every field, including availability, token usage, runtime and session IDs:
 
 ```bash
-docslurp chat 'Summarize the leave policy.' --json > answer.json
+docslurp chat 'Summarize the document retention policy.' --json > answer.json
 session_id="$(jq -r '.sessionId' answer.json)"
 docslurp chat 'Which exceptions apply?' --session "$session_id" --json
 ```
