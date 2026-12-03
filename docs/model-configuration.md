@@ -206,13 +206,21 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses Wafer US, Friendli and InferenceNet US. |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
-`DOCSLURP_VISION_POOL_FALLBACK=on` allows inherited GLM page reads to try Luna
-after an eligible outage or an automatic admission refusal. This covers the main
-vision stage, document-map OCR, and deferred materialization. A configured project
-fallback takes precedence. Each attempted route must pass its admission checks.
-The flag defaults to off. Enable it on the worker and the API/app when relying on
-pool fallback so the cost preview includes the same route. A hard model-policy
-denial surfaces as an extraction error or a deferred page failure.
+A page read that fails or is refused steps down a fallback ladder before it keeps
+only its text: the same model on its pool route's other providers (inherited GLM
+reads only), then the vision pool's secondary model (Luna), then the OCR pool's
+second-read models not already tried (Qwen3-VL). This covers the main vision
+stage, document-map OCR, and deferred materialization. A configured project
+fallback takes precedence and is the only step. Each step must pass its admission
+checks; a page-read fallback step is held to `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`
+(default 0.8: a bounded loss on one page beats dropping it to text). Only an
+unbilled outage or refusal moves to the next step. A page that keeps only its text
+after every step is a failed read: the ingest report flags it (page reason
+`vision-text-fallback`) and the worker logs `[vision-ladder] text-fallback`.
+The ladder is on by default; `DOCSLURP_VISION_POOL_FALLBACK=off` turns it off.
+Set the same value on the worker and the API/app so the cost preview prices the
+same route. A hard model-policy denial surfaces as an extraction error or a
+deferred page failure.
 
 ### Global default override and kill switch
 
@@ -334,7 +342,7 @@ route-tier pick, a chat failover or a Speed boost swap) is margin-checked at the
 - **Billed value:** what the call bills, from the pricing provider (`automaticCallValueUsd`). The open default bills
   nothing per call and checks nothing. Where pricing is required, a provider without the hook does not install
   (startup fails) and a null answer refuses the call.
-- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3). A
+- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a page-read fallback step uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0.8, 0.5 to 100, never above the main margin). A
   refused candidate is skipped (`[automatic-margin] skipped ... reason=...`) and the next one is tried. An unknown or
   stale price, or a deployment that must price but whose provider states no value, refuses the call (fail closed).
   Operator private routes (`llm://private/...`) are the operator's own cost and are not checked.

@@ -76,7 +76,7 @@ async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: 
 }
 
 describe("vision capability pool: the deployment's default fallback", () => {
-  it("uses only the admitted GLM hosts, then fails over to Luna on a routing outage", async () => {
+  it("steps down the ladder on a routing outage: GLM's profile hosts, GLM's pool hosts, then Luna", async () => {
     glmOutage = true;
     const calls: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
@@ -85,13 +85,31 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
 
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
-    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
-    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_LUNA_HOSTS]);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.gpt-6-luna.us" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
+    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, ["wafer/us", "morph/fp8"], VISION_LUNA_HOSTS]);
     expect(calls).toEqual([
       expect.objectContaining({ kind: "page-transcription", role: "pick" }),
       expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
+      expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
     ]);
+  });
+
+  it("serves the inherited default from GLM's other hosts when its profile is refused on margin (no drop to text)", async () => {
+    // The production failure of 2026-12-01: the profile's dearest host priced the read below the margin.
+    installTestPricing({ automaticCallValueUsd: (call) => (call.role === "fallback" ? 1 : Number.NaN) });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.us" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash"]);
+    expect(bodies[0]!.provider.only).toEqual(["wafer/us", "morph/fp8"]);
+  });
+
+  it("keeps a page's text only after every step is refused, and says so in the log", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    installTestPricing({ automaticCallValueUsd: () => Number.NaN });
+    const { result } = await readPage({ pageRead: true }, visionConfigSchema.parse({ modelUri: LUNA }));
+    expect(result).toBeInstanceOf(Error);
+    expect(warn.mock.calls.some(([line]) => String(line).startsWith("[vision-ladder] exhausted"))).toBe(true);
   });
 
   it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {
@@ -116,7 +134,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page" } });
-    expect(bodies.map(body => body.model)).toEqual(["openai/gpt-6-luna"]);
+    // GLM's other hosts are down too, so the ladder reaches the secondary model.
+    expect(bodies.map(body => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
     expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
   });
 
@@ -140,8 +159,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(VISION_GLM_HOSTS).not.toContain("morph/fp8");
   });
 
-  it("is off unless DOCSLURP_VISION_POOL_FALLBACK is on", async () => {
-    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "");
+  it("is on by default; DOCSLURP_VISION_POOL_FALLBACK=off turns it off", async () => {
+    vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "off");
     const { result } = await readPage({ pageRead: true });
     expect(result).toBeInstanceOf(Error);
     expect(bodies).toHaveLength(1);

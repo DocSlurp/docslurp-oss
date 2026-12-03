@@ -9,6 +9,8 @@ import {
   assertAutomaticModelCallAllowed,
   automaticCallMarginDecision,
   automaticMinMargin,
+  automaticFallbackMinMargin,
+  DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN,
   automaticPriceMaxAgeMs,
   defineTierOptions,
   ensureEndpointPrices,
@@ -198,6 +200,22 @@ describe("automatic call margin gate", () => {
   it("keeps an expensive endpoint in the listing instead of dropping it", () => {
     const parsed = parseEndpointPrices({ data: { endpoints: [{ tag: "pricey", pricing: { prompt: "0.0001", completion: "0.0002" } }] } });
     expect(parsed[0]).toMatchObject({ endpoint: "pricey", priced: true, inputUsdPerMTok: 100, outputUsdPerMTok: 200 });
+  });
+
+  it("holds a page-read fallback step to a lower bar (default 0.8, never above the main margin)", () => {
+    expect(DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN).toBe(0.8);
+    expect(automaticFallbackMinMargin({})).toBe(0.8);
+    expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.6" })).toBe(0.6);
+    expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "5" })).toBe(1.3);
+    for (const bad of ["0.4", "-1", "abc", "Infinity", "1000"]) expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: bad }), bad).toBe(0.8);
+    listing([{ endpoint: "deepseek", input: 0.15, output: 0.6, overrides: SCHEDULE_OVERRIDES }]);
+    // Page at peak: ratio 2.1. A pick at a 2.5 bar is refused; the same read as a fallback is held to 0.8.
+    const env = { DOCSLURP_AUTOMATIC_MIN_MARGIN: "2.5" };
+    const route = { model: MODEL, hosts: ["deepseek"] };
+    expect(decide("page-transcription", route, PEAK, env)).toMatchObject({ allowed: false, minMargin: 2.5 });
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "fallback" })).toMatchObject({ allowed: true, minMargin: 0.8 });
+    // Other call kinds keep the main margin as fallbacks.
+    expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, role: "fallback" }).minMargin).toBe(2.5);
   });
 
   it("reads the minimum margin from DOCSLURP_AUTOMATIC_MIN_MARGIN (default 1.3); an invalid value keeps the default", () => {

@@ -8,7 +8,7 @@ import {
   activeCapabilityPools, assertCapabilityPoolRegions, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
   attestedRegion, buildDecisionModelCatalog, findJinaNanoUri, poolHostRegion, switchDisabled, isLocalModelProvider, localServiceMember, lookupPrivateModelRoute, parseLlmModelUri, poolMemberForModel, resolveCapabilityPools, setActiveCapabilityPools, visionRouteRegionProblem,
   visionModelCatalog, visionModelUriProblem, visionProfileCatalog,
-  type CapabilityPools, type PoolCapability, type PoolFailoverReason, type ServicePoolMember,
+  type CapabilityPools, type LlmPoolMember, type PoolCapability, type PoolFailoverReason, type ServicePoolMember,
 } from "@docslurp/shared";
 import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 
@@ -112,28 +112,56 @@ export function initializeCapabilityPools(env: Env = process.env, log: (line: st
 }
 
 /**
- * The deployment's automatic vision fallback for a page read on `model` when the project names none:
- * DOCSLURP_VISION_FALLBACK_MODEL (`off` disables it), else the next automatic member of the vision pool after the
- * member serving `model`. An inherited primary can wrap to an earlier automatic member in the pool.
+ * The vision fallback ladder of a page read on `model`, in the order it is tried (owner, 2026-12-03: a refused or failed
+ * read steps down gradually, never straight from the primary model to the text layer):
+ *
+ * 1. `DOCSLURP_VISION_FALLBACK_MODEL`, when it names a vision pool member;
+ * 2. the same model on its pool member's other providers: only for the inherited default, whose profile route and pool
+ *    route are different host sets (the pool route is priced at its own ceiling, so a dear host on the profile cannot
+ *    refuse the model outright);
+ * 3. the vision pool's other automatic members (a secondary model);
+ * 4. the OCR pool's automatic second-read members on models not already in the ladder.
+ *
+ * What the caller keeps when every step fails is the page's text layer or OCR text, reported as a failed read. Empty
+ * when the pool fallback is off, or the primary is not a vision pool member (a model the project chose outside it).
  */
-export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools(), inheritedDefault = false): string | null {
+export function visionFallbackLadder(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools(), inheritedDefault = false): LlmPoolMember[] {
   const configured = env.DOCSLURP_VISION_FALLBACK_MODEL?.trim();
-  if (configured === "off" || !visionPoolFallbackEnabled(env)) return null;
+  if (configured === "off" || !visionPoolFallbackEnabled(env)) return [];
   const primary = poolMemberForModel("vision", model, "read", pools);
-  if (!primary) return null;
+  if (!primary) return [];
+  const ladder: LlmPoolMember[] = [];
+  const tried = new Set<string>([modelKey(primary.model)]);
+  const add = (member: LlmPoolMember | null | undefined, sameModel = false) => {
+    if (!member || ladder.some((step) => step.id === member.id)) return;
+    if (!sameModel && tried.has(modelKey(member.model))) return;
+    tried.add(modelKey(member.model));
+    ladder.push(member);
+  };
   if (configured) {
     const member = poolMemberForModel("vision", configured, "read", pools);
-    return member && member.id !== primary.id ? member.model : null;
+    if (member && member.id !== primary.id) add(member);
   }
-  const members = pools.vision;
-  const index = members.findIndex((member) => member.id === primary.id);
-  const candidates = members.slice(index + 1);
-  if (inheritedDefault && primary.model === defaultVisionConfig.modelUri) {
-    candidates.push(...members.slice(0, index));
+  const inheritedPrimary = inheritedDefault && primary.model === defaultVisionConfig.modelUri;
+  if (inheritedPrimary && primary.automaticFailover) add(primary, true);
+  const vision = pools.vision.filter((member): member is LlmPoolMember => member.kind === "llm");
+  const index = vision.findIndex((member) => member.id === primary.id);
+  const others = inheritedPrimary ? [...vision.slice(index + 1), ...vision.slice(0, index)] : vision.slice(index + 1);
+  for (const member of others) if (member.stage === "read" && member.automaticFailover) add(member);
+  for (const member of pools.ocr) {
+    if (member.kind === "llm" && member.stage === "second-read" && member.automaticFailover) add(member);
   }
-  const next = candidates
-    .find((member) => member.kind === "llm" && member.stage === "read" && member.automaticFailover);
-  return next && next.kind === "llm" ? next.model : null;
+  return ladder;
+}
+
+/** A model URI compared across pools: `llm://openrouter/x/y` and `x/y` are the same model. */
+function modelKey(model: string): string {
+  return model.trim().replace(/^llm:\/\/openrouter\//i, "").toLowerCase();
+}
+
+/** The first step of the vision fallback ladder (cost forecasts price it), or null. */
+export function defaultVisionFallbackModel(model: string, env: Env = process.env, pools: CapabilityPools = activeCapabilityPools(), inheritedDefault = false): string | null {
+  return visionFallbackLadder(model, env, pools, inheritedDefault)[0]?.model ?? null;
 }
 
 /** Planning tokens of one page read (a page image plus the prompt in, a page of Markdown out), for a cost estimate. */
@@ -214,9 +242,12 @@ export function privateRouteRegionProblem(modelUri: string, capability: "vision"
   return attestedRegion(region) ? null : `${modelUri} is on a private endpoint attesting region "${region}", which is not US or EU`;
 }
 
-/** DOCSLURP_VISION_POOL_FALLBACK=on: page reads fall back to the vision pool's next member when the project names none. Off by default. */
+/**
+ * Page reads step down the vision fallback ladder (visionFallbackLadder) when the project names no fallback. On by
+ * default; DOCSLURP_VISION_POOL_FALLBACK=off turns it off (a failed read then keeps the page's text, reported as failed).
+ */
 export function visionPoolFallbackEnabled(env: Env = process.env): boolean {
-  return ["on", "1", "true"].includes(env.DOCSLURP_VISION_POOL_FALLBACK?.trim().toLowerCase() ?? "");
+  return !["off", "0", "false"].includes(env.DOCSLURP_VISION_POOL_FALLBACK?.trim().toLowerCase() ?? "");
 }
 
 /** A member served a page (`docslurp.capability_pool.served`, labels capability and member). Never throws. */

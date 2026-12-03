@@ -7,7 +7,7 @@ import {
   type SandboxedPdfExtractorProvider, type SandboxedPdfJob, type SandboxedPdfResult,
 } from "../extractors/plugins.js";
 import { setTextPoolTelemetry, TEXT_POOL_UNAVAILABLE } from "../extractors/text-pool.js";
-import { defaultVisionFallbackModel, initializeCapabilityPools, priceCeilingHostProblems, visionPageRouteRegionProblem } from "../lib/capability-pools.js";
+import { defaultVisionFallbackModel, initializeCapabilityPools, visionFallbackLadder, priceCeilingHostProblems, visionPageRouteRegionProblem } from "../lib/capability-pools.js";
 import { VISION_MODEL_PROFILES, visionModelProfile } from "../tools/vision-model-profiles.js";
 
 const US = { region: "US" as const, evidence: "provider-docs" as const, source: "https://example.com/privacy", checked: "2026-11-17" };
@@ -70,16 +70,26 @@ describe("worker capability pools at startup", () => {
     expect(() => initializeCapabilityPools({ DOCSLURP_OCR_ESCALATION_MODEL: "llm://openrouter/z-ai/glm-5.3-flash" }, quiet.log)).not.toThrow();
   });
 
-  it("the default vision fallback is the pool's next automatic member, behind its flag; the operator key overrides or turns it off", () => {
+  it("the vision fallback ladder steps down gradually: other hosts, a secondary model, the OCR pool; on by default", () => {
     initializeCapabilityPools({}, quiet.log);
-    const on = { DOCSLURP_VISION_POOL_FALLBACK: "on" };
-    expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", {})).toBeNull();
-    expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", on)).toBe("llm://openrouter/z-ai/glm-5.3-flash");
-    expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", on)).toBeNull();
-    expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", on, undefined, true)).toBe("llm://openrouter/openai/gpt-6-luna");
-    expect(defaultVisionFallbackModel("llm://openrouter/z-ai/glm-5.3-flash", { ...on, DOCSLURP_VISION_FALLBACK_MODEL: "off" }, undefined, true)).toBeNull();
-    expect(defaultVisionFallbackModel("llm://openrouter/other/model", on)).toBeNull();
-    expect(defaultVisionFallbackModel("llm://openrouter/openai/gpt-6-luna", { ...on, DOCSLURP_VISION_FALLBACK_MODEL: "off" })).toBeNull();
+    const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
+    const LUNA = "llm://openrouter/openai/gpt-6-luna";
+    const QWEN = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
+    const steps = (model: string, env: Record<string, string>, inherited = false) => visionFallbackLadder(model, env, undefined, inherited).map((member) => member.id);
+    // The inherited default: GLM on its pool route's other hosts, then Luna, then the OCR pool's Qwen (GLM's OCR routes
+    // are the same model, already in the ladder).
+    expect(visionFallbackLadder(GLM, {}, undefined, true).map((member) => member.model)).toEqual([GLM, LUNA, QWEN]);
+    expect(steps(GLM, {}, true)[0]).toBe("vision.llm.glm-5.3-flash.us");
+    // A project's own GLM pick does not retry the same model; Luna's ladder reaches GLM and then Qwen.
+    expect(visionFallbackLadder(GLM, {}).map((member) => member.model)).toEqual([QWEN]);
+    expect(visionFallbackLadder(LUNA, {}).map((member) => member.model)).toEqual([GLM, QWEN]);
+    expect(defaultVisionFallbackModel(LUNA, {})).toBe(GLM);
+    expect(defaultVisionFallbackModel(GLM, {}, undefined, true)).toBe(GLM);
+    // The operator key goes first, or turns the ladder off; so does DOCSLURP_VISION_POOL_FALLBACK=off.
+    expect(visionFallbackLadder(GLM, { DOCSLURP_VISION_FALLBACK_MODEL: LUNA }, undefined, true).map((member) => member.model)).toEqual([LUNA, GLM, QWEN]);
+    expect(steps(GLM, { DOCSLURP_VISION_FALLBACK_MODEL: "off" }, true)).toEqual([]);
+    expect(steps(LUNA, { DOCSLURP_VISION_POOL_FALLBACK: "off" })).toEqual([]);
+    expect(steps("llm://openrouter/other/model", {})).toEqual([]);
   });
 
   it("refuses to start when any vision profile may route a page to a host with no stated US or EU region", () => {
