@@ -82,7 +82,7 @@ describe("capability pools: resolution and order", () => {
     expect(parseAdvertisedCapabilityPools("nope")).toBeNull();
     expect(capabilityPoolsLogLine(resolveCapabilityPools({ env: {} }))).toBe(
       "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.eu+us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
-      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.eu+us*",
+      + "vision=vision.llm.gpt-6-luna.us>vision.llm.glm-5.3-flash.eu+us*",
     );
   });
 });

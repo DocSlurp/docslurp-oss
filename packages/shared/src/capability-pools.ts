@@ -125,7 +125,7 @@ export interface CapabilityPoolServiceRegistration {
 export type CapabilityPools = Readonly<Record<PoolCapability, readonly CapabilityPoolMember[]>>;
 
 /** Why a pool moved past a member (bounded telemetry label). */
-export const POOL_FAILOVER_REASONS = ["margin", "routing", "timeout", "unavailable", "privacy", "region", "error", "unsupported"] as const;
+export const POOL_FAILOVER_REASONS = ["margin", "routing", "timeout", "unavailable", "privacy", "region", "error", "unsupported", "policy"] as const;
 export type PoolFailoverReason = (typeof POOL_FAILOVER_REASONS)[number];
 
 const ENGINE = /^[a-z0-9][a-z0-9.-]{0,30}(\+[a-z0-9][a-z0-9-]{0,20})?$/;
@@ -257,9 +257,10 @@ const LUNA_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GPT_6
 
 const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
   // Production vision prompt (page-markdown-latex), pinned Bedrock us-east-1: composite 0.931 (text 0.928, tables 0.904,
-  // math 1.000). Azure us with the transcription prompt: 0.935.
+  // math 1.000). Azure us with the transcription prompt: 0.935. Not an automatic fallback while the listing shows no
+  // endpoint with either measured host's tag (2026-12-03: only untagged and `global` ones); still selectable by name.
   llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: LUNA_FALLBACK_CEILING.hosts,
-    automaticFailover: true, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate",
+    automaticFailover: false, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate",
     priceCeiling: LUNA_FALLBACK_CEILING }),
   // This member describes the GLM fallback route: the default read's hosts under the model's list price instead of its
   // best band. The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.

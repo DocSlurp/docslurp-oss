@@ -60,7 +60,7 @@ When the setting is off, every hosted model request made for that organization o
 - **Unknown scope fails closed.** Worker calls outside a run's provider scope, API calls with no user,
   organization or project, and a missing organization or project are all treated as turned off.
 
-The vision route retains the same three hosts with either setting. Turning the setting off can make
+The vision route keeps the same hosts with either setting. Turning the setting off can make
 some text models unavailable:
 
 - **`qwen/qwen3.5-flash-02-23` (the default pipeline text model) is served only by Alibaba.** With China-based

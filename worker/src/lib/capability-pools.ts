@@ -247,7 +247,7 @@ export function privateRouteRegionProblem(modelUri: string, capability: "vision"
  * default; DOCSLURP_VISION_POOL_FALLBACK=off turns it off (a failed read then keeps the page's text, reported as failed).
  */
 export function visionPoolFallbackEnabled(env: Env = process.env): boolean {
-  return !["off", "0", "false"].includes(env.DOCSLURP_VISION_POOL_FALLBACK?.trim().toLowerCase() ?? "");
+  return !["off", "0", "false", "no", "disabled"].includes(env.DOCSLURP_VISION_POOL_FALLBACK?.trim().toLowerCase() ?? "");
 }
 
 /** A member served a page (`docslurp.capability_pool.served`, labels capability and member). Never throws. */

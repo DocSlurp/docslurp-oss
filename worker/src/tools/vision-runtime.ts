@@ -2,9 +2,9 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { defaultVisionConfig, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
+import { defaultVisionConfig, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, admitAutomaticCall, assertAutomaticModelCallAllowed, automaticCallMarginDecision, AutomaticCallRefusedError, type AutomaticCallDecision, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
-import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
+import { findProviderRetryableError, findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { recordPoolFailover, recordPoolServed, visionFallbackLadder, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
 import {
   VISUAL_RELATIONSHIP_INSTRUCTIONS,
@@ -339,11 +339,22 @@ export function visionOutageReason(error: unknown, signal?: AbortSignal): "routi
  * region, or a refused tenant endpoint. A hard model-policy denial still fails the stage. Include policy denials only
  * when recording the refusal without a send or assigning a failure reason to a deferred page.
  */
+/**
+ * Every step of a page read's fallback ladder was refused or unavailable, unbilled: the page keeps its own text and is
+ * reported as a failed read. Fails open (isVisionModelRefusal), never fails the document. `cause` is the last step's error.
+ */
+export class VisionLadderExhaustedError extends Error {
+  override readonly name = "VisionLadderExhaustedError";
+  constructor(readonly steps: readonly string[], cause: unknown) {
+    super(`vision fallback ladder exhausted: ${steps.join(",").slice(0, 300)}`, { cause });
+  }
+}
+
 export function isVisionModelRefusal(error: unknown, { includePolicyDenials = false } = {}): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
     if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
-      || name === "AutomaticCallRefusedError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
+      || name === "AutomaticCallRefusedError" || name === "VisionLadderExhaustedError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
   }
   return false;
 }
@@ -402,6 +413,11 @@ export async function executeVisionRuntime(args: {
    */
   singleAttempt?: boolean;
   /**
+   * Transport retries (429, 5xx, network) inside one attempt; unset: `AI_PROVIDER_MAX_RETRIES`. A page read with a
+   * fallback ladder sends its primary with none, so a failing host costs one request and the ladder takes over.
+   */
+  transportRetries?: number;
+  /**
    * Largest image, in the model's own image tokens at this image's size, the call may send. A larger image, or one
    * whose size cannot be read, is refused before admission (nothing is sent or billed): `VisionImageOverBudgetError`.
    */
@@ -454,7 +470,13 @@ export async function executeVisionRuntime(args: {
   // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
   // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
   const primaryCeiling = args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
-  const primaryArgs: RouteRequestArgs = primaryCeiling ? { ...routeArgs, priceCeiling: visionPriceCeiling(primaryCeiling) } : routeArgs;
+  // With a ladder behind it, the primary gets no transport retries: under its best band it may reach a single host, and
+  // retrying that host spends the page's attempt bound before the ladder (the model's other hosts) can run.
+  const primaryArgs: RouteRequestArgs = {
+    ...routeArgs,
+    ...(primaryCeiling ? { priceCeiling: visionPriceCeiling(primaryCeiling) } : {}),
+    ...(ladder.length > 0 && args.transportRetries === undefined ? { transportRetries: 0 } : {}),
+  };
   try {
     const primaryDecision = args.gate && inheritedDefault
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
@@ -511,11 +533,22 @@ export async function executeVisionRuntime(args: {
     let reason: PoolFailoverReason = failoverReason;
     const steps: string[] = [];
     let lastError: unknown = error;
+    // The ladder ran out with nothing billed: one pool failover to none, then an error that keeps the page's text (fails
+    // open) instead of failing the document. A retryable outage still stands as itself, so the page task is retried.
+    const exhausted = (finalError: unknown, finalReason: PoolFailoverReason): never => {
+      recordPoolFailover("vision", from, null, finalReason);
+      console.warn(`[vision-ladder] exhausted model=${selected.modelUri.slice(0, 120)} steps=${steps.join(",")}`);
+      // A retryable outage stands (the page task is retried), as does a refusal that already keeps the page's text.
+      const thrown = findProviderRetryableError(finalError) || isVisionModelRefusal(finalError) ? finalError : new VisionLadderExhaustedError(steps, finalError);
+      if (primaryFailure && thrown && typeof thrown === "object") primaryFailures.set(thrown, primaryFailure);
+      throw thrown;
+    };
     for (const [index, step] of ladder.entries()) {
       const stepMember = step.member?.id ?? visionPoolMemberId(step.uri);
+      // A skipped step is logged with the ladder, not counted as a failover: `to=none` means the whole ladder ran out.
       const skip = (why: PoolFailoverReason) => {
         steps.push(`${stepMember ?? "fallback"}:${why}`);
-        recordPoolFailover("vision", from, null, why);
+        reason = why;
       };
       if (args.gate) {
         const problem = visionPageRouteRegionProblem(step.uri);
@@ -535,35 +568,47 @@ export async function executeVisionRuntime(args: {
       }
       // A pool step is sent on its member's route: its hosts under its price ceiling (an OCR pool member: its escalation
       // route's ceiling). A member may name a narrower ceiling (its model's best band, poolMemberCeilings): sent under
-      // the widest one the gate admits.
-      const ceilings: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
-      if (ceilings.length === 0) ceilings.push(null);
+      // the widest one the gate admits. The request the primary just failed with (same model, same ceiling) is not
+      // sent again.
+      const sameAsPrimary = (candidate: OcrEscalationPriceCeiling | null) => step.uri === selected.modelUri && primaryCeiling !== null
+        && candidate !== null && candidate.inputUsdPerMTok === primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok === primaryCeiling.outputUsdPerMTok;
+      const named: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
+      const ceilings = named.length === 0 ? [null] : named.filter((candidate) => !(outage && sameAsPrimary(candidate)));
+      if (ceilings.length === 0) { skip(outage ?? "routing"); continue; }
       let ceiling: OcrEscalationPriceCeiling | null = ceilings[0] ?? null;
       // Every step is an automatic call: besides the call-time policy it must keep the fallback margin at the step's
-      // current price (automatic-call-margin.ts). Refused under every ceiling: the next step is tried.
-      let decision: ReturnType<typeof assertAutomaticModelCallAllowed> = null;
+      // current price (automatic-call-margin.ts). Refused under every ceiling: the next step is tried. A wider ceiling
+      // is probed quietly; only the last one's refusal is logged as a margin skip.
+      let decision: AutomaticCallDecision | null = null;
       if (args.gate) {
-        let admitted = false;
-        for (const candidate of ceilings) {
+        // The call-time model policy, once per step; then the margin under each ceiling, widest first.
+        try {
+          assertAutomaticModelCallAllowed(step.uri, "vision fallback model");
+        } catch (refusal) {
+          if (!(refusal instanceof ModelCallRefusedError)) throw refusal;
+          skip("policy");
+          continue;
+        }
+        for (const [at, candidate] of ceilings.entries()) {
           const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : visionAutomaticRoute(step.uri);
           await prepareAutomaticCallPrices("page-transcription", [route]);
-          try {
-            decision = assertAutomaticModelCallAllowed(step.uri, "vision fallback model", { kind: "page-transcription", route, role: "fallback", primaryBilled, billsPage: pageRead });
-          } catch (refusal) {
-            if (!(refusal instanceof AutomaticCallRefusedError) && !(refusal instanceof ModelCallRefusedError)) throw refusal;
-            continue;
-          }
+          const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead };
+          const candidateDecision = at < ceilings.length - 1
+            ? automaticCallMarginDecision("page-transcription", route, options)
+            : admitAutomaticCall("page-transcription", route, "vision fallback model", options);
+          if (!candidateDecision.allowed) continue;
+          decision = candidateDecision;
           ceiling = candidate;
-          admitted = true;
           break;
         }
-        if (!admitted) {
+        if (!decision) {
           skip("margin");
           continue;
         }
       }
       const stepArgs: RouteRequestArgs = ceiling ? { ...routeArgs, priceCeiling: visionPriceCeiling(ceiling) } : routeArgs;
-      recordPoolFailover("vision", from, stepMember, reason);
+      // The same model on its other hosts is one pool member: no member-to-itself failover edge.
+      if (stepMember !== from) recordPoolFailover("vision", from, stepMember, reason);
       let fallback: VisionExecutionResult;
       try {
         // Inside the try: a fallback refused at setup still carries the primary's billed failure to the caller.
@@ -580,10 +625,8 @@ export async function executeVisionRuntime(args: {
         // stop, or the page's own answer (a refused input, a content filter) ends it, as a single fallback did.
         const stepOutage = fromPool ? visionOutageReason(stepError, args.signal) : null;
         const billed = findVisionOutputRejected(stepError) || findVisionBilledUsage(stepError);
-        const last = index === ladder.length - 1;
-        if (last || !stepOutage || billed || findVisionGuardStop(stepError) || args.signal?.aborted) {
+        if (!stepOutage || billed || findVisionGuardStop(stepError) || args.signal?.aborted) {
           if (primaryFailure && stepError && typeof stepError === "object") primaryFailures.set(stepError, primaryFailure);
-          if (last || stepOutage) console.warn(`[vision-ladder] exhausted model=${selected.modelUri.slice(0, 120)} steps=${[...steps, `${stepMember ?? "fallback"}:${stepOutage ?? "error"}`].join(",")}`);
           throw stepError;
         }
         steps.push(`${stepMember ?? "fallback"}:${stepOutage}`);
@@ -610,10 +653,8 @@ export async function executeVisionRuntime(args: {
         fallbackReason
       };
     }
-    // Every step was skipped before sending (region, privacy, margin): the primary's error stands.
-    console.warn(`[vision-ladder] exhausted model=${selected.modelUri.slice(0, 120)} steps=${steps.join(",")}`);
-    if (lastError !== error && primaryFailure && lastError && typeof lastError === "object") primaryFailures.set(lastError, primaryFailure);
-    throw lastError;
+    // Every step was skipped before sending (region, privacy, margin) or failed unbilled.
+    return exhausted(lastError, reason);
   }
 }
 
@@ -689,7 +730,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 /** What one route's request needs from `executeVisionRuntime`'s call, plus whether it is plain page transcription. */
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
-  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling"
+  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "transportRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling"
 > & { transcription: boolean };
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
@@ -797,6 +838,7 @@ async function sendRouteVisionRequest(
     ...(requestProfile ? { requestProfile } : {}),
     outputCap,
     ...(args.singleAttempt ? { singleAttempt: true } : {}),
+    ...(args.transportRetries !== undefined ? { transportRetries: args.transportRetries } : {}),
   };
   // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
   const reasoning = args.reasoning as unknown;
@@ -1074,6 +1116,8 @@ export async function runVisionRequest(args: {
   outputCap?: VisionOutputCap;
   /** One billed request: no stream retry, no streaming fallback, a cut-off returned (`executeVisionRuntime`). */
   singleAttempt?: boolean;
+  /** Transport retries inside one attempt (`executeVisionRuntime`). */
+  transportRetries?: number;
 }): Promise<VisionRequestResult> {
   args = { ...args, model: isOpenRouterBaseUrl(args.baseUrl) ? speedBoostModel(resolveSupportedModelIdWithWarning(args.model), currentProviderPolicy().speedBoost === true) : resolveSupportedModelIdWithWarning(args.model) };
   return withObservation(
@@ -1229,6 +1273,7 @@ export async function runVisionRequest(args: {
         openRouter: isOpenRouter,
         streaming: args.singleAttempt ? false : args.streaming ?? readBoolean(process.env.VISION_STREAMING, true),
         ...(args.singleAttempt ? { singleAttempt: true } : {}),
+        ...(args.transportRetries !== undefined ? { transportRetries: args.transportRetries } : {}),
         fetchImpl: args.fetchImpl,
         signal: args.signal,
         // Prompt plus a typical page image and transcription; each attempt settles with its actual usage.

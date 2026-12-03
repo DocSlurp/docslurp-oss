@@ -61,7 +61,7 @@ Each billed page capability (`text`, `ocr`, `vision`) has an ordered pool of mem
 | Metric | Kind | Labels |
 | --- | --- | --- |
 | `docslurp.capability_pool.served` | counter of pages | `capability`, `member` (the pool member id, such as `vision.llm.glm-5.3-flash.eu+us`) |
-| `docslurp.capability_pool.failover` | counter | `capability`, `from`, `to` (`none` when nothing was left), `reason` (`margin`, `routing`, `unavailable`, `privacy`, `error`, `unsupported`) |
+| `docslurp.capability_pool.failover` | counter | `capability`, `from`, `to` (`none` once, when a page's whole ladder ran out; a skipped step is not a failover), `reason` (`margin`, `routing`, `timeout`, `unavailable`, `privacy`, `region`, `policy`, `error`, `unsupported`) |
 
 A `routing` failover is a request no host would serve under its constraints (nothing billed): it is handed back to the vision guard and never counts toward its breaker. The share of pages served by a pool's first member is `served{member=<first>} / sum(served)` per capability.
 
