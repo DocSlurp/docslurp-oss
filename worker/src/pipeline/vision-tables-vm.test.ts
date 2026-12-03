@@ -131,6 +131,44 @@ describe("raster table reconstruction from seeded bounds", () => {
 });
 
 describe("service profile: model HTML tables are parsed only in the VM", () => {
+  it("keeps a fully spanned row in a whole-page transcription", async () => {
+    const runner = vmRunner();
+    const pages = [
+      "Before the schedule.",
+      '<table><thead><tr><th colspan="3">Rate schedule</th></tr></thead><tbody>',
+      '<tr><td rowspan="2" colspan="2">Standard</td><td rowspan="2">12%</td></tr>',
+      "<tr></tr>",
+      "<tr><td>Reduced</td><td>Domestic</td><td>8%</td></tr>",
+      "</tbody></table>",
+      "Notes after the schedule.",
+    ].join("\n");
+    const { texts, stats } = await sanitizeVisionPageTables([pages], runner, { vmOnly: true });
+    expect(texts[0]).toContain('<tr><td rowspan="2" colspan="2">Standard</td><td rowspan="2">12%</td></tr>\n<tr></tr>');
+    expect(texts[0]).toContain('<tr><td>Reduced</td><td>Domestic</td><td>8%</td></tr>');
+    expect(texts[0]).toContain("Before the schedule.");
+    expect(texts[0]).toContain("Notes after the schedule.");
+    expect(stats).toMatchObject({ tables: 1, spansDropped: 0, vmCalls: 1 });
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it("preserves a covered header row within its own group", async () => {
+    const runner = vmRunner();
+    const page = '<table><thead><tr><th rowspan="2" colspan="2">Header</th></tr><tr></tr></thead>'
+      + '<tbody><tr><td>Item</td><td>Amount</td></tr></tbody></table>';
+    const { texts } = await sanitizeVisionPageTables([page], runner, { vmOnly: true });
+    expect(texts[0]?.replaceAll("\n", "")).toBe(page);
+  });
+
+  it.each([
+    '<table><tbody><tr><td rowspan="2">First group</td></tr></tbody><tbody><tr></tr><tr><td>Second group</td></tr></tbody></table>',
+    '<table><tbody><tr><td rowspan="2">First column</td><td>Second column</td></tr><tr></tr><tr><td>A</td><td>B</td></tr></tbody></table>',
+    '<table><tbody><tr><td>Ordinary row</td></tr><tr></tr><tr><td>Next row</td></tr></tbody></table>',
+  ])("does not infer a covered row without a complete same-group span", async (page) => {
+    const runner = vmRunner();
+    const { texts } = await sanitizeVisionPageTables([page], runner, { vmOnly: true });
+    expect(texts[0]).not.toContain("<tr></tr>");
+  });
+
   it("sends every page of a document to one VM job and renders the typed result", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const runner = vmRunner();

@@ -291,19 +291,25 @@ function pushExtra(extra: string[], node: Tree.Node): void {
 /** Rows of one parsed table, in source order; text outside cells goes to `extra`. Throws RegionLimit past a cap. */
 function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): VisionTableRow[] {
   const rows: VisionTableRow[] = [];
-  const groups = strictRegion ? new Set<string>() : null;
+  const groups = new Set<string>();
+  let exactGroups = true;
   let cells = 0;
+  let inheritedRows = 0;
   const visitRow = (tr: Tree.Element, head: boolean) => {
     const row: VisionTableRow = { head, cells: [] };
+    const hasInheritedSpan = inheritedRows > 0;
+    inheritedRows = Math.max(0, inheritedRows - 1);
     for (const child of tr.childNodes) {
       if (!isElement(child) || (child.tagName !== "td" && child.tagName !== "th")) { pushExtra(extra, child); continue; }
       const text = plainText(child, "cell-text");
       if (cells >= VISION_TABLE_MAX_CELLS) throw new RegionLimit("cells");
-      row.cells.push({ h: child.tagName === "th", rs: spanOf(child, "rowspan", strictRegion), cs: spanOf(child, "colspan", strictRegion), t: text });
+      const rs = spanOf(child, "rowspan", strictRegion);
+      row.cells.push({ h: child.tagName === "th", rs, cs: spanOf(child, "colspan", strictRegion), t: text });
+      inheritedRows = Math.max(inheritedRows, rs - 1);
       cells += 1;
     }
-    // A region can have an explicit row whose slots are all occupied by rowspans from above.
-    if (!row.cells.length && !strictRegion) return;
+    // Preserve a potentially covered row so the host can verify it against the full grid.
+    if (!row.cells.length && !strictRegion && !hasInheritedSpan) return;
     if (rows.length >= VISION_TABLE_MAX_ROWS) throw new RegionLimit("rows");
     rows.push(row);
   };
@@ -311,11 +317,12 @@ function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): 
     if (!isElement(child) || child.tagName === "caption") { pushExtra(extra, child); continue; }
     if (child.tagName === "thead" || child.tagName === "tbody" || child.tagName === "tfoot") {
       // The row representation can express one header and one body. Keep their rowspan boundaries intact.
-      if (groups) {
-        if (groups.has(child.tagName) || child.tagName === "tfoot" ||
-            (child.tagName === "thead" && groups.has("tbody"))) throw new RegionLimit("row-group");
-        groups.add(child.tagName);
+      if (groups.has(child.tagName) || child.tagName === "tfoot" || (child.tagName === "thead" && groups.has("tbody"))) {
+        if (strictRegion) throw new RegionLimit("row-group");
+        exactGroups = false;
       }
+      groups.add(child.tagName);
+      inheritedRows = 0; // HTML rowspans stay inside their own row group.
       for (const tr of child.childNodes) {
         if (isElement(tr) && tr.tagName === "tr") visitRow(tr, child.tagName === "thead");
         else pushExtra(extra, tr);
@@ -325,7 +332,7 @@ function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): 
     if (child.tagName === "tr") { visitRow(child, false); continue; }
     pushExtra(extra, child);
   }
-  return rows;
+  return exactGroups ? rows : rows.filter((row) => row.cells.length > 0);
 }
 
 function readRegion(region: string, strictRegion: boolean): { rows: VisionTableRow[]; extra: string[] } {
