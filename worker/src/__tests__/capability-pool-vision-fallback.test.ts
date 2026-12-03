@@ -30,7 +30,11 @@ let glmOutage: boolean;
 let glmBestBandDown: boolean;
 /** Qwen on DeepInfra: no host can serve the request. */
 let qwenOutage: boolean;
+/** GLM answers 429 this many times before serving. */
+let glmThrottles: number;
 beforeEach(() => {
+  glmThrottles = 0;
+  vi.stubEnv("AI_PROVIDER_MAX_INLINE_WAIT_MS", "1");
   glmBestBandDown = false;
   qwenOutage = false;
   lunaAnswer = "routing";
@@ -52,6 +56,10 @@ beforeEach(() => {
           { headers: { "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
+    }
+    if (glmThrottles > 0 && body.model === "z-ai/glm-5.3-flash") {
+      glmThrottles -= 1;
+      return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429, headers: { "retry-after": "0" } });
     }
     if (glmBestBandDown && body.model === "z-ai/glm-5.3-flash" && body.provider?.max_price?.prompt === GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok) {
       return new Response(JSON.stringify({ error: { message: "upstream error" } }), { status: 502 });
@@ -123,6 +131,16 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.eu+us" } });
     expect(bodies.map((body) => body.provider.max_price.prompt)).toEqual([GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok, GLM_53_FLASH_HOST_SET.wide.inputUsdPerMTok]);
     expect(visionGuardFor(host as never).stop).toBeNull();
+  });
+
+  // Council re-review NEW-1: an unbilled throttle on the primary still backs off and retries inline (it never counts
+  // toward the page's attempt bound); only a possibly billed failure skips the retry.
+  it("retries a throttled primary inline instead of failing the stage", async () => {
+    glmThrottles = 1;
+    installTestPricing({ automaticCallValueUsd: () => 1 });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    expect(result).toMatchObject({ result: { text: "# Page" } });
+    expect(bodies.map((body) => body.provider.max_price.prompt)).toEqual([GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok, GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok]);
   });
 
   // Council M1: a ladder that runs out on unbilled routing refusals keeps the page's text; it never fails the document.

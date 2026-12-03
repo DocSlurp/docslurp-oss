@@ -530,8 +530,11 @@ export interface GuardedCompletionArgs {
    * (no streaming fallback attempt), so the call is exactly one billed request.
    */
   singleAttempt?: boolean;
-  /** Transport retries (429, 5xx, network) inside one attempt; unset: `AI_PROVIDER_MAX_RETRIES`. */
-  transportRetries?: number;
+  /**
+   * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
+   * retry default. Unbilled throttles (429, 503/529) keep their usual backoff.
+   */
+  billedRetries?: number;
 }
 
 export interface GuardedCompletion {
@@ -597,7 +600,7 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
       signal: controller.signal,
       rateLimit: { model: args.model, tokens: args.inputTokenEstimate, onLease: (l) => { lease = l; } },
       ...(args.gate ? { gate: args.gate } : {}),
-      ...(args.transportRetries !== undefined ? { maxRetries: args.transportRetries } : {}),
+      ...(args.billedRetries !== undefined ? { maxBilledRetries: args.billedRetries } : {}),
     });
     if (!response.ok) {
       const routingBody = response.status === 503 || response.status === 404 ? await response.clone().text().catch(() => "") : "";

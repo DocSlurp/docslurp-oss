@@ -413,10 +413,11 @@ export async function executeVisionRuntime(args: {
    */
   singleAttempt?: boolean;
   /**
-   * Transport retries (429, 5xx, network) inside one attempt; unset: `AI_PROVIDER_MAX_RETRIES`. A page read with a
-   * fallback ladder sends its primary with none, so a failing host costs one request and the ladder takes over.
+   * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
+   * retry default. Unbilled throttles (429, 503/529) keep their backoff. A page read with a fallback ladder sends its
+   * primary with none, so a failing host costs one request and the ladder takes over.
    */
-  transportRetries?: number;
+  billedRetries?: number;
   /**
    * Largest image, in the model's own image tokens at this image's size, the call may send. A larger image, or one
    * whose size cannot be read, is refused before admission (nothing is sent or billed): `VisionImageOverBudgetError`.
@@ -470,12 +471,13 @@ export async function executeVisionRuntime(args: {
   // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
   // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
   const primaryCeiling = args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
-  // With a ladder behind it, the primary gets no transport retries: under its best band it may reach a single host, and
-  // retrying that host spends the page's attempt bound before the ladder (the model's other hosts) can run.
+  // With a ladder behind it, the primary does not retry a possibly billed failure (5xx, timeout): under its best band it
+  // may reach a single host, and retrying that host spends the page's attempt bound before the ladder (the model's other
+  // hosts) can run. Unbilled throttles still back off and retry: they never count toward that bound.
   const primaryArgs: RouteRequestArgs = {
     ...routeArgs,
     ...(primaryCeiling ? { priceCeiling: visionPriceCeiling(primaryCeiling) } : {}),
-    ...(ladder.length > 0 && args.transportRetries === undefined ? { transportRetries: 0 } : {}),
+    ...(ladder.length > 0 && selected.runtime !== "remote-openai" && args.billedRetries === undefined ? { billedRetries: 0 } : {}),
   };
   try {
     const primaryDecision = args.gate && inheritedDefault
@@ -535,12 +537,16 @@ export async function executeVisionRuntime(args: {
     let lastError: unknown = error;
     // The ladder ran out with nothing billed: one pool failover to none, then an error that keeps the page's text (fails
     // open) instead of failing the document. A retryable outage still stands as itself, so the page task is retried.
+    // The last skip's reason, for the final failover to none; `reason` stays why `from` failed.
+    let lastSkip: PoolFailoverReason | null = null;
     const exhausted = (finalError: unknown, finalReason: PoolFailoverReason): never => {
       recordPoolFailover("vision", from, null, finalReason);
       console.warn(`[vision-ladder] exhausted model=${selected.modelUri.slice(0, 120)} steps=${steps.join(",")}`);
+      // Nothing sent after a billed primary: its own error stands, as before the ladder (its usage is in its cause).
+      if (finalError === error && primaryFailure) throw finalError;
       // A retryable outage stands (the page task is retried), as does a refusal that already keeps the page's text.
       const thrown = findProviderRetryableError(finalError) || isVisionModelRefusal(finalError) ? finalError : new VisionLadderExhaustedError(steps, finalError);
-      if (primaryFailure && thrown && typeof thrown === "object") primaryFailures.set(thrown, primaryFailure);
+      if (thrown !== error && primaryFailure && thrown && typeof thrown === "object") primaryFailures.set(thrown, primaryFailure);
       throw thrown;
     };
     for (const [index, step] of ladder.entries()) {
@@ -548,7 +554,7 @@ export async function executeVisionRuntime(args: {
       // A skipped step is logged with the ladder, not counted as a failover: `to=none` means the whole ladder ran out.
       const skip = (why: PoolFailoverReason) => {
         steps.push(`${stepMember ?? "fallback"}:${why}`);
-        reason = why;
+        lastSkip = why;
       };
       if (args.gate) {
         const problem = visionPageRouteRegionProblem(step.uri);
@@ -632,6 +638,7 @@ export async function executeVisionRuntime(args: {
         steps.push(`${stepMember ?? "fallback"}:${stepOutage}`);
         from = stepMember;
         reason = stepOutage;
+        lastSkip = null;
         lastError = stepError;
         continue;
       }
@@ -654,7 +661,7 @@ export async function executeVisionRuntime(args: {
       };
     }
     // Every step was skipped before sending (region, privacy, margin) or failed unbilled.
-    return exhausted(lastError, reason);
+    return exhausted(lastError, lastSkip ?? reason);
   }
 }
 
@@ -730,7 +737,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 /** What one route's request needs from `executeVisionRuntime`'s call, plus whether it is plain page transcription. */
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
-  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "transportRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling"
+  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling"
 > & { transcription: boolean };
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
@@ -838,7 +845,7 @@ async function sendRouteVisionRequest(
     ...(requestProfile ? { requestProfile } : {}),
     outputCap,
     ...(args.singleAttempt ? { singleAttempt: true } : {}),
-    ...(args.transportRetries !== undefined ? { transportRetries: args.transportRetries } : {}),
+    ...(args.billedRetries !== undefined ? { billedRetries: args.billedRetries } : {}),
   };
   // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
   const reasoning = args.reasoning as unknown;
@@ -1116,8 +1123,8 @@ export async function runVisionRequest(args: {
   outputCap?: VisionOutputCap;
   /** One billed request: no stream retry, no streaming fallback, a cut-off returned (`executeVisionRuntime`). */
   singleAttempt?: boolean;
-  /** Transport retries inside one attempt (`executeVisionRuntime`). */
-  transportRetries?: number;
+  /** Retries after a possibly billed failure inside one attempt (`executeVisionRuntime`). */
+  billedRetries?: number;
 }): Promise<VisionRequestResult> {
   args = { ...args, model: isOpenRouterBaseUrl(args.baseUrl) ? speedBoostModel(resolveSupportedModelIdWithWarning(args.model), currentProviderPolicy().speedBoost === true) : resolveSupportedModelIdWithWarning(args.model) };
   return withObservation(
@@ -1273,7 +1280,7 @@ export async function runVisionRequest(args: {
         openRouter: isOpenRouter,
         streaming: args.singleAttempt ? false : args.streaming ?? readBoolean(process.env.VISION_STREAMING, true),
         ...(args.singleAttempt ? { singleAttempt: true } : {}),
-        ...(args.transportRetries !== undefined ? { transportRetries: args.transportRetries } : {}),
+        ...(args.billedRetries !== undefined ? { billedRetries: args.billedRetries } : {}),
         fetchImpl: args.fetchImpl,
         signal: args.signal,
         // Prompt plus a typical page image and transcription; each attempt settles with its actual usage.

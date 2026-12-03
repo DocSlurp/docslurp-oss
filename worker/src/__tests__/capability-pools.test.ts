@@ -88,7 +88,8 @@ describe("worker capability pools at startup", () => {
     // The operator key goes first, or turns the ladder off; so does DOCSLURP_VISION_POOL_FALLBACK=off.
     expect(visionFallbackLadder(GLM, { DOCSLURP_VISION_FALLBACK_MODEL: LUNA }, undefined, true).map((member) => member.model)).toEqual([LUNA, GLM, QWEN]);
     expect(steps(GLM, { DOCSLURP_VISION_FALLBACK_MODEL: "off" }, true)).toEqual([]);
-    expect(steps(LUNA, { DOCSLURP_VISION_POOL_FALLBACK: "off" })).toEqual([]);
+    for (const off of ["off", "0", "false", "no", "disabled", " OFF "]) expect(steps(LUNA, { DOCSLURP_VISION_POOL_FALLBACK: off })).toEqual([]);
+    expect(steps(LUNA, { DOCSLURP_VISION_POOL_FALLBACK: "on" })).not.toEqual([]);
     expect(steps("llm://openrouter/other/model", {})).toEqual([]);
   });
 
