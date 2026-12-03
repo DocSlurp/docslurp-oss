@@ -100,12 +100,12 @@ describe("every in-run vision call is region-checked, page read or not", () => {
 });
 
 describe("speed boost keeps the evidenced allowlist", () => {
-  it("a speedBoost run sends `only` = the profile's stated US hosts with the nitro variant", async () => {
+  it("a speedBoost run sends `only` = the profile's stated US and EU hosts with the nitro variant", async () => {
     await call("llm://openrouter/z-ai/glm-5.3-flash", { pageRead: true }, undefined, { speedBoost: true });
     // The nitro route is sent as the base model with the speed-boost preferences (throughput ranking, price sort)...
     expect(bodies[0]!.provider).toHaveProperty("preferred_min_throughput");
     // ...but only among the evidenced hosts.
-    expect(bodies[0]!.provider.only).toEqual(["wafer/us", "friendli", "inference-net/us"]);
+    expect(bodies[0]!.provider.only).toEqual(["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"]);
   });
 });
 

@@ -39,7 +39,7 @@ describe("vision host sets", () => {
   });
 
   it("routes only measured hosts; a candidate is listed but never sent a page", () => {
-    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["wafer/us", "friendli", "inference-net/us"]);
+    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"]);
     const candidates = GLM_53_FLASH_HOST_SET.hosts.filter((entry) => entry.quality === null).map((entry) => entry.host);
     for (const host of candidates) expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).not.toContain(host);
     for (const set of VISION_HOST_SETS) {
@@ -114,6 +114,10 @@ describe("vision host sets", () => {
       { endpoint: "wafer/us", inputUsdPerMTok: 0.042, outputUsdPerMTok: 0.184 },
       { endpoint: "friendli/zdr", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
       { endpoint: "inference-net/us", inputUsdPerMTok: 0.108, outputUsdPerMTok: 0.35 },
+      { endpoint: "coreweave/nvfp4", inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.38 },
+      { endpoint: "inceptron/fp8", inputUsdPerMTok: 0.14, outputUsdPerMTok: 0.5 },
+      { endpoint: "deepinfra/fp4", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
+      { endpoint: "venice", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
     ] } });
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
     const uri = `llm://openrouter/${glm.model}`;

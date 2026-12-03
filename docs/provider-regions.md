@@ -9,10 +9,10 @@ region is decided, and what DocSlurp records.
 
 China-based providers are **allowed** by default (`allowChinaProviders: true` on organizations and projects).
 
-- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli and
-  InferenceNet US. GPT-6 Luna uses Amazon Bedrock us-east-1 and Azure US. Each model's hosts, and the
-  candidates that wait for a quality measurement (for GLM: Pareto Inference, Fireworks, CoreWeave, Particle
-  AI, Inceptron (EU), DeepInfra and Venice), are listed in `packages/shared/src/vision-host-sets.ts`
+- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli,
+  InferenceNet US, CoreWeave, Inceptron (EU), DeepInfra and Venice. GPT-6 Luna uses Amazon Bedrock us-east-1
+  and Azure US. Each model's hosts, and the candidates that wait for a quality measurement (for GLM: Pareto
+  Inference, Fireworks and Particle AI), are listed in `packages/shared/src/vision-host-sets.ts`
   ([vision host sets](model-configuration.md#vision-host-sets)). When a project picks
   `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses Fireworks or Parasail based on recent latency.
 - **Text and chat:** GLM and DeepSeek models are sorted by price among hosts serving FP8 or better weights

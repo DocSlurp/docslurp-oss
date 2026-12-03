@@ -105,7 +105,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
     // The production failure of 2026-12-01: the profile's dearest host priced the read below the margin.
     installTestPricing({ automaticCallValueUsd: (call) => (call.role === "fallback" ? 1 : Number.NaN) });
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
-    expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.us" } });
+    expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.eu+us" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash"]);
     expect(bodies[0]!.provider.only).toEqual(VISION_GLM_HOSTS);
   });
@@ -119,7 +119,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
       return call.role === "fallback" ? 0.0009 : Number.NaN;
     } });
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.us" } });
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.eu+us" } });
     expect(bodies).toHaveLength(1);
     expect(bodies[0]!.provider.max_price).toMatchObject({ prompt: GLM_53_FLASH_HOST_SET.best.inputUsdPerMTok, completion: GLM_53_FLASH_HOST_SET.best.outputUsdPerMTok });
     expect(values.filter((call) => call.role === "fallback")).toHaveLength(2);
@@ -172,7 +172,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
   it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {
     const { result } = await readPage({ pageRead: true });
-    expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.us", text: "# Page" });
+    expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.eu+us", text: "# Page" });
     expect(bodies.map((body) => body.model)).toEqual(["openai/gpt-6-luna", "z-ai/glm-5.3-flash"]);
     expect(bodies[0]!.provider.only).toEqual(["amazon-bedrock/us-east-1", "azure/us"]);
     // The fallback is sent on its pool member's route: GLM's measured hosts under its list price.

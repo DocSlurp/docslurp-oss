@@ -195,7 +195,10 @@ ceilings:
 Neither band allows a per-image fee. Every host has a stated US or EU region
 ([provider regions](provider-regions.md)) and is not China-owned. A host is sent pages only once it is
 measured on the page-OCR development split; a host with a stated region and no measurement is listed as
-a candidate and never routed. To promote one, measure it and add its composite and eval run.
+a candidate and never routed. To promote one, measure it and add its composite and eval run. A host
+passes on two repeats against a same-run control of a measured host: composite within 0.01, each tolerant
+component within 0.03, no page lost. CoreWeave, Inceptron, DeepInfra and Venice were promoted this way on
+2026-12-03. Inceptron is in the EU, so the GLM pool member ids now end in `.eu+us`.
 GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
 `DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the

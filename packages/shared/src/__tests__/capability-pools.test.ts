@@ -24,9 +24,9 @@ describe("capability pools: resolution and order", () => {
     const pools = resolveCapabilityPools({ env: {} });
     expect(pools.text).toEqual([]);
     expect(pools.ocr.map((member) => member.id)).toEqual([
-      "ocr.llm.glm-5.3-flash+wafer.us", "ocr.llm.glm-5.3-flash+morph.us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
+      "ocr.llm.glm-5.3-flash+wafer.eu+us", "ocr.llm.glm-5.3-flash+morph.us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
     ]);
-    expect(pools.vision.map((member) => member.id)).toEqual(["vision.llm.gpt-6-luna.us", "vision.llm.glm-5.3-flash.us"]);
+    expect(pools.vision.map((member) => member.id)).toEqual(["vision.llm.gpt-6-luna.us", "vision.llm.glm-5.3-flash.eu+us"]);
     for (const member of [...pools.ocr, ...pools.vision]) {
       // A bounded telemetry label: no slash, no price, no private name.
       expect(member.id).toMatch(/^[a-z]+\.(llm|service)\.[a-z0-9.+-]+\.(us|eu|eu\+us|local|global)$/);
@@ -55,21 +55,21 @@ describe("capability pools: resolution and order", () => {
     expect(pools.text.map((member) => member.id)).toEqual(["text.service.vm-pdf.us", "text.service.vm-pdf-b.us"]);
     expect(pools.ocr[0]!.id).toBe("ocr.service.gpu-reader.us");
     expect(pools.ocr.slice(1).every((member) => member.stage === "second-read")).toBe(true);
-    expect(nextAutomaticPoolMember("vision", "vision.llm.gpt-6-luna.us", pools)?.id).toBe("vision.llm.glm-5.3-flash.us");
-    expect(nextAutomaticPoolMember("vision", "vision.llm.glm-5.3-flash.us", pools)).toBeNull();
-    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.us", pools)?.id).toBe("ocr.llm.glm-5.3-flash+morph.us");
+    expect(nextAutomaticPoolMember("vision", "vision.llm.gpt-6-luna.us", pools)?.id).toBe("vision.llm.glm-5.3-flash.eu+us");
+    expect(nextAutomaticPoolMember("vision", "vision.llm.glm-5.3-flash.eu+us", pools)).toBeNull();
+    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.eu+us", pools)?.id).toBe("ocr.llm.glm-5.3-flash+morph.us");
   });
 
   it("lets the operator set a pool's members and order, and refuses an id nobody defines", () => {
-    const env = { DOCSLURP_CAPABILITY_POOL_OCR: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us,ocr.llm.glm-5.3-flash+wafer.us" };
-    expect(resolveCapabilityPools({ env }).ocr.map((member) => member.id)).toEqual(["ocr.llm.qwen3-vl-30b-a3b+deepinfra.us", "ocr.llm.glm-5.3-flash+wafer.us"]);
+    const env = { DOCSLURP_CAPABILITY_POOL_OCR: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us,ocr.llm.glm-5.3-flash+wafer.eu+us" };
+    expect(resolveCapabilityPools({ env }).ocr.map((member) => member.id)).toEqual(["ocr.llm.qwen3-vl-30b-a3b+deepinfra.us", "ocr.llm.glm-5.3-flash+wafer.eu+us"]);
     expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "vision.llm.made-up.us" } })).toThrow(/no core definition or plugin registers/);
-    expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "ocr.llm.glm-5.3-flash+wafer.us" } })).toThrow(/a ocr member/);
+    expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "ocr.llm.glm-5.3-flash+wafer.eu+us" } })).toThrow(/a ocr member/);
   });
 
   it("finds members by model and refuses a member defined twice", () => {
     expect(poolMemberForModel("vision", "openai/gpt-6-luna")?.id).toBe("vision.llm.gpt-6-luna.us");
-    expect(poolMemberForModel("ocr", "llm://openrouter/z-ai/glm-5.3-flash", "second-read")?.id).toBe("ocr.llm.glm-5.3-flash+wafer.us");
+    expect(poolMemberForModel("ocr", "llm://openrouter/z-ai/glm-5.3-flash", "second-read")?.id).toBe("ocr.llm.glm-5.3-flash+wafer.eu+us");
     const member = registerServicePoolMember(service());
     expect(() => resolveCapabilityPools({ services: [member, member], env: {} })).toThrow(/defined twice/);
   });
@@ -81,8 +81,8 @@ describe("capability pools: resolution and order", () => {
       .toEqual({ ocr: [{ id: "ocr.llm.a.us", stage: "second-read", region: "US", failover: true, quality: 0.9 }] });
     expect(parseAdvertisedCapabilityPools("nope")).toBeNull();
     expect(capabilityPoolsLogLine(resolveCapabilityPools({ env: {} }))).toBe(
-      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
-      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.us*",
+      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.eu+us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
+      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.eu+us*",
     );
   });
 });

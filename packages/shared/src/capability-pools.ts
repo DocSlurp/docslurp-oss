@@ -17,7 +17,7 @@
  * over with only these defaults. Prices, margins and multipliers are not part of a pool: the margin gate asks the
  * pricing provider at call time.
  *
- * Every member has a stable, public-safe id, `<capability>.<kind>.<engine>.<region>` (`ocr.llm.glm-5.3-flash+wafer.us`,
+ * Every member has a stable, public-safe id, `<capability>.<kind>.<engine>.<region>` (`ocr.llm.qwen3-vl-30b-a3b+deepinfra.us`,
  * `text.service.vm-pdf.us`), that is stamped wherever a member serves a page (read results, usage metadata), so a
  * per-page extract record can say what produced it. It never names a private fork, a host credential or a price.
  */

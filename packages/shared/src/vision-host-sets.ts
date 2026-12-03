@@ -47,6 +47,7 @@ export interface VisionHostSet {
 
 const CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261117-pool-candidates";
 const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
+const GLM_CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261203-glm-candidates";
 
 /**
  * GLM 5.3 Flash. Low-precision hosts were measured equal to fp8 ones (fp4 and nvfp4 matched fp8 across 15 endpoints,
@@ -56,6 +57,12 @@ const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261
  * $0.12/$0.40 (nvfp4), Inceptron $0.14/$0.50 (fp8, EU), DeepInfra $0.15/$0.50 (fp4), Venice $0.15/$0.50. Endpoints with a
  * stated region above the list price (Sail Research us, Together us, Fireworks us) are not best priced and are not
  * listed; a provider slug's dearer endpoints are excluded by the ceiling.
+ *
+ * Measured 2026-12-03 (two repeats against a same-run Wafer us control, gate: composite within 0.01, each tolerant
+ * component within 0.03, 67/67 pages): CoreWeave, Inceptron, DeepInfra and Venice pass and are routed. Fireworks stays a
+ * candidate: only its flex endpoint passed, and the `fireworks` slug also reaches its standard endpoint; its `us`
+ * endpoint failed (66/67) and is above the wide band. Pareto Inference and Particle AI are unmeasured (not yet enabled
+ * on the routing account).
  */
 export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   model: "z-ai/glm-5.3-flash",
@@ -63,13 +70,13 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
     { host: "wafer/us", quality: { value: 0.932, evalRef: GLM_WAFER_RUN } },
     { host: "friendli", quality: { value: 0.932, evalRef: CANDIDATES_RUN } },
     { host: "inference-net/us", quality: { value: 0.927, evalRef: CANDIDATES_RUN } },
+    { host: "coreweave", quality: { value: 0.931, evalRef: GLM_CANDIDATES_RUN } },
+    { host: "inceptron", quality: { value: 0.932, evalRef: GLM_CANDIDATES_RUN } },
+    { host: "deepinfra", quality: { value: 0.935, evalRef: GLM_CANDIDATES_RUN } },
+    { host: "venice", quality: { value: 0.934, evalRef: GLM_CANDIDATES_RUN } },
     { host: "pareto-inference", quality: null },
     { host: "fireworks", quality: null },
-    { host: "coreweave", quality: null },
     { host: "particle-ai", quality: null },
-    { host: "inceptron", quality: null },
-    { host: "deepinfra", quality: null },
-    { host: "venice", quality: null },
   ].map((entry) => Object.freeze(entry))),
   best: Object.freeze({ inputUsdPerMTok: 0.075, outputUsdPerMTok: 0.25 }),
   wide: Object.freeze({ inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 }),
