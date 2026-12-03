@@ -233,7 +233,10 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
   return lines.join("\n");
 }
 
-/** Keep explicit covered rows only when the unmodified table forms a complete rectangle. */
+/**
+ * Keep explicit covered rows only when the unmodified table forms a complete rectangle and fits the renderer's
+ * 65,536-character and 1,024-tag bounds. Larger ordinary tables use the established repair/GFM fallback.
+ */
 function renderExactTable(rows: VisionTableRow[]): string | null {
   const firstBody = rows.findIndex((row) => !row.head);
   const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
