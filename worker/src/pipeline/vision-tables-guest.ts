@@ -290,42 +290,74 @@ function pushExtra(extra: string[], node: Tree.Node): void {
 
 /** Rows of one parsed table, in source order; text outside cells goes to `extra`. Throws RegionLimit past a cap. */
 function readRows(table: Tree.Element, extra: string[], strictRegion: boolean): VisionTableRow[] {
-  const rows: VisionTableRow[] = [];
-  const groups = strictRegion ? new Set<string>() : null;
+  let rows: VisionTableRow[] = [];
+  const groupNames = table.childNodes.flatMap((child) =>
+    isElement(child) && ["thead", "tbody", "tfoot"].includes(child.tagName) ? [child.tagName] : []);
+  const exactGroups = new Set(groupNames).size === groupNames.length && !groupNames.includes("tfoot") &&
+    !(groupNames[0] === "tbody" && groupNames.includes("thead"));
+  if (strictRegion && !exactGroups) throw new RegionLimit("row-group");
+  let allowCoveredRows = exactGroups;
+  let hasCoveredRows = false;
+  const groupBoundaries = [0];
+  const endGroup = () => {
+    if (!exactGroups && groupBoundaries.at(-1) !== rows.length) groupBoundaries.push(rows.length);
+  };
   let cells = 0;
+  let inheritedRows = 0;
   const visitRow = (tr: Tree.Element, head: boolean) => {
     const row: VisionTableRow = { head, cells: [] };
+    const hasInheritedSpan = inheritedRows > 0;
+    inheritedRows = Math.max(0, inheritedRows - 1);
     for (const child of tr.childNodes) {
       if (!isElement(child) || (child.tagName !== "td" && child.tagName !== "th")) { pushExtra(extra, child); continue; }
       const text = plainText(child, "cell-text");
       if (cells >= VISION_TABLE_MAX_CELLS) throw new RegionLimit("cells");
-      row.cells.push({ h: child.tagName === "th", rs: spanOf(child, "rowspan", strictRegion), cs: spanOf(child, "colspan", strictRegion), t: text });
+      const rs = spanOf(child, "rowspan", strictRegion);
+      row.cells.push({ h: child.tagName === "th", rs, cs: spanOf(child, "colspan", strictRegion), t: text });
+      inheritedRows = Math.max(inheritedRows, rs - 1);
       cells += 1;
     }
-    // A region can have an explicit row whose slots are all occupied by rowspans from above.
-    if (!row.cells.length && !strictRegion) return;
+    const empty = row.cells.length === 0;
+    // Preserve a potentially covered row so the host can verify it against the full grid.
+    if (empty && !strictRegion && !(allowCoveredRows && hasInheritedSpan)) return;
+    if (!strictRegion && rows.length === VISION_TABLE_MAX_ROWS && hasCoveredRows) {
+      // Exact geometry exceeded its row limit. Keep the same cell-bearing rows as ordinary repair.
+      rows = rows.filter((entry) => entry.cells.length > 0);
+      allowCoveredRows = false;
+      hasCoveredRows = false;
+      if (empty) return;
+    }
     if (rows.length >= VISION_TABLE_MAX_ROWS) throw new RegionLimit("rows");
+    if (empty) hasCoveredRows = true;
     rows.push(row);
   };
   for (const child of table.childNodes) {
     if (!isElement(child) || child.tagName === "caption") { pushExtra(extra, child); continue; }
     if (child.tagName === "thead" || child.tagName === "tbody" || child.tagName === "tfoot") {
-      // The row representation can express one header and one body. Keep their rowspan boundaries intact.
-      if (groups) {
-        if (groups.has(child.tagName) || child.tagName === "tfoot" ||
-            (child.tagName === "thead" && groups.has("tbody"))) throw new RegionLimit("row-group");
-        groups.add(child.tagName);
-      }
+      endGroup();
+      inheritedRows = 0; // HTML rowspans stay inside their own row group.
       for (const tr of child.childNodes) {
         if (isElement(tr) && tr.tagName === "tr") visitRow(tr, child.tagName === "thead");
         else pushExtra(extra, tr);
       }
+      endGroup();
+      inheritedRows = 0;
       continue;
     }
     if (child.tagName === "tr") { visitRow(child, false); continue; }
     pushExtra(extra, child);
   }
-  return rows;
+  if (exactGroups) return rows;
+  endGroup();
+  // Legacy repair combines like row groups. Clamp before combining so a repaired rowspan
+  // cannot move the next group's cells into a different column.
+  return groupBoundaries.slice(1).flatMap((end, groupIndex) => {
+    const group = rows.slice(groupBoundaries[groupIndex]!, end);
+    return group.map((row, index) => ({
+      head: row.head,
+      cells: row.cells.map((cell) => ({ ...cell, rs: Math.min(cell.rs, group.length - index) })),
+    }));
+  });
 }
 
 function readRegion(region: string, strictRegion: boolean): { rows: VisionTableRow[]; extra: string[] } {
