@@ -62,6 +62,11 @@ export type IngestReport = {
   stages: { failed: Array<{ stage: string; documents: number }>; skipped: Array<{ stage: string; reason: string; documents: number }> };
   media: { audioFiles: number; videoFiles: number; mediaSeconds: number | null; mediaFilesWithoutText: number };
   tables: { pages: number; documents: number };
+  /**
+   * Pages selected for a model read that every reader in the fallback ladder failed or refused: they kept only their
+   * text. Absent from reports of servers that predate it.
+   */
+  visionFallback?: { total: number; pages: number; examples: Array<{ documentId: string; filename: string; pages: number[]; pageCount: number; message: string }> };
   performance: { costCents: number | null; billedCostCents?: number | null; computeEstimated?: boolean; pagesPerMinute: number | null; minutesPer100Pages: number | null; pagesPerDollar: number | null; runs: number; basis: "run-wall-time-including-queue" };
   coverage: { factsSince: string; documentsWithFacts: number; documentsWithoutFacts: number; note: string | null };
   config: Array<{ key: string; label: string; value: string; note: string }>;
