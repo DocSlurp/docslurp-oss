@@ -56,6 +56,14 @@ describe("alternateRouteBody", () => {
     expect(alternateRouteBody({}, "OpenAI", "degenerate", preferred)).toEqual({ provider: { ignore: ["OpenAI"] } });
   });
 
+  it("does not ignore the only enforced provider family unless a transient error can retry the same request", () => {
+    const body = { provider: { only: ["wafer/us"], allow_fallbacks: true } };
+    const preferred = { order: ["together"], allow_fallbacks: true };
+    expect(alternateRouteBody(body, "Wafer", "refusal", preferred, true)).toBeNull();
+    expect(alternateRouteBody(body, "Wafer", "degenerate", undefined, true)).toBeNull();
+    expect(alternateRouteBody(body, "Wafer", "provider-error", undefined, true)).toBe(body);
+  });
+
   it("leaves the body alone when the failing provider is unknown", () => {
     const body = { provider: { order: ["a"], allow_fallbacks: false } };
     expect(alternateRouteBody(body, null, "refusal")).toBe(body);
@@ -130,6 +138,24 @@ describe("per-model provider preferences survive the generic retry", () => {
       expect(body.provider.order).toBeUndefined();
       expect(body.provider.max_price).toEqual({ prompt: 0.065, completion: 0.24, image: 0, request: 0 });
     }
+  });
+
+  it("makes no alternate request after a billed refusal from the only enforced provider", async () => {
+    const responses = [
+      sse([{ id: "g", model: GLM, provider: "Wafer", choices: [{ delta: { content: "Partial" }, finish_reason: "content_filter" }],
+        usage: { prompt_tokens: 400, completion_tokens: 3, cost: 0.00004 } }]),
+      sse([{ id: "unexpected", model: GLM, provider: "Wafer", choices: [{ delta: { content: "This retry must not run" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 1, cost: 0.00001 } }]),
+    ];
+    await expect(runUnscoped(GLM, responses, { inputUsdPerMillion: 0.065, outputUsdPerMillion: 0.24, imageUsd: 0, hosts: ["wafer/us"] }))
+      .rejects.toMatchObject({
+        name: "VisionOutputRejectedError",
+        attempts: [expect.objectContaining({ attempt: 1, outcome: "refusal" })],
+        inputTokens: 400,
+        outputTokens: 3,
+        costCents: 0.004,
+      });
+    expect(responses).toHaveLength(1);
   });
 
   it("Luna's content-filter retry stays inside its US allowlist (no separate retry route: its hosts are the retry hosts)", async () => {

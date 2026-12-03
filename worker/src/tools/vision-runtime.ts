@@ -1196,7 +1196,7 @@ export async function runVisionRequest(args: {
         // Prompt plus a typical page image and transcription; each attempt settles with its actual usage.
         inputTokenEstimate: estimateTokens(args.prompt) + VISION_IMAGE_TOKEN_ESTIMATE,
         // A profile may change the retry route only when the call did not enforce its own host list.
-        preferredRetryRoute: args.providerOnly?.length ? undefined : contentFilterRetryProvider(args.model),
+        ...(args.providerOnly?.length ? { enforcedProviderOnly: true } : { preferredRetryRoute: contentFilterRetryProvider(args.model) }),
         // DeepInfra reports its charge as `usage.estimated_cost`; every other route reads `usage.cost`.
         ...(isDeepInfraVisionBaseUrl(args.baseUrl) ? { providerCharge: (usage: unknown) => readDeepInfraVisionCharge(args.model, usage) } : {}),
         gate: args.gate,
