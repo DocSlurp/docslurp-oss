@@ -176,6 +176,26 @@ individual text stages no longer choose a fixed model.
 
 The default vision route is `llm://openrouter/z-ai/glm-5.3-flash` (profile
 `good-fast-hosted`). It uses Wafer US, Friendli and InferenceNet US.
+
+#### Vision host sets
+
+Each model DocSlurp sends pages to on its own (GLM 5.3 Flash, GPT-6 Luna) has one host set in
+`packages/shared/src/vision-host-sets.ts`. It is the single list behind the model's vision profile
+allowlist, its catalog route and its capability pool members, and it carries two per-request price
+ceilings:
+
+- **Best band:** the `max_price` of the default page read and of the GLM OCR second read. OpenRouter
+  routes only to listed hosts at or under it, so a host that lowers its price joins the band and one
+  that raises it leaves without a code change. When no host is under it, the request is refused
+  unbilled and the fallback ladder takes over.
+- **Wide band (the model's list price):** the `max_price` of the ladder's same-model step, so a read the
+  best band cannot serve tries the model's other hosts before another model. When the automatic-call
+  margin gate refuses that step at the wide band, it is sent under the best band instead.
+
+Neither band allows a per-image fee. Every host has a stated US or EU region
+([provider regions](provider-regions.md)) and is not China-owned. A host is sent pages only once it is
+measured on the page-OCR development split; a host with a stated region and no measurement is listed as
+a candidate and never routed. To promote one, measure it and add its composite and eval run.
 GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
 `DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the
