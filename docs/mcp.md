@@ -35,7 +35,7 @@ Run multiple retrieval queries in one call:
 {
   "queries": [
     {"q":"Support hours?"},
-    {"project":"legal-contracts","q":"When does the Larkspur acquisition close?"}
+    {"project":"legal-contracts","q":"What does the super-duper promise say about rentals?"}
   ]
 }
 ```

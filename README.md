@@ -38,10 +38,10 @@ import { createReadStream } from "node:fs";
 import { createDocSlurpClient } from "@docslurp/sdk";
 
 const client = createDocSlurpClient(); // reads DOCSLURP_API_KEY (and DOCSLURP_URL for self-host)
-const { run } = await client.upload(createReadStream("handbook.pdf"));
+const { run } = await client.upload(createReadStream("employee-handbook-v47.pdf"));
 await client.waitForRun(run.id);
 
-for await (const hit of client.search({ q: "What is the parental leave policy?" })) {
+for await (const hit of client.search({ q: "Does our handbook mention export controls?" })) {
   console.log(hit.text, hit.citation); // citation names the document and page
 }
 ```
