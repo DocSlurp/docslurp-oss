@@ -44,11 +44,19 @@ export interface OcrEscalationRoute {
   readonly timeoutMs?: number;
 }
 
+/** The measured Wafer US page-transcription host and its enforced OpenRouter price limit. */
+export const GLM_WAFER_US_PAGE_PRICE_CEILING: OcrEscalationPriceCeiling = Object.freeze({
+  inputUsdPerMTok: 0.065,
+  outputUsdPerMTok: 0.24,
+  imageUsd: 0,
+  hosts: Object.freeze(["wafer/us"]),
+});
+
 export const OCR_ESCALATION_ROUTES: readonly OcrEscalationRoute[] = Object.freeze([
   {
     optionId: "scan-ocr/hosted-escalation-glm",
     model: OCR_ESCALATION_GLM_MODEL,
-    priceCeiling: Object.freeze({ inputUsdPerMTok: 0.065, outputUsdPerMTok: 0.24, imageUsd: 0, hosts: Object.freeze(["wafer/us"]) }),
+    priceCeiling: GLM_WAFER_US_PAGE_PRICE_CEILING,
   },
   {
     optionId: "scan-ocr/hosted-escalation-glm-morph",

@@ -197,18 +197,20 @@ function sameProvider(a: string, b: string): boolean {
  * - A refusal or content filter with a profile-preferred retry route sends
  *   `provider: {order: <route minus the failing provider>, allow_fallbacks}` (replacing the first-attempt preferences).
  * - Otherwise the failing provider goes into `provider.ignore`, merged with existing preferences. When those
- *   preferences forbid fallbacks, the ignored provider is also dropped from `order`; if that exhausts the list
- *   there is no alternate route (null) and a repeat on the same route is only worth it for a transient provider error.
+ *   preferences forbid fallbacks, the ignored provider is also dropped from `order`.
+ * - With an enforced host limit, ignoring the last permitted provider family leaves no alternate. A transient
+ *   provider error may still retry the same bounded request.
  */
 export function alternateRouteBody(
   body: Record<string, unknown>,
   failingProvider: string | null,
   kind: RetryableOutcome,
   preferred?: RetryRoute,
+  enforcedProviderOnly = false,
 ): Record<string, unknown> | null {
   if (!failingProvider) return body;
   const existing = (body.provider && typeof body.provider === "object" ? body.provider : {}) as Record<string, unknown>;
-  if (kind === "refusal" && preferred) {
+  if (!enforcedProviderOnly && kind === "refusal" && preferred) {
     const order = preferred.order.filter((p) => !sameProvider(p, failingProvider));
     if (order.length > 0) {
       // The retry route replaces the first attempt's routing (its allowlist, sort and failure-based ignores); an org's
@@ -217,6 +219,10 @@ export function alternateRouteBody(
       const kept = Array.isArray(ignore) ? ignore.filter((p) => (CHINA_PROVIDER_SLUGS as readonly unknown[]).includes(p)) : [];
       return { ...body, provider: { ...rest, order, allow_fallbacks: preferred.allow_fallbacks, ...(kept.length ? { ignore: kept } : {}) } };
     }
+  }
+  if (enforcedProviderOnly && Array.isArray(existing.only) && existing.only.length > 0
+      && existing.only.every((host) => typeof host === "string" && sameProvider(host, failingProvider))) {
+    return kind === "provider-error" ? body : null;
   }
   const ignored = withIgnoredProvider(body, failingProvider);
   if (existing.allow_fallbacks !== false || !Array.isArray(existing.order)) return ignored;
@@ -513,6 +519,8 @@ export interface GuardedCompletionArgs {
    */
   /** Profile-preferred route for the retry after a refusal or content filter (see `alternateRouteBody`). */
   preferredRetryRoute?: RetryRoute;
+  /** The caller explicitly limited the request to its `provider.only` list. */
+  enforcedProviderOnly?: boolean;
   /**
    * Reads the provider-reported charge from a response's `usage` on this route; unset: `readProviderCharge`
    * (OpenRouter's `usage.cost`). DeepInfra reports `usage.estimated_cost` instead (lib/vision-pricing.ts).
@@ -814,7 +822,7 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     console.warn(`[vision-stream] attempt ${index} rejected: ${verdict.kind} (${verdict.detail}) provider=${attempt.provider ?? "unknown"}`);
     if (index === maxAttempts) throw rejected(index, verdict);
     if (args.openRouter) {
-      const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute);
+      const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute, args.enforcedProviderOnly);
       if (!next) {
         console.warn(`[vision-stream] no alternate route left after ${attempt.provider}; not retrying`);
         throw rejected(index, verdict);
