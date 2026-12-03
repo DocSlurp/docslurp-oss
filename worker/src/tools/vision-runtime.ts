@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { activeCapabilityPools, defaultVisionConfig, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
+import { activeCapabilityPools, cappedVisionAutomaticRoute, defaultVisionConfig, GLM_WAFER_US_PAGE_PRICE_CEILING, OCR_ESCALATION_GLM_MODEL, poolMemberAutomaticRoute, poolMemberForModel, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, assertAutomaticModelCallAllowed, AutomaticCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { defaultVisionFallbackModel, recordPoolFailover, recordPoolServed, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -429,6 +429,10 @@ export async function executeVisionRuntime(args: {
   // Request profiles describe plain page transcription only; the fallback route is judged the same way.
   const routeArgs: RouteRequestArgs = { ...args, transcription: isPageTranscription(args) };
   const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
+  // Use the same quoted host and price limits for admission and dispatch. The broader GLM route stays available to
+  // explicit model pins; its dearest endpoint can exceed the value of an ordinary page read.
+  const primaryCeiling = inheritedDefault && selected.modelUri === OCR_ESCALATION_GLM_MODEL
+    ? GLM_WAFER_US_PAGE_PRICE_CEILING : null;
   const pageRead = args.pageRead === true || inheritedDefault;
   // Customer content goes only to hosts with a stated US or EU region: inside a run (every call has a gate), a route that
   // cannot prove it is refused before anything is sent (fail closed), whatever the call (page read, critique, chart,
@@ -446,19 +450,24 @@ export async function executeVisionRuntime(args: {
   let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
   const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
   let preparingPrimary = false;
-  // The built-in page reader is an automatic pick. Price the primary profile's actual host set, not the
-  // separate pool fallback route, which has a different host list and request ceiling.
   try {
     const primaryDecision = args.gate && inheritedDefault
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
           kind: "page-transcription",
-          route: visionAutomaticRoute(selected.modelUri),
+          route: cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling),
         })
       : null;
     preparingPrimary = true;
     const image = await prepareImage();
     preparingPrimary = false;
-    const served = await runRouteVisionRequest(selected, selected.prompt, { ...routeArgs, ...image });
+    const served = await runRouteVisionRequest(selected, selected.prompt, {
+      ...routeArgs, ...image,
+      ...(args.gate && primaryCeiling ? { priceCeiling: {
+        inputUsdPerMillion: primaryCeiling.inputUsdPerMTok,
+        outputUsdPerMillion: primaryCeiling.outputUsdPerMTok,
+        imageUsd: primaryCeiling.imageUsd, hosts: primaryCeiling.hosts,
+      } } : {}),
+    });
     if (primaryDecision) {
       reportAutomaticCallOutcome(primaryDecision, {
         costUsd: served.costCents !== undefined ? served.costCents / 100 : null,

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AutomaticCallRefusedError, defaultVisionConfig, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
+import { AutomaticCallRefusedError, setEndpointPricesForTests, defaultVisionConfig, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
@@ -59,6 +59,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   resetPricingProviderForTests();
+  setEndpointPricesForTests(null);
 });
 
 async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
@@ -87,11 +88,23 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
-    expect(bodies.map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_LUNA_HOSTS]);
+    expect(bodies.map((body) => body.provider.only)).toEqual([["wafer/us"], VISION_LUNA_HOSTS]);
     expect(calls).toEqual([
       expect.objectContaining({ kind: "page-transcription", role: "pick" }),
       expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
     ]);
+  });
+
+  it("admits the inherited GLM route on its enforced Wafer US ceiling when endpoint prices are unavailable", async () => {
+    setEndpointPricesForTests(null);
+    installTestPricing({ automaticCallValueUsd: () => 0.0015 });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]?.provider).toMatchObject({
+      only: ["wafer/us"],
+      max_price: { prompt: 0.065, completion: 0.24, image: 0, request: 0 },
+    });
   });
 
   it.each([true, false])("refuses the inherited default with pool routing %s if pricing cannot evaluate it", async pageRead => {
@@ -128,6 +141,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
     expect(result).toMatchObject({ result: { fallbackUsed: false, text: "# Page" } });
     expect(automaticCallValueUsd).not.toHaveBeenCalled();
+    expect(bodies[0]?.provider.only).toEqual(VISION_GLM_HOSTS);
   });
 
   it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {
