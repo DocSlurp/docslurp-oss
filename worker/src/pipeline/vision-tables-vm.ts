@@ -66,7 +66,7 @@ import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 export const MAX_COLUMNS = 100;
 /** The app's chat/inspector/embed table renderer refuses a table above either bound (chat-html-tables.ts). */
 export const RENDER_MAX_CHARS = 524_288;
-export const RENDER_MAX_TAGS = 16_384;
+export const RENDER_MAX_TAGS = 24_576;
 /** Grid slots a table's spans may cover before its spans are dropped (bounds host geometry work). */
 const MAX_SLOTS = 200_000;
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;

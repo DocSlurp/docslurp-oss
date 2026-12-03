@@ -179,8 +179,8 @@ describe("service profile: model HTML tables are parsed only in the VM", () => {
 
   it("keeps text in the normal fallback when exact covered-row HTML exceeds the tag cap", async () => {
     const runner = vmRunner();
-    // Ten cells a row render as 22 tags: 745 rows pass RENDER_MAX_TAGS (16,384) within the guest's row limit.
-    const ordinaryRows = Array.from({ length: 745 }, (_, index) => `<tr>${`<td>Row ${index}</td>`.repeat(10)}</tr>`).join("");
+    // Ten cells a row render as 22 tags: 1,118 rows pass RENDER_MAX_TAGS (24,576) within the guest's row limit.
+    const ordinaryRows = Array.from({ length: 1_118 }, (_, index) => `<tr>${`<td>Row ${index}</td>`.repeat(10)}</tr>`).join("");
     const page = `<table><tbody>${ordinaryRows}<tr><td rowspan="2">Last row</td></tr><tr></tr></tbody></table>`;
     const { texts, stats } = await sanitizeVisionPageTables([page], runner, { vmOnly: true });
     expect(texts[0]).not.toContain("<tr>");

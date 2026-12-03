@@ -123,9 +123,9 @@ describe("re-check Medium: GFM fallback cells render as their own text", () => {
     "--- rule", "=== setext", "*", "+ plus",
   ];
   it("escapes every Markdown construct in an oversized table's cells", async () => {
-    // Ten cells a row render as 22 tags: 800 rows pass RENDER_MAX_TAGS (16,384) within the guest's row and cell limits.
+    // Ten cells a row render as 22 tags: 1,118 rows pass RENDER_MAX_TAGS (24,576) within the guest's row and cell limits.
     const pad = "<td>p</td>".repeat(9);
-    const rows = Array.from({ length: 800 }, (_, i) => `<tr><td>${hostile[i % hostile.length]!.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</td>${pad}</tr>`);
+    const rows = Array.from({ length: 1_118 }, (_, i) => `<tr><td>${hostile[i % hostile.length]!.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</td>${pad}</tr>`);
     const input = `<table><thead><tr><th>Cell</th>${"<th>Pad</th>".repeat(9)}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
     const { out, stats } = await clean(input);
     expect(stats.gfm).toBe(1);
@@ -134,7 +134,7 @@ describe("re-check Medium: GFM fallback cells render as their own text", () => {
     walk(tree, (node) => kinds.add(node.type));
     for (const kind of ["image", "emphasis", "strong", "delete", "inlineCode", "html", "heading", "list", "blockquote", "definition", "thematicBreak"]) expect(kinds.has(kind), kind).toBe(false);
     const table = tree.children!.find((node) => node.type === "table")!;
-    expect(table.children).toHaveLength(801);
+    expect(table.children).toHaveLength(1_119);
     const cellText = (cell: MdNode) => { const parts: string[] = []; walk(cell, (n) => { if (typeof n.value === "string") parts.push(n.value); }); return parts.join(""); };
     table.children!.slice(1).forEach((row, i) => {
       expect(cellText(row.children![0]!)).toBe(hostile[i % hostile.length]);
