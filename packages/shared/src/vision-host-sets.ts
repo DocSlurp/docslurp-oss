@@ -102,7 +102,9 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
  * or authenticated listing (2026-12-04); each served one-page probes from its own endpoint id at the US price, and both
  * were measured on 2026-12-04 with the production prompt (Bedrock us-east-1 0.935 and 0.922, the second losing only an
  * equivalent matrix notation; Azure us 0.929 and 0.932; 67/67 pages each). OpenAI's own endpoint states no region
- * (a project without data residency is processed globally), so it is not a host here.
+ * (a project without data residency is processed globally), so it is not a host here; a worker that attests OpenAI
+ * data residency (openai-residency.ts) instead reads the vision pool's Luna step on OpenAI's regional API, a separate
+ * pool member (capability-pools.ts directOpenAiLunaMember), not a host of this set.
  */
 export const GPT_6_LUNA_HOST_SET: VisionHostSet = Object.freeze({
   model: "openai/gpt-6-luna",

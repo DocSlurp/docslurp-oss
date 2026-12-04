@@ -14,6 +14,15 @@ China-based providers are **allowed** by default (`allowChinaProviders: true` on
   Amazon Bedrock us-east-1 and Azure US: both are regional endpoints OpenRouter serves without listing them, so
   each is kept on a probe that it serves from its own endpoint. Each model's hosts are listed in
   `packages/shared/src/vision-host-sets.ts` ([vision host sets](model-configuration.md#vision-host-sets)).
+- **OpenAI data residency (vision fallback):** with `OPENAI_DATA_RESIDENCY=us` (or `eu`) and `OPENAI_BASE_URL` set to
+  exactly that region's endpoint (`https://us.api.openai.com/v1` or `https://eu.api.openai.com/v1`), the vision pool
+  reads its GPT-6 Luna fallback step on OpenAI's own regional API (`llm://openai/gpt-6-luna`, member
+  `vision.llm.gpt-6-luna+openai.us`) in place of the OpenRouter hosts above. The attestation is the operator's
+  statement that the key belongs to an OpenAI project created with that data residency region; OpenAI bills regional
+  endpoints at a 10% uplift, and the price is retained in `docs/evals/openai-residency-prices-2026-12-04.json`. A set
+  attestation with any other base URL stops the worker at startup. Unset, OpenAI's own API (which processes a project
+  without data residency globally) carries no page reads, and explicit `llm://openrouter/openai/gpt-6-luna` choices,
+  chat and the chart generator stay on OpenRouter either way.
   When a project picks `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses among Fireworks endpoints based on
   recent latency.
 - **Data collection:** every vision read on OpenRouter (page reads, OCR second reads and their retries and fallbacks)

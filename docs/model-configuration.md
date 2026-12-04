@@ -228,13 +228,14 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Fireworks and Parasail (US), lowest latency first ([provider regions](provider-regions.md)). |
 | `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
 | `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. |
+| `llm://openai/gpt-6-luna` (vision pool only, under `OPENAI_DATA_RESIDENCY`) | Luna's profile on OpenAI's regional API: `max_completion_tokens` instead of `max_tokens`, `reasoning_effort: "none"`, no OpenRouter routing fields. Not selectable by projects. |
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
 A page read that fails or is refused steps down a fallback ladder before it keeps
 only its text: the same model on its pool route's other providers (inherited GLM
 reads only), then the vision pool's other automatic members (GPT-6 Luna on its
-US hosts), then the OCR pool's second-read models not already tried (Qwen3-VL). This covers the main vision
+US hosts, or on OpenAI's regional API when the worker attests OpenAI data residency), then the OCR pool's second-read models not already tried (Qwen3-VL). This covers the main vision
 stage, document-map OCR, and deferred materialization. A configured project
 fallback takes precedence and is the only step. The primary of a page read with
 a ladder is sent with no transport retries, so a failing host costs one request
