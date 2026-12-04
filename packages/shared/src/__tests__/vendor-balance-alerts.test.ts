@@ -36,6 +36,10 @@ describe("vendor billing evidence", () => {
     expect(platformVendorScope("openai", new URL("https://api.openai.com/v1/chat"), new Headers({ authorization: "Bearer customer-key" }), env)).toBeNull();
     expect(platformVendorScope("openai", new URL("https://docslurp.io/v1/chat"), headers, env)).toBeNull();
     expect(platformVendorScope("openai", new URL("https://api.openai.com.evil.invalid"), headers, env)).toBeNull();
+    // OpenAI's data-residency hosts carry the same platform key; look-alikes do not match.
+    for (const host of ["us.api.openai.com", "eu.api.openai.com"]) expect(platformVendorScope("openai", new URL(`https://${host}/v1/embeddings`), headers, env)).toEqual(scope);
+    expect(platformVendorScope("openai", new URL("https://xx.api.openai.com/v1/chat"), headers, env)).toBeNull();
+    expect(platformVendorScope("openrouter", new URL("https://us.api.openai.com/v1/chat"), headers, env)).toBeNull();
   });
   it("matches real Google, SaaS email and Fly platform authentication while excluding other keys", () => {
     const google = new URL("https://generativelanguage.googleapis.com/v1beta/models/test?key=google-platform");
