@@ -20,10 +20,14 @@ China-based providers are **allowed** by default (`allowChinaProviders: true` on
   `vision.llm.gpt-6-luna+openai.us`) ahead of the OpenRouter Luna member, which stays in the pool without automatic
   failover for projects that pick Luna on OpenRouter. OpenAI bills regional endpoints at a 10% uplift; the price is
   retained in `docs/evals/openai-residency-prices-2026-12-04.json`.
-  - **The attestation is the operator's statement** that `OPENAI_API_KEY` belongs to an OpenAI project created with
-    that data residency region. OpenAI's regional endpoint does not check it: it serves a key from a project without
-    data residency (`docs/evals/openai-residency-key-probe-2026-12-04.json`), while a residency project's key is
-    refused (401) outside its region. Check the project's region in OpenAI's dashboard before setting it.
+  - **The key's project is checked at startup.** OpenAI's regional endpoint serves a key from a project without data
+    residency too, so the endpoint proves nothing on its own; a residency project's key, though, is refused outside its
+    region (`docs/evals/openai-residency-key-probe-2026-12-04.json`). Once per process, before the pools are resolved,
+    the worker (and its preflight) sends `GET https://api.openai.com/v1/models` (a fixed URL, no tokens billed,
+    redirects refused, 5-second timeout) with the platform key. Only a 401 `incorrect_hostname` whose message names the
+    attested regional host (`us.api.openai.com`) admits the direct member. Any other answer (200, another error or
+    host, a network failure, a timeout) logs an error with the status and error code and keeps GPT-6 Luna on its
+    OpenRouter hosts with automatic failover, as without the attestation; the worker still starts.
   - **Startup refuses** a set attestation whose `OPENAI_BASE_URL` (trimmed, trailing slashes ignored) is not exactly
     the region's endpoint, or an empty `OPENAI_API_KEY`. A direct read OpenAI refuses (400, 401, 403, 404) is logged as
     an error and the ladder moves on to the next step; a content-filtered direct read is not resent.
