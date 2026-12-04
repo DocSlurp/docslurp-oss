@@ -9,6 +9,7 @@ tests never download anything. Tests that need a missing dependency (models,
 fonts, pdftoppm, the OCR runtime) are skipped with the reason.
 """
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -20,6 +21,9 @@ import tempfile
 import time
 import unittest
 import zlib
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(SCRIPTS, 'docslurp_ocr.py')
@@ -588,6 +592,54 @@ class MaliciousInputTest(OcrCliCase):
         proc, _, _ = self.run_cli(path, '--max-input-bytes', '16')
         self.assert_refused(proc, 4, 'input-refused', 'input-too-large')
 
+
+@unittest.skipUnless(HAVE_RUNTIME and Image is not None, 'OCR runtime is required')
+class DecodedFrames(unittest.TestCase):
+    def test_requires_a_second_upright_prediction_and_reuses_one_session(self):
+        from PIL import Image, ImageDraw
+        spec = importlib.util.spec_from_file_location('image_orientation', Path(SCRIPTS) / 'image_orientation.py')
+        orientation = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(orientation)
+
+        image = Image.new('RGB', (80, 120), 'white')
+        ImageDraw.Draw(image).rectangle((4, 8, 30, 65), fill='black')
+        with tempfile.TemporaryDirectory() as directory, patch('onnxruntime.InferenceSession') as session:
+            model = Path(directory) / 'model.onnx'
+            model.write_bytes(b'fixture model contents')
+            model.with_name('manifest.json').write_text(json.dumps({
+                'model': orientation.MODEL_ID, 'onnxSha256': sha256(model.read_bytes()).hexdigest(),
+            }))
+
+            def probabilities(angle):
+                import numpy as np
+                values = np.full(4, .02)
+                values[angle // 90] = .94
+                return [values]
+
+            session.return_value.run.side_effect = [
+                probabilities(90), probabilities(90),
+                probabilities(90), probabilities(0),
+            ]
+            with self.assertRaisesRegex(ValueError, 'unexpected OCR orientation model hash'):
+                orientation.load_document_orientation(model, expected_digest='0' * 64)
+            session.assert_not_called()
+            correct, _ = orientation.load_document_orientation(model)
+            unchanged, status, angle, _, _ = correct(image)
+            self.assertIs(unchanged, image)
+            self.assertEqual((status, angle), ('uncertain', 0))
+            corrected, status, angle, _, _ = correct(image)
+            self.assertEqual((status, angle), ('corrected', 90))
+            self.assertEqual(corrected.size, (120, 80))
+            self.assertEqual(corrected.tobytes(), image.transpose(Image.Transpose.ROTATE_90).tobytes())
+            session.assert_called_once()
+
+            session.return_value.run.reset_mock()
+            session.return_value.run.side_effect = [probabilities(180)]
+            sideways_only, _ = orientation.load_document_orientation(model, sideways_only=True)
+            unchanged, status, angle, _, _ = sideways_only(image)
+            self.assertIs(unchanged, image)
+            self.assertEqual((status, angle), ('uncertain', 0))
+            session.return_value.run.assert_called_once()
 
 class PageBoundsTest(unittest.TestCase):
     """--pages bounds, checked before any model or decoder is touched."""

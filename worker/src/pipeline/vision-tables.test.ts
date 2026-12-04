@@ -165,12 +165,14 @@ describe("vision HTML tables: rebuilt from the VM guest's typed reading", () => 
 
   // Adversarial L3: a table the app renderer would refuse is written as a GFM pipe table instead.
   it("tables over the app renderer's limits become GFM pipe tables", async () => {
-    const out = await clean(`<table>${"<tr><td>1</td><td>a|b</td></tr>".repeat(300)}</table>`);
+    // Ten cells a row render as 22 tags: 1,118 rows pass RENDER_MAX_TAGS (24,576) within the guest's row limit.
+    const row = `<tr>${"<td>1</td><td>a|b</td>".repeat(5)}</tr>`;
+    const out = await clean(`<table>${row.repeat(1_118)}</table>`);
     expect(out).not.toContain("<table>");
     const lines = out.split("\n");
-    expect(lines[0]).toBe("| 1 | a\\|b |");
-    expect(lines[1]).toBe("| --- | --- |");
-    expect(lines).toHaveLength(301);
+    expect(lines[0]).toBe(`|${" 1 | a\\|b |".repeat(5)}`);
+    expect(lines[1]).toBe(`|${" --- |".repeat(10)}`);
+    expect(lines).toHaveLength(1_119);
   });
 
   it("text outside cells is kept after the table as text", async () => {

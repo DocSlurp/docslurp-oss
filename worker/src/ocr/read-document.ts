@@ -5,6 +5,7 @@
  */
 import { baseOcrCheckpoint, type OcrCheckpointStorage } from "./checkpoint.js";
 import { ocrMaxLongEdge } from "./engine.js";
+import { ocrOrientationPolicy } from "./orientation-policy.js";
 import { effectiveOcrLanguageSetting } from "./languages.js";
 import { pinnedOcrModelEntries } from "./models.js";
 import { lstat, readFile } from "node:fs/promises";
@@ -107,11 +108,13 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   const keepFrames = ocrPageReaderKeepFrames(pageReaderMode);
   const budget = input.kind === "image" && input.frameBudget ? Math.max(1, Math.min(OCR_DEFAULT_MAX_FRAMES, await input.frameBudget(OCR_DEFAULT_MAX_FRAMES))) : null;
   const run = input.state.run;
+  const orientation = mode === "vm" && input.kind === "pdf" ? ocrOrientationPolicy(input.pdfShape, env) : null;
   const checkpoint = mode === "vm" && input.checkpointStorage && run ? await baseOcrCheckpoint({
     storage: input.checkpointStorage, state: input.state, scope: [run.orgId ?? run.userId, run.userId, run.id],
     documentId: input.documentId, stage: input.stage, source: input.source, signal: input.signal,
     settings: { kind: input.kind, pages: input.pages ?? null, language: effectiveOcrLanguageSetting(input.languageSetting, env),
-      maxLongEdge: ocrMaxLongEdge(env), models: [...pinnedOcrModelEntries()], budget, hostedEscalation, pageReaderMode, keepFrames, rendition: input.rendition ?? null },
+      maxLongEdge: ocrMaxLongEdge(env), models: [...pinnedOcrModelEntries()], budget, hostedEscalation, pageReaderMode, keepFrames, rendition: input.rendition ?? null,
+      ...(orientation ? { orientation } : {}) },
   }) : null;
   try {
     outcome = await checkpoint?.load() ?? null;

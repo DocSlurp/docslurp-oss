@@ -5,6 +5,7 @@ import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
+import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
 import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
@@ -27,6 +28,7 @@ import {
   parserPlaybookForQuality,
   ladderForbidsVision,
   ladderSkipsOcr,
+  ocrPageHasWords,
   qualityAllowsPageReading,
   resolveVisionRoute,
   visionListPriceCents,
@@ -65,6 +67,7 @@ import { maxInt } from "./utils.js";
 import { refreshSummaryEvidence } from "./summary-evidence-refresh.js";
 import {
   reconcileCanonicalArtifacts,
+  type CanonicalPageReplacement,
   type CanonicalReconciliationDecision,
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
@@ -529,6 +532,11 @@ export class VisionExtractStage implements Stage {
       healthyDocuments(state),
       isSequentialCappedVision(state) ? 1 : state.docConcurrency,
       async (document) => {
+        const key = `${runArtifactRoot(state.run, document.userId)}/vision/${document.id}.json`;
+        const pages = maxInt(1, document.pageCount);
+        const artifactSlot = `${document.id}:vision`;
+        const selection: VisionConfig = state.run.pipeline.vision;
+        const hasScanFallback = state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
         if (isCostCapExceeded(state)) {
           console.log(
             `[extract-debug] stage=${this.name} document=${document.id} skipped=cost-cap`,
@@ -550,14 +558,16 @@ export class VisionExtractStage implements Stage {
             documentId: document.id, runId: state.run.id, pageCount: maxInt(1, document.pageCount),
             selected: [], processed: [], costCapped: true,
           }));
+          if (hasScanFallback) {
+            await runDocumentStage(state, document, this.name, artifactSlot, "scan OCR fallback", async () => {
+              await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+              return { stats: { pages: 0, skipped: true, reason: "cost-cap" } };
+            }, signal);
+          }
           return;
         }
 
-        const key = `${runArtifactRoot(state.run, document.userId)}/vision/${document.id}.json`;
-        const pages = maxInt(1, document.pageCount);
-        const artifactSlot = `${document.id}:vision`;
         const playbook = this.resolveParserPlaybook(state, document.id);
-        const selection: VisionConfig = state.run.pipeline.vision;
         const route = resolveVisionRoute(selection);
         const routingV2 = resolveRunRoutingV2(state);
         const chartExport = exportCharts ? this.chartExportSession(state, document) : null;
@@ -629,6 +639,9 @@ export class VisionExtractStage implements Stage {
                 documentId: document.id, runId: state.run.id, pageCount: pages,
                 selected: [], processed: [],
               }));
+              if (hasScanFallback) {
+                await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+              }
               return {
                 artifactUri: this.storage.uri(key),
                 stats: {
@@ -715,6 +728,9 @@ export class VisionExtractStage implements Stage {
                 documentId: document.id, runId: state.run.id, pageCount: pages,
                 selected: needsVision.selectedPages, processed: [],
               }));
+              if (hasScanFallback) {
+                await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+              }
               return {
                 artifactUri: this.storage.uri(key),
                 stats: {
@@ -853,8 +869,13 @@ export class VisionExtractStage implements Stage {
               this.storage.uri(key),
             );
 
+            const ocrFallbackPages = new Set(reconciliation.decisions
+              .filter((decision) => decision.outcome === "accepted" && decision.source.adapter === "scan-ocr-fallback")
+              .map((decision) => decision.pageNumber));
             recordPageExtracts(state, document, visionPageRecords({
-              outputs, skips: failedPages, reconciliation, ocrPageClass: runUsesOcrPageClass(state.artifactLedger),
+              outputs, skips: failedPages,
+              reconciliation: { ...reconciliation, changedPages: reconciliation.changedPages.filter((page) => !ocrFallbackPages.has(page)) },
+              ocrPageClass: runUsesOcrPageClass(state.artifactLedger),
             }));
 
             const tableCells = await this.storeTableCellsForEmbed(state, document, reconciliation, signal);
@@ -887,7 +908,8 @@ export class VisionExtractStage implements Stage {
                 routingVersion: routingVersion(routingV2),
                 // Each page's Auto ladder rung and why (counts, limits and the first pages; the manifest keeps every page).
                 ...(needsVision.ladder ? { ladder: needsVision.ladder.summary } : {}),
-                failedPages: failedPages.map((page) => ({ pageNumber: page.pageNumber, reason: page.outcome, fallbackText: page.fallbackText })),
+                failedPages: failedPages.map((page) => ({ pageNumber: page.pageNumber, reason: page.outcome, fallbackText: page.fallbackText || ocrFallbackPages.has(page.pageNumber) })),
+                ...(ocrFallbackPages.size ? { ocrFallbackPages: [...ocrFallbackPages] } : {}),
                 visionGuard: guardStop?.reason ?? null,
                 reconciledPages: reconciliation.changedPages,
                 reconciliationDecisions: reconciliation.decisions.map((decision) => ({
@@ -2336,6 +2358,11 @@ export class VisionExtractStage implements Stage {
     }
     for (const page of failedPages) {
       if (page.outcome === "blank-render") continue;
+      // A page selected for a model read that keeps only its text (every ladder step failed or was refused): a failed
+      // read the ingest report warns about (page reason `vision-text-fallback`) and SigNoz alerts on.
+      if (page.fallbackText && page.outcome !== "ladder-capped" && page.outcome !== "unverified-render") {
+        console.warn(`[vision-ladder] text-fallback org=${state.run.orgId ?? "none"} run=${state.run.id} document=${document.id} page=${page.pageNumber} outcome=${page.outcome}`);
+      }
       recordPageEscalation("vision", page.outcome, 1);
       state.pendingPerformance.push({
         documentId: document.id,
@@ -2723,33 +2750,70 @@ export class VisionExtractStage implements Stage {
     const routingByPage = new Map(
       (routing?.pages ?? []).map((page) => [page.pageNumber, page]),
     );
+    const replayedScanPages = new Set(canonicalDocument.blocks
+      .filter((block) => block.metadata.extractor === "scan-ocr-fallback").map((block) => block.pageNumber));
+    const replacements: CanonicalPageReplacement[] = [];
+    const rejectedVision: CanonicalReconciliationDecision[] = [];
+    for (const output of outputs) {
+      const pageEvidence = routingByPage.get(output.pageNumber);
+      const replacement: CanonicalPageReplacement = {
+        pageNumber: output.pageNumber,
+        markdown: output.text,
+        ...(output.mixedRasterRegion ? { append: true } : {}),
+        source: {
+          adapter: "vision",
+          model: output.model,
+          confidence: pageEvidence?.confidence ?? 0,
+          confidenceBasis: "page-triage",
+          reason: pageEvidence
+            ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
+            : "missing-page-triage-evidence",
+          artifactUri: visionArtifactUri,
+        },
+      };
+      if (replayedScanPages.has(output.pageNumber) && !output.mixedRasterRegion && !ocrPageHasWords(output.text)) {
+        rejectedVision.push({ pageNumber: output.pageNumber, outcome: "rejected", reason: "no-usable-vision-text",
+          source: replacement.source, replacedBlockIds: [] });
+      } else {
+        replacements.push(replacement);
+      }
+    }
+    const restored: CanonicalPageReplacement[] = [];
+    if (ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT)) {
+      const readablePages = new Set(canonicalDocument.blocks.filter((block) => ocrPageHasWords(block.text))
+        .map((block) => block.pageNumber));
+      for (const output of outputs) {
+        if (output.mixedRasterRegion || ocrPageHasWords(output.text)) readablePages.add(output.pageNumber);
+      }
+      if (!readablePages.has(null) && readablePages.size < canonicalDocument.stats.pageCount) {
+        const firstPassOcr = await readFirstPassScanFill(state, document, this.storage);
+        if (firstPassOcr) {
+          for (const [pageNumber, markdown] of firstPassOcr.pages) {
+            if (readablePages.has(pageNumber)) continue;
+            restored.push({
+              pageNumber, markdown,
+              source: { adapter: "scan-ocr-fallback", model: "page-ocr", confidence: 0, confidenceBasis: "specialist",
+                reason: "first-pass-scan-ocr-fallback", artifactUri: firstPassOcr.uri },
+            });
+          }
+        }
+      }
+    }
+    const restoredPages = new Set(restored.map((replacement) => replacement.pageNumber));
     const reconciled = reconcileCanonicalArtifacts({
       canonicalDocument,
       extractionContract: contract,
-      // Smartest has no OCR read to fall back on: a page it sent to vision takes the vision read.
       minimumConfidence: ladderSkipsOcr(state.run.pipeline) ? 0 : undefined,
-      replacements: outputs.map((output) => {
-        const pageEvidence = routingByPage.get(output.pageNumber);
-        return {
-          pageNumber: output.pageNumber,
-          markdown: output.text,
-          ...(output.mixedRasterRegion ? { append: true } : {}),
-          source: {
-            adapter: "vision",
-            model: output.model,
-            confidence: pageEvidence?.confidence ?? 0,
-            confidenceBasis: "page-triage" as const,
-            reason: pageEvidence
-              ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
-              : "missing-page-triage-evidence",
-            artifactUri: visionArtifactUri,
-          },
-        };
-      }),
+      replacements: [...replacements.filter((replacement) => !restoredPages.has(replacement.pageNumber)), ...restored],
     });
+    reconciled.decisions.push(...rejectedVision);
+
+    if (outputs.length === 0 && reconciled.changedPages.length === 0) {
+      return { changedPages: [], decisions: [], markdown: contract.markdown, markdownUri: state.artifactLedger.readDocument(document.id, "markdown") };
+    }
 
     const acceptedConfidence = reconciled.decisions
-      .filter((decision) => decision.outcome === "accepted")
+      .filter((decision) => decision.outcome === "accepted" && decision.source.adapter === "vision")
       .map((decision) => decision.source.confidence);
     reconciled.extractionContract.metadata.ocrStats = {
       method: selection.model,
@@ -2757,7 +2821,7 @@ export class VisionExtractStage implements Stage {
         acceptedConfidence.length > 0
           ? acceptedConfidence.reduce((sum, value) => sum + value, 0) / acceptedConfidence.length
           : 0,
-      pageCount: reconciled.changedPages.length,
+      pageCount: acceptedConfidence.length,
     };
     for (const output of outputs) {
       if (output.mixedRasterRegion || !output.text.trim()) continue;

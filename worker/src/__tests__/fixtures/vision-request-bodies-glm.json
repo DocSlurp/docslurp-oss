@@ -38,7 +38,11 @@
       "only": [
         "wafer/us",
         "friendli",
-        "inference-net/us"
+        "inference-net/us",
+        "coreweave",
+        "inceptron",
+        "deepinfra",
+        "venice"
       ],
       "sort": "price"
     },

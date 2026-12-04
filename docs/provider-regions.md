@@ -9,8 +9,11 @@ region is decided, and what DocSlurp records.
 
 China-based providers are **allowed** by default (`allowChinaProviders: true` on organizations and projects).
 
-- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli and
-  InferenceNet US. GPT-6 Luna uses Amazon Bedrock us-east-1 and Azure US. When a project picks
+- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli,
+  InferenceNet US, CoreWeave, Inceptron (EU), DeepInfra and Venice. GPT-6 Luna uses Amazon Bedrock us-east-1
+  and Azure US. Each model's hosts, and the candidates that wait for a quality measurement (for GLM: Pareto
+  Inference, Fireworks and Particle AI), are listed in `packages/shared/src/vision-host-sets.ts`
+  ([vision host sets](model-configuration.md#vision-host-sets)). When a project picks
   `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses Fireworks or Parasail based on recent latency.
 - **Text and chat:** GLM and DeepSeek models are sorted by price among hosts serving FP8 or better weights
   (`packages/shared/src/openrouter-routing.ts`). Other models use OpenRouter's default routing.
@@ -57,7 +60,7 @@ When the setting is off, every hosted model request made for that organization o
 - **Unknown scope fails closed.** Worker calls outside a run's provider scope, API calls with no user,
   organization or project, and a missing organization or project are all treated as turned off.
 
-The vision route retains the same three hosts with either setting. Turning the setting off can make
+The vision route keeps the same hosts with either setting. Turning the setting off can make
 some text models unavailable:
 
 - **`qwen/qwen3.5-flash-02-23` (the default pipeline text model) is served only by Alibaba.** With China-based
@@ -104,7 +107,15 @@ privacy mode, an operator-registered private endpoint rule or the non-free-softw
 (Kuaishou), Tencent, Xiaomi and Z.AI.
 
 **Source:** OpenRouter provider metadata, `https://openrouter.ai/api/v1/providers` (`headquarters`,
-`datacenters`), fetched 2026-10-29. A Chinese-owned provider stays `cn` even when its listed datacenters are
+`datacenters`), fetched 2026-10-29.
+
+**Hosting region of a page-reading host** is a separate, stricter test (`poolHostRegion`,
+`packages/shared/src/capability-pools.ts`): the endpoint tag's own region (`wafer/us`), or a provider-level
+statement recorded with its source and checked date: the provider's documentation, or OpenRouter `datacenters`
+that list only the US or only EU countries (a provider listing a non-EU country beside an EU one, such as
+Finland and Iceland, does not qualify). Headquarters never count. Provider-level statements added 2026-12-03
+from `datacenters`: Pareto Inference, CoreWeave, Particle AI and Venice (US), Inceptron (Finland, EU); the
+listing is retained in `docs/evals/vision-route-prices-2026-12-03.json`. A Chinese-owned provider stays `cn` even when its listed datacenters are
 outside China (MiniMax and SiliconFlow list US datacenters).
 
 **Refresh:** fetch the providers endpoint, regenerate the rows, keep the Chinese-owned list, review every

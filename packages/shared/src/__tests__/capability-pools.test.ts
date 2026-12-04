@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   advertisedCapabilityPools, assertCapabilityPoolRegions, builtinLlmPoolMembers, capabilityPoolRegionProblems, capabilityPoolsLogLine,
   endpointTagRegion, localServiceMember, nextAutomaticPoolMember, parseAdvertisedCapabilityPools, poolHostRegion, poolMemberAdmission,
-  poolMemberAutomaticRoute, poolMemberForModel, registerServicePoolMember, resolveCapabilityPools, type CapabilityPoolServiceRegistration,
-  type LlmPoolMember,
+  poolMemberAutomaticRoute, poolMemberForModel, registerServicePoolMember, resolveCapabilityPools, VISION_GLM_HOSTS, VISION_LUNA_HOSTS,
+  type CapabilityPoolServiceRegistration, type LlmPoolMember,
 } from "../capability-pools.js";
 import { OCR_ESCALATION_ROUTES } from "../ocr-escalation-routes.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
@@ -24,9 +24,9 @@ describe("capability pools: resolution and order", () => {
     const pools = resolveCapabilityPools({ env: {} });
     expect(pools.text).toEqual([]);
     expect(pools.ocr.map((member) => member.id)).toEqual([
-      "ocr.llm.glm-5.3-flash+wafer.us", "ocr.llm.glm-5.3-flash+morph.us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
+      "ocr.llm.glm-5.3-flash+wafer.eu+us", "ocr.llm.glm-5.3-flash+morph.us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
     ]);
-    expect(pools.vision.map((member) => member.id)).toEqual(["vision.llm.gpt-6-luna.us", "vision.llm.glm-5.3-flash.us"]);
+    expect(pools.vision.map((member) => member.id)).toEqual(["vision.llm.gpt-6-luna.us", "vision.llm.glm-5.3-flash.eu+us"]);
     for (const member of [...pools.ocr, ...pools.vision]) {
       // A bounded telemetry label: no slash, no price, no private name.
       expect(member.id).toMatch(/^[a-z]+\.(llm|service)\.[a-z0-9.+-]+\.(us|eu|eu\+us|local|global)$/);
@@ -42,7 +42,7 @@ describe("capability pools: resolution and order", () => {
   it("orders the ocr second read as the escalation routes, each with its own host and measurement", () => {
     const ocr = resolveCapabilityPools({ env: {} }).ocr as LlmPoolMember[];
     expect(ocr.map((member) => member.escalationRoute?.optionId)).toEqual(OCR_ESCALATION_ROUTES.map((route) => route.optionId));
-    expect(ocr.map((member) => member.hosts)).toEqual([["wafer/us"], ["morph/fp8"], ["deepinfra"]]);
+    expect(ocr.map((member) => member.hosts)).toEqual([[...VISION_GLM_HOSTS], ["morph/fp8"], ["deepinfra"]]);
     expect(ocr.every((member) => member.stage === "second-read" && member.automaticFailover && member.admission === "margin-gate")).toBe(true);
     expect(ocr.every((member) => member.quality && member.quality.evalRef.startsWith("tier-benchmark-v1/"))).toBe(true);
   });
@@ -55,21 +55,21 @@ describe("capability pools: resolution and order", () => {
     expect(pools.text.map((member) => member.id)).toEqual(["text.service.vm-pdf.us", "text.service.vm-pdf-b.us"]);
     expect(pools.ocr[0]!.id).toBe("ocr.service.gpu-reader.us");
     expect(pools.ocr.slice(1).every((member) => member.stage === "second-read")).toBe(true);
-    expect(nextAutomaticPoolMember("vision", "vision.llm.gpt-6-luna.us", pools)?.id).toBe("vision.llm.glm-5.3-flash.us");
-    expect(nextAutomaticPoolMember("vision", "vision.llm.glm-5.3-flash.us", pools)).toBeNull();
-    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.us", pools)?.id).toBe("ocr.llm.glm-5.3-flash+morph.us");
+    expect(nextAutomaticPoolMember("vision", "vision.llm.gpt-6-luna.us", pools)?.id).toBe("vision.llm.glm-5.3-flash.eu+us");
+    expect(nextAutomaticPoolMember("vision", "vision.llm.glm-5.3-flash.eu+us", pools)).toBeNull();
+    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.eu+us", pools)?.id).toBe("ocr.llm.glm-5.3-flash+morph.us");
   });
 
   it("lets the operator set a pool's members and order, and refuses an id nobody defines", () => {
-    const env = { DOCSLURP_CAPABILITY_POOL_OCR: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us,ocr.llm.glm-5.3-flash+wafer.us" };
-    expect(resolveCapabilityPools({ env }).ocr.map((member) => member.id)).toEqual(["ocr.llm.qwen3-vl-30b-a3b+deepinfra.us", "ocr.llm.glm-5.3-flash+wafer.us"]);
+    const env = { DOCSLURP_CAPABILITY_POOL_OCR: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us,ocr.llm.glm-5.3-flash+wafer.eu+us" };
+    expect(resolveCapabilityPools({ env }).ocr.map((member) => member.id)).toEqual(["ocr.llm.qwen3-vl-30b-a3b+deepinfra.us", "ocr.llm.glm-5.3-flash+wafer.eu+us"]);
     expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "vision.llm.made-up.us" } })).toThrow(/no core definition or plugin registers/);
-    expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "ocr.llm.glm-5.3-flash+wafer.us" } })).toThrow(/a ocr member/);
+    expect(() => resolveCapabilityPools({ env: { DOCSLURP_CAPABILITY_POOL_VISION: "ocr.llm.glm-5.3-flash+wafer.eu+us" } })).toThrow(/a ocr member/);
   });
 
   it("finds members by model and refuses a member defined twice", () => {
     expect(poolMemberForModel("vision", "openai/gpt-6-luna")?.id).toBe("vision.llm.gpt-6-luna.us");
-    expect(poolMemberForModel("ocr", "llm://openrouter/z-ai/glm-5.3-flash", "second-read")?.id).toBe("ocr.llm.glm-5.3-flash+wafer.us");
+    expect(poolMemberForModel("ocr", "llm://openrouter/z-ai/glm-5.3-flash", "second-read")?.id).toBe("ocr.llm.glm-5.3-flash+wafer.eu+us");
     const member = registerServicePoolMember(service());
     expect(() => resolveCapabilityPools({ services: [member, member], env: {} })).toThrow(/defined twice/);
   });
@@ -81,8 +81,8 @@ describe("capability pools: resolution and order", () => {
       .toEqual({ ocr: [{ id: "ocr.llm.a.us", stage: "second-read", region: "US", failover: true, quality: 0.9 }] });
     expect(parseAdvertisedCapabilityPools("nope")).toBeNull();
     expect(capabilityPoolsLogLine(resolveCapabilityPools({ env: {} }))).toBe(
-      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
-      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.us*",
+      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.eu+us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
+      + "vision=vision.llm.gpt-6-luna.us>vision.llm.glm-5.3-flash.eu+us*",
     );
   });
 });
@@ -133,10 +133,11 @@ describe("capability pools: admission per member", () => {
   it("checks each LLM member through the margin gate at its own route, and leaves a project-chosen member unchecked", () => {
     const pools = resolveCapabilityPools({ env: {} });
     const [wafer, morph, qwen] = pools.ocr as LlmPoolMember[];
-    expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual(["wafer/us"]);
+    expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual([...VISION_GLM_HOSTS]);
     expect(poolMemberAutomaticRoute(morph!).hosts).toEqual(["morph/fp8"]);
-    // The vision fallback is priced on its own ceiling and hosts (the second read's GLM hosts), not GLM's widest profile.
-    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: ["wafer/us", "morph/fp8"], capImageUsd: 0 });
+    // The vision members are priced on their own ceilings (each model's measured hosts, no per-image fee).
+    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_GLM_HOSTS], capImageUsd: 0 });
+    expect(poolMemberAutomaticRoute(pools.vision[0] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_LUNA_HOSTS], capImageUsd: 0 });
     // A member whose hosts fall outside its model's catalog route is refused, never widened.
     expect(() => poolMemberAutomaticRoute({ ...(pools.vision[1] as LlmPoolMember), priceCeiling: null, hosts: ["somewhere/us"] })).toThrow(/outside the model's catalog route/);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
@@ -150,6 +151,9 @@ describe("capability pools: admission per member", () => {
     expect([wafer!, morph!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
     const luna = pools.vision[0] as LlmPoolMember;
     expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(false);
+    // Priced at its ceiling with no per-image fee, Luna's fallback is admitted where its bills cover it.
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
+    expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(true);
     expect(poolMemberAdmission({ ...luna, admission: "none" }, "pick")).toBeNull();
   });
 });

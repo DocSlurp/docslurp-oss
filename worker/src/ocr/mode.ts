@@ -14,6 +14,7 @@
  *   it reads no OCR rather than refusing to start).
  */
 import { DEPLOYMENT_PROFILES, isDevelopmentEnvironment, normalizeEnvSetting, serviceProfileFromEnv, switchDisabled } from "@docslurp/shared";
+import { ocrOrientationEnabled } from "./orientation-policy.js";
 
 import { sandboxedOcrProvider } from "../extractors/plugins.js";
 import { assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "./page-reader-mode.js";
@@ -172,6 +173,9 @@ export function localOcrRefusal(env: NodeJS.ProcessEnv = process.env): string | 
  */
 export function assertOcrConfiguration(env: NodeJS.ProcessEnv = process.env): OcrMode {
   const mode = resolveOcrMode(env);
+  if (ocrOrientationEnabled(env) && mode !== "vm" && !switchDisabled(env, "ocr")) {
+    throw new Error("DOCSLURP_OCR_NORMALIZE_ORIENTATION=on requires VM OCR");
+  }
   const profile = resolveServiceProfile(env);
   const provider = sandboxedOcrProvider();
   // A loaded VM OCR provider means a deployment that reads customer files in VMs: it must say which profile it is, and it

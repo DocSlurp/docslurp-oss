@@ -52,6 +52,7 @@ export function ocrCliArgs(job: SandboxedOcrJob, models: { modelDir: string; man
     args.push("--escalate-below", String(job.escalation.belowConfidence));
     if (job.escalation.recognisers.length) args.push("--escalate-recognisers", job.escalation.recognisers.join(","));
   }
+  if (job.normalizeOrientation) args.push("--normalize-orientation");
   return args;
 }
 

@@ -1288,6 +1288,10 @@ export class ExtractMarkdownStage implements Stage {
                       ...(extractorOutputs ? { extractorOutputs } : {}),
                       // What later stages read: a first-pass checkpoint after this one runs again only if it changed (C1).
                       markdownSha256: createHash("sha256").update(winningText).digest("hex"),
+                      ...(state.firstPassShard && state.firstPassExtractionDiffers && ladderSkipsOcr(state.run.pipeline)
+                        && scanFill && artifactUri === scanFill.textUri ? {
+                          firstPassScanFill: { pages: scanFill.pages, sha256: createHash("sha256").update(scanFill.text).digest("hex") },
+                        } : {}),
                       strategy,
                       similarity,
                       needsVision,

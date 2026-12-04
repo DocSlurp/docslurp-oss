@@ -51,6 +51,12 @@ export const AUTOMATIC_CALL_PLANNING_TOKENS: Readonly<Record<AutomaticCallKind, 
 
 /** Billed value / worst-case cost an automatic call must reach. */
 export const DEFAULT_AUTOMATIC_MIN_MARGIN = 1.3;
+/**
+ * The same ratio for a page-read fallback step (`page-transcription`, `role: "fallback"`): a vision read that would otherwise keep only the page's text.
+ * Below 1 on purpose (owner, 2026-12-03): a small loss on one page beats dropping the page to plain text, and the gate
+ * prices the worst case, not the measured cost. Bounded so a mispriced route still cannot run away.
+ */
+export const DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN = 0.8;
 /** A price listing older than this is not used (minutes). */
 export const DEFAULT_AUTOMATIC_PRICE_MAX_AGE_MINUTES = 60;
 
@@ -74,6 +80,22 @@ export function automaticMinMargin(env: Env = processEnv()): number {
   if (Number.isFinite(value) && value >= 1 && value <= 100) return value;
   warnEnvOnce("DOCSLURP_AUTOMATIC_MIN_MARGIN", raw, DEFAULT_AUTOMATIC_MIN_MARGIN);
   return DEFAULT_AUTOMATIC_MIN_MARGIN;
+}
+
+/**
+ * DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: the ratio a fallback step must reach, 0.5 to 100 (below 1 accepts a bounded
+ * loss). Anything else keeps the default. Never above the main margin: a fallback is never held to a stricter bar.
+ */
+export function automaticFallbackMinMargin(env: Env = processEnv()): number {
+  const main = automaticMinMargin(env);
+  const raw = env.DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN?.trim();
+  let value = DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0.5 && parsed <= 100) value = parsed;
+    else warnEnvOnce("DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN", raw, value);
+  }
+  return Math.min(value, main);
 }
 
 /** DOCSLURP_AUTOMATIC_PRICE_MAX_AGE_MINUTES, 1 to 1,440, in milliseconds. */
@@ -337,7 +359,7 @@ export function automaticCallMarginDecision(
   const now = options.now ?? Date.now();
   const at = options.at ?? new Date(now);
   const env = options.env ?? processEnv();
-  const minMargin = automaticMinMargin(env);
+  const minMargin = options.role === "fallback" && kind === "page-transcription" ? automaticFallbackMinMargin(env) : automaticMinMargin(env);
   const model = policyModelId(route.model);
   if (!AUTOMATIC_CALL_KINDS.includes(kind)) {
     return { kind, model, minMargin, at: at.toISOString(), inputTokens: 0, outputTokens: 0, allowed: false, reason: "unknown call kind",

@@ -65,8 +65,8 @@ import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 
 export const MAX_COLUMNS = 100;
 /** The app's chat/inspector/embed table renderer refuses a table above either bound (chat-html-tables.ts). */
-export const RENDER_MAX_CHARS = 65_536;
-export const RENDER_MAX_TAGS = 1_024;
+export const RENDER_MAX_CHARS = 524_288;
+export const RENDER_MAX_TAGS = 24_576;
 /** Grid slots a table's spans may cover before its spans are dropped (bounds host geometry work). */
 const MAX_SLOTS = 200_000;
 const MAX_BATCH_BYTES = 32 * 1024 * 1024;
@@ -233,7 +233,31 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
   return lines.join("\n");
 }
 
+/**
+ * Keep explicit covered rows only when the unmodified table forms a complete rectangle and fits the renderer's
+ * RENDER_MAX_CHARS and RENDER_MAX_TAGS bounds. Larger ordinary tables use the established repair/GFM fallback.
+ */
+function renderExactTable(rows: VisionTableRow[]): string | null {
+  const firstBody = rows.findIndex((row) => !row.head);
+  const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
+  if (!rows.length || sections[1]!.some((row) => row.head)) return null;
+  const placed = sections.map((section) => {
+    if (section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index))) return null;
+    return place(section, true);
+  });
+  const width = Math.max(...placed.map((section) => section?.width ?? 0));
+  if (!width || placed.some((section) => !section || section.filled.some((count) => count !== width))) return null;
+  return renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
+}
+
 function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
+  if (rows.some((row) => row.cells.length === 0)) {
+    const exact = renderExactTable(rows);
+    if (exact !== null) {
+      stats.tables += 1;
+      return exact;
+    }
+  }
   const sections = [rows.filter((r) => r.head && r.cells.length), rows.filter((r) => !r.head && r.cells.length)];
   if (!sections[0]!.length && !sections[1]!.length) return "";
   stats.tables += 1;
@@ -382,16 +406,7 @@ export async function readVisionRegionTable(
       head,
       cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
     }));
-    const firstBody = rows.findIndex((row) => !row.head);
-    const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
-    if (!rows.length || sections[1]!.some((row) => row.head)) return null;
-    const placed = sections.map((section) => {
-      if (section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index))) return null;
-      return place(section, true);
-    });
-    const width = Math.max(...placed.map((section) => section?.width ?? 0));
-    if (!width || placed.some((section) => !section || section.filled.some((count) => count !== width))) return null;
-    const markup = renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
+    const markup = renderExactTable(rows);
     return markup === null ? null : { rows, markup };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;

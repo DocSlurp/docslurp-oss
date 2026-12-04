@@ -288,6 +288,8 @@ export interface SandboxedOcrJob {
    * to pick a calibrated host; it never changes what is read.
    */
   pdfShape?: "scanned" | "mixed";
+  /** Request the pinned quarter-turn classifier for this scanned PDF. */
+  normalizeOrientation?: true;
 }
 
 /** What a sandboxed OCR run returns: the command result. The host reads and validates `job.output` itself. */

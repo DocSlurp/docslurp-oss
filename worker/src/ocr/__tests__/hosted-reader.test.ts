@@ -19,7 +19,7 @@ import { escalateOcrPages } from "../escalation.js";
 import { ocrEscalationStageStats } from "../escalation-stats.js";
 import { SpendCheckUnavailableError } from "../../db/spend-check.js";
 import { createHostedOcrReader, DEFAULT_OCR_ESCALATION_MODEL, HOSTED_OCR_MAX_BYTES, HostedOcrSkipped, ocrEscalationModel } from "../hosted-reader.js";
-import { DISTINCT_TEST_PRICING, installTestPricing, isAutomaticSelectionDenied, OCR_ESCALATION_GLM_MODEL, OCR_ESCALATION_QWEN_MODEL, OCR_ESCALATION_ROUTES, resetPricingProviderForTests, TEST_PAGE_CREDITS } from "@docslurp/shared";
+import { DISTINCT_TEST_PRICING, installTestPricing, isAutomaticSelectionDenied, OCR_ESCALATION_GLM_MODEL, OCR_ESCALATION_QWEN_MODEL, OCR_ESCALATION_ROUTES, resetPricingProviderForTests, TEST_PAGE_CREDITS, VISION_GLM_HOSTS } from "@docslurp/shared";
 import { ProviderRoutingExclusionError } from "../../lib/provider-retry.js";
 import { ocrDocument } from "../read-document.js";
 
@@ -203,7 +203,7 @@ describe("OCR escalation reads", () => {
       const ceiling = OCR_ESCALATION_ROUTES[index]!.priceCeiling!;
       expect(execute.mock.calls[index]![0].priceCeiling).toEqual({ inputUsdPerMillion: ceiling.inputUsdPerMTok, outputUsdPerMillion: ceiling.outputUsdPerMTok, imageUsd: 0, hosts: ceiling.hosts });
     }
-    expect(execute.mock.calls[0]![0].priceCeiling!.hosts).toEqual(["wafer/us"]);
+    expect(execute.mock.calls[0]![0].priceCeiling!.hosts).toEqual([...VISION_GLM_HOSTS]);
     expect(execute.mock.calls[1]![0].priceCeiling!.hosts).toEqual(["morph/fp8"]);
     expect(execute.mock.calls[2]![0].priceCeiling).toBeUndefined();
     expect(outcome.pages[0]!.text).toBe("Qwen transcription");
@@ -260,7 +260,7 @@ describe("OCR escalation reads", () => {
     const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: ON, execute, routeTimeoutMs: (route) => (route.timeoutMs ? 20 : undefined) });
     const outcome = await outcomeWith([{ pageNumber: 1, text: "ocr 1", escalate: true }]);
     expect(await escalateOcrPages(outcome, reader, "doc-1")).toMatchObject({ replaced: 0, skipped: { "unknown-billed": 1 } });
-    expect(execute.mock.calls.map((call) => (call[0] as { priceCeiling?: { hosts: string[] } }).priceCeiling?.hosts)).toEqual([["wafer/us"], ["morph/fp8"]]);
+    expect(execute.mock.calls.map((call) => (call[0] as { priceCeiling?: { hosts: string[] } }).priceCeiling?.hosts)).toEqual([[...VISION_GLM_HOSTS], ["morph/fp8"]]);
     expect(outcome.pages[0]!.text).toBe("ocr 1");
     // The possible charge stays visible: one usage event of unknown cost, flagged, on the route that was sent.
     expect(state.usageLedger.snapshot().filter((event) => event.metadata?.possiblyBilled === true)).toEqual([

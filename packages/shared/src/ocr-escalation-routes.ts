@@ -4,14 +4,13 @@
  * (automatic-call-margin.ts) at the price its request can reach, and the next is tried when one is refused or no host
  * can serve it. Both are measured on the page-OCR tier benchmark (OCR_ROUTE_OPTIONS, tier-options.ts).
  *
- * - GLM 5.3 Flash on OpenRouter, with a per-request price ceiling: the request sends `max_price` at the ceiling and is
- *   restricted to `hosts`, so only hosts listed at or under it serve the read, and the gate prices the call at the
- *   ceiling. Host: Wafer's US endpoint only. It is the one GLM host whose hosting region is stated (the endpoint tag);
- *   the provider states no location for its other endpoints, so an escalation, which sends a customer page, never goes
- *   there. Measured on the tier benchmark's page-OCR development split on 2026-11-16 (composite 0.932, against 0.934
- *   for the pooled production route). OpenRouter endpoint listing, 2026-11-16: $0.042 / $0.184 per 1M prompt /
- *   completion tokens, no per-image fee; the ceiling leaves room for a price move before the next reader takes over. When no host is under the
- *   ceiling, OpenRouter refuses the request (nothing billed) and the next reader is tried.
+ * - GLM 5.3 Flash on OpenRouter, under its best-priced band (vision-host-sets.ts): the request sends `max_price` at the
+ *   band's ceiling and is restricted to GLM's measured hosts with a stated US or EU region, so only those listed at or
+ *   under the ceiling serve the read, and the gate prices the call at the dearest of them. Wafer's US endpoint was
+ *   measured on the tier benchmark's page-OCR development split on 2026-11-16 (composite 0.932, against 0.934 for the
+ *   pooled production route); OpenRouter endpoint listing, 2026-12-03: $0.042 / $0.184 per 1M prompt / completion
+ *   tokens, no per-image fee. When no host is under the ceiling, OpenRouter refuses the request (nothing billed) and the
+ *   next reader is tried.
  * - GLM 5.3 Flash on Morph's US endpoint (morph/fp8), under its own ceiling: a second, independent GLM host, so the read
  *   survives Wafer refusing or being unavailable. Morph's hosting region is OpenRouter's provider datacenters metadata
  *   (US). Measured on the page-OCR development split on 2026-11-17 (dev-page-ocr-20261117-pool-candidates, escalation
@@ -23,6 +22,7 @@
  * Each route is one member of the `ocr` capability pool's second-read stage (capability-pools.ts), in this order.
  */
 import { visionAutomaticRoute, type AutomaticCallRoute } from "./automatic-call-margin.js";
+import { GLM_53_FLASH_HOST_SET, visionBandCeiling } from "./vision-host-sets.js";
 
 export const OCR_ESCALATION_GLM_MODEL = "llm://openrouter/z-ai/glm-5.3-flash";
 export const OCR_ESCALATION_QWEN_MODEL = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
@@ -48,7 +48,7 @@ export const OCR_ESCALATION_ROUTES: readonly OcrEscalationRoute[] = Object.freez
   {
     optionId: "scan-ocr/hosted-escalation-glm",
     model: OCR_ESCALATION_GLM_MODEL,
-    priceCeiling: Object.freeze({ inputUsdPerMTok: 0.065, outputUsdPerMTok: 0.24, imageUsd: 0, hosts: Object.freeze(["wafer/us"]) }),
+    priceCeiling: visionBandCeiling(GLM_53_FLASH_HOST_SET, "best"),
   },
   {
     optionId: "scan-ocr/hosted-escalation-glm-morph",
