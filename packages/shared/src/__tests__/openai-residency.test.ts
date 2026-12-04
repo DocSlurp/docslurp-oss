@@ -60,6 +60,10 @@ describe("OpenAI data residency attestation", () => {
     expect(attested.map((member) => member.id)).toEqual(plain.flatMap((member) => (member.id === "vision.llm.gpt-6-luna.us" ? ["vision.llm.gpt-6-luna+openai.us", member.id] : [member.id])));
     expect(attested.find((member) => member.id === "vision.llm.gpt-6-luna.us")?.automaticFailover).toBe(false);
     expect(attested.find((member) => member.id === "vision.llm.gpt-6-luna+openai.us")?.automaticFailover).toBe(true);
+    // Pools build the direct member only for the worker's active (verified) residency.
+    expect(resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" } }).vision.map((member) => member.id))
+      .not.toContain("vision.llm.gpt-6-luna+openai.us");
+    setActiveOpenAiResidency(residency);
     const pools = resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" } });
     expect(pools.vision.map((member) => member.id)).toContain("vision.llm.gpt-6-luna+openai.us");
     expect(capabilityPoolRegionProblems(pools, residency)).toEqual([]);
@@ -69,7 +73,9 @@ describe("OpenAI data residency attestation", () => {
   it("admits the hostless direct member only under the active residency, in its region", () => {
     const us = openAiResidency({ OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" })!;
     const eu = openAiResidency({ OPENAI_DATA_RESIDENCY: "eu", OPENAI_BASE_URL: "https://eu.api.openai.com/v1" })!;
+    setActiveOpenAiResidency(us);
     const pools = resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" } });
+    setActiveOpenAiResidency(null);
     const problem = /gpt-6-luna\+openai\.us: no hosts and no deployment attestation/;
     // The default reads the worker's active residency: none set here.
     expect(capabilityPoolRegionProblems(pools).join(" ")).toMatch(problem);

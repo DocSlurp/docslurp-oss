@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { activeCapabilityPools, defaultVisionConfig, installTestPricing, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, setActiveOpenAiResidency, visionConfigSchema, visionModelUriProblem } from "@docslurp/shared";
+import { activeCapabilityPools, defaultVisionConfig, openAiResidency, installTestPricing, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, setActiveOpenAiResidency, visionConfigSchema, visionModelUriProblem } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { initializeCapabilityPools, visionFallbackLadder, visionPageRouteRegionProblem } from "../lib/capability-pools.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
+import { OPENAI_GEOGRAPHY_PROBE_URL, probeOpenAiProjectGeography, resetOpenAiResidencyProbeForTests, verifyOpenAiResidency } from "../lib/openai-residency-probe.js";
 import { MemoryVisionAttemptBackend } from "../lib/vision-attempt-guard.js";
 import { CommandRunner } from "../tools/runner.js";
 import { executeVisionRuntime, resolveVisionApiKey, VisionRouteRegionError } from "../tools/vision-runtime.js";
@@ -21,14 +22,26 @@ const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
 const LUNA_OPENROUTER = "llm://openrouter/openai/gpt-6-luna";
 const QWEN = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
 const quiet = () => undefined;
+const openAiResidencyOf = (env: Record<string, string>) => openAiResidency(env)!;
+const PROBE_MESSAGE_US = "Attempted to access resource with incorrect regional hostname. Please make your request to us.api.openai.com";
+/** OpenAI's global endpoint answering a US data-residency project's key (probe 2026-12-04). */
+const usProjectAnswer = (async () => new Response(JSON.stringify({ error: { message: PROBE_MESSAGE_US, type: "invalid_request_error", code: "incorrect_hostname" } }), { status: 401 })) as unknown as typeof fetch;
+/** Verifies the key's project geography (a US residency project) and initializes the pools, as worker startup does. */
+async function attest(env: Record<string, string> = ATTESTED) {
+  resetOpenAiResidencyProbeForTests();
+  await verifyOpenAiResidency(env, { fetchImpl: usProjectAnswer });
+  return initializeCapabilityPools(env, quiet);
+}
 
 beforeEach(() => {
+  resetOpenAiResidencyProbeForTests();
   resetActiveCapabilityPoolsForTests();
   setActiveOpenAiResidency(null);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 afterEach(() => {
   resetActiveCapabilityPoolsForTests();
+  resetOpenAiResidencyProbeForTests();
   setActiveOpenAiResidency(null);
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -37,8 +50,8 @@ afterEach(() => {
 });
 
 describe("GPT-6 Luna on OpenAI's regional API (attested data residency)", () => {
-  it("takes the automatic Luna place between GLM and Qwen; OpenRouter Luna stays behind it, not automatic", () => {
-    const pools = initializeCapabilityPools(ATTESTED, quiet);
+  it("takes the automatic Luna place between GLM and Qwen; OpenRouter Luna stays behind it, not automatic", async () => {
+    const pools = await attest();
     const ids = pools.vision.map((member) => member.id);
     expect(ids.slice(0, 2)).toEqual(["vision.llm.gpt-6-luna+openai.us", "vision.llm.gpt-6-luna.us"]);
     expect(pools.vision.find((member) => member.kind === "llm" && member.model === LUNA_OPENROUTER)?.automaticFailover).toBe(false);
@@ -84,7 +97,7 @@ describe("GPT-6 Luna on OpenAI's regional API (attested data residency)", () => 
   });
 
   it("shapes the direct request for OpenAI's API: max_completion_tokens, reasoning_effort none, no OpenRouter fields", async () => {
-    initializeCapabilityPools(ATTESTED, quiet);
+    await attest();
     const sent: Array<{ url: string; body: Record<string, any>; auth: string | null }> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
       sent.push({ url, body: JSON.parse(String(init.body)), auth: new Headers(init.headers).get("authorization") });
@@ -129,17 +142,17 @@ describe("GPT-6 Luna on OpenAI's regional API (attested data residency)", () => 
     expect(() => initializeCapabilityPools({ ...ATTESTED, OPENAI_BASE_URL: url }, quiet)).toThrow(/refusing to start/);
   });
 
-  it("lifts the region gate only for direct Luna, and only on the attested endpoint", () => {
-    initializeCapabilityPools(ATTESTED, quiet);
+  it("lifts the region gate only for direct Luna, and only on the attested endpoint", async () => {
+    await attest();
     expect(visionPageRouteRegionProblem(DIRECT, US_BASE)).toBeNull();
     expect(visionPageRouteRegionProblem("llm://openai/gpt-4.1-mini", US_BASE)).toMatch(/no US or EU region/);
     expect(visionPageRouteRegionProblem(DIRECT, "https://api.openai.com/v1")).toMatch(/no US or EU region/);
   });
 
-  it("keeps an explicit OpenRouter Luna pick and DOCSLURP_VISION_FALLBACK_MODEL=openai/gpt-6-luna working, never reading Luna twice", () => {
-    initializeCapabilityPools(ATTESTED, quiet);
+  it("keeps an explicit OpenRouter Luna pick and DOCSLURP_VISION_FALLBACK_MODEL=openai/gpt-6-luna working, never reading Luna twice", async () => {
+    await attest();
     expect(visionFallbackLadder(LUNA_OPENROUTER, {}).map((member) => member.model)).toEqual([GLM, QWEN]);
-    expect(initializeCapabilityPools({ ...ATTESTED, DOCSLURP_VISION_FALLBACK_MODEL: "openai/gpt-6-luna" }, quiet).vision.length).toBeGreaterThan(0);
+    expect((await attest({ ...ATTESTED, DOCSLURP_VISION_FALLBACK_MODEL: "openai/gpt-6-luna" })).vision.length).toBeGreaterThan(0);
     expect(visionFallbackLadder(GLM, { DOCSLURP_VISION_FALLBACK_MODEL: "openai/gpt-6-luna" }, undefined, true).map((member) => member.model))
       .toEqual([LUNA_OPENROUTER, GLM, QWEN]);
   });
@@ -152,7 +165,7 @@ describe("the direct Luna step inside a run", () => {
   /** What OpenAI's API answers the direct step. */
   let direct: "serve" | 401 | 403 | 400 | 404 | "filtered";
 
-  beforeEach(() => {
+  beforeEach(async () => {
     direct = "serve";
     sent = [];
     vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "on");
@@ -162,7 +175,7 @@ describe("the direct Luna step inside a run", () => {
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     installTestPricing({ automaticCallValueUsd: () => 1 });
-    initializeCapabilityPools(ATTESTED, quiet);
+    await attest();
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       sent.push({ url: String(url), body });
@@ -220,7 +233,7 @@ describe("the direct Luna step inside a run", () => {
     ["a named fallback", { modelUri: GLM, remoteFallbackModelUri: DIRECT }],
   ])("refuses direct Luna as %s inside a run: it runs only as the pool's ladder step", async (_label, config) => {
     setActiveOpenAiResidency(null);
-    initializeCapabilityPools(ATTESTED, quiet);
+    await attest();
     const vision = visionConfigSchema.parse(config);
     const result = await inAllowingRun(() => readPage(vision, { visionModelFromProfile: undefined }));
     expect(result).toBeInstanceOf(VisionRouteRegionError);
@@ -228,3 +241,73 @@ describe("the direct Luna step inside a run", () => {
     expect(directCalls()).toHaveLength(0);
   });
 });
+
+describe("the startup probe of the key's project geography", () => {
+  const answer = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+
+  it("admits the direct member on 401 incorrect_hostname naming the attested host, probing once per process", async () => {
+    const fetchImpl = vi.fn(usProjectAnswer);
+    await expect(verifyOpenAiResidency(ATTESTED, { fetchImpl })).resolves.toMatchObject({ region: "US" });
+    await expect(verifyOpenAiResidency(ATTESTED, { fetchImpl })).resolves.toMatchObject({ region: "US" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const pools = initializeCapabilityPools(ATTESTED, quiet);
+    expect(pools.vision.map((member) => member.id)).toContain("vision.llm.gpt-6-luna+openai.us");
+  });
+
+  it.each([
+    ["a 200 (a project without data residency)", answer(200, { object: "list", data: [] })],
+    ["a 401 naming another region's host", answer(401, { error: { code: "incorrect_hostname", message: PROBE_MESSAGE_US.replace("us.api", "eu.api") } })],
+    ["a 401 naming a look-alike host", answer(401, { error: { code: "incorrect_hostname", message: PROBE_MESSAGE_US.replace("us.api.openai.com", "xus.api.openai.com") } })],
+    ["a 401 for a bad key", answer(401, { error: { code: "invalid_api_key", message: "Incorrect API key provided" } })],
+    ["a 403", answer(403, { error: { code: "incorrect_hostname", message: PROBE_MESSAGE_US } })],
+    ["a non-JSON body", (async () => new Response("<html>us.api.openai.com</html>", { status: 401 })) as unknown as typeof fetch],
+    ["a network error", (async () => { throw new TypeError("fetch failed"); }) as unknown as typeof fetch],
+  ])("keeps Luna on OpenRouter, starting normally and logging an error, on %s", async (_label, fetchImpl) => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(verifyOpenAiResidency(ATTESTED, { fetchImpl })).resolves.toBeNull();
+    const pools = initializeCapabilityPools(ATTESTED, quiet);
+    expect(pools.vision.some((member) => member.kind === "llm" && member.model === DIRECT)).toBe(false);
+    expect(pools.vision.find((member) => member.kind === "llm" && member.model === LUNA_OPENROUTER)?.automaticFailover).toBe(true);
+    expect(visionModelUriProblem(DIRECT)).toMatch(/not admitted/);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("project geography NOT verified"));
+    expect(error.mock.calls.flat().join(" ")).not.toContain("oa-key");
+  });
+
+  it("refuses on a timeout", async () => {
+    const hang = ((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+    })) as unknown as typeof fetch;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(probeOpenAiProjectGeography(openAiResidencyOf(ATTESTED), "oa-key", { fetchImpl: hang, timeoutMs: 20 })).resolves.toMatchObject({ admitted: false, status: null, reason: "timeout" });
+  });
+
+  it("without a probe at startup (initializeCapabilityPools alone), never builds the direct member", () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const pools = initializeCapabilityPools(ATTESTED, quiet);
+    expect(pools.vision.some((member) => member.kind === "llm" && member.model === DIRECT)).toBe(false);
+  });
+
+  it("still refuses to start for an empty key or a mismatched URL, before probing", async () => {
+    const fetchImpl = vi.fn(usProjectAnswer);
+    expect(() => verifyOpenAiResidency({ ...ATTESTED, OPENAI_API_KEY: "" }, { fetchImpl })).toThrow(/OPENAI_API_KEY is empty/);
+    expect(() => verifyOpenAiResidency({ ...ATTESTED, OPENAI_BASE_URL: "https://api.openai.com/v1" }, { fetchImpl })).toThrow(/OPENAI_DATA_RESIDENCY=us needs/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("sends the key only to the fixed probe URL, with redirects refused", async () => {
+    const fetchImpl = vi.fn(usProjectAnswer);
+    await verifyOpenAiResidency(ATTESTED, { fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe("https://api.openai.com/v1/models");
+    expect(OPENAI_GEOGRAPHY_PROBE_URL).toBe("https://api.openai.com/v1/models");
+    expect(init.method).toBe("GET");
+    expect(init.redirect).toBe("error");
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer oa-key");
+    // Page reads take the key only to the configured (attested) base URL.
+    const cfg = { openRouterApiKey: "or", openAiApiKey: "oa-key", deepInfraApiKey: "di", openAiBaseUrl: US_BASE };
+    expect(resolveVisionApiKey("openai", US_BASE, cfg)).toBe("oa-key");
+    expect(resolveVisionApiKey("openai", "https://api.openai.com/v1", cfg)).toBe("");
+  });
+});
+

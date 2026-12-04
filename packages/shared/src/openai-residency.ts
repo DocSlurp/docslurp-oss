@@ -3,10 +3,12 @@
  * so a page read is sent to OpenAI directly only when the operator attests the project's region
  * (`OPENAI_DATA_RESIDENCY=us` or `eu`) and the configured base URL (`OPENAI_BASE_URL`) is that region's endpoint:
  * `https://us.api.openai.com/v1` or `https://eu.api.openai.com/v1` (OpenAI data residency guide). The attestation is
- * the operator's statement that the key belongs to a project created with that region: OpenAI's regional endpoint
+ * the operator's statement that the key belongs to a project created with that region. OpenAI's regional endpoint
  * serves a key from a project without data residency too (docs/evals/openai-residency-key-probe-2026-12-04.json), so
- * only the variable and the URL are checked here; a mismatch between those two is a startup failure, never a silent
- * global request.
+ * the worker also probes the key's project geography once at startup (worker lib/openai-residency-probe.ts: a 401
+ * `incorrect_hostname` naming the regional host on the global endpoint) and activates the residency only when that
+ * answer comes back. Here, only the variable and the URL are checked; a mismatch between those two is a startup
+ * failure, never a silent global request.
  *
  * Unset: no attestation, and OpenAI's own API carries no customer page (the vision pool keeps GPT-6 Luna on its
  * region-tagged OpenRouter hosts).

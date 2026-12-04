@@ -14,7 +14,8 @@ import { sandboxedPdfConfigured } from "@docslurp/shared";
 
 import { loadExtractorPlugins } from "../extractors/plugins.js";
 import { initializeCapabilityPools } from "../lib/capability-pools.js";
-import type { CapabilityPools } from "@docslurp/shared";
+import { verifyOpenAiResidency } from "../lib/openai-residency-probe.js";
+import type { CapabilityPools, OpenAiResidency } from "@docslurp/shared";
 import { configureWorkerExtractorIdAliases } from "../extractors/registry.js";
 import { assertNativePdfEngineAtStartup } from "../native-pdf/loader.js";
 import { ocrLanguageSettingFromEnv } from "../ocr/languages.js";
@@ -46,6 +47,7 @@ export interface WorkerPreflightDeps {
   pinnedOcrModels: (env: NodeJS.ProcessEnv) => ReadonlyMap<string, string>;
   assertNativePdfEngineAtStartup: (env: NodeJS.ProcessEnv) => Promise<unknown>;
   initializeCapabilityPools: (env: NodeJS.ProcessEnv, log: (line: string) => void) => CapabilityPools;
+  verifyOpenAiResidency: (env: NodeJS.ProcessEnv) => Promise<OpenAiResidency | null>;
   platform: NodeJS.Platform;
 }
 
@@ -57,6 +59,7 @@ const defaultDeps: WorkerPreflightDeps = {
   pinnedOcrModels,
   assertNativePdfEngineAtStartup,
   initializeCapabilityPools,
+  verifyOpenAiResidency: (env) => verifyOpenAiResidency(env),
   platform: process.platform,
 };
 
@@ -116,6 +119,13 @@ export async function runWorkerPreflight(env: NodeJS.ProcessEnv = process.env, d
   }
   // The same pool resolution and region checks worker startup runs (lib/capability-pools.ts): a deploy whose workers
   // would refuse to start fails here first.
+  // OpenAI data residency: the key's project geography, probed once as worker startup does. Only a malformed attestation
+  // or an empty key fails; an unverified key leaves GPT-6 Luna on OpenRouter, as the worker would.
+  await step("openai residency", async () => {
+    if (!env.OPENAI_DATA_RESIDENCY?.trim()) return "unset";
+    const verified = await d.verifyOpenAiResidency(env);
+    return verified ? `verified region=${verified.region}` : "not verified (GPT-6 Luna stays on OpenRouter)";
+  });
   await step("capability pools", () => {
     const pools = d.initializeCapabilityPools(env, () => undefined);
     return `text=${pools.text.length} ocr=${pools.ocr.length} vision=${pools.vision.length}`;

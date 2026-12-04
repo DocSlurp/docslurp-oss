@@ -364,9 +364,13 @@ export function resolveCapabilityPools(args: {
   env?: Record<string, string | undefined>;
 } = {}): CapabilityPools {
   const services = args.services ?? [];
-  // An invalid OPENAI_DATA_RESIDENCY (or one its OPENAI_BASE_URL does not match) throws here: the caller refuses to start.
-  const llm = args.llm ?? builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, openAiResidency(args.env ?? (typeof process !== "undefined" ? process.env : {})));
   const env = args.env ?? (typeof process !== "undefined" ? process.env : {});
+  // An invalid OPENAI_DATA_RESIDENCY (or one its OPENAI_BASE_URL does not match) throws here: the caller refuses to start.
+  // The direct Luna member is built only for the worker's active residency (set after its key's project geography was
+  // verified at startup), and only when the environment attests that same endpoint.
+  const attested = openAiResidency(env);
+  const active = activeOpenAiResidency();
+  const llm = args.llm ?? builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, attested && active && active.baseUrl === attested.baseUrl ? active : null);
   const all: CapabilityPoolMember[] = [...services, ...llm];
   const ids = new Set<string>();
   for (const member of all) {

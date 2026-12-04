@@ -16,6 +16,7 @@ import { pageImageReaderProvider, poolServiceMembers, sandboxedOcrProvider, sand
 import { setTextPoolTelemetry } from "../extractors/text-pool.js";
 import { VISION_MODEL_PROFILES, visionModelProfile } from "../tools/vision-model-profiles.js";
 import { decisionModelRegionProblem } from "../routing/decision-client.js";
+import { verifiedOpenAiResidency } from "./openai-residency-probe.js";
 
 type Env = NodeJS.ProcessEnv;
 
@@ -43,17 +44,24 @@ function localMembers(env: Env): ServicePoolMember[] {
  * - DOCSLURP_OCR_ESCALATION_MODEL or DOCSLURP_VISION_FALLBACK_MODEL names a model that is no pool member.
  */
 export function initializeCapabilityPools(env: Env = process.env, log: (line: string) => void = console.log): CapabilityPools {
-  // OpenAI data residency first (throws on an attestation its OPENAI_BASE_URL does not match): it decides whether GPT-6
-  // Luna reads on OpenAI's regional API, and whether that catalog route is admitted at all.
-  let residency: ReturnType<typeof openAiResidency>;
+  // OpenAI data residency first (throws on an attestation its OPENAI_BASE_URL does not match, or with no key): it decides
+  // whether GPT-6 Luna reads on OpenAI's regional API, and whether that catalog route is admitted at all. The direct
+  // route is used only when this process verified the key's project geography at startup (verifyOpenAiResidency, awaited
+  // by the worker host and preflight before this); otherwise Luna stays on OpenRouter.
+  let attested: ReturnType<typeof openAiResidency>;
   try {
-    residency = openAiResidency(env);
+    attested = openAiResidency(env);
   } catch (error) {
     throw new Error(`capability pools: ${error instanceof Error ? error.message : String(error)}; refusing to start`);
   }
   // The direct route is useless without a key, and a missing one would only surface as failed page reads.
-  if (residency && !env.OPENAI_API_KEY?.trim()) {
+  if (attested && !env.OPENAI_API_KEY?.trim()) {
     throw new Error("capability pools: OPENAI_DATA_RESIDENCY is set but OPENAI_API_KEY is empty; refusing to start");
+  }
+  const verified = verifiedOpenAiResidency();
+  const residency = attested && verified && verified.baseUrl === attested.baseUrl ? attested : null;
+  if (attested && !residency) {
+    console.error("[openai-residency] OPENAI_DATA_RESIDENCY is set but the key's project geography was not verified at startup; GPT-6 Luna stays on OpenRouter");
   }
   setActiveOpenAiResidency(residency);
   const services = [...localMembers(env), ...poolServiceMembers()];
