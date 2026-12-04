@@ -16,6 +16,7 @@ export function assertSandboxPolicy(args: {
   providerId: string;
   isolation: SandboxIsolation;
   env: NodeJS.ProcessEnv;
+  requireVm?: boolean;
 }): { warnings: string[] } {
   const { providerId, isolation, env } = args;
   // Development and test only (lib/unsafe-overrides.ts); worker startup refuses it anywhere else.
@@ -40,7 +41,7 @@ export function assertSandboxPolicy(args: {
     );
   }
 
-  if (!vmOnlyParsing(env)) return { warnings };
+  if (!args.requireVm && !vmOnlyParsing(env)) return { warnings };
 
   // Provider identity matters: `remote` alone does not attest a VM boundary. Keep this
   // allowlist closed until a new provider has independent security review.

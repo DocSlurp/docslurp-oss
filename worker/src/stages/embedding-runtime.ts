@@ -11,8 +11,8 @@ import path from "node:path";
 import type { CanonicalDocument } from "@docslurp/shared";
 import { localEmbeddingPooling, type EmbeddingPooling, assertProviderAllowed, authorizePrivateModelCall, textModelCallDescriptor, canonicalDocumentSchema, DEEPINFRA_EMBEDDING_BASE_URL, validateDeepInfraEmbedding, fitEmbeddingDimensions, openRouterEmbeddingRoute, validateHostedEmbeddingVector, OPENROUTER_BASE_URL, PRIVATE_MODEL_PROVIDER, isProviderCallAllowed, resolveAllowedPipelineTextModel, createOpenRouterRoutingFetch, createOpenRouterChargeTotal, type PrivacyMode, type TextGenerationConfig } from "@docslurp/shared";
 import { embedMany } from "ai";
-import { blankPages, embedPerplexity, imageAnchorsToAltText, pageImageReferencePages } from "@docslurp/shared";
-import { noteWorkProgress, withRequestTimeout } from "../lib/work-progress.js";
+import { blankPages, embedPerplexity, imageAnchorsToAltText, NATIVE_EMBEDDING_REQUEST_TIMEOUT_MS, NativeEmbeddingError, nativeEmbeddingBreakerOpen, nativePerplexityTransportFor, pageImageReferencePages, withNativeEmbeddingFailover } from "@docslurp/shared";
+import { noteWorkProgress, resolveAiRequestTimeoutMs, withRequestTimeout } from "../lib/work-progress.js";
 import { runWithProviderRateLimit } from "../lib/provider-rate-limit.js";
 import { createSerialQueue, runBounded, type ConcurrencyLimiter } from "../lib/bounded-concurrency.js";
 import { isQuotaExhaustedBody, isRefusedRedirectError, logProviderErrorDetail, providerErrorCodeForStatus, ProviderRetryableError, providerErrorSummary, providerLimiter, providerNetworkErrorCode, toProviderRequestError, toProviderRetryableError } from "../lib/provider-retry.js";
@@ -451,6 +451,13 @@ export { estimateTokens };
 export interface RemoteEmbeddingUsage {
   inputTokens: number;
   chunks: number;
+  /**
+   * The provider and model that served the batch when it differs from the profile's route: an OpenRouter-routed
+   * Perplexity embedding served by the native endpoint (same vectors, same index). Absent: the profile's own route.
+   */
+  served?: { provider: string; model: string };
+  /** The batch is OpenRouter's answer after the native endpoint failed. */
+  nativeFailover?: boolean;
   costCents?: number;
   costMetadata?: Record<string, unknown>;
 }
@@ -755,6 +762,9 @@ export function classifyEmbeddingError(error: unknown, provider: string): Provid
   return new ProviderRetryableError(`embedding request failed: ${providerErrorSummary(code, status)}`, provider, status, null, 1, code);
 }
 
+/** Errors thrown by a caller's usage-settlement callback (database failures, a reached cost cap): never provider failures. */
+const usageSinkErrors = new WeakSet<object>();
+
 function embeddingMaxRetries(): number {
   const parsed = Number.parseInt(process.env.AI_PROVIDER_MAX_RETRIES ?? "", 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 4;
@@ -811,6 +821,12 @@ async function embedRemoteChunks(args: {
         ? createOpenAI({ apiKey: requiredKey(platformModelKey("openrouter", OPENROUTER_BASE_URL, args.config), "OPENROUTER_API_KEY"), baseURL: OPENROUTER_BASE_URL, fetch: instrumentFetch("openrouter", "embedding", openRouterCharge.fetch) }).embedding(args.profile.model) as any
         : sharedModel;
     const batchStartedAt = Date.now();
+    // Native-first transport for an OpenRouter-routed Perplexity embedding; `servedProvider` follows a failover.
+    const nativeTransport = !privateCall && args.profile.provider === "openrouter"
+      ? nativePerplexityTransportFor({ provider: args.profile.provider, model: args.profile.model, normalize: args.profile.normalize },
+          { PERPLEXITY_API_KEY: args.config.perplexityApiKey, DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY: process.env.DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY })
+      : null;
+    let servedProvider: string = args.profile.provider;
     const result = await withObservation(
       {
         name: "worker.embedding.batch",
@@ -821,40 +837,76 @@ async function embedRemoteChunks(args: {
         result: aiResultDetails,
       },
       () =>
-        // Reserve fleet-wide TPM first, then a process concurrency slot. Retries
-        // live here (not in the AI SDK) so every 429 feeds the fleet's AIMD
-        // factor and Retry-After pause; exhausted retries fail retryably.
+        // Each transport reserves fleet-wide TPM under its own provider, then takes a process concurrency slot under that
+        // provider, so a throttle or token settlement always lands on the host that answered. Retries live here (not in the
+        // AI SDK) so every 429 feeds the fleet's AIMD factor and Retry-After pause; exhausted retries fail retryably.
         // A non-retryable HTTP failure leaves as a coded ProviderRequestError: the SDK's message quotes the
         // response body, which goes to the worker log only (it would otherwise be stored on the run and stage).
-        runWithProviderRateLimit({
-          provider: args.profile.provider,
-          model: args.profile.model,
-          tokens: estimateEmbeddingTokens(batch),
-          label: "embedding request",
-          signal: args.signal,
-          maxRetries: embeddingMaxRetries(),
-          classify: (error) => classifyEmbeddingError(error, args.profile.provider),
-          actualTokens: (result) => result.usage.tokens,
-        }, () =>
-          providerLimiter.run(`embeddings:${args.profile.provider}`, () =>
-            isNativePerplexity ? embedPerplexity({
-              fetch: instrumentFetch("perplexity", "embedding"),
-              model: args.profile.model,
-              dimensions: args.profile.dimensions,
-              apiKey: args.config.perplexityApiKey ?? "",
-              values: batch,
-              normalize: args.profile.normalize,
-              signal: withRequestTimeout(args.signal),
-              onUsage: tokens => serialUsage(async () => args.onRemoteUsage?.({ inputTokens: tokens, chunks: batch.length })),
-            }) : embedMany({
-              model,
-              values: batch,
-              maxParallelCalls: 2,
-              maxRetries: 0,
-              // Bounded per request (WORKER_AI_REQUEST_TIMEOUT_MS).
-              abortSignal: withRequestTimeout(args.signal),
-              providerOptions,
-            }), args.signal)).catch((error: unknown) => { throw toProviderRequestError(error, args.profile.provider, "embedding request"); }),
+        (() => {
+          const estimated = estimateEmbeddingTokens(batch);
+          const limited = <T extends { usage: { tokens?: number } }>(provider: string, model: string, maxRetries: number, call: () => Promise<T>, onClassify?: (error: unknown) => void): Promise<T> =>
+            runWithProviderRateLimit({
+              provider, model, tokens: estimated, label: "embedding request", signal: args.signal, maxRetries,
+              classify: (error) => {
+                onClassify?.(error);
+                // The caller's own settlement failure is never a provider failure: no retry, so no second paid call.
+                return typeof error === "object" && error !== null && usageSinkErrors.has(error) ? null : classifyEmbeddingError(error, provider);
+              },
+              actualTokens: (result) => result.usage.tokens,
+            }, () => providerLimiter.run(`embeddings:${provider}`, call, args.signal));
+          // The usage callback marks its own failures so the retry classifier can tell them from transport failures.
+          const settle = (usage: RemoteEmbeddingUsage) => serialUsage(async () => args.onRemoteUsage?.(usage)).catch((error: unknown) => {
+            if (error && typeof error === "object") usageSinkErrors.add(error);
+            throw error;
+          });
+          const nativeCall = (transport: { model: string; apiKey: string }, timeoutMs: number) => embedPerplexity({
+            fetch: instrumentFetch("perplexity", "embedding"),
+            model: transport.model,
+            dimensions: args.profile.dimensions,
+            apiKey: transport.apiKey,
+            values: batch,
+            normalize: args.profile.normalize,
+            signal: args.signal,
+            timeoutMs,
+            onUsage: tokens => settle({ inputTokens: tokens, chunks: batch.length,
+              ...(isNativePerplexity ? {} : { served: { provider: "perplexity", model: transport.model } }) }),
+          });
+          const openRouterCall = () => embedMany({
+            model,
+            values: batch,
+            maxParallelCalls: 2,
+            maxRetries: 0,
+            // Bounded per request (WORKER_AI_REQUEST_TIMEOUT_MS).
+            abortSignal: withRequestTimeout(args.signal),
+            providerOptions,
+          });
+          if (nativeTransport) {
+            // OpenRouter-routed Perplexity embeddings go to the native endpoint first (same vectors, no reindex) and
+            // fail over to OpenRouter when the native transport fails. Native gets one attempt under its own limiter
+            // bucket and a deadline shorter than a request timeout; the OpenRouter attempt retries under its own.
+            servedProvider = "perplexity";
+            return withNativeEmbeddingFailover({
+              model: args.profile.model, signal: args.signal,
+              native: async () => {
+                let failure: NativeEmbeddingError | undefined;
+                try {
+                  return await limited("perplexity", nativeTransport.model, 0, () => {
+                    // Checked again once the slot is held: the breaker may have opened while this batch waited.
+                    if (nativeEmbeddingBreakerOpen()) throw new NativeEmbeddingError("breaker-open", "Native Perplexity embedding transport is paused");
+                    return nativeCall(nativeTransport, Math.min(resolveAiRequestTimeoutMs(), NATIVE_EMBEDDING_REQUEST_TIMEOUT_MS));
+                  }, (error) => { if (error instanceof NativeEmbeddingError) failure = error; });
+                } catch (error) {
+                  // The limiter wrapper replaces a retryable failure: the failover decision needs the typed original.
+                  throw failure ?? error;
+                }
+              },
+              fallback: () => { servedProvider = "openrouter"; return limited(args.profile.provider, args.profile.model, embeddingMaxRetries(), openRouterCall); },
+            }).then(({ value }) => value);
+          }
+          return isNativePerplexity
+            ? limited("perplexity", args.profile.model, embeddingMaxRetries(), () => nativeCall({ model: args.profile.model, apiKey: args.config.perplexityApiKey ?? "" }, resolveAiRequestTimeoutMs()))
+            : limited(args.profile.provider, args.profile.model, embeddingMaxRetries(), openRouterCall);
+        })().catch((error: unknown) => { throw toProviderRequestError(error, servedProvider, "embedding request"); }),
     );
     noteWorkProgress("embeddings");
     const privateCost = privateCall
@@ -863,12 +915,16 @@ async function embedRemoteChunks(args: {
     if (privateCost) privateCostCents += privateCost.costCents;
     if (args.profile.provider === "deepinfra" && (!Number.isSafeInteger(result.usage.tokens) || result.usage.tokens! < 0)) throw new Error("DeepInfra embeddings require actual provider token usage");
     // Persist actual paid usage before retaining vectors or starting another request.
-    if (!isNativePerplexity && typeof result.usage.tokens === "number") {
+    // A native-served batch was recorded by its onUsage callback, before its vectors were validated.
+    if (!isNativePerplexity && servedProvider !== "perplexity" && typeof result.usage.tokens === "number") {
       const tokens = result.usage.tokens;
       // The provider's reported charge (OpenRouter) or the operator price (private); otherwise the caller estimates.
       const reported = openRouterCharge?.charge() ?? {};
       const cost = privateCost ?? (reported.costCents !== undefined ? { costCents: reported.costCents, metadata: reported.metadata ?? {} } : null);
+      // The OpenRouter batch that answered after the native endpoint failed says so on its usage row.
+      const failedOver = nativeTransport !== null;
       await serialUsage(async () => args.onRemoteUsage?.({ inputTokens: tokens, chunks: batch.length,
+        ...(failedOver ? { nativeFailover: true } : {}),
         ...(cost ? { costCents: cost.costCents, costMetadata: cost.metadata } : {}) }));
     }
     if (args.profile.provider === "openrouter") {

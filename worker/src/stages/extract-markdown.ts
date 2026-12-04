@@ -120,6 +120,7 @@ import { allowHostedCall } from "../lib/privacy-guard.js";
 import { resolveRunRoutingV2 } from "../lib/vision-routing-v2.js";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
+import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { ocrDocument } from "../ocr/read-document.js";
@@ -1578,15 +1579,32 @@ export class ExtractMarkdownStage implements Stage {
     const failed: number[] = [];
     let consecutiveFailedBatches = 0;
     for (let start = 0; start < empty.length; start += OCR_PDF_BATCH_PAGES) {
-      const batch = empty.slice(start, start + OCR_PDF_BATCH_PAGES);
+      const selected = empty.slice(start, start + OCR_PDF_BATCH_PAGES);
       // Recorded as each batch is sent: a page sent to the OCR engine counts against the ladder's cap, text or not.
-      if (args.ladderBudget !== undefined) recordExtractEscalatedPages(state.artifactLedger, document.id, state.run.id, batch, args.contentHash);
+      if (args.ladderBudget !== undefined) recordExtractEscalatedPages(state.artifactLedger, document.id, state.run.id, selected, args.contentHash);
       // Each batch's OCR pages are authorized before its VM starts, as an image's read is: the cost cap, then the balance
       // for this batch plus what earlier batches read (still buffered). A refusal pauses the run here (RunPolicyError, outside
       // the refusal handling below); pages already read stay ledgered and are charged once.
-      await authorizeOcrRead(state, document.id, batch.length, "pdf-batch");
+      await authorizeOcrRead(state, document.id, selected.length, "pdf-batch");
       let result: Awaited<ReturnType<typeof ocrDocument>>;
       const batchStarted = Date.now();
+      const reader = mode === "vm"
+        ? await readAutoPdfScanBatch({ state, document, pages: selected, rasters: this.rasters, storage: this.storage, runner: this.runner, signal })
+        : { pages: [], inkPages: new Set<number>() };
+      const keep = (page: (typeof result.pages)[number]) => {
+        if (!selected.includes(page.pageNumber) || !hasWords(page.text)) return;
+        pages[page.pageNumber - 1] = page.text;
+        read.push(page.pageNumber);
+        reads.set(page.pageNumber, { reader: page.reader, confidence: page.confidence ?? null,
+          durationMs: Math.round((Date.now() - batchStarted) / selected.length),
+          ...(page.escalationHeld ? { escalationHeld: page.escalationHeld } : {}) });
+      };
+      reader.pages.forEach(keep);
+      const batch = selected.filter((page) => !reads.has(page));
+      if (!batch.length) {
+        consecutiveFailedBatches = 0;
+        continue;
+      }
       try {
         result = await ocrDocument({ checkpointStorage: this.storage,
           runner: this.runner, state, documentId: document.id, source: args.sourcePath, kind: "pdf", pages: batch,
@@ -1626,15 +1644,9 @@ export class ExtractMarkdownStage implements Stage {
         failed.push(...result.unreadPages);
         console.error(`[ocr] scanned-pages-unreached document=${document.id} pages=${result.unreadPages.join(",")}`);
       }
-      for (const page of result.pages) {
-        if (page.pageNumber >= 1 && page.pageNumber <= pageCount && hasWords(page.text)) {
-          pages[page.pageNumber - 1] = page.text;
-          read.push(page.pageNumber);
-          reads.set(page.pageNumber, { reader: page.reader, confidence: page.confidence ?? null,
-            durationMs: Math.round((Date.now() - batchStarted) / Math.max(1, batch.length)),
-            ...(page.escalationHeld ? { escalationHeld: page.escalationHeld } : {}) });
-        }
-      }
+      result.pages.forEach(keep);
+      // A confirmed nonblank scan with no usable output from any reader is a failed read.
+      for (const page of reader.inkPages) if (!reads.has(page) && !result.unreadPages.includes(page)) failed.push(page);
     }
     if (failed.length > 0) {
       // Vision must not read these pages in OCR's place (vision-extract excludes them).

@@ -20,6 +20,8 @@ export interface ProjectRun {
   allowChinaProviders?: boolean;
   userId: string;
   projectId?: string;
+  /** Lifetime of the project's run artifacts. Null means runs are kept. */
+  runRetentionDays?: number | null;
   kind: string;
   status: string;
   stage: string;

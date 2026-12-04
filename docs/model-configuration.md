@@ -678,6 +678,7 @@ endpoint may not use one of their names as its `auth.tokenEnv`:
 | `OPENROUTER_API_KEY` | Text, chat, vision, embeddings, voice input, moderation, decision models, live prices |
 | `OPENAI_API_KEY` | OpenAI embeddings and vision |
 | `ANTHROPIC_API_KEY` | Anthropic text stages |
+| `PERPLEXITY_API_KEY` (legacy `PERPLEXITYAI_API_KEY`), `DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY` | Native Perplexity transport for the default embedding route; `off` keeps OpenRouter only |
 | `DEEPINFRA_API_KEY`, `DEEPINFRA_TOKEN` | Hosted reranker, embeddings, media transcription and vision, GPU capacity provider, balance alerts |
 | `GOOGLE_GENERATIVE_AI_API_KEY`, `GEMINI_API_KEY` | Page-image query embeddings, balance alerts |
 | `JINA_API_KEY` | Jina web reader |
@@ -801,14 +802,29 @@ for model details. These prices are not ingestion-throughput guarantees.
 To use Perplexity directly, set `PERPLEXITY_API_KEY` in both the server and worker
 (the legacy `PERPLEXITYAI_API_KEY` is accepted) and explicitly select
 `llm://perplexity/pplx-embed-v1-0.6b` or `llm://perplexity/pplx-embed-v1-4b`
-with embedding target `hosted`. The default remains the OpenRouter route above.
+with embedding target `hosted`. The default stored route remains the OpenRouter route above.
+
+**Native transport for the default route.** When `PERPLEXITY_API_KEY` is set on a
+server or worker, embeddings stored as `llm://openrouter/perplexity/pplx-embed-v1-0.6b`
+(or `-4b`) are sent to the native endpoint first, and OpenRouter answers when the native
+call fails. OpenRouter relays the native signed INT8 values divided by 128. Normalizing
+either response yields the same unit vector, so existing indexes and stored routes stay valid.
+Usage rows for native responses carry `provider: perplexity` and `metadata.transport: native`.
+On a native transport failure the adapter retries the batch through OpenRouter and logs
+`[embedding-failover] from=perplexity to=openrouter model=<id> code=<code>`, with
+`status=<n>` and `request_id=<id>` when available. The log contains only diagnostic fields.
+The fallback usage row carries `metadata.transport: openrouter-failover`. After three native failures
+in a row the native transport pauses for 60 seconds. Without the native key, or with
+`DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY=off`, the route works as stored. Unnormalized embeddings stay on
+OpenRouter, whose unnormalized floats are on a different scale.
 
 Document and query calls use the fixed `https://api.perplexity.ai/v1/embeddings`
 endpoint. The adapter decodes signed INT8 responses into normalized vectors,
 requires actual token usage, and records usage before validating paid responses.
 Native widths are 1024 and 2560 respectively; dimension overrides are rejected.
-Changing the project route requires reindexing, including when switching between
-native Perplexity and OpenRouter. Privacy mode still rejects remote requests.
+Changing the stored project route requires reindexing, including when switching between
+native Perplexity and OpenRouter by selecting the other `llm://` URI (the native transport above
+changes the host, not the stored route, and needs no reindex). Privacy mode still rejects remote requests.
 
 Requests are packed to at most 128 inputs and a conservative 120,000-token upper
 bound without truncating inputs. Existing spend checks, provider admission limits,

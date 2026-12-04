@@ -103,8 +103,9 @@ describe("worker budget alerts use the same rule", () => {
     await sql`update projects set monthly_budget_cents = 16 where id = 'ws-a'`;
     await sql`update projects set monthly_budget_cents = 5 where id = 'ws-b'`;
     await sql`update organizations set monthly_budget_cents = 25 where id = 'org-1'`;
-    // Old worker rule: only metadata.orgId = 'org-2' (1 credit) counted here.
-    await sql`update organizations set monthly_budget_cents = 3 where id = 'org-2'`;
+    // Org budgets count only spend stamped to the org: org-2's own 1 credit (metadata.orgId, stamped by the tenant-column
+    // backfill), never its third of the 'aggregate' event split across both orgs' projects, whose org is ambiguous.
+    await sql`update organizations set monthly_budget_cents = 1 where id = 'org-2'`;
 
     await new Maintenance(store.stageSql).processBudgetAlerts();
 
@@ -121,6 +122,17 @@ describe("worker budget alerts use the same rule", () => {
       { id: "org-1", level: 80, paused: false },
       { id: "org-2", level: 100, paused: true },
     ]);
+  });
+
+  it("does not count another organization's share of a cross-org split event against a budget", async () => {
+    await sql`update organizations set monthly_budget_cents = 2, budget_alert_level = 0, budget_paused = false where id = 'org-2'`;
+    await new Maintenance(store.stageSql).processBudgetAlerts();
+    const [org] = await sql<{ level: number; paused: boolean }[]>`
+      select budget_alert_level as level, budget_paused as paused from organizations where id = 'org-2'`;
+    // 1 stamped credit of 2 is 50%; counting the split third (2 credits) would have paused it.
+    expect(org).toEqual({ level: 0, paused: false });
+    await sql`update organizations set monthly_budget_cents = 1 where id = 'org-2'`;
+    await new Maintenance(store.stageSql).processBudgetAlerts();
   });
 
   it("re-pauses an over-budget scope whose budget_paused was cleared without a level change", async () => {

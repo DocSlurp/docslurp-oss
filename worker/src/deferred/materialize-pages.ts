@@ -684,16 +684,19 @@ export async function materializePageRange(
           chunks: batch.map((c) => c.text),
           profile,
           pipeline,
-          onRemoteUsage: async ({ inputTokens, chunks: n, costCents, costMetadata }) => {
+          onRemoteUsage: async ({ inputTokens, chunks: n, served, nativeFailover, costCents, costMetadata }) => {
             recordedRemote = true;
+            // The host that answered: the native endpoint for an OpenRouter-routed Perplexity embedding, else the profile's own.
+            const provider = served?.provider ?? profile.provider;
+            const model = served?.model ?? profile.model;
             const priced = buildPricedAiUsageLedgerEvent({
-              provider: profile.provider, model: profile.model, metric: "embedding-tokens", inputTokens,
+              provider, model, metric: "embedding-tokens", inputTokens,
               ...(costCents !== undefined ? { costCents, metadata: costMetadata } : {}),
             }, { fallback: { costPer1kInputTokens: deps.config.costPer1kInputTokens, costPer1kOutputTokens: 0 } });
             deps.usage.record({
-              provider: profile.provider, model: profile.model, metric: "embedding-tokens",
+              provider, model, metric: "embedding-tokens",
               amount: inputTokens, unit: "token", inputTokens, costCents: priced.costCents,
-              metadata: { ...priced.metadata, documentId, runtime: "remote", dimensions: profile.dimensions, chunks: n,
+              metadata: { ...priced.metadata, ...(served ? { transport: "native" } : nativeFailover ? { transport: "openrouter-failover" } : {}), documentId, runtime: "remote", dimensions: profile.dimensions, chunks: n,
                 tokenSource: "api", materializedBy: input.reason, sessionId: input.sessionId,
                 modelConfig: embeddingRequestConfig({ ...profile, batchSize: EMBED_BATCH_CHUNKS }), modelClass: { embeddingProfile: profile.profile } },
             });

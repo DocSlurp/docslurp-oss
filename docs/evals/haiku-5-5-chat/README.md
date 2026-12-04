@@ -5,7 +5,7 @@ Two questions:
 - Is Claude Haiku 5.5 (`anthropic/claude-haiku-5.5`) a usable peer of GPT-6 Luna for chat answers?
 - Where does DocSlurp pay for prompts the provider could have served from its prompt cache?
 
-Harness: `scripts/model-calibration` (core #343), with the arms below added. Raw runs stay outside the repository.
+The arms below use the same retrieval evidence and prompts for each model.
 Measurements are small (tens of cases); read every quality number as "no worse than" unless a row says otherwise.
 
 ## Prices (OpenRouter models API, 2026-11-13, USD per 1M tokens)
@@ -222,15 +222,11 @@ So chart reads keep the original shape for every model. The Haiku chart savings 
   at 1.25x.
 - Provider receipts still win.
 
-## Reproduce
+## Prompt variants
 
-The chat commands need the calibration harness from core #343, which is not merged yet.
-
-```sh
-# Paid. In a checkout of core #343 with this record's arms in run.mts and systemSuffix support in shim.mts:
-tsx scripts/model-calibration/run.mts --run h1 --features chat.answer --arms incumbent,luna-none,haiku-off --split all --budget-usd 0.15
-CALIBRATION_JUDGE=openai/gpt-6.1-sol node scripts/model-calibration/judge.mjs --run h1 --candidate <arm@branch> --baseline <arm@main> --swap-check 6
-```
+The `haiku-off-brief` arm appends the result of `chatModelPromptAddendum`
+(`packages/shared/src/chat-model-prompts.ts`) to the system prompt.
+Compare each variant on the same questions and retrieved evidence using the scoring method above.
 
 ## Integrity
 

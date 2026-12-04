@@ -1613,7 +1613,7 @@ Finance/                      one folder per document (a document export is just
     structured.json           schema fields, when the project has a schema
     metadata.json             filename, type, status, page count, version, tags
     original/Q3 plan.pdf      "all" only: the uploaded file
-    images/page-0001.png      "all": rendered page images; Markdown-only: pages Fast kept as images
+    images/page-0001.webp     "all": rendered page images (including older .png files); Markdown-only: pages Fast kept as images
     outputs/html.html         "all" only: readable pipeline outputs (HTML, canonical document, …)
   README.md                   the layout, a document table, and any file that could not be included
 ```

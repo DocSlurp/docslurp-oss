@@ -475,18 +475,21 @@ export class EmbedStage implements Stage {
                 batchConcurrency,
                 batchLimiter: stoppingLimiter,
                 beforeBatch,
-                onRemoteUsage: async ({ inputTokens, chunks, costCents: privateCostCents, costMetadata }) => {
+                onRemoteUsage: async ({ inputTokens, chunks, served, nativeFailover, costCents: privateCostCents, costMetadata }) => {
+                  // The host that answered: the native endpoint for an OpenRouter-routed Perplexity embedding, else the profile's own.
+                  const provider = served?.provider ?? tunedProfile.provider;
+                  const model = served?.model ?? tunedProfile.model;
                   // The provider-reported charge (OpenRouter) or the operator price (private routes); otherwise priced from tokens.
                   const priced = buildPricedAiUsageLedgerEvent({
-                    provider: tunedProfile.provider, model: tunedProfile.model,
+                    provider, model,
                     metric: "embedding-tokens", inputTokens,
                     ...(privateCostCents !== undefined ? { costCents: privateCostCents, metadata: costMetadata } : {}),
                   }, { fallback: { costPer1kInputTokens: this.config.costPer1kInputTokens, costPer1kOutputTokens: 0 } });
                   state.usageLedger.record({
-                    provider: tunedProfile.provider, model: tunedProfile.model,
+                    provider, model,
                     metric: "embedding-tokens", amount: inputTokens, unit: "token", logOutputTokens: false,
                     inputTokens, costCents: priced.costCents,
-                    metadata: { ...priced.metadata, documentId: document.id, runtime: "remote",
+                    metadata: { ...priced.metadata, ...(served ? { transport: "native" } : nativeFailover ? { transport: "openrouter-failover" } : {}), documentId: document.id, runtime: "remote",
                       dimensions: tunedProfile.dimensions, chunks, tokenSource: "api", windowIndex, ...embeddingCallRecord },
                   });
                   // Throws a refused spend check from an earlier background write.

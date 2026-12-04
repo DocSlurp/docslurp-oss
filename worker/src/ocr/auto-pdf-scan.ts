@@ -1,0 +1,127 @@
+import { ocrPageHasWords } from "@docslurp/shared";
+
+import { SpendCheckUnavailableError } from "../db/spend-check.js";
+import { pageImageReaderProvider } from "../extractors/plugins.js";
+import { inkCheckVerdict } from "../lib/page-image-evidence.js";
+import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
+import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
+import type { Document } from "../models.js";
+import type { PdfRasterCache } from "../pipeline/pdf-asset-cache.js";
+import type { WorkflowState } from "../pipeline/pipeline.js";
+import { recordPageEscalation } from "../pipeline/run-milestones.js";
+import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
+import type { CommandRunner } from "../tools/runner.js";
+import { cleanupTempFile, type ArtifactStore } from "../tools/storage.js";
+import { recordOcrEscalationPages } from "./escalation-stats.js";
+import { ocrEscalationEnabled, replayHostedOcrRead } from "./hosted-reader.js";
+import type { OcrDocumentPage } from "./read-document.js";
+import {
+  autoScanReaderAllows, checkedPng, ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents,
+  OCR_PAGE_READER_METRIC, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
+  type PageImageInput,
+} from "./page-reader.js";
+import { pageReaderWarmGate, pageReaderWarmPolicy, releasePageReaderWarmReservation } from "./page-reader-warm.js";
+
+/** Read a bounded batch of PDF pages the native extraction found wordless. The caller OCRs what remains. */
+export async function readAutoPdfScanBatch(args: {
+  state: WorkflowState;
+  document: Document;
+  pages: number[];
+  rasters: Pick<PdfRasterCache, "renderSelectedPages" | "requestedEngine">;
+  storage: Pick<ArtifactStore, "downloadToTempFile">;
+  runner: CommandRunner;
+  signal?: AbortSignal;
+}): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number> }> {
+  const { state, document, pages, rasters, storage, runner, signal } = args;
+  const result = { pages: [] as OcrDocumentPage[], inkPages: new Set<number>() };
+  const { pipeline, orgId, id: runId } = state.run;
+  if (!autoScanReaderAllows(pipeline) || !orgId || !runId || !vmOnlyParsing() || rasters.requestedEngine !== "pdftoppm") {
+    return result;
+  }
+  const provider = pageImageReaderProvider();
+  if (!provider || !visionPageReaderRegionAllowed(provider)) return result;
+
+  const logTag = "[ocr] auto-pdf-scan";
+  const maxPages = ocrPageReaderMaxPages();
+  const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents();
+  const readerPages = pages.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
+  const warm = pageReaderWarmPolicy(provider);
+  const readerReady = readerPages.length > 0 && await pageReaderOrgHasHeadroom(state, orgId, orgDailyMaxCostCents)
+    && (!warm || await pageReaderWarmGate(provider, { state, logTag, minPages: warm.minPages, orgDailyMaxCostCents }, readerPages.length) === "ready");
+  // Reader-first Auto runs are capped at OCR. They can recover previously completed work on retry.
+  const durable = ocrEscalationEnabled() ? state.store?.ocrEscalation : undefined;
+  if (!readerReady && !durable) return result;
+
+  const downloaded = new Map<number, PageImageInput>();
+  try {
+    const rasterArgs = { document, runId, signal,
+      ...(provider.maxLongEdgePx !== undefined ? { maxLongEdgePx: provider.maxLongEdgePx } : {}),
+    };
+    const artifacts = readerReady ? await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: readerPages }) : [];
+    const replayOnlyPages = durable ? pages.slice(readerReady ? readerPages.length : 0) : [];
+    if (replayOnlyPages.length) {
+      artifacts.push(...await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: replayOnlyPages, cachedOnly: true }));
+    }
+    const wanted = new Set(readerReady ? readerPages : []);
+    const maxBytes = provider.maxImageBytes;
+    for (const raster of artifacts) {
+      if (!pages.includes(raster.pageNumber) || downloaded.has(raster.pageNumber) || raster.customerOriginal || raster.mimeType !== "image/png") continue;
+      if (durable && raster.cacheHit) {
+        const prior = await replayHostedOcrRead(state, durable, { documentId: document.id, pageNumber: raster.pageNumber });
+        if (prior && ocrPageHasWords(prior.text)) {
+          result.inkPages.add(raster.pageNumber);
+          result.pages.push({ pageNumber: raster.pageNumber, text: prior.text, reader: `escalated:${prior.model}` });
+          continue;
+        }
+      }
+      if (!wanted.has(raster.pageNumber)) continue;
+      const ink = inkCheckVerdict(raster);
+      if (ink === "blank") continue;
+      if (raster.sizeBytes > maxBytes) continue;
+      const imagePath = await storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-auto-scan-", document),
+        { maxBytes });
+      downloaded.set(raster.pageNumber, { pageNumber: raster.pageNumber, imagePath });
+      if (ink === "unknown") {
+        // Cache hits lack render geometry. Only inspect the fixed header of the VM's own PNG.
+        const png = await checkedPng(imagePath, maxBytes);
+        if (!png || png.width < 1 || png.height < 1 || Math.max(png.width, png.height) > 4001 ||
+            png.width * png.height > 16_000_000 ||
+            inkCheckVerdict({ ...raster, widthPx: png.width, heightPx: png.height }) !== "ink") {
+          await cleanupTempFile(imagePath);
+          downloaded.delete(raster.pageNumber);
+          continue;
+        }
+      }
+      result.inkPages.add(raster.pageNumber);
+    }
+    if (downloaded.size) {
+      const summary = await readPageImagesWithProvider([...downloaded.values()], provider, {
+        state, documentId: document.id, mode: "first", maxPages, orgDailyMaxCostCents, signal,
+      }, {
+        metric: OCR_PAGE_READER_METRIC, logTag, requireCostEstimate: true, requireReady: Boolean(warm), retryUnsentOnAnotherHost: true,
+        maxLongEdgePx: provider.maxLongEdgePx, acceptsText: ocrPageHasWords,
+        onRead: ({ pageNumber }, { text }) => result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` }),
+      });
+      if (warm && summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation({ orgId, runId });
+      recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
+    }
+    const escalated = result.pages.filter((page) => page.reader.startsWith("escalated:")).map((page) => page.pageNumber);
+    if (escalated.length) {
+      recordOcrEscalationPages(state.artifactLedger, document.id, { escalated, capped: [] });
+      recordPageEscalation("ocr-hosted", "replaced", escalated.length);
+    }
+  } catch (error) {
+    rethrowIfTeardown(error);
+    if (signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
+    console.warn(`${logTag} document=${document.id} batch interrupted; remaining scans go to VM OCR`);
+  } finally {
+    for (const { imagePath } of downloaded.values()) await cleanupTempFile(imagePath);
+  }
+  if (result.pages.length) {
+    const { texts } = await sanitizeVisionPageTables(result.pages.map((page) => page.text), runner, { documentId: document.id, signal });
+    result.pages.forEach((page, i) => { page.text = texts[i]!; });
+  }
+  return result;
+}

@@ -485,7 +485,7 @@ export function extractionPageRecords(args: {
       const scanFinal = !corrected;
       records.push({
         pageNumber, pass: "scan-ocr", method: route.method, engine: route.engine,
-        billedClass: route.method === "ocr" ? ocrClass(args.ocrPageClass) : "rich",
+        billedClass: route.engine === "ocr-escalation" ? "rich" : ocrClass(args.ocrPageClass),
         tags: ocrTags(scan), confidence: scan.confidence, durationMs: scan.durationMs, adopted: true,
         textBytes: scanFinal ? textBytes : null, modelUri: route.modelUri,
       });

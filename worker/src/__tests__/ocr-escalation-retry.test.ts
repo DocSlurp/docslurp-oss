@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { pageCredits } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { Store } from "../db/store.js";
@@ -201,6 +202,11 @@ describe("OCR escalation across activity retries", () => {
       select id, (metadata ->> 'providerCostCents')::float8 as provider_cost from usage_events where run_id = 'esc-run-race' and metric = 'ocr-escalation'`;
     expect(new Set(receipts.map((row) => row.id)).size).toBe(2);
     for (const row of receipts) expect(row.provider_cost).toBeGreaterThan(0);
+    const charges = await admin<{ id: string; cost_cents: string }[]>`
+      select id, cost_cents::text from usage_events where run_id = 'esc-run-race' and metric = 'ingest-page-rich'`;
+    expect(charges).toHaveLength(1);
+    expect(charges[0]!.id).toBe("rich:esc-run-race:doc-race:1");
+    expect(Number(charges[0]!.cost_cents)).toBeCloseTo(pageCredits("rich", 1));
     // The budget held: two admitted calls, and a third is refused before the provider.
     const [attempts] = await admin<{ attempts: number }[]>`
       select coalesce(sum(attempts), 0)::int as attempts from vision_run_attempts where run_id = 'esc-run-race' and document_id = 'doc-race' and purpose = 'ocr'`;

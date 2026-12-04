@@ -45,11 +45,23 @@ installs the same pinned Doppler, verified against the sha256 in `worker/doppler
 (it prints the `DOCSLURP_DOPPLER_BIN_DIR` line), `--system` for `/usr/lib/doppler`, `--docker` for wrappers that run the tools
 in an offline container, and `--check` to verify an install. On Linux the default is the pin's prebuilt release binaries
 (`binaries`: x86_64 and aarch64) and `--docker` uses the pin's published image (`image`, by digest), so neither compiles
-anything; macOS has no prebuilt yet (DocSlurp/doppler#83) and builds from the pinned source, as `--from-source` and
-`--utilities-only` do on any platform. The images still build from the pinned source tarball, not from the release binaries. A worker in local PDF mode under the bubblewrap parser sandbox
+anything. Since v0.1.3 omits a macOS binary (DocSlurp/doppler#83), the installer builds from pinned source on macOS.
+`--from-source` and `--utilities-only` build from source on any platform. The images still build from the pinned source tarball, not from the release binaries. A worker in local PDF mode under the bubblewrap parser sandbox
 needs the `--system` location, which is inside the sandbox's read-only `/usr`. PDF text for development, tests and evals
 comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`; see
 [CONTRIBUTING.md](../CONTRIBUTING.md#doppler-the-pdf-extractor).
+
+### PDF page images
+
+The worker stores newly rendered PDF page images for ingestion and reader previews as lossless WebP when using the
+required parser VM. Bounded `pdftoppm` pipes RGB pixels directly to `cwebp` in the same network-blocked VM. The worker
+checks the returned file size and lossless WebP header before uploading it as `image/webp`. If the WebP pipeline
+reports a capacity failure, the worker retries the page as PNG in the required parser VM within the original render
+deadline. A successful fallback writes a `.png` object with content type `image/png`.
+
+Runs with retention shorter than 135 days use WebP effort 1. Longer or indefinite retention uses effort 6. Set
+`DOCSLURP_PAGE_IMAGE_FORMAT=png` to write PNG page images again. Existing PNG objects remain readable. Development
+keeps writing PNG, as do internal processing rasters and the explicit high-resolution PNG download.
 
 ### OCR
 

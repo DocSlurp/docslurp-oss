@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ render: vi.fn(), persist: vi.fn(), clear: vi.fn(), receipts: [] as any[] }));
-vi.mock("../pipeline/pdf-asset-cache.js", () => ({ PdfRasterCache: class { renderSelectedPages = mocks.render; }, PdfSourceCache: class { clear = mocks.clear; } }));
+vi.mock("../pipeline/pdf-asset-cache.js", async importOriginal => ({ publishedPageWebpEffort: (await importOriginal<typeof import("../pipeline/pdf-asset-cache.js")>()).publishedPageWebpEffort, PdfRasterCache: class { renderSelectedPages = mocks.render; }, PdfSourceCache: class { clear = mocks.clear; } }));
 vi.mock("../db/usage-event-store.js", () => ({ persistScopedUsageEvents: mocks.persist }));
 import { renderDocumentPage } from "./render-page.js";
 const document = { id: "doc", runId: "run", userId: "owner", mimeType: "application/pdf", status: "completed", pageCount: 3 };

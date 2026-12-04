@@ -6,9 +6,9 @@ import { isPageImageWithheld, piiScanIncomplete, pageImagesOnSql, pageRenderSlot
 import type { Store } from "../db/store.js";
 import { persistScopedUsageEvents } from "../db/usage-event-store.js";
 import { orgSpendBlock } from "../db/spend-check.js";
-import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
+import { PdfRasterCache, PdfSourceCache, publishedPageWebpEffort } from "../pipeline/pdf-asset-cache.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
-import { buildAllocatedResourceObservation, buildLocalComputeUsageEvent, resolveWorkerDeploymentProfile } from "../pipeline/local-compute-cost.js";
+import { attributeAfterWork, buildAllocatedResourceObservation, buildLocalComputeUsageEvent, resolveWorkerDeploymentProfile } from "../pipeline/local-compute-cost.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { assertParseSourceDecided } from "../lib/parse-source.js";
@@ -44,10 +44,11 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   } catch (error) {
     throw ApplicationFailure.nonRetryable("Document page needs a fresh scan: reprocess the document", "ParseSourceUnscanned", error instanceof Error ? error.name : "refused");
   }
-  const [row] = await sql<{ org_id: string; project_id: string; withheld: boolean; status: string | null; metadata: unknown; page_images: boolean; low: string | null; high: string | null }[]>`
+  const [row] = await sql<{ org_id: string; project_id: string; withheld: boolean; status: string | null; metadata: unknown; page_images: boolean; run_retention_days: number | null; low: string | null; high: string | null }[]>`
     select d.org_id, d.project_id, d.status, d.metadata, d.indexing_mode,
       coalesce(jsonb_array_length(d.metadata->'pii'->'withheldArtifactUris'), 0) > 0 as withheld,
       ${sql.unsafe(pageImagesOnSql("p"))} as page_images,
+      case when p.org_id = d.org_id then p.run_retention_days end as run_retention_days,
       r.artifacts->>${pageRenderSlot(input.documentId, input.pageNumber, quality, 120)} as low,
       r.artifacts->>${pageRenderSlot(input.documentId, input.pageNumber, quality, 250)} as high
     from documents d join project_runs r on r.id=d.run_id left join projects p on p.id=d.project_id
@@ -72,18 +73,22 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   // The render's parser commands carry this organization's run (one pooled VM for its commands, usage in its ledger).
   const [page] = await runWithPerfContext({ runId: input.runId, orgId: row.org_id, projectId: row.project_id, documentId: document.id,
     scope: "document", stageName: "page-render", pushPerformance: () => {} },
-  () => cache.renderSelectedPages({ document, runId: input.runId, pageNumbers: [input.pageNumber], dpi, signal })).finally(() => sources.clear());
+  () => cache.renderSelectedPages({ document, runId: input.runId, pageNumbers: [input.pageNumber], dpi,
+    webpEffort: quality === "reader" ? publishedPageWebpEffort(row.run_retention_days) : undefined, signal })).finally(() => sources.clear());
   if (!page) throw new Error("Requested page was not rendered");
   const ledger = new PipelineUsageEventLedger();
-  const profile = resolveWorkerDeploymentProfile();
-  const event = buildLocalComputeUsageEvent({ metric: "worker-page-render", profile,
-    observation: buildAllocatedResourceObservation({ profile, wallTimeMs: Date.now() - started, pages: 1 }),
-    costRollup: "authoritative", metadata: { documentId: document.id, pageNumber: input.pageNumber, runId: input.runId, quality, rasterVersion: 3, widthPx: page.widthPx ?? null, heightPx: page.heightPx ?? null, requestedDpi: dpi, cacheHit: page.cacheHit },
+  // The page is rendered: a failure to price it is logged and skipped, never a failed (and replayed) render.
+  attributeAfterWork("worker-page-render", () => {
+    const profile = resolveWorkerDeploymentProfile();
+    const event = buildLocalComputeUsageEvent({ metric: "worker-page-render", profile,
+      observation: buildAllocatedResourceObservation({ profile, wallTimeMs: Date.now() - started, pages: 1 }),
+      costRollup: "authoritative", metadata: { documentId: document.id, pageNumber: input.pageNumber, runId: input.runId, quality, rasterVersion: 3, widthPx: page.widthPx ?? null, heightPx: page.heightPx ?? null, requestedDpi: dpi, cacheHit: page.cacheHit },
+    });
+    // UUID-shaped deterministic receipt: replaying a completed raster never debits twice.
+    const hash = createHash("sha256").update(pageRenderWorkflowId({ ...input, quality, dpi })).digest("hex");
+    event.id = `${hash.slice(0,8)}-${hash.slice(8,12)}-${hash.slice(12,16)}-${hash.slice(16,20)}-${hash.slice(20,32)}`;
+    ledger.enqueue(event);
   });
-  // UUID-shaped deterministic receipt: replaying a completed raster never debits twice.
-  const hash = createHash("sha256").update(pageRenderWorkflowId({ ...input, quality, dpi })).digest("hex");
-  event.id = `${hash.slice(0,8)}-${hash.slice(8,12)}-${hash.slice(12,16)}-${hash.slice(16,20)}-${hash.slice(20,32)}`;
-  ledger.enqueue(event);
   const batch = ledger.checkpoint();
   signal?.throwIfAborted();
   await sql.begin(async tx => {

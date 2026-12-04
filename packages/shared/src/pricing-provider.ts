@@ -265,8 +265,12 @@ export interface PricingProvider {
 
   /** Internal cost (our own cost reports; never a customer charge). */
   internalCost: {
-    /** Local compute rate overrides for the named rate card (DOCSLURP_COMPUTE_RATE_CARD), or null to keep defaults. */
-    computeRates(rateCard: string | undefined): ComputeRateOverrides | null;
+    /**
+     * Local compute rate overrides for the named rate card (DOCSLURP_COMPUTE_RATE_CARD), or null to keep defaults. `env`
+     * is the environment the deployment profile resolves from (placement, explicit per-rate overrides); it defaults to
+     * the process environment. A card that cannot price this placement throws rather than guessing a rate.
+     */
+    computeRates(rateCard: string | undefined, env?: NodeJS.ProcessEnv): ComputeRateOverrides | null;
     /** Internal list-price reference for allocated resources, in credits; null when none. */
     listCredits(resources: { cpuSeconds?: number; memoryGbSeconds?: number }): number | null;
     /** Provider cost in cents of a remote sandbox run; 0 when unknown. */

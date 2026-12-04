@@ -1,3 +1,7 @@
+## Doppler pinned to release v0.1.3 (2026-12-04)
+
+The worker images build Doppler v0.1.3 (`cbf0f21`) from its pinned and verified public source. The converter build preserves the relative path of the bundled WebP crate used by the new encoder. The pin includes the verified Linux x86_64 and aarch64 archives and the immutable multi-architecture image. macOS installs build from source. All 38 routing-eval Markdown, streaming HTML and XHTML outputs regenerate byte-identically.
+
 ## Quarantine scanner warm reuse and background snapshot builds (2026-11-30)
 
 With `DOCSLURP_QUARANTINE_SCAN_SNAPSHOT` on, quarantine no longer restores a scanner VM from the snapshot for every document (about 1.9 s each, of which about 0.3 s is the scan).

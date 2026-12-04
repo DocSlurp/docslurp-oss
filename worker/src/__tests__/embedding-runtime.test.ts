@@ -2,9 +2,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resetNativeEmbeddingBreaker } from "@docslurp/shared";
 import { fromEnv } from "../config.js";
 import { createConcurrencyLimiter } from "../lib/bounded-concurrency.js";
 import type { EmbeddingProfile } from "../models.js";
+import type { RemoteEmbeddingUsage } from "../stages/embedding-runtime.js";
 import {
   buildHeuristicDocumentSummary,
   contextualizeChunksForEmbedding,
@@ -135,7 +137,7 @@ describe("embedTextChunks", () => {
   it("uses registered OpenRouter embeddings with exact vectors and actual usage", async () => {
     const profile: EmbeddingProfile = { profile: "cheapest-hosted", target: "hosted", modelUri: "llm://openrouter/perplexity/pplx-embed-v1-0.6b", runtime: "remote", provider: "openrouter", model: "perplexity/pplx-embed-v1-0.6b", baseUrl: null, dimensions: 1024, task: "document", normalize: true, batchSize: 32, lateChunking: false, lateChunkingWindow: 2 };
     const onRemoteUsage = vi.fn();
-    const args = { chunks: ["A guide requires two replaceable batteries."], profile, privacyMode: "standard" as const, config: { ...fromEnv(), openRouterApiKey: "router-key" }, onRemoteUsage };
+    const args = { chunks: ["A guide requires two replaceable batteries."], profile, privacyMode: "standard" as const, config: { ...fromEnv(), openRouterApiKey: "router-key", perplexityApiKey: undefined }, onRemoteUsage };
     aiMock.embedMany.mockResolvedValueOnce({ embeddings: [Array.from({ length: 1024 }, () => 1)], usage: { tokens: 12 } });
     const result = await embedTextChunks(args);
     expect(openAiMock.createOpenAI).toHaveBeenCalledWith({ apiKey: "router-key", baseURL: "https://openrouter.ai/api/v1", fetch: expect.any(Function) });
@@ -166,6 +168,143 @@ describe("embedTextChunks", () => {
       await expect(embedTextChunks(args)).rejects.toThrow("omitted vectors");
       expect(onRemoteUsage).toHaveBeenLastCalledWith({ inputTokens: 14, chunks: 1 });
     } finally { vi.unstubAllGlobals(); }
+  });
+
+  describe("native-first transport for an OpenRouter-routed Perplexity embedding", () => {
+    const profile: EmbeddingProfile = { profile: "cheapest-hosted", target: "hosted", modelUri: "llm://openrouter/perplexity/pplx-embed-v1-0.6b", runtime: "remote",
+      provider: "openrouter", model: "perplexity/pplx-embed-v1-0.6b", baseUrl: null, dimensions: 1024, task: "document", normalize: true, batchSize: 32,
+      lateChunking: false, lateChunkingWindow: 2 };
+    const nativeBody = (tokens: number) => Response.json({ usage: { prompt_tokens: tokens }, data: [{ index: 0, embedding: Buffer.alloc(1024, 1).toString("base64") }] });
+    const baseArgs = (onRemoteUsage: ReturnType<typeof vi.fn>, perplexityApiKey?: string) => ({ chunks: ["A guide requires two batteries."], profile, privacyMode: "standard" as const,
+      config: { ...fromEnv(), openRouterApiKey: "router-key", perplexityApiKey },
+      onRemoteUsage: onRemoteUsage as unknown as (usage: RemoteEmbeddingUsage) => Promise<void> });
+    beforeEach(() => { resetNativeEmbeddingBreaker(); aiMock.embedMany.mockClear(); vi.stubEnv("DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY", ""); });
+    afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+
+    it("serves the batch from the native endpoint with the same index space and usage naming the native host", async () => {
+      const fetch = vi.fn().mockResolvedValueOnce(nativeBody(12));
+      vi.stubGlobal("fetch", fetch);
+      const onRemoteUsage = vi.fn();
+      const result = await embedTextChunks(baseArgs(onRemoteUsage, "native-key"));
+      expect(aiMock.embedMany).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(String(fetch.mock.calls[0]![0])).toBe("https://api.perplexity.ai/v1/embeddings");
+      expect(JSON.parse(String(fetch.mock.calls[0]![1].body))).toMatchObject({ model: "pplx-embed-v1-0.6b", encoding_format: "base64_int8" });
+      expect(result.vectors[0]).toHaveLength(1024);
+      expect(Math.hypot(...result.vectors[0]!)).toBeCloseTo(1);
+      // Metered once, by the native call, and named for the host that answered.
+      expect(onRemoteUsage).toHaveBeenCalledExactlyOnceWith({ inputTokens: 12, chunks: 1, served: { provider: "perplexity", model: "pplx-embed-v1-0.6b" } });
+    });
+
+    it("gives the vectors OpenRouter would: the integers over 128 normalize to the native vector", async () => {
+      const ints = Array.from({ length: 1024 }, (_, index) => ((index * 37) % 255) - 127);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ usage: { prompt_tokens: 5 },
+        data: [{ index: 0, embedding: Buffer.from(Int8Array.from(ints)).toString("base64") }] })));
+      aiMock.embedMany.mockResolvedValueOnce({ embeddings: [ints.map((value) => value / 128)], usage: { tokens: 5 } });
+      const native = await embedTextChunks(baseArgs(vi.fn(), "native-key"));
+      const viaOpenRouter = await embedTextChunks(baseArgs(vi.fn(), undefined));
+      native.vectors[0]!.forEach((value, index) => expect(value).toBeCloseTo(viaOpenRouter.vectors[0]![index]!, 9));
+    });
+
+    it("fails over to OpenRouter on a native error without failing the embedding, and records both calls", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      // A paid but empty native response (usage then no vectors), then an HTTP error: both fall back.
+      const fetch = vi.fn().mockResolvedValueOnce(Response.json({ usage: { prompt_tokens: 14 }, data: [] }))
+        .mockResolvedValueOnce(new Response("{}", { status: 503 }));
+      vi.stubGlobal("fetch", fetch);
+      aiMock.embedMany.mockResolvedValue({ embeddings: [Array.from({ length: 1024 }, () => 1)], usage: { tokens: 12 } });
+      const onRemoteUsage = vi.fn();
+      const first = await embedTextChunks(baseArgs(onRemoteUsage, "native-key"));
+      expect(first.vectors[0]).toHaveLength(1024);
+      expect(onRemoteUsage).toHaveBeenNthCalledWith(1, { inputTokens: 14, chunks: 1, served: { provider: "perplexity", model: "pplx-embed-v1-0.6b" } });
+      expect(onRemoteUsage).toHaveBeenNthCalledWith(2, expect.objectContaining({ inputTokens: 12, chunks: 1, nativeFailover: true }));
+      expect(onRemoteUsage.mock.calls[1]![0].served).toBeUndefined();
+      const second = await embedTextChunks(baseArgs(vi.fn(), "native-key"));
+      expect(second.vectors[0]).toHaveLength(1024);
+      expect(aiMock.embedMany).toHaveBeenCalledTimes(2);
+      aiMock.embedMany.mockReset();
+    });
+
+    it("stays on OpenRouter without a native key or when the native route is switched off", async () => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      aiMock.embedMany.mockResolvedValue({ embeddings: [Array.from({ length: 1024 }, () => 1)], usage: { tokens: 12 } });
+      const onRemoteUsage = vi.fn();
+      await embedTextChunks(baseArgs(onRemoteUsage, undefined));
+      vi.stubEnv("DOCSLURP_EMBEDDING_NATIVE_PERPLEXITY", "off");
+      await embedTextChunks(baseArgs(onRemoteUsage, "native-key"));
+      expect(fetch).not.toHaveBeenCalled();
+      expect(aiMock.embedMany).toHaveBeenCalledTimes(2);
+      expect(onRemoteUsage).toHaveBeenCalledWith(expect.not.objectContaining({ served: expect.anything() }));
+      aiMock.embedMany.mockReset();
+    });
+
+    const okVectors = () => ({ embeddings: [Array.from({ length: 1024 }, () => 1)], usage: { tokens: 12 } });
+    const withSpiedLimiter = async (run: (spies: { acquire: ReturnType<typeof vi.spyOn>; reportThrottle: ReturnType<typeof vi.spyOn> }) => Promise<void>) => {
+      const limiter = new ProviderRateLimiter(new MemoryProviderRateStore(), readProviderRateLimitConfig({}));
+      setProviderRateLimiterForTests(limiter);
+      try { await run({ acquire: vi.spyOn(limiter, "acquire"), reportThrottle: vi.spyOn(limiter, "reportThrottle") }); }
+      finally { setProviderRateLimiterForTests(null); aiMock.embedMany.mockReset(); }
+    };
+
+    it("accounts each transport on its own limiter bucket: a native 429 throttles Perplexity only, OpenRouter's answer settles on OpenRouter", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 429, headers: { "retry-after": "1" } })));
+      aiMock.embedMany.mockResolvedValue(okVectors());
+      await withSpiedLimiter(async ({ acquire, reportThrottle }) => {
+        await embedTextChunks(baseArgs(vi.fn(), "native-key"));
+        expect(acquire.mock.calls.map((call: unknown[]) => (call[0] as { provider: string }).provider)).toEqual(["perplexity", "openrouter"]);
+        expect(reportThrottle.mock.calls.map((call: unknown[]) => (call[0] as { provider: string }).provider)).toEqual(["perplexity"]);
+      });
+    });
+
+    it("an OpenRouter 429 throttles OpenRouter, never Perplexity, and the retry loop does not call native again", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const fetch = vi.fn().mockResolvedValue(new Response("{}", { status: 503 }));
+      vi.stubGlobal("fetch", fetch);
+      const throttled = Object.assign(new Error("Rate limit reached"), { statusCode: 429, responseBody: "rate_limit_exceeded", responseHeaders: { "retry-after-ms": "5" }, isRetryable: true });
+      aiMock.embedMany.mockRejectedValueOnce(throttled).mockResolvedValue(okVectors());
+      await withSpiedLimiter(async ({ acquire, reportThrottle }) => {
+        await embedTextChunks(baseArgs(vi.fn(), "native-key"));
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(aiMock.embedMany).toHaveBeenCalledTimes(2);
+        expect(acquire.mock.calls.map((call: unknown[]) => (call[0] as { provider: string }).provider)).toEqual(["perplexity", "openrouter", "openrouter"]);
+        expect(reportThrottle.mock.calls.map((call: unknown[]) => (call[0] as { provider: string }).provider)).toEqual(["openrouter"]);
+      });
+    });
+
+    it("a usage-journal failure after a valid native response is not a transport failure: no OpenRouter call, no breaker count", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const fetch = vi.fn().mockImplementation(async () => nativeBody(12));
+      vi.stubGlobal("fetch", fetch);
+      const journalFailure = Object.assign(new Error("connection terminated unexpectedly"), { isRetryable: true });
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await expect(embedTextChunks(baseArgs(vi.fn().mockRejectedValue(journalFailure), "native-key"))).rejects.toBe(journalFailure);
+      }
+      expect(aiMock.embedMany).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledTimes(4);
+    });
+
+    it("a hung native host times out on its own deadline and OpenRouter answers; both receipts are journaled independently", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.stubEnv("WORKER_AI_REQUEST_TIMEOUT_MS", "30");
+      vi.stubGlobal("fetch", vi.fn((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+        init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+      })));
+      aiMock.embedMany.mockResolvedValue(okVectors());
+      const onRemoteUsage = vi.fn();
+      const result = await embedTextChunks(baseArgs(onRemoteUsage, "native-key"));
+      expect(result.vectors[0]).toHaveLength(1024);
+      expect(onRemoteUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ inputTokens: 12, nativeFailover: true }));
+      aiMock.embedMany.mockReset();
+    });
+
+    it("never tries the native host for a project's private-privacy refusal", async () => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      await expect(embedTextChunks({ ...baseArgs(vi.fn(), "native-key"), privacyMode: "local-only" as const })).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+    });
   });
 
   it("uses the cached JS transformers pipeline for local embeddings", async () => {

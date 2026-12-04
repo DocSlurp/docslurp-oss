@@ -54,6 +54,7 @@ import {
   type DocumentAssetLedgerScope, type FigureObjectReader,
 } from "../db/document-asset-ledger.js";
 import { persistScopedUsageEvents } from "../db/usage-event-store.js";
+import type { UsageEvent } from "../models.js";
 import { documentParseSource } from "../db/document-records.js";
 import { isUnscannedParseSourceKey } from "../lib/parse-source.js";
 import { SourceRefusalError, stageSourceFile } from "../sandbox/source-integrity.js";
@@ -63,7 +64,7 @@ import {
   storeDopplerFigures, storeDopplerFolderManifests, type DopplerFigureSet, type DopplerFigureStorage, type DopplerFolderReader,
 } from "../extractors/doppler-figures.js";
 import { parseSandboxedPdfFigureOutcome, type FigureResumeJob } from "../extractors/plugins.js";
-import { buildAllocatedResourceObservation, buildLocalComputeUsageEvent, resolveWorkerDeploymentProfile } from "../pipeline/local-compute-cost.js";
+import { attributeAfterWork, buildAllocatedResourceObservation, buildLocalComputeUsageEvent, resolveWorkerDeploymentProfile } from "../pipeline/local-compute-cost.js";
 
 type Client = Sql<Record<string, unknown>>;
 
@@ -536,13 +537,17 @@ async function recordResumeVmTime(sql: Client, row: ClaimedLevel, wallTimeMs: nu
   // And the document's lifetime VM budget, scoped to its run (not the lease: VM time a lost lease spent still counts).
   await sql`update document_extraction_levels set resume_vm_ms = resume_vm_ms + ${ms}
     where document_id = ${row.document_id} and org_id = ${row.org_id} and run_id = ${row.run_id}`;
-  const profile = resolveWorkerDeploymentProfile();
-  const event = buildLocalComputeUsageEvent({
-    metric: FIGURE_RESUME_METRIC, profile, observation: buildAllocatedResourceObservation({ profile, wallTimeMs: ms }),
-    costRollup: "authoritative",
-    metadata: { stage: "figure-resume", scope: "document", documentId: row.document_id, measurement: "allocated-capacity", billable: false, outcome },
+  // The resume has run and its budget is spent: a failure to price it is logged and skipped, never a failed (replayed) resume.
+  const events: UsageEvent[] = [];
+  attributeAfterWork("figure-resume", () => {
+    const profile = resolveWorkerDeploymentProfile();
+    events.push(buildLocalComputeUsageEvent({
+      metric: FIGURE_RESUME_METRIC, profile, observation: buildAllocatedResourceObservation({ profile, wallTimeMs: ms }),
+      costRollup: "authoritative",
+      metadata: { stage: "figure-resume", scope: "document", documentId: row.document_id, measurement: "allocated-capacity", billable: false, outcome },
+    }));
   });
-  await persistScopedUsageEvents({ client: sql, userId: row.user_id, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: [event] });
+  if (events.length > 0) await persistScopedUsageEvents({ client: sql, userId: row.user_id, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: events });
   recordFigureTelemetry("resume.vm_ms", ms, { outcome });
 }
 

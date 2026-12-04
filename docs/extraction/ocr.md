@@ -120,6 +120,14 @@ Escalation reads survive activity retries. Each hosted call is persisted as it r
 
 ## Page reader
 
+`DOCSLURP_AUTO_SCAN_PAGE_READER=on` opts into reader-first transcription for scan pages of Auto PDFs.
+It requires VM OCR, VM-only PDF rendering, and `DOCSLURP_OCR_PAGE_READER=all`. Native text extraction identifies
+the pages to try. An isolated renderer makes the PNGs, and the registered reader transcribes them within the
+project's privacy and provider-region policy. A compatible provider can try another ready host for pages it
+never dispatched to a failed host. Unread pages may go through the guarded hosted escalation route
+when enabled and funded, followed by VM OCR. The hosted escalation is a Vision read. A nonblank scan that still
+has no usable output is recorded as a failed read. The default is off.
+
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
 boundary wrote, inside its own isolated VM, and returns Markdown per page. It runs after the recogniser's read and

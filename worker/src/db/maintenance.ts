@@ -931,16 +931,16 @@ export class Maintenance {
       from projects w
       join "user" u on u.id = w.user_id
       left join notification_prefs np on np.user_id = w.user_id
-      -- The shared attribution rule (usage_attribution view, migration 0042).
+      -- Budget alerts use the event's stamped organization.
       left join (
-        select au.project_id, sum(au.cost_cents)::double precision as cost_cents
+        select au.project_id, au.stamped_org_id, sum(au.cost_cents)::double precision as cost_cents
         from usage_attribution au
         where au.created_at >= date_trunc('month', now())
           and au.project_id in (
             select id from projects where monthly_budget_cents is not null and monthly_budget_cents > 0
           )
-        group by au.project_id
-      ) spend on spend.project_id = w.id
+        group by au.project_id, au.stamped_org_id
+      ) spend on spend.project_id = w.id and spend.stamped_org_id = w.org_id
       where w.monthly_budget_cents is not null
         and w.monthly_budget_cents > 0
       group by
@@ -1016,14 +1016,13 @@ export class Maintenance {
       from organizations o
       join "user" u on u.id = o.created_by_user_id
       left join notification_prefs np on np.user_id = o.created_by_user_id
-      -- The shared attribution rule (usage_attribution view, migration 0042):
-      -- includes run-less search and chat spend whose writer stamped no org.
+      -- Budget alerts include only usage stamped to this organization.
       left join (
-        select au.org_id, sum(au.cost_cents)::double precision as cost_cents
+        select au.stamped_org_id, sum(au.cost_cents)::double precision as cost_cents
         from usage_attribution au
         where au.created_at >= date_trunc('month', now())
-        group by au.org_id
-      ) spend on spend.org_id = o.id
+        group by au.stamped_org_id
+      ) spend on spend.stamped_org_id = o.id
       where o.monthly_budget_cents is not null
         and o.monthly_budget_cents > 0
       group by

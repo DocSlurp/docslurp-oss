@@ -11,7 +11,7 @@ import {
 import type { Stage } from "../pipeline/pipeline.js";
 import { runDocumentStage, runDocuments, skipCompletedPages, completeDocumentPages } from "../pipeline/checkpoints.js";
 import { healthyDocuments } from "../pipeline/document-health.js";
-import { PdfRasterCache, type RasterPageArtifact } from "../pipeline/pdf-asset-cache.js";
+import { PdfRasterCache, publishedPageWebpEffort, type RasterPageArtifact } from "../pipeline/pdf-asset-cache.js";
 import { type ArtifactStore, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import type { Config } from "../config.js";
@@ -65,6 +65,7 @@ export class RenderImagesStage implements Stage {
             document,
             runId: state.run.id,
             pageNumbers,
+            webpEffort: publishedPageWebpEffort(state.run.runRetentionDays),
             signal,
           });
           for (const page of pages) {
@@ -320,7 +321,8 @@ export class RenderImagesStage implements Stage {
       const { pageNumbers } = await this.selectPages(state, document, { shard: true });
       const mine = pageNumbers.filter((pageNumber) => pageInRanges(pageNumber, ranges.get(document.id)));
       if (mine.length === 0) return;
-      await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: mine, signal });
+      await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: mine,
+        webpEffort: publishedPageWebpEffort(state.run.runRetentionDays), signal });
     });
   }
 

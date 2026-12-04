@@ -37,7 +37,7 @@ function runState(pipeline: Record<string, unknown> = {}, run: Record<string, un
   state.visionAttempts = new MemoryVisionAttemptBackend();
   state.usageLedger.runId = "run-1";
   // A store that persists escalation reads (none yet), as every hydrated activity has; a page task has none.
-  (state as unknown as { store: unknown }).store = { ocrEscalationReads: async () => [], recordOcrEscalationRead: async () => 1 };
+  (state as unknown as { store: unknown }).store = { ocrEscalation: { ocrEscalationReads: async () => [], recordOcrEscalationRead: async () => 1 } };
   // A funded organization: escalation reads check the balance first (an in-memory page basis with no limit).
   bindMemoryPageBasis(state);
   return state;
@@ -93,6 +93,28 @@ async function outcomeWith(pages: Array<{ pageNumber: number; text: string; esca
 const ON = { DOCSLURP_OCR_ESCALATION: "on" } as NodeJS.ProcessEnv;
 
 describe("OCR escalation reads", () => {
+  const AUTO_SCAN = { ...ON, DOCSLURP_AUTO_SCAN_PAGE_READER: "on", DOCSLURP_OCR_PAGE_READER: "all" };
+
+  it.each([TEST_PAGE_CREDITS.rich, Infinity])("refuses overlapping Auto scan Vision calls at an OCR-only rung (balance=%s)", async (balance) => {
+    const execute = stubExecute();
+    const page = { documentId: "doc-1", pageNumber: 1, imagePath: path.join(scratch, "scan.png"), mimeType: "image/png" };
+    // A legacy caller passing the old option cannot bypass the quality gate.
+    const legacyOptions = { autoScanFallback: true };
+    const activities = [1, 2].map((pageNumber) => {
+      const state = runState({ ladder: { maxRung: "ocr" } });
+      const ledger = bindMemoryPageBasis(state, { balance });
+      const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: AUTO_SCAN, ...legacyOptions, execute });
+      return { state, ledger, read: reader.read({ ...page, pageNumber }, "ocr-escalation") };
+    });
+    const results = await Promise.allSettled(activities.map((activity) => activity.read));
+    expect(results).toEqual(Array.from({ length: 2 }, () => ({ status: "rejected", reason: expect.objectContaining({ reason: "disabled" }) })));
+    expect(execute).not.toHaveBeenCalled();
+    for (const { state, ledger } of activities) {
+      expect(ledger.sizings).toEqual([]);
+      expect(state.usageLedger.pendingBillableCents).toBe(0);
+    }
+  });
+
   it("replaces the recogniser's text and records the provider's actual tokens and priced cost", async () => {
     const state = runState();
     const execute = stubExecute();

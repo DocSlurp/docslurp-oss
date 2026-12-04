@@ -407,6 +407,8 @@ export interface PageImageReadJob {
    * the pages its other way.
    */
   requireReady?: boolean;
+  /** If a host drains mid-job, the provider may send pages it never dispatched to one other ready host. */
+  retryUnsentOnAnotherHost?: boolean;
 }
 
 export const PAGE_READER_WARM_STATES = ["none", "booting", "ready", "failed", "refused"] as const;

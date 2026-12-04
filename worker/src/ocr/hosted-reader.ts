@@ -15,6 +15,7 @@ import { resolveVisionRoute, type VisionConfig } from "@docslurp/shared";
 import type { UsageEvent } from "../models.js";
 
 import type { Config } from "../config.js";
+import type { OcrEscalationLog } from "../db/ocr-escalation-reads.js";
 import { isCostCapExceeded } from "../pipeline/checkpoints.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { priceVisionResult, visionFailureUsages } from "../lib/guarded-vision-call.js";
@@ -124,6 +125,24 @@ export function ocrEscalationMaxPages(env: NodeJS.ProcessEnv = process.env): num
   return Number.isInteger(parsed) && parsed >= 0 ? Math.min(parsed, 10_000) : DEFAULT_OCR_ESCALATION_MAX_PAGES;
 }
 
+/** Recover an earlier call and its usage on retry without dispatching another read. */
+export async function replayHostedOcrRead(state: WorkflowState, durable: OcrEscalationLog, page: Pick<HostedOcrPage, "documentId" | "pageNumber">): Promise<HostedOcrRead | null> {
+  const prior = await durable.ocrEscalationReads(state.run.id, page.documentId, page.pageNumber);
+  if (!prior.length) return null;
+  const pending = new Set(state.usageLedger.snapshot().map((event) => event.id));
+  for (const row of prior) {
+    for (const event of row.usageEvents) {
+      if (!event.id || pending.has(event.id)) continue;
+      state.usageLedger.enqueue(event);
+      pending.add(event.id);
+    }
+  }
+  const done = prior.find((row) => row.status === "completed" && row.text !== null);
+  if (!done) return null;
+  console.log(`[ocr] ocr-escalation reused document=${page.documentId} page=${page.pageNumber} attempt=${done.attempt}: no new provider call`);
+  return { text: done.text!, model: done.model, inputTokens: 0, outputTokens: 0, costCents: 0 };
+}
+
 export function createHostedOcrReader(args: {
   state: WorkflowState;
   cfg: Config;
@@ -144,7 +163,7 @@ export function createHostedOcrReader(args: {
     async read(page, purpose, signal) {
       // Fastest never upgrades a page to a Vision read: escalation is refused for such a run (the recogniser's text stands).
       // DOCSLURP_OCR_MODE=hosted stays allowed: it is the operator's OCR engine and bills one Scan page.
-      if (purpose === "ocr-escalation" && state.run?.pipeline && ladderForbidsVision(state.run.pipeline)) throw new HostedOcrSkipped("disabled", "Fastest never escalates an OCR read to a vision model");
+      if (purpose === "ocr-escalation" && ladderForbidsVision(state.run.pipeline)) throw new HostedOcrSkipped("disabled", "This quality level does not escalate OCR to a vision model");
       if (purpose === "ocr-escalation" && !ocrEscalationEnabled(env)) throw new HostedOcrSkipped("disabled", "OCR escalation is off");
       if (!HOSTED_OCR_MIME_TYPES.has(page.mimeType)) throw new Error(`hosted OCR refuses ${page.mimeType}: it would need host decoding`);
       // The readers to try, in order. Each must be a hosted route the project's privacy mode allows and, for an escalation,
@@ -200,16 +219,12 @@ export function createHostedOcrReader(args: {
       // completed read instead of calling the provider again, and re-buffers every earlier call's usage under its own id, so
       // its provider cost is recorded exactly once even when the activity that made it never reached its checkpoint.
       // A state without a store (a page task leaves state.store unset) has no durable log: escalation is then skipped (below).
-      const durable = purpose === "ocr-escalation" && state.store ? state.store.ocrEscalation : null;
+      const durable = purpose === "ocr-escalation" ? state.store?.ocrEscalation ?? null : null;
       if (durable) {
-        const prior = await durable.ocrEscalationReads(state.run.id, page.documentId, page.pageNumber);
-        const pending = new Set(state.usageLedger.snapshot().map((event) => event.id));
-        for (const row of prior) for (const event of row.usageEvents) if (event.id && !pending.has(event.id)) state.usageLedger.enqueue(event);
-        const done = prior.find((row) => row.status === "completed" && row.text !== null);
+        const done = await replayHostedOcrRead(state, durable, page);
         if (done) {
-          console.log(`[ocr] ${purpose} reused document=${page.documentId} page=${page.pageNumber} attempt=${done.attempt}: no new provider call`);
           const reusedMember = candidates.find((candidate) => candidate.route.model === done.model)?.memberId;
-          return { text: done.text!, model: done.model, inputTokens: 0, outputTokens: 0, costCents: 0, ...(reusedMember ? { poolMemberId: reusedMember } : {}) };
+          return { ...done, ...(reusedMember ? { poolMemberId: reusedMember } : {}) };
         }
       }
       // A new escalation read upgrades its page from OCR to Rich: before the call, the balance must cover that upgrade plus the
@@ -272,6 +287,7 @@ export function createHostedOcrReader(args: {
           }
           // A Rich page read, once per run and page (the recogniser's read of the same page already charged it); the
           // provider's actual tokens and cost are recorded on the served route.
+          const text = result.text;
           const read = recordVisionRead(state.usageLedger, gate, pageRef, {
             id: callId,
             provider: result.route.provider,
@@ -290,14 +306,14 @@ export function createHostedOcrReader(args: {
               pageNumber: page.pageNumber,
               purpose,
               usageSource: result.usageSource,
-              outcome: result.text.trim() ? "completed" : "empty-output",
+              outcome: text.trim() ? "completed" : "empty-output",
               ...(candidate.memberId ? { poolMemberId: candidate.memberId } : {}),
               ...(result.servedModel ? { servedModel: result.servedModel } : {}),
             },
           });
-          await persist("completed", result.text, result.model, [read]);
+          await persist("completed", text, result.model, [read]);
           recordPoolServed("ocr", candidate.memberId);
-          return { text: result.text, model: result.model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents,
+          return { text, model: result.model, inputTokens: result.inputTokens, outputTokens: result.outputTokens, costCents,
             ...(candidate.memberId ? { poolMemberId: candidate.memberId } : {}) };
         });
         } catch (error) {

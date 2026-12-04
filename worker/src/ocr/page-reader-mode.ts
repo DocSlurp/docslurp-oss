@@ -2,7 +2,7 @@
  * Page reader configuration (page-reader.ts): the operator flag, the per-document page budget and the startup check.
  * Kept apart from the reader so the OCR mode check (mode.ts) can run it without importing the pipeline.
  */
-import { isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
+import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
 import { pageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
@@ -12,6 +12,20 @@ export const OCR_PAGE_READER_MODES = ["off", "escalation", "all"] as const;
 export type OcrPageReaderMode = (typeof OCR_PAGE_READER_MODES)[number];
 
 export const OCR_PAGE_READER_METRIC = "ocr-page-reader";
+
+/** Opt in to running the page reader before recognition on Auto PDF scans. */
+export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.DOCSLURP_AUTO_SCAN_PAGE_READER?.trim().toLowerCase();
+  if (!value || value === "off") return false;
+  if (value !== "on") throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER must be on or off");
+  return !switchDisabled(env, "page-reader") && !switchDisabled(env, "ocr");
+}
+
+export function autoScanReaderAllows(pipeline: PipelineFeatures, env: NodeJS.ProcessEnv = process.env): boolean {
+  return autoScanPageReaderEnabled(env) && ocrPageReaderMode(env) === "all"
+    && pipeline.quality === "auto" && effectiveLadder(pipeline).maxRung === "ocr"
+    && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard") && !(Number(pipeline.maxCostCents) > 0);
+}
 /** Most pages one document may send to the reader unless `DOCSLURP_OCR_PAGE_READER_MAX_PAGES` says otherwise. */
 export const DEFAULT_OCR_PAGE_READER_MAX_PAGES = 2000;
 export const OCR_PAGE_READER_MAX_PAGES_LIMIT = 20_000;
@@ -89,6 +103,9 @@ export function ocrPageReaderKeepFrames(mode: OcrPageReaderMode): "candidates" |
  */
 export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode: OcrMode): OcrPageReaderMode {
   const mode = ocrPageReaderMode(env);
+  if (autoScanPageReaderEnabled(env) && (ocrMode !== "vm" || mode !== "all")) {
+    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs VM OCR and DOCSLURP_OCR_PAGE_READER=all");
+  }
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off
@@ -101,6 +118,9 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
     throw new Error(`DOCSLURP_OCR_PAGE_READER=${mode} needs a page image reader plugin (pageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else`);
   }
   provider.assertConfigured();
+  if (autoScanPageReaderEnabled(env) && typeof provider.estimateJobCostCents !== "function") {
+    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs a page reader that estimates job cost");
+  }
   const warmMinPages = pageReaderWarmMinPages(provider, env);
   const raw = env.DOCSLURP_OCR_PAGE_READER?.trim().toLowerCase() ?? "";
   const tier = (ROUTE_TIERS as readonly string[]).includes(raw) ? ` tier=${raw} option=${ocrPageReaderRoute(raw as RouteTier, env).optionId}` : "";

@@ -147,7 +147,7 @@ function bump(map: Record<string, number>, key: string, by = 1): void {
 }
 
 /** A PNG's signature and IHDR size, within `maxBytes`, read without decoding pixels. Null when it is not that PNG. */
-async function checkedPng(file: string, maxBytes: number): Promise<{ width: number; height: number } | null> {
+export async function checkedPng(file: string, maxBytes: number): Promise<{ width: number; height: number } | null> {
   const info = await lstat(file).catch(() => null);
   if (!info?.isFile() || info.size < 33 || info.size > maxBytes) return null;
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
@@ -298,6 +298,10 @@ export interface PageImageReadUse {
   maxLongEdgePx?: number;
   /** Send jobs marked `requireReady` (warm start, page-reader-warm.ts): the provider never boots or waits for a reader for them. */
   requireReady?: boolean;
+  /** Permit one alternate ready host for pages the first host never received. */
+  retryUnsentOnAnotherHost?: boolean;
+  /** Reject output that does not transcribe usable text before counting or charging it as a read. */
+  acceptsText?(text: string): boolean;
   /** Called for each page the reader returned non-empty, validated text for, before its Rich page charge. */
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
@@ -402,7 +406,8 @@ export async function readPageImagesWithProvider(
     let gaveWayBeforeCompute = false;
     try {
       const byKey = new Map<string, PageImageInput>();
-      const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(use.requireReady ? { requireReady: true } : {}) };
+      const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(use.requireReady ? { requireReady: true } : {}),
+        ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}) };
       for (const page of chunk) {
         const key = randomUUID();
         byKey.set(key, page);
@@ -456,7 +461,7 @@ export async function readPageImagesWithProvider(
         if (!result) { bump(summary.failed, "missing"); continue; }
         if (result.status === "failed") { bump(summary.failed, result.reason); continue; }
         const text = stripControlCharacters(result.markdown).trim();
-        if (!text) { summary.empty += 1; continue; }
+        if (!text || use.acceptsText?.(text) === false) { summary.empty += 1; continue; }
         use.onRead(page, { text, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0 });
         // The OCR route's reader bills one OCR page, once per run: the recogniser's read of the page usually charged it
         // already (the ledger dedups); a page nothing else read is charged now that it has text. The vision page reader
