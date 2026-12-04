@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { defaultVisionConfig, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, admitAutomaticCall, assertAutomaticModelCallAllowed, automaticCallMarginDecision, AutomaticCallRefusedError, type AutomaticCallDecision, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
+import { defaultVisionConfig, isAttestedOpenAiBaseUrl, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, admitAutomaticCall, assertAutomaticModelCallAllowed, automaticCallMarginDecision, AutomaticCallRefusedError, type AutomaticCallDecision, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRetryableError, findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { recordPoolFailover, recordPoolServed, visionFallbackLadder, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -560,6 +560,9 @@ export async function executeVisionRuntime(args: {
         const problem = visionPageRouteRegionProblem(step.uri);
         if (problem) { skip("region"); continue; }
       }
+      // OpenAI's own API carries a page only to the attested data-residency endpoint (openai-residency.ts): checked
+      // again where the request is sent, so a config that drifted from the startup attestation never reaches it.
+      if (/^llm:\/\/openai\//i.test(step.uri) && !isAttestedOpenAiBaseUrl(configuredOpenAiBaseUrl(args.cfg))) { skip("region"); continue; }
       const provider = (() => {
         try {
           return new URL(step.uri).hostname.toLowerCase();
@@ -1215,6 +1218,7 @@ export async function runVisionRequest(args: {
       // ProviderRetryableError so the activity retries instead of skipping the page.
       // Streaming, degeneration abort and the single alternate-route retry live in vision-stream.ts.
       const isOpenRouter = isOpenRouterBaseUrl(args.baseUrl);
+      const directOpenAi = args.runtime === "remote-openai";
       const profile = args.requestProfile;
       const outputCap = args.outputCap ?? visionOutputCap(args.model, profile);
       if (profile) {
@@ -1246,9 +1250,13 @@ export async function runVisionRequest(args: {
         temperature: profile?.temperature ?? 0,
         ...(profile?.topP !== undefined ? { top_p: profile.topP } : {}),
         // null (`server`, no call cap): no max_tokens, so the served context limit applies; admission weighed contextTokens.
-        ...(outputCap.maxTokens === null ? {} : { max_tokens: outputCap.maxTokens }),
+        // OpenAI's own API takes the cap as `max_completion_tokens` (GPT-6 models reject `max_tokens`, probe 2026-12-04).
+        ...(outputCap.maxTokens === null ? {} : directOpenAi ? { max_completion_tokens: outputCap.maxTokens } : { max_tokens: outputCap.maxTokens }),
         // Page transcription never needs thinking: pin each verified model to its lowest accepted effort.
         ...(isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {}),
+        // On OpenAI's own API the same effort goes as `reasoning_effort` (GPT-6 Luna accepts none, not minimal; a
+        // temperature of 0 is accepted only with none, probe 2026-12-04).
+        ...(directOpenAi ? directOpenAiReasoning(args.reasoning ?? visionReasoningParams(args.model).reasoning) : {}),
         // Per-model routing restricted to providers measured to transcribe faithfully.
         ...(isOpenRouter ? openRouterProviderParams(args.model) : {}),
       };
@@ -1382,6 +1390,12 @@ export function rejectedVisionUsageInput(error: VisionOutputRejectedError, costC
  */
 export function openRouterMaxPrice(price: VisionMaxPrice): { prompt: number; completion: number; image: number; request: number } {
   return { prompt: price.inputUsdPerMillion, completion: price.outputUsdPerMillion, image: price.imageUsd, request: price.requestUsd };
+}
+
+/** `reasoning_effort` for OpenAI's own API from a profile's effort (`none`, `low`, ...), or nothing when it names none. */
+function directOpenAiReasoning(reasoning: { effort?: string } | { enabled: false } | undefined): { reasoning_effort?: string } {
+  const effort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
+  return typeof effort === "string" && effort ? { reasoning_effort: effort } : {};
 }
 
 function resolveChatCompletionsUrl(baseUrl: string | null): string {

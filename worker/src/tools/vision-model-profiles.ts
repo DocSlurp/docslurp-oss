@@ -164,8 +164,10 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     postProcess: unwrapWholeMarkdownFence,
     // No content-filter retry route: OpenAI's own output filter stopped some ordinary pages, and Bedrock and Azure US, the
     // retry hosts that transcribed them, are now the route itself (2026-11-17).
-    // US hosts only (capability-pools.ts VISION_LUNA_HOSTS): OpenAI's own endpoint states no region (its documentation
-    // processes a project without data residency globally), so it is not on the list. Both US endpoints are missing from
+    // US hosts only (capability-pools.ts VISION_LUNA_HOSTS): OpenAI's own endpoint on OpenRouter states no region (its
+    // documentation processes a project without data residency globally), so it is not on the list; a worker that attests
+    // OpenAI data residency reads Luna on OpenAI's regional API instead (`llm://openai/gpt-6-luna`, which takes this
+    // profile through DIRECT_OPENAI_PROFILE_ALIASES). Both US endpoints are missing from
     // OpenRouter's listings but serve from their own regional endpoint ids (probed 2026-12-04). Measured with this prompt on
     // the page-OCR development split (dev-page-ocr-20261204-luna-us-pareto-particle, two repeats): Bedrock us-east-1 0.935
     // and 0.922, Azure us 0.929 and 0.932. A project that picks Luna and DOCSLURP_VISION_FALLBACK_MODEL=<luna> use this
@@ -196,8 +198,17 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   },
 };
 
+/**
+ * Models read on OpenAI's own API (`llm://openai/<id>`, the remote-openai runtime sends the bare id) that take an
+ * OpenRouter model's reviewed profile: same model, same prompt, image detail, output cap and post-processing. The
+ * profile's OpenRouter routing and reasoning object are never sent there (vision-runtime.ts shapes the direct body).
+ */
+const DIRECT_OPENAI_PROFILE_ALIASES: Readonly<Record<string, string>> = { "gpt-6-luna": "openai/gpt-6-luna" };
+
 export function visionModelProfile(model: string | undefined): VisionModelProfile | undefined {
-  return model ? VISION_MODEL_PROFILES[nitroBaseModel(model) ?? model] : undefined;
+  if (!model) return undefined;
+  const key = nitroBaseModel(model) ?? model;
+  return VISION_MODEL_PROFILES[key] ?? VISION_MODEL_PROFILES[DIRECT_OPENAI_PROFILE_ALIASES[key] ?? ""];
 }
 
 /** The template key to use for `model`: the profile default replaces an unset or `<OCR>` prompt. */

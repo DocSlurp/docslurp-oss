@@ -5,7 +5,7 @@
  * failover, per capability, on the pipeline meter (docs/pipeline-metrics.md).
  */
 import {
-  activeCapabilityPools, assertCapabilityPoolRegions, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
+  activeCapabilityPools, activeOpenAiResidency, assertCapabilityPoolRegions, OPENAI_DIRECT_LUNA_MODEL, openAiResidency, setActiveOpenAiResidency, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
   attestedRegion, buildDecisionModelCatalog, findJinaNanoUri, poolHostRegion, switchDisabled, isLocalModelProvider, localServiceMember, lookupPrivateModelRoute, parseLlmModelUri, poolMemberForModel, resolveCapabilityPools, setActiveCapabilityPools, visionRouteRegionProblem,
   visionModelCatalog, visionModelUriProblem, visionProfileCatalog,
   type CapabilityPools, type LlmPoolMember, type PoolCapability, type PoolFailoverReason, type ServicePoolMember,
@@ -43,9 +43,22 @@ function localMembers(env: Env): ServicePoolMember[] {
  * - DOCSLURP_OCR_ESCALATION_MODEL or DOCSLURP_VISION_FALLBACK_MODEL names a model that is no pool member.
  */
 export function initializeCapabilityPools(env: Env = process.env, log: (line: string) => void = console.log): CapabilityPools {
+  // OpenAI data residency first (throws on an attestation its OPENAI_BASE_URL does not match): it decides whether GPT-6
+  // Luna reads on OpenAI's regional API, and whether that catalog route is admitted at all.
+  let residency: ReturnType<typeof openAiResidency>;
+  try {
+    residency = openAiResidency(env);
+  } catch (error) {
+    throw new Error(`capability pools: ${error instanceof Error ? error.message : String(error)}; refusing to start`);
+  }
+  setActiveOpenAiResidency(residency);
   const services = [...localMembers(env), ...poolServiceMembers()];
   const pools = resolveCapabilityPools({ services, env });
   const problems: string[] = [];
+  if (residency) {
+    const problem = visionPageRouteRegionProblem(OPENAI_DIRECT_LUNA_MODEL);
+    if (problem) problems.push(`OpenAI data residency: ${problem}`);
+  }
   // One registration per service: a backend id serves at most one member of a capability.
   const seen = new Set<string>();
   for (const member of services) {
@@ -227,6 +240,8 @@ export function visionPageRouteRegionProblem(modelUri: string): string | null {
   }
   if (isLocalModelProvider(parsed.provider)) return null;
   if (parsed.provider === "private") return privateRouteRegionProblem(trimmed, "vision");
+  // OpenAI's own API states a region only under the worker's attested data residency (openai-residency.ts).
+  if (parsed.provider === "openai" && activeOpenAiResidency()) return null;
   if (parsed.provider === "openrouter") return visionRouteRegionProblem(parsed.model, profileHosts(parsed.model));
   return visionRouteRegionProblem(trimmed, [parsed.provider]);
 }
