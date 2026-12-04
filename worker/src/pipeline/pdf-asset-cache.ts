@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { Document } from "../models.js";
-import type { CommandRunner } from "../tools/runner.js";
+import { CommandExitError, type CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { cleanupTempFile } from "../tools/storage.js";
 import { documentArtifactRoot } from "../lib/artifact-root.js";
@@ -24,6 +24,8 @@ import { isCommandTeardownError } from "../sandbox/teardown.js";
 import { SourceIntegrityError, verifyStagedSource } from "../sandbox/source-integrity.js";
 import { registerReadOnlySource, unregisterReadOnlySource } from "../sandbox/paths.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
+import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
+import { readGuestResultFile } from "../lib/guest-result.js";
 
 import {
   pageSizeBinding,
@@ -353,7 +355,13 @@ export interface RasterPageArtifact {
 }
 
 type RasterStorage = Pick<ArtifactStore, "objectSize" | "putBytes" | "uri"> & Partial<Pick<ArtifactStore, "getBytes">>;
-type RasterRunner = Pick<CommandRunner, "renderPdfPageRange" | "pdfPageSizes" | "run">;
+type RasterRunner = Pick<CommandRunner, "renderPdfPageRange" | "pdfPageSizes" | "run"> & Partial<Pick<CommandRunner, "renderPdfPageWebp">>;
+
+/** PNG remains available for processing, explicit PNG downloads and local development. */
+export function publishedPageWebpEffort(retentionDays: number | null | undefined, env = process.env): 1 | 6 | undefined {
+  if (env.DOCSLURP_PAGE_IMAGE_FORMAT === "png" || !vmOnlyParsing(env)) return undefined;
+  return (retentionDays ?? 0) >= 135 ? 6 : 1;
+}
 
 /**
  * Durable selected-page raster Module. Callers provide page numbers and get
@@ -593,6 +601,10 @@ export class PdfRasterCache {
      * PDF page's DPI from its measured point size; raster uploads are stored as uploaded. Renders get their own keys.
      */
     maxLongEdgePx?: number;
+    /** Only for published PDF page images. Internal rasters use their existing PNG cache. */
+    webpEffort?: 1 | 6;
+    /** Look up existing rasters without rendering a cache miss. */
+    cachedOnly?: boolean;
     signal?: AbortSignal;
   }): Promise<RasterPageArtifact[]> {
     const dpi = clampDpi(args.dpi);
@@ -608,11 +620,12 @@ export class PdfRasterCache {
     if (!isPdf && pageNumbers.some((pageNumber) => pageNumber !== 1)) {
       throw new Error(`Native image documents only support page 1, received ${pageNumbers.join(",")}`);
     }
-    const outputMimeType = isPdf ? "image/png" : args.document.mimeType;
-    const extension = isPdf ? "png" : extensionForImageMimeType(outputMimeType);
+    const webpEffort = isPdf ? args.webpEffort : undefined;
+    const outputMimeType = isPdf ? (webpEffort ? "image/webp" : "image/png") : args.document.mimeType;
+    const extension = extensionForImageMimeType(outputMimeType);
 
     // Engines get separate key spaces so an A/B run never mixes their pixels.
-    const resolved = isPdf ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
+    const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
     const dpiDir = resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : `v2-${dpi}dpi${edgeSuffix}`;
     const keys = new Map(pageNumbers.map((pageNumber) => [
       pageNumber,
@@ -623,7 +636,16 @@ export class PdfRasterCache {
     await Promise.all(pageNumbers.map(async (pageNumber) => {
       existing.set(pageNumber, await this.storage.objectSize(keys.get(pageNumber)!));
     }));
-    const missing = pageNumbers.filter((pageNumber) => existing.get(pageNumber) === null);
+    // A prior VM capacity fallback may have published the PNG under its own extension.
+    if (webpEffort) await Promise.all(pageNumbers.filter(page => existing.get(page) === null).map(async page => {
+      const pngKey = keys.get(page)!.replace(/\.webp$/, ".png");
+      const size = await this.storage.objectSize(pngKey);
+      if (size !== null) {
+        keys.set(page, pngKey);
+        existing.set(page, size);
+      }
+    }));
+    const missing = args.cachedOnly ? [] : pageNumbers.filter((pageNumber) => existing.get(pageNumber) === null);
     const generated = new Map<number, { sizeBytes: number; widthPx: number | null; heightPx: number | null }>();
     // Each rendered page's area in standard pages (capped per page) bills: a giant page costs the pixels it renders to. It is
     // recorded and authorized (recordRenderedPageAreas) before the page's bytes are cached, so a cache hit was authorized.
@@ -692,7 +714,8 @@ export class PdfRasterCache {
             const size = sizes.get(pageNumber)!;
             return { pageNumber, area: pageAreaEquivalentsPt(size.widthPt, size.heightPt) };
           }));
-          const batchAdjacent = process.env.DOCSLURP_PDF_RASTER_BATCHING === "on";
+          // Each lossless encode pipes one page straight from Poppler to the guest encoder.
+          const batchAdjacent = !webpEffort && process.env.DOCSLURP_PDF_RASTER_BATCHING === "on";
           const batches: Array<{ first: number; last: number; dpi: number; edge: number }> = [];
           for (const pageNumber of pdftoppmPages) {
             const size = sizes.get(pageNumber)!;
@@ -710,6 +733,34 @@ export class PdfRasterCache {
           await runLanes(batches, lanes, args.signal, async (batch, signal) => {
             // Each process reads the source read-only and writes only into its own bounded output directory.
             const laneDir = await mkdtemp(path.join(scratch, "docslurp-page-"));
+            let rasterDeadline: number | undefined;
+            let rasterSignal = signal;
+            if (webpEffort) {
+              const pageNumber = batch.first;
+              const output = path.join(laneDir, `page-${pageNumber}.webp`);
+              const plan = await this.runner.renderPdfPageWebp?.(source.path, output, pageNumber, batch.dpi, batch.edge, webpEffort);
+              if (!plan?.available) throw new Error("VM WebP page raster unavailable");
+              let encoded = true;
+              try {
+                await this.rasterSlots.run(signal, () => {
+                  const budgetMs = plan.timeoutMs ?? 60_000;
+                  rasterDeadline = performance.now() + budgetMs;
+                  rasterSignal = AbortSignal.any([signal, AbortSignal.timeout(budgetMs)]);
+                  return this.runner.run(plan, rasterSignal);
+                });
+              } catch (error) {
+                if (rasterSignal.aborted || !(error instanceof CommandExitError) || error.exitCode !== 75) throw error;
+                encoded = false;
+                keys.set(pageNumber, keys.get(pageNumber)!.replace(/\.webp$/, ".png"));
+              }
+              if (encoded) {
+                const { bytes, widthPx, heightPx } = await readLosslessWebpPage(output, batch.edge);
+                signal.throwIfAborted();
+                await this.storage.putBytes(keys.get(pageNumber)!, bytes, outputMimeType);
+                generated.set(pageNumber, { sizeBytes: bytes.byteLength, widthPx, heightPx });
+                return;
+              }
+            }
             const stem = `page-${batch.first}-${batch.last}`;
             const rendered = await this.runner.renderPdfPageRange(
               source.path, path.join(laneDir, stem), batch.first, batch.last, batch.dpi, batch.edge,
@@ -717,9 +768,15 @@ export class PdfRasterCache {
             if (!rendered.available) throw new Error("pdftoppm unavailable for selected-page rasterization");
             const paired = batch.first !== batch.last;
             const pairOutputLimit = 36 * 1024 * 1024;
-            await this.rasterSlots.run(signal, () => this.runner.run({
-              ...rendered, readOnlyInputs: true, ...(paired ? { maxOutputBytes: pairOutputLimit } : {}),
-            }, signal));
+            await this.rasterSlots.run(rasterSignal, () => {
+              const remainingMs = rasterDeadline === undefined ? undefined : Math.floor(rasterDeadline - performance.now());
+              if (remainingMs !== undefined && remainingMs < 1) throw new Error("PDF raster budget expired before PNG fallback");
+              return this.runner.run({
+                ...rendered, readOnlyInputs: true,
+                ...(remainingMs !== undefined ? { requiresVm: true, timeoutMs: remainingMs, maxOutputBytes: 64 * 1024 * 1024 } : {}),
+                ...(paired ? { maxOutputBytes: pairOutputLimit } : {}),
+              }, rasterSignal);
+            });
 
             const files = new Map<number, string>();
             for (const filename of await readdir(laneDir)) {
@@ -771,7 +828,8 @@ export class PdfRasterCache {
       }
     }
 
-    return await Promise.all(pageNumbers.map(async (pageNumber) => {
+    const available = args.cachedOnly ? pageNumbers.filter((pageNumber) => existing.get(pageNumber) !== null) : pageNumbers;
+    return await Promise.all(available.map(async (pageNumber) => {
       const key = keys.get(pageNumber)!;
       const generatedPage = generated.get(pageNumber);
       return {
@@ -783,7 +841,7 @@ export class PdfRasterCache {
         sizeBytes: generatedPage?.sizeBytes ?? existing.get(pageNumber) ?? 0,
         cacheHit: existing.get(pageNumber) !== null,
         ...(isPdf ? {} : { customerOriginal: true }),
-        mimeType: outputMimeType,
+        mimeType: webpEffort && key.endsWith(".png") ? "image/png" : outputMimeType,
         engine: isPdf ? engineName : undefined,
         // A long-edge cap lowers each page's DPI from its own size: the requested DPI would mis-scale coordinates, so a
         // capped render reports none.
@@ -871,6 +929,24 @@ export async function runLanes<T>(
  * line-start "Pages:" count: metadata such as the title prints before it and may contain newlines.
  */
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** cwebp emits a single VP8L chunk for the opaque PPM input. Read its fixed header only. */
+async function readLosslessWebpPage(file: string, maxEdge: number): Promise<{ bytes: Buffer; widthPx: number; heightPx: number }> {
+  const bytes = await readGuestResultFile(file, 64 * 1024 * 1024);
+  const invalid = () => new Error("Invalid lossless WebP raster output");
+  if (bytes.length < 26 || bytes.toString("latin1", 0, 4) !== "RIFF" ||
+      bytes.toString("latin1", 8, 16) !== "WEBPVP8L" || bytes[20] !== 0x2f) throw invalid();
+  const chunkSize = bytes.readUInt32LE(16);
+  const dimensions = bytes.readUInt32LE(21);
+  const widthPx = (dimensions & 0x3fff) + 1;
+  const heightPx = ((dimensions >>> 14) & 0x3fff) + 1;
+  // Poppler can ceil one side a pixel past the planned edge, including on square pages.
+  if (bytes.readUInt32LE(4) !== bytes.length - 8 || chunkSize <= 5 ||
+      20 + chunkSize + (chunkSize % 2) !== bytes.length ||
+      dimensions >>> 28 !== 0 || Math.max(widthPx, heightPx) > maxEdge + 1 ||
+      Math.min(widthPx, heightPx) > maxEdge || widthPx * heightPx > 16_000_000) throw invalid();
+  return { bytes, widthPx, heightPx };
+}
 
 /** A raster the VM wrote, read only when it is a regular file reached without following a link (local sandbox job dirs). */
 async function readRasterOutput(file: string): Promise<Buffer> {

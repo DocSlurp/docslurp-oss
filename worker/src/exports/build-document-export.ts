@@ -209,7 +209,7 @@ export async function* documentExportEntries(
   const folders = args.scope === "document"
     ? [args.root]
     : documentExportFolderNames(args.documents.map((row) => row.filename)).map((name) => `${args.root}/${name}`);
-  const keyOf = (uri: string) => keyFromStorageUri(uri, source.bucket);
+  const keyOf = (uri: unknown) => typeof uri === "string" ? keyFromStorageUri(uri, source.bucket) : null;
   const streamed = (key: string) => async (): Promise<ZipStreamBody> => await source.open(key);
 
   for (const [index, row] of args.documents.entries()) {
@@ -453,7 +453,7 @@ function exportReadme(
     "",
     "## Images",
     "",
-    "- `images/page-0001.png`: a rendered page image",
+    "- `images/page-0001.webp` or `images/page-0001.png`: a rendered page image",
     "- `images/page-0001/image-001.webp`: an image embedded in page 1, numbered by its occurrence on the page; masks sit beside the image they mask (`image-001.smask.webp`). An image repeated on several pages is stored once, at its first occurrence.",
     "- `images/index.json`: every embedded image occurrence with its page, occurrence, size, class and export path (`null` when the file is not included, with the reason)",
     "- In `<name>.md`, image links are relative to the document folder (`images/page-0001/image-001.webp`); in `pages/page-0001.md` they start with `../`. An image that is not in this export keeps only its alt text, and is listed below.",

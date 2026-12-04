@@ -31,7 +31,7 @@ A document export lays embedded images out so the Markdown can be stitched back 
 Report/
   Report.md                              ![Revenue](images/page-0001/image-001.webp)
   pages/page-0001.md                     ![Revenue](../images/page-0001/image-001.webp)
-  images/page-0001.png                   rendered page image (when kept)
+  images/page-0001.webp                  rendered page image (when kept, older images may be .png)
   images/page-0001/image-001.webp        occurrence 0 on page 1
   images/page-0001/image-001.smask.webp  its soft mask
   images/page-0003/image-002.webp

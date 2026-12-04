@@ -100,6 +100,7 @@ export type PageCharge =
   | { kind: "page-read"; mode: "ocr"; pages: number }
   /** Per page: the upgrade of a page already read by OCR to a Rich read (escalation). */
   | { kind: "page-upgrade"; from: "ocr"; to: "rich" }
+  /** Per page: a vision read with no prior page charge. */
   /** Per frame: an image's OCR frames past what admission priced, with every other image of the run's uncharged frames. */
   | { kind: "image-frames"; document: Document };
 

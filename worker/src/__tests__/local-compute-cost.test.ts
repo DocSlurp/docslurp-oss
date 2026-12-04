@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DISTINCT_TEST_PRICING, installTestPricing, OPEN_PRICING } from "@docslurp/shared";
 
 import {
   buildLocalComputePerformanceEvents,
   buildLocalComputeUsageEvent,
+  assertComputeRatesConfigured,
+  attributeAfterWork,
   buildAllocatedResourceObservation,
   calculateLocalComputeCost,
   resolveWorkerDeploymentProfile,
@@ -31,6 +33,37 @@ describe("Local Compute Cost Module", () => {
       expect(resolveWorkerDeploymentProfile({ DOCSLURP_COMPUTE_RATE_CARD: "other" }, 1).rates.cpuCentsPerSecond).toBe(0.001);
     } finally {
       installTestPricing(DISTINCT_TEST_PRICING);
+    }
+  });
+  it("passes the environment to the rate card, and refuses at startup a card that cannot price the placement", () => {
+    const seen: Array<NodeJS.ProcessEnv | undefined> = [];
+    installTestPricing({ internalCost: { ...OPEN_PRICING.internalCost, computeRates: (card, env) => {
+      seen.push(env);
+      if (card === "test-card" && env?.DOCSLURP_WORKER_REGION !== "iad") throw new Error("Unknown region");
+      return null;
+    } } });
+    try {
+      const env = { DOCSLURP_COMPUTE_RATE_CARD: "test-card", DOCSLURP_WORKER_REGION: "iad" } as NodeJS.ProcessEnv;
+      expect(assertComputeRatesConfigured(env).region).toBe("iad");
+      expect(seen.at(-1)).toBe(env);
+      expect(() => assertComputeRatesConfigured({ DOCSLURP_COMPUTE_RATE_CARD: "test-card" } as NodeJS.ProcessEnv))
+        .toThrow(/"test-card" cannot price this deployment: Unknown region/);
+    } finally {
+      installTestPricing(DISTINCT_TEST_PRICING);
+    }
+  });
+  it("logs a failed post-work attribution loudly and never throws", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let after = false;
+      expect(() => attributeAfterWork("worker-stage:extract", () => { throw new Error("Unknown region"); })).not.toThrow();
+      attributeAfterWork("ok", () => { after = true; });
+      expect(after).toBe(true);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0]![0])).toContain("status=attribution-failed");
+      expect(String(error.mock.calls[0]![0])).toContain("worker-stage:extract");
+    } finally {
+      error.mockRestore();
     }
   });
   it("prices CPU, memory, GPU, storage, and network resources", () => {

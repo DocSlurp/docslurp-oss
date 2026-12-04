@@ -105,7 +105,7 @@ export function resolveWorkerDeploymentProfile(
     ?? (lane === "heavy" ? "worker-full" : lane === "lean" ? "worker-lean" : "development");
 
   // A named rate card (DOCSLURP_COMPUTE_RATE_CARD) is the pricing provider's; per-rate env overrides still win.
-  const defaults = { ...DEFAULT_RATES, ...(pricing().internalCost.computeRates(env.DOCSLURP_COMPUTE_RATE_CARD) ?? {}) };
+  const defaults = { ...DEFAULT_RATES, ...(pricing().internalCost.computeRates(env.DOCSLURP_COMPUTE_RATE_CARD, env) ?? {}) };
 
   return {
     id: `${lane}:${workerClass}:${region}`,
@@ -144,6 +144,32 @@ export function resolveWorkerDeploymentProfile(
       ),
     },
   };
+}
+
+/**
+ * Startup check: the deployment profile (placement and the named compute rate card) resolves in this environment. The
+ * profile prices every stage's local compute after the work has run, so a rate card that cannot price this placement
+ * (for example an unknown region) must stop the worker before it polls for work, not surface per activity afterwards.
+ */
+export function assertComputeRatesConfigured(env: NodeJS.ProcessEnv = process.env): WorkerDeploymentProfile {
+  try {
+    return resolveWorkerDeploymentProfile(env);
+  } catch (error) {
+    throw new Error(`worker compute rate card ${JSON.stringify(env.DOCSLURP_COMPUTE_RATE_CARD ?? "")} cannot price this deployment: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+/**
+ * Runs a post-work cost attribution step. The work it describes has already run and been recorded as done, so a failure
+ * here (an unpriceable placement, a malformed observation) must never fail or replay the activity: it is logged loudly
+ * and the attribution is skipped.
+ */
+export function attributeAfterWork(label: string, attribute: () => void): void {
+  try {
+    attribute();
+  } catch (error) {
+    console.error(`[billing] status=attribution-failed step=${JSON.stringify(label)} error=${JSON.stringify(error instanceof Error ? error.message : String(error))}`);
+  }
 }
 
 export function calculateLocalComputeCost(

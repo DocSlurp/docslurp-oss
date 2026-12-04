@@ -92,6 +92,8 @@ export interface CommandPlan {
   readOnlyAssetDir?: string;
   /** Runs only in a malware scanner session (CommandRunner.withMalwareScanner); any other session refuses it. */
   requiresScanner?: boolean;
+  /** This command needs the production VM boundary even in development. */
+  requiresVm?: boolean;
   /** Page count for the wall-clock budget; defaults to the document in the perf context. */
   pages?: number;
   /** Explicit wall-clock budget, overriding the page-based one. */
@@ -832,6 +834,44 @@ export class CommandRunner {
       fileArgIndexes: [10, 11],
       supportsDoubleDash: true,
     });
+  }
+
+  async renderPdfPageWebp(source: string, output: string, page: number, dpi: number, maxEdgePx: number, effort: 1 | 6): Promise<CommandPlan> {
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isInteger(maxEdgePx) || maxEdgePx < 1 || maxEdgePx > 4000 ||
+        !Number.isFinite(dpi) || dpi <= 0 || dpi > 300 || (effort !== 1 && effort !== 6)) {
+      throw new Error("Invalid WebP page raster options");
+    }
+    // Poppler writes the same opaque RGB pixels as the PNG render, directly as PPM to the encoder.
+    // Only the WebP crosses the VM boundary. Shell operands are positional arguments, never script text.
+    const encode = [
+      'log=$(mktemp) || exit 1',
+      `trap 'rm -f -- "$log"' EXIT`,
+      'pdftoppm -cropbox -scale-to "$1" -r "$2" -f "$3" -l "$3" -singlefile -- "$4" | ' +
+        'prlimit --as=536870912 --cpu=30 --fsize=67108864 -- cwebp -lossless -exact -z "$5" -o "$6" -- - 2>"$log"',
+      'status=("${PIPESTATUS[@]}")',
+      // Poppler can receive SIGPIPE when cwebp reaches a resource cap. Only the encoder's capacity failures retry.
+      'if [[ ${status[1]} == 137 || ${status[1]} == 152 || ${status[1]} == 153 ]] || ' +
+        'grep -Eq "OUT_OF_MEMORY|BITSTREAM_OUT_OF_MEMORY" "$log"; then exit 75; fi',
+      'if (( status[0] != 0 || status[1] != 0 )); then cat "$log" >&2; exit 1; fi',
+    ].join("\n");
+    // Bound the whole encode pipeline: cwebp may be waiting on Poppler, or both can be CPU-throttled.
+    // GNU timeout signals their process group. The outer guest shell stays alive to report capacity.
+    const pipeline = [
+      'timeout --kill-after=2s 25s bash -o pipefail -c "$6" encode-pdf-webp "${@:1:5}" "$7"',
+      'status=$?',
+      'if (( status == 75 || status == 124 || status == 137 )); then rm -f -- "$7" || exit 1; exit 75; fi',
+      'exit "$status"',
+    ].join("\n");
+    return {
+      binary: "bash",
+      args: ["-o", "pipefail", "-c", pipeline, "render-pdf-webp", String(maxEdgePx), String(dpi), String(page), source, String(effort), encode, output],
+      available: await this.isAvailable("pdftoppm"),
+      readOnlyInputs: true,
+      requiresVm: true,
+      pages: 1,
+      timeoutMs: 60_000,
+      maxOutputBytes: 64 * 1024 * 1024,
+    };
   }
 
   /**
@@ -2062,7 +2102,7 @@ export class CommandRunner {
       // Every command that runs in a sandbox session (Poppler, Doppler, pandoc, image tasks, guest scripts) passes here,
       // so the VM-only floor is enforced per command, not only when the process's provider was chosen at startup. The
       // sandboxed PDF and OCR providers above are remote jobs by contract and do not use a session.
-      const vmOnly = vmOnlyParsing();
+      const vmOnly = plan.requiresVm || vmOnlyParsing();
       if (vmOnly) assertVmSession(session, plan);
       if (session.spawn && !vmOnly) {
         assertProcessTeardown(session);
@@ -2591,7 +2631,12 @@ async function stopRefusedChild(plan: CommandPlan, child: ChildProcess, containe
 function assertVmSession(session: SandboxSession, plan: CommandPlan): void {
   let refusal: unknown = null;
   try {
-    assertSandboxPolicy({ providerId: session.providerId, isolation: session.isolation, env: process.env });
+    assertSandboxPolicy({
+      providerId: session.providerId,
+      isolation: session.isolation,
+      env: process.env,
+      requireVm: plan.requiresVm,
+    });
     if (!session.run) throw new SandboxPolicyError(`parser sandbox provider '${session.providerId}' offers no remote run; refusing to start a parser on the worker host`);
   } catch (error) {
     refusal = error;

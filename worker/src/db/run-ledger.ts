@@ -59,6 +59,7 @@ type ProjectRunRow = {
   org_funded?: boolean | null;
   allow_china_providers?: boolean | null;
   project_id: string;
+  run_retention_days?: number | null;
   user_id: string;
   kind: string;
   status: string;
@@ -212,7 +213,8 @@ function runRowQuery(client: Sql<Record<string, unknown>>, runId: string) {
       (select o.funded_at is not null from organizations o where o.id = c.org_id) as org_funded,
       -- China-based providers only when the org and the run's project both allow them; no org is restricted.
       coalesce((select o.allow_china_providers from organizations o where o.id = c.org_id), false)
-        and coalesce((select w.allow_china_providers from projects w where w.id = r.project_id), false) as allow_china_providers
+        and coalesce((select w.allow_china_providers from projects w where w.id = r.project_id), false) as allow_china_providers,
+      (select w.run_retention_days from projects w where w.id = r.project_id and w.org_id = c.org_id) as run_retention_days
     from project_runs r
     cross join lateral (
       select coalesce(r.org_id, (select w.org_id from projects w where w.id = r.project_id)) as org_id
@@ -2354,6 +2356,7 @@ function mapRun(row: ProjectRunRow): ProjectRun {
     allowChinaProviders: row.allow_china_providers === true,
     userId: row.user_id,
     projectId: row.project_id,
+    runRetentionDays: row.run_retention_days,
     kind: row.kind,
     status: row.status,
     stage: row.stage,

@@ -53,7 +53,9 @@ beforeAll(async () => {
       values('run','o','u','w','bulk-upload','completed','completed',3,'{}','{
         "doc-1:markdown":"s3://bucket/md/doc-1.md",
         "doc-1:structured":"s3://bucket/st/doc-1.json",
+        "doc-1:page-1":"s3://bucket/pages/doc-1-1.webp",
         "doc-1:page-2":"s3://bucket/pages/doc-1-2.png",
+        "doc-1:page-3":44,
         "doc-1:html":"s3://bucket/html/doc-1.html",
         "doc-1:embeddings":"s3://bucket/embed/doc-1.json",
         "doc-1:canonical-document":"s3://bucket/missing.json",
@@ -84,6 +86,7 @@ beforeEach(async () => {
   deleted.length = 0;
   objects.set("md/doc-1.md", text("# Q3 plan\n\nPage one\n\nPage two\n"));
   objects.set("st/doc-1.json", text("{\"total\":3}"));
+  objects.set("pages/doc-1-1.webp", new Uint8Array([3, 4]));
   objects.set("pages/doc-1-2.png", new Uint8Array([1, 2]));
   objects.set("html/doc-1.html", text("<p>hi</p>"));
   objects.set("uploads/q3.pdf", text("%PDF"));
@@ -172,6 +175,7 @@ describe("buildDocumentExport", () => {
       "Finance/q3 plan/original/q3 plan.docx",
       "Finance/q3 plan/metadata.json",
       "Finance/Q3 plan (2)/original/Q3 plan.pdf",
+      "Finance/Q3 plan (2)/images/page-0001.webp",
       "Finance/Q3 plan (2)/images/page-0002.png",
       "Finance/Q3 plan (2)/outputs/html.html",
       "Finance/README.md",
@@ -208,7 +212,8 @@ describe("buildDocumentExport", () => {
       await buildDocumentExport({ sql, storage: storage as never }, "exp-scan");
       let names = Object.keys(unzip("exp-scan").files);
       expect(names.some((name) => name.includes("original/")), names.join(",")).toBe(false);
-      expect(names.some((name) => name.endsWith(".html") || name.includes("images/")), names.join(",")).toBe(false);
+      expect(names.some((name) => name.endsWith(".html") || name.endsWith("images/page-0002.png")), names.join(",")).toBe(false);
+      expect(names).toContain("Q3 plan/images/page-0001.webp");
       const files = unzip("exp-scan").files;
       const pageTwo = Object.keys(files).find((name) => name.endsWith("page-0002.md"));
       expect(pageTwo, Object.keys(files).join(",")).toBeDefined();

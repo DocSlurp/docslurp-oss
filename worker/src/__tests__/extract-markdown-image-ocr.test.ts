@@ -1,4 +1,5 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -10,13 +11,14 @@ import { SpendCheckUnavailableError, setSpendCheckConfig } from "../db/spend-che
 import { pushUsageEvent } from "../lib/perf-context.js";
 
 import { documentExtractorRegistry } from "../extractors/registry.js";
-import type { SandboxedOcrJob } from "../extractors/plugins.js";
-import type { Document, ProjectRun } from "../models.js";
+import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, type SandboxedOcrJob } from "../extractors/plugins.js";
+import type { Document, ProjectRun, UsageEvent } from "../models.js";
 import { PostgresPageBasisLedger } from "../db/page-basis-ledger.js";
 import { bindMemoryPageBasis, MemoryPageBasisLedger } from "../pipeline/page-basis-memory.js";
+import { MemoryOcrEscalationLog } from "../pipeline/checkpoint-store-memory.js";
 import { WorkflowState, type CheckpointStore } from "../pipeline/pipeline.js";
 import { ExtractMarkdownStage, OCR_MAX_CONSECUTIVE_FAILED_BATCHES, OCR_PDF_BATCH_PAGES } from "../stages/extract-markdown.js";
-import { fakeOcrRunner, ocrResultFor, type FakeFrame } from "../test/fake-ocr.js";
+import { fakeOcrRunner, ocrResultFor, pngHeader, type FakeFrame } from "../test/fake-ocr.js";
 import type { CommandRunner } from "../tools/runner.js";
 
 /*
@@ -70,6 +72,9 @@ async function harness(args: {
   doppler?: boolean;
   /** Storage writes fail with this error while it returns one for the key (a transient reset on a write). */
   putFails?: (key: string) => Error | null;
+  scanRasters?: boolean;
+  cachedScanRasters?: boolean;
+  corruptScanRasters?: boolean;
 }) {
   const scratch = await mkdtemp(path.join(tmpdir(), "docslurp-image-ocr-test-"));
   const attempted: string[] = [];
@@ -81,6 +86,14 @@ async function harness(args: {
       const value = objects.get(key);
       if (!value) throw Object.assign(new Error("missing"), { name: "NoSuchKey" });
       return value;
+    },
+    downloadToTempFile: async (key: string) => {
+      const directory = await mkdtemp(path.join(scratch, "raster-"));
+      const file = path.join(directory, key);
+      const header = pngHeader(100, 100);
+      if (args.corruptScanRasters) header.writeUInt32BE(0xffffffff, 16);
+      await writeFile(file, header);
+      return file;
     },
     deleteKeys: async (keys: string[]) => { keys.forEach(key => objects.delete(key)); },
     uri: (key: string) => `s3://test/${key}`,
@@ -117,6 +130,11 @@ async function harness(args: {
   } as unknown as CommandRunner & typeof ocr.runner;
   const stage = new ExtractMarkdownStage(runner, storage as any, {} as any);
   const internals = stage as any;
+  const renderScans = vi.fn(async ({ pageNumbers }: { pageNumbers: number[] }) => pageNumbers.map((pageNumber) => ({
+    pageNumber, artifactKey: `scan-${pageNumber}.png`, mimeType: "image/png", sizeBytes: 2500, widthPx: 100, heightPx: 100,
+    ...(args.cachedScanRasters ? { cacheHit: true, widthPx: null, heightPx: null } : {}),
+  })));
+  if (args.scanRasters) internals.rasters = { requestedEngine: "pdftoppm", renderSelectedPages: renderScans };
   const filename = args.filename ?? (args.format === "image" ? "scanned-memo.png" : "scan.pdf");
   const sourcePath = path.join(scratch, filename);
   await writeFile(sourcePath, "bytes");
@@ -144,7 +162,7 @@ async function harness(args: {
   state.artifactLedger.recordDocument("doc-1", "normalizedFormat", args.format);
   const richEvents = () => state.usageLedger.snapshot().filter((event) => event.metric === "ingest-page-ocr");
   return {
-    stage, state, ledger, attempted, configs, objects, manifests, runner, jobs: ocr.jobs, richEvents,
+    stage, state, ledger, attempted, configs, objects, manifests, runner, jobs: ocr.jobs, richEvents, renderScans,
     richIds: () => richEvents().map((event) => event.id),
     checkpoint: () => state.documentStage("doc-1", "extract-markdown"),
     text: () => [...objects.entries()].filter(([key]) => key.endsWith(".md")).map(([, bytes]) => bytes.toString("utf8")),
@@ -165,13 +183,14 @@ afterEach(() => {
  * Binds the harness's state to a store whose page basis is an in-memory ledger over the run's documents (page counts, the
  * run's counted TIFFs) that pauses the run past `balance` credits, and records the run events it appends.
  */
-function spendStore(h: Awaited<ReturnType<typeof harness>>, balance: number) {
+function spendStore(h: Awaited<ReturnType<typeof harness>>, balance: number, ocrEscalation?: MemoryOcrEscalationLog) {
   const ledger = new MemoryPageBasisLedger({ balance }).seed(h.state.documents);
   const events: Array<Record<string, unknown>> = [];
   const known: Record<string, unknown> = {
     getCompletedPages: async () => new Set<number>(),
     appendEvent: async (event: Record<string, unknown>) => { events.push(event); },
     pageBasisLedger: ledger,
+    ...(ocrEscalation ? { ocrEscalation } : {}),
   };
   const store = new Proxy(known, { get: (target, key: string) => target[key] ?? (async () => undefined) }) as unknown as CheckpointStore;
   h.state.bindStore(store);
@@ -1029,5 +1048,118 @@ describe("Smartest has no OCR step: scans and images are left for the vision mod
       await h.stage.run(h.state);
       expect(h.jobs[0]).toMatchObject({ kind: "pdf", pages: [2] });
     } finally { await h.cleanup(); }
+  });
+});
+
+describe("Auto PDF scan page reader", () => {
+  beforeEach(() => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER", "all");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
+  });
+  afterEach(() => resetExtractorPluginsForTest());
+
+  it.each(["0", "2"])("replays a completed hosted read from a cached scan (reader cap=%s)", async (cap) => {
+    vi.stubEnv("DOCSLURP_OCR_ESCALATION", "on");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER_MAX_PAGES", cap);
+    const h = await harness({ format: "pdf", pageCount: 2, scanRasters: true, cachedScanRasters: true,
+      extract: async () => ({ text: "Native layer\f\f" }) });
+    const document = h.state.documents[0]!;
+    Object.assign(document, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    const durable = new MemoryOcrEscalationLog();
+    const receipt: UsageEvent = { id: "prior-hosted-read", provider: "deepinfra", model: "test-model", metric: "ocr-escalation",
+      amount: 1, unit: "page", costCents: 0, inputTokens: 10, outputTokens: 10,
+      metadata: { documentId: document.id, pageNumber: 2, outcome: "completed" } };
+    await durable.recordOcrEscalationRead({ runId: h.state.run.id, documentId: document.id, pageNumber: 2,
+      status: "completed", text: "Durable scan transcription", model: "test-model", usageEvents: [receipt] });
+    spendStore(h, Infinity, durable);
+    const read = vi.fn(async () => ({ results: [], usage: [] }));
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
+      id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
+      maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5, read,
+    } });
+    try {
+      await h.stage.run(h.state);
+      expect(read).not.toHaveBeenCalled();
+      expect(h.jobs).toHaveLength(0);
+      expect(h.text()).toContain("Native layer\fDurable scan transcription");
+      const charges = h.state.usageLedger.snapshot().filter((event) => event.metric === "ingest-page-rich");
+      expect(charges).toHaveLength(1);
+      expect(charges[0]).toMatchObject({ id: "rich:run-1:doc-1:2", costCents: pageCredits("rich", 1) });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("leaves failed and unsent reader pages to VM OCR at the OCR-only rung", async () => {
+    vi.stubEnv("DOCSLURP_OCR_ESCALATION", "on");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER_MAX_PAGES", "2");
+    const h = await harness({ format: "pdf", pageCount: 4, scanRasters: true,
+      extract: async () => ({ text: "Native layer\f\f\f\f" }) });
+    const document = h.state.documents[0]!;
+    Object.assign(document, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    const durable = new MemoryOcrEscalationLog();
+    spendStore(h, Infinity, durable);
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
+      id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
+      maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5,
+      async read(job) {
+        expect(job.pages).toHaveLength(2);
+        return { results: [
+          { key: job.pages[0]!.key, status: "read", markdown: "Reader words" },
+          { key: job.pages[1]!.key, status: "failed", reason: "timeout" },
+        ], usage: [] };
+      },
+    } });
+    try {
+      await h.stage.run(h.state);
+      expect(h.renderScans).toHaveBeenCalledWith(expect.objectContaining({ pageNumbers: [2, 3] }));
+      expect(h.jobs[0]?.pages).toEqual([3, 4]);
+      expect(durable.reads.size).toBe(0);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it.each([
+    { privacyMode: "standard", cached: false, corrupt: false },
+    { privacyMode: "standard", cached: true, corrupt: false },
+    { privacyMode: "standard", cached: true, corrupt: true },
+    { privacyMode: "local-only", cached: false, corrupt: false },
+  ] as const)("routes scans with $privacyMode privacy (cached=$cached, corrupt=$corrupt)", async ({ privacyMode, cached, corrupt }) => {
+    const h = await harness({ format: "pdf", pageCount: 3, scanRasters: true, cachedScanRasters: cached, corruptScanRasters: corrupt, pipeline: { privacyMode },
+      extract: async () => ({ text: "Native layer\f\f\f" }),
+      frames: (job) => job.pages!.map((frame) => ({ frame, text: frame === 3 ? "" : `OCR words ${frame}` })),
+    });
+    Object.assign(h.state.documents[0]!, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    const read = vi.fn();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
+      id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
+      maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5,
+      async read(job) {
+        read(job);
+        expect(h.jobs).toHaveLength(0);
+        return { results: job.pages.map((page, i) => ({ key: page.key, status: "read", markdown: i === 0 ? "Reader words" : "..." })), usage: [] };
+      },
+    } });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      if (privacyMode === "standard" && !corrupt) {
+        expect(h.renderScans).toHaveBeenCalledWith(expect.objectContaining({ pageNumbers: [2, 3] }));
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ scope: { orgId: "org-1", runId: "run-1" } }));
+        expect(h.jobs[0]?.pages).toEqual([3]);
+        expect(h.text()).toContain("Native layer\fReader words\f");
+        expect(h.checkpoint()?.stats).toMatchObject({ ocrFailedPages: 1 });
+      } else {
+        expect(read).not.toHaveBeenCalled();
+        expect(h.renderScans).toHaveBeenCalledTimes(corrupt ? 1 : 0);
+        expect(h.jobs[0]?.pages).toEqual([2, 3]);
+      }
+      expect(h.richIds()).toEqual(["ocr:run-1:doc-1:2"]);
+    } finally {
+      await h.cleanup();
+    }
   });
 });

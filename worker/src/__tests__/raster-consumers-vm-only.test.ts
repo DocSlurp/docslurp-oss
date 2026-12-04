@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runLocalArtifactCommand } from "../extractors/local-artifact-adapters.js";
 import type { Document } from "../models.js";
-import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
+import { PdfRasterCache, PdfSourceCache, publishedPageWebpEffort } from "../pipeline/pdf-asset-cache.js";
 import { setDefaultParserSandbox, type InitializedParserSandbox } from "../sandbox/startup.js";
 import { watchSandboxInfrastructure } from "../sandbox/session-context.js";
 import { SandboxInfrastructureError, SandboxPolicyError, type SandboxCommand, type SandboxIsolation, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
@@ -104,6 +104,7 @@ async function consumerPlans(runner: CommandRunner, source: string, out: string)
     ["render-images pdftoppm", await runner.renderPageImages(source, path.join(out, "page"), 3)],
     ["raster cache pdfinfo sizes", await runner.pdfPageSizes(source, 1, 3)],
     ["raster cache pdftoppm range", await runner.renderPdfPageRange(source, path.join(out, "range"), 1, 3, 150)],
+    ["published WebP", await runner.renderPdfPageWebp(source, path.join(out, "page.webp"), 1, 150, 1650, 6)],
   ];
 }
 
@@ -312,5 +313,141 @@ describe("development keeps local parser sandboxes", () => {
     await expect(runner.run({ ...(await runner.pdfInfo(source)), available: true })).rejects.toThrow("host spawn reached for pdfinfo");
     expect(r.spawned).toEqual(["pdfinfo"]);
     expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining("reason=no-vm-boundary"));
+  });
+
+  it("refuses to start the WebP pipeline locally even in development", async () => {
+    const r = recorder();
+    const runner = new CommandRunner({ openSession: async () => localSession(r) });
+    const plan = await runner.renderPdfPageWebp(await hostilePdf(), path.join(await scratch("out"), "page.webp"), 1, 150, 1650, 1);
+    await expect(runner.run({ ...plan, available: true })).rejects.toBeInstanceOf(SandboxPolicyError);
+    expect(r.spawned).toEqual([]);
+  });
+
+  it("passes a bounded fractional DPI to the VM and refuses out-of-range options", async () => {
+    const runner = new CommandRunner();
+    const options = ["/source.pdf", "/page.webp", 1] as const;
+    const plan = await runner.renderPdfPageWebp(...options, 0.0001, 627, 1);
+    expect(plan.args.slice(5, 8)).toEqual(["627", "0.0001", "1"]);
+    expect(plan.requiresVm).toBe(true);
+    for (const dpi of [NaN, Infinity, 0, -0.99, 300.01]) {
+      await expect(runner.renderPdfPageWebp(...options, dpi, 627, 1)).rejects.toThrow("Invalid WebP page raster options");
+    }
+    await expect(runner.renderPdfPageWebp(...options, 149.98, 4001, 1)).rejects.toThrow("Invalid WebP page raster options");
+  });
+});
+
+describe("published WebP rasters", () => {
+  const valid = Buffer.from("524946461c000000574542505650384c0f0000002f000000000710fd8ffe0722a2ff0100", "hex");
+
+  async function renderFixture(write: (output: string) => Promise<void | number>, test: (cache: PdfRasterCache, putBytes: ReturnType<typeof vi.fn>) => Promise<void>, sizes = pdfinfoSizes(1, 3)) {
+    const r = recorder();
+    const stored = new Map<string, number>();
+    const putBytes = vi.fn(async (key: string, bytes: Buffer) => { stored.set(key, bytes.length); });
+    const runner = new CommandRunner({
+      openSession: async () => ({
+        ...vmSession(r),
+        run: async (command) => {
+          if (command.binary === "pdfinfo") return { exitCode: 0, stdout: sizes, stderr: "" };
+          expect(command.limits.maxOutputBytes).toBe(64 * 1024 * 1024);
+          if (command.binary === "pdftoppm") {
+            await writeFile(`${command.args.at(-1)}-1.png`, Buffer.from("89504e470d0a1a0a", "hex"));
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          expect(command.binary).toBe("bash");
+          const exitCode = await write(command.args.at(-1)!);
+          return { exitCode: exitCode ?? 0, stdout: "", stderr: "" };
+        },
+      }),
+    });
+    const sources = new PdfSourceCache(sourceStorage(HOSTILE_PDF) as never);
+    const storage = { ...rasterStorage, putBytes, objectSize: async (key: string) => stored.get(key) ?? null };
+    try {
+      await test(new PdfRasterCache(runner, storage, sources, { engine: "pdftoppm", pageSizeReuse: false }), putBytes);
+    } finally {
+      await sources.clear();
+    }
+  }
+
+  const args = () => ({ document: hashedDocument(HOSTILE_PDF), runId: "run-1", pageNumbers: [1], webpEffort: 1 as const });
+
+  it("stores a bounded lossless WebP with its own MIME and key, and reuses that key", async () => {
+    await renderFixture((output) => writeFile(output, valid), async (cache, putBytes) => {
+      const [page] = await cache.renderSelectedPages(args());
+      expect(page).toMatchObject({ mimeType: "image/webp", sizeBytes: valid.length, cacheHit: false });
+      expect(page!.artifactKey).toMatch(/\/page-1\.webp$/);
+      expect(putBytes).toHaveBeenCalledWith(page!.artifactKey, valid, "image/webp");
+      const [hit] = await cache.renderSelectedPages(args());
+      expect(hit).toMatchObject({ cacheHit: true, artifactUri: page!.artifactUri, mimeType: "image/webp" });
+      expect(putBytes).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("looks up cached rasters without rendering missing pages", async () => {
+    const render = vi.fn((output: string) => writeFile(output, valid));
+    await renderFixture(render, async (cache) => {
+      const params = { ...args(), pageNumbers: [1, 2], cachedOnly: true };
+      await expect(cache.renderSelectedPages(params)).resolves.toEqual([]);
+      expect(render).not.toHaveBeenCalled();
+      const [page] = await cache.renderSelectedPages(args());
+      await expect(cache.renderSelectedPages(params)).resolves.toEqual([
+        expect.objectContaining({ pageNumber: 1, cacheHit: true, artifactKey: page!.artifactKey }),
+      ]);
+      expect(render).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("falls back once in the VM and reuses its PNG URI after the encoder reaches capacity", async () => {
+    const encode = vi.fn(async () => 75);
+    await renderFixture(encode, async (cache, putBytes) => {
+      const [page] = await cache.renderSelectedPages(args());
+      expect(page).toMatchObject({ mimeType: "image/png", cacheHit: false });
+      expect(page!.artifactKey).toMatch(/\/page-1\.png$/);
+      expect(putBytes).toHaveBeenCalledWith(page!.artifactKey, expect.any(Buffer), "image/png");
+      const [hit] = await cache.renderSelectedPages(args());
+      expect(hit).toMatchObject({ cacheHit: true, artifactUri: page!.artifactUri, mimeType: "image/png" });
+      expect(encode).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("refuses a missing encoder without publishing a replacement", async () => {
+    await renderFixture(async () => 127, async (cache, putBytes) => {
+      await expect(cache.renderSelectedPages(args())).rejects.toThrow(/127/);
+      expect(putBytes).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["wrong magic", "truncated chunk", "oversized dimensions", "oversized file"])("does not publish %s", async (problem) => {
+    await renderFixture(async (output) => {
+      const bytes = Buffer.from(valid);
+      if (problem === "wrong magic") bytes[8]! |= 0x80;
+      if (problem === "oversized dimensions") bytes.writeUInt32LE(0x3fff, 21);
+      await writeFile(output, problem === "truncated chunk" ? bytes.subarray(0, -3) : bytes);
+      if (problem === "oversized file") {
+        const handle = await open(output, "r+");
+        try { await handle.truncate(64 * 1024 * 1024 + 1); } finally { await handle.close(); }
+      }
+    }, async (cache, putBytes) => {
+      await expect(cache.renderSelectedPages(args())).rejects.toThrow(/Invalid lossless WebP|guest result exceeds limit/);
+      expect(putBytes).not.toHaveBeenCalled();
+    });
+  });
+
+  it("rejects rounded dimensions beyond the final pixel ceiling", async () => {
+    const bytes = Buffer.from(valid);
+    bytes.writeUInt32LE(4000 | (3999 << 14), 21); // 4001 × 4000
+    await renderFixture((output) => writeFile(output, bytes), async (cache, putBytes) => {
+      await expect(cache.renderSelectedPages({ ...args(), dpi: 300 })).rejects.toThrow("Invalid lossless WebP raster output");
+      expect(putBytes).not.toHaveBeenCalled();
+    }, pdfinfoSizes(1, 3).replaceAll("612 x 792", "2000 x 1000"));
+  });
+
+  it("selects effort by run retention and honors the PNG switch", () => {
+    const env = { NODE_ENV: "production" };
+    expect(publishedPageWebpEffort(134, env)).toBe(1);
+    expect(publishedPageWebpEffort(135, env)).toBe(6);
+    expect(publishedPageWebpEffort(null, env)).toBe(1);
+    expect(publishedPageWebpEffort(undefined, env)).toBe(1);
+    expect(publishedPageWebpEffort(0, env)).toBe(1);
+    expect(publishedPageWebpEffort(30, { ...env, DOCSLURP_PAGE_IMAGE_FORMAT: "png" })).toBeUndefined();
   });
 });

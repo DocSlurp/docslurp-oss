@@ -34,6 +34,7 @@ import {
   buildLocalComputePerformanceEvents,
   buildLocalComputeUsageEvent,
   buildAllocatedResourceObservation,
+  attributeAfterWork,
   resolveWorkerDeploymentProfile,
 } from "./local-compute-cost.js";
 import { hasFailedDocumentStage } from "./document-health.js";
@@ -617,43 +618,46 @@ export function createStageExecution(deps: {
           + processStatsEnd.cpuSystemMs
           - processStatsStart.cpuSystemMs,
       ) / 1000;
-      const deploymentProfile = resolveWorkerDeploymentProfile();
-      const localObservation = buildAllocatedResourceObservation({
-        profile: deploymentProfile,
-        wallTimeMs: durationMs,
-        // A range shard does only its ranges. A fully checkpointed stage
-        // incurs orchestration cost, but processes no new pages.
-        pages: pageRanges
-          ? [...pageRanges.values()].reduce((total, ranges) => total + pagesInRanges(ranges), 0)
-          : completedDocs.length === documents.length
-            ? 0
-            : documents.reduce((total, document) => total + Math.max(1, document.pageCount), 0),
-        cold: false,
+      // The stage has run: a failure to price it must not fail the activity (it would replay the work). Logged, skipped.
+      attributeAfterWork(`worker-stage:${stageName}`, () => {
+        const deploymentProfile = resolveWorkerDeploymentProfile();
+        const localObservation = buildAllocatedResourceObservation({
+          profile: deploymentProfile,
+          wallTimeMs: durationMs,
+          // A range shard does only its ranges. A fully checkpointed stage
+          // incurs orchestration cost, but processes no new pages.
+          pages: pageRanges
+            ? [...pageRanges.values()].reduce((total, ranges) => total + pagesInRanges(ranges), 0)
+            : completedDocs.length === documents.length
+              ? 0
+              : documents.reduce((total, document) => total + Math.max(1, document.pageCount), 0),
+          cold: false,
+        });
+        state.usageLedger.enqueue(buildLocalComputeUsageEvent({
+          metric: "worker-stage",
+          profile: deploymentProfile,
+          observation: localObservation,
+          metadata: {
+            runId,
+            stage: stageName,
+            measurement: "allocated-capacity",
+            processCpuSeconds: cpuSeconds,
+            processPeakRssDeltaBytes: Math.max(0, peakRssDelta),
+          },
+        }));
+        state.pendingPerformance.push(...buildLocalComputePerformanceEvents({
+          scope: "run",
+          stageName,
+          profile: deploymentProfile,
+          observation: localObservation,
+          metadata: {
+            runId,
+            measurement: "allocated-capacity",
+            processCpuSeconds: cpuSeconds,
+            processPeakRssDeltaBytes: Math.max(0, peakRssDelta),
+          },
+        }));
       });
-      state.usageLedger.enqueue(buildLocalComputeUsageEvent({
-        metric: "worker-stage",
-        profile: deploymentProfile,
-        observation: localObservation,
-        metadata: {
-          runId,
-          stage: stageName,
-          measurement: "allocated-capacity",
-          processCpuSeconds: cpuSeconds,
-          processPeakRssDeltaBytes: Math.max(0, peakRssDelta),
-        },
-      }));
-      state.pendingPerformance.push(...buildLocalComputePerformanceEvents({
-        scope: "run",
-        stageName,
-        profile: deploymentProfile,
-        observation: localObservation,
-        metadata: {
-          runId,
-          measurement: "allocated-capacity",
-          processCpuSeconds: cpuSeconds,
-          processPeakRssDeltaBytes: Math.max(0, peakRssDelta),
-        },
-      }));
       console.log(
         `[temporal] run=${runId} stage=${stageName} status=completed durationMs=${durationMs} ` +
           `newArtifacts=${newArtifactKeys.length} ` +
