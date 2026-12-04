@@ -139,17 +139,7 @@ export const OCR_ROUTE_OPTIONS: readonly OcrRouteOption[] = Object.freeze([
     evalRef: "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261112-r2",
   },
   {
-    // The default escalation reader's second host (ocr-escalation-routes.ts), tried when Wafer refuses or cannot serve.
-    id: "scan-ocr/hosted-escalation-glm-morph",
-    reader: "hosted-escalation",
-    model: "llm://openrouter/z-ai/glm-5.3-flash",
-    tiers: ["balanced", "smart"],
-    // Pinned morph/fp8, escalation prompt: composite 0.927 (tolerant text 0.907, tables 0.931, math 1.000).
-    evalScore: 0.927,
-    evalRef: "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261117-pool-candidates",
-  },
-  {
-    // The last escalation reader, tried when both GLM hosts are refused or cannot serve.
+    // The last escalation reader, tried when the GLM route is refused or cannot serve.
     id: "scan-ocr/hosted-escalation",
     reader: "hosted-escalation",
     model: "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct",

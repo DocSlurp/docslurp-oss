@@ -216,6 +216,10 @@ describe("automatic call margin gate", () => {
     expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "fallback" })).toMatchObject({ allowed: true, minMargin: 0.8 });
     // Other call kinds keep the main margin as fallbacks.
     expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, role: "fallback" }).minMargin).toBe(2.5);
+    // A later reader in an escalation ladder (the OCR second read after its first route) is a fallback step too.
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0.8 });
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: false })).toMatchObject({ allowed: false, minMargin: 2.5 });
+    expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, fallbackStep: true }).minMargin).toBe(2.5);
   });
 
   it("reads the minimum margin from DOCSLURP_AUTOMATIC_MIN_MARGIN (default 1.3); an invalid value keeps the default", () => {

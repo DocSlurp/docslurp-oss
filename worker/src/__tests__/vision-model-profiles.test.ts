@@ -51,7 +51,7 @@ describe("per-model vision profiles", () => {
     expect(body.max_tokens).toBe(8_192);
     expect(body.temperature).toBe(0);
     expect(body.reasoning).toEqual({ effort: "none" });
-    expect(body.provider).toEqual({ only: ["fireworks"], sort: "latency", allow_fallbacks: true, max_price: visionMaxPrice(SNAPSHOT) });
+    expect(body.provider).toEqual({ only: ["fireworks"], sort: "latency", allow_fallbacks: true, data_collection: "deny", max_price: visionMaxPrice(SNAPSHOT) });
   });
 
   it("keeps the measured endpoint allowlist and price ceiling when prioritizing latency", async () => {

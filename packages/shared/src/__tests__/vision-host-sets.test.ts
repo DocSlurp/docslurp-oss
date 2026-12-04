@@ -17,8 +17,8 @@ afterEach(() => {
   setEndpointPricesForTests(null);
 });
 
-/** OpenRouter's endpoint listing retained when the host sets were widened. */
-const listing = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-03.json", import.meta.url), "utf8")) as {
+/** OpenRouter's endpoint listing retained when the host sets were last widened (Pareto Inference and Particle AI promoted). */
+const listing = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-04.json", import.meta.url), "utf8")) as {
   endpoints: Record<string, { tag: string; quantization: string; pricing: { prompt: string; completion: string; image?: string } }[]>;
   providers: Record<string, { headquarters: string | null; datacenters: string[] | null }>;
 };
@@ -39,7 +39,7 @@ describe("vision host sets", () => {
   });
 
   it("routes only measured hosts; a candidate is listed but never sent a page", () => {
-    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"]);
+    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["wafer/us", "pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"]);
     const candidates = GLM_53_FLASH_HOST_SET.hosts.filter((entry) => entry.quality === null).map((entry) => entry.host);
     for (const host of candidates) expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).not.toContain(host);
     for (const set of VISION_HOST_SETS) {
@@ -88,7 +88,8 @@ describe("vision host sets", () => {
       const missing = endpoints.filter((endpoint) => !TIER.test(endpoint.tag)
         && poolHostRegion(endpoint.tag) !== null && PROVIDER_REGIONS[endpoint.tag.split("/")[0]!]?.region !== "cn"
         && perM(endpoint.pricing.prompt) <= set.wide.inputUsdPerMTok + 1e-9 && perM(endpoint.pricing.completion) <= set.wide.outputUsdPerMTok + 1e-9
-        && !set.hosts.some((entry) => hostMatchesEndpoint(entry.host, endpoint.tag)));
+        && !set.hosts.some((entry) => hostMatchesEndpoint(entry.host, endpoint.tag))
+        && !Object.keys(set.excluded ?? {}).some((excluded) => hostMatchesEndpoint(excluded, endpoint.tag)));
       expect(missing.map((endpoint) => endpoint.tag), set.model).toEqual([]);
     }
   });
@@ -109,9 +110,11 @@ describe("vision host sets", () => {
 
   it("prices the default read at the dearest host its best band reaches, not the dearest host of its profile", () => {
     const glm = GLM_53_FLASH_HOST_SET;
-    // The 2026-12-03 listing of the routed hosts.
+    // The 2026-12-04 listing of the routed hosts.
     setEndpointPricesForTests({ [glm.model]: { endpoints: [
       { endpoint: "wafer/us", inputUsdPerMTok: 0.042, outputUsdPerMTok: 0.184 },
+      { endpoint: "pareto-inference/nvfp4", inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 },
+      { endpoint: "particle-ai/nvfp4", inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.4 },
       { endpoint: "friendli/zdr", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
       { endpoint: "inference-net/us", inputUsdPerMTok: 0.108, outputUsdPerMTok: 0.35 },
       { endpoint: "coreweave/nvfp4", inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.38 },
@@ -129,6 +132,23 @@ describe("vision host sets", () => {
     setEndpointPricesForTests(null);
     const capped = automaticCallMarginDecision("page-transcription", cappedVisionAutomaticRoute(uri, visionPrimaryCeiling(uri)), { env: {} });
     expect(capped).toMatchObject({ allowed: true, priceSource: "cap", price: glm.best });
+  });
+
+  it("keeps an unlisted host only with a served probe at or under the wide band, and never routes an excluded one", () => {
+    const probes = (listing as unknown as { probes: Record<string, { tag: string; served: string | null; inputUsdPerMTok?: number; outputUsdPerMTok?: number }[]> }).probes;
+    for (const set of VISION_HOST_SETS) {
+      const endpoints = listing.endpoints[set.model] ?? [];
+      for (const host of routedVisionHosts(set)) {
+        if (endpoints.some((endpoint) => hostMatchesEndpoint(host, endpoint.tag))) continue;
+        const probe = probes[set.model]?.find((entry) => entry.tag === host);
+        expect(probe?.served, `${set.model} ${host} is neither listed nor probed`).toBeTruthy();
+        expect(probe!.inputUsdPerMTok! * 1.25, host).toBeLessThanOrEqual(set.wide.inputUsdPerMTok + 1e-9);
+        expect(probe!.outputUsdPerMTok!, host).toBeLessThanOrEqual(set.wide.outputUsdPerMTok + 1e-9);
+      }
+      for (const excluded of Object.keys(set.excluded ?? {})) {
+        expect(routedVisionHosts(set).some((host) => hostMatchesEndpoint(excluded, host) || hostMatchesEndpoint(host, excluded)), excluded).toBe(false);
+      }
+    }
   });
 
   it("sends a fallback step under the widest ceiling the gate admits, then the best band", () => {

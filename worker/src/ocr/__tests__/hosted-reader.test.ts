@@ -189,7 +189,7 @@ describe("OCR escalation reads", () => {
     expect(fundedExecute).toHaveBeenCalledTimes(1);
   });
 
-  it("reads with GLM under its price ceiling on Wafer, then on Morph, then with Qwen when no host can serve GLM under either", async () => {
+  it("reads with GLM under its price ceiling on its measured hosts, then with Qwen when no host can serve GLM under it", async () => {
     const state = runState();
     const execute = stubExecute((args) => args.vision.modelUri === OCR_ESCALATION_GLM_MODEL
       ? new ProviderRoutingExclusionError(404, "No endpoints found matching your data policy and max_price")
@@ -197,15 +197,12 @@ describe("OCR escalation reads", () => {
     const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: ON, execute });
     const outcome = await outcomeWith([{ pageNumber: 1, text: "ocr 1", escalate: true }]);
     expect(await escalateOcrPages(outcome, reader, "doc-1")).toMatchObject({ replaced: 1, failed: 0 });
-    expect(execute.mock.calls.map((call) => call[0].vision.modelUri)).toEqual([OCR_ESCALATION_GLM_MODEL, OCR_ESCALATION_GLM_MODEL, OCR_ESCALATION_QWEN_MODEL]);
-    // Each GLM request carries its own ceiling and host; Qwen's carries none.
-    for (const index of [0, 1]) {
-      const ceiling = OCR_ESCALATION_ROUTES[index]!.priceCeiling!;
-      expect(execute.mock.calls[index]![0].priceCeiling).toEqual({ inputUsdPerMillion: ceiling.inputUsdPerMTok, outputUsdPerMillion: ceiling.outputUsdPerMTok, imageUsd: 0, hosts: ceiling.hosts });
-    }
+    expect(execute.mock.calls.map((call) => call[0].vision.modelUri)).toEqual([OCR_ESCALATION_GLM_MODEL, OCR_ESCALATION_QWEN_MODEL]);
+    // The GLM request carries its ceiling and hosts; Qwen's carries none.
+    const ceiling = OCR_ESCALATION_ROUTES[0]!.priceCeiling!;
+    expect(execute.mock.calls[0]![0].priceCeiling).toEqual({ inputUsdPerMillion: ceiling.inputUsdPerMTok, outputUsdPerMillion: ceiling.outputUsdPerMTok, imageUsd: 0, hosts: ceiling.hosts });
     expect(execute.mock.calls[0]![0].priceCeiling!.hosts).toEqual([...VISION_GLM_HOSTS]);
-    expect(execute.mock.calls[1]![0].priceCeiling!.hosts).toEqual(["morph/fp8"]);
-    expect(execute.mock.calls[2]![0].priceCeiling).toBeUndefined();
+    expect(execute.mock.calls[1]![0].priceCeiling).toBeUndefined();
     expect(outcome.pages[0]!.text).toBe("Qwen transcription");
   });
 
@@ -215,7 +212,7 @@ describe("OCR escalation reads", () => {
     const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: ON, execute });
     const outcome = await outcomeWith([1, 2].map((pageNumber) => ({ pageNumber, text: `ocr ${pageNumber}`, escalate: true })));
     expect(await escalateOcrPages(outcome, reader, "doc-1")).toMatchObject({ replaced: 0, failed: 0, skipped: { margin: 1 } });
-    expect(execute).toHaveBeenCalledTimes(3);
+    expect(execute).toHaveBeenCalledTimes(2);
     expect(state.usageLedger.snapshot().filter((event) => event.metric === "ingest-page-rich")).toEqual([]);
     expect(ocrEscalationStageStats(state.artifactLedger, "doc-1")).toMatchObject({ skippedPages: { "price-check": 2 } });
   });
@@ -237,8 +234,8 @@ describe("OCR escalation reads", () => {
     const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env, execute });
     const outcome = await outcomeWith(Array.from({ length: 30 }, (_, index) => ({ pageNumber: index + 1, text: `ocr ${index + 1}`, escalate: true })));
     expect(await escalateOcrPages(outcome, reader, "doc-1")).toMatchObject({ attempted: 30, replaced: 30, failed: 0, skipped: {} });
-    // Two GLM hosts refuse each page, Qwen reads it: 90 requests, none counted against the breaker or the budget.
-    expect(execute).toHaveBeenCalledTimes(90);
+    // GLM's hosts refuse each page, Qwen reads it: 60 requests, none counted against the breaker or the budget.
+    expect(execute).toHaveBeenCalledTimes(60);
     // The run's other vision reads are unaffected: the breaker is closed and a new call is admitted.
     expect(visionGuardFor(state).stop).toBeNull();
     await expect(withVisionCall(state, { documentId: "doc-2", pageNumber: 1, purpose: "page" }, async (gate) => { await gate.admit(); })).resolves.toBeUndefined();
@@ -248,23 +245,19 @@ describe("OCR escalation reads", () => {
     const state = runState();
     const execute = vi.fn(async (args: ExecuteArgs): Promise<VisionExecutionResult> => {
       await (args.gate as VisionRequestGate | null | undefined)?.admit();
-      // Wafer refuses (routing, unbilled); Morph is sent and never answers within its timeout.
-      if ((args as { priceCeiling?: { hosts: string[] } }).priceCeiling?.hosts.includes("wafer/us")) {
-        await (args.gate as VisionRequestGate | null | undefined)?.unbilled("routing", { provider: "openrouter", status: 404 });
-        throw new ProviderRoutingExclusionError(404, "No endpoints found matching your data policy and max_price");
-      }
+      // GLM is sent and never answers within its route's timeout.
       if (args.vision.modelUri !== OCR_ESCALATION_GLM_MODEL) throw new Error("Qwen must not be called");
       await new Promise((_resolve, reject) => args.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))));
       throw new Error("unreachable");
     });
-    const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: ON, execute, routeTimeoutMs: (route) => (route.timeoutMs ? 20 : undefined) });
+    const reader = createHostedOcrReader({ state, cfg: CFG, runner: {} as CommandRunner, env: ON, execute, routeTimeoutMs: (route) => (route.priceCeiling ? 20 : undefined) });
     const outcome = await outcomeWith([{ pageNumber: 1, text: "ocr 1", escalate: true }]);
     expect(await escalateOcrPages(outcome, reader, "doc-1")).toMatchObject({ replaced: 0, skipped: { "unknown-billed": 1 } });
-    expect(execute.mock.calls.map((call) => (call[0] as { priceCeiling?: { hosts: string[] } }).priceCeiling?.hosts)).toEqual([[...VISION_GLM_HOSTS], ["morph/fp8"]]);
+    expect(execute.mock.calls.map((call) => (call[0] as { priceCeiling?: { hosts: string[] } }).priceCeiling?.hosts)).toEqual([[...VISION_GLM_HOSTS]]);
     expect(outcome.pages[0]!.text).toBe("ocr 1");
     // The possible charge stays visible: one usage event of unknown cost, flagged, on the route that was sent.
     expect(state.usageLedger.snapshot().filter((event) => event.metadata?.possiblyBilled === true)).toEqual([
-      expect.objectContaining({ model: "z-ai/glm-5.3-flash", costCents: 0, metadata: expect.objectContaining({ outcome: "timeout", costSource: "unknown", poolMemberId: "ocr.llm.glm-5.3-flash+morph.us" }) }),
+      expect.objectContaining({ model: "z-ai/glm-5.3-flash", costCents: 0, metadata: expect.objectContaining({ outcome: "timeout", costSource: "unknown", poolMemberId: "ocr.llm.glm-5.3-flash+wafer.eu+us" }) }),
     ]);
     // A read that returned nothing charges no page: no Rich (or OCR) page charge for the timed-out read.
     expect(state.usageLedger.snapshot().filter((event) => /^(ocr|rich):/.test(event.id ?? ""))).toEqual([]);

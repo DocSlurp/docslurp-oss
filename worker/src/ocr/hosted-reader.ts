@@ -174,7 +174,9 @@ export function createHostedOcrReader(args: {
         if (purpose === "ocr-escalation") {
           const automatic = ocrEscalationAutomaticRoute(reader);
           await prepareAutomaticCallPrices("page-transcription", [automatic]);
-          decision = admitAutomaticCall("page-transcription", automatic, purpose, { role: "escalation" });
+          // A reader after the first is a step down the second-read ladder: the page keeps its poor first read unless it
+          // serves, so it is held to the fallback margin (owner, 2026-12-03: gradual steps, small per-call losses accepted).
+          decision = admitAutomaticCall("page-transcription", automatic, purpose, { role: "escalation", fallbackStep: readerIndex > 0 });
           if (!decision.allowed) {
             if (!refusal || refusal.reason !== "margin") refusal = new HostedOcrSkipped("margin", `${purpose} refused by the automatic-call gate (${decision.reason})`);
             recordPoolFailover("ocr", memberId, nextMember(readerIndex), "margin");

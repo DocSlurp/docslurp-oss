@@ -11,12 +11,8 @@
  *   pooled production route); OpenRouter endpoint listing, 2026-12-03: $0.042 / $0.184 per 1M prompt / completion
  *   tokens, no per-image fee. When no host is under the ceiling, OpenRouter refuses the request (nothing billed) and the
  *   next reader is tried.
- * - GLM 5.3 Flash on Morph's US endpoint (morph/fp8), under its own ceiling: a second, independent GLM host, so the read
- *   survives Wafer refusing or being unavailable. Morph's hosting region is OpenRouter's provider datacenters metadata
- *   (US). Measured on the page-OCR development split on 2026-11-17 (dev-page-ocr-20261117-pool-candidates, escalation
- *   prompt): composite 0.927 (tolerant text 0.907, tables 0.931, math 1.000), within 0.01 of the best measured second
- *   reader; slow (p50 54 s a page), which is why it follows Wafer. OpenRouter endpoint listing, 2026-11-17: $0.06 / $0.173
- *   per 1M prompt / completion tokens, no per-image fee.
+ * - (Morph's US endpoint was the second GLM host until it stopped listing GLM 5.3 Flash, 2026-12-03/04; the GLM route
+ *   above now spans every measured GLM host under the best band.)
  * - Qwen3-VL 30B A3B on DeepInfra's own API, at its list price.
  *
  * Each route is one member of the `ocr` capability pool's second-read stage (capability-pools.ts), in this order.
@@ -49,13 +45,6 @@ export const OCR_ESCALATION_ROUTES: readonly OcrEscalationRoute[] = Object.freez
     optionId: "scan-ocr/hosted-escalation-glm",
     model: OCR_ESCALATION_GLM_MODEL,
     priceCeiling: visionBandCeiling(GLM_53_FLASH_HOST_SET, "best"),
-  },
-  {
-    optionId: "scan-ocr/hosted-escalation-glm-morph",
-    model: OCR_ESCALATION_GLM_MODEL,
-    priceCeiling: Object.freeze({ inputUsdPerMTok: 0.065, outputUsdPerMTok: 0.19, imageUsd: 0, hosts: Object.freeze(["morph/fp8"]) }),
-    // Slow host (p50 54 s, p90 146 s on the benchmark): bounded so a stalled read moves on to Qwen.
-    timeoutMs: 180_000,
   },
   { optionId: "scan-ocr/hosted-escalation", model: OCR_ESCALATION_QWEN_MODEL, priceCeiling: null },
 ]);

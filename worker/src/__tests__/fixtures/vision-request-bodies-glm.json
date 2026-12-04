@@ -29,6 +29,7 @@
     },
     "provider": {
       "allow_fallbacks": true,
+      "data_collection": "deny",
       "max_price": {
         "prompt": 0.15,
         "completion": 0.5,
@@ -37,9 +38,11 @@
       },
       "only": [
         "wafer/us",
+        "pareto-inference",
         "friendli",
         "inference-net/us",
         "coreweave",
+        "particle-ai",
         "inceptron",
         "deepinfra",
         "venice"

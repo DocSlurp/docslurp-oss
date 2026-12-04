@@ -41,7 +41,7 @@ describe("worker capability pools at startup", () => {
     const lines: string[] = [];
     const pools = initializeCapabilityPools({}, (line) => lines.push(line));
     expect(pools.text).toEqual([]);
-    expect(pools.ocr.length).toBe(3);
+    expect(pools.ocr.length).toBe(2);
     expect(lines[0]).toMatch(/^\[capability-pools\] text=none ocr=ocr\.llm\.glm-5\.3-flash\+wafer\.eu\+us\*/);
     expect(activeCapabilityPools()).toBe(pools);
   });
@@ -76,9 +76,9 @@ describe("worker capability pools at startup", () => {
     const LUNA = "llm://openrouter/openai/gpt-6-luna";
     const QWEN = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
     const steps = (model: string, env: Record<string, string>, inherited = false) => visionFallbackLadder(model, env, undefined, inherited).map((member) => member.id);
-    // The inherited default: GLM on its pool route's other hosts, then the OCR pool's Qwen (GLM's OCR routes are the same
-    // model, already in the ladder). Luna is not an automatic step while no endpoint with its hosts' tags is listed.
-    expect(visionFallbackLadder(GLM, {}, undefined, true).map((member) => member.model)).toEqual([GLM, QWEN]);
+    // The inherited default: GLM on its pool route's other hosts, then Luna on its probed US hosts, then the OCR pool's
+    // Qwen (GLM's OCR routes are the same model, already in the ladder).
+    expect(visionFallbackLadder(GLM, {}, undefined, true).map((member) => member.model)).toEqual([GLM, LUNA, QWEN]);
     expect(steps(GLM, {}, true)[0]).toBe("vision.llm.glm-5.3-flash.eu+us");
     // A project's own GLM pick does not retry the same model; Luna's ladder reaches GLM and then Qwen.
     expect(visionFallbackLadder(GLM, {}).map((member) => member.model)).toEqual([QWEN]);

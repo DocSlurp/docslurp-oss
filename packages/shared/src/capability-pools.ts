@@ -217,16 +217,14 @@ function llmMember(spec: {
   });
 }
 
-const CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261117-pool-candidates";
 const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
 const QWEN_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261114-gpu-tier";
+const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
 
 /** Engine labels of the OCR second-read routes, by OCR route option id (OCR_ESCALATION_ROUTES). */
 const SECOND_READ_MEASUREMENTS: Readonly<Record<string, { engine: string; quality: PoolMeasurement | null; pagesPerDollar: PoolMeasurement | null }>> = {
   // Pinned wafer/us, markdown-transcription (the escalation prompt): composite 0.932 (text 0.918, tables 0.927, math 1.000).
   "scan-ocr/hosted-escalation-glm": { engine: "glm-5.3-flash+wafer", quality: { value: 0.932, evalRef: GLM_WAFER_RUN }, pagesPerDollar: { value: 3454, evalRef: GLM_WAFER_RUN } },
-  // Pinned morph/fp8, escalation prompt: composite 0.927 (text 0.907, tables 0.931, math 1.000); p50 54 s a page.
-  "scan-ocr/hosted-escalation-glm-morph": { engine: "glm-5.3-flash+morph", quality: { value: 0.927, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 3549, evalRef: CANDIDATES_RUN } },
   // Production route and prompt: composite 0.913 (text 0.922, tables 0.874, math 0.989).
   "scan-ocr/hosted-escalation": { engine: "qwen3-vl-30b-a3b+deepinfra", quality: { value: 0.913, evalRef: QWEN_RUN }, pagesPerDollar: null },
 };
@@ -256,11 +254,11 @@ const GLM_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GLM_53
 const LUNA_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GPT_6_LUNA_HOST_SET, "wide");
 
 const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
-  // Production vision prompt (page-markdown-latex), pinned Bedrock us-east-1: composite 0.931 (text 0.928, tables 0.904,
-  // math 1.000). Azure us with the transcription prompt: 0.935. Not an automatic fallback while the listing shows no
-  // endpoint with either measured host's tag (2026-12-03: only untagged and `global` ones); still selectable by name.
+  // Production vision prompt (page-markdown-latex) on both US hosts, two repeats each (2026-12-04): composite 0.930 on
+  // average (Bedrock us-east-1 0.935 and 0.922, Azure us 0.929 and 0.932; 67/67 pages); 1,647 pages per $1 cold-cache.
+  // Both hosts are missing from OpenRouter's listings but serve from their own regional endpoints (vision-host-sets.ts).
   llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: LUNA_FALLBACK_CEILING.hosts,
-    automaticFailover: false, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate",
+    automaticFailover: true, quality: { value: 0.93, evalRef: US_HOSTS_RUN }, pagesPerDollar: { value: 1647, evalRef: US_HOSTS_RUN }, admission: "margin-gate",
     priceCeiling: LUNA_FALLBACK_CEILING }),
   // This member describes the GLM fallback route: the default read's hosts under the model's list price instead of its
   // best band. The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
