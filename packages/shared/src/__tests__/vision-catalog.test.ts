@@ -189,7 +189,9 @@ describe("hosted vision catalog limits", () => {
       expect(isProhibitedPremiumModelId(spec.id), spec.id).toBe(false);
       if (!spec.tokenPricing) continue;
       if (visionModelRefusal(spec.id)) {
-        expect(visionModelImageTokenBound(spec.id), spec.id).toBeNull();
+        // Refused for want of a bound, except a route refused only outside an attested OpenAI data residency, which
+        // keeps the bound it is weighed with once admitted.
+        if (!("requiresOpenAiResidency" in spec)) expect(visionModelImageTokenBound(spec.id), spec.id).toBeNull();
         expect(visionModelUriProblem(spec.uri), spec.uri).toMatch(/is not admitted/);
         continue;
       }

@@ -25,6 +25,7 @@ import { automaticCallMarginDecision, visionAutomaticRoute, type AutomaticCallDe
 import { cappedVisionAutomaticRoute, OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, type OcrEscalationPriceCeiling, type OcrEscalationRoute } from "./ocr-escalation-routes.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
 import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, routedVisionHosts, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
+import { openAiResidency, type OpenAiResidency } from "./openai-residency.js";
 
 export const POOL_CAPABILITIES = ["text", "ocr", "vision"] as const;
 export type PoolCapability = (typeof POOL_CAPABILITIES)[number];
@@ -267,9 +268,40 @@ const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
     priceCeiling: GLM_FALLBACK_CEILING }),
 ]);
 
-/** Core's LLM members, in pool order. */
-export function builtinLlmPoolMembers(routes: readonly OcrEscalationRoute[] = OCR_ESCALATION_ROUTES): LlmPoolMember[] {
-  return [...secondReadMembers(routes), ...VISION_MEMBERS];
+/** GPT-6 Luna on OpenAI's own API (vision catalog entry `llm://openai/gpt-6-luna`), under an attested data residency. */
+export const OPENAI_DIRECT_LUNA_MODEL = "llm://openai/gpt-6-luna";
+
+/**
+ * GPT-6 Luna on OpenAI's regional API (openai-residency.ts): it takes the OpenRouter Luna member's place when the worker
+ * attests OpenAI data residency. Its region is the attestation (`deployment` evidence), checked against the configured
+ * base URL at startup; it names no OpenRouter hosts and sends no `max_price` (OpenAI bills its list price, plus 10% on
+ * regional endpoints, priced through the catalog).
+ */
+// Production vision prompt (page-markdown-latex) on OpenAI's US data-residency endpoint, two repeats (2026-12-04):
+// composite 0.931 and 0.932, 67/67 pages each, no content-filter refusals; 1,514 pages per $1 at the residency price
+// with a cold prompt cache (3,210 with a warm one).
+const OPENAI_DIRECT_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-openai-direct";
+
+function directOpenAiLunaMember(residency: OpenAiResidency): LlmPoolMember {
+  const regions = [Object.freeze({ region: residency.region, evidence: "deployment" as const, source: residency.source, checked: "2026-12-04" })];
+  return Object.freeze({
+    id: poolMemberId("vision", "llm", "gpt-6-luna+openai", residency.region), capability: "vision" as const, kind: "llm" as const, stage: "read" as const,
+    engine: "gpt-6-luna+openai", region: residency.region, regions: Object.freeze(regions), automaticFailover: true,
+    quality: { value: 0.931, evalRef: OPENAI_DIRECT_RUN }, pagesPerDollar: { value: 1514, evalRef: OPENAI_DIRECT_RUN },
+    admission: "margin-gate" as const, builtin: true, model: OPENAI_DIRECT_LUNA_MODEL,
+    hosts: Object.freeze([]), priceCeiling: null,
+  });
+}
+
+/**
+ * Core's LLM members, in pool order. With an attested OpenAI data residency (`residency`), GPT-6 Luna's vision member
+ * reads on OpenAI's regional API instead of its OpenRouter hosts.
+ */
+export function builtinLlmPoolMembers(routes: readonly OcrEscalationRoute[] = OCR_ESCALATION_ROUTES, residency: OpenAiResidency | null = null): LlmPoolMember[] {
+  const vision = residency
+    ? VISION_MEMBERS.map((member) => (member.model === "llm://openrouter/openai/gpt-6-luna" ? directOpenAiLunaMember(residency) : member))
+    : VISION_MEMBERS;
+  return [...secondReadMembers(routes), ...vision];
 }
 
 /** A built-in service that runs inside this deployment (customer-owned local execution). */
@@ -324,7 +356,8 @@ export function resolveCapabilityPools(args: {
   env?: Record<string, string | undefined>;
 } = {}): CapabilityPools {
   const services = args.services ?? [];
-  const llm = args.llm ?? builtinLlmPoolMembers();
+  // An invalid OPENAI_DATA_RESIDENCY (or one its OPENAI_BASE_URL does not match) throws here: the caller refuses to start.
+  const llm = args.llm ?? builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, openAiResidency(args.env ?? (typeof process !== "undefined" ? process.env : {})));
   const env = args.env ?? (typeof process !== "undefined" ? process.env : {});
   const all: CapabilityPoolMember[] = [...services, ...llm];
   const ids = new Set<string>();
@@ -384,6 +417,10 @@ export function capabilityPoolRegionProblems(pools: CapabilityPools): string[] {
         if (!ok) problems.push(`${member.id}: region ${String(entry.region)} (${String(entry.evidence)}) is not US, EU, an unpinned plugin service or this deployment`);
       }
       if (member.kind === "llm") {
+        // A member with no hosts reaches one direct provider: only its deployment's attestation may state that region.
+        if (member.hosts.length === 0 && !member.regions.every((entry) => entry.evidence === "deployment")) {
+          problems.push(`${member.id}: no hosts and no deployment attestation of its region`);
+        }
         for (const host of member.hosts) {
           const stated = poolHostRegion(host);
           if (!stated) problems.push(`${member.id}: host ${host} has no stated US or EU region`);
