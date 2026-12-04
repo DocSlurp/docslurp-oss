@@ -57,6 +57,8 @@ describe("vision request bodies", () => {
         expected.provider.sort = "latency";
         expected.provider.only = ["fireworks"];
       }
+      // Every OpenRouter vision attempt now asks for hosts that do not store or train on prompts.
+      if (expected.provider) expected.provider.data_collection = "deny";
       expect(actual[key], key).toEqual(expected);
     }
   });

@@ -30,6 +30,8 @@ let glmOutage: boolean;
 let glmBestBandDown: boolean;
 /** Qwen on DeepInfra: no host can serve the request. */
 let qwenOutage: boolean;
+/** Luna: no host can serve the request, even when it is reached as a fallback step. */
+let lunaDown: boolean;
 /** GLM answers 429 this many times before serving. */
 let glmThrottles: number;
 beforeEach(() => {
@@ -37,6 +39,7 @@ beforeEach(() => {
   vi.stubEnv("AI_PROVIDER_MAX_INLINE_WAIT_MS", "1");
   glmBestBandDown = false;
   qwenOutage = false;
+  lunaDown = false;
   lunaAnswer = "routing";
   glmOutage = false;
   vi.stubEnv("DOCSLURP_VISION_POOL_FALLBACK", "on");
@@ -49,7 +52,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     bodies.push(body);
-    if (body.model === "openai/gpt-6-luna" && !glmOutage) {
+    if (body.model === "openai/gpt-6-luna" && (lunaDown || !glmOutage)) {
       if (lunaAnswer === "bad-request") return new Response(JSON.stringify({ error: { message: "invalid image" } }), { status: 400 });
       if (lunaAnswer === "filtered") {
         return new Response(JSON.stringify({ model: body.model, provider: "Azure", choices: [{ message: { content: "Partial" }, finish_reason: "content_filter" }], usage: { prompt_tokens: 3_000, completion_tokens: 10 } }),
@@ -97,7 +100,7 @@ async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: 
 }
 
 describe("vision capability pool: the deployment's default fallback", () => {
-  it("steps down the ladder on a routing outage: GLM's best band, GLM at its list price, then the OCR pool's Qwen", async () => {
+  it("steps down the ladder on a routing outage: GLM's best band, GLM at its list price, then Luna on its US hosts", async () => {
     glmOutage = true;
     const calls: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
@@ -106,9 +109,10 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true, onPrepareImage }, defaultVisionConfig);
 
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
-    // Luna is not an automatic step while no endpoint with its hosts' tags is listed.
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us" } });
-    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    // Luna is an automatic step on its probed US hosts (measured 2026-12-04), ahead of the OCR pool's Qwen.
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.gpt-6-luna.us" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
+    expect(bodies[2]!.provider.only).toEqual(["amazon-bedrock/us-east-1", "azure/us"]);
     expect(bodies.slice(0, 2).map((body) => body.provider.only)).toEqual([VISION_GLM_HOSTS, VISION_GLM_HOSTS]);
     // The default read goes under GLM's best band, its fallback step under GLM's list price; no image fee.
     expect(bodies.slice(0, 2).map((body) => body.provider.max_price)).toEqual([
@@ -120,6 +124,15 @@ describe("vision capability pool: the deployment's default fallback", () => {
       expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
       expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
     ]);
+  });
+
+  it("reaches the OCR pool's Qwen when GLM and Luna are both down", async () => {
+    glmOutage = true;
+    lunaDown = true;
+    installTestPricing({ automaticCallValueUsd: () => 1 });
+    const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
   });
 
   // Council H1: under its best band the default read may reach one host. A failing host costs one request (no transport
@@ -146,12 +159,13 @@ describe("vision capability pool: the deployment's default fallback", () => {
   // Council M1: a ladder that runs out on unbilled routing refusals keeps the page's text; it never fails the document.
   it("keeps the page's text, failing open, when every step is refused or unavailable unbilled", async () => {
     glmOutage = true;
+    lunaDown = true;
     qwenOutage = true;
     installTestPricing({ automaticCallValueUsd: (call) => (call.role === "fallback" ? 1 : Number.NaN) });
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toBeInstanceOf(VisionLadderExhaustedError);
     expect(shouldFailOpenVisionError(result)).toBe(true);
-    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
   });
 
   it("serves the inherited default from GLM's other hosts when its profile is refused on margin (no drop to text)", async () => {
@@ -208,8 +222,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
 
     expect(onPrepareImage).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page" } });
-    // GLM's other hosts are down too, so the ladder reaches the OCR pool's Qwen.
-    expect(bodies.map(body => body.model)).toEqual(["z-ai/glm-5.3-flash", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    // GLM's other hosts are down too, so the ladder reaches Luna on its US hosts.
+    expect(bodies.map(body => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
     expect(calls[1]).toMatchObject({ role: "fallback", primaryBilled: false });
   });
 

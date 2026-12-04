@@ -9,12 +9,40 @@ region is decided, and what DocSlurp records.
 
 China-based providers are **allowed** by default (`allowChinaProviders: true` on organizations and projects).
 
-- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Friendli,
-  InferenceNet US, CoreWeave, Inceptron (EU), DeepInfra and Venice. GPT-6 Luna uses Amazon Bedrock us-east-1
-  and Azure US. Each model's hosts, and the candidates that wait for a quality measurement (for GLM: Pareto
-  Inference, Fireworks and Particle AI), are listed in `packages/shared/src/vision-host-sets.ts`
-  ([vision host sets](model-configuration.md#vision-host-sets)). When a project picks
-  `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses Fireworks or Parasail based on recent latency.
+- **Vision (Vision pages):** the default model is `z-ai/glm-5.3-flash`, served by Wafer US, Pareto Inference,
+  Friendli, InferenceNet US, CoreWeave, Particle AI, Inceptron (EU), DeepInfra and Venice. GPT-6 Luna uses
+  Amazon Bedrock us-east-1 and Azure US: both are regional endpoints OpenRouter serves without listing them, so
+  each is kept on a probe that it serves from its own endpoint. Each model's hosts are listed in
+  `packages/shared/src/vision-host-sets.ts` ([vision host sets](model-configuration.md#vision-host-sets)).
+- **OpenAI data residency (vision fallback):** with `OPENAI_DATA_RESIDENCY=us` (or `eu`) and `OPENAI_BASE_URL` set to
+  exactly that region's endpoint (`https://us.api.openai.com/v1` or `https://eu.api.openai.com/v1`), the vision pool
+  reads its GPT-6 Luna fallback step on OpenAI's own regional API (`llm://openai/gpt-6-luna`, member
+  `vision.llm.gpt-6-luna+openai.us`) ahead of the OpenRouter Luna member, which stays in the pool without automatic
+  failover for projects that pick Luna on OpenRouter. OpenAI bills regional endpoints at a 10% uplift; the price is
+  retained in `docs/evals/openai-residency-prices-2026-12-04.json`.
+  - **The key's project is checked at startup.** OpenAI's regional endpoint serves a key from a project without data
+    residency too, so the endpoint proves nothing on its own; a residency project's key, though, is refused outside its
+    region (`docs/evals/openai-residency-key-probe-2026-12-04.json`). Once per process, before the pools are resolved,
+    the worker (and its preflight) sends `GET https://api.openai.com/v1/models` (a fixed URL, no tokens billed,
+    redirects refused, 5-second timeout) with the platform key. Only a 401 `incorrect_hostname` whose message names the
+    attested regional host (`us.api.openai.com`) admits the direct member. Any other answer (200, another error or
+    host, a network failure, a timeout) logs an error with the status and error code and keeps GPT-6 Luna on its
+    OpenRouter hosts with automatic failover, as without the attestation; the worker still starts.
+  - **Startup refuses** a set attestation whose `OPENAI_BASE_URL` (trimmed, trailing slashes ignored) is not exactly
+    the region's endpoint, or an empty `OPENAI_API_KEY`. A direct read OpenAI refuses (400, 401, 403, 404) is logged as
+    an error and the ladder moves on to the next step; a content-filtered direct read is not resent.
+  - **No per-request retention flag:** unlike OpenRouter's `provider.data_collection: "deny"`, the direct request
+    carries no no-retention setting; retention follows the OpenAI project's own data controls.
+  - **`OPENAI_BASE_URL` is shared** with OpenAI embeddings and chat: setting it to the regional endpoint moves all of
+    this deployment's OpenAI traffic to that project and region, not only page reads.
+  - Unset, OpenAI's own API (which processes a project without data residency globally) carries no page reads.
+    `llm://openai/gpt-6-luna` runs only as the pool's ladder step, never as a project's model or named fallback, and
+    explicit `llm://openrouter/openai/gpt-6-luna` choices, chat and the chart generator stay on OpenRouter either way.
+  When a project picks `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses among Fireworks endpoints based on
+  recent latency.
+- **Data collection:** every vision read on OpenRouter (page reads, OCR second reads and their retries and fallbacks)
+  carries `provider.data_collection: "deny"`, so a page image only reaches hosts whose policy is not to store or
+  train on prompts, whatever the routing account's own setting. Every routed vision host serves under it.
 - **Text and chat:** GLM and DeepSeek models are sorted by price among hosts serving FP8 or better weights
   (`packages/shared/src/openrouter-routing.ts`). Other models use OpenRouter's default routing.
 
@@ -115,7 +143,7 @@ statement recorded with its source and checked date: the provider's documentatio
 that list only the US or only EU countries (a provider listing a non-EU country beside an EU one, such as
 Finland and Iceland, does not qualify). Headquarters never count. Provider-level statements added 2026-12-03
 from `datacenters`: Pareto Inference, CoreWeave, Particle AI and Venice (US), Inceptron (Finland, EU); the
-listing is retained in `docs/evals/vision-route-prices-2026-12-03.json`. A Chinese-owned provider stays `cn` even when its listed datacenters are
+listing is retained in `docs/evals/vision-route-prices-2026-12-03.json`, and the 2026-12-04 one (Pareto Inference and Particle AI promoted, GPT-6 Luna's unlisted US endpoints probed) in `docs/evals/vision-route-prices-2026-12-04.json`. A Chinese-owned provider stays `cn` even when its listed datacenters are
 outside China (MiniMax and SiliconFlow list US datacenters).
 
 **Refresh:** fetch the providers endpoint, regenerate the rows, keep the Chinese-owned list, review every

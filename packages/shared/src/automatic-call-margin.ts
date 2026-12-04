@@ -52,7 +52,9 @@ export const AUTOMATIC_CALL_PLANNING_TOKENS: Readonly<Record<AutomaticCallKind, 
 /** Billed value / worst-case cost an automatic call must reach. */
 export const DEFAULT_AUTOMATIC_MIN_MARGIN = 1.3;
 /**
- * The same ratio for a page-read fallback step (`page-transcription`, `role: "fallback"`): a vision read that would otherwise keep only the page's text.
+ * The same ratio for a page-read fallback step (`page-transcription`, `role: "fallback"`, or any page read made as a later
+ * step of a ladder, `fallbackStep`): a vision read that would otherwise keep only the page's text, or an OCR second read
+ * whose earlier readers were refused or could not serve (the page would otherwise keep its poor first read).
  * Below 1 on purpose (owner, 2026-12-03): a small loss on one page beats dropping the page to plain text, and the gate
  * prices the worst case, not the measured cost. Bounded so a mispriced route still cannot run away.
  */
@@ -354,12 +356,18 @@ export function automaticCallMarginDecision(
     billsPage?: boolean;
     /** The call's own size when known (a chat turn's prompt and output cap): raises the planning tokens, never lowers them. */
     tokens?: { inputTokens?: number; outputTokens?: number };
+    /**
+     * A later step of a page-read ladder (an OCR second reader after the first): held to the fallback margin like a
+     * `fallback`, whatever its role. The role still sets the billed value the provider states.
+     */
+    fallbackStep?: boolean;
   } = {},
 ): AutomaticCallDecision {
   const now = options.now ?? Date.now();
   const at = options.at ?? new Date(now);
   const env = options.env ?? processEnv();
-  const minMargin = options.role === "fallback" && kind === "page-transcription" ? automaticFallbackMinMargin(env) : automaticMinMargin(env);
+  const ladderStep = options.role === "fallback" || options.fallbackStep === true;
+  const minMargin = ladderStep && kind === "page-transcription" ? automaticFallbackMinMargin(env) : automaticMinMargin(env);
   const model = policyModelId(route.model);
   if (!AUTOMATIC_CALL_KINDS.includes(kind)) {
     return { kind, model, minMargin, at: at.toISOString(), inputTokens: 0, outputTokens: 0, allowed: false, reason: "unknown call kind",

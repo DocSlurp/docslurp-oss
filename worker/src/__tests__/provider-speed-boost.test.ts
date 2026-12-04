@@ -14,7 +14,7 @@ it("keeps concurrent org scopes and nested opt-ins independent", async () => {
 it("preserves vision reasoning and output limits, and keeps speed boost inside the evidenced host allowlist", () => {
   expect(visionModelProfile("z-ai/glm-5.3-flash:nitro")).toBe(visionModelProfile("z-ai/glm-5.3-flash"));
   // Nitro ranks by throughput but only among the profile's stated US/EU hosts.
-  expect(openRouterProviderParams("z-ai/glm-5.3-flash:nitro")).toEqual({ provider: { only: ["wafer/us", "friendli", "inference-net/us", "coreweave", "inceptron", "deepinfra", "venice"], allow_fallbacks: true } });
+  expect(openRouterProviderParams("z-ai/glm-5.3-flash:nitro")).toEqual({ provider: { only: ["wafer/us", "pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"], allow_fallbacks: true } });
   expect(openRouterProviderParams("openai/gpt-6-luna:nitro")).toEqual({ provider: { only: ["amazon-bedrock/us-east-1", "azure/us"], allow_fallbacks: true } });
   expect(openRouterProviderParams("z-ai/glm-5.3-flash").provider).toBeDefined();
 });

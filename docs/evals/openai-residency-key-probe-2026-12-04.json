@@ -1,0 +1,24 @@
+{
+  "probedAt": "2026-12-04",
+  "question": "Does OpenAI's regional endpoint refuse a key from a project created without data residency, so that OPENAI_DATA_RESIDENCY=us with OPENAI_BASE_URL=https://us.api.openai.com/v1 cannot silently run on a global project?",
+  "keys": {
+    "residencyUs": "an API key of a project created with US data residency",
+    "noResidency": "an API key of a project created without data residency (same organization)"
+  },
+  "results": [
+    { "key": "noResidency", "request": "GET https://us.api.openai.com/v1/models", "status": 200 },
+    { "key": "noResidency", "request": "POST https://us.api.openai.com/v1/chat/completions (gpt-6-luna, 16-token cap)", "status": 200 },
+    { "key": "noResidency", "request": "GET https://eu.api.openai.com/v1/models", "status": 200 },
+    { "key": "noResidency", "request": "GET https://api.openai.com/v1/models", "status": 200 },
+    { "key": "residencyUs", "request": "GET https://us.api.openai.com/v1/models", "status": 200 },
+    { "key": "residencyUs", "request": "GET https://eu.api.openai.com/v1/models", "status": 200 },
+    { "key": "residencyUs", "request": "POST https://eu.api.openai.com/v1/chat/completions (gpt-6-luna, 16-token cap)", "status": 401, "errorCode": null, "message": "Attempted to access resource from outside project geography US" },
+    { "key": "residencyUs", "request": "POST https://api.openai.com/v1/chat/completions (gpt-6-luna, 16-token cap)", "status": 401, "errorCode": "incorrect_hostname", "message": "Attempted to access resource with incorrect regional hostname. Please make your request to us.api.openai.com" },
+    { "key": "residencyUs", "request": "GET https://api.openai.com/v1/models", "status": 401, "errorCode": "incorrect_hostname" }
+  ],
+  "findings": [
+    "The regional endpoint accepts a key from a project without data residency (200 on models and chat): the endpoint alone does not prove the key's project has residency.",
+    "A residency project's key is refused outside its region (401 on the other region's chat, and 401 incorrect_hostname on the global endpoint, models included).",
+    "GET https://api.openai.com/v1/models (no tokens billed) therefore tells the two apart: 401 incorrect_hostname naming the attested region's host for a residency key, 200 for a key without residency."
+  ]
+}

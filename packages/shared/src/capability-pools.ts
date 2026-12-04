@@ -25,6 +25,7 @@ import { automaticCallMarginDecision, visionAutomaticRoute, type AutomaticCallDe
 import { cappedVisionAutomaticRoute, OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, type OcrEscalationPriceCeiling, type OcrEscalationRoute } from "./ocr-escalation-routes.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
 import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, routedVisionHosts, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
+import { activeOpenAiResidency, openAiResidency, type OpenAiResidency } from "./openai-residency.js";
 
 export const POOL_CAPABILITIES = ["text", "ocr", "vision"] as const;
 export type PoolCapability = (typeof POOL_CAPABILITIES)[number];
@@ -217,16 +218,14 @@ function llmMember(spec: {
   });
 }
 
-const CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261117-pool-candidates";
 const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
 const QWEN_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261114-gpu-tier";
+const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
 
 /** Engine labels of the OCR second-read routes, by OCR route option id (OCR_ESCALATION_ROUTES). */
 const SECOND_READ_MEASUREMENTS: Readonly<Record<string, { engine: string; quality: PoolMeasurement | null; pagesPerDollar: PoolMeasurement | null }>> = {
   // Pinned wafer/us, markdown-transcription (the escalation prompt): composite 0.932 (text 0.918, tables 0.927, math 1.000).
   "scan-ocr/hosted-escalation-glm": { engine: "glm-5.3-flash+wafer", quality: { value: 0.932, evalRef: GLM_WAFER_RUN }, pagesPerDollar: { value: 3454, evalRef: GLM_WAFER_RUN } },
-  // Pinned morph/fp8, escalation prompt: composite 0.927 (text 0.907, tables 0.931, math 1.000); p50 54 s a page.
-  "scan-ocr/hosted-escalation-glm-morph": { engine: "glm-5.3-flash+morph", quality: { value: 0.927, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 3549, evalRef: CANDIDATES_RUN } },
   // Production route and prompt: composite 0.913 (text 0.922, tables 0.874, math 0.989).
   "scan-ocr/hosted-escalation": { engine: "qwen3-vl-30b-a3b+deepinfra", quality: { value: 0.913, evalRef: QWEN_RUN }, pagesPerDollar: null },
 };
@@ -256,11 +255,11 @@ const GLM_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GLM_53
 const LUNA_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GPT_6_LUNA_HOST_SET, "wide");
 
 const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
-  // Production vision prompt (page-markdown-latex), pinned Bedrock us-east-1: composite 0.931 (text 0.928, tables 0.904,
-  // math 1.000). Azure us with the transcription prompt: 0.935. Not an automatic fallback while the listing shows no
-  // endpoint with either measured host's tag (2026-12-03: only untagged and `global` ones); still selectable by name.
+  // Production vision prompt (page-markdown-latex) on both US hosts, two repeats each (2026-12-04): composite 0.930 on
+  // average (Bedrock us-east-1 0.935 and 0.922, Azure us 0.929 and 0.932; 67/67 pages); 1,647 pages per $1 cold-cache.
+  // Both hosts are missing from OpenRouter's listings but serve from their own regional endpoints (vision-host-sets.ts).
   llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: LUNA_FALLBACK_CEILING.hosts,
-    automaticFailover: false, quality: { value: 0.931, evalRef: CANDIDATES_RUN }, pagesPerDollar: { value: 1649, evalRef: CANDIDATES_RUN }, admission: "margin-gate",
+    automaticFailover: true, quality: { value: 0.93, evalRef: US_HOSTS_RUN }, pagesPerDollar: { value: 1647, evalRef: US_HOSTS_RUN }, admission: "margin-gate",
     priceCeiling: LUNA_FALLBACK_CEILING }),
   // This member describes the GLM fallback route: the default read's hosts under the model's list price instead of its
   // best band. The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
@@ -269,9 +268,48 @@ const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
     priceCeiling: GLM_FALLBACK_CEILING }),
 ]);
 
-/** Core's LLM members, in pool order. */
-export function builtinLlmPoolMembers(routes: readonly OcrEscalationRoute[] = OCR_ESCALATION_ROUTES): LlmPoolMember[] {
-  return [...secondReadMembers(routes), ...VISION_MEMBERS];
+/** GPT-6 Luna on OpenAI's own API (vision catalog entry `llm://openai/gpt-6-luna`), under an attested data residency. */
+export const OPENAI_DIRECT_LUNA_MODEL = "llm://openai/gpt-6-luna";
+
+/** Whether `modelUri` names GPT-6 Luna on OpenAI's own API (the residency-only pool route). */
+export function isDirectOpenAiLunaModel(modelUri: string | null | undefined): boolean {
+  return typeof modelUri === "string" && modelUri.trim().toLowerCase() === OPENAI_DIRECT_LUNA_MODEL;
+}
+
+/**
+ * GPT-6 Luna on OpenAI's regional API (openai-residency.ts): it takes the OpenRouter Luna member's place on the automatic
+ * ladder when the worker attests OpenAI data residency. Its region is the attestation (`deployment` evidence), checked against the configured
+ * base URL at startup; it names no OpenRouter hosts and sends no `max_price` (OpenAI bills its list price, plus 10% on
+ * regional endpoints, priced through the catalog).
+ */
+// Production vision prompt (page-markdown-latex) on OpenAI's US data-residency endpoint, two repeats (2026-12-04):
+// composite 0.931 and 0.932, 67/67 pages each, no content-filter refusals; 1,514 pages per $1 at the residency price
+// with a cold prompt cache (3,210 with a warm one).
+const OPENAI_DIRECT_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-openai-direct";
+
+function directOpenAiLunaMember(residency: OpenAiResidency): LlmPoolMember {
+  const regions = [Object.freeze({ region: residency.region, evidence: "deployment" as const, source: residency.source, checked: "2026-12-04" })];
+  return Object.freeze({
+    id: poolMemberId("vision", "llm", "gpt-6-luna+openai", residency.region), capability: "vision" as const, kind: "llm" as const, stage: "read" as const,
+    engine: "gpt-6-luna+openai", region: residency.region, regions: Object.freeze(regions), automaticFailover: true,
+    quality: { value: 0.931, evalRef: OPENAI_DIRECT_RUN }, pagesPerDollar: { value: 1514, evalRef: OPENAI_DIRECT_RUN },
+    admission: "margin-gate" as const, builtin: true, model: OPENAI_DIRECT_LUNA_MODEL,
+    hosts: Object.freeze([]), priceCeiling: null,
+  });
+}
+
+/**
+ * Core's LLM members, in pool order. With an attested OpenAI data residency (`residency`), GPT-6 Luna's automatic vision
+ * member reads on OpenAI's regional API; the OpenRouter Luna member stays right after it without automatic failover, so
+ * a project that picks Luna on OpenRouter (or DOCSLURP_VISION_FALLBACK_MODEL naming it) keeps its member and ladder.
+ */
+export function builtinLlmPoolMembers(routes: readonly OcrEscalationRoute[] = OCR_ESCALATION_ROUTES, residency: OpenAiResidency | null = null): LlmPoolMember[] {
+  const vision = residency
+    ? VISION_MEMBERS.flatMap((member) => (member.model === "llm://openrouter/openai/gpt-6-luna"
+      ? [directOpenAiLunaMember(residency), Object.freeze({ ...member, automaticFailover: false })]
+      : [member]))
+    : VISION_MEMBERS;
+  return [...secondReadMembers(routes), ...vision];
 }
 
 /** A built-in service that runs inside this deployment (customer-owned local execution). */
@@ -326,8 +364,13 @@ export function resolveCapabilityPools(args: {
   env?: Record<string, string | undefined>;
 } = {}): CapabilityPools {
   const services = args.services ?? [];
-  const llm = args.llm ?? builtinLlmPoolMembers();
   const env = args.env ?? (typeof process !== "undefined" ? process.env : {});
+  // An invalid OPENAI_DATA_RESIDENCY (or one its OPENAI_BASE_URL does not match) throws here: the caller refuses to start.
+  // The direct Luna member is built only for the worker's active residency (set after its key's project geography was
+  // verified at startup), and only when the environment attests that same endpoint.
+  const attested = openAiResidency(env);
+  const active = activeOpenAiResidency();
+  const llm = args.llm ?? builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, attested && active && active.baseUrl === attested.baseUrl ? active : null);
   const all: CapabilityPoolMember[] = [...services, ...llm];
   const ids = new Set<string>();
   for (const member of all) {
@@ -375,7 +418,7 @@ export function registerServicePoolMember(registration: CapabilityPoolServiceReg
  * unpinned (`global`) region; built-in members run inside this deployment. Returns the problems (empty when the pools
  * may serve).
  */
-export function capabilityPoolRegionProblems(pools: CapabilityPools): string[] {
+export function capabilityPoolRegionProblems(pools: CapabilityPools, residency: OpenAiResidency | null = activeOpenAiResidency()): string[] {
   const problems: string[] = [];
   for (const capability of POOL_CAPABILITIES) {
     for (const member of pools[capability]) {
@@ -386,6 +429,13 @@ export function capabilityPoolRegionProblems(pools: CapabilityPools): string[] {
         if (!ok) problems.push(`${member.id}: region ${String(entry.region)} (${String(entry.evidence)}) is not US, EU, an unpinned plugin service or this deployment`);
       }
       if (member.kind === "llm") {
+        // A member with no hosts reaches one direct provider: only GPT-6 Luna on OpenAI's API qualifies, and only under
+        // this worker's attested OpenAI data residency, in that residency's region (openai-residency.ts).
+        if (member.hosts.length === 0) {
+          const attested = residency !== null && isDirectOpenAiLunaModel(member.model)
+            && member.regions.every((entry) => entry.evidence === "deployment" && entry.region === residency.region);
+          if (!attested) problems.push(`${member.id}: no hosts and no deployment attestation of its region`);
+        }
         for (const host of member.hosts) {
           const stated = poolHostRegion(host);
           if (!stated) problems.push(`${member.id}: host ${host} has no stated US or EU region`);

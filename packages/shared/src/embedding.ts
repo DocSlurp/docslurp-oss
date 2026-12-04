@@ -5,6 +5,7 @@ import { lookupPrivateModelRoute, parsePrivateModelUri, PRIVATE_MODEL_PROVIDER }
 import { hostedModelsAllowed } from "./private-model-mode.js";
 import { embeddingSpaceUri, type ModelCallConfig } from "./model-provenance.js";
 import { defaultLocalModelBaseUrl, loopbackModelBaseUrlProblem, tenantModelEndpointRefusalMessage } from "./model-endpoints.js";
+import { activeOpenAiResidency } from "./openai-residency.js";
 
 // Endpoint admission lives in model-endpoints.ts; these names stay importable from here for existing callers.
 export { assertTenantModelEndpointAllowed, isLoopbackModelBaseUrl } from "./model-endpoints.js";
@@ -626,6 +627,15 @@ export type VisionBenchmarkProfile = z.infer<
 const NO_STATED_REGION =
   "it has no endpoint with a stated US or EU hosting region, so no customer page can be sent to it; choose another vision model";
 
+/**
+ * Why GPT-6 Luna on OpenAI's own API is refused outside an attested data-residency worker (openai-residency.ts): OpenAI
+ * processes a project without data residency globally. It is a vision pool member only, never a project's choice:
+ * every listing hides it, and visionModelRefusal lifts the refusal only in a worker whose OPENAI_DATA_RESIDENCY matches
+ * its OPENAI_BASE_URL.
+ */
+const OPENAI_RESIDENCY_ONLY =
+  "it runs on OpenAI's own API only as the vision pool's GPT-6 Luna member, under an attested OpenAI data residency; choose another vision model";
+
 const UNPROVEN_IMAGE_TOKEN_BOUND =
   "its per-image token maximum is not proven at the serving level (providers can raise the processor limits), so no request can be weighed; refused until serving evidence exists";
 
@@ -802,6 +812,34 @@ export const visionModelCatalog = [
     },
     // Priced at the most expensive allowed host (the content-filter retry hosts, $0.11/$0.55), so max_price admits them.
     imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, basis: "openai-patch-max-multiplier" },
+  },
+  {
+    // GPT-6 Luna on OpenAI's own API, the vision pool's Luna member when the worker attests OpenAI data residency
+    // (capability-pools.ts, openai-residency.ts). OpenAI pricing page (checked 2026-12-04,
+    // docs/evals/openai-residency-prices-2026-12-04.json): $0.10 / $0.50 per M input / output, $0.125 per M for a
+    // 30-minute prompt-cache write; regional processing (data residency) endpoints add 10% for models released on or
+    // after 2026-03-05. A page read writes about the whole prompt to the cache (probe, 2026-12-04), so input is weighed at
+    // the write rate: $0.1375.
+    id: "gpt-6-luna",
+    uri: "llm://openai/gpt-6-luna",
+    label: "GPT-6 Luna (OpenAI data residency)",
+    target: "hosted",
+    tags: ["hosted", "cost", "quality"],
+    runtime: "remote-openai",
+    description:
+      "OpenAI GPT-6 Luna on OpenAI's regional API, used only as the vision fallback under an attested data residency.",
+    estimatedCostPerPageCents: 0.061,
+    tokenPricing: {
+      inputUsdPerMillion: 0.11,
+      outputUsdPerMillion: 0.55,
+      checked: "2026-12-04",
+      basis: "provider-list",
+      providers: ["openai"],
+      promptCacheWriteUsdPerMillion: 0.1375,
+    },
+    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, basis: "openai-patch-max-multiplier" },
+    refusedReason: OPENAI_RESIDENCY_ONLY,
+    requiresOpenAiResidency: true,
   },
   {
     id: "anthropic/claude-haiku-5.5",
@@ -999,7 +1037,10 @@ export type VisionImageTokenBound =
 /** Why a cataloged vision model is refused (no request is admitted on it), or null. */
 export function visionModelRefusal(idOrUri: string): string | null {
   const entry = visionModelCatalogByUri[idOrUri] ?? visionModelCatalog.find((spec) => spec.id === idOrUri);
-  return entry && "refusedReason" in entry ? entry.refusedReason : null;
+  if (!entry || !("refusedReason" in entry)) return null;
+  // OpenAI's own API is admitted only in a worker that attested data residency (openai-residency.ts).
+  if ("requiresOpenAiResidency" in entry && entry.requiresOpenAiResidency && activeOpenAiResidency()) return null;
+  return entry.refusedReason;
 }
 
 /** Largest raster edge the worker renders (lib/raster-bounds.ts caps it at 4,095 px): the bound for an unknown size. */

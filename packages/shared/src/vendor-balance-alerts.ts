@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { emitTelemetryLog } from "./telemetry.js";
 
-const vendors: Record<string, { host: string; key: string | string[]; header?: string; query?: string }> = {
-  openai: { host: "api.openai.com", key: "OPENAI_API_KEY" },
+// `hosts` adds a vendor's other first-party API hosts: OpenAI's data-residency projects use regional ones.
+const vendors: Record<string, { host: string; hosts?: string[]; key: string | string[]; header?: string; query?: string }> = {
+  openai: { host: "api.openai.com", hosts: ["us.api.openai.com", "eu.api.openai.com"], key: "OPENAI_API_KEY" },
   openrouter: { host: "openrouter.ai", key: "OPENROUTER_API_KEY" },
   deepinfra: { host: "api.deepinfra.com", key: "DEEPINFRA_API_KEY" },
   google: { host: "generativelanguage.googleapis.com", key: "GOOGLE_GENERATIVE_AI_API_KEY", header: "x-goog-api-key", query: "key" },
@@ -34,7 +35,7 @@ export function vendorBillingReason(status: number, body: string): string | null
 
 export function platformVendorScope(provider: string, url: URL, headers: Headers, env: NodeJS.ProcessEnv = process.env): string | null {
   const vendor = vendors[provider];
-  if (!vendor || url.protocol !== "https:" || url.hostname !== vendor.host) return null;
+  if (!vendor || url.protocol !== "https:" || (url.hostname !== vendor.host && !vendor.hosts?.includes(url.hostname))) return null;
   const supplied = headers.get(vendor.header ?? "authorization");
   const keys = (Array.isArray(vendor.key) ? vendor.key : [vendor.key]).map(name => env[name]?.trim()).filter(Boolean);
   const key = keys.find(key => supplied === (vendor.header || (provider === "fly" && key?.startsWith("FlyV1 ")) ? key : `Bearer ${key}`) || (!supplied && vendor.query && url.searchParams.get(vendor.query) === key));

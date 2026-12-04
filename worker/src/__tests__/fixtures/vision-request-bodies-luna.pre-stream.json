@@ -35,6 +35,7 @@
       ],
       "sort": "price",
       "allow_fallbacks": true,
+      "data_collection": "deny",
       "max_price": {
         "prompt": 0.11,
         "completion": 0.55,

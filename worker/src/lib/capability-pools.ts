@@ -5,7 +5,7 @@
  * failover, per capability, on the pipeline meter (docs/pipeline-metrics.md).
  */
 import {
-  activeCapabilityPools, assertCapabilityPoolRegions, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
+  activeCapabilityPools, assertCapabilityPoolRegions, isAttestedOpenAiBaseUrl, isDirectOpenAiLunaModel, OPENAI_DIRECT_LUNA_MODEL, openAiResidency, setActiveOpenAiResidency, capabilityPoolsLogLine, defaultVisionConfig, isAutomaticSelectionDenied, localPdfModeRequested,
   attestedRegion, buildDecisionModelCatalog, findJinaNanoUri, poolHostRegion, switchDisabled, isLocalModelProvider, localServiceMember, lookupPrivateModelRoute, parseLlmModelUri, poolMemberForModel, resolveCapabilityPools, setActiveCapabilityPools, visionRouteRegionProblem,
   visionModelCatalog, visionModelUriProblem, visionProfileCatalog,
   type CapabilityPools, type LlmPoolMember, type PoolCapability, type PoolFailoverReason, type ServicePoolMember,
@@ -16,6 +16,7 @@ import { pageImageReaderProvider, poolServiceMembers, sandboxedOcrProvider, sand
 import { setTextPoolTelemetry } from "../extractors/text-pool.js";
 import { VISION_MODEL_PROFILES, visionModelProfile } from "../tools/vision-model-profiles.js";
 import { decisionModelRegionProblem } from "../routing/decision-client.js";
+import { verifiedOpenAiResidency } from "./openai-residency-probe.js";
 
 type Env = NodeJS.ProcessEnv;
 
@@ -43,9 +44,33 @@ function localMembers(env: Env): ServicePoolMember[] {
  * - DOCSLURP_OCR_ESCALATION_MODEL or DOCSLURP_VISION_FALLBACK_MODEL names a model that is no pool member.
  */
 export function initializeCapabilityPools(env: Env = process.env, log: (line: string) => void = console.log): CapabilityPools {
+  // OpenAI data residency first (throws on an attestation its OPENAI_BASE_URL does not match, or with no key): it decides
+  // whether GPT-6 Luna reads on OpenAI's regional API, and whether that catalog route is admitted at all. The direct
+  // route is used only when this process verified the key's project geography at startup (verifyOpenAiResidency, awaited
+  // by the worker host and preflight before this); otherwise Luna stays on OpenRouter.
+  let attested: ReturnType<typeof openAiResidency>;
+  try {
+    attested = openAiResidency(env);
+  } catch (error) {
+    throw new Error(`capability pools: ${error instanceof Error ? error.message : String(error)}; refusing to start`);
+  }
+  // The direct route is useless without a key, and a missing one would only surface as failed page reads.
+  if (attested && !env.OPENAI_API_KEY?.trim()) {
+    throw new Error("capability pools: OPENAI_DATA_RESIDENCY is set but OPENAI_API_KEY is empty; refusing to start");
+  }
+  const verified = verifiedOpenAiResidency();
+  const residency = attested && verified && verified.baseUrl === attested.baseUrl ? attested : null;
+  if (attested && !residency) {
+    console.error("[openai-residency] OPENAI_DATA_RESIDENCY is set but the key's project geography was not verified at startup; GPT-6 Luna stays on OpenRouter");
+  }
+  setActiveOpenAiResidency(residency);
   const services = [...localMembers(env), ...poolServiceMembers()];
   const pools = resolveCapabilityPools({ services, env });
   const problems: string[] = [];
+  if (residency) {
+    const problem = visionPageRouteRegionProblem(OPENAI_DIRECT_LUNA_MODEL, env.OPENAI_BASE_URL);
+    if (problem) problems.push(`OpenAI data residency: ${problem}`);
+  }
   // One registration per service: a backend id serves at most one member of a capability.
   const seen = new Set<string>();
   for (const member of services) {
@@ -156,7 +181,8 @@ export function visionFallbackLadder(model: string, env: Env = process.env, pool
 
 /** A model URI compared across pools: `llm://openrouter/x/y` and `x/y` are the same model. */
 function modelKey(model: string): string {
-  return model.trim().replace(/^llm:\/\/openrouter\//i, "").toLowerCase();
+  // GPT-6 Luna on OpenAI's own API is the same model as on OpenRouter: a ladder never reads a page with it twice.
+  return model.trim().replace(/^llm:\/\/(openrouter|openai)\//i, (_, provider: string) => (provider.toLowerCase() === "openai" ? "openai/" : "")).toLowerCase();
 }
 
 /** The first step of the vision fallback ladder (cost forecasts price it), or null. */
@@ -216,7 +242,7 @@ function profileHosts(model: string): string[] | null {
  * every host it can reach states a US or EU region, or it runs where no third party sees the page (a private operator
  * route, a local runtime). OpenRouter routes need a bounded profile allowlist; a direct provider route is its provider.
  */
-export function visionPageRouteRegionProblem(modelUri: string): string | null {
+export function visionPageRouteRegionProblem(modelUri: string, openAiBaseUrl: string | null | undefined = process.env.OPENAI_BASE_URL): string | null {
   const trimmed = modelUri.trim();
   if (!/^llm:\/\//i.test(trimmed)) return visionRouteRegionProblem(trimmed, profileHosts(trimmed));
   let parsed: ReturnType<typeof parseLlmModelUri>;
@@ -227,6 +253,10 @@ export function visionPageRouteRegionProblem(modelUri: string): string | null {
   }
   if (isLocalModelProvider(parsed.provider)) return null;
   if (parsed.provider === "private") return privateRouteRegionProblem(trimmed, "vision");
+  // OpenAI's own API states a region only for GPT-6 Luna's pool route, under the worker's attested data residency, and
+  // only while the base URL the request goes to is that residency's endpoint (openai-residency.ts). Any other OpenAI
+  // model, or a drifted base URL, falls through to the provider check below, which refuses it.
+  if (parsed.provider === "openai" && isDirectOpenAiLunaModel(trimmed) && isAttestedOpenAiBaseUrl(openAiBaseUrl)) return null;
   if (parsed.provider === "openrouter") return visionRouteRegionProblem(parsed.model, profileHosts(parsed.model));
   return visionRouteRegionProblem(trimmed, [parsed.provider]);
 }

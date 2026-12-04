@@ -225,6 +225,14 @@ export function alternateRouteBody(
   return { ...ignored, provider: { ...(ignored.provider as Record<string, unknown>), order } };
 }
 
+/** A vision request the endpoint answered with an error status, before serving it (the message names only the status). */
+export class VisionRequestStatusError extends Error {
+  override readonly name = "VisionRequestStatusError";
+  constructor(readonly status: number) {
+    super(`vision request failed: ${status}`);
+  }
+}
+
 export class VisionOutputRejectedError extends Error {
   constructor(
     message: string,
@@ -531,6 +539,11 @@ export interface GuardedCompletionArgs {
    */
   singleAttempt?: boolean;
   /**
+   * false: a refusal or content filter is the answer, not retried (a route with no alternate host, where the same
+   * request would be resent unchanged and billed again). Unset: retried once like any rejected outcome.
+   */
+  retryRefusals?: boolean;
+  /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their usual backoff.
    */
@@ -558,15 +571,22 @@ export interface GuardedCompletion {
 /**
  * The body as sent: on OpenRouter the current organization/project provider policy is applied to every
  * attempt (first try, inline retries, alternate route, streaming fallback), whatever routing built the body.
+ * Every attempt also carries `data_collection: "deny"`: an image only reaches hosts whose policy is not to store or train
+ * on prompts, whatever the routing account's own setting. Every routed vision host served under it (2026-12-04), so it
+ * shrinks no pool today; a host that changes its policy refuses the request unbilled and the next route is tried.
  * Throws ProviderRegionRefusedError, before anything is sent, when no allowed provider is left.
  */
 async function withProviderPolicy(args: GuardedCompletionArgs, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (!args.openRouter) return body;
-  const policy = await currentOpenRouterProviderPolicy();
-  if (!policy || policy.allowChinaProviders) return body;
   const own = body.provider && typeof body.provider === "object" ? body.provider as Record<string, unknown> : undefined;
-  return { ...body, provider: applyOpenRouterProviderPolicy(own, policy) };
+  const provider = { ...own, data_collection: OPENROUTER_VISION_DATA_COLLECTION };
+  const policy = await currentOpenRouterProviderPolicy();
+  if (!policy || policy.allowChinaProviders) return { ...body, provider };
+  return { ...body, provider: applyOpenRouterProviderPolicy(provider, policy) };
 }
+
+/** The OpenRouter `provider.data_collection` every vision attempt carries. */
+export const OPENROUTER_VISION_DATA_COLLECTION = "deny";
 
 async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unknown>, streaming: boolean, history: Array<ReturnType<typeof summarize>>): Promise<VisionAttempt> {
   body = await withProviderPolicy(args, body);
@@ -617,7 +637,7 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
         throw new StreamUnsupportedError(`vision stream unsupported: ${response.status}`, response.status);
       }
       args.gate?.failed();
-      throw new Error(`vision request failed: ${response.status}`);
+      throw new VisionRequestStatusError(response.status);
     }
     const isSse = streaming && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     try {
@@ -818,7 +838,7 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     if (args.singleAttempt && verdict.kind === "length") break;
     args.gate?.failed();
     console.warn(`[vision-stream] attempt ${index} rejected: ${verdict.kind} (${verdict.detail}) provider=${attempt.provider ?? "unknown"}`);
-    if (index === maxAttempts) throw rejected(index, verdict);
+    if (index === maxAttempts || (verdict.kind === "refusal" && args.retryRefusals === false)) throw rejected(index, verdict);
     if (args.openRouter) {
       const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute);
       if (!next) {

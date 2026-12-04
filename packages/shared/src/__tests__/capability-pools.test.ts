@@ -24,7 +24,7 @@ describe("capability pools: resolution and order", () => {
     const pools = resolveCapabilityPools({ env: {} });
     expect(pools.text).toEqual([]);
     expect(pools.ocr.map((member) => member.id)).toEqual([
-      "ocr.llm.glm-5.3-flash+wafer.eu+us", "ocr.llm.glm-5.3-flash+morph.us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
+      "ocr.llm.glm-5.3-flash+wafer.eu+us", "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us",
     ]);
     expect(pools.vision.map((member) => member.id)).toEqual(["vision.llm.gpt-6-luna.us", "vision.llm.glm-5.3-flash.eu+us"]);
     for (const member of [...pools.ocr, ...pools.vision]) {
@@ -42,7 +42,7 @@ describe("capability pools: resolution and order", () => {
   it("orders the ocr second read as the escalation routes, each with its own host and measurement", () => {
     const ocr = resolveCapabilityPools({ env: {} }).ocr as LlmPoolMember[];
     expect(ocr.map((member) => member.escalationRoute?.optionId)).toEqual(OCR_ESCALATION_ROUTES.map((route) => route.optionId));
-    expect(ocr.map((member) => member.hosts)).toEqual([[...VISION_GLM_HOSTS], ["morph/fp8"], ["deepinfra"]]);
+    expect(ocr.map((member) => member.hosts)).toEqual([[...VISION_GLM_HOSTS], ["deepinfra"]]);
     expect(ocr.every((member) => member.stage === "second-read" && member.automaticFailover && member.admission === "margin-gate")).toBe(true);
     expect(ocr.every((member) => member.quality && member.quality.evalRef.startsWith("tier-benchmark-v1/"))).toBe(true);
   });
@@ -57,7 +57,7 @@ describe("capability pools: resolution and order", () => {
     expect(pools.ocr.slice(1).every((member) => member.stage === "second-read")).toBe(true);
     expect(nextAutomaticPoolMember("vision", "vision.llm.gpt-6-luna.us", pools)?.id).toBe("vision.llm.glm-5.3-flash.eu+us");
     expect(nextAutomaticPoolMember("vision", "vision.llm.glm-5.3-flash.eu+us", pools)).toBeNull();
-    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.eu+us", pools)?.id).toBe("ocr.llm.glm-5.3-flash+morph.us");
+    expect(nextAutomaticPoolMember("ocr", "ocr.llm.glm-5.3-flash+wafer.eu+us", pools)?.id).toBe("ocr.llm.qwen3-vl-30b-a3b+deepinfra.us");
   });
 
   it("lets the operator set a pool's members and order, and refuses an id nobody defines", () => {
@@ -81,8 +81,8 @@ describe("capability pools: resolution and order", () => {
       .toEqual({ ocr: [{ id: "ocr.llm.a.us", stage: "second-read", region: "US", failover: true, quality: 0.9 }] });
     expect(parseAdvertisedCapabilityPools("nope")).toBeNull();
     expect(capabilityPoolsLogLine(resolveCapabilityPools({ env: {} }))).toBe(
-      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.eu+us*>ocr.llm.glm-5.3-flash+morph.us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
-      + "vision=vision.llm.gpt-6-luna.us>vision.llm.glm-5.3-flash.eu+us*",
+      "[capability-pools] text=none ocr=ocr.llm.glm-5.3-flash+wafer.eu+us*>ocr.llm.qwen3-vl-30b-a3b+deepinfra.us* "
+      + "vision=vision.llm.gpt-6-luna.us*>vision.llm.glm-5.3-flash.eu+us*",
     );
   });
 });
@@ -132,9 +132,10 @@ describe("capability pools: regions from stated evidence only", () => {
 describe("capability pools: admission per member", () => {
   it("checks each LLM member through the margin gate at its own route, and leaves a project-chosen member unchecked", () => {
     const pools = resolveCapabilityPools({ env: {} });
-    const [wafer, morph, qwen] = pools.ocr as LlmPoolMember[];
+    const [wafer, qwen] = pools.ocr as LlmPoolMember[];
     expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual([...VISION_GLM_HOSTS]);
-    expect(poolMemberAutomaticRoute(morph!).hosts).toEqual(["morph/fp8"]);
+    // Qwen runs on DeepInfra's own API at its list price: no OpenRouter host pin.
+    expect(poolMemberAutomaticRoute(qwen!)).toMatchObject({ billing: "direct" });
     // The vision members are priced on their own ceilings (each model's measured hosts, no per-image fee).
     expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_GLM_HOSTS], capImageUsd: 0 });
     expect(poolMemberAutomaticRoute(pools.vision[0] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_LUNA_HOSTS], capImageUsd: 0 });
@@ -142,13 +143,13 @@ describe("capability pools: admission per member", () => {
     expect(() => poolMemberAutomaticRoute({ ...(pools.vision[1] as LlmPoolMember), priceCeiling: null, hosts: ["somewhere/us"] })).toThrow(/outside the model's catalog route/);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
     const now = Date.parse("2026-11-17T12:00:00Z");
-    const decisions = [wafer!, morph!, qwen!].map((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!);
+    const decisions = [wafer!, qwen!].map((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!);
     expect(decisions.every((decision) => decision.kind === "page-transcription")).toBe(true);
     // Each member is priced on its own ceiling or list price: different worst cases, decided one by one.
-    expect(new Set(decisions.map((decision) => decision.worstCostUsd)).size).toBe(3);
+    expect(new Set(decisions.map((decision) => decision.worstCostUsd)).size).toBe(2);
     for (const decision of decisions) expect(decision.allowed).toBe(decision.ratio! >= 1.3);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.000_001 });
-    expect([wafer!, morph!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
+    expect([wafer!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
     const luna = pools.vision[0] as LlmPoolMember;
     expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(false);
     // Priced at its ceiling with no per-image fee, Luna's fallback is admitted where its bills cover it.

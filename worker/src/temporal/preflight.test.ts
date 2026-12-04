@@ -65,7 +65,7 @@ describe("worker preflight", () => {
   it("passes a valid configuration through the real checks and starts nothing", async () => {
     const results = await runWorkerPreflight({ DOCSLURP_OCR_MODE: "off" }, stubs);
     expect(results.map((r) => r.step)).toEqual([
-      "operator config", "runtime environment", "parser sandbox", "extractor plugins", "extractor id aliases", "ocr configuration", "ocr model pins", "capability pools", "native pdf engine",
+      "operator config", "runtime environment", "parser sandbox", "extractor plugins", "extractor id aliases", "ocr configuration", "ocr model pins", "openai residency", "capability pools", "native pdf engine",
       ...PREFLIGHT_SKIPPED_DATABASE_CHECKS,
     ]);
     expect(results.find((r) => r.step === PREFLIGHT_SKIPPED_DATABASE_CHECKS[0])?.status).toBe("skipped");

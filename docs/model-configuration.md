@@ -198,7 +198,9 @@ measured on the page-OCR development split; a host with a stated region and no m
 a candidate and never routed. To promote one, measure it and add its composite and eval run. A host
 passes on two repeats against a same-run control of a measured host: composite within 0.01, each tolerant
 component within 0.03, no page lost. CoreWeave, Inceptron, DeepInfra and Venice were promoted this way on
-2026-12-03. Inceptron is in the EU, so the GLM pool member ids now end in `.eu+us`.
+2026-12-03, Pareto Inference and Particle AI on 2026-12-04. Inceptron is in the EU, so the GLM pool member ids
+end in `.eu+us`. A host OpenRouter serves but does not list (GPT-6 Luna's regional endpoints) is kept only with
+a one-page probe served by its own endpoint and priced from the probe's receipt.
 GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
 `DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the
@@ -226,14 +228,14 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Fireworks and Parasail (US), lowest latency first ([provider regions](provider-regions.md)). |
 | `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
 | `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. |
+| `llm://openai/gpt-6-luna` (vision pool only, under `OPENAI_DATA_RESIDENCY`) | Luna's profile on OpenAI's regional API: `max_completion_tokens` instead of `max_tokens`, `reasoning_effort: "none"`, no OpenRouter routing fields. Not selectable by projects. |
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
 A page read that fails or is refused steps down a fallback ladder before it keeps
 only its text: the same model on its pool route's other providers (inherited GLM
-reads only), then the vision pool's other automatic members (Luna is not one
-while no endpoint with its measured hosts' tags is listed), then the OCR pool's
-second-read models not already tried (Qwen3-VL). This covers the main vision
+reads only), then the vision pool's other automatic members (GPT-6 Luna on its
+US hosts, or on OpenAI's regional API when the worker attests OpenAI data residency), then the OCR pool's second-read models not already tried (Qwen3-VL). This covers the main vision
 stage, document-map OCR, and deferred materialization. A configured project
 fallback takes precedence and is the only step. The primary of a page read with
 a ladder is sent with no transport retries, so a failing host costs one request
@@ -376,7 +378,7 @@ route-tier pick, a chat failover or a Speed boost swap) is margin-checked at the
 - **Billed value:** what the call bills, from the pricing provider (`automaticCallValueUsd`). The open default bills
   nothing per call and checks nothing. Where pricing is required, a provider without the hook does not install
   (startup fails) and a null answer refuses the call.
-- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a page-read fallback step uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0.8, 0.5 to 100, never above the main margin). A
+- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a page-read fallback step, or an OCR second reader after the first, uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0.8, 0.5 to 100, never above the main margin). A
   refused candidate is skipped (`[automatic-margin] skipped ... reason=...`) and the next one is tried. An unknown or
   stale price, or a deployment that must price but whose provider states no value, refuses the call (fail closed).
   Operator private routes (`llm://private/...`) are the operator's own cost and are not checked.
