@@ -157,6 +157,9 @@ export function createHostedOcrReader(args: {
       const readers = ocrEscalationReaders(env).map((route) => ({ route, memberId: secondReadPoolMemberId(route.optionId) }))
         .filter(({ memberId }) => memberId !== null);
       const nextMember = (index: number) => readers[index + 1]?.memberId ?? null;
+      // Whether an earlier reader was a real option for this page (hosted, allowed by privacy mode). Only then is a later
+      // reader a step down the ladder; a reader that is first because the ones before it were skipped is the primary.
+      let earlierReaderEligible = false;
       for (const [readerIndex, { route: reader, memberId }] of readers.entries()) {
         const vision: VisionConfig = { ...visionConfigForModel(state.run.pipeline.vision, reader.model), prompt: "markdown-transcription", remoteFallbackModelUri: null };
         const route = resolveVisionRoute(vision);
@@ -171,12 +174,15 @@ export function createHostedOcrReader(args: {
           continue;
         }
         let decision: ReturnType<typeof admitAutomaticCall> | null = null;
+        const fallbackStep = earlierReaderEligible;
+        earlierReaderEligible = true;
         if (purpose === "ocr-escalation") {
           const automatic = ocrEscalationAutomaticRoute(reader);
           await prepareAutomaticCallPrices("page-transcription", [automatic]);
-          // A reader after the first is a step down the second-read ladder: the page keeps its poor first read unless it
-          // serves, so it is held to the fallback margin (owner, 2026-12-03: gradual steps, small per-call losses accepted).
-          decision = admitAutomaticCall("page-transcription", automatic, purpose, { role: "escalation", fallbackStep: readerIndex > 0 });
+          // A reader after an eligible earlier one is a step down the second-read ladder: the page keeps its poor first read
+          // unless it serves, so it is held to the fallback margin (owner, 2026-12-03: gradual steps, small per-call losses
+          // accepted). A reader that is first only because earlier ones were skipped keeps the main margin.
+          decision = admitAutomaticCall("page-transcription", automatic, purpose, { role: "escalation", fallbackStep });
           if (!decision.allowed) {
             if (!refusal || refusal.reason !== "margin") refusal = new HostedOcrSkipped("margin", `${purpose} refused by the automatic-call gate (${decision.reason})`);
             recordPoolFailover("ocr", memberId, nextMember(readerIndex), "margin");

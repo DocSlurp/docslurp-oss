@@ -16,9 +16,9 @@ China-based providers are **allowed** by default (`allowChinaProviders: true` on
   `packages/shared/src/vision-host-sets.ts` ([vision host sets](model-configuration.md#vision-host-sets)).
   When a project picks `deepseek/deepseek-v4.1-flash-1017`, OpenRouter chooses among Fireworks endpoints based on
   recent latency.
-- **Data collection:** every vision request on OpenRouter carries `provider.data_collection: "deny"`, so a page
-  image only reaches hosts whose policy is not to store or train on prompts, whatever the routing account's own
-  setting. Every routed vision host serves under it.
+- **Data collection:** every vision read on OpenRouter (page reads, OCR second reads and their retries and fallbacks)
+  carries `provider.data_collection: "deny"`, so a page image only reaches hosts whose policy is not to store or
+  train on prompts, whatever the routing account's own setting. Every routed vision host serves under it.
 - **Text and chat:** GLM and DeepSeek models are sorted by price among hosts serving FP8 or better weights
   (`packages/shared/src/openrouter-routing.ts`). Other models use OpenRouter's default routing.
 

@@ -91,7 +91,7 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   wide: Object.freeze({ inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 }),
   checked: "2026-12-04",
   excluded: Object.freeze({
-    fireworks: "only Fireworks' separate US-only serverless states a US region; its standard and flex endpoints state none, and its `us` endpoint failed the page-OCR gate (66/67) above the wide band",
+    fireworks: "its region-tagged `us` endpoint failed the page-OCR gate (66/67) and is priced above the wide band; its untagged endpoints were not measured",
   }),
 });
 
