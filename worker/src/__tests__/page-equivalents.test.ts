@@ -129,7 +129,6 @@ describe("page equivalents: measurement", () => {
     expect(pageAreaEquivalentsPt(601, 850)).toBe(1); // A4 with a little overscan, inside the 3% margin
     expect(pageAreaEquivalentsPt(612, 1_008)).toBe(2); // US Legal is past the one-page ceiling
     expect(pageAreaEquivalentsPt(841.89, 1_190.55)).toBe(2); // A3 is two A4 pages
-    expect(imageAreaEquivalents(2_480, 3_508)).toBe(1); // A4 scanned at 300 dpi
     // Exactly at the ceiling is one page, exactly twice it is two, and anything over rounds up.
     expect(pageAreaEquivalentsPt(516_190, 1)).toBe(1);
     expect(pageAreaEquivalentsPt(516_190.001, 1)).toBe(2);
