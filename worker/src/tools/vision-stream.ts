@@ -225,6 +225,14 @@ export function alternateRouteBody(
   return { ...ignored, provider: { ...(ignored.provider as Record<string, unknown>), order } };
 }
 
+/** A vision request the endpoint answered with an error status, before serving it (the message names only the status). */
+export class VisionRequestStatusError extends Error {
+  override readonly name = "VisionRequestStatusError";
+  constructor(readonly status: number) {
+    super(`vision request failed: ${status}`);
+  }
+}
+
 export class VisionOutputRejectedError extends Error {
   constructor(
     message: string,
@@ -531,6 +539,11 @@ export interface GuardedCompletionArgs {
    */
   singleAttempt?: boolean;
   /**
+   * false: a refusal or content filter is the answer, not retried (a route with no alternate host, where the same
+   * request would be resent unchanged and billed again). Unset: retried once like any rejected outcome.
+   */
+  retryRefusals?: boolean;
+  /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their usual backoff.
    */
@@ -624,7 +637,7 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
         throw new StreamUnsupportedError(`vision stream unsupported: ${response.status}`, response.status);
       }
       args.gate?.failed();
-      throw new Error(`vision request failed: ${response.status}`);
+      throw new VisionRequestStatusError(response.status);
     }
     const isSse = streaming && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     try {
@@ -825,7 +838,7 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     if (args.singleAttempt && verdict.kind === "length") break;
     args.gate?.failed();
     console.warn(`[vision-stream] attempt ${index} rejected: ${verdict.kind} (${verdict.detail}) provider=${attempt.provider ?? "unknown"}`);
-    if (index === maxAttempts) throw rejected(index, verdict);
+    if (index === maxAttempts || (verdict.kind === "refusal" && args.retryRefusals === false)) throw rejected(index, verdict);
     if (args.openRouter) {
       const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute);
       if (!next) {

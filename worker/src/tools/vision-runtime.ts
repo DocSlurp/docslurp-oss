@@ -2,7 +2,7 @@ import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalMod
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
-import { defaultVisionConfig, isAttestedOpenAiBaseUrl, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, admitAutomaticCall, assertAutomaticModelCallAllowed, automaticCallMarginDecision, AutomaticCallRefusedError, type AutomaticCallDecision, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
+import { defaultVisionConfig, isAttestedOpenAiBaseUrl, isDirectOpenAiLunaModel, poolMemberAutomaticRoute, nitroBaseModel, speedBoostModel, type OpenRouterReasoning, withOpenRouterProviderPreferences, resolveSupportedModelIdWithWarning, withServedProviderRegion, withPromptCacheBreakpoints, needsExplicitPromptCache, admitAutomaticCall, assertAutomaticModelCallAllowed, automaticCallMarginDecision, AutomaticCallRefusedError, type AutomaticCallDecision, ModelCallRefusedError, prepareAutomaticCallPrices, reportAutomaticCallOutcome, visionAutomaticRoute, cappedVisionAutomaticRoute, poolMemberCeilings, visionPrimaryCeiling, type LlmPoolMember, type OcrEscalationPriceCeiling, type PoolFailoverReason } from "@docslurp/shared";
 import { withObservation } from "@docslurp/shared/observability";
 import { findProviderRetryableError, findProviderRoutingExclusion, ProviderRetryableError, providerFromBaseUrl } from "../lib/provider-retry.js";
 import { recordPoolFailover, recordPoolServed, visionFallbackLadder, visionPageRouteRegionProblem, visionPoolMemberId } from "../lib/capability-pools.js";
@@ -20,7 +20,7 @@ import {
   visionPromptKeyForModel,
   visionModelProfile,
 } from "./vision-model-profiles.js";
-import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
+import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
 import { findVisionGuardStop, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import {
   attachVisionServedRoute,
@@ -451,7 +451,12 @@ export async function executeVisionRuntime(args: {
   // cannot prove it is refused before anything is sent (fail closed), whatever the call (page read, critique, chart,
   // document map, materialize, second read). Benchmarks (no gate) name their hosts themselves.
   if (args.gate) {
-    const problem = visionPageRouteRegionProblem(selected.modelUri);
+    // GPT-6 Luna on OpenAI's own API runs only as the vision pool's ladder step (under an attested data residency),
+    // never as a project's or a deployment's configured model or named fallback.
+    for (const uri of [selected.modelUri, selected.remoteFallbackModelUri]) {
+      if (isDirectOpenAiLunaModel(uri)) throw new VisionRouteRegionError(`${OPENAI_DIRECT_ONLY_AS_POOL_STEP}: ${uri}`);
+    }
+    const problem = visionPageRouteRegionProblem(selected.modelUri, configuredOpenAiBaseUrl(args.cfg));
     if (problem) throw new VisionRouteRegionError(problem);
   }
   const primaryMember = pageRead ? visionPoolMemberId(selected.modelUri) : null;
@@ -557,7 +562,7 @@ export async function executeVisionRuntime(args: {
         lastSkip = why;
       };
       if (args.gate) {
-        const problem = visionPageRouteRegionProblem(step.uri);
+        const problem = visionPageRouteRegionProblem(step.uri, configuredOpenAiBaseUrl(args.cfg));
         if (problem) { skip("region"); continue; }
       }
       // OpenAI's own API carries a page only to the attested data-residency endpoint (openai-residency.ts): checked
@@ -632,8 +637,16 @@ export async function executeVisionRuntime(args: {
       } catch (stepError) {
         // Only an unbilled outage or routing refusal moves on down the ladder; anything a host may have billed, a guard
         // stop, or the page's own answer (a refused input, a content filter) ends it, as a single fallback did.
-        const stepOutage = fromPool ? visionOutageReason(stepError, args.signal) : null;
         const billed = findVisionOutputRejected(stepError) || findVisionBilledUsage(stepError);
+        // OpenAI's API refusing the request outright (400, 401, 403, 404: a revoked key, a key from a project without the
+        // attested residency, a model the project cannot use) bills nothing: the ladder moves on, loudly.
+        const directRefusal = fromPool && !billed && !args.signal?.aborted && isDirectOpenAiLunaModel(step.uri)
+          ? findVisionRequestStatus(stepError, DIRECT_OPENAI_UNAVAILABLE_STATUSES)
+          : null;
+        if (directRefusal !== null) {
+          console.error(`[vision-ladder] OpenAI direct step refused status=${directRefusal} member=${stepMember ?? "none"}; check OPENAI_API_KEY belongs to the project OPENAI_DATA_RESIDENCY attests`);
+        }
+        const stepOutage = directRefusal !== null ? "unavailable" : fromPool ? visionOutageReason(stepError, args.signal) : null;
         if (!stepOutage || billed || findVisionGuardStop(stepError) || args.signal?.aborted) {
           if (primaryFailure && stepError && typeof stepError === "object") primaryFailures.set(stepError, primaryFailure);
           throw stepError;
@@ -1256,7 +1269,9 @@ export async function runVisionRequest(args: {
         ...(isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {}),
         // On OpenAI's own API the same effort goes as `reasoning_effort` (GPT-6 Luna accepts none, not minimal; a
         // temperature of 0 is accepted only with none, probe 2026-12-04).
-        ...(directOpenAi ? directOpenAiReasoning(args.reasoning ?? visionReasoningParams(args.model).reasoning) : {}),
+        // Always the direct model's own profile, never a caller's (a primary's `minimal` or `{enabled: false}`, which
+        // OpenAI's API rejects with a temperature of 0).
+        ...(directOpenAi ? directOpenAiReasoning(visionReasoningParams(args.model).reasoning) : {}),
         // Per-model routing restricted to providers measured to transcribe faithfully.
         ...(isOpenRouter ? openRouterProviderParams(args.model) : {}),
       };
@@ -1295,6 +1310,8 @@ export async function runVisionRequest(args: {
         inputTokenEstimate: estimateTokens(args.prompt) + VISION_IMAGE_TOKEN_ESTIMATE,
         // Profiles that measured a refusal-free route send refused or filtered pages there on the single retry.
         preferredRetryRoute: contentFilterRetryProvider(args.model),
+        // OpenAI's own API has one route: a refusal or content filter resent unchanged would only be billed again.
+        ...(directOpenAi ? { retryRefusals: false } : {}),
         // DeepInfra reports its charge as `usage.estimated_cost`; every other route reads `usage.cost`.
         ...(isDeepInfraVisionBaseUrl(args.baseUrl) ? { providerCharge: (usage: unknown) => readDeepInfraVisionCharge(args.model, usage) } : {}),
         gate: args.gate,
@@ -1392,10 +1409,26 @@ export function openRouterMaxPrice(price: VisionMaxPrice): { prompt: number; com
   return { prompt: price.inputUsdPerMillion, completion: price.outputUsdPerMillion, image: price.imageUsd, request: price.requestUsd };
 }
 
-/** `reasoning_effort` for OpenAI's own API from a profile's effort (`none`, `low`, ...), or nothing when it names none. */
-function directOpenAiReasoning(reasoning: { effort?: string } | { enabled: false } | undefined): { reasoning_effort?: string } {
+/**
+ * `reasoning_effort` for OpenAI's own API from the direct model's profile effort, `none` when the profile names none:
+ * OpenAI rejects a temperature of 0 under any other effort, and rejects `minimal` outright (probe 2026-12-04).
+ */
+function directOpenAiReasoning(reasoning: { effort?: string } | { enabled: false } | undefined): { reasoning_effort: string } {
   const effort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
-  return typeof effort === "string" && effort ? { reasoning_effort: effort } : {};
+  return { reasoning_effort: typeof effort === "string" && effort && effort !== "minimal" ? effort : "none" };
+}
+
+/** Statuses on which OpenAI's API refused a direct page read before serving it (nothing billed). */
+const DIRECT_OPENAI_UNAVAILABLE_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404]);
+
+const OPENAI_DIRECT_ONLY_AS_POOL_STEP = "GPT-6 Luna on OpenAI's own API runs only as the vision pool's fallback step, not as a configured or named fallback model";
+
+/** The HTTP status of a vision request refused with one of `statuses`, in an error's cause chain, or null. */
+function findVisionRequestStatus(error: unknown, statuses: ReadonlySet<number>): number | null {
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    if (current instanceof VisionRequestStatusError && statuses.has(current.status)) return current.status;
+  }
+  return null;
 }
 
 function resolveChatCompletionsUrl(baseUrl: string | null): string {
