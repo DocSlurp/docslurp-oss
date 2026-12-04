@@ -29,6 +29,11 @@ const hostSetRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/e
 const deepInfraEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/deepinfra-vision-prices-2026-11-04.json", import.meta.url), "utf8")) as {
   models: { model_name: string; pricing: { cents_per_input_token: number; cents_per_output_token: number } }[];
 };
+/** OpenAI's own list price and data-residency uplift for vision routes on OpenAI's regional API (`provider-list`, `openai`). */
+const openAiResidencyEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/openai-residency-prices-2026-12-04.json", import.meta.url), "utf8")) as {
+  standard: { model: string; inputUsdPerMillion: number; outputUsdPerMillion: number; cacheWrite30mUsdPerMillion: number };
+  residencyUplift: { factor: number };
+};
 const registry = JSON.parse(readFileSync(new URL("../../../../scripts/lib/model-prices.json", import.meta.url), "utf8")) as {
   models: Record<string, { input: number; output: number; vision?: boolean; contextWindow?: number; unavailable?: string; priceEndpoint?: string }>;
 };
@@ -74,6 +79,16 @@ describe("official model price evidence", () => {
     for (const model of visionModelCatalog) {
       const pricing: VisionTokenPricing | null = model.tokenPricing;
       if (!pricing) continue;
+      if (pricing.basis === "provider-list" && pricing.providers?.[0] === "openai") {
+        // OpenAI's regional (data residency) API: the retained list price plus its documented uplift, input at the
+        // cache-write rate.
+        const { standard, residencyUplift } = openAiResidencyEvidence;
+        expect(model.uri, model.id).toBe(`llm://openai/${standard.model}`);
+        expect(pricing.inputUsdPerMillion, model.id).toBeCloseTo(standard.inputUsdPerMillion * residencyUplift.factor, 10);
+        expect(pricing.outputUsdPerMillion, model.id).toBeCloseTo(standard.outputUsdPerMillion * residencyUplift.factor, 10);
+        expect(pricing.promptCacheWriteUsdPerMillion, model.id).toBeCloseTo(standard.cacheWrite30mUsdPerMillion * residencyUplift.factor, 10);
+        continue;
+      }
       if (pricing.basis === "provider-list") {
         // A direct-provider route is priced at that provider's retained list price (cents per token x 1e4 = USD per M).
         expect(pricing.providers, model.id).toEqual(["deepinfra"]);

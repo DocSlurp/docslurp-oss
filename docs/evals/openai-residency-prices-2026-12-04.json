@@ -1,0 +1,44 @@
+{
+ "source": "https://developers.openai.com/api/docs/pricing",
+ "fetchedAt": "2026-12-04",
+ "note": "OpenAI's own list price for gpt-6-luna (Standard tier, per 1M tokens) and its regional processing (data residency) uplift, the price of the vision pool's GPT-6 Luna member on OpenAI's regional API (llm://openai/gpt-6-luna, capability-pools.ts). The catalog prices input at the cache-write rate: a page read writes about the whole prompt to the cache on a cold call (probe 2026-12-04: 2,593 of 2,596 prompt tokens reported as cache_write_tokens).",
+ "standard": {
+  "model": "gpt-6-luna",
+  "inputUsdPerMillion": 0.1,
+  "cachedInputUsdPerMillion": 0.01,
+  "cacheWrite30mUsdPerMillion": 0.125,
+  "outputUsdPerMillion": 0.5
+ },
+ "residencyUplift": {
+  "quote": "Regional processing (data residency) endpoints are charged a 10% uplift for models released on or after March 5, 2026.",
+  "factor": 1.1
+ },
+ "residency": {
+  "inputUsdPerMillion": 0.11,
+  "cachedInputUsdPerMillion": 0.011,
+  "cacheWrite30mUsdPerMillion": 0.1375,
+  "outputUsdPerMillion": 0.55
+ },
+ "openRouterCrossCheck": {
+  "source": "https://openrouter.ai/api/v1/models/openai/gpt-6-luna/endpoints",
+  "endpoint": "openai",
+  "promptUsdPerToken": "0.0000001",
+  "completionUsdPerToken": "0.0000005",
+  "inputCacheWriteUsdPerToken": "0.000000125"
+ },
+ "requestShape": {
+  "endpoint": "https://us.api.openai.com/v1/chat/completions",
+  "accepted": [
+   "max_completion_tokens",
+   "reasoning_effort: none with temperature 0",
+   "image_url detail high",
+   "stream with stream_options.include_usage"
+  ],
+  "rejected": [
+   "max_tokens (use max_completion_tokens)",
+   "reasoning_effort minimal (none, low, medium, high, xhigh only)",
+   "temperature 0 without reasoning_effort none",
+   "OpenRouter's provider field"
+  ]
+ }
+}
