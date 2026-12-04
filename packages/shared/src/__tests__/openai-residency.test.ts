@@ -25,6 +25,10 @@ describe("OpenAI data residency attestation", () => {
     ["us", "https://us.api.openai.com.evil.example/v1"],
     ["us", "not a url"],
     ["ap", "https://us.api.openai.com/v1"],
+    ["us", "https://US.API.OPENAI.COM/v1"],
+    ["us", "https://us.api.openai.com:443/v1"],
+    ["us", "https://us.api.openai.com/x/../v1"],
+    ["us", "https://us.api.openai.com/v1?x=1"],
   ])("throws for OPENAI_DATA_RESIDENCY=%s with OPENAI_BASE_URL=%s", (region, baseUrl) => {
     expect(() => openAiResidency({ OPENAI_DATA_RESIDENCY: region, OPENAI_BASE_URL: baseUrl })).toThrow(/OPENAI_DATA_RESIDENCY/);
   });
@@ -48,23 +52,41 @@ describe("OpenAI data residency attestation", () => {
     expect(visionModelRefusal("llm://openai/gpt-4.1-mini")).not.toBeNull();
   });
 
-  it("swaps the OpenRouter Luna vision member for the direct one, in the same place, with deployment evidence", () => {
+  it("puts the direct Luna member first and keeps OpenRouter Luna right behind it without automatic failover", () => {
     const residency = openAiResidency({ OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" });
-    const plain = builtinLlmPoolMembers(OCR_ESCALATION_ROUTES).map((member) => member.id);
-    const attested = builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, residency).map((member) => member.id);
-    expect(plain).toContain("vision.llm.gpt-6-luna.us");
-    expect(attested).toEqual(plain.map((id) => (id === "vision.llm.gpt-6-luna.us" ? "vision.llm.gpt-6-luna+openai.us" : id)));
+    const plain = builtinLlmPoolMembers(OCR_ESCALATION_ROUTES);
+    const attested = builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, residency);
+    expect(plain.map((member) => member.id)).toContain("vision.llm.gpt-6-luna.us");
+    expect(attested.map((member) => member.id)).toEqual(plain.flatMap((member) => (member.id === "vision.llm.gpt-6-luna.us" ? ["vision.llm.gpt-6-luna+openai.us", member.id] : [member.id])));
+    expect(attested.find((member) => member.id === "vision.llm.gpt-6-luna.us")?.automaticFailover).toBe(false);
+    expect(attested.find((member) => member.id === "vision.llm.gpt-6-luna+openai.us")?.automaticFailover).toBe(true);
     const pools = resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" } });
     expect(pools.vision.map((member) => member.id)).toContain("vision.llm.gpt-6-luna+openai.us");
-    expect(capabilityPoolRegionProblems(pools)).toEqual([]);
+    expect(capabilityPoolRegionProblems(pools, residency)).toEqual([]);
     expect(() => resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://api.openai.com/v1" } })).toThrow(/OPENAI_DATA_RESIDENCY/);
   });
 
-  it("refuses a hostless LLM member whose region is not a deployment attestation", () => {
+  it("admits the hostless direct member only under the active residency, in its region", () => {
+    const us = openAiResidency({ OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" })!;
+    const eu = openAiResidency({ OPENAI_DATA_RESIDENCY: "eu", OPENAI_BASE_URL: "https://eu.api.openai.com/v1" })!;
+    const pools = resolveCapabilityPools({ env: { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" } });
+    const problem = /gpt-6-luna\+openai\.us: no hosts and no deployment attestation/;
+    // The default reads the worker's active residency: none set here.
+    expect(capabilityPoolRegionProblems(pools).join(" ")).toMatch(problem);
+    expect(capabilityPoolRegionProblems(pools, eu).join(" ")).toMatch(problem);
+    expect(capabilityPoolRegionProblems(pools, us)).toEqual([]);
+    setActiveOpenAiResidency(us);
+    expect(capabilityPoolRegionProblems(pools)).toEqual([]);
+  });
+
+  it("refuses a hostless LLM member whose region is not a deployment attestation, or that is not direct Luna", () => {
     const residency = openAiResidency({ OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" })!;
     const direct = builtinLlmPoolMembers(OCR_ESCALATION_ROUTES, residency).find((member) => member.id === "vision.llm.gpt-6-luna+openai.us")!;
     const forged = { ...direct, regions: [{ ...direct.regions[0]!, evidence: "provider-docs" as const }] };
-    const pools = resolveCapabilityPools({ llm: [forged], env: {} });
-    expect(capabilityPoolRegionProblems(pools).join(" ")).toMatch(/no hosts and no deployment attestation/);
+    const other = { ...direct, id: "vision.llm.gpt-4-1-mini+openai.us", model: "llm://openai/gpt-4.1-mini" };
+    for (const member of [forged, other]) {
+      const pools = resolveCapabilityPools({ llm: [member], env: {} });
+      expect(capabilityPoolRegionProblems(pools, residency).join(" ")).toMatch(/no hosts and no deployment attestation/);
+    }
   });
 });

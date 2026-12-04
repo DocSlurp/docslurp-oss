@@ -25,7 +25,7 @@ import { automaticCallMarginDecision, visionAutomaticRoute, type AutomaticCallDe
 import { cappedVisionAutomaticRoute, OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, type OcrEscalationPriceCeiling, type OcrEscalationRoute } from "./ocr-escalation-routes.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
 import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, routedVisionHosts, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
-import { openAiResidency, type OpenAiResidency } from "./openai-residency.js";
+import { activeOpenAiResidency, openAiResidency, type OpenAiResidency } from "./openai-residency.js";
 
 export const POOL_CAPABILITIES = ["text", "ocr", "vision"] as const;
 export type PoolCapability = (typeof POOL_CAPABILITIES)[number];
@@ -271,9 +271,14 @@ const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
 /** GPT-6 Luna on OpenAI's own API (vision catalog entry `llm://openai/gpt-6-luna`), under an attested data residency. */
 export const OPENAI_DIRECT_LUNA_MODEL = "llm://openai/gpt-6-luna";
 
+/** Whether `modelUri` names GPT-6 Luna on OpenAI's own API (the residency-only pool route). */
+export function isDirectOpenAiLunaModel(modelUri: string | null | undefined): boolean {
+  return typeof modelUri === "string" && modelUri.trim().toLowerCase() === OPENAI_DIRECT_LUNA_MODEL;
+}
+
 /**
- * GPT-6 Luna on OpenAI's regional API (openai-residency.ts): it takes the OpenRouter Luna member's place when the worker
- * attests OpenAI data residency. Its region is the attestation (`deployment` evidence), checked against the configured
+ * GPT-6 Luna on OpenAI's regional API (openai-residency.ts): it takes the OpenRouter Luna member's place on the automatic
+ * ladder when the worker attests OpenAI data residency. Its region is the attestation (`deployment` evidence), checked against the configured
  * base URL at startup; it names no OpenRouter hosts and sends no `max_price` (OpenAI bills its list price, plus 10% on
  * regional endpoints, priced through the catalog).
  */
@@ -294,12 +299,15 @@ function directOpenAiLunaMember(residency: OpenAiResidency): LlmPoolMember {
 }
 
 /**
- * Core's LLM members, in pool order. With an attested OpenAI data residency (`residency`), GPT-6 Luna's vision member
- * reads on OpenAI's regional API instead of its OpenRouter hosts.
+ * Core's LLM members, in pool order. With an attested OpenAI data residency (`residency`), GPT-6 Luna's automatic vision
+ * member reads on OpenAI's regional API; the OpenRouter Luna member stays right after it without automatic failover, so
+ * a project that picks Luna on OpenRouter (or DOCSLURP_VISION_FALLBACK_MODEL naming it) keeps its member and ladder.
  */
 export function builtinLlmPoolMembers(routes: readonly OcrEscalationRoute[] = OCR_ESCALATION_ROUTES, residency: OpenAiResidency | null = null): LlmPoolMember[] {
   const vision = residency
-    ? VISION_MEMBERS.map((member) => (member.model === "llm://openrouter/openai/gpt-6-luna" ? directOpenAiLunaMember(residency) : member))
+    ? VISION_MEMBERS.flatMap((member) => (member.model === "llm://openrouter/openai/gpt-6-luna"
+      ? [directOpenAiLunaMember(residency), Object.freeze({ ...member, automaticFailover: false })]
+      : [member]))
     : VISION_MEMBERS;
   return [...secondReadMembers(routes), ...vision];
 }
@@ -406,7 +414,7 @@ export function registerServicePoolMember(registration: CapabilityPoolServiceReg
  * unpinned (`global`) region; built-in members run inside this deployment. Returns the problems (empty when the pools
  * may serve).
  */
-export function capabilityPoolRegionProblems(pools: CapabilityPools): string[] {
+export function capabilityPoolRegionProblems(pools: CapabilityPools, residency: OpenAiResidency | null = activeOpenAiResidency()): string[] {
   const problems: string[] = [];
   for (const capability of POOL_CAPABILITIES) {
     for (const member of pools[capability]) {
@@ -417,9 +425,12 @@ export function capabilityPoolRegionProblems(pools: CapabilityPools): string[] {
         if (!ok) problems.push(`${member.id}: region ${String(entry.region)} (${String(entry.evidence)}) is not US, EU, an unpinned plugin service or this deployment`);
       }
       if (member.kind === "llm") {
-        // A member with no hosts reaches one direct provider: only its deployment's attestation may state that region.
-        if (member.hosts.length === 0 && !member.regions.every((entry) => entry.evidence === "deployment")) {
-          problems.push(`${member.id}: no hosts and no deployment attestation of its region`);
+        // A member with no hosts reaches one direct provider: only GPT-6 Luna on OpenAI's API qualifies, and only under
+        // this worker's attested OpenAI data residency, in that residency's region (openai-residency.ts).
+        if (member.hosts.length === 0) {
+          const attested = residency !== null && isDirectOpenAiLunaModel(member.model)
+            && member.regions.every((entry) => entry.evidence === "deployment" && entry.region === residency.region);
+          if (!attested) problems.push(`${member.id}: no hosts and no deployment attestation of its region`);
         }
         for (const host of member.hosts) {
           const stated = poolHostRegion(host);
