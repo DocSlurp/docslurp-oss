@@ -105,7 +105,7 @@
   "tableHeavyMinCoverage": 0.4
  },
  "pageEquivalents": {
-  "standardPageAreaPt2": 484704,
+  "standardPageAreaPt2": 516190,
   "areaEquivalentsCap": 8,
   "densePageEquivalents": 3
  },
@@ -178,5 +178,5 @@
   "structMaxElements": 50000,
   "structMaxDepth": 64
  },
- "revision": "0e853a4ed65b8f3a3438a1231eca0f01f7d6dab9a126fe9008589c24239978ad"
+ "revision": "5440a116703f3e4dce3fa10db99fe7dec0b089a6ec5c9f54e9234365973455db"
 }

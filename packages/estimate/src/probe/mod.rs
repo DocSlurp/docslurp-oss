@@ -93,14 +93,14 @@ pub struct PdfProfile {
     pub off_crop_chars: u64,
     /// Page equivalents of the sampled pages by the rule billing measures with (`page-equivalents.ts` in
     /// `@docslurp/shared`): each page the larger of 1, its text pages (lines or characters per page) and its area in
-    /// Letter pages (capped). Sums over the sampled pages, and the largest page.
+    /// standard pages (A4 plus 3%, capped). Sums over the sampled pages, and the largest page.
     pub sampled_text_equivalents: u64,
     pub sampled_area_equivalents: u64,
     pub sampled_page_equivalents: u64,
     pub max_page_equivalents: u32,
     /// Sampled pages per text equivalents (1, 2, 3, 4-8, 9-16, 17-64, 65 and up).
     pub text_equivalents_per_page: [u32; TEXT_EQUIVALENT_BUCKETS],
-    /// Sampled pages per area equivalents, 1 to 8 Letter pages.
+    /// Sampled pages per area equivalents, 1 to 8 standard pages.
     pub area_equivalents_per_page: [u32; AREA_EQUIVALENT_BUCKETS],
     /// Sampled pages whose text counts as more than the dense threshold (3 pages).
     pub dense_pages: u32,

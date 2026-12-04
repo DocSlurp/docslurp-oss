@@ -119,11 +119,22 @@ async function extract(pdf: Buffer): Promise<string> {
 }
 
 describe("page equivalents: measurement", () => {
-  it("counts a page's text by the text rule and its area against a Letter page, capped per page", () => {
+  it("counts a page's text by the text rule and its area against the standard page (A4 plus 3%), capped per page", () => {
     expect(pageTextEquivalents("")).toBe(1);
     expect(pageTextEquivalents("a short page")).toBe(1);
     expect(pageTextEquivalents("x".repeat(3_500 * 50))).toBe(50);
     expect(pageAreaEquivalentsPt(612, 792)).toBe(1);
+    expect(pageAreaEquivalentsPt(595.276, 841.89)).toBe(1); // A4: 3.4% more area than Letter, still one page
+    expect(pageAreaEquivalentsPt(841.89, 595.276)).toBe(1); // A4 landscape
+    expect(pageAreaEquivalentsPt(601, 850)).toBe(1); // A4 with a little overscan, inside the 3% margin
+    expect(pageAreaEquivalentsPt(612, 1_008)).toBe(2); // US Legal is past the one-page ceiling
+    expect(pageAreaEquivalentsPt(841.89, 1_190.55)).toBe(2); // A3 is two A4 pages
+    expect(imageAreaEquivalents(2_480, 3_508)).toBe(1); // A4 scanned at 300 dpi
+    // Exactly at the ceiling is one page, exactly twice it is two, and anything over rounds up.
+    expect(pageAreaEquivalentsPt(516_190, 1)).toBe(1);
+    expect(pageAreaEquivalentsPt(516_190.001, 1)).toBe(2);
+    expect(pageAreaEquivalentsPt(1_032_380, 1)).toBe(2);
+    expect(pageAreaEquivalentsPt(1_032_380.001, 1)).toBe(3);
     expect(pageAreaEquivalentsPt(1224, 1584)).toBe(4);
     expect(pageAreaEquivalentsPt(14_400, 14_400)).toBe(PAGE_AREA_EQUIVALENTS_CAP); // a 200-inch page
     expect(imageAreaEquivalents(2_550, 3_300)).toBe(1); // Letter scanned at 300 dpi

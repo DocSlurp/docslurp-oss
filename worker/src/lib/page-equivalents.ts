@@ -44,7 +44,7 @@ export async function recordExtractedPageEquivalents(
   options: {
     /**
      * PDF page sizes in points, measured from the page structure where the pages were extracted (the VM's layout facts, real-
-     * Modal finding F4): each page's area counts against a Letter page (capped), as a host render's would. Pages without a
+     * Modal finding F4): each page's area counts against the standard page (capped), as a host render's would. Pages without a
      * size bill no area here; a later host render may still record it (the larger is kept).
      */
     pageSizesPt?: ReadonlyMap<number, { widthPt?: number | null; heightPt?: number | null }>;
