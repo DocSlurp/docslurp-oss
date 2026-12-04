@@ -18,8 +18,8 @@ import {
 
 const SOURCE_BYTES = "pdf bytes for page size reuse";
 const SOURCE_SHA = createHash("sha256").update(SOURCE_BYTES).digest("hex");
-/** pdfinfo's A4 (two standard pages of area, so the rendered area is recorded for billing). */
-const A4 = { widthPt: 595.276, heightPt: 841.89, rotate: 0 as const };
+/** A page just over the one-page ceiling (A4 plus 3%): two standard pages of area, so the rendered area is recorded for billing. */
+const OVERSIZE = { widthPt: 600, heightPt: 866, rotate: 0 as const };
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -79,7 +79,7 @@ function worker(storage: ReturnType<typeof sharedStorage>, options: { reuse?: bo
         const [first, last] = plan.args.map(Number) as [number, number];
         pdfinfo.push([first, last]);
         if (options.failWideProbe && last - first > 1) throw new Error("wide probe reached its deadline");
-        const size = options.size ?? A4;
+        const size = options.size ?? OVERSIZE;
         const lines = Array.from({ length: last - first + 1 }, (_, i) => [`Page ${String(first + i).padStart(4)} size: ${size.widthPt} x ${size.heightPt} pts`, `Page ${String(first + i).padStart(4)} rot:  0`]).flat();
         return { stdout: [`Pages:           ${last}`, ...lines].join("\n"), stderr: "" };
       }
@@ -134,7 +134,7 @@ describe("raster page size reuse (render-images then vision-extract)", () => {
       await first.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [5] });
       const [raster] = await second.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [5] });
       expect(raster?.cacheHit).toBe(true);
-      await expect(second.cache.pageSizeForCrop(document, "run-1", 5)).resolves.toEqual(A4);
+      await expect(second.cache.pageSizeForCrop(document, "run-1", 5)).resolves.toEqual(OVERSIZE);
       await expect(second.cache.pageSizeForCrop(document, "run-1", 31)).resolves.toBeNull();
       expect(second.pdfinfo).toEqual([]);
       expect(second.renders).toEqual([]);
@@ -244,7 +244,7 @@ describe("raster page size reuse: stored sizes that fail closed to pdfinfo", () 
     ["sizes of other source bytes", () => serializePageSizes({ ...binding, sourceSha256: "c".repeat(64) }, small)],
     ["an oversized artifact", () => Buffer.alloc(64 * 1024, 32)],
     ["a malformed artifact", () => Buffer.from("{")],
-    ["a page outside the document", () => Buffer.from(serializePageSizes(binding, new Map([[1, A4]])).toString("utf8").replace("[[1,", "[[31,"))],
+    ["a page outside the document", () => Buffer.from(serializePageSizes(binding, new Map([[1, OVERSIZE]])).toString("utf8").replace("[[1,", "[[31,"))],
   ])("ignores %s and measures with pdfinfo", async (_label, body) => {
     const storage = sharedStorage();
     storage.objects.set(key, body());
@@ -255,13 +255,13 @@ describe("raster page size reuse: stored sizes that fail closed to pdfinfo", () 
     expect(rows.map((row) => row.area)).toEqual([2, 2]);
     // The refused artifact is replaced by this run's own measurement.
     const stored = JSON.parse(storage.objects.get(key)!.toString("utf8")) as { pages: number[][] };
-    expect(stored.pages[0]).toEqual([1, A4.widthPt, A4.heightPt, 0]);
+    expect(stored.pages[0]).toEqual([1, OVERSIZE.widthPt, OVERSIZE.heightPt, 0]);
     await w.sources.clear();
   });
 
   it("treats a stored size without its rotation (written before rotations were kept) as missing, so pdfinfo runs again", async () => {
     const storage = sharedStorage();
-    storage.objects.set(key, serializePageSizes(binding, new Map([[1, { widthPt: A4.widthPt, heightPt: A4.heightPt }]])));
+    storage.objects.set(key, serializePageSizes(binding, new Map([[1, { widthPt: OVERSIZE.widthPt, heightPt: OVERSIZE.heightPt }]])));
     const w = worker(storage);
     const [page] = await w.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1] });
     expect(w.pdfinfo).toEqual([[1, 30]]);
@@ -271,7 +271,7 @@ describe("raster page size reuse: stored sizes that fail closed to pdfinfo", () 
 
   it("measures only the pages a partial artifact does not list", async () => {
     const storage = sharedStorage();
-    storage.objects.set(key, serializePageSizes(binding, new Map([[1, A4], [2, A4]])));
+    storage.objects.set(key, serializePageSizes(binding, new Map([[1, OVERSIZE], [2, OVERSIZE]])));
     const w = worker(storage);
     await w.cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1, 2] });
     expect(w.pdfinfo).toEqual([]);
