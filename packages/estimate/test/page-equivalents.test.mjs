@@ -55,7 +55,7 @@ const cases = [
   { name: "invisible 3 pt text", blocks: [{ lines: 10, perLine: 50, size: 11 }, { lines: 200, perLine: 100, size: 3, mode: 3, y: 760 }] },
   { name: "many short lines", blocks: [{ lines: 600, perLine: 3, size: 1 }] },
   { name: "text running off the page", blocks: [{ lines: 200, perLine: 80, size: 11 }] },
-  { name: "an A4 page", blocks: [{ lines: 2, perLine: 20, size: 11 }], width: 595.276, height: 841.89 },
+  { name: "an A4 page", blocks: [{ lines: 2, perLine: 20, size: 11 }], width: 595, height: 842 },
   { name: "a page just over the one-page ceiling", blocks: [{ lines: 2, perLine: 20, size: 11 }], width: 600, height: 866 },
   { name: "a tabloid page", blocks: [{ lines: 2, perLine: 20, size: 11 }], width: 792, height: 1_224 },
   { name: "a 200-inch page", blocks: [{ lines: 2, perLine: 20, size: 11 }], width: 14_400, height: 14_400 },
