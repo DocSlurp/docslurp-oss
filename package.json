@@ -62,7 +62,11 @@
       "@earendil-works/pi-coding-agent>undici": "8.12.3",
       "express>body-parser": "^2.4.0",
       "ajv>fast-uri": "^3.1.9",
-      "jose": "^6.2.15"
+      "jose": "^6.2.15",
+      "cross-spawn@>=7 <7.1.0": "7.1.2",
+      "terser@>=5 <5.51.3": "5.51.3",
+      "onnxruntime-node@>=1.19 <1.22": "1.22.0",
+      "adm-zip@<0.6.1": "0.6.1"
     },
     "onlyBuiltDependencies": [
       "@prisma/engines",
