@@ -1,0 +1,337 @@
+import type { PGlite } from "@electric-sql/pglite";
+import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import {
+  automaticCallValue,
+  DISTINCT_TEST_PRICING,
+  installTestPricing,
+  optionPageClass,
+  PAGE_CHARGE_METRICS,
+  pipelineFieldsForQuality,
+  runMeasuredPagesCredits,
+  TEST_PAGE_CREDITS,
+  type PageMode,
+  type PricingProvider,
+} from "@docslurp/shared";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { chargeDocumentsFastStatement, FAST_PER_DOCUMENT_SLOT, PAGE_BILLING_RULES_SLOT, recordPageBaseFee } from "../db/page-base-fee.js";
+import { Store } from "../db/store.js";
+import { persistRunUsageEvents } from "../db/usage-event-store.js";
+import { resolveWorkerCapabilities } from "../db/worker-capabilities.js";
+import type { UsageEvent } from "../models.js";
+import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
+import {
+  marginPageClass,
+  OPTION_PAGE_CLASS_SLOT,
+  optionPagePricingConfigured,
+  pinRunOptionPageClass,
+  runOptionPageClass,
+} from "../pipeline/option-page-class.js";
+import { loadRunState } from "../pipeline/stage-execution.js";
+import type { WorkflowState } from "../pipeline/pipeline.js";
+import { createMigratedDatabase } from "../test/migrated-db.js";
+import { serveOnRandomPort } from "../test/migrated-postgres.js";
+
+/**
+ * Flat per-option page pricing (owner decision 2026-12-05; pipeline/option-page-class.ts): every page of a run bills its
+ * option's list class (Text fast, Auto ocr, Smartest rich) whatever read it, once, with no output-token units. Against a
+ * migrated database (PGlite), so the 0185 settlement trigger, the per-document completion charge and retries all run.
+ */
+let db: PGlite;
+let server: PGLiteSocketServer;
+let url: string;
+
+beforeAll(async () => {
+  db = await createMigratedDatabase();
+  await db.exec(`
+    insert into "user"(id, name, email) values ('u1', 'A', 'a@example.com');
+    insert into organizations(id, name, slug, created_by_user_id, credit_balance_cents) values ('o1', 'Org', 'org', 'u1', 100000);
+    insert into organizations(id, name, slug, created_by_user_id, credit_balance_cents) values ('o2', 'Other', 'other', 'u1', 100000);
+    insert into projects(id, org_id, user_id, name) values ('w', 'o1', 'u1', 'W');
+    insert into projects(id, org_id, user_id, name) values ('w2', 'o2', 'u1', 'W2');
+  `);
+  const served = await serveOnRandomPort(db);
+  server = served.server;
+  url = `postgres://postgres@127.0.0.1:${served.port}/postgres`;
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+}, 120_000);
+
+afterAll(async () => {
+  await server?.stop();
+  await db?.close();
+});
+
+beforeEach(() => {
+  installTestPricing(DISTINCT_TEST_PRICING);
+});
+
+async function withStore<T>(fn: (store: Store) => Promise<T>): Promise<T> {
+  const store = new Store(url, 60_000, { poolMax: 1, runEvents: { flushMs: 120_000, maxBuffered: 20_000 } });
+  try {
+    return await fn(store);
+  } finally {
+    await store.close();
+  }
+}
+const sqlOf = (store: Store) => (store as unknown as { sql: Parameters<typeof persistRunUsageEvents>[0]["client"] }).sql;
+
+let seq = 0;
+/** A run pinned to `pageClass` (null: per-read pricing) with one counted PDF of `pages` pages. */
+async function seedRun(pageClass: PageMode | null, pages: number, options: { org?: string; perDocument?: boolean; pipeline?: Record<string, unknown> } = {}) {
+  seq += 1;
+  const runId = `opt-run-${seq}`;
+  const documentId = `opt-doc-${seq}`;
+  const org = options.org ?? "o1";
+  const project = org === "o1" ? "w" : "w2";
+  const artifacts = {
+    [FAST_PER_DOCUMENT_SLOT]: options.perDocument === false ? "0" : "1",
+    [PAGE_BILLING_RULES_SLOT]: "test",
+    [OCR_PAGE_CLASS_SLOT]: "1",
+    [OPTION_PAGE_CLASS_SLOT]: pageClass ?? "0",
+  };
+  await db.query(
+    `insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, artifacts, monthly_reservation_cents)
+     values ($1, $2, 'u1', $3, 'upload', 'processing', 'embed', $5, 1, 'g1', $4, 1)`,
+    [runId, org, project, JSON.stringify(artifacts), JSON.stringify(options.pipeline ?? {})],
+  );
+  await db.query(
+    `insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, page_count_source, intake_page_count)
+     values ($1, $2, 'u1', $3, $4, 'f.pdf', 'application/pdf', $5, 'completed', $6, 'counted', $6)`,
+    [documentId, org, project, runId, `raw/${documentId}`, pages],
+  );
+  return { runId, documentId, org };
+}
+
+/** A model call's usage event as a reader records it (provider cost only; the ledger adds the page charge). */
+function read(metric: string, documentId: string, pageNumber: number, options: { model?: string; outputTokens?: number; outcome?: string } = {}): UsageEvent {
+  return {
+    provider: "openrouter", model: options.model ?? "vision/a", metric, amount: 0, unit: "tokens", costCents: 0.2,
+    inputTokens: 1_500, outputTokens: options.outputTokens ?? 800,
+    metadata: { documentId, pageNumber, ...(options.outcome ? { outcome: options.outcome } : {}) },
+  };
+}
+
+type Reads = (state: WorkflowState, documentId: string) => void;
+
+/** One activity: load the run, make the reads on a fresh ledger, persist its checkpoint (twice: a retried write). */
+async function activity(runId: string, documentId: string, reads: Reads) {
+  await withStore(async (store) => {
+    const state = await loadRunState(store, runId);
+    reads(state, documentId);
+    const batch = state.usageLedger.checkpoint();
+    await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: batch.events });
+    await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: batch.events });
+    batch.commit();
+  });
+}
+
+/** The document completes: its per-document completion charge, twice (a retried completion). */
+async function completeDocument(runId: string, documentId: string) {
+  await withStore(async (store) => {
+    for (let i = 0; i < 2; i += 1) {
+      const state = await loadRunState(store, runId);
+      const statement = chargeDocumentsFastStatement(sqlOf(store), state, { documentId }, { accrue: false });
+      if (statement) await statement;
+    }
+  });
+}
+
+async function billed(runId: string): Promise<{ credits: number; byMetric: Record<string, number>; orgs: string[] }> {
+  const { rows } = await db.query<{ metric: string; credits: string; orgs: string[] }>(
+    `select metric, sum(cost_cents)::text as credits, array_agg(distinct org_id) as orgs from usage_events
+     where run_id = $1 and metric = any($2::text[]) group by metric`, [runId, [...PAGE_CHARGE_METRICS]]);
+  const byMetric = Object.fromEntries(rows.map((row) => [row.metric, Number(row.credits)]));
+  return { credits: Object.values(byMetric).reduce((sum, value) => sum + value, 0), byMetric, orgs: [...new Set(rows.flatMap((row) => row.orgs))] };
+}
+
+const ocrRead: Reads = (state, documentId) => state.usageLedger.chargeOcrPage({ documentId, pageNumber: 1, readBy: "page-ocr" });
+const visionRead: Reads = (state, documentId) => { state.usageLedger.enqueue(read("page-analysis", documentId, 2)); };
+const tokenHeavyRead: Reads = (state, documentId) => { state.usageLedger.enqueue(read("page-analysis", documentId, 3, { outputTokens: 12_000 })); };
+/** A Luna table re-read of a page a vision model already read: a second reader of the same page. */
+const lunaReread: Reads = (state, documentId) => {
+  state.usageLedger.enqueue(read("page-analysis", documentId, 2));
+  state.usageLedger.enqueue(read("page-analysis", documentId, 2, { model: "openai/gpt-6-luna", outputTokens: 4_000 }));
+};
+/** An OCR read, then the hosted escalation (Rich) of the same page. */
+const escalated: Reads = (state, documentId) => {
+  state.usageLedger.chargeOcrPage({ documentId, pageNumber: 4, readBy: "page-ocr" });
+  state.usageLedger.enqueue(read("ocr-escalation", documentId, 4));
+};
+/** An Auto table-region read of an OCR page (the page-analysis reader on a page OCR read). */
+const tableRegion: Reads = (state, documentId) => {
+  state.usageLedger.chargeOcrPage({ documentId, pageNumber: 5, readBy: "page-ocr" });
+  state.usageLedger.enqueue(read("page-analysis", documentId, 5, { model: "openai/gpt-6-luna" }));
+};
+const failedRead: Reads = (state, documentId) => { state.usageLedger.enqueue(read("page-analysis", documentId, 6, { outcome: "failed" })); };
+
+const READERS: Array<[string, Reads[]]> = [
+  ["no read (text layer)", []],
+  ["an OCR read", [ocrRead]],
+  ["a vision read", [visionRead]],
+  ["a token-heavy vision read", [tokenHeavyRead]],
+  ["a Luna table re-read", [lunaReread]],
+  ["an OCR read then an escalation", [escalated]],
+  ["a table-region read of an OCR page", [tableRegion]],
+  ["a failed read", [failedRead]],
+  ["every reader, in two activities", [ocrRead, visionRead, tokenHeavyRead, lunaReread, escalated, tableRegion, failedRead]],
+];
+
+describe("flat per-option page pricing: one option price per page, whatever read it", () => {
+  const PAGES = 6;
+  for (const pageClass of ["fast", "ocr", "rich"] as const) {
+    for (const [label, reads] of READERS) {
+      it(`${pageClass}: ${label} bills ${PAGES} pages at the ${pageClass} price`, async () => {
+        const { runId, documentId } = await seedRun(pageClass, PAGES);
+        // Two activities (a Temporal re-execution) make the same reads on fresh ledgers.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await activity(runId, documentId, (state, doc) => { for (const r of reads) r(state, doc); });
+        }
+        await completeDocument(runId, documentId);
+        const { credits } = await billed(runId);
+        expect(credits).toBeCloseTo(PAGES * TEST_PAGE_CREDITS[pageClass], 9);
+      });
+    }
+  }
+
+  it("Auto: a table-region read charges the OCR price, not Rich; Smartest born-digital pages charge Rich", async () => {
+    const auto = await seedRun("ocr", 1);
+    await activity(auto.runId, auto.documentId, (state, doc) => {
+      state.usageLedger.chargeOcrPage({ documentId: doc, pageNumber: 1, readBy: "page-ocr" });
+      state.usageLedger.enqueue(read("page-analysis", doc, 1, { model: "openai/gpt-6-luna" }));
+    });
+    await completeDocument(auto.runId, auto.documentId);
+    expect((await billed(auto.runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.ocr, 9);
+
+    const smartest = await seedRun("rich", 3);
+    await completeDocument(smartest.runId, smartest.documentId); // no read at all: every page from the text layer
+    expect((await billed(smartest.runId)).credits).toBeCloseTo(3 * TEST_PAGE_CREDITS.rich, 9);
+  });
+
+  it("token-heavy pages add no Rich units under option pricing; a per-read run still adds them", async () => {
+    const option = await seedRun("rich", 1);
+    await activity(option.runId, option.documentId, (state, doc) => { state.usageLedger.enqueue(read("page-analysis", doc, 1, { outputTokens: 12_000 })); });
+    await completeDocument(option.runId, option.documentId);
+    expect((await billed(option.runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
+
+    const perRead = await seedRun(null, 1);
+    await activity(perRead.runId, perRead.documentId, (state, doc) => { state.usageLedger.enqueue(read("page-analysis", doc, 1, { outputTokens: 12_000 })); });
+    await completeDocument(perRead.runId, perRead.documentId);
+    expect((await billed(perRead.runId)).credits).toBeGreaterThan(TEST_PAGE_CREDITS.rich * 10);
+  });
+
+  it("the run-wide completion charge (runs before the per-document rule) prices remaining pages at the option class", async () => {
+    const { runId, documentId } = await seedRun("ocr", 4, { perDocument: false });
+    await activity(runId, documentId, visionRead);
+    await withStore(async (store) => {
+      for (let i = 0; i < 2; i += 1) await recordPageBaseFee(sqlOf(store), await loadRunState(store, runId));
+    });
+    expect((await billed(runId)).credits).toBeCloseTo(4 * TEST_PAGE_CREDITS.ocr, 9);
+  });
+
+  it("speed boost multiplies the option price once, read or not", async () => {
+    const { runId, documentId } = await seedRun("ocr", 4, { pipeline: { speedBoost: true } });
+    await activity(runId, documentId, escalated);
+    await completeDocument(runId, documentId);
+    expect((await billed(runId)).credits).toBeCloseTo(4 * TEST_PAGE_CREDITS.ocr * 4, 9);
+  });
+
+  it("charges only the run's own organization, and another organization's run is never charged or debited", async () => {
+    const mine = await seedRun("rich", 2, { org: "o1" });
+    const theirs = await seedRun("rich", 2, { org: "o2" });
+    const before = await db.query<{ n: string }>(`select count(*)::text as n from usage_events where org_id = 'o2'`);
+    // o1's ledger records a read naming o2's document (a hostile or confused reference): it charges o1's run, never o2.
+    await activity(mine.runId, mine.documentId, (state, doc) => {
+      state.usageLedger.enqueue(read("page-analysis", doc, 1));
+      state.usageLedger.enqueue(read("page-analysis", theirs.documentId, 1));
+    });
+    await completeDocument(mine.runId, mine.documentId);
+    // o1's completion statement scoped to o2's document charges nothing: the document is not in o1's run and org.
+    await withStore(async (store) => {
+      const state = await loadRunState(store, mine.runId);
+      const statement = chargeDocumentsFastStatement(sqlOf(store), state, { documentId: theirs.documentId }, { accrue: false });
+      if (statement) await statement;
+    });
+    const charged = await billed(mine.runId);
+    expect(charged.orgs).toEqual(["o1"]);
+    const after = await db.query<{ n: string }>(`select count(*)::text as n from usage_events where org_id = 'o2'`);
+    expect(after.rows[0]!.n).toBe(before.rows[0]!.n);
+    const theirsBilled = await billed(theirs.runId);
+    expect(theirsBilled.credits).toBe(0);
+  });
+});
+
+describe("option class pin and helpers", () => {
+  function ledger(values: Record<string, string> = {}) {
+    return { values, read: (key: string) => values[key], record: (key: string, value: string) => { values[key] = value; } };
+  }
+  const run = (pipeline: Record<string, unknown>, stats: Record<string, unknown> = {}) => ({ pipeline: pipeline as never, stats });
+
+  it("maps each option to its class: Text fast, Auto ocr, Smartest and visual indexing rich", () => {
+    expect(optionPageClass({ ...pipelineFieldsForQuality("fastest", { readScans: false }) } as never)).toBe("fast");
+    expect(optionPageClass({ ...pipelineFieldsForQuality("auto") } as never)).toBe("ocr");
+    expect(optionPageClass({ ...pipelineFieldsForQuality("smartest") } as never)).toBe("rich");
+    expect(optionPageClass({ ...pipelineFieldsForQuality("auto"), indexingMode: "visual" } as never)).toBe("rich");
+  });
+
+  it("pins a first start when the operator has it on and the fleet advertises it; keeps the pin; earlier runs stay per-read", async () => {
+    const fresh = ledger();
+    expect(await pinRunOptionPageClass({ artifactLedger: fresh, run: run(pipelineFieldsForQuality("auto")) }, async () => true, { completedDocuments: false })).toBe("ocr");
+    expect(fresh.values[OPTION_PAGE_CLASS_SLOT]).toBe("ocr");
+    expect(await pinRunOptionPageClass({ artifactLedger: fresh, run: run(pipelineFieldsForQuality("smartest")) }, async () => false, { completedDocuments: false })).toBe("ocr");
+
+    for (const [values, stats, completedDocuments] of [
+      [{ [PAGE_BILLING_RULES_SLOT]: "v" }, {}, false],
+      [{ [OCR_PAGE_CLASS_SLOT]: "1" }, {}, false],
+      [{}, { pageCharges: {} }, false],
+      [{}, {}, true],
+    ] as const) {
+      const earlier = ledger({ ...values });
+      expect(await pinRunOptionPageClass({ artifactLedger: earlier, run: run(pipelineFieldsForQuality("auto"), stats) }, async () => true, { completedDocuments })).toBeNull();
+      expect(earlier.values[OPTION_PAGE_CLASS_SLOT]).toBe("0");
+    }
+    for (const fleet of [async () => false, async () => { throw new Error("registry down"); }]) {
+      const notReady = ledger();
+      expect(await pinRunOptionPageClass({ artifactLedger: notReady, run: run({}) }, fleet, { completedDocuments: false })).toBeNull();
+    }
+    const fleet = vi.fn(async () => true);
+    expect(await pinRunOptionPageClass({ artifactLedger: ledger(), run: run({}) }, fleet, { completedDocuments: false, env: { DOCSLURP_OPTION_PAGE_PRICING: "off" } })).toBeNull();
+    expect(fleet).not.toHaveBeenCalled();
+    expect(optionPagePricingConfigured({})).toBe(true);
+    expect(optionPagePricingConfigured({ DOCSLURP_OPTION_PAGE_PRICING: "false" })).toBe(false);
+  });
+
+  it("reads the pin; an unknown value prices per read, never below the reader", () => {
+    expect(runOptionPageClass(ledger({ [OPTION_PAGE_CLASS_SLOT]: "rich" }))).toBe("rich");
+    expect(runOptionPageClass(ledger({ [OPTION_PAGE_CLASS_SLOT]: "0" }))).toBeNull();
+    expect(runOptionPageClass(ledger())).toBeNull();
+    expect(runOptionPageClass(ledger({ [OPTION_PAGE_CLASS_SLOT]: "free" }))).toBeNull();
+  });
+
+  it("advertises the capability only with the settlement and per-document schema", async () => {
+    const base = { creditLeasesActive: async () => false, lexicalColumnPresent: async () => false };
+    expect(await resolveWorkerCapabilities({ ...base, ocrPageClassSettlement: async () => true, fastPerDocumentSchema: async () => true })).toContain("billing.option-page-class");
+    expect(await resolveWorkerCapabilities({ ...base, ocrPageClassSettlement: async () => true, fastPerDocumentSchema: async () => false })).not.toContain("billing.option-page-class");
+  });
+
+  it("measured pages owe the option price in spend checks", () => {
+    expect(runMeasuredPagesCredits({ fastPages: 2, ocrFrames: 1 }, false, "rich")).toBeCloseTo(3 * TEST_PAGE_CREDITS.rich, 9);
+    expect(runMeasuredPagesCredits({ fastPages: 2, ocrFrames: 1 })).toBeCloseTo(2 * TEST_PAGE_CREDITS.fast + TEST_PAGE_CREDITS.ocr, 9);
+  });
+});
+
+describe("margin gate input under option pricing", () => {
+  it("values Text and Smartest page reads at the option class; Auto reads and table reads keep the earlier value", () => {
+    expect(marginPageClass("fast")).toBe("fast");
+    expect(marginPageClass("rich")).toBe("rich");
+    expect(marginPageClass("ocr")).toBeNull();
+    expect(marginPageClass(null)).toBeNull();
+    const seen: Array<Parameters<NonNullable<PricingProvider["automaticCallValueUsd"]>>[0]> = [];
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: (call) => { seen.push(call); return 1; } });
+    automaticCallValue("page-transcription", "vision/a", { inputTokens: 1, outputTokens: 1 }, "pick", { pageClass: "rich" });
+    automaticCallValue("page-transcription", "vision/a", { inputTokens: 1, outputTokens: 1 }, "pick", { pageClass: null });
+    automaticCallValue("chart-read", "vision/a", { inputTokens: 1, outputTokens: 1 }, "pick", { pageClass: "rich" });
+    expect(seen.map((call) => call.pageClass)).toEqual(["rich", undefined, undefined]);
+  });
+});

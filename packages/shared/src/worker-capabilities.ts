@@ -59,6 +59,11 @@ export const WORKER_CAPABILITIES = [
    */
   "billing.fast-per-document",
   /**
+   * Prices every page of a run at its processing option's class (flat per-option pricing, owner decision 2026-12-05). A
+   * worker pins a new run to it only when every live worker advertises this (worker pipeline/option-page-class.ts).
+   */
+  "billing.option-page-class",
+  /**
    * Understands extraction config v1 (design extraction-config-simplification.md, release R0): DOCSLURP_PROFILE, the
    * full DOCSLURP_DISABLE vocabulary enforced at execution, and the posture digest in its registry row (`config`).
    */

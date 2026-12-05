@@ -20,6 +20,7 @@ import { billableCents, type PipelineUsageBatch, type PipelineUsageEventLedger }
 import { retryTransaction } from "./transaction-retry.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
+import { runOptionPageClass } from "../pipeline/option-page-class.js";
 import { debitRunUsageCredits, persistRunUsageEvents, runUsageEventStatements, runUsageScope, type RunUsageState } from "./usage-event-store.js";
 
 /**
@@ -117,6 +118,7 @@ export type RunPageCharges = {
 export async function recordPageBaseFee(sql: Sql<Record<string, unknown>>, state: WorkflowState, transaction?: { afterCommit: Array<() => void> }): Promise<RunPageCharges> {
   const multiplier = pageBaseFeeMultiplier(compilePipelinePlan(state.run.pipeline));
   let charges: RunPageCharges = { fastPages: 0, ocrPages: 0, richPages: 0, multiplier, credits: 0, unmeasuredDocuments: 0 };
+  const optionClass = runOptionPageClass(state.artifactLedger);
   if (runHasNoPageBillingPin(state)) {
     console.warn(`[page-charges] run=${state.run.id} has no page billing pin: billing its recorded reads and Fast for every other page`);
   }
@@ -188,10 +190,12 @@ export async function recordPageBaseFee(sql: Sql<Record<string, unknown>>, state
       const readPages = measuredRows.reduce((sum, row) => sum + Math.min(Number(row.rich_read) || 0, Number(row.pages) || 0), 0);
       const richPages = measuredRows.reduce((sum, row) => sum + Math.min(Number(row.rich_only) || 0, Number(row.rich_read) || 0, Number(row.pages) || 0), 0);
       const ocrPages = Math.max(0, readPages - richPages);
-      const fastCredits = pageCredits("fast", fastPages) * multiplier;
+      // Flat per-option pricing: the run's remaining pages bill at its option's class (pipeline/option-page-class.ts).
+      const fastCredits = pageCredits(optionClass ?? "fast", fastPages) * multiplier;
       charges = { fastPages, ocrPages, richPages, multiplier: multiplier * speedBoostMultiplier(state.usageLedger.speedBoost),
         credits: fastCredits * speedBoostMultiplier(state.usageLedger.speedBoost), unmeasuredDocuments: unmeasured.length };
-      const base = { projectId: state.run.projectId, multiplier, documents: Object.keys(documents).length <= 200 ? documents : undefined };
+      const base = { projectId: state.run.projectId, multiplier, documents: Object.keys(documents).length <= 200 ? documents : undefined,
+        ...(optionClass ? { optionClass } : {}) };
       // The insert and its pending debit (for exactly the rows it inserted) are one statement.
       const usage = runUsageEventStatements({ client, state, usageEvents: [
         // A fixed id per run also records a zero-page decision, so a retry cannot change it.
@@ -336,10 +340,13 @@ export function chargeDocumentsFastStatement(
   const scopeUsage = runUsageScope(state);
   const share = pageBaseFeeMultiplier(compilePipelinePlan(state.run.pipeline));
   const boost = speedBoostMultiplier(state.usageLedger.speedBoost);
-  // Fast is priced per page (as OCR and Rich reads are), so a document's charge is its pages times one page's price.
-  const baseRate = pageCredits("fast", 1) * share;
+  // Fast is priced per page (as OCR and Rich reads are), so a document's charge is its pages times one page's price. A run on
+  // flat per-option pricing prices these pages (the ones no read charged) at its option's class (pipeline/option-page-class.ts).
+  const optionClass = runOptionPageClass(state.artifactLedger);
+  const baseRate = pageCredits(optionClass ?? "fast", 1) * share;
   const base = unitChargeMetadata({
     projectId: state.run.projectId, multiplier: share, pageRules: PAGE_BILLING_RULES_VERSION, perDocument: true, runId,
+    ...(optionClass ? { optionClass } : {}),
     ...(boost !== 1 ? { speedBoost: state.usageLedger.speedBoost === true } : {}),
   });
   const only = scope === "run"
@@ -733,4 +740,41 @@ export function staleStampSql(client: Sql<Record<string, unknown>>) {
       and owner.status <> all(${client.array(TERMINAL_RUN_STATUSES)}::text[])
       and (owner.lease_expires_at is null or owner.lease_expires_at > now())
   ))`;
+}
+
+/**
+ * Margin telemetry for a run on flat per-option pricing, once it completes: what its page charges billed (credits, one
+ * credit is one cent) against the provider cost of every model and OCR call it made, and how many page reads each reader
+ * made. Auto's table and region re-reads and escalations are admitted at their Rich-based value (option-page-class.ts
+ * marginPageClass), so this line is where their cost against the Auto list price shows (owner decision 2026-12-05). One
+ * query over the run's own usage (its id and organization); best effort, never throws, never charges.
+ */
+export async function logRunOptionMargin(sql: Sql<Record<string, unknown>>, state: Pick<WorkflowState, "run" | "artifactLedger">): Promise<void> {
+  const optionClass = runOptionPageClass(state.artifactLedger);
+  const orgId = state.run.orgId ?? null;
+  if (!optionClass || !orgId) return;
+  try {
+    const [row] = await sql<{ billed: string | null; provider: string | null; reads: Record<string, number> | null }[]>`
+      with usage as (
+        select au.metric, au.cost_cents, au.metadata from usage_attribution au
+        where au.run_id = ${state.run.id} and au.stamped_org_id = ${orgId}
+      ), reads as (
+        select u.metric, count(*)::int as n from usage u
+        where u.metadata ->> 'costRole' = 'provider' and u.metadata ? 'pageNumber'
+        group by u.metric
+      )
+      select
+        (select coalesce(sum(u.cost_cents), 0) from usage u where u.metric = any(${[...PAGE_CHARGE_METRICS]}::text[]))::text as billed,
+        (select coalesce(sum(case when jsonb_typeof(u.metadata -> 'providerCostCents') = 'number'
+          then (u.metadata ->> 'providerCostCents')::numeric end), 0) from usage u)::text as provider,
+        (select jsonb_object_agg(reads.metric, reads.n) from reads) as reads
+    `;
+    const billed = Number(row?.billed ?? 0) || 0;
+    const provider = Number(row?.provider ?? 0) || 0;
+    const reads = Object.entries(row?.reads ?? {}).slice(0, 24).map(([metric, n]) => `${metric}:${n}`).join(",");
+    console.log(`[option-pricing] run-margin run=${state.run.id} class=${optionClass} billed_credits=${billed.toFixed(4)} provider_cents=${provider.toFixed(4)}`
+      + ` ratio=${provider > 0 ? (billed / provider).toFixed(3) : "inf"} page_reads=${reads || "none"}`);
+  } catch (error) {
+    console.warn(`[option-pricing] run-margin run=${state.run.id} unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+  }
 }

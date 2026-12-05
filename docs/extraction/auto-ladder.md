@@ -106,8 +106,9 @@ reads as the tightest limit. Adding a limit to a visual-mode project is refused
 
 ## Billing and estimates
 
-Limits never change prices. A page bills OCR when OCR reads it, Rich when a vision model reads it, and Fast otherwise, as without limits:
-the ladder only decides which pages are read.
+Limits never change prices. Under flat per-option pricing ([option-page-pricing.md](../billing/option-page-pricing.md)) every
+page bills its option's price whatever reads it; on per-read pricing a page bills OCR when OCR reads it, Rich when a vision model
+reads it, and Fast otherwise. Either way the ladder only decides which pages are read.
 
 Estimates follow the limits, so a capped page is not estimated as Rich: `maxRung: "fast"` is quoted as Fast, and an
 above-fast share caps an upload quote, the project estimate (`POST /v1/estimate`, setting `aboveFastShare`) and

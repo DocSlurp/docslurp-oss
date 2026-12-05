@@ -1,0 +1,64 @@
+# Flat per-option page pricing
+
+Every page of a job bills at its processing option's list price, once, whatever reads it. The option decides the
+price; how DocSlurp reads a page (its text layer, OCR, a vision model, a second read of a table, an escalation) changes
+the quality and our cost, never the customer's bill.
+
+| Option | Pipeline | Page class it bills |
+| --- | --- | --- |
+| Text | Fastest with Read scans off (`fast` profile) | `fast` |
+| Auto | Fastest with Read scans on (`fastest` profile) | `ocr` |
+| Smartest | `smartest` profile | `rich` |
+| Visual indexing | `indexingMode: "visual"` (embeds every page image with a model) | `rich` |
+
+The pricing provider prices each class (`pageCredits(mode, pages)`, [pricing-provider.md](pricing-provider.md)); core
+decides which class a page bills at. `optionPageClass` in `packages/shared/src/billing.ts` maps a pipeline to its class.
+
+## How a run charges
+
+The worker pins each new run to its option class on its first start (`run:page-billing-option-class`, worker
+`pipeline/option-page-class.ts`). Charging then works as before, with every price taken from that class:
+
+- A page read is charged once per run and page, as it is read, under the reader's metric (`ingest-page-ocr` for an OCR
+  read, `ingest-page-rich` for a model read) with a deterministic id (`ocr:` or `rich:<run>:<document>:<page>`), priced
+  at the option class. A retried checkpoint, a re-executed activity or a second reader of the page adds nothing.
+- No output-token units: a long answer bills one page.
+- An OCR read and then a model read of the same page settle to one option price. The database's settlement (migration
+  0185) inserts the model read at its price minus the OCR charge, and both prices are the option's, so it adds 0.
+- Pages no read charged bill at the option class when their document completes (`fast:<run>:<document>`, metric
+  `ingest-page-fast`, `metadata.optionClass`), or at run completion for runs on the run-wide rule. Reprocess and
+  reindex runs pay the provider's completion share of those pages, as before.
+- Every charge carries `metadata.optionClass`. `readBy` still names what read the page.
+
+Failed and withheld pages follow the earlier rules. A read that did not complete (timed out, failed, rejected or
+discarded) charges nothing, and a page read before its document failed keeps its charge. A failed, cancelled or
+PII-blocked document's unread pages bill nothing. A withheld PII page of a completed document bills like any other page.
+
+Spend checks (page-basis measurements, OCR frame counts) weigh measured pages at the option class, so an Auto or
+Smartest run is checked against its real price. An upgrade read of a page owes nothing more.
+
+Audio and video still bill by the minute. Optional features, chart export and storage are unchanged.
+
+## Quotes
+
+Run, reprocess and settings-change estimates (`estimatePipelineWork`) price pages × the option class: a full run quotes
+the same figure at both ends. Office pages bill the option class too. Upload quotes and `/v1/billing/prices` come from
+the deployment's pricing provider, which applies the same rule.
+
+## Automatic-call margin gate
+
+The margin gate passes the run's class to the provider (`AutomaticCallValueInput.pageClass`) for vision page reads, so the
+provider can value a read at its page's list price. Table page reads and escalations pass no class and are valued as
+before. Which classes the worker passes is `marginPageClass` in `pipeline/option-page-class.ts`.
+
+On a run's completion the worker logs `[option-pricing] run-margin` with the run's billed page credits, the provider cost
+of its calls and its page reads by metric.
+
+## Rollout and rollback
+
+- A run uses option pricing only when, at its first start, every live worker advertises `billing.option-page-class`
+  and `DOCSLURP_OPTION_PAGE_PRICING` is not `off`. A run that an earlier release started, billed or completed keeps
+  per-read pricing until it ends, so no run is priced under both rules.
+- A run with on-demand (deferred) indexing keeps per-read pricing: its pages bill through the materialization decision.
+- `DOCSLURP_OPTION_PAGE_PRICING=off` stops new runs from using option pricing and makes estimates price per read again.
+  Set it before rolling workers back to a release without the capability, and let pinned runs finish.

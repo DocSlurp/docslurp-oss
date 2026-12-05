@@ -163,6 +163,13 @@ export type AutomaticCallValueInput = {
    * value is not a page charge (critique, chart export, document-map OCR, materialize). Absent: unknown, treat as false.
    */
   billsPage?: boolean;
+  /**
+   * The option class the page this call reads bills at, under flat per-option pricing (billing.ts optionPageClass): a
+   * page bills its option's list price whatever reads it, so the call's billed value is at most that page price. Absent:
+   * the caller states no option class (a table or region read, an escalation, a pool admission, a run on per-read
+   * rules), and the provider values the call as before.
+   */
+  pageClass?: PageMode;
 };
 
 /** Price ceilings for a chart & diagram export generator, USD per million tokens. */

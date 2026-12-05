@@ -2,7 +2,7 @@ import { z } from "zod";
 
 import { QUALITY_RANK, qualityAllowsPageReading } from "./quality.js";
 import { applyLadderLimits, effectiveLadder, ladderAllowsMore, ladderAllowsOffPlanReads, ladderChartExportTier, ladderEstimateMix, ladderShareBudget, pageReadingQuality } from "./auto-ladder.js";
-import { estimateHighRichPagesPerRead, expectedVisualExportCredits, featureCredits, FIXED_OVERHEAD_SECONDS, estimateIngest, isBillingEnforced, pageCredits, pipelineProfileIdFor, workerSlotsFor, type PipelineProfileId } from "./billing.js";
+import { estimateHighRichPagesPerRead, expectedVisualExportCredits, featureCredits, FIXED_OVERHEAD_SECONDS, estimateIngest, isBillingEnforced, optionPageClass, optionPagePricingEnabled, pageCredits, pipelineProfileIdFor, workerSlotsFor, type PipelineProfileId } from "./billing.js";
 import type { DocumentFeature } from "./pricing-provider.js";
 import { pricing } from "./pricing-provider.js";
 import type { VisualCandidateStats } from "./chart-export.js";
@@ -700,7 +700,15 @@ export function estimatePipelineWork(args: {
   const lowEmbedded = pageReading && offPlan.pageEmbeddings && selected.includes(OFF_PLAN_RICH_STAGES.pageEmbed)
     ? pageCredits("rich", lowPages - lowFastOnlyPages) + pageCredits("fast", lowFastOnlyPages) * Math.min(share, fullShare)
     : 0;
-  const lowCredits = Math.max(lowPaged, lowEmbedded) + low.credits.breakdown.features;
+  // Flat per-option pricing (billing.ts optionPageClass): every page bills its option's class whatever reads it, a read in
+  // full when it happens and an unread page at completion at the completion share. Replaces the per-reader page prices.
+  const optionClass = optionPagePricingEnabled(args.env) ? optionPageClass(args.features) : null;
+  const optionPrice = (n: number) => (optionClass ? pageCredits(optionClass, Math.max(0, n)) : 0);
+  const lowOption = optionClass
+    ? (pageReading && offPlan.pageEmbeddings && selected.includes(OFF_PLAN_RICH_STAGES.pageEmbed) ? optionPrice(lowPages - lowFastOnlyPages) + optionPrice(lowFastOnlyPages) * Math.min(share, fullShare)
+      : optionPrice(lowPages) * Math.min(share, fullShare))
+    : null;
+  const lowCredits = (lowOption ?? Math.max(lowPaged, lowEmbedded)) + low.credits.breakdown.features;
   // Time: the same all-text run over every page sent.
   const lowTime = ingest({ pages, documents, mix: ladderEstimateMix(RUN_LOW_MIX, args.features) });
 
@@ -736,9 +744,11 @@ export function estimatePipelineWork(args: {
   const completion = Math.max(share, fullShare);
   // The provider's own price for the all-scan mix bounds it too: a provider may fold reads into its total rather than the
   // OCR and Rich lines, and a read is charged in full whatever the stage share.
-  const highPaged = readsPages
-    ? Math.max(readCredits + pageCredits("fast", unreadPages) * completion, pageCredits("fast", pages) * completion, paged(high))
-    : Math.max(paged(high) * share, pageCredits("fast", pages) * completion);
+  const highPaged = optionClass
+    ? (readsPages ? optionPrice(covered) + optionPrice(unreadPages) * completion : optionPrice(pages) * completion)
+    : readsPages
+      ? Math.max(readCredits + pageCredits("fast", unreadPages) * completion, pageCredits("fast", pages) * completion, paged(high))
+      : Math.max(paged(high) * share, pageCredits("fast", pages) * completion);
   // Features: each document is priced on its own pages, so the high end allows one more block per document.
   const highFeatures = Math.max(
     high.credits.breakdown.features,
@@ -772,7 +782,14 @@ export function estimatePipelineWork(args: {
       high: round(Math.max(lowTotal, highPaged + highFeatures + visuals.high)),
     },
     seconds: { low: round(scaleSeconds(lowTime.wallSeconds) + freeTier.low), high: round(Math.max(scaleSeconds(lowTime.wallSeconds), scaleSeconds(high.wallSeconds)) + freeTier.high) },
-    basis: `${profile} profile, ${selected.length} of ${Math.max(planned.size, selected.length)} stages; `
+    basis: optionClass ? `${profile} profile, ${selected.length} of ${Math.max(planned.size, selected.length)} stages; `
+      + "every page bills the option's per-page list price, whatever reads it: a page read in full as it is read, the others at completion"
+      + (share < 1 ? " at this run's share of the full run" : "")
+      + (args.unmeasuredDocuments ? `; ${args.unmeasuredDocuments} not yet measured counted at the most pages their size allows` : "")
+      + (args.mediaDocuments ? `; ${args.mediaDocuments} audio or video documents are not included: they bill their minutes as they are transcribed` : "")
+      + (highFeatures > 0 ? ". Summaries, structured fields, graphs and propositions bill on the text they read, which can exceed the page count for text-dense documents" : "")
+      + (visuals.note ?? "")
+      : `${profile} profile, ${selected.length} of ${Math.max(planned.size, selected.length)} stages; `
       + "low: every page has a text layer and bills Fast, at the smaller of the stage's share and the completion share; "
       + "high: every page the run may read is a scan"
       + (readsPages ? ", each read charged in full as it is read whatever share of the run the stage is, at a planning size for a dense page's answer" : "")

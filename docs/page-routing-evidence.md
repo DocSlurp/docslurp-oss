@@ -58,7 +58,8 @@ Not covered (decided with the owner): formula, chart and form pages are no longe
 
 ## Billing
 
-A page bills Rich only when a vision/OCR model read it, recorded per page in the usage ledger
+Under flat per-option pricing ([option-page-pricing.md](billing/option-page-pricing.md)) a page bills its option's price
+whatever reads it, so routing changes quality and cost, never the bill. On per-read pricing, a page bills Rich only when a vision/OCR model read it, recorded per page in the usage ledger
 (`PipelineUsageEventLedger`, deterministic id per run, document and page). `recordPageBaseFee` bills every other page Fast,
 per page: Rich reads outside `1..page_count` or repeated reads cannot cancel another page's Fast charge. The `scanned`
 (`text_bytes = 0 and image_count > 0`) and image-file rules are gone. An uploaded image the extractor OCR'd records its

@@ -9,7 +9,7 @@ internal cost.
 
 | Method | Called by |
 |---|---|
-| `pageCredits(mode, pages)`, `richPagesForOutputTokens(tokens)` | worker page charges: `fast` at completion, `ocr` once per page the OCR route read (flat, whatever the output), `rich` per vision-model read (its output-token units). An OCR page a vision model then reads pays `rich` minus `ocr` (`pageUpgradeCredits`). Prices must hold `fast <= ocr <= rich`; installation refuses a provider that does not |
+| `pageCredits(mode, pages)`, `richPagesForOutputTokens(tokens)` | worker page charges: `fast` at completion, `ocr` once per page the OCR route read (flat, whatever the output), `rich` per vision-model read (its output-token units). An OCR page a vision model then reads pays `rich` minus `ocr` (`pageUpgradeCredits`). Under flat per-option pricing ([option-page-pricing.md](option-page-pricing.md)) every page is priced at its run's option class instead, one page each, and `richPagesForOutputTokens` is not asked. Prices must hold `fast <= ocr <= rich`; installation refuses a provider that does not |
 | `mediaRichPages(kind, seconds)` | worker media charges, media spend reserves, upload estimates |
 | `featureCredits(feature, pages)` | worker optional-feature charges (summary, structured fields, knowledge graph, propositions) |
 | `visualExportRetryCredits()`, `chartExportExpectedRetriesPerRead()` | chart & diagram export second reads: the credits for a visual's one answered repair or cut-off retry (billed as its own event, at most once per visual), and the expected share of such second reads per model-read visual (0 to 1) that estimates and quotes add; the open default charges 0 |
