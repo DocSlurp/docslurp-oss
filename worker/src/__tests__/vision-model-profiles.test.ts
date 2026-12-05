@@ -110,7 +110,7 @@ describe("visual evidence prompt construction contract", () => {
   // page-table-grid carries the same rules in a compact section of its own style (the long block cost GLM its table gain).
   it("keeps the chart and diagram evidence rules in page-table-grid", () => {
     const prompt = resolveVisionPromptTemplate("page-table-grid");
-    for (const requirement of ["axis labels, units, tick labels", "tied to its series and category", "Write printed values as printed", "labelled \"approximate\"", "illegible one \"unreadable\"", "Never guess hidden values", "arrow direction", "containment", "one line per visible relationship", "\"uncertain\""]) {
+    for (const requirement of ["axis labels, units, tick labels", "one row per category and one column per series", "Write printed values as printed", "labelled \"approximate\"", "illegible one \"unreadable\"", "Never guess hidden values", "arrow direction", "containment", "one line per visible relationship", "\"uncertain\""]) {
       expect(prompt).toContain(requirement);
     }
   });

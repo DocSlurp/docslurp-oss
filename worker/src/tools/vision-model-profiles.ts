@@ -57,11 +57,13 @@ export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
 /**
  * Page transcription built around table grids (2026-12-04): short text rules, a definition of a table that includes form
  * grids with blank bodies, every table as HTML, and a four-step grid procedure (finest columns, spans, equal row width,
- * one empty cell per blank). Against the transcription and page-markdown-latex prompts it fixed the three table failures
- * seen on multi-level headers: a column under a blank header dropped (rows stop summing to one width), header-only form
- * grids written as bold text instead of a table, and printed line-number columns merged into the label column. The chart
- * and diagram evidence rules of VISUAL_RELATIONSHIP_INSTRUCTIONS are kept in a compact section in the same style: appended
- * verbatim, the long block took back GLM's whole gain (page-OCR dev composite 0.876 against 0.893 without it).
+ * one empty cell per blank). It targets three table failures seen with the transcription and page-markdown-latex prompts
+ * on multi-level headers: a column under a blank header dropped (rows stop summing to one width), header-only form grids
+ * written as bold text instead of a table, and printed line-number columns merged into the label column. The chart and
+ * diagram evidence rules of VISUAL_RELATIONSHIP_INSTRUCTIONS are kept in a compact section in the same style, and chart
+ * data is asked for as a series-by-category table: appended verbatim, the long block took back GLM's gain in a scratch
+ * harness (page-OCR dev composite 0.876 against 0.893), and without the table rule a bar chart came back as bullets.
+ * Measured results are on the profiles that use it.
  */
 export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
@@ -83,7 +85,7 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Copy cell text exactly; leader dots after a label may be dropped.",
   "",
   "Charts and diagrams",
-  "- Charts: keep the title, axis labels, units, tick labels, legend and every series, with each value tied to its series and category. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
+  "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
   "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
   "",
   "Output only the transcription, with no code fence.",
@@ -189,10 +191,11 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // but blurred dense non-Latin script (Hebrew content F1 0.99 -> 0.95), so pages go at full size.
   // Probes: effort none, minimal and `{ enabled: false }` all return 200; unset spends ~240 reasoning tokens on a page.
   // One rotated table page ran to the shared cap on the holdout, so the profile bounds long outputs.
-  // Prompt (2026-12-04): page-table-grid replaced page-markdown-latex (page-OCR dev split, scorer v4, 2 repeats; combined
-  // table-span study, held-out layouts included); see docs/evals in DocSlurp/app, table-quality-099-2026-12-04.
+  // page-table-grid was measured here too (2026-12-04, production request shape, Bedrock us-east-1, 2 repeats): combined
+  // table spans +1.4, page-OCR dev composite 0.889 against 0.891, math +0.08 but headings -0.033 and forms -0.031, so Luna
+  // keeps page-markdown-latex until more repeats settle it.
   "openai/gpt-6-luna": {
-    defaultPrompt: "page-table-grid",
+    defaultPrompt: "page-markdown-latex",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     imageDetail: "high",
@@ -221,7 +224,11 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // band); the default read is sent under the set's best band (vision-runtime.ts).
   // Output: the longest complete page was ~2.4k tokens; rare separator loops (`- - -`, `_ _ _`) ran to the
   // 16k cap, so 8k bounds their cost and latency and can only lower a smaller shared cap.
-  // Prompt (2026-12-04): page-table-grid replaced markdown-transcription (same evidence as Luna's above).
+  // Prompt (2026-12-04): page-table-grid replaced markdown-transcription. Production request shape, wafer/us, 2 repeats
+  // each against a same-run control: page-OCR dev composite (scorer v4) 0.892 against 0.888 (tables 0.943 / 0.944,
+  // hallucinated tokens 0.035 / 0.046, no component down more than 0.006; pareto-inference 0.892); a combined table-span
+  // study (17 layouts as digital, 180 dpi and 120 dpi skewed scans; table-encoding@v2 with exact combined spans) 86.8
+  // against 84.8, held-out layouts 89.2 against 88.1, and every table found (63/63 against 60-62/63).
   "z-ai/glm-5.3-flash": {
     defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,

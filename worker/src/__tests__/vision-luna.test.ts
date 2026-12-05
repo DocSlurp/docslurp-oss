@@ -49,8 +49,8 @@ const ok = { choices: [{ message: { content: "# Page" }, finish_reason: "stop" }
 
 describe("GPT-6 Luna vision profile", () => {
   it("replaces only an unset or <OCR> prompt with its template", () => {
-    expect(visionPromptKeyForModel("<OCR>", LUNA)).toBe("page-table-grid");
-    expect(visionPromptKeyForModel(undefined, LUNA)).toBe("page-table-grid");
+    expect(visionPromptKeyForModel("<OCR>", LUNA)).toBe("page-markdown-latex");
+    expect(visionPromptKeyForModel(undefined, LUNA)).toBe("page-markdown-latex");
     expect(visionPromptKeyForModel("layout", LUNA)).toBe("layout");
     expect(visionPromptKeyForModel("<OCR>", "google/gemini-3.1-flash-lite")).toBe("<OCR>");
     expect(visionModelProfile(LUNA)!.defaultPrompt! in visionPromptTemplates).toBe(true);
@@ -79,7 +79,7 @@ describe("GPT-6 Luna vision profile", () => {
     const { bodies } = await run(LUNA, undefined, [ok]);
     const body = bodies[0]!;
     expect(body.reasoning).toEqual({ effort: "none" });
-    expect(body.messages[1].content[0].text).toBe(visionPromptTemplates["page-table-grid"]);
+    expect(body.messages[1].content[0].text).toBe(visionPromptTemplates["page-markdown-latex"]);
     expect(body.messages[1].content[1].image_url.detail).toBe("high");
     expect(body.max_tokens).toBe(8_192);
     expect(body.temperature).toBe(0);
