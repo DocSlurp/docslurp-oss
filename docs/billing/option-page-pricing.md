@@ -44,7 +44,7 @@ read it (`billLockedMaterializedPages`).
 
 - **One charge per page.** The page's single cross-run decision (`fee_billed_run`) is unchanged: a page another run
   decided is not charged again. A page the document's own ingest run already charged (a page image it embedded, a page
-  it read) is stamped with no new charge.
+  it read) is decided by that charge: the ingest run is recorded as its decider and nothing new is charged.
 - **Top-up only on a model read.** A run that reads, with a model, a page another run decided at a cheaper class adds the
   difference up to its own option price (`rich-upgrade:<document>:<page>`, once per page). A page decided at a cheaper
   class and never read again keeps that price, including in a later full index.

@@ -199,8 +199,41 @@ describe("materialized pages bill the run's option class", () => {
       from usage_events where metric = any($1::text[]) and cost_cents > 0 and metadata->>'documentId' = 'd1'
         and coalesce(metadata->>'pageNumber', metadata->>'page') = any($2::text[]) group by 1`, [[...PAGE_CHARGE_METRICS], [embedded, readAtIngest, plain].map(String)]);
     expect(all.map((row) => row.n)).toEqual([1, 1, 1]);
-    const stamps = await db.query<{ fee_billed_run: string }>(`select fee_billed_run from document_page_states where document_id = 'd1' and page_number = any($1::int[])`, [[embedded, readAtIngest, plain]]);
-    expect(stamps.rows.every((row) => row.fee_billed_run === query)).toBe(true);
+    // The ingest run is the decider of the pages it paid; the query run of the page it charged.
+    const stamps = await db.query<{ page_number: number; fee_billed_run: string }>(`select page_number, fee_billed_run from document_page_states
+      where document_id = 'd1' and page_number = any($1::int[]) order by page_number`, [[embedded, readAtIngest, plain]]);
+    expect(stamps.rows.map((row) => row.fee_billed_run)).toEqual(["up", "up", query]);
+
+    // The stamps are backed by the ingest charges, so they never go stale: once the query run ends, a later per-read run
+    // and a later pinned run both charge these pages nothing.
+    await db.query(`update project_runs set status = 'completed' where id = $1`, [query]);
+    const perRead = await run("0");
+    expect(await recordMaterializedPageFee(sql, perRead, "d1", [embedded, readAtIngest, plain])).toBe(0);
+    const again = await run("ocr");
+    expect(await recordMaterializedPageFee(sql, again, "d1", [embedded, readAtIngest, plain])).toBe(0);
+  });
+
+  it("a Smartest model read of a page the ingest run paid at a cheaper class adds the difference, once", async () => {
+    const [page] = pages(1) as [number];
+    await db.query(`insert into usage_events (id, user_id, run_id, org_id, project_id, provider, model, metric, amount, unit, cost_cents, metadata)
+      values ($1, 'u1', 'up', 'o1', 'w', 'docslurp', 'price-card', 'ingest-page-ocr', 1, 'page', $2, $3)`,
+      [`ocr:up:d1:${page}`, price.ocr, JSON.stringify({ billable: true, unitCharge: true, documentId: "d1", pageNumber: page, readBy: "page-ocr", optionClass: "ocr" })]);
+    const smartest = await run("rich");
+    const bill = async () => {
+      const ledger = ledgerFor(smartest, "rich");
+      modelRead(ledger, page, 9_000);
+      await sql.begin(async (tx) => {
+        await tx`insert into document_page_states (document_id, page_number, state) values ('d1', ${page}, 'indexed')
+          on conflict (document_id, page_number) do update set state = 'indexed'`;
+        await lockPageRows(tx as never, "d1", [page]);
+        await billLockedMaterializedPages(tx as never, { runId: smartest, documentId: "d1", requested: [page], moved: new Set([page]), ledger });
+      });
+    };
+    await bill();
+    await bill();
+    const rows = await charges(smartest);
+    expect(rows.map((row) => [row.id, row.amount, row.option_class])).toEqual([[`rich-upgrade:d1:${page}`, 1, "rich"]]);
+    expect(rows[0]!.cost).toBeCloseTo(price.rich - price.ocr, 9);
   });
 
   it("a run without the pin (per-read pricing) bills materialized pages as before: Fast unread, Rich by output", async () => {

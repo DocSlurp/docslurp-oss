@@ -561,10 +561,36 @@ export async function billLockedMaterializedPages(
     run: { id: row.id, orgId: row.org_id, userId: row.user_id, projectId: row.project_id ?? undefined, stats: row.stats ?? {} },
     usageLedger: { speedBoost: row.pipeline.speedBoost === true },
   };
-  const owned = candidates.length === 0 ? [] : (await client<{ page_number: number }[]>`
+  // Flat per-option pricing bills a page once. A page the document's own ingest run already charged (a page image it
+  // embedded, a page it read) is paid: its decision is that run's charge, so a pinned run that materializes it stamps the
+  // ingest run as the decider and charges nothing. The stamp is backed by a charge (never stale), a later full index counts
+  // the page as paid, and a model read by this run can only add the class difference (the upgrade below).
+  const ingestPaid = new Set<number>();
+  // Pages this decision could charge: the ones it stamps, and failed reads (whose read would become the page's charge).
+  const chargeCandidates = [...new Set([...candidates, ...(args.failedReads?.keys() ?? [])])];
+  if (optionClass && chargeCandidates.length > 0) {
+    const [source] = await client<{ run_id: string | null }[]>`select run_id from documents where id = ${documentId}`;
+    const ingestRun = source?.run_id && source.run_id !== runId ? source.run_id : null;
+    if (ingestRun) {
+      const idPage = new Map(chargeCandidates.flatMap((page) => [[`rich:${ingestRun}:${documentId}:${page}`, page], [`ocr:${ingestRun}:${documentId}:${page}`, page]] as Array<[string, number]>));
+      const paid = await client<{ id: string }[]>`
+        select e.id from usage_events e where e.id = any(${[...idPage.keys()]}::text[]) and e.run_id = ${ingestRun} and e.cost_cents > 0
+      `;
+      for (const r of paid) ingestPaid.add(idPage.get(r.id)!);
+      if (ingestPaid.size > 0) {
+        await client`
+          update document_page_states s set fee_billed_run = ${ingestRun}, fee_billed_at = now()
+          where s.document_id = ${documentId} and s.page_number = any(${[...ingestPaid]}::int[])
+            and (s.fee_billed_run is null or s.fee_billed_run = ${runId} or ${staleStampSql(client)})
+        `;
+      }
+    }
+  }
+  const ownable = candidates.filter((page) => !ingestPaid.has(page));
+  const owned = ownable.length === 0 ? [] : (await client<{ page_number: number }[]>`
     update document_page_states s
     set fee_billed_run = ${runId}, fee_billed_at = case when s.fee_billed_run = ${runId} then coalesce(s.fee_billed_at, now()) else now() end
-    where s.document_id = ${documentId} and s.page_number = any(${candidates}::int[])
+    where s.document_id = ${documentId} and s.page_number = any(${ownable}::int[])
       and (s.fee_billed_run is null or s.fee_billed_run = ${runId} or ${staleStampSql(client)})
     returning s.page_number
   `).map((r) => r.page_number);
@@ -579,21 +605,13 @@ export async function billLockedMaterializedPages(
     where document_id = ${documentId} and page_number = any(${decidedPages}::int[])
   `;
   const readBilledBy = new Map(readBilled.filter((r) => r.read_billed_run !== null).map((r) => [r.page_number, r.read_billed_run!]));
-  // Flat per-option pricing bills a page once. A page the document's own ingest run already charged (a page image it
-  // embedded, a page it read) is paid: a pinned run that materializes it stamps it and charges nothing, whatever reads it.
-  const ingestPaid = !optionClass || decidedPages.length === 0 ? [] : await client<{ page: number }[]>`
-    select distinct p.page from documents d
-    cross join unnest(${decidedPages}::int[]) as p(page)
-    join usage_attribution au on au.run_id = d.run_id and au.cost_cents > 0
-      and au.id in ('rich:' || d.run_id || ':' || d.id || ':' || p.page, 'ocr:' || d.run_id || ':' || d.id || ':' || p.page)
-    where d.id = ${documentId} and d.run_id is not null and d.run_id <> ${runId}
-  `;
-  const billedElsewhere = new Set([...[...readBilledBy].filter(([, run]) => run !== runId).map(([page]) => page), ...ingestPaid.map((r) => Number(r.page))]);
+  const billedElsewhere = new Set([...readBilledBy].filter(([, run]) => run !== runId).map(([page]) => page));
   // Pages this run does not own: the claim moved on (not transitioned), another run's stamp stands, or a page it
   // read but never held at publication.
   const foreignSet = new Set([
     ...(moved ? requested.filter((page) => !moved.has(page)) : []),
     ...[...modelReads.keys()].filter((page) => !ownedSet.has(page)),
+    ...ingestPaid,
     ...(await client<{ page_number: number }[]>`
       select page_number from document_page_states
       where document_id = ${documentId} and page_number = any(${requested}::int[])
@@ -643,7 +661,7 @@ export async function billLockedMaterializedPages(
   `;
   const rich = new Set(readRows.map((r) => Number(r.page)));
   // A page an earlier failed read already charged gets this run's stamp and nothing else.
-  const undecided = owned.filter((page) => !rich.has(page) && !readBilledBy.has(page) && !billedElsewhere.has(page)).sort((x, y) => x - y);
+  const undecided = owned.filter((page) => !rich.has(page) && !readBilledBy.has(page)).sort((x, y) => x - y);
   // Another run's genuine read of a page this run indexes from its text layer: the page bills Rich, once, here.
   const readElsewhere = undecided.length === 0 ? [] : await client<{ page_number: number; model_read_run: string; model_read_pages: number | null }[]>`
     select page_number, model_read_run, model_read_pages from document_page_states
@@ -669,7 +687,10 @@ export async function billLockedMaterializedPages(
     })),
   ] });
   // This run read pages another run decided Fast or OCR: upgrade those decisions to Rich (the difference only, once).
-  const upgradeCandidates = [...modelReads.keys()].filter((page) => !ownedSet.has(page));
+  // The same for a page the ingest run paid that this run read with a model (its pending read charge was dropped above).
+  const readIngestPaid = richEvents.filter((event) => event.metric === BILLABLE_UNIT_METRICS.richPage)
+    .map((event) => Number(event.metadata?.pageNumber)).filter((page) => ingestPaid.has(page));
+  const upgradeCandidates = [...new Set([...modelReads.keys(), ...readIngestPaid])].filter((page) => !ownedSet.has(page));
   // The deciding run's charge for the page, the dearest when it has several. Its class is the option class it was priced
   // at (metadata.optionClass), else its metric's class. A page already decided at Rich owes nothing more.
   const upgrades = upgradeCandidates.length === 0 ? [] : await client<{ page_number: number; fee_billed_run: string; fast_id: string; decided_metric: string; decided_class: string | null }[]>`
