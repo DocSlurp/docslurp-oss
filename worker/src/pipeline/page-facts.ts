@@ -28,6 +28,7 @@ export interface VisionPageOutcome {
     | "page-attempt-limit"
     | "rejection-breaker"
     | "org-attempt-limit"
+    | "org-share-limit"
     | "unscoped-run"
     | "no-attempt-ledger"
     | "route-overrun"
@@ -62,6 +63,7 @@ export function visionStatusForOutcome(outcome: VisionPageOutcome): PageVisionSt
     case "page-attempt-limit":
     case "rejection-breaker":
     case "org-attempt-limit":
+    case "org-share-limit":
     case "unscoped-run":
     case "no-attempt-ledger":
     case "route-overrun":

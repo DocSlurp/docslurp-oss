@@ -83,7 +83,7 @@ describe("Auto ladder in vision-extract", () => {
     const result = await internals.checkNeedsVision(document, 10, state);
     const legacy = selectLegacyVisionPages(MIXED, {});
     expect(result.selectedPages).toEqual(legacy);
-    expect(result.hints).toEqual({ ...legacyPageHints(MIXED), vmOcrPages: new Set() });
+    expect(result.hints).toEqual({ ...legacyPageHints(MIXED), vmOcrPages: new Set(), visionPages: legacy.length });
     // Without a limit nothing new is recorded: the stats and manifest keep their shape.
     expect(result.ladder).toBeUndefined();
     expect(Object.keys(result).sort()).toEqual(["hints", "needed", "reason", "routing", "score", "selectedPages"]);
