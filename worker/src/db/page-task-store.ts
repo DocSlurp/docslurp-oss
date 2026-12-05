@@ -6,8 +6,14 @@ import type { WorkflowState } from "../pipeline/pipeline.js";
 import type { VisionPageTask } from "../temporal/shared.js";
 import { consumeRunCreditLease, type LeaseObservation, type RunCreditLeases } from "./credit-lease.js";
 import { enforceRunSpend, spendCounterSql } from "./spend-check.js";
+import { compareKeys } from "./lock-order.js";
 import { retryTransaction } from "./transaction-retry.js";
 import { persistRunUsageEvents, debitRunUsageCredits } from "./usage-event-store.js";
+
+/** page_work_tasks' key order (run, document, page): a replayed planner and the original lock shared rows in one order. */
+function inKeyOrder<T extends { runId: string; documentId: string; pageNumber: number }>(tasks: readonly T[]): T[] {
+  return [...tasks].sort((a, b) => compareKeys(a.runId, b.runId) || compareKeys(a.documentId, b.documentId) || a.pageNumber - b.pageNumber);
+}
 
 export class PageTaskStore {
   constructor(
@@ -22,7 +28,7 @@ export class PageTaskStore {
       await new PageTaskStore(tx as unknown as Sql<Record<string, unknown>>).enqueue(tasks);
     });
     if (!tasks.length) return;
-    await this.sql`insert into page_work_tasks ${this.sql(tasks.map(task => ({
+    await this.sql`insert into page_work_tasks ${this.sql(inKeyOrder(tasks).map(task => ({
       run_id: task.runId, document_id: task.documentId, page_number: task.pageNumber,
     })), "run_id", "document_id", "page_number")} on conflict do nothing`;
   }
@@ -33,7 +39,7 @@ export class PageTaskStore {
       const batchSize = progress ? 100 : 1_000;
       for (let index = 0; index < tasks.length; index += batchSize) {
         progress?.(index);
-        const slice = tasks.slice(index, index + batchSize);
+        const slice = inKeyOrder(tasks.slice(index, index + batchSize));
         if (owner) {
           await this.sql.begin(async tx => {
             await assertPlanningOwnership(tx, owner);

@@ -6,7 +6,9 @@ import type { PageFactUpsert } from "../pipeline/page-facts.js";
 import type { DocumentRowScope } from "./document-records.js";
 import { DocumentNotFoundError, DocumentOutOfScopeError } from "./missing-document.js";
 import { batchedRows, jsonRowsText, wellFormed } from "./sql-helpers.js";
+import { compareKeys } from "./lock-order.js";
 import { pipelineTransaction } from "./transaction-pipeline.js";
+import { retryTransaction } from "./transaction-retry.js";
 
 /** The document content port stages write through (pipeline CheckpointStore.content). */
 export type DocumentContentWriter = Pick<PostgresDocumentContent, keyof PostgresDocumentContent>;
@@ -150,7 +152,8 @@ export class PostgresDocumentContent {
     if (own.length < rows.length) {
       console.warn(`[page-facts] dropped rows of another run run=${scope.runId} dropped=${rows.length - own.length}`);
     }
-    rows = own;
+    // In (document, page) order: stages of one run write overlapping pages concurrently.
+    rows = [...own].sort((a, b) => compareKeys(a.documentId, b.documentId) || a.pageNumber - b.pageNumber);
     const source = rows.filter((row) => row.textBytes !== undefined || row.imageCount !== undefined);
     const vision = rows.filter((row) => row.visionStatus !== undefined);
     const routing = rows.filter((row) => row.textLayer != null || row.scanClass != null || row.mathBits != null);
@@ -160,7 +163,7 @@ export class PostgresDocumentContent {
         text_bytes: row.textBytes ?? null, word_count: row.wordCount ?? null,
         image_count: row.imageCount ?? null, facts_source: row.factsSource ?? null,
       }));
-      await this.sql`
+      await retryTransaction(`page-facts run=${scope.runId}`, () => this.sql`
         insert into document_page_facts (document_id, page_number, run_id, text_bytes, word_count, image_count, facts_source)
         select r.document_id, r.page_number, r.run_id, r.text_bytes, r.word_count, r.image_count, r.facts_source
         from jsonb_to_recordset(${jsonRowsText(payload)}::text::jsonb) as r(
@@ -181,14 +184,14 @@ export class PostgresDocumentContent {
             image_count = excluded.image_count,
             facts_source = excluded.facts_source,
             updated_at = now()
-      `;
+      `.then(() => undefined));
     }
     for (const batch of batchedRows(vision)) {
       const payload = batch.map((row) => ({
         document_id: row.documentId, page_number: row.pageNumber, run_id: row.runId,
         vision_status: row.visionStatus ?? null, vision_text_bytes: row.visionTextBytes ?? null,
       }));
-      await this.sql`
+      await retryTransaction(`page-facts run=${scope.runId}`, () => this.sql`
         insert into document_page_facts (document_id, page_number, run_id, vision_status, vision_text_bytes)
         select r.document_id, r.page_number, r.run_id, r.vision_status, r.vision_text_bytes
         from jsonb_to_recordset(${jsonRowsText(payload)}::text::jsonb) as r(
@@ -206,7 +209,7 @@ export class PostgresDocumentContent {
             vision_status = excluded.vision_status,
             vision_text_bytes = excluded.vision_text_bytes,
             updated_at = now()
-      `;
+      `.then(() => undefined));
     }
     // Routing facts (migration 0141): a value the write does not know keeps the stored one.
     for (const batch of batchedRows(routing)) {
@@ -218,7 +221,7 @@ export class PostgresDocumentContent {
           ? { math_bits: row.mathBits, table_bits: row.tableBits, encoding_counts: row.encodingCounts }
           : { math_bits: null, table_bits: null, encoding_counts: null }),
       }));
-      await this.sql`
+      await retryTransaction(`page-facts run=${scope.runId}`, () => this.sql`
         insert into document_page_facts (document_id, page_number, run_id, text_layer, scan_class, math_bits, table_bits, encoding_counts)
         select r.document_id, r.page_number, r.run_id, r.text_layer, r.scan_class, r.math_bits, r.table_bits, r.encoding_counts
         from jsonb_to_recordset(${jsonRowsText(payload)}::text::jsonb) as r(
@@ -240,7 +243,7 @@ export class PostgresDocumentContent {
             encoding_counts = case when excluded.encoding_counts is not null then excluded.encoding_counts
               when document_page_facts.run_id = excluded.run_id then document_page_facts.encoding_counts end,
             updated_at = now()
-      `;
+      `.then(() => undefined));
     }
   }
 

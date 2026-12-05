@@ -59,6 +59,8 @@ Set `DOCSLURP_PARSER_SANDBOX` to `bubblewrap`, `landlock`, `modal` or `none`. An
 
 Unset, production defaults to `modal`; outside production Linux defaults to `bubblewrap` and other platforms to `none`. Upgrades need a pinned parser image and Modal control credentials before production startup.
 
+`scripts/start-worker.sh` probes a local provider before the worker starts (`check-worker-prerequisites.mjs --sandbox`, which also runs the real parser binaries inside it). It does not probe `modal` there: the remote VM's tools live in the parser image, so that probe would only repeat, in a second process and VM, the probe the worker itself runs before it polls. The worker's probe fails closed, and every parser command goes through the same initialization. The script resolves the provider by the same rule as the worker (a parity test covers it).
+
 `none` runs parsers on the host with no filesystem or network isolation, so it is development and test only: with `NODE_ENV` other than `development`, `test` or unset (compared after trimming ASCII whitespace and ignoring ASCII case; staging and preview included) or under the service profile, the worker refuses to start with it, whether it was set explicitly or is the platform default. bubblewrap and landlock stay allowed outside production: both confine the parser's filesystem, block network egress and give each command its own PID namespace.
 
 At start the worker loads the provider, probes it and checks the policy below. If any step fails, the worker exits. It never falls back to running parsers unsandboxed. On success it logs one line:
