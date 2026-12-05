@@ -2025,7 +2025,8 @@ export class ExtractMarkdownStage implements Stage {
     if (mixedRegions || tableRegions) {
       const measured = pageLayoutFactsFromDopplerFacts(check.checked.facts);
       const base = layoutFacts ?? candidate.layoutFacts ?? measured;
-      const texts = tableRegions && ocrPages.size ? pageAlignedTexts(winningText, pageCount) : null;
+      // A scanned page's table region is Fastest's: Smartest reads the scan whole, never as a region.
+      const texts = tableRegions && ocrPages.size && ladderForbidsVision(state.run.pipeline) ? pageAlignedTexts(winningText, pageCount) : null;
       let enriched: typeof base | undefined;
       const counts: Record<string, number> = {};
       for (const [pageNumber, layout] of measured) {

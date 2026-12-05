@@ -36,13 +36,14 @@ const MIN_INSET_COVERAGE = 0.01;
 /**
  * DOCSLURP_TABLE_REGION_READS: which runs read facts-routed table regions.
  * - `off`: none.
- * - `smartest`: Smartest (auto quality, highest rung intelligent) only.
- * - `on` (the default): Smartest and Fastest (auto quality, highest rung ocr). Fast (text only) never reads a page.
+ * - `smartest` (the default): Smartest (auto quality, highest rung intelligent) only.
+ * - `on`: Smartest and Fastest (auto quality, highest rung ocr). A Fastest page whose read keeps a table bills as a model
+ *   read (Rich), so turning this on for Fastest is a pricing decision. Fast (text only) never reads a page.
  * Unknown values read as the default, logged once.
  */
 export type TableRegionReadsSetting = "off" | "smartest" | "on";
 export const TABLE_REGION_READS_ENV = "DOCSLURP_TABLE_REGION_READS";
-export const DEFAULT_TABLE_REGION_READS: TableRegionReadsSetting = "on";
+export const DEFAULT_TABLE_REGION_READS: TableRegionReadsSetting = "smartest";
 
 const warned = new Set<string>();
 
@@ -194,9 +195,12 @@ export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: str
 // ── Placing a read table in the page ──
 
 const TOKEN = /[\p{L}\p{N}][\p{L}\p{N}.,%+\-]*/gu;
+/** Placement compares at most this much text: a page or read beyond it is compared by its head. */
+const MAX_COMPARED_CHARS = 200_000;
 
 function tokens(text: string): string[] {
-  return (text.replace(/<[^>]*>/g, " ").toLowerCase().match(TOKEN) ?? []);
+  // `[^<>]` keeps the tag scan linear on text full of unclosed `<`.
+  return (text.slice(0, MAX_COMPARED_CHARS).replace(/<[^<>]*>/g, " ").toLowerCase().match(TOKEN) ?? []);
 }
 
 /** Token F1 between two texts (bag of words). */
@@ -217,40 +221,99 @@ export function tokenF1(left: string, right: string): number {
 /** The page already holds this table: one of its tables shares at least this token F1 with the read. */
 export const EXISTING_TABLE_MIN_F1 = 0.6;
 
-const HTML_TABLE = /<table\b[\s\S]*?<\/table>/gi;
 const PIPE_TABLE = /(?:^[ \t]*\|.*\|[ \t]*$\n?){2,}/gm;
 
+/** Each `<table …>…</table>` span of the text, found by index scans (no backtracking on hostile text). */
+export function htmlTables(text: string): string[] {
+  const lower = text.slice(0, MAX_COMPARED_CHARS).toLowerCase();
+  const tables: string[] = [];
+  let from = 0;
+  for (;;) {
+    const start = openingTableTag(lower, from);
+    if (start < 0) break;
+    const end = lower.indexOf("</table>", start);
+    if (end < 0) break;
+    tables.push(text.slice(start, end + "</table>".length));
+    from = end + "</table>".length;
+  }
+  return tables;
+}
+
+/** The index of the next `<table` opening tag (not `<tables` or `<tablex`) at or after `from`, or -1. */
+function openingTableTag(lower: string, from: number): number {
+  for (let at = lower.indexOf("<table", from); at >= 0; at = lower.indexOf("<table", at + 1)) {
+    const next = lower.charAt(at + "<table".length);
+    if (next === ">" || next === "/" || /\s/.test(next)) return at;
+  }
+  return -1;
+}
+
 export function pageHoldsTable(pageMarkdown: string, table: string): boolean {
-  const existing = [...pageMarkdown.matchAll(HTML_TABLE), ...pageMarkdown.matchAll(PIPE_TABLE)].map((match) => match[0]);
+  const existing = [...htmlTables(pageMarkdown), ...[...pageMarkdown.slice(0, MAX_COMPARED_CHARS).matchAll(PIPE_TABLE)].map((match) => match[0])];
   return existing.some((candidate) => tokenF1(candidate, table) >= EXISTING_TABLE_MIN_F1);
 }
 
-/** The one HTML table a region read returned, or null (an empty response, prose, or more than a table). */
-export function regionReadTable(text: string): string | null {
-  const trimmed = text.trim().replace(/^```[a-z]*\s*/i, "").replace(/\s*```$/, "").trim();
-  const match = trimmed.match(/<table\b[\s\S]*<\/table>/i);
-  return match ? match[0] : null;
-}
+/** A region read keeps at most this many tables (a page of small tables); later ones are dropped. */
+export const MAX_REGION_READ_TABLES = 8;
 
 /**
- * A scanned page's OCR text with the lines the table holds replaced by the table: a line whose tokens are mostly (60%) in
- * the table is one of its flattened rows. The table takes the place of the first such line; with none, it follows the text.
+ * The HTML tables a region read returned, in order (at most MAX_REGION_READ_TABLES): none for an empty response (the figure
+ * guard), prose or a pipe table. Text around and between the tables (a code fence, a note) is dropped; the page keeps its own.
+ */
+export function regionReadTables(text: string): string[] {
+  return htmlTables(text).slice(0, MAX_REGION_READ_TABLES);
+}
+
+/** A line is a flattened row of the table when it holds at least this many tokens and this share of them is in the table. */
+const FLATTENED_ROW_MIN_TOKENS = 2;
+const FLATTENED_ROW_MIN_SHARE = 0.6;
+/** Outside the table's rows, a line is removed only when the table holds it nearly word for word (the read took it in). */
+const HELD_LINE_MIN_TOKENS = 4;
+const HELD_LINE_MIN_SHARE = 0.9;
+
+/**
+ * A scanned page's OCR text with the table's flattened rows replaced by the table. A row is a line whose tokens are mostly
+ * (60%) in the table. Rows separated only by blank lines form a block; the largest block is the table, and a neighbouring
+ * block of two or more rows joins it across one other line (a section label, a wrapped cell). Only rows of those blocks are
+ * removed as rows; elsewhere only a line of four or more tokens the table holds nearly word for word (90%) goes, so a short
+ * matching line (a page footer, a heading naming a column) stays. The table takes the place of the block's first row; with
+ * no row, it follows the text.
  */
 export function replaceFlattenedRows(pageText: string, table: string): string {
   const tableTokens = new Set(tokens(table));
   const lines = pageText.split("\n");
-  const flattened = new Set<number>();
-  lines.forEach((line, index) => {
+  const isRow: boolean[] = [];
+  const isHeld: boolean[] = [];
+  for (const line of lines) {
     const lineTokens = tokens(line);
-    if (lineTokens.length >= 2 && lineTokens.filter((token) => tableTokens.has(token)).length / lineTokens.length >= 0.6) flattened.add(index);
-  });
-  if (!flattened.size) return `${pageText.trimEnd()}\n\n${table}\n`;
-  const first = Math.min(...flattened);
+    const share = lineTokens.length ? lineTokens.filter((token) => tableTokens.has(token)).length / lineTokens.length : 0;
+    isRow.push(lineTokens.length >= FLATTENED_ROW_MIN_TOKENS && share >= FLATTENED_ROW_MIN_SHARE);
+    isHeld.push(lineTokens.length >= HELD_LINE_MIN_TOKENS && share >= HELD_LINE_MIN_SHARE);
+  }
+  type Block = { start: number; end: number; rows: number; gapBefore: number };
+  const blocks: Block[] = [];
+  let textSince = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const last = blocks.at(-1);
+    if (isRow[index]) {
+      if (last && textSince === 0) { last.end = index; last.rows += 1; } else blocks.push({ start: index, end: index, rows: 1, gapBefore: last ? textSince : Infinity });
+      textSince = 0;
+    } else if (lines[index]!.trim()) textSince += 1;
+  }
+  if (!blocks.length) return `${pageText.trimEnd()}\n\n${table}\n`;
+  let first = 0;
+  for (let index = 1; index < blocks.length; index += 1) if (blocks[index]!.rows > blocks[first]!.rows) first = index;
+  let last = first;
+  while (first > 0 && blocks[first]!.gapBefore <= 1 && blocks[first - 1]!.rows >= 2) first -= 1;
+  while (last + 1 < blocks.length && blocks[last + 1]!.gapBefore <= 1 && blocks[last + 1]!.rows >= 2) last += 1;
+  const start = blocks[first]!.start;
+  const end = blocks[last]!.end;
   const out: string[] = [];
-  lines.forEach((line, index) => {
-    if (index === first) out.push("", table, "");
-    if (!flattened.has(index)) out.push(line);
-  });
+  for (let index = 0; index < lines.length; index += 1) {
+    if (index === start) out.push("", table, "");
+    if (index >= start && index <= end ? isRow[index] : isHeld[index]) continue;
+    out.push(lines[index]!);
+  }
   return out.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 

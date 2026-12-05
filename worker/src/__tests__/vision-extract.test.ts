@@ -938,11 +938,13 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "off", "fast"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
     if (kind === "off") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "off");
+    // Fastest reads table regions only when they are turned on for it (the default is Smartest only).
+    else if (kind !== "fastest-default" && kind !== "smartest") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
     const dir = await mkdtemp(join(tmpdir(), "vision-table-region-"));
     const download = join(dir, "page.png");
     try {
@@ -992,9 +994,15 @@ describe("facts-routed table regions through final page assembly", () => {
         pageSizeForCrop: async () => ({ widthPt: 612, heightPt: 792, rotate: 0 }), renderSelectedPages,
       } as never);
       const prompts: string[] = [];
-      const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }) => {
+      let discarded = 0;
+      const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
+        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>) => {
         prompts.push(String(vision.prompt));
-        return output(1, kind === "figure" ? "Empty response." : kind === "scan" ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        const read = output(1, kind === "figure" ? "Empty response." : kind === "scan" ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
+        const kept = accept ? await accept(read.text) : read.text;
+        if (kept === null) discarded += 1;
+        return { ...read, text: kept ?? "" };
       });
       stage["callVisionOnImage"] = crop as never;
       stage["extractVisionPagesFromCache"] = async (_state, _document, _vision, pages) => {
@@ -1002,9 +1010,10 @@ describe("facts-routed table regions through final page assembly", () => {
         return [];
       };
       await stage.run(state);
-      const reads = !["off", "fast"].includes(kind);
+      const reads = !["off", "fast", "fastest-default"].includes(kind);
       expect(crop).toHaveBeenCalledTimes(Number(reads));
       if (reads) expect(prompts).toEqual(["table-region"]);
+      expect(discarded).toBe(Number(kind === "figure" || kind === "existing"));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (kind === "fastest" || kind === "smartest") {

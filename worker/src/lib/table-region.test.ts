@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 
+import { readCompleted } from "../pipeline/usage-ledger.js";
+
 import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
-  discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTable,
+  discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   replaceFlattenedRows, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
 } from "./table-region.js";
 import { buildAdaptiveRoutingDecisionSurface, selectLegacyVisionPages } from "../stages/classify-route.js";
@@ -117,17 +119,51 @@ describe("scanned pages", () => {
     expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Quarterly"));
     expect(replaceFlattenedRows("Only prose here.", table)).toBe(`Only prose here.\n\n${table}\n`);
   });
+
+  it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {
+    const table = "<table><tr><th>Item</th><th>Qty</th><th>Total</th></tr><tr><td>Bolts</td><td>2</td><td>1,200</td></tr>" +
+      "<tr><td>Nuts</td><td>1</td><td>980</td></tr><tr><td>Total</td><td>3</td><td>2,180</td></tr></table>";
+    const page = "Invoice 2 Total\nShipped to the main office.\n\nItem Qty Total\nBolts 2 1,200\nNuts 1 980\nTotal 3 2,180\n\n" +
+      "Thank you for your order.\nPage 1 Total 2";
+    const out = replaceFlattenedRows(page, table);
+    expect(out).toContain("Invoice 2 Total");
+    expect(out).toContain("Page 1 Total 2");
+    expect(out).toContain("Thank you for your order.");
+    expect(out).not.toContain("Bolts 2 1,200");
+    expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Shipped"));
+  });
 });
 
 describe("placing a read", () => {
   const table = "<table><tr><th>Region</th><th>Q1</th></tr><tr><td>North America</td><td>12,480</td></tr><tr><td>Europe</td><td>9,870</td></tr></table>";
 
-  it("keeps only one HTML table from a read; an empty response or prose is no table", () => {
-    expect(regionReadTable(`\`\`\`html\n${table}\n\`\`\``)).toBe(table);
-    expect(regionReadTable("Empty response.")).toBeNull();
-    expect(regionReadTable("This image is a diagram, not a table.")).toBeNull();
-    expect(regionReadTable("| a | b |\n| --- | --- |\n| 1 | 2 |")).toBeNull();
-    expect(regionReadTable("")).toBeNull();
+  it("keeps the HTML tables of a read; an empty response, prose or a pipe table is none", () => {
+    expect(regionReadTables(`\`\`\`html\n${table}\n\`\`\``)).toEqual([table]);
+    expect(regionReadTables("Empty response.")).toEqual([]);
+    expect(regionReadTables("This image is a diagram, not a table.")).toEqual([]);
+    expect(regionReadTables("| a | b |\n| --- | --- |\n| 1 | 2 |")).toEqual([]);
+    expect(regionReadTables("")).toEqual([]);
+    expect(regionReadTables("<tables>no</tables>")).toEqual([]);
+    // Each table on its own, the note between them dropped; a read keeps at most eight.
+    expect(regionReadTables(`${table}\nA note between.\n${table}`)).toEqual([table, table]);
+    expect(regionReadTables(table.repeat(12))).toHaveLength(8);
+  });
+
+  it("stays linear on hostile page text and read output", () => {
+    const started = performance.now();
+    const hostile = ["<table ".repeat(40_000), "a<".repeat(80_000), `<table>${"x".repeat(280_000)}`, "| a".repeat(80_000)];
+    for (const text of hostile) {
+      pageHoldsTable(text, table);
+      regionReadTables(text);
+      replaceFlattenedRows(text, table);
+      pageHoldsAnyTable(text);
+    }
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("charges nothing for a read the page discards", () => {
+    expect(readCompleted({ outcome: "discarded" })).toBe(false);
+    expect(readCompleted({ outcome: "completed" })).toBe(true);
   });
 
   it("recognizes a table the page already holds, in HTML or as a pipe table", () => {
@@ -145,11 +181,12 @@ describe("which runs read table regions", () => {
   const smartest = { quality: "auto" as const, ladder: { maxRung: "intelligent" as const } };
   const fastest = { quality: "auto" as const, ladder: { maxRung: "ocr" as const } };
 
-  it("reads in Smartest and Fastest by default, never in Fast or with scans off", () => {
-    expect(readTableRegionReads({})).toBe("on");
+  it("reads in Smartest by default, in Fastest only when on, never in Fast", () => {
+    expect(readTableRegionReads({})).toBe("smartest");
     expect(tableRegionReadsAllowed(smartest, {})).toBe(true);
-    expect(tableRegionReadsAllowed(fastest, {})).toBe(true);
-    expect(tableRegionReadsAllowed({ quality: "auto" }, {})).toBe(true);
+    expect(tableRegionReadsAllowed(fastest, {})).toBe(false);
+    expect(tableRegionReadsAllowed(fastest, { DOCSLURP_TABLE_REGION_READS: "on" })).toBe(true);
+    expect(tableRegionReadsAllowed({ quality: "auto" }, {})).toBe(false);
     expect(tableRegionReadsAllowed({ quality: "fast" }, {})).toBe(false);
     expect(tableRegionReadsAllowed({ quality: "auto", ladder: { maxRung: "fast" } }, {})).toBe(false);
   });
@@ -159,7 +196,7 @@ describe("which runs read table regions", () => {
     expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_READS: "smartest" })).toBe(true);
     expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_READS: "off" })).toBe(false);
     expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_MAX_PAGES: "0" })).toBe(false);
-    expect(tableRegionReadsAllowed({ ...fastest, ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.5 } } }, {})).toBe(false);
+    expect(tableRegionReadsAllowed({ ...fastest, ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.5 } } }, { DOCSLURP_TABLE_REGION_READS: "on" })).toBe(false);
     expect(tableRegionReadsAllowed({ ...smartest, ladder: { maxRung: "intelligent", maxEscalationShare: { aboveOcr: 0.2 } } }, {})).toBe(false);
     expect(maxTableRegions({})).toBe(25);
     expect(maxTableRegions({ DOCSLURP_TABLE_REGION_MAX_PAGES: "5" })).toBe(5);

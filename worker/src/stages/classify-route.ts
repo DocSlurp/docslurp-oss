@@ -577,10 +577,12 @@ function buildEvidencePages(
     // whose OCR text flattened one. Never with a whole-page read of the page (that read has the table already).
     const tableRegion = args.tableRegions && aligned !== null && nativeText.trim() && layout?.mixedRasterRegion?.kind === "table"
       ? layout.mixedRasterRegion : null;
-    const region = tableRegion ? null : args.mixedRasterRegions && aligned !== null && nativeText.trim() && layout
+    // A table region extraction attached is never a mixed raster region: without table reads (or past their cap) the page
+    // keeps the mixed region its layout holds, as it would have without table regions.
+    const region = args.mixedRasterRegions && aligned !== null && nativeText.trim() && layout
       && (!textLayer || textLayer.verdict === "ok")
       && (!decision.read || decision.signals.includes(MIXED_SCAN_IMAGE_SIGNAL))
-      ? layout.mixedRasterRegion ?? discoverMixedRasterRegion(layout) : null;
+      ? (layout.mixedRasterRegion?.kind === "table" ? null : layout.mixedRasterRegion) ?? discoverMixedRasterRegion(layout) : null;
     const yieldEvidence = complexity && aligned !== null && !decision.read
       ? pageTextYield(nativeText, complexity.textLength) : null;
     const yieldDeficit = yieldEvidence?.substantialDeficit === true && complexity !== undefined && !complexity.isGarbled &&
@@ -603,9 +605,12 @@ function buildEvidencePages(
     if (tableRegion && (tableRegion.source === "scan" || !finished.ocrDecision?.authorized)) {
       // The scan's whole-page read was its OCR during extraction: the region is the only further read, never a second page read.
       const ocrDecision = { authorized: false, confidence: 0.9, signals: ["ocr-not-authorized:scoped-raster"] };
-      if (remainingTableRegions <= 0) return { ...finished, signals: [...finished.signals, "table-region-capped"] };
-      remainingTableRegions -= 1;
-      return { ...page, ocrDecision, mixedRasterRegion: tableRegion, signals: [...page.signals, TABLE_REGION_SIGNAL, `table-region:${tableRegion.source ?? "facts"}`] };
+      if (remainingTableRegions > 0) {
+        remainingTableRegions -= 1;
+        return { ...page, ocrDecision, mixedRasterRegion: tableRegion, signals: [...page.signals, TABLE_REGION_SIGNAL, `table-region:${tableRegion.source ?? "facts"}`] };
+      }
+      // Past the cap the page is routed as it would be without table regions: its mixed raster region, or its route.
+      if (!region) return { ...finished, signals: [...finished.signals, "table-region-capped"] };
     }
     if (region && (!withEncoding.authorized || withEncoding.signals.every((signal) => signal === MIXED_SCAN_IMAGE_SIGNAL))
         && (!finished.ocrDecision?.authorized || withEncoding.authorized)) {

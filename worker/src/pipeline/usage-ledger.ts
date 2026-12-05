@@ -65,13 +65,14 @@ export const RICH_PAGE_READ_METRICS: ReadonlySet<string> = new Set([
 export const FLAT_RICH_PAGE_READ_METRICS: ReadonlySet<string> = new Set(["ocr-escalation"]);
 
 /** Outcomes of a page read that did not complete: kept for their provider cost, never charged as a page read. */
-export const NON_CHARGING_READ_OUTCOMES: ReadonlySet<string> = new Set(["timeout", "failed", "failure", "error", "rejected"]);
+export const NON_CHARGING_READ_OUTCOMES: ReadonlySet<string> = new Set(["timeout", "failed", "failure", "error", "rejected", "discarded"]);
 
 const warnedReadOutcomes = new Set<string>();
 
 /**
  * Whether a page-read usage event is a read that completed, the only kind a page read charges (OCR or Rich). A read that timed
- * out after it was sent (`timeout`, possibly billed by the provider), failed or was rejected (NON_CHARGING_READ_OUTCOMES) is
+ * out after it was sent (`timeout`, possibly billed by the provider), failed, was rejected, or whose output the page did not
+ * keep (`discarded`: a table region's read with no new table, NON_CHARGING_READ_OUTCOMES) is
  * kept for its provider cost and charges the customer nothing: the page keeps the text it had and bills by that. Every other
  * outcome charges: none, `completed`, `empty-output` (the read completed and found no text: a flat read charges nothing for it,
  * see FLAT_RICH_PAGE_READ_METRICS), and any outcome this build does not know, which is logged once so a new reader's outcome

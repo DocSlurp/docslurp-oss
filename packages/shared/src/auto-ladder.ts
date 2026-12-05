@@ -24,7 +24,7 @@ import type { QualityMode } from "./quality.js";
  * Under Smartest (`intelligent`) there is no OCR step: a page triage would send to `ocr` (a scan, an image page, text
  * drawn as paths or in a broken font, a table rescue) is read on `intelligent` by the vision model. A page an
  * above-ocr share cap lowers is read on `ocr` instead. Under Fastest (`ocr`) no page reaches a vision model, apart from
- * OCR escalation and a facts-routed table region read (worker lib/table-region.ts, DOCSLURP_TABLE_REGION_READS).
+ * OCR escalation and, when DOCSLURP_TABLE_REGION_READS is `on`, a facts-routed table region read (worker lib/table-region.ts).
  */
 
 export const LADDER_RUNGS = ["fast", "ocr", "intelligent"] as const;

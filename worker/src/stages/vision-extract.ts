@@ -1,6 +1,6 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { maxTableRegions, pageHoldsTable, regionReadTable, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -133,6 +133,8 @@ import {
 export interface VisionPageOutput {
   pageNumber: number;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
+  /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
+  regionTableRebuilt?: true;
   runtime: string;
   model: string;
   prompt: string;
@@ -936,6 +938,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
   ): Promise<VisionPageOutput[]> {
     const outputs: VisionPageOutput[] = [];
+    let pageTexts: Promise<Map<number, string> | null> | undefined;
     // Sequential within the document so each read observes the latest spend and attempt state.
     for (const [pageNumber, region] of regions) {
       signal?.throwIfAborted();
@@ -965,12 +968,35 @@ export class VisionExtractStage implements Stage {
             continue;
           }
           await chartSharp(image).extract(pixels).png().toFile(crop);
-          const table = region.kind === "table";
-          const output = await this.callVisionOnImage(state, document, { ...selection, prompt: table ? "table-region" : "mixed-raster-region" },
-            { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height }, signal, undefined, "region");
-          // A table region keeps only a table: an empty response (the figure guard) or prose is no table, and the page keeps its text.
-          const text = table ? regionReadTable(output.text) ?? "" : output.text;
-          if (text.trim()) outputs.push({ ...output, text, mixedRasterRegion: region });
+          const cropImage = { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
+          if (region.kind === "table") {
+            pageTexts ??= this.canonicalPageTexts(state, document);
+            // Decided before the read is recorded, so a read the page does not keep charges nothing (callVisionOnImage).
+            const accept = async (text: string): Promise<string | null> => {
+              // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
+              const existing = (await pageTexts)?.get(pageNumber);
+              const kept: string[] = [];
+              for (const table of regionReadTables(text)) {
+                // The page already holds this table (its own read found it).
+                if (existing !== undefined && pageHoldsTable(existing, table)) {
+                  console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
+                  continue;
+                }
+                // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup.
+                const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
+                if (markup) kept.push(markup);
+              }
+              return kept.length ? kept.join("\n\n") : null;
+            };
+            const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, cropImage, signal, undefined, "region", {}, accept);
+            // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
+            // read that keeps no table has no mixed read to fall back to.
+            if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region, regionTableRebuilt: true });
+            else skip("rejected");
+            continue;
+          }
+          const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "mixed-raster-region" }, cropImage, signal, undefined, "region");
+          if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region });
           else skip("rejected");
         } finally {
           await cleanupTempFile(image);
@@ -986,6 +1012,28 @@ export class VisionExtractStage implements Stage {
     return outputs;
   }
 
+  /** Each page's text in the document's canonical document, or null when it is unavailable (placement then decides alone). */
+  private async canonicalPageTexts(state: WorkflowState, document: import("../models.js").Document): Promise<Map<number, string> | null> {
+    try {
+      const uri = state.artifactLedger.readDocument(document.id, "canonical-document");
+      const key = uri ? keyFromStorageUri(uri, this.storage.bucket) : null;
+      if (!key) return null;
+      const canonical = canonicalDocumentSchema.parse(await this.storage.getJson(key));
+      const texts = new Map<number, string[]>();
+      for (const block of canonical.blocks) {
+        if (block.pageNumber === null) continue;
+        const list = texts.get(block.pageNumber) ?? [];
+        list.push(block.text);
+        texts.set(block.pageNumber, list);
+      }
+      return new Map([...texts].map(([page, list]) => [page, list.join("\n\n")]));
+    } catch (error) {
+      rethrowIfTeardown(error);
+      console.warn(`[table-region] document=${document.id} canonical page text unavailable error=${toError(error).name}`);
+      return null;
+    }
+  }
+
   private async rebuildModelTables(
     state: WorkflowState, document: import("../models.js").Document, outputs: VisionPageOutput[], signal?: AbortSignal,
   ): Promise<VisionPageOutput[]> {
@@ -993,6 +1041,12 @@ export class VisionExtractStage implements Stage {
     const regionTables = new Map<number, string>();
     const regionStats = { attempted: 0, rebuilt: 0, inert: 0, errors: 0, latencyMs: 0 };
     for (const [index, page] of outputs.entries()) {
+      // A table region's table was rebuilt by the VM table reader when its read was accepted.
+      if (page.regionTableRebuilt) {
+        regionTables.set(index, page.text);
+        ordinary[index] = "";
+        continue;
+      }
       if (!page.mixedRasterRegion || !isStandaloneVisionTable(page.text)) continue;
       // Only markup rendered from validated region rows skips the legacy table pass, which drops fully spanned rows.
       // Unsupported or unavailable tables stay visible as inert text. Ordinary output uses the normal batched sanitizer.
@@ -2143,6 +2197,11 @@ export class VisionExtractStage implements Stage {
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     purpose: VisionAttemptPurpose = "page",
     limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope"> = {},
+    /**
+     * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
+     * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.
+     */
+    accept?: (text: string) => Promise<string | null>,
   ): Promise<VisionPageOutput> {
     const imagePath = image.imagePath;
     const page = { mimeType: image.mimeType, pageNumber: image.pageNumber, artifactUri: image.artifactUri ?? "" };
@@ -2166,7 +2225,7 @@ export class VisionExtractStage implements Stage {
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
-          page, gate, signal, usageSink, prepareImage);
+          page, gate, signal, usageSink, prepareImage, accept);
         return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
       } finally { await orientation.normalized?.release(); }
     });
@@ -2182,6 +2241,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     prepareImage?: Parameters<typeof executeVisionRuntime>[0]["prepareImage"],
+    accept?: (text: string) => Promise<string | null>,
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
     const pageRef = { documentId: document.id, pageNumber: page.pageNumber };
@@ -2243,6 +2303,20 @@ export class VisionExtractStage implements Stage {
         ...(result.servedModel ? { servedModel: result.servedModel } : {}),
         ...(result.modelSwap ? { modelSwap: result.modelSwap } : {}),
       };
+      let acceptError: unknown;
+      let discarded = false;
+      if (accept) {
+        try {
+          const kept = await accept(result.text);
+          discarded = kept === null;
+          output.text = kept ?? "";
+        } catch (error) {
+          // Recorded as discarded (its provider cost) before the error goes on.
+          acceptError = error;
+          discarded = true;
+          output.text = "";
+        }
+      }
       // A page read charges the customer one Rich page, once per run and page: the first read of the
       // page un-counts its request from the org's uncharged attempts; a second read does not.
       const usageEvent = recordVisionRead(state.usageLedger, gate, pageRef, {
@@ -2264,7 +2338,7 @@ export class VisionExtractStage implements Stage {
             rasterArtifactUri: page.artifactUri,
             runtime: result.runtime,
             prompt: result.prompt,
-            outcome: result.text.trim() ? "completed" : "empty-output",
+            outcome: discarded ? "discarded" : result.text.trim() ? "completed" : "empty-output",
             fallbackUsed: result.fallbackUsed,
             usageSource: result.usageSource,
             ...(result.servedModel ? { servedModel: result.servedModel } : {}),
@@ -2273,6 +2347,7 @@ export class VisionExtractStage implements Stage {
         },
       );
       usageSink?.(usageEvent, page.pageNumber);
+      if (acceptError !== undefined) throw acceptError;
       return output;
     } finally {
       try {
@@ -2778,14 +2853,17 @@ export class VisionExtractStage implements Stage {
       let append = output.mixedRasterRegion !== undefined;
       if (output.mixedRasterRegion?.kind === "table") {
         const existing = pageText(output.pageNumber);
-        // The page already holds this table (its own read found it): keep the page as it is.
-        if (pageHoldsTable(existing, output.text)) {
+        // The page already holds these tables (its own read found them; checked when the read was accepted, again here in
+        // case the page text was unavailable then): keep the page as it is.
+        const tables = htmlTables(output.text).filter((table) => !pageHoldsTable(existing, table));
+        if (!tables.length) {
           console.log(`[table-region] document=${document.id} page=${output.pageNumber} kept=existing-table`);
           continue;
         }
-        // A scanned page's OCR flattened the table into lines: the table takes their place, the rest of the OCR text stays.
+        markdown = tables.join("\n\n");
+        // A scanned page's OCR flattened each table into lines: each table takes their place, the rest of the OCR text stays.
         if (output.mixedRasterRegion.source === "scan" && existing.trim()) {
-          markdown = replaceFlattenedRows(existing, output.text);
+          markdown = tables.reduce((page, table) => replaceFlattenedRows(page, table), existing);
           append = false;
         }
       }
