@@ -149,6 +149,22 @@ describe("placing a read", () => {
     expect(regionReadTables(table.repeat(12))).toHaveLength(8);
   });
 
+  it("keeps two similar tables' values on a scanned page, and never removes a figure no table holds", () => {
+    const a = "<table><tr><th>Region</th><th>2023</th><th>2024</th></tr><tr><td>North</td><td>1</td><td>2</td></tr><tr><td>South</td><td>3</td><td>4</td></tr></table>";
+    const b = "<table><tr><th>Region</th><th>2023</th><th>2024</th></tr><tr><td>North</td><td>2</td><td>1</td></tr><tr><td>South</td><td>4</td><td>3</td></tr></table>";
+    const page = "Table 1\nRegion 2023 2024\nNorth 1 2\nSouth 3 4\nTable 2 shows\nRegion 2023 2024\nNorth 2 1\nSouth 4 3";
+    const both = replaceFlattenedRows(page, [a, b]);
+    expect(both).toContain(a);
+    expect(both).toContain(b);
+    const one = replaceFlattenedRows(page, [a]);
+    expect(one).toContain(a);
+    // A figure only the OCR text holds (a row the read left out) keeps the OCR text whole; the table follows it.
+    const missing = replaceFlattenedRows("Region 2023 2024\nNorth 1 2\nSouth 3 4 7", a);
+    expect(missing).toContain("South 3 4 7");
+    expect(missing).toContain("North 1 2");
+    expect(missing.trimEnd().endsWith(a)).toBe(true);
+  });
+
   it("stays linear on hostile page text and read output", () => {
     const started = performance.now();
     const hostile = ["<table ".repeat(40_000), "a<".repeat(80_000), `<table>${"x".repeat(280_000)}`, "| a".repeat(80_000)];
@@ -159,6 +175,14 @@ describe("placing a read", () => {
       pageHoldsAnyTable(text);
     }
     expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("compares a large read with many page tables in bounded time", () => {
+    const bigRead = `<table>${"<tr><td>cell value 12.5</td></tr>".repeat(2_500)}</table>`;
+    const pages = ["<table></table>".repeat(13_000), "| a | b |\n| - | - |\n\n".repeat(22_000)];
+    const started = performance.now();
+    for (const page of pages) expect(pageHoldsTable(page, bigRead)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1_500);
   });
 
   it("charges nothing for a read the page discards", () => {

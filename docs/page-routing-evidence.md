@@ -117,8 +117,11 @@ markup. A table the page already holds (token F1 0.6 or more) is dropped too. Th
 recorded: a read that keeps no table is recorded for its provider cost with outcome `discarded` and charges nothing, and a
 page whose read keeps a table bills as a model read, like any region read.
 
-On a scanned page each table replaces the OCR lines it flattened: rows (lines whose tokens are mostly in the table)
-separated only by blank lines form a block, the largest block and neighbouring blocks of two or more rows across one
-other line are removed, and elsewhere only a line of four or more tokens the table holds nearly word for word goes.
-Elsewhere the tables are appended to the page. The placement helpers scan strings by index, without backtracking
-regular expressions, and compare at most 200,000 characters.
+On a scanned page each table replaces the OCR lines it flattened: a row is a line whose tokens are mostly in the table
+(counted with multiplicity, assigned to the table that holds most of it, never a line of table markup); a table's rows
+separated only by blank lines form a block, its largest block and neighbouring blocks of two or more of its rows across
+one other line are removed, and elsewhere only a line of four or more tokens a table holds nearly word for word goes.
+Elsewhere the tables are appended to the page. The placement helpers find HTML tables by index scans, keep their
+regular expressions linear, compare at most 200,000 characters and 200 of the page's tables, and count shared tokens in
+time linear in each text. When a line removed from a scan holds a figure no read table holds, nothing is removed and the
+tables follow the text. A read whose page text is unavailable keeps nothing and charges nothing.

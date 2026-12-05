@@ -551,7 +551,9 @@ function buildEvidencePages(
     const pageWithoutEncodings = encodings ? classify(null) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
     const imageEvidence = evidence?.get(pageNumber);
-    const layoutKnown = layout !== undefined && (layout.images !== null || layout.mixedRasterRegion !== undefined);
+    // A table region alone (extraction attaches it under fewer gates than this stage reads it) never makes the layout known.
+    const layoutKnown = layout !== undefined && (layout.images !== null ||
+      (layout.mixedRasterRegion !== undefined && (layout.mixedRasterRegion.kind !== "table" || args.tableRegions === true)));
     if (!complexity && !imageEvidence && !layoutKnown) return aligned ? page : { ...page, signals: [...page.signals, "page-text-unknown"] };
     const nativeText = aligned ? text : "";
     const words = imageEvidence?.wordCount ?? (complexity || layoutKnown ? (layout?.words ?? pageEvidenceWordCount(nativeText)) : null);

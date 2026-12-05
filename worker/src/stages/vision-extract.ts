@@ -974,11 +974,14 @@ export class VisionExtractStage implements Stage {
             // Decided before the read is recorded, so a read the page does not keep charges nothing (callVisionOnImage).
             const accept = async (text: string): Promise<string | null> => {
               // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
-              const existing = (await pageTexts)?.get(pageNumber);
+              const texts = await pageTexts;
+              // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
+              if (!texts) return null;
+              const existing = texts.get(pageNumber) ?? "";
               const kept: string[] = [];
               for (const table of regionReadTables(text)) {
                 // The page already holds this table (its own read found it).
-                if (existing !== undefined && pageHoldsTable(existing, table)) {
+                if (pageHoldsTable(existing, table)) {
                   console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
                   continue;
                 }
@@ -2853,17 +2856,12 @@ export class VisionExtractStage implements Stage {
       let append = output.mixedRasterRegion !== undefined;
       if (output.mixedRasterRegion?.kind === "table") {
         const existing = pageText(output.pageNumber);
-        // The page already holds these tables (its own read found them; checked when the read was accepted, again here in
-        // case the page text was unavailable then): keep the page as it is.
-        const tables = htmlTables(output.text).filter((table) => !pageHoldsTable(existing, table));
-        if (!tables.length) {
-          console.log(`[table-region] document=${document.id} page=${output.pageNumber} kept=existing-table`);
-          continue;
-        }
-        markdown = tables.join("\n\n");
-        // A scanned page's OCR flattened each table into lines: each table takes their place, the rest of the OCR text stays.
+        // The read's tables are the ones its acceptance kept (new to the page, rebuilt in the VM): placed as they are.
+        const tables = htmlTables(output.text);
+        if (!tables.length) continue;
+        // A scanned page's OCR flattened the tables into lines: each takes the place of its own rows, the rest stays.
         if (output.mixedRasterRegion.source === "scan" && existing.trim()) {
-          markdown = tables.reduce((page, table) => replaceFlattenedRows(page, table), existing);
+          markdown = replaceFlattenedRows(existing, tables);
           append = false;
         }
       }

@@ -203,19 +203,34 @@ function tokens(text: string): string[] {
   return (text.slice(0, MAX_COMPARED_CHARS).replace(/<[^<>]*>/g, " ").toLowerCase().match(TOKEN) ?? []);
 }
 
+type Bag = Map<string, number>;
+
+function bag(list: readonly string[]): Bag {
+  const counts: Bag = new Map();
+  for (const token of list) counts.set(token, (counts.get(token) ?? 0) + 1);
+  return counts;
+}
+
+/** Tokens two bags share, counted with multiplicity: O(the smaller bag). */
+function sharedTokens(left: Bag, right: Bag): number {
+  const [small, large] = left.size <= right.size ? [left, right] : [right, left];
+  let shared = 0;
+  for (const [token, count] of small) shared += Math.min(count, large.get(token) ?? 0);
+  return shared;
+}
+
+function bagSize(counts: Bag): number {
+  let size = 0;
+  for (const count of counts.values()) size += count;
+  return size;
+}
+
 /** Token F1 between two texts (bag of words). */
 export function tokenF1(left: string, right: string): number {
-  const a = tokens(left);
-  const b = tokens(right);
-  if (!a.length || !b.length) return 0;
-  const counts = new Map<string, number>();
-  for (const token of a) counts.set(token, (counts.get(token) ?? 0) + 1);
-  let shared = 0;
-  for (const token of b) {
-    const left = counts.get(token) ?? 0;
-    if (left > 0) { shared += 1; counts.set(token, left - 1); }
-  }
-  return (2 * shared) / (a.length + b.length);
+  const a = bag(tokens(left));
+  const b = bag(tokens(right));
+  const total = bagSize(a) + bagSize(b);
+  return total && bagSize(a) && bagSize(b) ? (2 * sharedTokens(a, b)) / total : 0;
 }
 
 /** The page already holds this table: one of its tables shares at least this token F1 with the read. */
@@ -248,9 +263,25 @@ function openingTableTag(lower: string, from: number): number {
   return -1;
 }
 
+/** At most this many of the page's tables are compared with a read; past them the read counts as new (it is kept). */
+const MAX_COMPARED_TABLES = 200;
+
 export function pageHoldsTable(pageMarkdown: string, table: string): boolean {
-  const existing = [...htmlTables(pageMarkdown), ...[...pageMarkdown.slice(0, MAX_COMPARED_CHARS).matchAll(PIPE_TABLE)].map((match) => match[0])];
-  return existing.some((candidate) => tokenF1(candidate, table) >= EXISTING_TABLE_MIN_F1);
+  const read = bag(tokens(table));
+  const readSize = bagSize(read);
+  if (!readSize) return false;
+  const page = pageMarkdown.slice(0, MAX_COMPARED_CHARS);
+  const candidates = htmlTables(page);
+  for (const match of page.matchAll(PIPE_TABLE)) {
+    if (candidates.length >= MAX_COMPARED_TABLES) break;
+    candidates.push(match[0]);
+  }
+  // Each candidate costs O(its own tokens): the read is tokenized once, and the candidates hold at most the compared text.
+  return candidates.slice(0, MAX_COMPARED_TABLES).some((candidate) => {
+    const counts = bag(tokens(candidate));
+    const size = bagSize(counts);
+    return size > 0 && (2 * sharedTokens(counts, read)) / (size + readSize) >= EXISTING_TABLE_MIN_F1;
+  });
 }
 
 /** A region read keeps at most this many tables (a page of small tables); later ones are dropped. */
@@ -272,49 +303,76 @@ const HELD_LINE_MIN_TOKENS = 4;
 const HELD_LINE_MIN_SHARE = 0.9;
 
 /**
- * A scanned page's OCR text with the table's flattened rows replaced by the table. A row is a line whose tokens are mostly
- * (60%) in the table. Rows separated only by blank lines form a block; the largest block is the table, and a neighbouring
- * block of two or more rows joins it across one other line (a section label, a wrapped cell). Only rows of those blocks are
- * removed as rows; elsewhere only a line of four or more tokens the table holds nearly word for word (90%) goes, so a short
- * matching line (a page footer, a heading naming a column) stays. The table takes the place of the block's first row; with
- * no row, it follows the text.
+ * A scanned page's OCR text with each read table in place of the lines it flattened.
+ * - A row is a line (never one holding table markup) at least 60% of whose tokens the table holds, counted with
+ *   multiplicity; a line is a row of the table that holds most of it.
+ * - A table's rows separated only by blank lines form a block. The table's largest block is its place, and a neighbouring
+ *   block of two or more of its own rows joins across one other line (a section label, a wrapped cell).
+ * - Only rows in a table's place are removed; elsewhere only a line of four or more tokens a table holds nearly word for
+ *   word (90%) goes. A short matching line elsewhere (a page footer, a heading naming a column) stays.
+ * - Fail safe: when a removed line holds a figure no read table holds, nothing is removed and the tables follow the text.
+ * Each table takes the place of its first removed row; a table with no rows follows the text.
  */
-export function replaceFlattenedRows(pageText: string, table: string): string {
-  const tableTokens = new Set(tokens(table));
+export function replaceFlattenedRows(pageText: string, tableOrTables: string | readonly string[]): string {
+  const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
+  const appended = () => `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`;
+  if (!tables.length) return pageText;
+  const tableBags = tables.map((table) => bag(tokens(table)));
   const lines = pageText.split("\n");
-  const isRow: boolean[] = [];
-  const isHeld: boolean[] = [];
+  const rowOf: number[] = [];
+  const held: boolean[] = [];
   for (const line of lines) {
-    const lineTokens = tokens(line);
-    const share = lineTokens.length ? lineTokens.filter((token) => tableTokens.has(token)).length / lineTokens.length : 0;
-    isRow.push(lineTokens.length >= FLATTENED_ROW_MIN_TOKENS && share >= FLATTENED_ROW_MIN_SHARE);
-    isHeld.push(lineTokens.length >= HELD_LINE_MIN_TOKENS && share >= HELD_LINE_MIN_SHARE);
+    const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(tokens(line));
+    const size = bagSize(lineBag);
+    let best = -1;
+    let bestShare = 0;
+    tableBags.forEach((tableBag, index) => {
+      const share = size ? sharedTokens(lineBag, tableBag) / size : 0;
+      if (share > bestShare) { best = index; bestShare = share; }
+    });
+    rowOf.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= FLATTENED_ROW_MIN_SHARE ? best : -1);
+    held.push(size >= HELD_LINE_MIN_TOKENS && bestShare >= HELD_LINE_MIN_SHARE);
   }
-  type Block = { start: number; end: number; rows: number; gapBefore: number };
+  // Blocks: runs of one table's rows separated only by blank lines.
+  type Block = { table: number; start: number; end: number; rows: number; gapBefore: number };
   const blocks: Block[] = [];
   let textSince = 0;
   for (let index = 0; index < lines.length; index += 1) {
+    const table = rowOf[index]!;
     const last = blocks.at(-1);
-    if (isRow[index]) {
-      if (last && textSince === 0) { last.end = index; last.rows += 1; } else blocks.push({ start: index, end: index, rows: 1, gapBefore: last ? textSince : Infinity });
+    if (table >= 0) {
+      if (last && last.table === table && textSince === 0) { last.end = index; last.rows += 1; }
+      else blocks.push({ table, start: index, end: index, rows: 1, gapBefore: last ? textSince : Infinity });
       textSince = 0;
     } else if (lines[index]!.trim()) textSince += 1;
   }
-  if (!blocks.length) return `${pageText.trimEnd()}\n\n${table}\n`;
-  let first = 0;
-  for (let index = 1; index < blocks.length; index += 1) if (blocks[index]!.rows > blocks[first]!.rows) first = index;
-  let last = first;
-  while (first > 0 && blocks[first]!.gapBefore <= 1 && blocks[first - 1]!.rows >= 2) first -= 1;
-  while (last + 1 < blocks.length && blocks[last + 1]!.gapBefore <= 1 && blocks[last + 1]!.rows >= 2) last += 1;
-  const start = blocks[first]!.start;
-  const end = blocks[last]!.end;
-  const out: string[] = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    if (index === start) out.push("", table, "");
-    if (index >= start && index <= end ? isRow[index] : isHeld[index]) continue;
-    out.push(lines[index]!);
+  const remove = new Set<number>();
+  const placeAt = new Map<number, number>();
+  for (let table = 0; table < tables.length; table += 1) {
+    let first = -1;
+    blocks.forEach((block, index) => { if (block.table === table && (first < 0 || block.rows > blocks[first]!.rows)) first = index; });
+    if (first < 0) continue;
+    let last = first;
+    while (first > 0 && blocks[first]!.gapBefore <= 1 && blocks[first - 1]!.table === table && blocks[first - 1]!.rows >= 2) first -= 1;
+    while (last + 1 < blocks.length && blocks[last + 1]!.gapBefore <= 1 && blocks[last + 1]!.table === table && blocks[last + 1]!.rows >= 2) last += 1;
+    for (let index = blocks[first]!.start; index <= blocks[last]!.end; index += 1) if (rowOf[index] === table) remove.add(index);
+    placeAt.set(blocks[first]!.start, table);
   }
-  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+  lines.forEach((_line, index) => { if (held[index] && !placeAt.has(index)) remove.add(index); });
+  // Fail safe: every figure a removed line held must be in a read table.
+  const tableFigures = new Set(tables.flatMap((table) => tokens(table).filter((token) => NUMERIC_TOKEN.test(token))));
+  for (const index of remove) {
+    if (tokens(lines[index]!).some((token) => NUMERIC_TOKEN.test(token) && !tableFigures.has(token))) return appended();
+  }
+  const out: string[] = [];
+  lines.forEach((line, index) => {
+    const table = placeAt.get(index);
+    if (table !== undefined) out.push("", tables[table]!, "");
+    if (!remove.has(index)) out.push(line);
+  });
+  const unplaced = tables.filter((_table, index) => ![...placeAt.values()].includes(index));
+  const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
+  return unplaced.length ? `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n` : text;
 }
 
 /** The page text already holds a table (HTML or a pipe table). */
