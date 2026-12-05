@@ -579,7 +579,16 @@ export async function billLockedMaterializedPages(
     where document_id = ${documentId} and page_number = any(${decidedPages}::int[])
   `;
   const readBilledBy = new Map(readBilled.filter((r) => r.read_billed_run !== null).map((r) => [r.page_number, r.read_billed_run!]));
-  const billedElsewhere = new Set([...readBilledBy].filter(([, run]) => run !== runId).map(([page]) => page));
+  // Flat per-option pricing bills a page once. A page the document's own ingest run already charged (a page image it
+  // embedded, a page it read) is paid: a pinned run that materializes it stamps it and charges nothing, whatever reads it.
+  const ingestPaid = !optionClass || decidedPages.length === 0 ? [] : await client<{ page: number }[]>`
+    select distinct p.page from documents d
+    cross join unnest(${decidedPages}::int[]) as p(page)
+    join usage_attribution au on au.run_id = d.run_id and au.cost_cents > 0
+      and au.id in ('rich:' || d.run_id || ':' || d.id || ':' || p.page, 'ocr:' || d.run_id || ':' || d.id || ':' || p.page)
+    where d.id = ${documentId} and d.run_id is not null and d.run_id <> ${runId}
+  `;
+  const billedElsewhere = new Set([...[...readBilledBy].filter(([, run]) => run !== runId).map(([page]) => page), ...ingestPaid.map((r) => Number(r.page))]);
   // Pages this run does not own: the claim moved on (not transitioned), another run's stamp stands, or a page it
   // read but never held at publication.
   const foreignSet = new Set([
@@ -634,7 +643,7 @@ export async function billLockedMaterializedPages(
   `;
   const rich = new Set(readRows.map((r) => Number(r.page)));
   // A page an earlier failed read already charged gets this run's stamp and nothing else.
-  const undecided = owned.filter((page) => !rich.has(page) && !readBilledBy.has(page)).sort((x, y) => x - y);
+  const undecided = owned.filter((page) => !rich.has(page) && !readBilledBy.has(page) && !billedElsewhere.has(page)).sort((x, y) => x - y);
   // Another run's genuine read of a page this run indexes from its text layer: the page bills Rich, once, here.
   const readElsewhere = undecided.length === 0 ? [] : await client<{ page_number: number; model_read_run: string; model_read_pages: number | null }[]>`
     select page_number, model_read_run, model_read_pages from document_page_states
@@ -661,41 +670,41 @@ export async function billLockedMaterializedPages(
   ] });
   // This run read pages another run decided Fast or OCR: upgrade those decisions to Rich (the difference only, once).
   const upgradeCandidates = [...modelReads.keys()].filter((page) => !ownedSet.has(page));
+  // The deciding run's charge for the page, the dearest when it has several. Its class is the option class it was priced
+  // at (metadata.optionClass), else its metric's class. A page already decided at Rich owes nothing more.
   const upgrades = upgradeCandidates.length === 0 ? [] : await client<{ page_number: number; fee_billed_run: string; fast_id: string; decided_metric: string; decided_class: string | null }[]>`
     select s.page_number, s.fee_billed_run, fast.id as fast_id, fast.metric as decided_metric, fast.option_class as decided_class
     from document_page_states s
     join lateral (
       select au.id, au.metric, au.metadata ->> 'optionClass' as option_class from usage_attribution au
-      where au.run_id = s.fee_billed_run and au.metric in (${BILLABLE_UNIT_METRICS.fastPage}, ${BILLABLE_UNIT_METRICS.ocrPage})
+      where au.run_id = s.fee_billed_run and au.metric = any(${[...PAGE_CHARGE_METRICS]}::text[]) and au.id not like 'rich-upgrade:%'
         and au.metadata ->> 'documentId' = s.document_id
         and coalesce(au.metadata ->> 'pageNumber', au.metadata ->> 'page') = s.page_number::text
-      -- An OCR decision is the dearer of the two: the upgrade owes the difference from it.
-      order by (au.metric = ${BILLABLE_UNIT_METRICS.ocrPage}) desc, au.id
+      order by (case coalesce(au.metadata ->> 'optionClass', case au.metric when ${BILLABLE_UNIT_METRICS.richPage} then 'rich' when ${BILLABLE_UNIT_METRICS.ocrPage} then 'ocr' else 'fast' end)
+        when 'rich' then 2 when 'ocr' then 1 else 0 end) desc, au.id
       limit 1
     ) fast on true
     where s.document_id = ${documentId} and s.page_number = any(${upgradeCandidates}::int[])
       and s.state = 'indexed' and s.fee_billed_run is not null and s.fee_billed_run <> ${runId}
-      and not exists (
-        select 1 from usage_attribution au
-        where au.run_id = s.fee_billed_run and au.metric = ${BILLABLE_UNIT_METRICS.richPage}
-          and au.metadata ->> 'documentId' = s.document_id
-          and au.metadata ->> 'pageNumber' = s.page_number::text
-      )
   `;
-  const upgradeInserted = await persistRunUsageEvents({ client, state, usageEvents: upgrades.map((upgrade) => {
+  const upgradeInserted = await persistRunUsageEvents({ client, state, usageEvents: upgrades.flatMap((upgrade) => {
     const pagesRead = Math.max(1, modelReads.get(upgrade.page_number) ?? 1);
-    const from = upgrade.decided_metric === BILLABLE_UNIT_METRICS.ocrPage ? "ocr" as const : "fast" as const;
-    return {
+    const metricClass = upgrade.decided_metric === BILLABLE_UNIT_METRICS.richPage ? "rich" as const
+      : upgrade.decided_metric === BILLABLE_UNIT_METRICS.ocrPage ? "ocr" as const : "fast" as const;
+    const from = storedOptionPageClass(upgrade.decided_class) ?? metricClass;
+    if (from === "rich") return [];
+    // Under option pricing the page owes this run's option price less the deciding run's class price, one page. On
+    // per-read pricing it owes Rich for the read less that price. Nothing is written when nothing is owed.
+    const costCents = optionClass
+      ? Math.max(0, pageCredits(optionClass, 1) - pageCredits(from, 1))
+      : Math.max(0, pageCredits("rich", pagesRead) - pageCredits(from, 1));
+    if (costCents <= 0) return [];
+    return [{
       id: `rich-upgrade:${documentId}:${upgrade.page_number}`, provider: UNIT_CHARGE_PROVIDER, model: "price-card",
-      metric: BILLABLE_UNIT_METRICS.richPage, amount: pagesRead, unit: "page",
-      // Under option pricing the page owes this run's option price less what the deciding run charged for it (its
-      // option class, or its per-read class), never more than one page.
-      costCents: optionClass
-        ? Math.max(0, pageCredits(optionClass, 1) - pageCredits(storedOptionPageClass(upgrade.decided_class) ?? from, 1))
-        : Math.max(0, pageCredits("rich", pagesRead) - pageCredits(from, 1)),
+      metric: BILLABLE_UNIT_METRICS.richPage, amount: optionClass ? 1 : pagesRead, unit: "page", costCents,
       metadata: unitChargeMetadata({ projectId: row.project_id, documentId, pageNumber: upgrade.page_number, readBy: "model-read",
         upgradeOf: upgrade.fast_id, upgradeFrom: from, decidedBy: upgrade.fee_billed_run, materialized: true, ...optionMeta }),
-    };
+    }];
   }) });
   const inserted = richInserted + decidedInserted + upgradeInserted;
   // The usage_events trigger adds `inserted` to the run's spent_cents (0056_run_spent_cents).

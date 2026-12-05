@@ -142,14 +142,65 @@ describe("materialized pages bill the run's option class", () => {
     expect(upgrade[0]!.cost).toBeCloseTo(price.rich - price.fast, 9);
     expect(total(await charges(text)) + total(upgrade)).toBeCloseTo(price.rich, 9);
 
-    // An Auto page read again by a Text run: Text is cheaper, so nothing is added.
+    // An Auto page read again by a Text run: Text is cheaper, so nothing is written.
     const auto = await run("ocr");
     const [second] = pages(1) as [number];
     await recordMaterializedPageFee(sql, auto, "d1", [second]);
     await db.query(`update document_page_states set state = 'indexed' where document_id = 'd1' and page_number = $1`, [second]);
     const cheaper = await run("fast");
     await decide(cheaper, [second], { requested: [], modelReads: new Map([[second, 1]]) });
-    expect(total(await charges(cheaper))).toBe(0);
+    expect(await charges(cheaper)).toEqual([]);
+    // So the Smartest run that reads it next still adds its difference.
+    const later = await run("rich");
+    await decide(later, [second], { requested: [], modelReads: new Map([[second, 1]]) });
+    expect(total(await charges(later))).toBeCloseTo(price.rich - price.ocr, 9);
+  });
+
+  it("the upgrade compares classes, not metrics: an Auto run's model read (a Rich-metric charge at the Auto price) is topped up by a Smartest read", async () => {
+    const auto = await run("ocr");
+    const [page] = pages(1) as [number];
+    const ledger = ledgerFor(auto, "ocr");
+    modelRead(ledger, page);
+    await recordMaterializedPageFee(sql, auto, "d1", [page], { ledger });
+    expect((await charges(auto)).map((row) => [row.metric, row.option_class])).toEqual([["ingest-page-rich", "ocr"]]);
+    await db.query(`update document_page_states set state = 'indexed' where document_id = 'd1' and page_number = $1`, [page]);
+    const smartest = await run("rich");
+    await decide(smartest, [page], { requested: [], modelReads: new Map([[page, 1]]) });
+    expect(total(await charges(smartest))).toBeCloseTo(price.rich - price.ocr, 9);
+  });
+
+  it("a per-read run that reads a page an option run decided at Rich adds nothing (no second Rich)", async () => {
+    const smartest = await run("rich");
+    const [page] = pages(1) as [number];
+    await recordMaterializedPageFee(sql, smartest, "d1", [page]); // a text-layer page: Fast metric at the Rich price
+    await db.query(`update document_page_states set state = 'indexed' where document_id = 'd1' and page_number = $1`, [page]);
+    const perRead = await run("0");
+    await decide(perRead, [page], { requested: [], modelReads: new Map([[page, 3]]) });
+    expect(await charges(perRead)).toEqual([]);
+  });
+
+  it("a page the document's ingest run already charged (an embedded page image, a read) is not charged again when a query materializes it", async () => {
+    const [embedded, readAtIngest, plain] = pages(3) as [number, number, number];
+    await db.query(`insert into usage_events (id, user_id, run_id, org_id, project_id, provider, model, metric, amount, unit, cost_cents, metadata)
+      values ($1, 'u1', 'up', 'o1', 'w', 'docslurp', 'price-card', 'ingest-page-rich', 1, 'page', $3, $4),
+             ($2, 'u1', 'up', 'o1', 'w', 'docslurp', 'price-card', 'ingest-page-ocr', 1, 'page', $5, $6)`,
+      [`rich:up:d1:${embedded}`, `ocr:up:d1:${readAtIngest}`, price.rich, JSON.stringify({ billable: true, unitCharge: true, documentId: "d1", pageNumber: embedded, readBy: "page-image-embedding" }),
+        price.ocr, JSON.stringify({ billable: true, unitCharge: true, documentId: "d1", pageNumber: readAtIngest, readBy: "page-ocr" })]);
+    const query = await run("rich");
+    // The query run also read the embedded page with a model: still no second charge.
+    const ledger = ledgerFor(query, "rich");
+    modelRead(ledger, embedded);
+    await recordMaterializedPageFee(sql, query, "d1", [embedded, readAtIngest, plain], { ledger });
+    const rows = await charges(query);
+    expect(rows.map((row) => row.id)).toEqual([`${query}:d1:${plain}`]);
+    expect(total(rows)).toBeCloseTo(price.rich, 9);
+    // Across ingest and query each page paid once.
+    const { rows: all } = await db.query<{ page: string; n: number }>(`select coalesce(metadata->>'pageNumber', metadata->>'page') as page, count(*)::int as n
+      from usage_events where metric = any($1::text[]) and cost_cents > 0 and metadata->>'documentId' = 'd1'
+        and coalesce(metadata->>'pageNumber', metadata->>'page') = any($2::text[]) group by 1`, [[...PAGE_CHARGE_METRICS], [embedded, readAtIngest, plain].map(String)]);
+    expect(all.map((row) => row.n)).toEqual([1, 1, 1]);
+    const stamps = await db.query<{ fee_billed_run: string }>(`select fee_billed_run from document_page_states where document_id = 'd1' and page_number = any($1::int[])`, [[embedded, readAtIngest, plain]]);
+    expect(stamps.rows.every((row) => row.fee_billed_run === query)).toBe(true);
   });
 
   it("a run without the pin (per-read pricing) bills materialized pages as before: Fast unread, Rich by output", async () => {
@@ -188,8 +239,10 @@ describe("pinning a materializing run", () => {
     const notReady = await run(null);
     expect(await pinMaterializingRunOptionPageClass(sql, stateFor(notReady, AUTO), async () => false, PAGE_CHARGE_METRICS, {})).toBeNull();
     expect(await stored(notReady)).toBe("0");
+    // A failed fleet check decides nothing: it throws (the activity retries) and writes no pin.
     const failing = await run(null);
-    expect(await pinMaterializingRunOptionPageClass(sql, stateFor(failing, AUTO), async () => { throw new Error("registry"); }, PAGE_CHARGE_METRICS, {})).toBeNull();
+    await expect(pinMaterializingRunOptionPageClass(sql, stateFor(failing, AUTO), async () => { throw new Error("registry"); }, PAGE_CHARGE_METRICS, {})).rejects.toThrow("registry");
+    expect(await stored(failing)).toBeNull();
     const off = await run(null);
     expect(await pinMaterializingRunOptionPageClass(sql, stateFor(off, AUTO), yes, PAGE_CHARGE_METRICS, { DOCSLURP_OPTION_PAGE_PRICING: "off" })).toBeNull();
     expect(await stored(off)).toBe("0");
@@ -198,5 +251,14 @@ describe("pinning a materializing run", () => {
     await recordMaterializedPageFee(sql, billed, "d1", pages(1));
     expect(await pinMaterializingRunOptionPageClass(sql, stateFor(billed, AUTO), yes, PAGE_CHARGE_METRICS, {})).toBeNull();
     expect(await stored(billed)).toBe("0");
+  });
+
+  it("restores a removed pin from the class the run's charges carry, whatever the fleet or the switch says now", async () => {
+    const id = await run("rich");
+    await recordMaterializedPageFee(sql, id, "d1", pages(1));
+    // An older worker's whole-artifacts write removed the slot.
+    await db.query(`update project_runs set artifacts = artifacts - $2 where id = $1`, [id, OPTION_PAGE_CLASS_SLOT]);
+    expect(await pinMaterializingRunOptionPageClass(sql, stateFor(id, AUTO), async () => false, PAGE_CHARGE_METRICS, { DOCSLURP_OPTION_PAGE_PRICING: "off" })).toBe("rich");
+    expect(await stored(id)).toBe("rich");
   });
 });

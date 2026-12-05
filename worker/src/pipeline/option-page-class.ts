@@ -61,11 +61,16 @@ export function storedOptionPageClass(value: string | undefined | null): PageMod
 }
 
 type PinSql = <T extends object[]>(strings: TemplateStringsArray, ...values: never[]) => Promise<T>;
+type PinClient = PinSql & { begin<T>(fn: (tx: PinSql) => Promise<T>): Promise<T> };
 
 /**
- * Pin for a run that materializes pages on demand (a query or backfill run: it never passes the run-start pin). The
- * first writer wins in one statement, so concurrent ranges of a run price alike; a run that already has a page charge
- * (started under per-read pricing) is pinned per-read. Returns the run's class as stored.
+ * Pin for a run that materializes pages on demand (a query or backfill run: it never passes the run-start pin). One
+ * transaction under the run's row lock, so the first writer wins and concurrent ranges of a run price alike:
+ * - a run whose page charges carry an option class keeps that class (a pin an older worker's artifact write removed);
+ * - a run with other page charges (started under per-read pricing) is pinned per-read;
+ * - otherwise the run's option class when the operator has it on and every live worker advertises the capability.
+ * A fleet check that fails throws (the activity retries): a transient error never pins a run to per-read pricing.
+ * Returns the run's class as stored.
  */
 export async function pinMaterializingRunOptionPageClass(
   sql: unknown,
@@ -74,23 +79,30 @@ export async function pinMaterializingRunOptionPageClass(
   pageChargeMetrics: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<PageMode | null> {
-  const client = sql as PinSql;
   const known = state.artifactLedger.read(OPTION_PAGE_CLASS_SLOT);
   if (known !== undefined && known !== null) return parseOptionPageClass(known);
   let wanted: PageMode | null = null;
-  if (optionPagePricingConfigured(env) && await fleetSupports().then((value) => value, () => false)) wanted = optionPageClass(state.run.pipeline);
-  const [row] = await client<{ pin: string | null }[]>`
-    update project_runs r
-    set artifacts = r.artifacts || jsonb_build_object(${OPTION_PAGE_CLASS_SLOT as never}::text,
-      case when exists (select 1 from usage_events e where e.run_id = r.id and e.metric = any(${[...pageChargeMetrics] as never}::text[]))
-        then '0' else ${(wanted ?? "0") as never}::text end)
-    where r.id = ${state.run.id as never} and not (r.artifacts ? ${OPTION_PAGE_CLASS_SLOT as never}::text)
-    returning r.artifacts ->> ${OPTION_PAGE_CLASS_SLOT as never}::text as pin`;
-  const [stored] = row ? [row] : await client<{ pin: string | null }[]>`
-    select r.artifacts ->> ${OPTION_PAGE_CLASS_SLOT as never}::text as pin from project_runs r where r.id = ${state.run.id as never}`;
-  const pin = stored?.pin ?? "0";
+  let reason = "on";
+  if (!optionPagePricingConfigured(env)) reason = "operator-off";
+  else if (await fleetSupports()) wanted = optionPageClass(state.run.pipeline);
+  else reason = "fleet-not-ready";
+  const { pin, wrote } = await (sql as PinClient).begin(async (tx) => {
+    const [row] = await tx<{ pin: string | null }[]>`
+      select r.artifacts ->> ${OPTION_PAGE_CLASS_SLOT as never}::text as pin from project_runs r where r.id = ${state.run.id as never} for update`;
+    if (!row) throw new Error(`run not found: ${state.run.id}`);
+    if (row.pin !== null) return { pin: row.pin, wrote: false };
+    // Read after the lock, in its own statement, so charges committed while this waited are seen.
+    const [charged] = await tx<{ any_charge: boolean; option_class: string | null }[]>`
+      select count(*) > 0 as any_charge, max(e.metadata ->> 'optionClass') as option_class
+      from usage_events e where e.run_id = ${state.run.id as never} and e.metric = any(${[...pageChargeMetrics] as never}::text[])`;
+    const value = charged?.any_charge ? (storedOptionPageClass(charged.option_class) ?? "0") : (wanted ?? "0");
+    await tx`update project_runs set artifacts = artifacts || jsonb_build_object(${OPTION_PAGE_CLASS_SLOT as never}::text, ${value as never}::text)
+      where id = ${state.run.id as never}`;
+    return { pin: value, wrote: true };
+  });
   state.artifactLedger.record(OPTION_PAGE_CLASS_SLOT, pin);
-  if (row) console.log(`[option-pricing] materializing run pinned class=${pin}`);
+  if (wrote && pin !== "0") console.log(`[option-pricing] materializing run pinned class=${pin}`);
+  else if (wrote) console.warn(`[option-pricing] materializing run pinned to per-read pricing reason=${reason === "on" ? "started-earlier" : reason}`);
   return parseOptionPageClass(pin);
 }
 

@@ -163,7 +163,10 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const state = WorkflowState.create(run, [document]);
   // Flat per-option pricing: a query or backfill run is pinned here, on its first range (a full-index run was pinned at
   // its start). First writer wins, so every range of the run prices alike (pipeline/option-page-class.ts).
-  await pinMaterializingRunOptionPageClass(sql, state, async () => (await store.fleetAdvertises("billing.option-page-class")) === true, PAGE_CHARGE_METRICS);
+  // A full-index run pays page charges through the run path and was pinned (or not) by the release that started it.
+  if (run.kind !== "full-index") {
+    await pinMaterializingRunOptionPageClass(sql, state, async () => (await store.fleetAdvertisesOrThrow("billing.option-page-class")) === true, PAGE_CHARGE_METRICS);
+  }
   // Full-index runs label their pages 'full-index'; query/backfill keep the requested reason.
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 

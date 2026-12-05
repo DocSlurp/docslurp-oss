@@ -535,7 +535,7 @@ describe("runMaterializeRange activity", () => {
       await reset();
       await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
         values (100, 'mo', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1)`);
-      const fleet = vi.spyOn(store, "fleetAdvertises").mockResolvedValue(true);
+      const fleet = vi.spyOn(store, "fleetAdvertisesOrThrow").mockResolvedValue(true);
       try {
         await runMaterializeRange(ocrDeps(), input("mo", [3, 4]));
         // A second range of the same run, with the fleet check now failing, keeps the run's pin.
@@ -557,6 +557,38 @@ describe("runMaterializeRange activity", () => {
       const [run] = (await db.query<{ spent: number }>(`select spent_cents::float8 as spent from project_runs where id = 'mo'`)).rows;
       expect(run!.spent).toBeCloseTo(pageCredits("rich", 3), 9);
       await db.exec(`delete from usage_events where run_id = 'mo'; delete from project_runs where id = 'mo'`);
+    });
+
+    it("text-layer pages count against the query's credit budget at the option price; a page that does not fit stays unbilled", async () => {
+      await reset();
+      await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, artifacts)
+        values (100, 'mb', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1, '{"run:page-billing-option-class":"rich"}')`);
+      const result = await runMaterializeRange(ocrDeps(), { ...input("mb", [4, 5]), maxCredits: pageCredits("rich", 1) * 1.5 });
+      expect(result.indexed).toEqual([4]);
+      expect(result.failed).toEqual([{ page: 5, reason: "credit-limit" }]);
+      const [spent] = (await db.query<{ spent: number }>(`select coalesce(sum(cost_cents), 0)::float8 as spent from usage_events
+        where run_id = 'mb' and metric in ('ingest-page-fast', 'ingest-page-ocr', 'ingest-page-rich')`)).rows;
+      expect(spent!.spent).toBeCloseTo(pageCredits("rich", 1), 9);
+      await db.exec(`delete from usage_events where run_id = 'mb'; delete from project_runs where id = 'mb'`);
+    });
+
+    it("a run pinned below the Smartest class makes no model read, though the project now allows one", async () => {
+      await reset();
+      // Pinned Auto on an earlier range; the project has since been raised to Smartest (see beforeAll).
+      await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, artifacts)
+        values (100, 'mp', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1, '{"run:page-billing-option-class":"ocr"}')`);
+      let modelReads = 0;
+      const base = deps() as { materializer: Record<string, unknown> };
+      const counting = { ...base, materializer: { ...base.materializer, ops: { ...ocrOps, async ocrPage(d: never, page: number, ctx: never) { modelReads += 1; return await ocrOps.ocrPage!(d, page, ctx); } } } } as never;
+      await runMaterializeRange(counting, input("mp", [3, 4]));
+      expect(modelReads).toBe(0);
+      const rows = (await db.query<{ page: number; metric: string; cost: number }>(`
+        select coalesce(metadata->>'page', metadata->>'pageNumber')::int as page, metric, cost_cents::float8 as cost
+        from usage_events where run_id = 'mp' and metric in ('ingest-page-fast', 'ingest-page-ocr', 'ingest-page-rich') order by 1`)).rows;
+      // Page 4 has a text layer and bills the Auto price; page 3 (no text layer) is not read by a model and bills nothing.
+      expect(rows.map((row) => [row.page, row.metric])).toEqual([[4, "ingest-page-fast"]]);
+      expect(rows[0]!.cost).toBeCloseTo(pageCredits("ocr", 1), 9);
+      await db.exec(`delete from usage_events where run_id = 'mp'; delete from project_runs where id = 'mp'`);
     });
 
     it("stamps an OCR-read page with its Rich charge, so a later query charges it nothing", async () => {
