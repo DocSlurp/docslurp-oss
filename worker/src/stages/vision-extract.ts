@@ -1,7 +1,7 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
-import { isTablePage, recordTablePageReadOutcome, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
+import { isTablePage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -386,6 +386,12 @@ function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string
   return {};
 }
 
+/** How many of `pages` are in `selected`. */
+function countSelected(pages: readonly number[], selected: readonly number[]): number {
+  const kept = new Set(selected);
+  return pages.filter((page) => kept.has(page)).length;
+}
+
 /** Per worker process: the pages a document's ladder plan allows, by run, document and limits (page tasks, ladderAllowsPageTask). */
 const LADDER_TASK_PLANS = new Map<string, Promise<Set<number>>>();
 
@@ -425,7 +431,9 @@ export class VisionExtractStage implements Stage {
           for (const page of group.pages) groupsByPage.set(page, [...(groupsByPage.get(page) ?? []), group]);
         }
         // The budget each routed page's read is admitted under: the plan's stamped assignments and page triage, stricter wins.
-        const budgets = await this.documentReadBudgets(state, document, routed.plan);
+        // Page triage also says which pages are table pages, read by the table page reader as on the triage path.
+        const { budgets, complete, tablePages } = await this.loadDocumentReadBudgets(state, document, routed.plan);
+        if (!complete) throw new Error("Could not read the persisted vision budgets");
         const fanOut = [...groupsByPage.entries()]
           .filter(([page, groups]) => groups.length === 1 && !routed.execution.fallbackPages.includes(page))
           .sort(([a], [b]) => a - b);
@@ -442,6 +450,7 @@ export class VisionExtractStage implements Stage {
             vision: visionConfigForModel(vision, group!.modelUri),
             payloadVersion: VISION_PAGE_TASK_PAYLOAD_VERSION,
             ...(budgets.get(pageNumber) ? { readPurpose: budgets.get(pageNumber)! } : {}),
+            ...(tablePages.has(pageNumber) ? { tablePage: true } : {}),
           });
         }
         continue;
@@ -532,23 +541,18 @@ export class VisionExtractStage implements Stage {
   }
 
   /**
-   * Each page's read budget for this document: page triage (the persisted classification, readBudgetOf) and, when the run
-   * executes a route plan, the plan's stamped assignments; the stricter wins.
+   * Each page's read budget for this document (page triage, the persisted classification, readBudgetOf, and, when the run
+   * executes a route plan, the plan's stamped assignments; the stricter wins), the table pages triage marks, and whether
+   * the triage it read was complete (no classification, or one that parsed).
    */
-  private async documentReadBudgets(state: WorkflowState, document: import("../models.js").Document, plan: RoutePlan | null): Promise<Map<number, "encoding-read" | "table-rescue">> {
-    const { budgets, complete } = await this.loadDocumentReadBudgets(state, document, plan);
-    if (!complete) throw new Error("Could not read the persisted vision budgets");
-    return budgets;
-  }
-
-  /** documentReadBudgets, and whether the triage it read was complete (no classification, or one that parsed). */
   private async loadDocumentReadBudgets(state: WorkflowState, document: import("../models.js").Document, plan: RoutePlan | null):
-    Promise<{ budgets: Map<number, "encoding-read" | "table-rescue">; complete: boolean }> {
+    Promise<{ budgets: Map<number, "encoding-read" | "table-rescue">; complete: boolean; tablePages: ReadonlySet<number> }> {
     try {
       const adaptive = await this.loadAdaptiveRouting(state, document.id, { strict: true });
-      return { budgets: mergedReadBudgets(adaptive ? legacyPageHints(adaptive.pages) : null, plan?.assignments ?? []), complete: true };
+      const triage = adaptive ? legacyPageHints(adaptive.pages) : null;
+      return { budgets: mergedReadBudgets(triage, plan?.assignments ?? []), complete: true, tablePages: triage?.tablePages ?? new Set() };
     } catch {
-      return { budgets: new Map(), complete: false };
+      return { budgets: new Map(), complete: false, tablePages: new Set() };
     }
   }
 
@@ -1230,6 +1234,18 @@ export class VisionExtractStage implements Stage {
     const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>();
     const transcription = isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema });
     const pdf = document.mimeType === "application/pdf";
+    // Smartest reads every table page whole (lib/table-page-reader.ts smartestTablePageReads), born-digital ones included:
+    // the table page reader reads them, and a failed read keeps the page's text layer. Selected before table regions, so a
+    // page read whole is never also read as a region.
+    let tablePageReads: number[] = [];
+    if (routingV2 && routing !== null && pdf && transcription && smartestTableVisionAllowed(state.run.pipeline)) {
+      tablePageReads = smartestTablePageReads(routing.pages, { exclude: new Set(selectedPages), pageCount });
+      if (tablePageReads.length) {
+        selectedPages = [...selectedPages, ...tablePageReads];
+        if (!needed) reason = TABLE_PAGE_READ_REASON;
+        needed = true;
+      }
+    }
     const mixedRegions = routingV2 && mixedRasterRegionsEnabled() && routing !== null && pdf &&
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
@@ -1318,6 +1334,7 @@ export class VisionExtractStage implements Stage {
         routingPolicy: routing?.visionPolicy ?? null,
         documentComplexity: routing?.documentComplexity ?? null,
         routingVersion: routingVersion(routingV2),
+        ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
       },
     });
 
@@ -1546,6 +1563,8 @@ export class VisionExtractStage implements Stage {
     const hints: LegacyPageHints = {
       inkCheckPages: new Set(),
       fallbackTextPages: triage ? triage.fallbackTextPages : new Set(),
+      // Table pages take the table page reader on their whole-page reads, as fanned-out page tasks do (planPageTasks).
+      ...(triage?.tablePages ? { tablePages: triage.tablePages } : {}),
       // Budgeted pages keep their durable budget on every routed read: groups, fallbacks and executor regions.
       ...budgetHints(mergedReadBudgets(triage, routed.plan.assignments)),
     };

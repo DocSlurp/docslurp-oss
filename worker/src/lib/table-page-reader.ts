@@ -15,7 +15,7 @@
  *
  * Routing evidence only: the choice never changes what a page bills (one page read, as before).
  */
-import { activeCapabilityPools, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
+import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
 import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
@@ -69,6 +69,72 @@ export function isTablePage(page: {
   const authorized = page.ocrDecision?.signals ?? [];
   if (authorized.includes(TABLE_UNRELIABLE_SIGNAL) || authorized.includes(ENCODING_TABLE_READ_SIGNAL)) return true;
   return page.mixedRasterRegion?.kind === "table";
+}
+
+/**
+ * DOCSLURP_SMARTEST_TABLE_VISION: whether Smartest reads every table page whole with a vision model (`on`, the default),
+ * born-digital pages included, or only the pages whose own evidence authorized a read (`off`). A table page read this
+ * way is a vision read like any other: the table page reader reads it when it is on, the page keeps its text layer when
+ * the read fails, and it bills as a vision read. Unknown values read as the default, logged once.
+ */
+export const SMARTEST_TABLE_VISION_ENV = "DOCSLURP_SMARTEST_TABLE_VISION";
+/** DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES: the most table pages one document adds as whole-page reads (0 adds none). */
+export const SMARTEST_TABLE_VISION_MAX_PAGES_ENV = "DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES";
+/** Default per-document cap: room for a long financial report's table pages, bounded for a 20,000-page upload. */
+export const DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES = 1_000;
+/** Hard ceiling on the per-document setting. */
+const SMARTEST_TABLE_VISION_MAX_PAGES_CEILING = 20_000;
+/** The page read reason a table page added this way carries in routing stats (`pagesReadByReason`) and counters. */
+export const TABLE_PAGE_READ_REASON = "table-page";
+
+export function readSmartestTableVision(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[SMARTEST_TABLE_VISION_ENV]?.trim().toLowerCase();
+  if (!value) return true;
+  if (value === "off" || value === "0" || value === "false") return false;
+  if (value === "on" || value === "1" || value === "true") return true;
+  if (!warned.has(`smartest:${value}`)) {
+    warned.add(`smartest:${value}`);
+    console.warn(`[table-page-reader] unknown ${SMARTEST_TABLE_VISION_ENV}=${value.slice(0, 32)}; using on`);
+  }
+  return true;
+}
+
+export function smartestTableVisionMaxPages(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[SMARTEST_TABLE_VISION_MAX_PAGES_ENV]?.trim();
+  if (!raw) return DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? Math.min(value, SMARTEST_TABLE_VISION_MAX_PAGES_CEILING) : DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES;
+}
+
+/**
+ * Whether this run reads table pages whole: Smartest (`auto` up to the intelligent rung) with no share caps, the setting
+ * on and a cap above 0. Fastest, Fast and an Auto ladder with share caps (whose plan decides every page's rung) never do.
+ */
+export function smartestTableVisionAllowed(
+  pipeline: Parameters<typeof effectiveLadder>[0],
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!readSmartestTableVision(env) || smartestTableVisionMaxPages(env) === 0) return false;
+  return ladderSkipsOcr(pipeline) && !effectiveLadder(pipeline).active;
+}
+
+/**
+ * The table pages (isTablePage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
+ * `exclude` (already selected), within the document's page count, in page order, at most the per-document cap. Pure.
+ */
+export function smartestTablePageReads(
+  pages: ReadonlyArray<Parameters<typeof isTablePage>[0] & { pageNumber: number; ocrDecision?: { authorized?: boolean; signals: readonly string[] } | null }>,
+  options: { exclude?: ReadonlySet<number>; pageCount?: number; env?: NodeJS.ProcessEnv } = {},
+): number[] {
+  const cap = smartestTableVisionMaxPages(options.env);
+  const selected = new Set<number>();
+  for (const page of [...pages].sort((a, b) => a.pageNumber - b.pageNumber)) {
+    if (selected.size >= cap) break;
+    if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
+    if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
+    if (isTablePage(page)) selected.add(page.pageNumber);
+  }
+  return [...selected];
 }
 
 /**

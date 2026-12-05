@@ -269,9 +269,9 @@ page keeps the run's own read: the same model, prompt and effort. The reader is
 the vision pool's automatic Luna member: its US hosts on OpenRouter, or OpenAI's
 regional API when the worker attests OpenAI data residency. It applies to plain
 page transcription on a built-in hosted pool route (no output schema, no chosen
-prompt, no named project fallback); region reads, page-router plans and the vision
-page reader's own pages are unchanged, and table pages are not sent to the vision
-page reader while this is on. The read passes the margin gate and the run's
+prompt, no named project fallback), including whole-page reads a page-router plan
+assigns; region reads and the vision page reader's own pages are unchanged, and
+table pages are not sent to the vision page reader while this is on. The read passes the margin gate and the run's
 attempt guard like any page read and bills as one page. When it fails or is
 refused, the page is read again on the run's own route with its own ladder, and
 that read keeps its full per-page attempt bound. After five failed table reads in
@@ -283,6 +283,20 @@ Usage rows and failure metrics carry `tablePageReader` (`luna-low`, or
 with the grid prompt reads hard tables better (+3 to +5 on three table scorers)
 at about half Luna's pages per $1 and twice its p50 latency, which is why only
 table pages take it.
+
+In Smartest, every table page is read whole this way, born-digital pages
+included, not only the pages whose own evidence authorized a read (scans, raster
+pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
+`on`) returns Smartest to reading only those pages. This decides which reader
+reads a page, not what the page bills. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
+(default 1000, at most 20000, `0` adds none) caps the table pages one document
+adds, in page order. A page is a table page when routing marks it `table-heavy`
+from table evidence (not from unknown grids alone), a table read authorized it,
+or page facts found a table region on it; such a page is read whole once and
+never also as a table region. Fastest, Fast and Auto with a share cap never add
+these reads. Routing stats count them as `table-page` in `pagesReadByReason`
+and in `docslurp.pages.routed`; vision-extract's density metric records
+`tablePageReads`. A failed read keeps the page's text layer.
 
 #### Table escalation
 
