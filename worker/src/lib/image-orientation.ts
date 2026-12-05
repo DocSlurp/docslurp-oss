@@ -3,6 +3,9 @@ import { rm } from 'node:fs/promises';
 import { defaultVisionRequestWeightCents, type VisionRequestGate } from './vision-attempt-guard.js';
 import { imageOrientationProvider, type ImageOrientationProvider, type OrientationResult } from '../extractors/plugins.js';
 import { SandboxRunError } from '../sandbox/types.js';
+import { findCommandTeardownError, findWorkerQuarantinedError } from '../sandbox/teardown-breaker.js';
+import { findHungWorkError } from './hung-work.js';
+import { isWorkerShuttingDown } from './worker-lifecycle.js';
 import type { UsageEvent } from '../models.js';
 import { orientationResultSchema } from '@docslurp/shared';
 
@@ -44,7 +47,8 @@ export async function normalizeImageOrientation(input: string, recordUsage: (eve
  * Orientation is optional preparation for a vision read: when the provider fails (a VM exit, a refused or malformed result),
  * the caller reads the image as uploaded instead of failing the page. Nothing is decoded on the host either way: the bytes go
  * to the model unchanged, exactly as with orientation off. The provider's spend is still recorded. A cancelled read
- * (`signal` aborted) still throws, so cancellation is never mistaken for a failed preparation.
+ * (`signal` aborted) still throws, and so does this worker going away (shutting down, quarantined, a command teardown or
+ * hung work): those retry the page on another worker instead of reading it unrotated.
  */
 export async function normalizeImageOrientationOrKeep(
   input: string,
@@ -54,7 +58,7 @@ export async function normalizeImageOrientationOrKeep(
   try {
     return { normalized: await normalizeImageOrientation(input, recordUsage, signal), error: null };
   } catch (error) {
-    if (signal?.aborted) throw error;
+    if (signal?.aborted || isWorkerShuttingDown() || findCommandTeardownError(error) || findWorkerQuarantinedError(error) || findHungWorkError(error)) throw error;
     return { normalized: null, error: error instanceof Error ? error : new Error(String(error)) };
   }
 }

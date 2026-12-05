@@ -22,7 +22,8 @@ export function isDocumentArtifactKey(key: string): boolean {
 
 /**
  * The artifacts to send in one activity input or result: all of them while they fit in `maxBytes`, else only the
- * run-scoped keys. Size is measured by the JSON a payload would carry (UTF-16 length, an upper bound for ASCII keys).
+ * run-scoped keys. Size is estimated from key and value lengths (UTF-16 code units, not JSON bytes): escaping or
+ * multi-byte text can make the real payload a few times larger, which the bound's 8x margin under 2 MB absorbs.
  */
 export function boundWorkflowArtifacts(
   artifacts: Record<string, string> | undefined,

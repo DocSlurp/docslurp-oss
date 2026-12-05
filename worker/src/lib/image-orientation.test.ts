@@ -93,3 +93,8 @@ it('a cancelled orientation still throws: cancellation is not a failed preparati
  orient.mockRejectedValue(new Error('aborted'));
  await expect(normalizeImageOrientationOrKeep('/unused/source',vi.fn(),controller.signal)).rejects.toThrow('aborted');
 });
+it('hung work in the orientation VM still throws, so the page retries on another worker instead of reading unrotated',async()=>{
+ const {HungWorkError}=await import('./hung-work.js');
+ orient.mockRejectedValue(new HungWorkError('command-timeout','orientation command timed out'));
+ await expect(normalizeImageOrientationOrKeep('/unused/source',vi.fn())).rejects.toThrow(/orientation command timed out/);
+});
