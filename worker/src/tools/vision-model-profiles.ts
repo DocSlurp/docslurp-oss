@@ -202,8 +202,9 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // to +4.0 (table-encoding@v2 +5.2 to +8.0), with every 95% layout-bootstrap interval above zero; page-OCR dev composite
   // +0.005 to +0.017 with tables, headings and math up and no component down beyond noise. Effort low with
   // page-markdown-latex gained neither (intervals span zero), and page-table-grid at effort none lost headings and forms
-  // (2026-12-04). Reasoning spends 150-550 tokens a page; the longest output was under 2.8k tokens of the 8k cap. Cost:
-  // about 25-35% fewer pages per $1 and roughly double p50 latency.
+  // (2026-12-04). Reasoning spends 150-550 tokens a page (Azure about twice Bedrock's); the longest output was under 2.8k
+  // tokens of the 8k cap, so no page was truncated. Cost: 35-50% fewer pages per $1 (dev split, billed: 1,720 against
+  // 3,330) and about double the p50 latency (9.7 s against 5.0 s at 8 concurrent requests, unpinned).
   "openai/gpt-6-luna": {
     defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,

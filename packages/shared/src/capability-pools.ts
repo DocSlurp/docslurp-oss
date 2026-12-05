@@ -221,6 +221,9 @@ function llmMember(spec: {
 const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
 const QWEN_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261114-gpu-tier";
 const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
+// GPT-6 Luna at effort low with page-table-grid (2026-12-05): OpenRouter US hosts, and OpenAI's US residency API.
+const LUNA_LOW_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261205-luna-low";
+const OPENAI_DIRECT_LOW_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261205-luna-low-tput";
 
 /** Engine labels of the OCR second-read routes, by OCR route option id (OCR_ESCALATION_ROUTES). */
 const SECOND_READ_MEASUREMENTS: Readonly<Record<string, { engine: string; quality: PoolMeasurement | null; pagesPerDollar: PoolMeasurement | null }>> = {
@@ -255,11 +258,13 @@ const GLM_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GLM_53
 const LUNA_FALLBACK_CEILING: OcrEscalationPriceCeiling = visionBandCeiling(GPT_6_LUNA_HOST_SET, "wide");
 
 const VISION_MEMBERS: readonly LlmPoolMember[] = Object.freeze([
-  // Production vision prompt (page-markdown-latex) on both US hosts, two repeats each (2026-12-04): composite 0.930 on
-  // average (Bedrock us-east-1 0.935 and 0.922, Azure us 0.929 and 0.932; 67/67 pages); 1,647 pages per $1 cold-cache.
+  // Quality: page-markdown-latex at effort none on both US hosts, two repeats each (2026-12-04): composite 0.930 on
+  // average (Bedrock us-east-1 0.935 and 0.922, Azure us 0.929 and 0.932; 67/67 pages). The current read (page-table-grid
+  // at effort low, 2026-12-05) scored +0.005 to +0.017 above that configuration in the same run, so 0.93 is a floor.
+  // Pages per $1: the current read, cold prompt cache, mean of Bedrock (1,293) and Azure (1,677).
   // Both hosts are missing from OpenRouter's listings but serve from their own regional endpoints (vision-host-sets.ts).
   llmMember({ capability: "vision", stage: "read", engine: "gpt-6-luna", model: "llm://openrouter/openai/gpt-6-luna", hosts: LUNA_FALLBACK_CEILING.hosts,
-    automaticFailover: true, quality: { value: 0.93, evalRef: US_HOSTS_RUN }, pagesPerDollar: { value: 1647, evalRef: US_HOSTS_RUN }, admission: "margin-gate",
+    automaticFailover: true, quality: { value: 0.93, evalRef: US_HOSTS_RUN }, pagesPerDollar: { value: 1485, evalRef: LUNA_LOW_RUN }, admission: "margin-gate",
     priceCeiling: LUNA_FALLBACK_CEILING }),
   // This member describes the GLM fallback route: the default read's hosts under the model's list price instead of its
   // best band. The stable telemetry identifier groups both routes by model, and per-attempt usage carries the serving route.
@@ -282,9 +287,9 @@ export function isDirectOpenAiLunaModel(modelUri: string | null | undefined): bo
  * base URL at startup; it names no OpenRouter hosts and sends no `max_price` (OpenAI bills its list price, plus 10% on
  * regional endpoints, priced through the catalog).
  */
-// Production vision prompt (page-markdown-latex) on OpenAI's US data-residency endpoint, two repeats (2026-12-04):
-// composite 0.931 and 0.932, 67/67 pages each, no content-filter refusals; 1,514 pages per $1 at the residency price
-// with a cold prompt cache (3,210 with a warm one).
+// Quality: page-markdown-latex at effort none on OpenAI's US data-residency endpoint, two repeats (2026-12-04): composite
+// 0.931 and 0.932, 67/67 pages each, no content-filter refusals. Pages per $1: the current read (page-table-grid at
+// effort low, 2026-12-05, 67/67 pages) at the residency price (list +10%) with a cold prompt cache.
 const OPENAI_DIRECT_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-openai-direct";
 
 function directOpenAiLunaMember(residency: OpenAiResidency): LlmPoolMember {
@@ -292,7 +297,7 @@ function directOpenAiLunaMember(residency: OpenAiResidency): LlmPoolMember {
   return Object.freeze({
     id: poolMemberId("vision", "llm", "gpt-6-luna+openai", residency.region), capability: "vision" as const, kind: "llm" as const, stage: "read" as const,
     engine: "gpt-6-luna+openai", region: residency.region, regions: Object.freeze(regions), automaticFailover: true,
-    quality: { value: 0.931, evalRef: OPENAI_DIRECT_RUN }, pagesPerDollar: { value: 1514, evalRef: OPENAI_DIRECT_RUN },
+    quality: { value: 0.931, evalRef: OPENAI_DIRECT_RUN }, pagesPerDollar: { value: 1325, evalRef: OPENAI_DIRECT_LOW_RUN },
     admission: "margin-gate" as const, builtin: true, model: OPENAI_DIRECT_LUNA_MODEL,
     hosts: Object.freeze([]), priceCeiling: null,
   });
