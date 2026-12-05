@@ -1,0 +1,263 @@
+import { describe, expect, it } from "vitest";
+
+import { readCompleted } from "../pipeline/usage-ledger.js";
+
+import type { DopplerPageFacts } from "./doppler-page-facts.js";
+import type { PageLayoutFacts } from "./page-layout-facts.js";
+import {
+  discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
+  replaceFlattenedRows, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
+} from "./table-region.js";
+import { buildAdaptiveRoutingDecisionSurface, selectLegacyVisionPages } from "../stages/classify-route.js";
+
+/** A text page of facts: an unrotated letter page, 40 visible words, no images, no rules. */
+function facts(over: Partial<DopplerPageFacts> = {}): DopplerPageFacts {
+  return {
+    page: 1,
+    geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1 },
+    images: { imageCount: 0, imageCoverage: 0, largestImageCoverage: 0, fullPageImage: false, scan: "none", items: [], truncated: false },
+    vectors: { paths: 0, filled: 0, stroked: 0, coverage: 0, hRules: 0, vRules: 0, ruleGridScore: 0, shadings: 0, patterns: 0, clips: 0,
+      figureClusters: 0, clusters: [], clustersTruncated: false, grids: [], gridsTruncated: false, limitHit: false },
+    tableFlags: [],
+    tableLayout: { ruledGrids: 0, whitespaceTables: 0, shadedRowTables: 0, rasterTableLike: 0, outlinedTextGrids: 0, mathGrids: 0 },
+    parseWarnings: [], unusualFeatures: [],
+    ...over,
+  } as DopplerPageFacts;
+}
+
+const inset = {
+  index: 1, bbox: [150, 140, 460, 240] as [number, number, number, number], coverage: 0.06, px: [414, 130] as [number, number],
+  dpi: [100, 100] as [number, number], filter: "flate" as const, bpc: 8, colorSpace: "rgb" as const, imageMask: false, softMask: false,
+  mask: false, decode: false, inline: false, copy: "decode" as const, visibleWordsInside: 0, invisibleWordsInside: 0,
+};
+const grid = { bbox: [160, 140, 450, 230] as [number, number, number, number], rows: 6, columns: 1, coverage: 0.05, hRules: 7, vRules: 6, outerSides: 4, connected: true };
+const glyphs = { bbox: [170, 150, 240, 160] as [number, number, number, number], paths: 40, curves: 600, segments: 650 };
+
+describe("table regions from page facts", () => {
+  it("reads a raster table inset, grown by the margin", () => {
+    const region = discoverTableRegion(facts({
+      tableFlags: ["raster-table-like"],
+      images: { ...facts().images!, imageCount: 1, items: [inset] },
+    }));
+    expect(region).toEqual({ bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table", source: "raster" });
+  });
+
+  it("skips raster insets that are the page, an icon, or already hold text-layer words", () => {
+    for (const item of [{ ...inset, coverage: 0.9 }, { ...inset, coverage: 0.005 }, { ...inset, visibleWordsInside: 4 }]) {
+      expect(discoverTableRegion(facts({ tableFlags: ["raster-table-like"], images: { ...facts().images!, items: [item] } }))).toBeNull();
+    }
+  });
+
+  it("reads an outlined grid Doppler flags, and one it does not flag when glyph clusters fill a ruled frame", () => {
+    const vectors = { ...facts().vectors!, grids: [grid], clusters: [glyphs] };
+    expect(discoverTableRegion(facts({ tableFlags: ["outlined-text-grid"], vectors }))?.source).toBe("outlined");
+    expect(discoverTableRegion(facts({ vectors }))?.source).toBe("grid");
+  });
+
+  it("leaves tables the text layer holds, one-way rules and empty frames alone", () => {
+    const vectors = { ...facts().vectors!, grids: [grid], clusters: [glyphs] };
+    // The text layer holds a ruled table: the grid is that table.
+    expect(discoverTableRegion(facts({ tableFlags: ["rule-grid"], tableLayout: { ...facts().tableLayout, ruledGrids: 1 }, vectors }))).toBeNull();
+    // Horizontal rules only (a form's lines, booktabs): not a two-way grid.
+    expect(discoverTableRegion(facts({ vectors: { ...vectors, grids: [{ ...grid, vRules: 0 }] } }))).toBeNull();
+    // A ruled frame with nothing drawn in it.
+    expect(discoverTableRegion(facts({ vectors: { ...vectors, clusters: [] } }))).toBeNull();
+    // Unknown table layout: never guessed as "no text-layer table".
+    expect(discoverTableRegion(facts({ vectors, tableLayout: undefined }))).toBeNull();
+  });
+
+  it("refuses frames a crop cannot trust and scanned pages", () => {
+    const flagged = { tableFlags: ["raster-table-like" as const], images: { ...facts().images!, items: [inset] } };
+    expect(discoverTableRegion(facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 } }))).toBeNull();
+    expect(discoverTableRegion(facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1, cropBox: [10, 10, 600, 780] } }))).toBeNull();
+    expect(discoverTableRegion(facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1, rasterCropFrameUnknown: true } }))).toBeNull();
+    expect(discoverTableRegion(facts({ ...flagged, images: { ...flagged.images, scan: "single" } }))).toBeNull();
+    expect(discoverTableRegion(facts({ ...flagged, failed: true }))).toBeNull();
+    expect(discoverTableRegion(facts({ ...flagged, images: undefined }))).toBeNull();
+  });
+
+  it("clips a region at the page edge", () => {
+    const edge = { ...inset, bbox: [0, 0, 300, 100] as [number, number, number, number] };
+    expect(discoverTableRegion(facts({ tableFlags: ["raster-table-like"], images: { ...facts().images!, items: [edge] } }))?.bbox)
+      .toEqual({ x: 0, y: 0, width: 306, height: 106 });
+  });
+});
+
+describe("scanned pages", () => {
+  const flattened = [
+    "Quarterly volumes by plant",
+    "Plant Q1 Q2 Q3 Q4",
+    "North 1,200 1,340 1,410 1,520",
+    "Regional totals",
+    "South 980 1,020 1,100 1,190",
+    "West 760 820 870 905",
+    "Volumes rose at every plant.",
+  ].join("\n");
+
+  it("reads flattened rows of figures as a table, prose with a few numbers as none", () => {
+    expect(ocrTextHasTableRun(flattened)).toBe(true);
+    expect(ocrTextHasTableRun("In 2024 the plant shipped 1,200 units and 3 trucks.\nShipping resumed on 4 May.\nThe team thanks everyone.")).toBe(false);
+    expect(ocrTextHasTableRun("Dear customer,\n\nThank you for your order of 12 March.\nYour parcel left our depot today.\nIt should arrive within 3 days.\nKind regards,\nThe shipping team")).toBe(false);
+  });
+
+  it("makes the whole scanned page a table region only from OCR text that reads like a table", () => {
+    const scan = facts({ images: { ...facts().images!, scan: "single", items: [{ ...inset, bbox: [0, 0, 612, 792], coverage: 1 }] } });
+    expect(scanTableRegion(scan, flattened)).toEqual({ bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table", source: "scan" });
+    expect(scanTableRegion(scan, "A letter with no figures at all.")).toBeNull();
+    expect(scanTableRegion(facts(), flattened)).toBeNull();
+    expect(scanTableRegion(undefined, flattened)).toBeNull();
+  });
+
+  it("puts the table in place of the flattened rows and keeps the rest of the OCR text", () => {
+    const table = "<table><tr><th>Plant</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th></tr><tr><td>North</td><td>1,200</td><td>1,340</td><td>1,410</td><td>1,520</td></tr>" +
+      "<tr><td>South</td><td>980</td><td>1,020</td><td>1,100</td><td>1,190</td></tr><tr><td>West</td><td>760</td><td>820</td><td>870</td><td>905</td></tr></table>";
+    const out = replaceFlattenedRows(flattened, table);
+    expect(out).toContain("Quarterly volumes by plant");
+    expect(out).toContain("Volumes rose at every plant.");
+    expect(out).not.toContain("North 1,200");
+    expect(out.indexOf(table)).toBeLessThan(out.indexOf("Volumes rose"));
+    expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Quarterly"));
+    expect(replaceFlattenedRows("Only prose here.", table)).toBe(`Only prose here.\n\n${table}\n`);
+  });
+
+  it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {
+    const table = "<table><tr><th>Item</th><th>Qty</th><th>Total</th></tr><tr><td>Bolts</td><td>2</td><td>1,200</td></tr>" +
+      "<tr><td>Nuts</td><td>1</td><td>980</td></tr><tr><td>Total</td><td>3</td><td>2,180</td></tr></table>";
+    const page = "Invoice 2 Total\nShipped to the main office.\n\nItem Qty Total\nBolts 2 1,200\nNuts 1 980\nTotal 3 2,180\n\n" +
+      "Thank you for your order.\nPage 1 Total 2";
+    const out = replaceFlattenedRows(page, table);
+    expect(out).toContain("Invoice 2 Total");
+    expect(out).toContain("Page 1 Total 2");
+    expect(out).toContain("Thank you for your order.");
+    expect(out).not.toContain("Bolts 2 1,200");
+    expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Shipped"));
+  });
+});
+
+describe("placing a read", () => {
+  const table = "<table><tr><th>Region</th><th>Q1</th></tr><tr><td>North America</td><td>12,480</td></tr><tr><td>Europe</td><td>9,870</td></tr></table>";
+
+  it("keeps the HTML tables of a read; an empty response, prose or a pipe table is none", () => {
+    expect(regionReadTables(`\`\`\`html\n${table}\n\`\`\``)).toEqual([table]);
+    expect(regionReadTables("Empty response.")).toEqual([]);
+    expect(regionReadTables("This image is a diagram, not a table.")).toEqual([]);
+    expect(regionReadTables("| a | b |\n| --- | --- |\n| 1 | 2 |")).toEqual([]);
+    expect(regionReadTables("")).toEqual([]);
+    expect(regionReadTables("<tables>no</tables>")).toEqual([]);
+    // Each table on its own, the note between them dropped; a read keeps at most eight.
+    expect(regionReadTables(`${table}\nA note between.\n${table}`)).toEqual([table, table]);
+    expect(regionReadTables(table.repeat(12))).toHaveLength(8);
+  });
+
+  it("keeps two similar tables' values on a scanned page, and never removes a figure no table holds", () => {
+    const a = "<table><tr><th>Region</th><th>2023</th><th>2024</th></tr><tr><td>North</td><td>1</td><td>2</td></tr><tr><td>South</td><td>3</td><td>4</td></tr></table>";
+    const b = "<table><tr><th>Region</th><th>2023</th><th>2024</th></tr><tr><td>North</td><td>2</td><td>1</td></tr><tr><td>South</td><td>4</td><td>3</td></tr></table>";
+    const page = "Table 1\nRegion 2023 2024\nNorth 1 2\nSouth 3 4\nTable 2 shows\nRegion 2023 2024\nNorth 2 1\nSouth 4 3";
+    const both = replaceFlattenedRows(page, [a, b]);
+    expect(both).toContain(a);
+    expect(both).toContain(b);
+    const one = replaceFlattenedRows(page, [a]);
+    expect(one).toContain(a);
+    // A figure only the OCR text holds (a row the read left out) keeps the OCR text whole; the table follows it.
+    const missing = replaceFlattenedRows("Region 2023 2024\nNorth 1 2\nSouth 3 4 7", a);
+    expect(missing).toContain("South 3 4 7");
+    expect(missing).toContain("North 1 2");
+    expect(missing.trimEnd().endsWith(a)).toBe(true);
+  });
+
+  it("stays linear on hostile page text and read output", () => {
+    const started = performance.now();
+    const hostile = ["<table ".repeat(40_000), "a<".repeat(80_000), `<table>${"x".repeat(280_000)}`, "| a".repeat(80_000)];
+    for (const text of hostile) {
+      pageHoldsTable(text, table);
+      regionReadTables(text);
+      replaceFlattenedRows(text, table);
+      pageHoldsAnyTable(text);
+    }
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("compares a large read with many page tables in bounded time", () => {
+    const bigRead = `<table>${"<tr><td>cell value 12.5</td></tr>".repeat(2_500)}</table>`;
+    const pages = ["<table></table>".repeat(13_000), "| a | b |\n| - | - |\n\n".repeat(22_000)];
+    const started = performance.now();
+    for (const page of pages) expect(pageHoldsTable(page, bigRead)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1_500);
+  });
+
+  it("charges nothing for a read the page discards", () => {
+    expect(readCompleted({ outcome: "discarded" })).toBe(false);
+    expect(readCompleted({ outcome: "completed" })).toBe(true);
+  });
+
+  it("recognizes a table the page already holds, in HTML or as a pipe table", () => {
+    expect(pageHoldsTable(`Intro\n\n${table}`, table)).toBe(true);
+    expect(pageHoldsTable("| Region | Q1 |\n| --- | --- |\n| North America | 12,480 |\n| Europe | 9,870 |", table)).toBe(true);
+    expect(pageHoldsTable("Revenue rose in every region this year.", table)).toBe(false);
+    expect(pageHoldsTable("| Name | Phone |\n| --- | --- |\n| Ada | 555 |", table)).toBe(false);
+    expect(pageHoldsAnyTable(`x\n${table}`)).toBe(true);
+    expect(pageHoldsAnyTable("| a | b |\n| --- | --- |")).toBe(true);
+    expect(pageHoldsAnyTable("plain | text")).toBe(false);
+  });
+});
+
+describe("which runs read table regions", () => {
+  const smartest = { quality: "auto" as const, ladder: { maxRung: "intelligent" as const } };
+  const fastest = { quality: "auto" as const, ladder: { maxRung: "ocr" as const } };
+
+  it("reads in Smartest by default, in Fastest only when on, never in Fast", () => {
+    expect(readTableRegionReads({})).toBe("smartest");
+    expect(tableRegionReadsAllowed(smartest, {})).toBe(true);
+    expect(tableRegionReadsAllowed(fastest, {})).toBe(false);
+    expect(tableRegionReadsAllowed(fastest, { DOCSLURP_TABLE_REGION_READS: "on" })).toBe(true);
+    expect(tableRegionReadsAllowed({ quality: "auto" }, {})).toBe(false);
+    expect(tableRegionReadsAllowed({ quality: "fast" }, {})).toBe(false);
+    expect(tableRegionReadsAllowed({ quality: "auto", ladder: { maxRung: "fast" } }, {})).toBe(false);
+  });
+
+  it("follows the setting, and fails closed under share caps", () => {
+    expect(tableRegionReadsAllowed(fastest, { DOCSLURP_TABLE_REGION_READS: "smartest" })).toBe(false);
+    expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_READS: "smartest" })).toBe(true);
+    expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_READS: "off" })).toBe(false);
+    expect(tableRegionReadsAllowed(smartest, { DOCSLURP_TABLE_REGION_MAX_PAGES: "0" })).toBe(false);
+    expect(tableRegionReadsAllowed({ ...fastest, ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.5 } } }, { DOCSLURP_TABLE_REGION_READS: "on" })).toBe(false);
+    expect(tableRegionReadsAllowed({ ...smartest, ladder: { maxRung: "intelligent", maxEscalationShare: { aboveOcr: 0.2 } } }, {})).toBe(false);
+    expect(maxTableRegions({})).toBe(25);
+    expect(maxTableRegions({ DOCSLURP_TABLE_REGION_MAX_PAGES: "5" })).toBe(5);
+    expect(maxTableRegions({ DOCSLURP_TABLE_REGION_MAX_PAGES: "100000" })).toBe(200);
+    expect(maxTableRegions({ DOCSLURP_TABLE_REGION_MAX_PAGES: "-1" })).toBe(25);
+  });
+});
+
+describe("classify-route with table regions", () => {
+  const prose = "The report shows recent readings. Its summary explains how the team collected them with a calibrated instrument near the site.";
+  const region = { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
+  const layout: PageLayoutFacts = { images: [], tables: [], grids: [], words: 21, tableCoverage: 0, widthPt: 612, heightPt: 792, textLayer: "visible", mixedRasterRegion: region };
+  const args = (pages: number, tableRegions: boolean) => ({
+    documentId: "sample", filename: "sample.pdf", pageCount: pages, text: Array(pages).fill(prose).join("\f"),
+    evidence: { source: "canonical-document" as const, artifactUri: "s3://fixture/sample" },
+    routingV2: true, tableRegions, pageLayout: new Map(Array.from({ length: pages }, (_, i) => [i + 1, layout])),
+  });
+
+  it("keeps the region on the page as a scoped read, never a whole-page read", () => {
+    const surface = buildAdaptiveRoutingDecisionSurface(args(1, true));
+    expect(surface.pages[0]?.mixedRasterRegion).toEqual(region);
+    expect(surface.pages[0]?.signals).toEqual(expect.arrayContaining([TABLE_REGION_SIGNAL, "table-region:raster"]));
+    expect(surface.pages[0]?.ocrDecision?.authorized).toBe(false);
+    expect(selectLegacyVisionPages(surface.pages, { routingV2: true })).toEqual([]);
+  });
+
+  it("drops table regions when the run does not read them, and caps them per document", () => {
+    expect(buildAdaptiveRoutingDecisionSurface(args(1, false)).pages[0]?.mixedRasterRegion).toBeUndefined();
+    const previous = process.env.DOCSLURP_TABLE_REGION_MAX_PAGES;
+    process.env.DOCSLURP_TABLE_REGION_MAX_PAGES = "2";
+    try {
+      const surface = buildAdaptiveRoutingDecisionSurface(args(3, true));
+      expect(surface.pages.filter((page) => page.mixedRasterRegion).map((page) => page.pageNumber)).toEqual([1, 2]);
+      expect(surface.pages[2]?.signals).toContain("table-region-capped");
+    } finally {
+      if (previous === undefined) delete process.env.DOCSLURP_TABLE_REGION_MAX_PAGES;
+      else process.env.DOCSLURP_TABLE_REGION_MAX_PAGES = previous;
+    }
+  });
+});

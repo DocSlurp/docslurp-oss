@@ -1,5 +1,6 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -132,6 +133,8 @@ import {
 export interface VisionPageOutput {
   pageNumber: number;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
+  /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
+  regionTableRebuilt?: true;
   runtime: string;
   model: string;
   prompt: string;
@@ -935,6 +938,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
   ): Promise<VisionPageOutput[]> {
     const outputs: VisionPageOutput[] = [];
+    let pageTexts: Promise<Map<number, string> | null> | undefined;
     // Sequential within the document so each read observes the latest spend and attempt state.
     for (const [pageNumber, region] of regions) {
       signal?.throwIfAborted();
@@ -964,8 +968,37 @@ export class VisionExtractStage implements Stage {
             continue;
           }
           await chartSharp(image).extract(pixels).png().toFile(crop);
-          const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "mixed-raster-region" },
-            { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height }, signal, undefined, "region");
+          const cropImage = { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
+          if (region.kind === "table") {
+            pageTexts ??= this.canonicalPageTexts(state, document);
+            // Decided before the read is recorded, so a read the page does not keep charges nothing (callVisionOnImage).
+            const accept = async (text: string): Promise<string | null> => {
+              // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
+              const texts = await pageTexts;
+              // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
+              if (!texts) return null;
+              const existing = texts.get(pageNumber) ?? "";
+              const kept: string[] = [];
+              for (const table of regionReadTables(text)) {
+                // The page already holds this table (its own read found it).
+                if (pageHoldsTable(existing, table)) {
+                  console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
+                  continue;
+                }
+                // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup.
+                const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
+                if (markup) kept.push(markup);
+              }
+              return kept.length ? kept.join("\n\n") : null;
+            };
+            const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, cropImage, signal, undefined, "region", {}, accept);
+            // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
+            // read that keeps no table has no mixed read to fall back to.
+            if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region, regionTableRebuilt: true });
+            else skip("rejected");
+            continue;
+          }
+          const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "mixed-raster-region" }, cropImage, signal, undefined, "region");
           if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region });
           else skip("rejected");
         } finally {
@@ -982,6 +1015,28 @@ export class VisionExtractStage implements Stage {
     return outputs;
   }
 
+  /** Each page's text in the document's canonical document, or null when it is unavailable (placement then decides alone). */
+  private async canonicalPageTexts(state: WorkflowState, document: import("../models.js").Document): Promise<Map<number, string> | null> {
+    try {
+      const uri = state.artifactLedger.readDocument(document.id, "canonical-document");
+      const key = uri ? keyFromStorageUri(uri, this.storage.bucket) : null;
+      if (!key) return null;
+      const canonical = canonicalDocumentSchema.parse(await this.storage.getJson(key));
+      const texts = new Map<number, string[]>();
+      for (const block of canonical.blocks) {
+        if (block.pageNumber === null) continue;
+        const list = texts.get(block.pageNumber) ?? [];
+        list.push(block.text);
+        texts.set(block.pageNumber, list);
+      }
+      return new Map([...texts].map(([page, list]) => [page, list.join("\n\n")]));
+    } catch (error) {
+      rethrowIfTeardown(error);
+      console.warn(`[table-region] document=${document.id} canonical page text unavailable error=${toError(error).name}`);
+      return null;
+    }
+  }
+
   private async rebuildModelTables(
     state: WorkflowState, document: import("../models.js").Document, outputs: VisionPageOutput[], signal?: AbortSignal,
   ): Promise<VisionPageOutput[]> {
@@ -989,6 +1044,12 @@ export class VisionExtractStage implements Stage {
     const regionTables = new Map<number, string>();
     const regionStats = { attempted: 0, rebuilt: 0, inert: 0, errors: 0, latencyMs: 0 };
     for (const [index, page] of outputs.entries()) {
+      // A table region's table was rebuilt by the VM table reader when its read was accepted.
+      if (page.regionTableRebuilt) {
+        regionTables.set(index, page.text);
+        ordinary[index] = "";
+        continue;
+      }
       if (!page.mixedRasterRegion || !isStandaloneVisionTable(page.text)) continue;
       // Only markup rendered from validated region rows skips the legacy table pass, which drops fully spanned rows.
       // Unsupported or unavailable tables stay visible as inert text. Ordinary output uses the normal batched sanitizer.
@@ -1100,18 +1161,28 @@ export class VisionExtractStage implements Stage {
     }
 
     const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>();
-    if (routingV2 && mixedRasterRegionsEnabled() && routing && document.mimeType === "application/pdf" &&
-        ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active &&
-        isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })) {
+    const transcription = isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema });
+    const pdf = document.mimeType === "application/pdf";
+    const mixedRegions = routingV2 && mixedRasterRegionsEnabled() && routing !== null && pdf &&
+      ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
+    // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
+    // Fastest, where they are the one model read the ladder allows besides OCR escalation: never planned as page reads.
+    const tableRegions = routingV2 && routing !== null && pdf && transcription && tableRegionReadsAllowed(state.run.pipeline);
+    if (mixedRegions || tableRegions) {
       const wholePages = new Set(selectedPages);
-      for (const page of routing.pages) {
-        if (regions.size === MAX_MIXED_RASTER_REGIONS) break;
-        if (page.mixedRasterRegion && page.pageNumber <= pageCount && !wholePages.has(page.pageNumber)) {
-          regions.set(page.pageNumber, page.mixedRasterRegion);
+      let mixed = 0;
+      let tables = 0;
+      const tableLimit = maxTableRegions();
+      for (const page of routing!.pages) {
+        const region = page.mixedRasterRegion;
+        if (!region || page.pageNumber > pageCount || wholePages.has(page.pageNumber)) continue;
+        if (region.kind === "table" ? tableRegions && tables < tableLimit : mixedRegions && mixed < MAX_MIXED_RASTER_REGIONS) {
+          regions.set(page.pageNumber, region);
+          if (region.kind === "table") tables += 1;
+          else mixed += 1;
         }
       }
-      selectedPages.push(...regions.keys());
-      if (regions.size && !needed) reason = "mixed-raster-region";
+      if (regions.size && !needed) reason = [...regions.values()].some((region) => region.kind === "table") ? "table-region" : "mixed-raster-region";
       needed ||= regions.size > 0;
     }
 
@@ -1125,7 +1196,7 @@ export class VisionExtractStage implements Stage {
     if (ocrFailed.size > 0) {
       selectedPages = selectedPages.filter((page) => !ocrFailed.has(page));
       for (const page of ocrFailed) regions.delete(page);
-      needed = needed && selectedPages.length > 0;
+      needed = needed && (selectedPages.length > 0 || regions.size > 0);
       console.warn(`[ocr] vision skips pages whose OCR failed document=${document.id} pages=${[...ocrFailed].join(",")}`);
     }
 
@@ -1144,16 +1215,18 @@ export class VisionExtractStage implements Stage {
       reason = "ladder-kept-image";
     }
     if (state.run.pipeline.quality === "auto") {
+      // Region pages are read by their region read, never planned as page reads (Fastest would hand them to OCR).
       const planned = this.planLadder(state, document, pageCount, routing?.pages ?? [], needed ? selectedPages : [], hints);
       // Recorded only under a limit: without one, stats and manifests keep their shape and the reads are unchanged.
       if (planned.active) {
         ladder = { summary: planned.summary, decisions: planned.decisions };
         selectedPages = planned.selectedPages;
         hints = planned.hints;
-        if (needed && selectedPages.length === 0) reason = "ladder-capped";
-        needed = needed && selectedPages.length > 0;
+        if (needed && selectedPages.length === 0 && !regions.size) reason = "ladder-capped";
+        needed = needed && (selectedPages.length > 0 || regions.size > 0);
       }
     }
+    if (needed && regions.size) selectedPages.push(...[...regions.keys()].filter((page) => !selectedPages.includes(page)));
 
     if (!needed) {
       selectedPages = [];
@@ -2127,6 +2200,11 @@ export class VisionExtractStage implements Stage {
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     purpose: VisionAttemptPurpose = "page",
     limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope"> = {},
+    /**
+     * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
+     * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.
+     */
+    accept?: (text: string) => Promise<string | null>,
   ): Promise<VisionPageOutput> {
     const imagePath = image.imagePath;
     const page = { mimeType: image.mimeType, pageNumber: image.pageNumber, artifactUri: image.artifactUri ?? "" };
@@ -2150,7 +2228,7 @@ export class VisionExtractStage implements Stage {
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
-          page, gate, signal, usageSink, prepareImage);
+          page, gate, signal, usageSink, prepareImage, accept);
         return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
       } finally { await orientation.normalized?.release(); }
     });
@@ -2166,6 +2244,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     prepareImage?: Parameters<typeof executeVisionRuntime>[0]["prepareImage"],
+    accept?: (text: string) => Promise<string | null>,
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
     const pageRef = { documentId: document.id, pageNumber: page.pageNumber };
@@ -2227,6 +2306,20 @@ export class VisionExtractStage implements Stage {
         ...(result.servedModel ? { servedModel: result.servedModel } : {}),
         ...(result.modelSwap ? { modelSwap: result.modelSwap } : {}),
       };
+      let acceptError: unknown;
+      let discarded = false;
+      if (accept) {
+        try {
+          const kept = await accept(result.text);
+          discarded = kept === null;
+          output.text = kept ?? "";
+        } catch (error) {
+          // Recorded as discarded (its provider cost) before the error goes on.
+          acceptError = error;
+          discarded = true;
+          output.text = "";
+        }
+      }
       // A page read charges the customer one Rich page, once per run and page: the first read of the
       // page un-counts its request from the org's uncharged attempts; a second read does not.
       const usageEvent = recordVisionRead(state.usageLedger, gate, pageRef, {
@@ -2248,7 +2341,7 @@ export class VisionExtractStage implements Stage {
             rasterArtifactUri: page.artifactUri,
             runtime: result.runtime,
             prompt: result.prompt,
-            outcome: result.text.trim() ? "completed" : "empty-output",
+            outcome: discarded ? "discarded" : result.text.trim() ? "completed" : "empty-output",
             fallbackUsed: result.fallbackUsed,
             usageSource: result.usageSource,
             ...(result.servedModel ? { servedModel: result.servedModel } : {}),
@@ -2257,6 +2350,7 @@ export class VisionExtractStage implements Stage {
         },
       );
       usageSink?.(usageEvent, page.pageNumber);
+      if (acceptError !== undefined) throw acceptError;
       return output;
     } finally {
       try {
@@ -2754,16 +2848,35 @@ export class VisionExtractStage implements Stage {
       .filter((block) => block.metadata.extractor === "scan-ocr-fallback").map((block) => block.pageNumber));
     const replacements: CanonicalPageReplacement[] = [];
     const rejectedVision: CanonicalReconciliationDecision[] = [];
+    const pageText = (pageNumber: number) => canonicalDocument.blocks.filter((block) => block.pageNumber === pageNumber)
+      .map((block) => block.text).join("\n\n");
     for (const output of outputs) {
       const pageEvidence = routingByPage.get(output.pageNumber);
+      let markdown = output.text;
+      let append = output.mixedRasterRegion !== undefined;
+      if (output.mixedRasterRegion?.kind === "table") {
+        const existing = pageText(output.pageNumber);
+        // The read's tables are the ones its acceptance kept (new to the page, rebuilt in the VM): placed as they are.
+        const tables = htmlTables(output.text);
+        if (!tables.length) continue;
+        // A scanned page's OCR flattened the tables into lines: each takes the place of its own rows, the rest stays.
+        if (output.mixedRasterRegion.source === "scan" && existing.trim()) {
+          markdown = replaceFlattenedRows(existing, tables);
+          append = false;
+        }
+      }
       const replacement: CanonicalPageReplacement = {
         pageNumber: output.pageNumber,
-        markdown: output.text,
-        ...(output.mixedRasterRegion ? { append: true } : {}),
+        markdown,
+        ...(append ? { append: true } : {}),
         source: {
           adapter: "vision",
           model: output.model,
-          confidence: pageEvidence?.confidence ?? 0,
+          // A table region's read is scoped by its own routing decision (classify-route's scoped read): its confidence is
+          // that decision's, not the page route's, so Fastest's replacement gate weighs the evidence that asked for it.
+          confidence: output.mixedRasterRegion?.kind === "table"
+            ? Math.max(pageEvidence?.confidence ?? 0, pageEvidence?.ocrDecision?.confidence ?? 0)
+            : pageEvidence?.confidence ?? 0,
           confidenceBasis: "page-triage",
           reason: pageEvidence
             ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`

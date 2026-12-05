@@ -88,3 +88,40 @@ spanned rows in final page assembly. Unsupported tables are kept as inert
 text. Chart Markdown and ordinary model output keep their existing paths.
 A retry after a parser infrastructure failure can repeat a guarded crop read
 if the stage has yet to checkpoint.
+
+### Facts-routed table regions
+
+A table the page's route would drop is read on its own. `DOCSLURP_TABLE_REGION_READS` chooses the runs: `smartest`
+(the default) reads them in Smartest only, `on` in Smartest and Fastest, `off` in none. In Fastest a page whose read keeps a
+table bills as a model read, so `on` is a pricing choice as well as a quality one. Fast and Auto with "Read scans"
+off read no page and so no region. A ladder share cap turns them off for the run, and
+`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document.
+
+Regions come from evidence the run already has (`worker/src/lib/table-region.ts`), never from decoding the file on the
+host:
+
+- **raster:** Doppler's page facts flag a lossless image shaped like a table (`raster-table-like`); the region is the
+  largest inset image (under 85% of the page, no text-layer word inside it).
+- **outlined:** the facts flag a table drawn as glyph outlines (`outlined-text-grid`); the region is the largest grid
+  ruled both ways.
+- **grid:** a grid ruled both ways that holds drawing clusters, on a page whose text layer holds no ruled, shaded or
+  whitespace table: outlined glyphs the flag missed.
+- **scan:** in Fastest only (Smartest reads a scan whole), a scanned page whose OCR text reads like a flattened table (three rows of figures within six
+  lines) and holds no table yet; the region is the whole page.
+
+Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
+its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no
+table or the image is a figure, diagram, chart, chemical structure, illustration or photo. Only HTML tables are kept (up to
+eight per read), each rebuilt by the strict VM table reader; one the reader refuses is dropped, never kept as inert
+markup. A table the page already holds (token F1 0.6 or more) is dropped too. These checks run before the read is
+recorded: a read that keeps no table is recorded for its provider cost with outcome `discarded` and charges nothing, and a
+page whose read keeps a table bills as a model read, like any region read.
+
+On a scanned page each table replaces the OCR lines it flattened: a row is a line whose tokens are mostly in the table
+(counted with multiplicity, assigned to the table that holds most of it, never a line of table markup); a table's rows
+separated only by blank lines form a block, its largest block and neighbouring blocks of two or more of its rows across
+one other line are removed, and elsewhere only a line of four or more tokens a table holds nearly word for word goes.
+Elsewhere the tables are appended to the page. The placement helpers find HTML tables by index scans, keep their
+regular expressions linear, compare at most 200,000 characters and 200 of the page's tables, and count shared tokens in
+time linear in each text. When a line removed from a scan holds a figure no read table holds, nothing is removed and the
+tables follow the text. A read whose page text is unavailable keeps nothing and charges nothing.

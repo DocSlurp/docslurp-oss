@@ -177,6 +177,10 @@ export const visionPromptTemplates = {
     "Extract visible document content with layout-aware structure. Preserve section order, table rows, captions, and page-local labels." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   "mixed-raster-region":
     "Read only this cropped raster. If it is a table, output one HTML table without a caption, surrounding prose, or a code fence. Use thead for column header rows and th for header cells. Preserve rowspan and colspan. Emit empty cells for visible blanks and an empty tr for a row fully covered by earlier rowspans. For a chart, use Markdown and preserve axis labels, units and series, distinguishing printed values from estimates. For other content, transcribe visible text as Markdown. Do not add page context.",
+  // Facts-routed table regions (lib/table-region.ts): a table or nothing. The last sentence (a figure guard) keeps charts,
+  // diagrams and photos that the facts' table shape matched from being written as tables.
+  "table-region":
+    "Transcribe the visible table as a single HTML table. Use thead for header rows and th for header cells, including row headers. Preserve merged cells with rowspan and colspan. Emit an empty cell for each visible blank, and do not emit cells for slots covered by a span. Copy cell text as shown. Output only the table, without a caption, surrounding prose, or a code fence. If there is no table, return an empty response. If the image is a figure, diagram, chart, chemical structure, illustration or photo rather than a grid of data values in rows and columns, return an empty response.",
   "chart-data":
     "This image is a chart or graph. Transcribe its title, axis labels and units, and every data series as a GitHub-flavored markdown table of the plotted values. Keep printed values distinct from visual readings." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   diagram:

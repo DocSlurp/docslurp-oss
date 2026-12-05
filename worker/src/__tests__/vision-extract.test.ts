@@ -923,3 +923,116 @@ describe("mixed raster tables through final page assembly", () => {
     }
   });
 });
+
+describe("facts-routed table regions through final page assembly", () => {
+  const native = "This paragraph explains how the station collects its readings during the morning and evening.";
+  const table = "<table><thead><tr><th>Station</th><th>Reading</th></tr></thead><tbody><tr><td>North</td><td>12.4</td></tr><tr><td>South</td><td>9.8</td></tr></tbody></table>";
+  const flattened = "Station readings\nStation Reading Change Rank\nNorth 12.4 1.2 1\nSouth 9.8 0.4 2\nWest 7.1 0.9 3\nAll stations reported.";
+  const scanTable = "<table><thead><tr><th>Station</th><th>Reading</th><th>Change</th><th>Rank</th></tr></thead><tbody>" +
+    "<tr><td>North</td><td>12.4</td><td>1.2</td><td>1</td></tr><tr><td>South</td><td>9.8</td><td>0.4</td><td>2</td></tr><tr><td>West</td><td>7.1</td><td>0.9</td><td>3</td></tr></tbody></table>";
+  function output(pageNumber: number, text: string): VisionPageOutput {
+    return {
+      pageNumber, text, runtime: "openai-compatible", model: "fixture", prompt: "fixture", baseUrl: null,
+      latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
+      fallbackReason: null, costCents: 0.01,
+    };
+  }
+
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+    const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
+    const { buildExtractionContract } = await import("../lib/extraction-contract.js");
+    vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
+    if (kind === "off") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "off");
+    // Fastest reads table regions only when they are turned on for it (the default is Smartest only).
+    else if (kind !== "fastest-default" && kind !== "smartest") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
+    const dir = await mkdtemp(join(tmpdir(), "vision-table-region-"));
+    const download = join(dir, "page.png");
+    try {
+      await sharpForTest({ create: { width: 612, height: 792, channels: 3, background: "white" } }).png().toFile(download);
+      const document = {
+        id: "doc", userId: "user", filename: "source.pdf", mimeType: "application/pdf", pageCount: 1,
+        sourceKey: "source.pdf", sourceSha256: "a".repeat(64), parseSourceDecision: "original",
+      } as Document;
+      const pipeline = normalizePipelineFeatures(kind === "fast" ? { quality: "fast", visionFallback: true }
+        : { visionFallback: true, ladder: { maxRung: kind === "smartest" ? "intelligent" : "ocr" } });
+      const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
+      state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const markdown = kind === "scan" ? flattened
+        : kind === "existing" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
+      const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
+      const region = kind === "scan"
+        ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "scan" as const }
+        : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
+      const classification = buildAdaptiveRoutingDecisionSurface({
+        documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
+        tableRegions: true, evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
+        pageLayout: new Map([[1, { images: [], tables: [], grids: [], words: 15, tableCoverage: 0, mixedRasterRegion: region }]]),
+      });
+      expect(classification.pages[0]?.mixedRasterRegion).toEqual(region);
+      const stored = new Map<string, unknown>([
+        ["canonical", canonical], ["classification", classification],
+        ["contract", buildExtractionContract({ documentId: document.id, markdown, extractor: "test", strategy: "test",
+          extractionTimeMs: 0, pageCount: 1, canonicalDocument: canonical })],
+      ]);
+      const storage = {
+        bucket: "b", uri: (key: string) => `s3://b/${key}`, getJson: async (key: string) => stored.get(key),
+        putJson: async (key: string, value: unknown) => stored.set(key, value),
+        putBytes: async (key: string, value: Buffer) => stored.set(key, value.toString("utf8")),
+        downloadToTempFile: async () => download,
+      };
+      state.artifactLedger.recordDocument(document.id, "canonical-document", storage.uri("canonical"));
+      state.artifactLedger.recordDocument(document.id, "extraction-contract", storage.uri("contract"));
+      state.artifactLedger.recordDocument(document.id, "classification", storage.uri("classification"));
+      const runner = { run: vi.fn(async (plan: { args: string[] }) => {
+        const strict = plan.args.at(-1) === "--strict-region";
+        const pages = JSON.parse(await readFile(plan.args.at(strict ? -3 : -2)!, "utf8"));
+        await writeFile(plan.args.at(strict ? -2 : -1)!, JSON.stringify(readVisionTablesBatch(pages, strict)));
+        return { stdout: "", stderr: "" };
+      }) };
+      const renderSelectedPages = vi.fn(async () => [{ artifactKey: "p1", mimeType: "image/png" }]);
+      const stage = new VisionExtractStage(runner as unknown as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {
+        pageSizeForCrop: async () => ({ widthPt: 612, heightPt: 792, rotate: 0 }), renderSelectedPages,
+      } as never);
+      const prompts: string[] = [];
+      let discarded = 0;
+      const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
+        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>) => {
+        prompts.push(String(vision.prompt));
+        const read = output(1, kind === "figure" ? "Empty response." : kind === "scan" ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
+        const kept = accept ? await accept(read.text) : read.text;
+        if (kept === null) discarded += 1;
+        return { ...read, text: kept ?? "" };
+      });
+      stage["callVisionOnImage"] = crop as never;
+      stage["extractVisionPagesFromCache"] = async (_state, _document, _vision, pages) => {
+        expect(pages).toEqual([]);
+        return [];
+      };
+      await stage.run(state);
+      const reads = !["off", "fast", "fastest-default"].includes(kind);
+      expect(crop).toHaveBeenCalledTimes(Number(reads));
+      if (reads) expect(prompts).toEqual(["table-region"]);
+      expect(discarded).toBe(Number(kind === "figure" || kind === "existing"));
+      const uri = state.artifactLedger.readDocument(document.id, "markdown");
+      const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
+      if (kind === "fastest" || kind === "smartest") {
+        expect(page).toContain(native);
+        expect(page).toContain("<th>Station</th>");
+        expect(page.indexOf(native)).toBeLessThan(page.indexOf("<table"));
+      } else if (kind === "scan") {
+        expect(page).toContain("Station readings");
+        expect(page).toContain("All stations reported.");
+        expect(page).toContain("<td>West</td>");
+        expect(page).not.toContain("West 7.1 0.9 3");
+      } else {
+        // A figure (empty response), a table the page already holds, or a run that reads no region: the page is unchanged.
+        expect(page).not.toContain("<table");
+        expect(page).toContain(kind === "existing" ? "| North | 12.4 |" : kind === "figure" ? native : "");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

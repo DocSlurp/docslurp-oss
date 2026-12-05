@@ -2,6 +2,7 @@ import type { BBox } from "@docslurp/shared";
 
 import { readVisionRegionTable, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
 import type { CommandRunner } from "../tools/runner.js";
+import { visionPromptTemplates } from "../tools/vision-runtime.js";
 import type { ExecutorDeps, RasterRef } from "./executors/types.js";
 
 export interface RasterTableRegion {
@@ -11,7 +12,7 @@ export interface RasterTableRegion {
   bbox: BBox;
 }
 
-const TABLE_PROMPT = "Transcribe the visible table as a single HTML table. Use thead for header rows and th for header cells, including row headers. Preserve merged cells with rowspan and colspan. Emit an empty cell for each visible blank, and do not emit cells for slots covered by a span. Copy cell text as shown. Output only the table, without a caption, surrounding prose, or a code fence. If there is no table, return an empty response.";
+const TABLE_PROMPT = visionPromptTemplates["table-region"];
 
 interface RasterTableReader extends Pick<ExecutorDeps, "withRaster" | "withCrop"> {
   runner: Pick<CommandRunner, "run">;

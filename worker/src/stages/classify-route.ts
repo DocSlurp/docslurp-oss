@@ -1,4 +1,5 @@
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionReadsAllowed } from "../lib/table-region.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -146,6 +147,10 @@ export class ClassifyRouteStage implements Stage {
             mixedRasterRegions: mixedRasterRegionsEnabled() && document.mimeType === "application/pdf"
               && state.run.pipeline.visionFallback && ladderSkipsOcr(state.run.pipeline)
               && !effectiveLadder(state.run.pipeline).active && effectivePageRouterMode(state, this.cfg) !== "active"
+              && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
+            // Facts-routed table regions (lib/table-region.ts): Smartest, and Fastest when DOCSLURP_TABLE_REGION_READS is on.
+            tableRegions: tableRegionReadsAllowed(state.run.pipeline) && document.mimeType === "application/pdf"
+              && state.run.pipeline.visionFallback && effectivePageRouterMode(state, this.cfg) !== "active"
               && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
             encodingRouting: !ladderForbidsVision(state.run.pipeline) && readEncodingFactsRouting(),
@@ -411,6 +416,8 @@ export function buildAdaptiveRoutingDecisionSurface(args: {
    */
   encodingRouting?: boolean;
   mixedRasterRegions?: boolean;
+  /** Read the facts-routed table regions extraction attached to pages (`pageLayout` regions of kind `table`). */
+  tableRegions?: boolean;
   /** Native table repair can request a model read only when the pipeline permits vision. */
   tableRescue?: boolean;
   /**
@@ -532,6 +539,7 @@ function buildEvidencePages(
   const drawnBytes = args.drawnBytesPerPage != null && args.drawnBytesPerPage >= DRAWN_CONTENT_MIN_BYTES_PER_PAGE;
   const encodingRouting = args.encodingRouting ?? readEncodingFactsRouting();
   let remainingRegions = MAX_MIXED_RASTER_REGIONS;
+  let remainingTableRegions = args.tableRegions ? maxTableRegions() : 0;
   return texts.map((text, index) => {
     const pageNumber = index + 1;
     const layout = args.pageLayout?.get(pageNumber);
@@ -543,7 +551,9 @@ function buildEvidencePages(
     const pageWithoutEncodings = encodings ? classify(null) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
     const imageEvidence = evidence?.get(pageNumber);
-    const layoutKnown = layout !== undefined && (layout.images !== null || layout.mixedRasterRegion !== undefined);
+    // A table region alone (extraction attaches it under fewer gates than this stage reads it) never makes the layout known.
+    const layoutKnown = layout !== undefined && (layout.images !== null ||
+      (layout.mixedRasterRegion !== undefined && (layout.mixedRasterRegion.kind !== "table" || args.tableRegions === true)));
     if (!complexity && !imageEvidence && !layoutKnown) return aligned ? page : { ...page, signals: [...page.signals, "page-text-unknown"] };
     const nativeText = aligned ? text : "";
     const words = imageEvidence?.wordCount ?? (complexity || layoutKnown ? (layout?.words ?? pageEvidenceWordCount(nativeText)) : null);
@@ -565,10 +575,16 @@ function buildEvidencePages(
       drawnContent: ocrWordsOnBarePage || uncoveredVectors || (documentWithoutText && drawnBytes),
       layoutImages: layout?.images ?? null,
     });
+    // A facts-routed table region (extraction attached it): a text page whose route would drop the table, or a scanned page
+    // whose OCR text flattened one. Never with a whole-page read of the page (that read has the table already).
+    const tableRegion = args.tableRegions && aligned !== null && nativeText.trim() && layout?.mixedRasterRegion?.kind === "table"
+      ? layout.mixedRasterRegion : null;
+    // A table region extraction attached is never a mixed raster region: without table reads (or past their cap) the page
+    // keeps the mixed region its layout holds, as it would have without table regions.
     const region = args.mixedRasterRegions && aligned !== null && nativeText.trim() && layout
       && (!textLayer || textLayer.verdict === "ok")
       && (!decision.read || decision.signals.includes(MIXED_SCAN_IMAGE_SIGNAL))
-      ? layout.mixedRasterRegion ?? discoverMixedRasterRegion(layout) : null;
+      ? (layout.mixedRasterRegion?.kind === "table" ? null : layout.mixedRasterRegion) ?? discoverMixedRasterRegion(layout) : null;
     const yieldEvidence = complexity && aligned !== null && !decision.read
       ? pageTextYield(nativeText, complexity.textLength) : null;
     const yieldDeficit = yieldEvidence?.substantialDeficit === true && complexity !== undefined && !complexity.isGarbled &&
@@ -588,6 +604,16 @@ function buildEvidencePages(
     // without the encodings (its route, hint and decision), so it neither reads nor carries their vision-rescue hint.
     const withEncoding = encodingReadDecision(baseDecision, encodings);
     const finished = finishEvidencePage(page, withEncoding);
+    if (tableRegion && (tableRegion.source === "scan" || !finished.ocrDecision?.authorized)) {
+      // The scan's whole-page read was its OCR during extraction: the region is the only further read, never a second page read.
+      const ocrDecision = { authorized: false, confidence: 0.9, signals: ["ocr-not-authorized:scoped-raster"] };
+      if (remainingTableRegions > 0) {
+        remainingTableRegions -= 1;
+        return { ...page, ocrDecision, mixedRasterRegion: tableRegion, signals: [...page.signals, TABLE_REGION_SIGNAL, `table-region:${tableRegion.source ?? "facts"}`] };
+      }
+      // Past the cap the page is routed as it would be without table regions: its mixed raster region, or its route.
+      if (!region) return { ...finished, signals: [...finished.signals, "table-region-capped"] };
+    }
     if (region && (!withEncoding.authorized || withEncoding.signals.every((signal) => signal === MIXED_SCAN_IMAGE_SIGNAL))
         && (!finished.ocrDecision?.authorized || withEncoding.authorized)) {
       // A crop never authorizes whole-page OCR or vision, even after the crop budget is exhausted.
