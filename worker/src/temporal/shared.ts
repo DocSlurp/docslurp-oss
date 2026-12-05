@@ -375,6 +375,17 @@ export interface VisionPageTask {
    */
   tablePage?: boolean;
   /**
+   * The page may escalate to the table page reader when its read holds a complex table (lib/table-escalation.ts): `scan`
+   * (no text layer to route on) or `neighbour` (next to a table page, with rows of figures). Only which model may read the
+   * page again; it never adds a read the page bills. Absent (older payloads): no escalation.
+   */
+  tableCascade?: "scan" | "neighbour";
+  /**
+   * The document's vision-read page count, which sizes its table escalation cap (tableEscalationPageCap) the same way the
+   * document's own run does. Set with `tableCascade`. Absent: `pageCount` (the document's fanned-out pages).
+   */
+  visionPages?: number;
+  /**
    * Payload version: 2 carries `readPurpose`. Absent (1): a payload persisted before it (page_work_tasks), whose purpose
    * runPageTask resolves from the run's plan data alone. A payload's purpose can only make a read stricter.
    */
