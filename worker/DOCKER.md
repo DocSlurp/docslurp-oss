@@ -82,7 +82,7 @@ The worker entrypoint can now manage ClamAV readiness before the Temporal worker
 - `DOCSLURP_CLAMAV_UPDATE_ON_STARTUP=if-stale|true|false` (default `if-stale`)
 - `DOCSLURP_CLAMAV_UPDATE_IF_OLDER_THAN_HOURS=12`
 - `DOCSLURP_CLAMAV_PRIVATE_MIRROR=https://...` (shared signature mirror for large fleets)
-- build arg `DOCSLURP_BAKE_CLAMAV_SIGNATURES=true` (lean image) downloads signatures at build time
+- build arg `DOCSLURP_BAKE_CLAMAV_SIGNATURES=true` (lean image) downloads signatures at build time; pass a per-release `DOCSLURP_CLAMAV_BAKE_ID` so a cached download is not reused
 - `DOCSLURP_CLAMAV_FAIL_OPEN_ON_STALE_DB=true|false` (default `false`; `true` is development-only and stops startup anywhere else)
 - `DOCSLURP_CLAMAV_MAX_DB_AGE_HOURS=24` (1 to 168 outside development and test)
 - `DOCSLURP_CLAMAV_DB_DIR=/var/lib/clamav`

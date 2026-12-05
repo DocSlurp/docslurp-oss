@@ -27,12 +27,30 @@ and from the deploy error text. The CI image budget (below) is set well under it
 | Native PDF engine | optional, `DOCSLURP_NATIVE_PDF=1`; PDFs are Doppler's (in a VM, or `doppler-md` in local mode) (PyMuPDF/pymupdf4llm and the MuPDF `mupdf-tools` apt package were removed 2026-10-15: AGPL) | same |
 | Runtime pip installs | off (`DOCSLURP_PYTHON_LAZY_INSTALL=false`) | on for the first-boot path only |
 
+### A host for the remote VM parser sandbox (`DOCSLURP_HOST_PARSERS=vm-only`)
+
+With `DOCSLURP_PARSER_SANDBOX=modal` every parser runs in the parser image, so the worker host needs none of its own. Build
+`Dockerfile.lean` with `--build-arg DOCSLURP_HOST_PARSERS=vm-only` for such a host: it leaves out pandoc, ffmpeg, poppler-utils,
+poppler-data, the fonts, cwebp, qpdf, bubblewrap, landrun, clamd and clamdscan. It keeps what the host itself reads:
+
+- the Python venv and Doppler, because the runner resolves `/app/.venv/bin/python3` and Doppler's paths on the host when it
+  plans a command that then runs in the VM;
+- `clamscan`, `freshclam` and the signature database, because the scanner VMs are seeded from the host's signatures, and
+  startup still refreshes them and refuses a stale set.
+
+The image bakes `DOCSLURP_HOST_PARSERS=vm-only`, and `scripts/start-worker.sh` then refuses any parser sandbox but `modal`
+(in development too) and checks the `vm-host` prerequisites profile. A vm-only image never serves as a parser image: it lacks
+the tools the parser image contract reports (qpdf among them), so the host refuses it. The default, `local`, is the image above.
+
 ### Doppler
 
 Doppler ([DocSlurp/doppler](https://github.com/DocSlurp/doppler), GPL-2.0-or-later, the DocSlurp Poppler fork) is the PDF
-extractor. Both images build it from the source pinned in `worker/doppler.json` and install it under `/usr/lib/doppler`
-(`bin/pdftomarkdown`, `bin/doppler-md`, `bin/pdfpagecount`, the fork's `pdftotext` and other utilities, `lib/libpoppler`),
-off `PATH`. `pdfpagecount` is the structural PDF page count (run under `prlimit`, which both images and local mode require);
+extractor. `Dockerfile.lean` installs the pinned prebuilt release binaries (`binaries` in `worker/doppler.json`, sha256-verified
+before unpacking; built from the same pinned commit and statically linked except glibc, so the image compiles no C++ or Rust),
+and `Dockerfile.full` builds it from the pinned source tarball. Both install it under `/usr/lib/doppler` (`bin/pdftomarkdown`,
+`bin/doppler-md`, `bin/pdfpagecount`, the fork's `pdftotext` and other utilities; the source build also `lib/libpoppler`), off
+`PATH`, with `share/doc/doppler` holding `COPYING`, `COPYING3`, `SOURCE` and, for the release binaries, `THIRD-PARTY-NOTICES`
+(the statically linked libraries); the image's provenance record names the tarball and its sha256. `pdfpagecount` is the structural PDF page count (run under `prlimit`, which both images and local mode require);
 `pdftomarkdown` runs the fork's `pdftotext` from beside itself (it refuses a `pdftotext` found on `PATH`; `PDFTOTEXT` names another), and every other host PDF tool (`pdfinfo`, `pdfimages`,
 `pdftoppm`) stays Debian's `poppler-utils`. The images set `DOCSLURP_DOPPLER_BIN_DIR=/usr/lib/doppler/bin`.
 
@@ -46,7 +64,7 @@ installs the same pinned Doppler, verified against the sha256 in `worker/doppler
 in an offline container, and `--check` to verify an install. On Linux the default is the pin's prebuilt release binaries
 (`binaries`: x86_64 and aarch64) and `--docker` uses the pin's published image (`image`, by digest), so neither compiles
 anything. Since v0.1.3 omits a macOS binary (DocSlurp/doppler#83), the installer builds from pinned source on macOS.
-`--from-source` and `--utilities-only` build from source on any platform. The images still build from the pinned source tarball, not from the release binaries. A worker in local PDF mode under the bubblewrap parser sandbox
+`--from-source` and `--utilities-only` build from source on any platform. A worker in local PDF mode under the bubblewrap parser sandbox
 needs the `--system` location, which is inside the sandbox's read-only `/usr`. PDF text for development, tests and evals
 comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`; see
 [CONTRIBUTING.md](../CONTRIBUTING.md#doppler-the-pdf-extractor).

@@ -6,7 +6,7 @@
 // vendor manifest is installed; with DOCSLURP_NATIVE_PDF_INSTALLED=1 its manifest must name a public repository and a
 // commit, or the build fails (a component without provenance never ships).
 //
-//   node scripts/write-component-provenance.mjs --doppler worker/doppler.json --doppler-prefix /usr/lib/doppler \
+//   node scripts/write-component-provenance.mjs --doppler worker/doppler.json --doppler-prefix /usr/lib/doppler [--doppler-prebuilt] \
 //     [--engine-manifest /app/vendor-artifacts/native-pdf/manifest.json --engine-dir <installed package dir>] \
 //     [--licenses /usr/share/licenses] [--sbom /usr/share/doc/docslurp/sbom/native-components.spdx.json]
 import { createHash } from "node:crypto";
@@ -32,19 +32,36 @@ function filesUnder(root, filter) {
   return out.sort();
 }
 
-export function dopplerComponent(pin, prefix) {
+/** The doppler.json `binaries` key for this machine (linux-x86_64, linux-aarch64, ...). */
+export function dopplerBinaryTarget(platform = process.platform, arch = process.arch) {
+  const os = { linux: "linux", darwin: "macos" }[platform] ?? platform;
+  return `${os}-${{ x64: "x86_64", arm64: os === "macos" ? "arm64" : "aarch64" }[arch] ?? arch}`;
+}
+
+/**
+ * Doppler's provenance. `prebuilt` (a doppler.json `binaries` key) records the pinned release tarball the image installed
+ * instead of a build from the source tarball: its url and sha256, and its THIRD-PARTY-NOTICES (the statically linked
+ * libraries) among the license files, which must be present.
+ */
+export function dopplerComponent(pin, prefix, { prebuilt } = {}) {
   if (!PUBLIC_REPO.test(pin.repository) || !COMMIT.test(pin.commit)) throw new Error("worker/doppler.json needs a public repository URL and a 40-hex commit");
-  const tools = ["pdftotext", "pdftohtml", "pdfinfo", "pdfpagecount", "pdfimages", "pdftoppm", "pdfseparate", "pdfunite", "pdfattach", "pdfdetach", "pdffonts", "pdftops", "doppler-md", "pdftomarkdown"];
+  const binary = prebuilt ? pin.binaries?.[prebuilt] : undefined;
+  if (prebuilt && !(binary?.url && /^[0-9a-f]{64}$/.test(binary.sha256 ?? ""))) throw new Error(`worker/doppler.json pins no prebuilt Doppler for ${prebuilt}`);
+  const tools = ["pdftotext", "pdftohtml", "pdfinfo", "pdfpagecount", "pdfimages", "pdftoppm", "pdfseparate", "pdfunite", "pdfattach", "pdfdetach", "pdffonts", "pdftops", "pdftocairo", "pdfregions", "pdfpagefacts", "doppler-md", "pdftomarkdown"];
   const files = [
     ...tools.map((tool) => path.join(prefix, "bin", tool)).filter(existsSync),
     ...filesUnder(path.join(prefix, "lib"), (file) => /libpoppler\.so/.test(path.basename(file))),
   ];
+  const docs = path.join(prefix, "share/doc/doppler");
   return {
     name: "doppler", label: pin.name ?? "Doppler", license: pin.license, repository: pin.repository, commit: pin.commit,
     version: `git+${pin.commit.slice(0, 12)}`,
     source: { url: pin.source.url, sha256: pin.source.sha256, note: `corresponding source: ${pin.repository}/tree/${pin.commit} (also the pinned source tarball)` },
-    built: "from the pinned public source in the image build; installed as separate executables, not linked into DocSlurp code",
-    licenseFiles: [path.join(prefix, "share/doc/doppler/COPYING"), path.join(prefix, "share/doc/doppler/COPYING3")],
+    built: binary
+      ? `the pinned prebuilt release binaries for ${prebuilt} (${binary.url}, sha256 ${binary.sha256}), built from that commit's public source; installed as separate executables, not linked into DocSlurp code`
+      : "from the pinned public source in the image build; installed as separate executables, not linked into DocSlurp code",
+    ...(binary ? { binary: { target: prebuilt, url: binary.url, sha256: binary.sha256 } } : {}),
+    licenseFiles: [path.join(docs, "COPYING"), path.join(docs, "COPYING3"), ...(binary ? [path.join(docs, "THIRD-PARTY-NOTICES")] : [])],
     files,
   };
 }
@@ -106,7 +123,8 @@ function main(argv) {
   const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
   const components = [];
   const dopplerPin = arg("--doppler");
-  if (dopplerPin) components.push(dopplerComponent(JSON.parse(readFileSync(dopplerPin, "utf8")), arg("--doppler-prefix") ?? "/usr/local"));
+  const prebuilt = argv.includes("--doppler-prebuilt") ? dopplerBinaryTarget() : undefined;
+  if (dopplerPin) components.push(dopplerComponent(JSON.parse(readFileSync(dopplerPin, "utf8")), arg("--doppler-prefix") ?? "/usr/local", { prebuilt }));
   const engineManifest = arg("--engine-manifest");
   const engineInstalled = process.env.DOCSLURP_NATIVE_PDF_INSTALLED === "1";
   const manifest = engineManifest && existsSync(engineManifest) ? JSON.parse(readFileSync(engineManifest, "utf8")) : null;
