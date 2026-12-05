@@ -8,7 +8,7 @@ import { visionConfigSchema } from "@docslurp/shared";
 import type { Config } from "../config.js";
 import { CommandRunner } from "../tools/runner.js";
 import { unwrapWholeMarkdownFence } from "../tools/vision-markdown-fence.js";
-import { postProcessVisionText, visionModelProfile, visionPromptKeyForModel, visionReasoningParams } from "../tools/vision-model-profiles.js";
+import { postProcessVisionText, visionModelProfile, visionPromptKeyForModel, visionReasoningParams, visionTemperature } from "../tools/vision-model-profiles.js";
 import { executeVisionRuntime, visionPromptTemplates } from "../tools/vision-runtime.js";
 import { visionMaxPrice } from "../test/vision-max-price.js";
 import { inAllowingRun } from "../test/provider-scope.js";
@@ -71,23 +71,50 @@ describe("GPT-6 Luna vision profile", () => {
     expect(postProcessVisionText("google/gemini-3.1-flash-lite", "```markdown\n# Page\n```")).toBe("```markdown\n# Page\n```");
   });
 
-  it("uses a vision-only reasoning floor of effort none", () => {
-    expect(visionReasoningParams(LUNA)).toEqual({ reasoning: { effort: "none" } });
+  it("reads pages at a vision-only effort of low", () => {
+    expect(visionReasoningParams(LUNA)).toEqual({ reasoning: { effort: "low" } });
   });
 
-  it("sends its template, effort none, high image detail, 8k output ceiling (the default since 2026-11-13), temperature 0 and no other params", async () => {
+  it("sends its template, effort low, high image detail, 8k output ceiling, no temperature and no other params", async () => {
     const { bodies } = await run(LUNA, undefined, [ok]);
     const body = bodies[0]!;
-    expect(body.reasoning).toEqual({ effort: "none" });
+    expect(body.reasoning).toEqual({ effort: "low" });
     expect(body.messages[1].content[0].text).toBe(visionPromptTemplates["page-markdown-latex"]);
     expect(body.messages[1].content[1].image_url.detail).toBe("high");
     expect(body.max_tokens).toBe(8_192);
-    expect(body.temperature).toBe(0);
-    expect(Object.keys(body).sort()).toEqual(["max_tokens", "messages", "model", "provider", "reasoning", "stream", "stream_options", "temperature"]);
+    // GPT-6 takes a temperature only at effort none: OpenAI's API rejects 0 at low (HTTP 400, probe 2026-12-05).
+    expect(body).not.toHaveProperty("temperature");
+    expect(Object.keys(body).sort()).toEqual(["max_tokens", "messages", "model", "provider", "reasoning", "stream", "stream_options"]);
     // Only the price cap the guard weighed the request at.
     // Pinned to OpenAI and the content-filter retry hosts, never OpenAI Flex; max_price at the route price admits them all.
     expect(body.provider).toEqual({ only: ["amazon-bedrock/us-east-1", "azure/us"], sort: "price", allow_fallbacks: true, data_collection: "deny", max_price: visionMaxPrice(LUNA) });
     expect(visionMaxPrice(LUNA)).toMatchObject({ prompt: 0.11, completion: 0.55 });
+  });
+
+  it("keeps temperature 0 when a caller pins Luna to effort none", async () => {
+    const bodies: Array<Record<string, any>> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify(ok), { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    const imagePath = await page();
+    for (const reasoning of [{ effort: "none" as const }, { enabled: false as const }]) {
+      await inAllowingRun(() => executeVisionRuntime({
+        imagePath, outputPath: `${imagePath}.json`, gate: null, reasoning,
+        vision: visionConfigSchema.parse({ modelUri: `llm://openrouter/${LUNA}` }), cfg, runner: new CommandRunner(), privacyMode: "standard",
+      }));
+    }
+    expect(bodies.map((body) => [body.reasoning, body.temperature])).toEqual([[{ effort: "none" }, 0], [{ enabled: false }, 0]]);
+  });
+
+  it("omits temperature only for profiles that ask, and only above effort none", () => {
+    expect(visionTemperature(LUNA, "low")).toBeUndefined();
+    expect(visionTemperature(LUNA, "minimal")).toBeUndefined();
+    expect(visionTemperature(LUNA, undefined)).toBeUndefined();
+    expect(visionTemperature(LUNA, "none")).toBe(0);
+    expect(visionTemperature(LUNA, "low", 0.2)).toBe(0.2);
+    expect(visionTemperature("z-ai/glm-5.3-flash", "minimal")).toBe(0);
+    expect(visionTemperature("google/gemini-3.1-flash-lite", undefined)).toBe(0);
   });
 
   it("matches the golden default-prompt request body", async () => {

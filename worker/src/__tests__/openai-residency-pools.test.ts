@@ -96,7 +96,7 @@ describe("GPT-6 Luna on OpenAI's regional API (attested data residency)", () => 
     expect(resolveVisionApiKey("openai", "https://evil.example/v1", cfg)).toBe("");
   });
 
-  it("shapes the direct request for OpenAI's API: max_completion_tokens, reasoning_effort none, no OpenRouter fields", async () => {
+  it("shapes the direct request for OpenAI's API: max_completion_tokens, reasoning_effort low without temperature, no OpenRouter fields", async () => {
     await attest();
     const sent: Array<{ url: string; body: Record<string, any>; auth: string | null }> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
@@ -119,8 +119,9 @@ describe("GPT-6 Luna on OpenAI's regional API (attested data residency)", () => 
     expect(body.model).toBe("gpt-6-luna");
     expect(body.max_completion_tokens).toBe(8192);
     expect(body).not.toHaveProperty("max_tokens");
-    expect(body.reasoning_effort).toBe("none");
-    expect(body.temperature).toBe(0);
+    expect(body.reasoning_effort).toBe("low");
+    // OpenAI rejects any temperature but its default above effort none (HTTP 400, probe 2026-12-05).
+    expect(body).not.toHaveProperty("temperature");
     expect(body).not.toHaveProperty("reasoning");
     expect(body).not.toHaveProperty("provider");
     expect(body.messages[1].content[1].image_url.detail).toBe("high");
@@ -210,7 +211,8 @@ describe("the direct Luna step inside a run", () => {
     const result = await inAllowingRun(() => readPage(defaultVisionConfig, { reasoning: { effort: "high" } }));
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Direct", poolMemberId: "vision.llm.gpt-6-luna+openai.us" } });
     expect(directCalls()).toHaveLength(1);
-    expect(directCalls()[0]!.body.reasoning_effort).toBe("none");
+    expect(directCalls()[0]!.body.reasoning_effort).toBe("low");
+    expect(directCalls()[0]!.body).not.toHaveProperty("temperature");
     expect(directCalls()[0]!.body).not.toHaveProperty("reasoning");
   });
 
