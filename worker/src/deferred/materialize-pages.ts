@@ -435,14 +435,20 @@ export async function materializePageRange(
   // ocr rung), so maxRung and the above-ocr share change nothing here.
   // DOCSLURP_DISABLE: `ai` stops every model read here; `ai-rescue` stops reads of pages without a text layer.
   const offPlanReads = ladderAllowsOffPlanReads(pipeline).pageReads && !switchDisabled(process.env, "ai-rescue");
-  const readsPages = qualityAllowsPageReading(pipeline.quality) && !ladderForbidsVision(pipeline) && offPlanReads;
-  const ocrEngineReads = !readsPages && ladderForbidsVision(pipeline) && qualityAllowsPageReading(pageReadingQuality(pipeline))
+  // Flat per-option pricing: the run's pinned class is what its pages bill, so a range never reads above it. The project's
+  // settings are re-read for every range (materialize-activity.ts withSourcePipeline) and may have been raised since the
+  // run was pinned: a run pinned below Rich makes no model read, and a run pinned Fast reads no page.
+  const pinnedClass = deps.usage.optionPageClass();
+  const pinForbidsVision = pinnedClass !== null && pinnedClass !== "rich";
+  const readsPages = qualityAllowsPageReading(pipeline.quality) && !ladderForbidsVision(pipeline) && offPlanReads && !pinForbidsVision;
+  const ocrEngineReads = !readsPages && (ladderForbidsVision(pipeline) || pinForbidsVision) && pinnedClass !== "fast" && qualityAllowsPageReading(pageReadingQuality(pipeline))
     && offPlanReads && document.mimeType === "application/pdf";
   const ocrPages: number[] = [];
   const ocrEnginePages: number[] = [];
   // Pages the OCR engine read and found empty: final (an OCR read is not charged, so a re-read would be free VM work).
   const ocrEmptyPages = new Set<number>();
   const keptUnread: number[] = [];
+  const budgetCents = input.maxCredits > 0 ? input.maxCredits : Infinity; // 1 credit = 1 cent
   for (const page of pages) {
     const stored = storedReads.get(page);
     if (stored !== undefined) {
@@ -451,20 +457,27 @@ export async function materializePageRange(
     }
     const text = texts.get(page) ?? "";
     const hasTextLayer = text.replace(/\s+/g, "").length >= MIN_TEXT_LAYER_CHARS;
-    // Text-layer pages bill as Fast pages (charged by billLockedMaterializedPages as they turn indexed).
-    if (hasTextLayer) prepared.set(page, { page, text });
+    // Text-layer pages bill as Fast pages, or at the run's option class under flat per-option pricing (charged by
+    // billLockedMaterializedPages as they turn indexed). At an option price they count against the query's credit budget;
+    // a page that does not fit stays claimable.
+    if (hasTextLayer && pinnedClass && spentCents + pageCredits(pinnedClass, 1) > budgetCents) {
+      released.push(page);
+      failed.set(page, "credit-limit");
+    } else if (hasTextLayer) {
+      if (pinnedClass) spentCents += pageCredits(pinnedClass, 1);
+      prepared.set(page, { page, text });
+    }
     else if (readsPages) ocrPages.push(page);
     else if (ocrEngineReads) ocrEnginePages.push(page);
     else keptUnread.push(page);
   }
   for (const page of keptUnread) failed.set(page, KEPT_AS_IMAGE_REASON);
-  const budgetCents = input.maxCredits > 0 ? input.maxCredits : Infinity; // 1 credit = 1 cent
   // Every OCR request passes the run's vision attempt guard (page bound, rejection breaker, the org's
   // rolling uncharged-attempt bound), beside this materialization's own credit budget.
   const guardHost = { run, visionAttempts: deps.store?.visionAttempts ?? null };
   // Fastest: the OCR engine reads what the credit budget covers at the OCR page price; the rest stay claimable.
   if (ocrEnginePages.length > 0) {
-    const ocrCost = pageCredits("ocr", 1);
+    const ocrCost = pageCredits(deps.usage.optionPageClass() ?? "ocr", 1);
     const affordable = Number.isFinite(budgetCents) ? Math.max(0, Math.floor((budgetCents - spentCents) / ocrCost)) : ocrEnginePages.length;
     const reading = ocrEnginePages.slice(0, affordable);
     for (const page of ocrEnginePages.slice(affordable)) {
@@ -553,7 +566,9 @@ export async function materializePageRange(
     }
     const ocr = guarded.result;
     const richPages = richPagesForOutputTokens(ocr.outputTokens);
-    const cost = pageCredits("rich", richPages);
+    // Flat per-option pricing: a pinned run's page owes its option price, whatever the read's output length.
+    const optionClass = deps.usage.optionPageClass();
+    const cost = optionClass ? pageCredits(optionClass, 1) : pageCredits("rich", richPages);
     spentCents += cost;
     readCents.set(page, cost);
     if (ocr.text.replace(/\s+/g, "").length === 0) failed.set(page, "empty-page");

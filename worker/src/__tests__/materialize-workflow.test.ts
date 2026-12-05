@@ -2,7 +2,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
 import { defaultPipelineFeatures, pageCredits } from "@docslurp/shared";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { billLockedMaterializedPages, lockPageRows, pinRunPageBillingRules, recordMaterializedPageFee, recordPageBaseFee } from "../db/page-base-fee.js";
 import { Store } from "../db/store.js";
@@ -530,6 +530,66 @@ describe("runMaterializeRange activity", () => {
       await db.exec(`update project_runs set status = 'processing', stage = 'materialize', kind = 'materialize' where id in ('m1', 'm2')`);
       await ensurePageRows(sql, "d1", 12);
     };
+
+    it("under flat per-option pricing a query run is pinned on its first range and bills every page its option price, read or not", async () => {
+      await reset();
+      await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'mo', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1)`);
+      const fleet = vi.spyOn(store, "fleetAdvertisesOrThrow").mockResolvedValue(true);
+      try {
+        await runMaterializeRange(ocrDeps(), input("mo", [3, 4]));
+        // A second range of the same run, with the fleet check now failing, keeps the run's pin.
+        fleet.mockResolvedValue(false);
+        await runMaterializeRange(ocrDeps(), input("mo", [5]));
+        await runMaterializeRange(ocrDeps(), input("mo", [3, 4, 5]));
+      } finally {
+        fleet.mockRestore();
+      }
+      const [pin] = (await db.query<{ pin: string }>(`select artifacts ->> 'run:page-billing-option-class' as pin from project_runs where id = 'mo'`)).rows;
+      // The run reads on the project's Smartest option (see beforeAll), so every page bills Rich: the read page and the text pages alike.
+      expect(pin!.pin).toBe("rich");
+      const rows = (await db.query<{ page: number; metric: string; amount: number; cost: number; option_class: string | null }>(`
+        select coalesce(metadata->>'page', metadata->>'pageNumber')::int as page, metric, amount::float8 as amount, cost_cents::float8 as cost,
+          metadata->>'optionClass' as option_class
+        from usage_events where run_id = 'mo' and metric in ('ingest-page-fast', 'ingest-page-ocr', 'ingest-page-rich') order by 1`)).rows;
+      expect(rows.map((row) => [row.page, row.amount, row.option_class])).toEqual([[3, 1, "rich"], [4, 1, "rich"], [5, 1, "rich"]]);
+      for (const row of rows) expect(row.cost).toBeCloseTo(pageCredits("rich", 1), 9);
+      const [run] = (await db.query<{ spent: number }>(`select spent_cents::float8 as spent from project_runs where id = 'mo'`)).rows;
+      expect(run!.spent).toBeCloseTo(pageCredits("rich", 3), 9);
+      await db.exec(`delete from usage_events where run_id = 'mo'; delete from project_runs where id = 'mo'`);
+    });
+
+    it("text-layer pages count against the query's credit budget at the option price; a page that does not fit stays unbilled", async () => {
+      await reset();
+      await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, artifacts)
+        values (100, 'mb', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1, '{"run:page-billing-option-class":"rich"}')`);
+      const result = await runMaterializeRange(ocrDeps(), { ...input("mb", [4, 5]), maxCredits: pageCredits("rich", 1) * 1.5 });
+      expect(result.indexed).toEqual([4]);
+      expect(result.failed).toEqual([{ page: 5, reason: "credit-limit" }]);
+      const [spent] = (await db.query<{ spent: number }>(`select coalesce(sum(cost_cents), 0)::float8 as spent from usage_events
+        where run_id = 'mb' and metric in ('ingest-page-fast', 'ingest-page-ocr', 'ingest-page-rich')`)).rows;
+      expect(spent!.spent).toBeCloseTo(pageCredits("rich", 1), 9);
+      await db.exec(`delete from usage_events where run_id = 'mb'; delete from project_runs where id = 'mb'`);
+    });
+
+    it("a run pinned below the Smartest class makes no model read, though the project now allows one", async () => {
+      await reset();
+      // Pinned Auto on an earlier range; the project has since been raised to Smartest (see beforeAll).
+      await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, artifacts)
+        values (100, 'mp', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1, '{"run:page-billing-option-class":"ocr"}')`);
+      let modelReads = 0;
+      const base = deps() as { materializer: Record<string, unknown> };
+      const counting = { ...base, materializer: { ...base.materializer, ops: { ...ocrOps, async ocrPage(d: never, page: number, ctx: never) { modelReads += 1; return await ocrOps.ocrPage!(d, page, ctx); } } } } as never;
+      await runMaterializeRange(counting, input("mp", [3, 4]));
+      expect(modelReads).toBe(0);
+      const rows = (await db.query<{ page: number; metric: string; cost: number }>(`
+        select coalesce(metadata->>'page', metadata->>'pageNumber')::int as page, metric, cost_cents::float8 as cost
+        from usage_events where run_id = 'mp' and metric in ('ingest-page-fast', 'ingest-page-ocr', 'ingest-page-rich') order by 1`)).rows;
+      // Page 4 has a text layer and bills the Auto price; page 3 (no text layer) is not read by a model and bills nothing.
+      expect(rows.map((row) => [row.page, row.metric])).toEqual([[4, "ingest-page-fast"]]);
+      expect(rows[0]!.cost).toBeCloseTo(pageCredits("ocr", 1), 9);
+      await db.exec(`delete from usage_events where run_id = 'mp'; delete from project_runs where id = 'mp'`);
+    });
 
     it("stamps an OCR-read page with its Rich charge, so a later query charges it nothing", async () => {
       await reset();

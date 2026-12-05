@@ -141,16 +141,21 @@ export class Store extends PostgresRunLedger {
    */
   async fleetAdvertises(capability: WorkerCapability): Promise<boolean> {
     try {
-      const [row] = await this.sql<{ live: number; lacking: number }[]>`
-        select count(*)::int as live, count(*) filter (where not (${capability} = any(capabilities)))::int as lacking
-        from worker_capabilities
-        where stopped_at is null and last_seen_at > now() - interval '90 seconds'
-      `;
-      return (row?.live ?? 0) > 0 && (row?.lacking ?? 1) === 0;
+      return await this.fleetAdvertisesOrThrow(capability);
     } catch (error) {
       console.warn(`[worker-capabilities] fleet check for ${capability} failed: ${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
+  }
+
+  /** fleetAdvertises, with a failed check thrown: for a caller that retries rather than decide on an error. */
+  async fleetAdvertisesOrThrow(capability: WorkerCapability): Promise<boolean> {
+    const [row] = await this.sql<{ live: number; lacking: number }[]>`
+      select count(*)::int as live, count(*) filter (where not (${capability} = any(capabilities)))::int as lacking
+      from worker_capabilities
+      where stopped_at is null and last_seen_at > now() - interval '90 seconds'
+    `;
+    return (row?.live ?? 0) > 0 && (row?.lacking ?? 1) === 0;
   }
 
   /** Whether the app has enforced billing (Stripe configured); false before migration 0026. */

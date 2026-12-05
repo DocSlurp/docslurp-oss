@@ -1,5 +1,5 @@
 import { ApplicationFailure } from "@temporalio/common";
-import { QUALITY_RANK, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
+import { PAGE_CHARGE_METRICS, QUALITY_RANK, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
@@ -8,6 +8,7 @@ import { DocumentOutOfScopeError, isMissingDocumentError } from "../db/missing-d
 import { recordMaterializedPageFee, staleStampSql } from "../db/page-base-fee.js";
 import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
 import type { Store } from "../db/store.js";
+import { pinMaterializingRunOptionPageClass } from "../pipeline/option-page-class.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { coerceIndexingModeForFlag, coerceMarkdownExtractionForVmFloor } from "../pipeline/stage-execution.js";
 import type { MaterializeResult } from "../temporal/materialize-ranges.js";
@@ -160,6 +161,12 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const document = await store.loadDocument(input.documentId, { orgId: loaded.orgId ?? null });
   const run = coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(await withSourcePipeline(sql, loaded, document.id)));
   const state = WorkflowState.create(run, [document]);
+  // Flat per-option pricing: a query or backfill run is pinned here, on its first range (a full-index run was pinned at
+  // its start). First writer wins, so every range of the run prices alike (pipeline/option-page-class.ts).
+  // A full-index run pays page charges through the run path and was pinned (or not) by the release that started it.
+  if (run.kind !== "full-index") {
+    await pinMaterializingRunOptionPageClass(sql, state, async () => (await store.fleetAdvertisesOrThrow("billing.option-page-class")) === true, PAGE_CHARGE_METRICS);
+  }
   // Full-index runs label their pages 'full-index'; query/backfill keep the requested reason.
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 
