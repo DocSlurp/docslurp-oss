@@ -1,4 +1,5 @@
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { discoverTableRegion, pageHoldsAnyTable, scanTableRegion, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
 import { FIGURE_CHARTS_SCHEMA, FIGURE_CHARTS_SLOT, figureChartsHaveWork, figureChartsObjectName, figureChartsRequest, takeFigureCharts, validateFigureCharts, type TakenFigureCharts } from "../chart-export/figure-charts.js";
 import { createHash } from "node:crypto";
@@ -2019,16 +2020,33 @@ export class ExtractMarkdownStage implements Stage {
         ? withEncodingRoutes(candidate.layoutFacts, check.checked.facts, { mathRead }).layout
         : pageLayoutFactsFromDopplerFacts(check.checked.facts, { mathRead })
       : undefined;
-    if (mixedRasterRegionsEnabled() && ladderSkipsOcr(state.run.pipeline) && state.run.pipeline.visionFallback) {
+    const mixedRegions = mixedRasterRegionsEnabled() && ladderSkipsOcr(state.run.pipeline) && state.run.pipeline.visionFallback;
+    const tableRegions = tableRegionReadsAllowed(state.run.pipeline) && state.run.pipeline.visionFallback;
+    if (mixedRegions || tableRegions) {
       const measured = pageLayoutFactsFromDopplerFacts(check.checked.facts);
       const base = layoutFacts ?? candidate.layoutFacts ?? measured;
+      const texts = tableRegions && ocrPages.size ? pageAlignedTexts(winningText, pageCount) : null;
       let enriched: typeof base | undefined;
+      const counts: Record<string, number> = {};
       for (const [pageNumber, layout] of measured) {
-        const region = !ocrPages.has(pageNumber) && discoverMixedRasterRegion(layout);
+        const facts = check.checked.facts.pages.get(pageNumber);
+        // A table region (facts-routed, lib/table-region.ts) comes first: it is the narrower read. A scanned page OCR read is
+        // a table region when its OCR text reads like a flattened table and holds no table already.
+        let region: NonNullable<typeof layout.mixedRasterRegion> | null = null;
+        if (tableRegions && facts) {
+          if (!ocrPages.has(pageNumber)) region = discoverTableRegion(facts);
+          else if (texts) {
+            const text = texts[pageNumber - 1] ?? "";
+            region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text);
+          }
+        }
+        if (!region && mixedRegions && !ocrPages.has(pageNumber)) region = discoverMixedRasterRegion(layout) || null;
         if (!region) continue;
+        counts[region.source ?? "mixed"] = (counts[region.source ?? "mixed"] ?? 0) + 1;
         enriched ??= new Map(base);
         enriched.set(pageNumber, { ...(base.get(pageNumber) ?? layout), mixedRasterRegion: region });
       }
+      if (Object.keys(counts).length) console.log(`[table-region] document=${document.id} regions=${JSON.stringify(counts)}`);
       layoutFacts = enriched ?? layoutFacts;
     }
     return {

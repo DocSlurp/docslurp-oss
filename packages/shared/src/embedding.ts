@@ -1308,6 +1308,12 @@ export const mixedRasterRegionSchema = z.object({
   bbox: z.object({ x: z.number().nonnegative(), y: z.number().nonnegative(), width: z.number().positive(), height: z.number().positive() }),
   widthPt: z.number().positive(),
   heightPt: z.number().positive(),
+  /**
+   * `table`: a facts-routed table region (worker lib/table-region.ts), read with the table-region prompt and kept only when
+   * the read is a table. Absent: a mixed raster region (any content). `source` says what found it, for the record.
+   */
+  kind: z.literal("table").optional(),
+  source: z.enum(["raster", "outlined", "grid", "scan"]).optional(),
 });
 
 export const adaptivePageRoutingEntrySchema = z.object({
