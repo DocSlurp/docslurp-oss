@@ -33,6 +33,7 @@ import {
   pricingRequired,
   type AutomaticCallKind,
   type AutomaticCallValueInput,
+  type PageMode,
 } from "./pricing-provider.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
 
@@ -317,7 +318,7 @@ export function automaticCallValue(
   model: string,
   tokens: { inputTokens: number; outputTokens: number },
   role: AutomaticCallRole = "pick",
-  extra: { primaryBilled?: boolean; billsPage?: boolean } = {},
+  extra: { primaryBilled?: boolean; billsPage?: boolean; pageClass?: PageMode | null } = {},
 ): { value: number | null } | { error: string } {
   let provider;
   try {
@@ -330,7 +331,7 @@ export function automaticCallValue(
   }
   let value: unknown;
   try {
-    value = provider.automaticCallValueUsd({ kind, model, role, ...tokens, ...(role === "fallback" && extra.primaryBilled !== undefined ? { primaryBilled: extra.primaryBilled } : {}), ...(role === "fallback" && extra.billsPage !== undefined ? { billsPage: extra.billsPage } : {}) });
+    value = provider.automaticCallValueUsd({ kind, model, role, ...tokens, ...(role === "fallback" && extra.primaryBilled !== undefined ? { primaryBilled: extra.primaryBilled } : {}), ...(role === "fallback" && extra.billsPage !== undefined ? { billsPage: extra.billsPage } : {}), ...(kind === "page-transcription" && extra.pageClass ? { pageClass: extra.pageClass } : {}) });
   } catch (error) {
     return { error: `the pricing provider's automatic call value failed (${error instanceof Error ? error.message.slice(0, 80) : "error"})` };
   }
@@ -361,6 +362,11 @@ export function automaticCallMarginDecision(
      * `fallback`, whatever its role. The role still sets the billed value the provider states.
      */
     fallbackStep?: boolean;
+    /**
+     * page-transcription only: the option class of the page the call reads (AutomaticCallValueInput.pageClass), so the
+     * provider values it at that page's list price. Omitted for reads valued as before (table and region reads, escalations).
+     */
+    pageClass?: PageMode | null;
   } = {},
 ): AutomaticCallDecision {
   const now = options.now ?? Date.now();
@@ -385,7 +391,7 @@ export function automaticCallMarginDecision(
   if (routeBilling(route) === "private") {
     return { ...base, allowed: true, reason: "private-route", valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };
   }
-  const value = automaticCallValue(kind, model, tokens, options.role ?? "pick", { primaryBilled: options.primaryBilled, billsPage: options.billsPage });
+  const value = automaticCallValue(kind, model, tokens, options.role ?? "pick", { primaryBilled: options.primaryBilled, billsPage: options.billsPage, pageClass: options.pageClass });
   if ("error" in value) return refuse(value.error);
   if (value.value === null) {
     return { ...base, allowed: true, reason: "not-billed", valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };

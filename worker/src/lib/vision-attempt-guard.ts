@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PageMode } from "@docslurp/shared";
 
 import { configuredVisionModel, maxCatalogWorstCaseVisionRequestCents, worstCaseVisionRequestCents } from "./vision-pricing.js";
 
@@ -320,6 +321,11 @@ export interface VisionRequestGate {
   observed?(usage: VisionObservedUsage): Promise<void>;
   /** The latest admitted request billed `billedCents`, above the `boundCents` it was admitted at. */
   overrun?(overrun: { route: VisionRouteKey; billedCents: number; boundCents: number }): Promise<void>;
+  /**
+   * The run's option class under flat per-option pricing (pipeline/option-page-class.ts), or null: the margin gate values a
+   * page read at that class's list price (AutomaticCallValueInput.pageClass). Absent: valued as before.
+   */
+  readonly pageClass?: PageMode | null;
 }
 
 /** Provider-reported usage of one request. */
@@ -702,6 +708,8 @@ export function findVisionGuardStop(error: unknown): VisionGuardStop | null {
 
 export interface VisionGuardHost {
   run: { id: string; orgId?: string | null };
+  /** The run's usage ledger, when the host has one: its option class values page reads at the margin gate. */
+  usageLedger?: { optionPageClass?: () => PageMode | null };
   /**
    * The shared ledger, set by loadRunState from the store. Absent (undefined) only in store-less runs,
    * which count per process; null marks a store-backed run without one, which refuses every request.
@@ -713,10 +721,15 @@ export class VisionRunGuard {
   private stopped: VisionGuardStop | null = null;
 
   constructor(
-    private readonly run: { id: string; orgId: string | null },
+    private readonly run: { id: string; orgId: string | null; pageClass?: () => PageMode | null },
     private readonly config: VisionGuardConfig,
     private readonly backend: VisionAttemptBackend,
   ) {}
+
+  /** The run's option class under flat per-option pricing, or null (VisionRequestGate.pageClass). */
+  get pageClass(): PageMode | null {
+    return this.run.pageClass?.() ?? null;
+  }
 
   /** The sticky refusal, once a count limit was reached. */
   get stop(): VisionGuardStop | null {
@@ -855,6 +868,10 @@ export class VisionCallGate implements VisionRequestGate {
 
   constructor(private readonly guard: VisionRunGuard, readonly target: VisionAttemptTarget) {}
 
+  get pageClass(): PageMode | null {
+    return this.guard.pageClass;
+  }
+
   async admit(request: { weightCents?: number; route?: VisionRouteKey | null } = {}): Promise<void> {
     if (this.finished) throw new Error("vision call gate already finished");
     const weight = request.weightCents !== undefined && request.weightCents > 0 ? request.weightCents : defaultVisionRequestWeightCents();
@@ -912,7 +929,9 @@ const guards = new WeakMap<object, VisionRunGuard>();
 export function visionGuardFor(host: VisionGuardHost): VisionRunGuard {
   let guard = guards.get(host);
   if (!guard) {
-    guard = new VisionRunGuard({ id: host.run.id, orgId: host.run.orgId ?? null }, resolveVisionGuardConfig(),
+    const ledger = host.usageLedger;
+    guard = new VisionRunGuard({ id: host.run.id, orgId: host.run.orgId ?? null, pageClass: () => ledger?.optionPageClass?.() ?? null },
+      resolveVisionGuardConfig(),
       host.visionAttempts === null ? missingBackend : host.visionAttempts ?? processBackend);
     guards.set(host, guard);
   }

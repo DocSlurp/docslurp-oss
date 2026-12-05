@@ -65,6 +65,9 @@ export async function resolveWorkerCapabilities(probes: WorkerCapabilityProbes):
   // Charges Fast per document when a document completes (db/page-base-fee.ts); needs the schema that refuses an older worker's
   // run-wide charge on such a run.
   if (ocrSettlement && fastPerDocument) capabilities.push("billing.fast-per-document");
+  // Prices every page of a run pinned to an option class at that class (pipeline/option-page-class.ts). Code-level; it relies
+  // on the same settlement schema as the classes above (an OCR then Rich read of a page settles to one option price).
+  if (ocrSettlement && fastPerDocument) capabilities.push("billing.option-page-class");
   if (leases) capabilities.push("billing.credit-leases");
   if (lexical) capabilities.push("search.early-lexical");
   // Only a worker whose PDF provider converts batches can run a first pass: without it the fleet never records one.

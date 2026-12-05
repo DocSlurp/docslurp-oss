@@ -48,6 +48,7 @@ import type { PageRangeSlice } from "../temporal/shared.js";
 import { HungWorkError } from "../lib/hung-work.js";
 import { runWithPrivacyAuditScope } from "../lib/privacy-guard.js";
 import { pinRunFastPerDocument, pinRunPageBillingRules } from "../db/page-base-fee.js";
+import { pinRunOptionPageClass } from "./option-page-class.js";
 import { pinRunOcrPageClass } from "./ocr-page-class.js";
 import { pinRunRoutingVersion } from "../lib/vision-routing-v2.js";
 import { ProgressTracker, resolveStageStallTimeoutMs, runWithProgressTracker } from "../lib/work-progress.js";
@@ -294,6 +295,9 @@ export function createStageExecution(deps: {
     // only when every live worker advertises it (db/page-base-fee.ts pinRunFastPerDocument).
     const completedDocuments = documents.some((document) => document.status === "completed"
       && ![...(state.documentStages.get(document.id)?.values() ?? [])].some((checkpoint) => (checkpoint.stats as { deduplicated?: unknown } | undefined)?.deduplicated === true));
+    // Flat per-option page pricing: decided first, on the run's first start only, and only when every live worker advertises
+    // it (pipeline/option-page-class.ts).
+    await pinRunOptionPageClass(state, async () => (await store.fleetAdvertises("billing.option-page-class")) === true, { completedDocuments });
     const fastPerDocument = await pinRunFastPerDocument(state, async () => (await store.fleetAdvertises("billing.fast-per-document")) === true, { completedDocuments });
     const pageBillingRules = pinRunPageBillingRules(state);
     // The OCR page class, pinned the same way: on only when every live worker advertises it (pipeline/ocr-page-class.ts).

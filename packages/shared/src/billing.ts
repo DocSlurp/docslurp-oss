@@ -316,11 +316,13 @@ export interface RunMeasuredPages { fastPages: number; ocrFrames: number }
  * boost. The one price both the worker's page-basis spend check and the spend-paused resume sweep weigh. Non-finite or
  * negative counts are refused (thrown), never read as nothing owed.
  */
-export function runMeasuredPagesCredits(pages: RunMeasuredPages, speedBoost: boolean | undefined = false): number {
+export function runMeasuredPagesCredits(pages: RunMeasuredPages, speedBoost: boolean | undefined = false, optionClass: PageMode | null = null): number {
   for (const value of [pages.fastPages, pages.ocrFrames]) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`invalid measured page count ${value}`);
   }
-  const credits = (pages.fastPages > 0 ? pageCredits("fast", pages.fastPages) : 0) + (pages.ocrFrames > 0 ? pageCredits("ocr", pages.ocrFrames) : 0);
+  // A run on flat per-option pricing (optionPageClass) bills every page, frames included, at its option's class.
+  const credits = (pages.fastPages > 0 ? pageCredits(optionClass ?? "fast", pages.fastPages) : 0)
+    + (pages.ocrFrames > 0 ? pageCredits(optionClass ?? "ocr", pages.ocrFrames) : 0);
   return credits * speedBoostMultiplier(speedBoost);
 }
 
@@ -628,6 +630,32 @@ export function pipelineProfileIdFor(pipeline: { quality?: QualityMode | null; l
   const ladderPipeline = pipeline as Parameters<typeof pageReadingQuality>[0];
   if (pageReadingQuality(ladderPipeline) === "fast") return "fast";
   return effectiveLadder(ladderPipeline).maxRung === "intelligent" ? "smartest" : "fastest";
+}
+
+/**
+ * Flat per-option page pricing (owner decision 2026-12-05): every page of a job bills at its processing option's list
+ * class, whatever read it. Text (`fast` profile) bills `fast`, Auto (`fastest`) bills `ocr`, Smartest bills `rich`.
+ * Visual indexing (`indexingMode: "visual"`) embeds every page image with a model, so it bills `rich` whatever the
+ * quality. The class decides the price only: which reader ran is still recorded (the charge's metric and `readBy`).
+ */
+export const OPTION_PAGE_CLASS: Readonly<Record<PipelineProfileId, PageMode>> = { fast: "fast", fastest: "ocr", smartest: "rich", visual: "rich" };
+
+/**
+ * DOCSLURP_OPTION_PAGE_PRICING: `off` (or `0`, `false`) keeps per-read pricing (each page priced by what read it). Default
+ * on. The worker pins new runs to option pricing only while this is on (and every live worker supports it); quotes and
+ * estimates price by option while it is on.
+ */
+export function optionPagePricingEnabled(env: Readonly<Record<string, string | undefined>> = typeof process !== "undefined" ? process.env : {}): boolean {
+  const raw = env.DOCSLURP_OPTION_PAGE_PRICING?.trim().toLowerCase();
+  return !(raw === "off" || raw === "0" || raw === "false");
+}
+
+/** The page class every page of a run with this pipeline bills at under flat per-option pricing (OPTION_PAGE_CLASS). */
+export function optionPageClass(pipeline: { quality?: QualityMode | null; ladder?: unknown; indexingMode?: unknown }): PageMode {
+  // Visual indexing is live only with DOCSLURP_DEFERRED_PROFILES=1 (deferred-indexing.ts effectiveIndexingMode); with the
+  // flag off a stored "visual" mode runs, and bills, as full indexing.
+  if (pipeline.indexingMode === "visual" && typeof process !== "undefined" && process.env.DOCSLURP_DEFERRED_PROFILES === "1") return "rich";
+  return OPTION_PAGE_CLASS[pipelineProfileIdFor(pipeline)];
 }
 
 export type QualityModeInfo = {

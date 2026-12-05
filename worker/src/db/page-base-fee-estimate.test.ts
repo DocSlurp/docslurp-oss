@@ -51,7 +51,8 @@ function testEstimateIngest(input: IngestEstimateInput): IngestEstimate {
   return { ...open, fastPages, ocrPages, richPages, credits: { totalCredits: breakdown.fast + breakdown.ocr + breakdown.rich, breakdown } };
 }
 
-const env = { STRIPE_SECRET_KEY: "sk_test" };
+// The worker charges below run without an option-class pin (per-read pricing), so the estimate prices per read too.
+const env = { STRIPE_SECRET_KEY: "sk_test", DOCSLURP_OPTION_PAGE_PRICING: "off" };
 const plain = (quality: "fastest" | "smartest"): PipelineFeatures => ({
   ...normalizePipelineFeatures(defaultPipelineFeatures), ...pipelineFieldsForQuality(quality, { readScans: true }),
   summarize: false, outputSchema: undefined, graphRag: false, propositionIndex: false,

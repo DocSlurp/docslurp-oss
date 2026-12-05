@@ -174,7 +174,9 @@ export async function persistRunUsageEvents(args: {
   const charged = chargedVisionTickets(usageEvents);
   const orgId = runUsageScope(state).orgId;
   if (charged.tickets.length > 0 && orgId) {
-    const insertedIds = new Set(inserted.map((row) => row.id));
+    // Only a charge that adds credits releases its request: under flat per-option pricing a model read of a page the run
+    // already charged settles to 0 (migration 0185), so it stays an uncharged read in the org's budget.
+    const insertedIds = new Set(inserted.filter((row) => Number(row.cost_cents ?? 0) > 0).map((row) => row.id));
     // An OCR charge the database skipped because the run already charged the page Rich (migration 0185): the read is
     // covered by that charge, so its request is a charged one too.
     const skippedOcr = charged.eventIds.filter((id) => id.startsWith("ocr:") && !insertedIds.has(id));
@@ -233,7 +235,7 @@ export function runUsageEventStatements(args: {
       released as (
         delete from vision_org_attempts a
         using unnest(${client.array(charged.eventIds)}::text[], ${client.array(charged.tickets)}::text[]) as t(event_id, ticket)
-        where a.org_id = ${orgId} and a.id = t.ticket and (t.event_id in (select id from inserted)
+        where a.org_id = ${orgId} and a.id = t.ticket and (t.event_id in (select id from inserted where cost_cents > 0)
           -- An OCR charge skipped because the run already charged the page Rich (migration 0185) is covered by that charge.
           or (t.event_id like 'ocr:%' and t.event_id not in (select id from inserted)
             and exists (select 1 from usage_events e where e.id = 'rich:' || substr(t.event_id, 5) and e.run_id = ${state.run.id})))

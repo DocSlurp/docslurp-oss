@@ -13,6 +13,7 @@ import {
   pageUpgradeCredits,
   runMeasuredPagesCredits,
   speedBoostMultiplier,
+  type PageMode,
   type RunMeasuredPages,
 } from "@docslurp/shared";
 
@@ -138,7 +139,7 @@ export interface PageBasisState {
   /** The generation claimed by the activity input, including legacy activities without a generation. */
   readonly executionGeneration?: string | null;
   readonly run: ProjectRun;
-  readonly usageLedger: { readonly pendingBillableCents: number };
+  readonly usageLedger: { readonly pendingBillableCents: number; readonly optionPageClass?: () => PageMode | null };
 }
 
 /** The page count admission priced for a document: durable (migration 0130), never the count a measurement wrote. */
@@ -257,7 +258,7 @@ export class PageBasis {
     // The read, the charges still buffered here, and everything the run measured that no charge covers yet: a read never
     // spends balance a measured document of the run already owes at completion.
     const owed = await this.runOwedAll();
-    const credits = runMeasuredPagesCredits({ fastPages: 0, ocrFrames: pages }, this.speedBoost()) + this.state.usageLedger.pendingBillableCents + owed;
+    const credits = runMeasuredPagesCredits({ fastPages: 0, ocrFrames: pages }, this.speedBoost(), this.optionClass()) + this.state.usageLedger.pendingBillableCents + owed;
     const outcome = await this.checkCharge(run, credits);
     return { funded: !outcome.paused && !outcome.blocked, paused: outcome.paused, credits };
   }
@@ -272,7 +273,8 @@ export class PageBasis {
     const run = this.chargeableRun();
     const pending = this.state.usageLedger.pendingBillableCents;
     if (charge.kind === "page-upgrade") {
-      const perPage = pageUpgradeCredits(charge.from, charge.to) * this.boost();
+      // Under flat per-option pricing a page bills its option's class whatever reads it: an upgrade read owes nothing more.
+      const perPage = this.optionClass() ? 0 : pageUpgradeCredits(charge.from, charge.to) * this.boost();
       const owed = await this.runOwedAll();
       return await this.ledger.largestFundedCharge(run, max, (n) => perPage * n + pending + owed);
     }
@@ -280,9 +282,9 @@ export class PageBasis {
     // What admission priced (durable), never the frames a previous attempt recorded as the page count.
     const intake = intakePagesOf(charge.document);
     const others = await this.ledger.runMeasurements(run.id, charge.document.id, PAGE_READ_METRICS);
-    const othersOwe = runMeasuredPagesCredits(others, this.speedBoost());
+    const othersOwe = runMeasuredPagesCredits(others, this.speedBoost(), this.optionClass());
     const frames = await this.ledger.largestFundedCharge(run, max,
-      (n) => extraCreditsForMeasuredPages(pipeline, intake, n, null, { mode: "ocr" }) + othersOwe + pending);
+      (n) => extraCreditsForMeasuredPages(pipeline, intake, n, null, { mode: this.optionClass() ?? "ocr" }) + othersOwe + pending);
     return Math.max(1, Math.min(max, frames));
   }
 
@@ -313,11 +315,11 @@ export class PageBasis {
     const change = { persisted, pageCount: document.pageCount, billingPages: document.billingPages ?? null };
     if (frames <= intake) return change;
     const pipeline = this.pipeline();
-    const own = extraCreditsForMeasuredPages(pipeline, intake, frames, null, { mode: "ocr" });
+    const own = extraCreditsForMeasuredPages(pipeline, intake, frames, null, { mode: this.optionClass() ?? "ocr" });
     if (!(own > 0)) return change;
     const chargeable = this.chargeableRun();
     // The frames themselves are in the run-wide sum (uncharged frames past intake); only the feature extra is added here.
-    const features = own - extraCreditsForMeasuredPages(pipeline, intake, frames, null, { mode: "ocr", features: false });
+    const features = own - extraCreditsForMeasuredPages(pipeline, intake, frames, null, { mode: this.optionClass() ?? "ocr", features: false });
     const owed = await this.runOwed(document, intake);
     const credits = features + owed.credits;
     const outcome = await this.checkCharge(chargeable, credits);
@@ -344,10 +346,10 @@ export class PageBasis {
     // The Fast fee on measured pages is charged only when the run completes, so the balance shows none of them yet: the one
     // run-wide sum adds every document of the run. Features are charged as their stages run (and checked there), so only this
     // document's feature extra is added.
-    const own = extraCreditsForMeasuredPages(pipeline, intakePages, pages, measurement.method);
+    const own = extraCreditsForMeasuredPages(pipeline, intakePages, pages, measurement.method, { mode: this.optionClass() ?? "fast" });
     if (!(own > 0)) return change;
     const chargeable = this.chargeableRun();
-    const features = own - extraCreditsForMeasuredPages(pipeline, intakePages, pages, measurement.method, { features: false });
+    const features = own - extraCreditsForMeasuredPages(pipeline, intakePages, pages, measurement.method, { mode: this.optionClass() ?? "fast", features: false });
     const owed = await this.runOwed(document, intakePagesOf(document));
     const credits = features + owed.credits;
     const outcome = await this.checkCharge(chargeable, credits);
@@ -367,13 +369,13 @@ export class PageBasis {
     const others = await this.ledger.runMeasurements(this.state.run.id, document.id, PAGE_READ_METRICS);
     const own = documentMeasuredPages(document, Math.max(0, Number(others.documentChargedPages) || 0), intake);
     const total = { fastPages: others.fastPages + own.fastPages, ocrFrames: others.ocrFrames + own.ocrFrames };
-    return { credits: runMeasuredPagesCredits(total, this.speedBoost()), pages: total.fastPages + total.ocrFrames };
+    return { credits: runMeasuredPagesCredits(total, this.speedBoost(), this.optionClass()), pages: total.fastPages + total.ocrFrames };
   }
 
   /** What the run owes for measured pages no charge covers yet, over every document (durable, run_measured_pages). */
   private async runOwedAll(): Promise<number> {
     const all = await this.ledger.runMeasurements(this.state.run.id, null, PAGE_READ_METRICS);
-    return runMeasuredPagesCredits(all, this.speedBoost());
+    return runMeasuredPagesCredits(all, this.speedBoost(), this.optionClass());
   }
 
   /** The ledger's charge check; a credit amount that is not a finite number is refused, never read as nothing owed. */
@@ -404,6 +406,11 @@ export class PageBasis {
 
   private speedBoost(): boolean {
     return this.state.run.pipeline?.speedBoost === true;
+  }
+
+  /** The run's option class under flat per-option pricing (pipeline/option-page-class.ts): measured pages owe its price. */
+  private optionClass(): PageMode | null {
+    return this.state.usageLedger.optionPageClass?.() ?? null;
   }
 
   private boost(): number {

@@ -1,4 +1,5 @@
 import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
+import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
@@ -527,6 +528,7 @@ export async function executeVisionRuntime(args: {
     const primaryDecision = tableDecision ?? (args.gate && inheritedDefault && !args.tablePage
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
           kind: "page-transcription",
+          pageClass: marginPageClass(args.gate.pageClass),
           route: primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri),
         })
       : null);
@@ -645,7 +647,9 @@ export async function executeVisionRuntime(args: {
         for (const [at, candidate] of ceilings.entries()) {
           const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : visionAutomaticRoute(step.uri);
           await prepareAutomaticCallPrices("page-transcription", [route]);
-          const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead };
+          const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead,
+            // A table page read's fallback is valued as before (option-page-class.ts marginPageClass).
+            pageClass: args.tablePage ? null : marginPageClass(args.gate.pageClass) };
           const candidateDecision = at < ceilings.length - 1
             ? automaticCallMarginDecision("page-transcription", route, options)
             : admitAutomaticCall("page-transcription", route, "vision fallback model", options);

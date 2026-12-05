@@ -45,7 +45,8 @@ function testEstimateIngest(input: IngestEstimateInput): IngestEstimate {
   return { ...open, fastPages, ocrPages, richPages, credits: { totalCredits: breakdown.fast + breakdown.ocr + breakdown.rich, breakdown } };
 }
 
-const env = { STRIPE_SECRET_KEY: "sk_test" };
+// Per-read pricing (each page priced by what read it): option pricing has its own block below.
+const env = { STRIPE_SECRET_KEY: "sk_test", DOCSLURP_OPTION_PAGE_PRICING: "off" };
 const base = normalizePipelineFeatures(defaultPipelineFeatures);
 /** Optional features off, so page charges are compared alone. */
 const plain = (features: PipelineFeatures): PipelineFeatures => ({ ...features, summarize: false, outputSchema: undefined, graphRag: false, propositionIndex: false } as PipelineFeatures);
@@ -229,5 +230,38 @@ describe("run estimate high end covers the charge that follows", () => {
     const estimate = estimatePipelineWork({ features, stages, pages: 80, documents: 10, env });
     expect(estimate.credits!.high - pagesOnly).toBeGreaterThanOrEqual(charge);
     expect(estimate.basis).toMatch(/text-dense documents/);
+  });
+});
+
+describe("run estimate under flat per-option pricing: pages x the option's list price", () => {
+  const optionEnv = { STRIPE_SECRET_KEY: "sk_test" };
+  beforeEach(() => {
+    installTestPricing({ ...DISTINCT_TEST_PRICING, estimateIngest: testEstimateIngest, estimateHighRichPagesPerRead: () => TEST_HIGH_RICH_PAGES_PER_READ });
+  });
+  afterEach(() => resetPricingProviderForTests());
+  const pages = 400;
+  const text = plain({ ...base, ...pipelineFieldsForQuality("fastest", { readScans: false }) } as PipelineFeatures);
+
+  for (const [label, features, price] of [
+    ["Text", text, fast],
+    ["Auto", at("fastest"), ocr],
+    ["Smartest", at("smartest"), rich],
+  ] as const) {
+    it(`${label}: a full run quotes exactly pages x the option price at both ends, with no planning units`, () => {
+      const estimate = estimatePipelineWork({ features, stages: full(features), pages, documents: 4, env: optionEnv });
+      expect(estimate.credits!.low).toBeCloseTo(pages * price, 6);
+      expect(estimate.credits!.high).toBeCloseTo(pages * price, 6);
+      expect(estimate.basis).toMatch(/per-page list price/);
+      expect(estimate.basis).not.toMatch(/Rich|Fast|OCR/);
+    });
+  }
+
+  it("Office pages bill the option price too; a reindex that reads no page pays its completion share of it", () => {
+    const features = at("smartest");
+    const withOffice = estimatePipelineWork({ features, stages: full(features), pages, documents: 4, fastOnlyPages: 100, env: optionEnv });
+    expect(withOffice.credits!.high).toBeCloseTo(pages * rich, 6);
+    const reindex = estimatePipelineWork({ features, stages: subsetStages(features, ["index"]).stageOrder, pages, documents: 4, env: optionEnv });
+    expect(reindex.credits!.high).toBeLessThanOrEqual(pages * rich + 1e-6);
+    expect(reindex.credits!.low).toBeLessThanOrEqual(reindex.credits!.high);
   });
 });

@@ -11,7 +11,7 @@
  */
 import { admitAutomaticCall, type AutomaticCallDecision, type AutomaticCallRole, type AutomaticCallRoute } from "./automatic-call-margin.js";
 import { isAutomaticSelectionDenied } from "./automatic-model-selection.js";
-import type { AutomaticCallKind } from "./pricing-provider.js";
+import type { AutomaticCallKind, PageMode } from "./pricing-provider.js";
 import { normalizeHostedModelRef } from "./model-uri.js";
 import { resolvePipelineTextModel, type PipelineFeatures, type PipelineTextOperation } from "./pipeline.js";
 import { isProhibitedRoutingModelId, MAX_OUTPUT_USD_PER_MTOK_EXCLUSIVE } from "./routing-targets.js";
@@ -70,7 +70,7 @@ export class AutomaticCallRefusedError extends ModelCallRefusedError {
 export function assertAutomaticModelCallAllowed(
   ref: string | null | undefined,
   label: string,
-  margin?: { kind: AutomaticCallKind; route?: AutomaticCallRoute; at?: Date; role?: AutomaticCallRole; primaryBilled?: boolean; billsPage?: boolean },
+  margin?: { kind: AutomaticCallKind; route?: AutomaticCallRoute; at?: Date; role?: AutomaticCallRole; primaryBilled?: boolean; billsPage?: boolean; pageClass?: PageMode | null },
 ): AutomaticCallDecision | null {
   const problem = automaticModelCallProblem(ref);
   if (problem) {
@@ -78,7 +78,7 @@ export function assertAutomaticModelCallAllowed(
     throw new ModelCallRefusedError(label, problem);
   }
   if (!margin || !ref?.trim()) return null;
-  const decision = admitAutomaticCall(margin.kind, margin.route ?? { model: ref }, label, { ...(margin.at ? { at: margin.at } : {}), ...(margin.role ? { role: margin.role } : {}), ...(margin.primaryBilled !== undefined ? { primaryBilled: margin.primaryBilled } : {}), ...(margin.billsPage !== undefined ? { billsPage: margin.billsPage } : {}) });
+  const decision = admitAutomaticCall(margin.kind, margin.route ?? { model: ref }, label, { ...(margin.at ? { at: margin.at } : {}), ...(margin.role ? { role: margin.role } : {}), ...(margin.primaryBilled !== undefined ? { primaryBilled: margin.primaryBilled } : {}), ...(margin.billsPage !== undefined ? { billsPage: margin.billsPage } : {}), ...(margin.pageClass ? { pageClass: margin.pageClass } : {}) });
   if (!decision.allowed) throw new AutomaticCallRefusedError(label, decision);
   return decision;
 }

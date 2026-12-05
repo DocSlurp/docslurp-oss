@@ -12,6 +12,7 @@ import {
   richPagesForOutputTokens,
   serviceProfileActive,
   unitChargeMetadata,
+  type PageMode,
 } from "@docslurp/shared";
 
 import type { UsageEvent } from "../models.js";
@@ -104,6 +105,9 @@ export interface PipelineUsageBatch {
  * buffer once the write commits. Events recorded while a checkpoint is in
  * flight stay buffered for the next one.
  *
+ * Flat per-option pricing (pipeline/option-page-class.ts, `optionPageClass`): on a run pinned to an option class every
+ * page charge below is priced at that class, one unit per page, whatever read it; ids, metrics and settlement are unchanged.
+ *
  * Billing: AI and compute events are recorded at provider cost but bill 0
  * credits (priceAiUsageEvent). The billable events are price-card units: a
  * page the OCR route read adds one `ingest-page-ocr` charge here, a page a
@@ -150,6 +154,14 @@ export class PipelineUsageEventLedger {
    * before the class existed: as Rich reads (output-token units). Set by WorkflowState from the run's pin; default yes.
    */
   ocrPageClass: () => boolean = () => true;
+
+  /**
+   * The run's option class under flat per-option pricing (pipeline/option-page-class.ts), or null for per-read pricing. When
+   * set, every page read charge is priced at this class, once per page, whatever read it: an OCR read, a vision read, a
+   * table or region re-read or an escalation, and no output-token units. The charge keeps the reader's metric and id, so a
+   * retried checkpoint or a second reader of the page still adds nothing. Set by WorkflowState from the run's pin.
+   */
+  optionPageClass: () => PageMode | null = () => null;
 
   /**
    * Expected settlement credit of a pending first Rich unit for a page this ledger charged OCR (the database inserts it at
@@ -278,6 +290,7 @@ export class PipelineUsageEventLedger {
     if (this.ocrCharged.has(key) || this.richCharged.has(key)) return;
     const id = `ocr:${this.runId}:${key}`;
     this.ocrCharged.set(key, id);
+    const optionClass = this.optionPageClass();
     const charge: UsageEvent = {
       id,
       provider: UNIT_CHARGE_PROVIDER,
@@ -285,10 +298,11 @@ export class PipelineUsageEventLedger {
       metric: BILLABLE_UNIT_METRICS.ocrPage,
       amount: 1,
       unit: "page",
-      costCents: pageCredits("ocr", 1),
+      costCents: pageCredits(optionClass ?? "ocr", 1),
       inputTokens: 0,
       outputTokens: 0,
-      metadata: unitChargeMetadata({ documentId: page.documentId, pageNumber: page.pageNumber, readBy: event.metric, model: event.model }),
+      metadata: unitChargeMetadata({ documentId: page.documentId, pageNumber: page.pageNumber, readBy: event.metric, model: event.model,
+        ...(optionClass ? { optionClass } : {}) }),
     };
     this.buffer(visionAttemptTicket ? { ...charge, visionAttemptTicket } : charge);
   }
@@ -322,7 +336,9 @@ export class PipelineUsageEventLedger {
     const reader = `${event.metric}:${event.model ?? ""}`;
     readers.set(reader, Math.max(readers.get(reader) ?? 0, outputTokens));
     const total = [...readers.values()].reduce((sum, tokens) => sum + tokens, 0);
-    const owed = richPagesForOutputTokens(total);
+    // Option pricing: one page at the option's class, however long the output (no output-token units).
+    const optionClass = this.optionPageClass();
+    const owed = optionClass ? 1 : richPagesForOutputTokens(total);
     const charged = before?.pages ?? 0;
     this.richCharged.set(key, { pages: Math.max(charged, owed), readers });
     const unit = (n: number) => ({
@@ -332,13 +348,15 @@ export class PipelineUsageEventLedger {
       metric: BILLABLE_UNIT_METRICS.richPage,
       amount: 1,
       unit: "page",
-      costCents: pageCredits("rich", 1),
+      costCents: pageCredits(optionClass ?? "rich", 1),
       inputTokens: 0,
       outputTokens: 0,
-      metadata: unitChargeMetadata({ documentId, pageNumber, readBy: event.metric, model: event.model, outputTokens: total, ...(n > 1 ? { unit: n } : {}) }),
+      metadata: unitChargeMetadata({ documentId, pageNumber, readBy: event.metric, model: event.model, outputTokens: total,
+        ...(n > 1 ? { unit: n } : {}), ...(optionClass ? { optionClass } : {}) }),
     });
-    // The OCR charge this ledger made for the page is credited against the first Rich unit by the database.
-    const ocrCredit = this.ocrCharged.has(key) ? pageCredits("ocr", 1) : 0;
+    // The OCR charge this ledger made for the page is credited against the first Rich unit by the database. Under option
+    // pricing both are the option's price, so a page an OCR read and then a vision read charged pays the option once.
+    const ocrCredit = this.ocrCharged.has(key) ? pageCredits(optionClass ?? "ocr", 1) : 0;
     for (let n = Math.max(1, charged + 1); n <= owed; n += 1) {
       // The vision call's request ticket rides on the page's first charge only: a later read of a charged page stays uncharged.
       this.buffer(n === 1 && visionAttemptTicket ? { ...unit(n), visionAttemptTicket } : unit(n), n === 1 ? ocrCredit : 0);

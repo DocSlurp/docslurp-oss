@@ -1,3 +1,4 @@
+import { runOptionPageClass } from "./option-page-class.js";
 import type { GeoFinalSource } from "../db/geo-final-source.js";
 import { runModelClass, type PrivacyAuditEntry } from "@docslurp/shared";
 import type { StageState, ProjectRunEvent } from "../models.js";
@@ -232,6 +233,8 @@ export class WorkflowState {
     // The run's OCR page class decision (pipeline/ocr-page-class.ts), read when a charge is made: it may be pinned after
     // construction (startRun) or arrive with hydrated artifacts.
     this.usageLedger.ocrPageClass = () => runUsesOcrPageClass(this.artifactLedger);
+    // The run's option class under flat per-option pricing (pipeline/option-page-class.ts), read the same way.
+    this.usageLedger.optionPageClass = () => runOptionPageClass(this.artifactLedger);
     this.pageBasis = PageBasis.unbound(this);
   }
 
