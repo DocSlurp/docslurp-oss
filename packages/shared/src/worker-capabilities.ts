@@ -44,6 +44,8 @@ export const WORKER_CAPABILITIES = [
   "workflow.page-range-shards",
   /** Runs the first pass (firstPass in workflow input): sandboxed PDF batches before the stage loop. */
   "workflow.first-pass",
+  /** Runs `runFirstPassIndex` and leaves a batch's vector index to it (firstPass.overlapIndex in workflow input). */
+  "workflow.first-pass-overlap",
   /** Consumes and renews org credit leases (schema 0052 + 0053 present and leases on in this worker). */
   "billing.credit-leases",
   /** Stamps documents.lexical_searchable_at at embed (schema 0051). */
@@ -116,6 +118,11 @@ export const GATED_FEATURES: readonly GatedFeature[] = [
     flag: "DOCSLURP_FIRST_PASS",
     capability: "workflow.first-pass",
     description: "firstPass recorded in workflow input: PDFs converted in sandboxed batches, searchable as each arrives",
+  },
+  {
+    flag: "DOCSLURP_FIRST_PASS_OVERLAP",
+    capability: "workflow.first-pass-overlap",
+    description: "firstPass.overlapIndex recorded in workflow input: the first pass's vector index runs beside the early stages",
   },
   {
     flag: "WORKER_CREDIT_LEASES",

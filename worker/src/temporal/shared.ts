@@ -245,6 +245,12 @@ export interface StageGroupInput {
 export interface FirstPassInput {
   /** Batches running at once (each one VM). */
   maxParallelBatches: number;
+  /**
+   * Recorded only for a fleet that advertises `workflow.first-pass-overlap`: a batch leaves its documents' vector index to a
+   * separate `runFirstPassIndex` activity, which the workflow runs beside the stage loop's early stages and joins before any
+   * stage that could change those documents' chunks or Markdown. Absent on every older history, which replays unchanged.
+   */
+  overlapIndex?: boolean;
   /** `none`: stop after the first pass (no stage loop for the documents it finished); `auto`: the stage loop follows. */
   afterFirstPass: "auto" | "none";
 }
@@ -265,6 +271,8 @@ export interface FirstPassCountInput {
   runId: string;
   executionGeneration?: string;
   documentIds: string[];
+  /** The batch leaves its embedded documents for `runFirstPassIndex` (FirstPassInput.overlapIndex). */
+  deferIndex?: boolean;
 }
 
 /** ApplicationFailure type of a first-pass activity stopped by run policy (credits, cost cap): the run stops, no handback. */
@@ -282,15 +290,35 @@ export interface FirstPassBatchInput {
   documentIds: string[];
   totalStages: number;
   slotGate?: boolean;
+  /** Leave the documents the batch embedded to a separate index activity (FirstPassInput.overlapIndex). */
+  deferIndex?: boolean;
 }
 
 export interface FirstPassBatchOutput {
   usage: UsageSummary;
   indexed: string[];
+  /** With `deferIndex`: the embedded documents `runFirstPassIndex` indexes next (searchable by keyword already). */
+  deferredIndex?: string[];
   /** Extracted, but the stage loop embeds them (pages need OCR or vision). */
   extracted?: string[];
   handedBack: Array<{ documentId: string; reason: string }>;
   timings: Record<string, number | null>;
+}
+
+export interface FirstPassIndexInput {
+  runId: string;
+  executionGeneration?: string;
+  documentIds: string[];
+  totalStages: number;
+  slotGate?: boolean;
+}
+
+export interface FirstPassIndexOutput {
+  usage: UsageSummary;
+  /** Documents whose index checkpoint is durably completed. */
+  indexed: string[];
+  /** Documents the index stage did not complete: the stage loop's own `index` stage takes them. */
+  unconfirmed: string[];
 }
 
 /**
