@@ -82,6 +82,43 @@ export function tablePageReaderMember(pools: CapabilityPools = activeCapabilityP
   return null;
 }
 
+/**
+ * Consecutive failed table reads (sent and failed: an error, a refusal, a rejected output) after which this process pauses
+ * table reads, and for how long. Each failure costs a request the run's vision attempt guard counts, so a systematic one
+ * (a revoked key, a request shape a provider starts refusing) must not keep counting toward the run's rejection breaker,
+ * which would stop every vision read of the run. While paused, table pages take the run's own read.
+ */
+export const TABLE_READ_PAUSE_AFTER_FAILURES = 5;
+export const TABLE_READ_PAUSE_MS = 10 * 60_000;
+
+let consecutiveFailures = 0;
+let pausedUntil = 0;
+
+/** Whether table reads are paused in this process after repeated failures. */
+export function tablePageReaderPaused(now: number = Date.now()): boolean {
+  return now < pausedUntil;
+}
+
+/** Records a sent table read's outcome; the TABLE_READ_PAUSE_AFTER_FAILURES-th failure in a row pauses table reads. */
+export function recordTablePageReadOutcome(ok: boolean, now: number = Date.now()): void {
+  if (ok) {
+    consecutiveFailures = 0;
+    return;
+  }
+  consecutiveFailures += 1;
+  if (consecutiveFailures >= TABLE_READ_PAUSE_AFTER_FAILURES) {
+    consecutiveFailures = 0;
+    pausedUntil = now + TABLE_READ_PAUSE_MS;
+    console.error(`[table-page-reader] paused minutes=${TABLE_READ_PAUSE_MS / 60_000} after=${TABLE_READ_PAUSE_AFTER_FAILURES} consecutive failed table reads; ` +
+      "table pages take the run's own read meanwhile");
+  }
+}
+
+export function resetTablePageReaderPauseForTests(): void {
+  consecutiveFailures = 0;
+  pausedUntil = 0;
+}
+
 /** A table page read: the member that reads it and the vision config it is sent with. */
 export interface TablePageRead {
   member: LlmPoolMember;

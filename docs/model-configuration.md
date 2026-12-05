@@ -273,7 +273,10 @@ prompt, no named project fallback); region reads, page-router plans and the visi
 page reader's own pages are unchanged, and table pages are not sent to the vision
 page reader while this is on. The read passes the margin gate and the run's
 attempt guard like any page read and bills as one page. When it fails or is
-refused, the page is read again on the run's own route with its own ladder.
+refused, the page is read again on the run's own route with its own ladder, and
+that read keeps its full per-page attempt bound. After five failed table reads in
+a row a worker pauses table reads for ten minutes (logged at error), so a
+systematic failure cannot trip the run's rejection breaker.
 Usage rows and failure metrics carry `tablePageReader` (`luna-low`, or
 `fallback:<reason>`), and the worker logs `[table-page-reader]` per page.
 `DOCSLURP_TABLE_PAGE_READER=off` turns it off (default `luna-low`). Effort `low`

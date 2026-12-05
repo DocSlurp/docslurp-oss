@@ -1,6 +1,6 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { isTablePage, tablePageRead, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
+import { isTablePage, recordTablePageReadOutcome, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -2231,21 +2231,32 @@ export class VisionExtractStage implements Stage {
     limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
   ): Promise<VisionPageOutput> {
     const where = `document=${document.id} page=${image.pageNumber} member=${read.member.id}`;
+    // Paused after repeated failures in this process: the page takes the run's own read, untouched.
+    if (tablePageReaderPaused()) {
+      return await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, limits);
+    }
+    let reason: string;
     try {
       const output = await this.callVisionOnImage(state, document, read.vision, image, signal, usageSink, purpose, limits, undefined, { tablePage: read });
+      recordTablePageReadOutcome(true);
       console.log(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=served`);
       return { ...output, tablePageReader: TABLE_PAGE_READER_LABEL };
     } catch (error) {
       if (signal?.aborted) throw error;
       const stop = findVisionGuardStop(error);
       if (stop && stop.reason !== "route-overrun") throw error;
-      const reason = error instanceof AutomaticCallRefusedError ? "margin" : error instanceof ModelCallRefusedError ? "policy" : visionFallbackReasonCode(error, signal);
+      reason = error instanceof AutomaticCallRefusedError ? "margin" : error instanceof ModelCallRefusedError ? "policy" : visionFallbackReasonCode(error, signal);
+      // A margin or policy refusal sent nothing; only a sent read that failed counts toward the pause.
+      if (reason !== "margin" && reason !== "policy") recordTablePageReadOutcome(false);
       // The error text can quote a provider response: the worker log only, never the page's record.
       console.warn(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=fallback reason=${reason} ` +
         `detail=${JSON.stringify(toError(error).message.slice(0, 300))}`);
-      const output = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, limits, undefined, { tableFallback: reason });
-      return { ...output, tablePageReader: `fallback:${reason}` };
     }
+    // The page's own read keeps every request it had without a sent table read (afterTablePageRead).
+    const sent = reason !== "margin" && reason !== "policy";
+    const output = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, sent ? { ...limits, afterTablePageRead: true } : limits,
+      undefined, { tableFallback: reason });
+    return { ...output, tablePageReader: `fallback:${reason}` };
   }
 
   private async callVisionOnImage(
@@ -2259,7 +2270,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     purpose: VisionAttemptPurpose = "page",
-    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope"> = {},
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "afterTablePageRead"> = {},
     /**
      * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
      * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.

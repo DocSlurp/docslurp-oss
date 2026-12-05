@@ -12,8 +12,8 @@ import type { Config } from "../config.js";
 import { initializeCapabilityPools } from "../lib/capability-pools.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
 import { resetOpenAiResidencyProbeForTests, verifyOpenAiResidency } from "../lib/openai-residency-probe.js";
-import { isTablePage, readTablePageReader, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
-import { MemoryVisionAttemptBackend } from "../lib/vision-attempt-guard.js";
+import { isTablePage, readTablePageReader, recordTablePageReadOutcome, resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, TABLE_READ_PAUSE_MS, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
+import { decideVisionAdmission, MemoryVisionAttemptBackend, resolveVisionGuardConfig } from "../lib/vision-attempt-guard.js";
 import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL } from "../stages/classify-route.js";
 import { legacyPageHints, pageTaskHints, VisionExtractStage } from "../stages/vision-extract.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
@@ -39,6 +39,7 @@ async function attest() {
 }
 
 beforeEach(() => {
+  resetTablePageReaderPauseForTests();
   resetOpenAiResidencyProbeForTests();
   resetActiveCapabilityPoolsForTests();
   setActiveOpenAiResidency(null);
@@ -114,6 +115,29 @@ describe("temperature above effort none", () => {
     expect(visionTemperature("gpt-6-luna", "low")).toBeUndefined();
     expect(visionTemperature("z-ai/glm-5.3-flash", "minimal")).toBe(0);
     expect(visionTemperature("google/gemini-3.1-flash-lite", undefined)).toBe(0);
+  });
+});
+
+describe("the table read's place in the attempt guard and the pause", () => {
+  it("gives the page's own read after a failed table read one more page bound, and nothing more", () => {
+    const config = resolveVisionGuardConfig({});
+    const snapshot = { scoped: true, pageAttempts: config.pageAttempts, runAttempts: 2, runFailures: 2, orgCents: 0, orgSettledCents: 0, routeOverruns: 0, routeCorrection: 1 } as never;
+    const target = { documentId: "d", pageNumber: 1, purpose: "page" as const };
+    expect(decideVisionAdmission(snapshot, target, config, 0.1)?.reason).toBe("page-attempt-limit");
+    expect(decideVisionAdmission(snapshot, { ...target, afterTablePageRead: true }, config, 0.1)).toBeNull();
+    const spent = { ...(snapshot as object), pageAttempts: 2 * config.pageAttempts } as never;
+    expect(decideVisionAdmission(spent, { ...target, afterTablePageRead: true }, config, 0.1)?.reason).toBe("page-attempt-limit");
+  });
+
+  it("pauses after consecutive failures only; a success resets the count; the pause ends", () => {
+    const now = 1_000_000;
+    for (let i = 0; i < TABLE_READ_PAUSE_AFTER_FAILURES - 1; i += 1) recordTablePageReadOutcome(false, now);
+    recordTablePageReadOutcome(true, now);
+    recordTablePageReadOutcome(false, now);
+    expect(tablePageReaderPaused(now)).toBe(false);
+    for (let i = 0; i < TABLE_READ_PAUSE_AFTER_FAILURES; i += 1) recordTablePageReadOutcome(false, now);
+    expect(tablePageReaderPaused(now)).toBe(true);
+    expect(tablePageReaderPaused(now + TABLE_READ_PAUSE_MS)).toBe(false);
   });
 });
 
@@ -228,9 +252,9 @@ describe("vision-extract reads table pages with the table page reader", () => {
     const storage = { downloadToTempFile: async () => join(await mkdtemp(join(process.env.TMPDIR || tmpdir(), "table-reader-")), "page.png") };
     const stage = new VisionExtractStage({} as never, storage as never, {} as never, rasters as never);
     const internals = stage as unknown as { callVisionOnImage: (...args: any[]) => Promise<any>; extractVisionPagesFromCache: (...args: any[]) => Promise<any[]> };
-    const calls: Array<{ page: number; model: string; prompt: string; reader: Record<string, unknown> | undefined }> = [];
-    vi.spyOn(internals, "callVisionOnImage").mockImplementation(async (_state, _doc, vision, image, _signal, _sink, _purpose, _limits, _accept, reader) => {
-      calls.push({ page: image.pageNumber, model: vision.modelUri, prompt: vision.prompt, reader });
+    const calls: Array<{ page: number; model: string; prompt: string; reader: Record<string, unknown> | undefined; limits: Record<string, unknown> | undefined }> = [];
+    vi.spyOn(internals, "callVisionOnImage").mockImplementation(async (_state, _doc, vision, image, _signal, _sink, _purpose, limits, _accept, reader) => {
+      calls.push({ page: image.pageNumber, model: vision.modelUri, prompt: vision.prompt, reader, limits });
       if (reader?.tablePage && tableRead !== "serve") throw tableRead === "refuse" ? new AutomaticCallRefusedError("table page reader", { allowed: false } as never) : new Error("upstream 503");
       return { pageNumber: image.pageNumber, inputTokens: 1, outputTokens: 1, latencyMs: 1, text: `page ${image.pageNumber} by ${vision.modelUri}` };
     });
@@ -258,8 +282,18 @@ describe("vision-extract reads table pages with the table page reader", () => {
       const page1 = h.calls.filter((call) => call.page === 1);
       expect(page1.map((call) => call.model)).toEqual([LUNA, GLM]);
       expect(page1[1]!.reader).toEqual({ tableFallback: mode === "refuse" ? "margin" : expect.any(String) });
+      // A sent table read that failed gives the page's own read its full bound back; a refusal sent nothing.
+      expect(page1[1]!.limits?.afterTablePageRead).toBe(mode === "fail" ? true : undefined);
       expect(outputs.find((page) => page.pageNumber === 1)).toMatchObject({ text: `page 1 by ${GLM}`, tablePageReader: expect.stringMatching(/^fallback:/) });
     }
+  });
+
+  it("pauses table reads after repeated failures, so they cannot trip the run's rejection breaker", async () => {
+    for (let i = 0; i < TABLE_READ_PAUSE_AFTER_FAILURES; i += 1) await harness("fail").read();
+    expect(tablePageReaderPaused()).toBe(true);
+    const h = harness("fail");
+    await h.read();
+    expect(h.calls.map(({ page, model }) => [page, model]).sort()).toEqual([[1, GLM], [2, GLM]]);
   });
 
   it("DOCSLURP_TABLE_PAGE_READER=off reads every page as before", async () => {
