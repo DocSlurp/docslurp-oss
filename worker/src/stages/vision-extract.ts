@@ -1,7 +1,8 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { isTablePage, recordTablePageReadOutcome, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -124,7 +125,7 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -209,6 +210,10 @@ export interface LegacyPageHints {
   triaged?: boolean;
   /** Pages page routing marks table-bearing (lib/table-page-reader.ts isTablePage): read by the table page reader when on. */
   tablePages?: ReadonlySet<number>;
+  /** Pages whose read may escalate to the table page reader (lib/table-escalation.ts cascadePages), and why. */
+  cascadePages?: ReadonlyMap<number, CascadeReason>;
+  /** Pages of the document vision reads (sizes the per-document escalation cap); absent: the document's page count. */
+  visionPages?: number;
 }
 
 export { VisionGuardStopError } from "../lib/vision-attempt-guard.js";
@@ -244,7 +249,8 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
       fallbackTextPages.add(page.pageNumber);
     }
   }
-  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages, triaged: true };
+  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages,
+    cascadePages: cascadePages(pages, tablePages), triaged: true };
 }
 
 /**
@@ -304,7 +310,8 @@ export function taskReadPurpose(hints: Pick<LegacyPageHints, "tableRescuePages" 
  * so the page is admitted as the document's own run would admit it (budgetedReadPurpose).
  */
 export function pageTaskHints(
-  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage">,
+  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableCascade"> &
+    Partial<Pick<import("../temporal/shared.js").VisionPageTask, "pageCount">>,
   trusted: "encoding-read" | "table-rescue" | null = null,
 ): LegacyPageHints {
   const page = (flag: boolean | undefined) => new Set(flag ? [task.pageNumber] : []);
@@ -318,7 +325,23 @@ export function pageTaskHints(
     tableRescuePages: page(purpose === "table-rescue"),
     encodingReadPages: page(purpose === "encoding-read"),
     tablePages: page(task.tablePage),
+    // A table page is read by the table page reader directly; it never also escalates.
+    cascadePages: new Map(task.tableCascade && !task.tablePage && CASCADE_REASONS.has(task.tableCascade) ? [[task.pageNumber, task.tableCascade]] : []),
+    ...(typeof task.pageCount === "number" && task.pageCount > 0 ? { visionPages: task.pageCount } : {}),
   };
+}
+
+const CASCADE_REASONS: ReadonlySet<string> = new Set<CascadeReason>(["scan", "neighbour"]);
+
+/**
+ * Why a page's read may escalate to the table page reader (lib/table-escalation.ts), or null: the page's routing (a scan, a
+ * table page's neighbour), or an uploaded image, which vision reads whole with no text layer to route on. A table page is
+ * read by the table page reader directly and never escalates.
+ */
+export function cascadeReasonFor(hints: Pick<LegacyPageHints, "cascadePages" | "tablePages">, document: Pick<import("../models.js").Document, "mimeType">,
+  pageNumber: number): CascadeReason | null {
+  if (hints.tablePages?.has(pageNumber)) return null;
+  return hints.cascadePages?.get(pageNumber) ?? (document.mimeType.startsWith("image/") ? "scan" : null);
 }
 
 /** The page task payload version that carries `readPurpose` (VisionPageTask.payloadVersion). */
@@ -336,13 +359,14 @@ const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages:
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
-type VisionReaderChoice = { tablePage?: TablePageRead; tableFallback?: string };
+type VisionReaderChoice = { tablePage?: TablePageRead; tableFallback?: string; escalation?: string };
 
 /**
  * The reader choice on a read's usage and failure records (`tablePageReader`): `luna-low` for a table page read,
  * `fallback:<reason>` for the run's own read after one failed. Absent on every other read.
  */
 function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string> {
+  if (reader.tablePage && reader.escalation) return { tablePageReader: `${TABLE_PAGE_READER_LABEL}:escalation:${reader.escalation}` };
   if (reader.tablePage) return { tablePageReader: TABLE_PAGE_READER_LABEL };
   if (reader.tableFallback) return { tablePageReader: `fallback:${reader.tableFallback}` };
   return {};
@@ -431,6 +455,7 @@ export class VisionExtractStage implements Stage {
           ...(routing.hints.fallbackTextPages.has(pageNumber) ? { fallbackText: true } : {}),
           ...(routing.hints.vmOcrPages?.has(pageNumber) ? { vmOcr: true } : {}),
           ...(routing.hints.tablePages?.has(pageNumber) ? { tablePage: true } : {}),
+          ...(cascadeReasonFor(routing.hints, document, pageNumber) ? { tableCascade: cascadeReasonFor(routing.hints, document, pageNumber)! } : {}),
           // The budgeted purpose travels with the task (payload version 2); runPageTask checks it against the plan data.
           payloadVersion: VISION_PAGE_TASK_PAYLOAD_VERSION,
           ...taskReadPurpose(routing.hints, pageNumber),
@@ -1284,7 +1309,7 @@ export class VisionExtractStage implements Stage {
       score,
       selectedPages,
       reason,
-      hints,
+      hints: { ...hints, visionPages: selectedPages.length },
       ...(needed && regions.size ? { regions } : {}),
       ...(ladder ? { ladder } : {}),
       routing: routing
@@ -1352,6 +1377,8 @@ export class VisionExtractStage implements Stage {
       ...hints,
       ...(vmOcr ? { vmOcrPages: new Set([...(hints.vmOcrPages ?? []), ...loweredRead]) } : {}),
       ...(hints.figurePages ? { figurePages: new Set([...hints.figurePages].filter((page) => !loweredRead.has(page))) } : {}),
+      // A page a share cap lowered to the OCR rung is read on that rung: it never escalates to the table page reader.
+      ...(hints.cascadePages ? { cascadePages: new Map([...hints.cascadePages].filter(([page]) => !loweredRead.has(page))) } : {}),
     };
     const finalPlan = { ...plan, decisions: finalDecisions };
     const summary = { ...ladderPlanSummary(finalPlan, policy.ladder), loweredReader: vmOcr ? "ocr-vm" : reader ? "page-reader" : transcription ? "vision-transcription" : "none" };
@@ -1935,9 +1962,14 @@ export class VisionExtractStage implements Stage {
           widthPx: image.widthPx, heightPx: image.heightPx };
         const [purpose, limits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
         const tableRead = hints.tablePages?.has(page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+        const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, document, page.pageNumber) : null;
+        const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
         const output = tableRead
           ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
-          : await this.callVisionOnImage(state, document, vision, pageImage, signal, usageSink, purpose, limits);
+          : escalation
+            ? await this.readCascadePage(state, document, vision, escalation, cascade!, pageImage, signal, usageSink, limits,
+              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)))
+            : await this.callVisionOnImage(state, document, vision, pageImage, signal, usageSink, purpose, limits);
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
           state,
@@ -2257,6 +2289,87 @@ export class VisionExtractStage implements Stage {
     const output = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, sent ? { ...limits, afterTablePageRead: true } : limits,
       undefined, { tableFallback: reason });
     return { ...output, tablePageReader: `fallback:${reason}` };
+  }
+
+  /**
+   * A cascade page's read (lib/table-escalation.ts): the run's own read first, which is the page's one billed read. Its
+   * tables' shape comes from the parser VM (counts only); when they hold merged cells, two or more header rows or ragged
+   * rows, the same image is read again by the table page reader. That read is recorded for its provider cost only
+   * (`discarded`, NON_CHARGING_READ_OUTCOMES): the page bills once, as its first read, whichever text it keeps. The first
+   * read is kept when the check is unavailable, the setting is `shadow`, the reader is paused, the document's escalation
+   * cap is spent, or the second read fails, is refused, comes back empty, is cut off or answers in another mode.
+   * A guard stop or cancellation of the first read ends the page as it would any read.
+   */
+  private async readCascadePage(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    vision: VisionConfig,
+    read: TablePageRead,
+    cascade: CascadeReason,
+    image: Parameters<VisionExtractStage["callVisionOnImage"]>[3],
+    signal: AbortSignal | undefined,
+    usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
+    escalationCap: number,
+  ): Promise<VisionPageOutput> {
+    const first = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, "page", limits);
+    const where = `document=${document.id} page=${image.pageNumber} lane=${cascade}`;
+    const keep = (outcome: string, extra = "") => {
+      console.log(`[table-escalation] ${where} outcome=${outcome}${extra}`);
+      return { ...first, tablePageReader: `kept:${outcome}` };
+    };
+    let check: Awaited<ReturnType<typeof readVisionTableShape>>;
+    try {
+      check = await readVisionTableShape(first.text, this.runner, { signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return keep("check-unavailable", ` detail=${JSON.stringify(toError(error).message.slice(0, 120))}`);
+    }
+    const trigger = escalationTrigger(check.shape);
+    const timing = ` checkMs=${check.vmMs}`;
+    if (!trigger) return first;
+    const shape = ` trigger=${trigger}${timing} tables=${check.shape!.tables} spanCells=${check.shape!.spanCells}`;
+    if (readTableEscalation() === "shadow") return keep("shadow", shape);
+    if (tablePageReaderPaused()) return keep("paused", shape);
+    let escalatedText: string | null = null;
+    let output: VisionPageOutput;
+    try {
+      output = await this.callVisionOnImage(state, document, read.vision, image, signal, usageSink, "table-escalation",
+        { documentPageLimit: escalationCap },
+        // Recorded for its provider cost only: the page's first read is its billed read (one Rich page, once).
+        async (text) => { escalatedText = text; return null; },
+        { tablePage: read, escalation: trigger });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const stop = findVisionGuardStop(error);
+      if (stop?.reason === "document-page-limit") return keep("capped", shape);
+      const reason = stop ? `guard-${stop.reason}` : error instanceof AutomaticCallRefusedError ? "margin" : error instanceof ModelCallRefusedError ? "policy"
+        : visionFallbackReasonCode(error, signal);
+      if (!stop && reason !== "margin" && reason !== "policy") recordTablePageReadOutcome(false);
+      console.warn(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=escalation-failed reason=${reason} ` +
+        `detail=${JSON.stringify(toError(error).message.slice(0, 300))}`);
+      return keep(`fallback:${reason}`, shape);
+    }
+    const text = (escalatedText as string | null) ?? "";
+    if (!text.trim()) { recordTablePageReadOutcome(false); return keep("fallback:empty", shape); }
+    if (output.finishReason === "length") return keep("fallback:truncated", shape);
+    const overlap = tokenF1(first.text, text);
+    if (overlap < ESCALATION_MIN_TOKEN_F1) {
+      recordTablePageReadOutcome(false);
+      return keep("fallback:mode", `${shape} overlap=${overlap.toFixed(2)}`);
+    }
+    recordTablePageReadOutcome(true);
+    console.log(`[table-escalation] ${where} outcome=escalated${shape} overlap=${overlap.toFixed(2)}`);
+    // The page keeps the escalated text; its tokens and cost cover both reads (each read's usage is recorded on its own).
+    return {
+      ...output,
+      text,
+      inputTokens: first.inputTokens + output.inputTokens,
+      outputTokens: first.outputTokens + output.outputTokens,
+      latencyMs: first.latencyMs + output.latencyMs,
+      costCents: first.costCents + output.costCents,
+      tablePageReader: `escalated:${trigger}`,
+    };
   }
 
   private async callVisionOnImage(

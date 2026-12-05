@@ -63,7 +63,7 @@ import { configuredVisionModel, maxCatalogWorstCaseVisionRequestCents, worstCase
  * leave the page bound, the breaker and the org count. Throttles are bounded per call by
  * `VISION_THROTTLE_ALLOWANCE` (default 5); past it the wait goes to Temporal with its Retry-After.
  */
-export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | "ocr" | "table-rescue" | "encoding-read";
+export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | "ocr" | "table-rescue" | "encoding-read" | "table-escalation";
 
 /**
  * Whole-page reads of one page, whatever authorized them: an ordinary read, a table-leak rescue or an encoding read. They
@@ -71,6 +71,12 @@ export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | 
  * payload, a re-routed plan) cannot take a second full budget under another.
  */
 export const WHOLE_PAGE_READ_PURPOSES: readonly VisionAttemptPurpose[] = ["page", "table-rescue", "encoding-read"];
+
+/**
+ * `table-escalation` (lib/table-escalation.ts) is a second whole-page read of a page whose first read held a complex table.
+ * It is not one of WHOLE_PAGE_READ_PURPOSES: it has its own per-page bound, so the page's own read never loses requests to
+ * it, and its own durable per-document distinct-page cap (tableEscalationPageCap).
+ */
 
 /** Purposes with a durable per-document distinct-page budget (`documentPageLimit`) for reads one signal family authorized. */
 export type BudgetedReadPurpose = "table-rescue" | "encoding-read";

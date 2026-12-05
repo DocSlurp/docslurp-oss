@@ -46,6 +46,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { resolveScriptsDir } from "../tools/scripts-dir.js";
 import {
   readVisionTablesBatch,
+  visionTableShapesBatch,
   VISION_TABLE_MAX_CELLS,
   VISION_TABLE_MAX_PAGE_CHARS,
   VISION_TABLE_MAX_EXTRA,
@@ -60,6 +61,7 @@ import {
   type VisionTablePageResult,
   type VisionTableRawReason,
   type VisionTableRow,
+  type VisionTableShape,
 } from "./vision-tables-guest.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 
@@ -350,19 +352,21 @@ export function renderVisionTablePages(texts: string[], results: unknown, stats:
   });
 }
 
-async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal, strictRegion = false): Promise<unknown[]> {
+async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal, strictRegion = false, mode: "tables" | "shape" = "tables"): Promise<unknown[]> {
   const dir = await mkdtemp(path.join(tmpdir(), "docslurp-vision-tables-"));
   try {
     const input = path.join(dir, "pages.json"), output = path.join(dir, "tables.json");
     await writeFile(input, JSON.stringify(pages), { mode: 0o600 });
-    const maxResultBytes = strictRegion ? VISION_TABLE_MAX_REGION_RESULT_BYTES : MAX_RESULT_BYTES;
+    const bounded = strictRegion || mode === "shape";
+    const maxResultBytes = bounded ? VISION_TABLE_MAX_REGION_RESULT_BYTES : MAX_RESULT_BYTES;
+    const flag = mode === "shape" ? ["--shape"] : strictRegion ? ["--strict-region"] : [];
     await runner.run({
       binary: "node",
-      args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output, ...(strictRegion ? ["--strict-region"] : [])],
+      args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "vision-tables.mjs"), input, output, ...flag],
       available: true,
       readOnlyInputs: true,
       timeoutMs: 60_000,
-      ...(strictRegion ? { maxOutputBytes: maxResultBytes } : {}),
+      ...(bounded ? { maxOutputBytes: maxResultBytes } : {}),
     }, signal);
     const parsed = JSON.parse(await readGuestResultText(output, maxResultBytes, () => new Error("vision table result exceeds limit"))) as unknown;
     if (!Array.isArray(parsed) || parsed.length !== pages.length) throw new Error("invalid vision table result");
@@ -370,6 +374,52 @@ async function runGuest(pages: string[], runner: Pick<CommandRunner, "run">, sig
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+const SHAPE_KEYS = ["tables", "raw", "spanCells", "multiHeader", "ragged"] as const;
+
+/** A guest shape result checked field by field: bounded integers only, nothing else kept. */
+function validShape(value: unknown): VisionTableShape {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new InvalidResult("shape");
+  const shape = {} as VisionTableShape;
+  for (const key of SHAPE_KEYS) {
+    const n = (value as Record<string, unknown>)[key];
+    if (!isInt(n, 0, VISION_TABLE_MAX_CELLS)) throw new InvalidResult(`shape ${key}`);
+    shape[key] = n;
+  }
+  return shape;
+}
+
+/**
+ * The table shape of one page transcription (lib/table-escalation.ts): counts the parser VM computed from its own parse
+ * (vision-tables-guest.ts visionTableShape). The host only checks for table markup (the same presence pattern the table
+ * pass uses) and validates the integers it gets back. `shape` is null when the page holds no table markup (no VM call).
+ * Throws when the VM is unavailable or its result is invalid: the caller then keeps the page's read (fail closed: a missing
+ * check never escalates). Outside the service profile the same guest code runs in-process.
+ */
+export async function readVisionTableShape(
+  text: string,
+  runner: Pick<CommandRunner, "run"> | null | undefined,
+  options: { signal?: AbortSignal; vmOnly?: boolean } = {},
+): Promise<{ shape: VisionTableShape | null; vmMs: number }> {
+  options.signal?.throwIfAborted();
+  if (!HAS_TABLE_MARKUP.test(text)) return { shape: null, vmMs: 0 };
+  if (text.length > VISION_TABLE_MAX_PAGE_CHARS) throw new Error("page exceeds parse limit");
+  const vmOnly = options.vmOnly ?? vmOnlyParsing();
+  if (!vmOnly) {
+    const [result] = visionTableShapesBatch([text]);
+    if (result === false || result === undefined) throw new Error("vision table shape unreadable");
+    return { shape: result === null ? null : validShape(result), vmMs: 0 };
+  }
+  if (!runner) throw new Error("parser VM unavailable");
+  const started = Date.now();
+  const [result] = await runGuest([text], runner, options.signal, false, "shape");
+  options.signal?.throwIfAborted();
+  const vmMs = Date.now() - started;
+  // The guest saw no table where the host's presence check did: inconsistent, never trusted.
+  if (result === null) throw new InvalidResult("missed markup");
+  if (result === false) throw new Error("vision table shape unreadable");
+  return { shape: validShape(result), vmMs };
 }
 
 export interface VisionRegionTable {
