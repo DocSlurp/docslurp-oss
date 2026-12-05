@@ -370,6 +370,11 @@ export interface VisionPageTask {
    */
   readPurpose?: "table-rescue" | "encoding-read";
   /**
+   * Page routing marked the page table-bearing: with a table page reader on (lib/table-page-reader.ts), its read goes to
+   * that reader first. Only which model reads the page; absent (older payloads): the run's own read.
+   */
+  tablePage?: boolean;
+  /**
    * Payload version: 2 carries `readPurpose`. Absent (1): a payload persisted before it (page_work_tasks), whose purpose
    * runPageTask resolves from the run's plan data alone. A payload's purpose can only make a read stricter.
    */

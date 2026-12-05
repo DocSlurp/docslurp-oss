@@ -17,8 +17,10 @@ import {
   visionImageUrlOptions,
   postProcessVisionText,
   visionOutputCapForModel,
+  visionReasoningEffort,
   visionReasoningParams,
   visionPromptKeyForModel,
+  visionTemperature,
   visionModelProfile,
 } from "./vision-model-profiles.js";
 import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
@@ -436,6 +438,14 @@ export async function executeVisionRuntime(args: {
    * `ProviderRoutingExclusionError`, lib/provider-retry.ts), and nothing is billed.
    */
   priceCeiling?: VisionPriceCeiling;
+  /**
+   * A table page's read (lib/table-page-reader.ts): `vision` names this pool member's model, which reads the page alone,
+   * with no fallback ladder (the caller reads the page again on the run's own route when it fails), under the member's own
+   * hosts and price ceiling, admitted by the automatic-call margin gate as a page read. The member is the active pool's
+   * own automatic GPT-6 Luna member, so OpenAI's regional API is sent to only under an attested data residency, as on the
+   * ladder.
+   */
+  tablePage?: { member: LlmPoolMember };
 }): Promise<VisionExecutionResult> {
   const normalized = normalizeVisionConfig(args.vision, args.cfg, args.outputSchema);
   const selected = args.promptText !== undefined ? { ...normalized, prompt: args.promptText } : normalized;
@@ -459,8 +469,19 @@ export async function executeVisionRuntime(args: {
   if (args.gate) {
     // GPT-6 Luna on OpenAI's own API runs only as the vision pool's ladder step (under an attested data residency),
     // never as a project's or a deployment's configured model or named fallback.
+    // A table page read on the pool's own direct member is that pool step, taken first.
+    const tablePageMember = args.tablePage?.member.model;
     for (const uri of [selected.modelUri, selected.remoteFallbackModelUri]) {
-      if (isDirectOpenAiLunaModel(uri)) throw new VisionRouteRegionError(`${OPENAI_DIRECT_ONLY_AS_POOL_STEP}: ${uri}`);
+      if (isDirectOpenAiLunaModel(uri) && !(uri === selected.modelUri && tablePageMember === uri && !selected.remoteFallbackModelUri)) {
+        throw new VisionRouteRegionError(`${OPENAI_DIRECT_ONLY_AS_POOL_STEP}: ${uri}`);
+      }
+    }
+    if (args.tablePage && tablePageMember !== selected.modelUri) {
+      throw new Error(`table page read: the configured model is not the reader member ${args.tablePage.member.id}`);
+    }
+    // Checked again where the request is sent, as for the ladder's direct step.
+    if (args.tablePage && /^llm:\/\/openai\//i.test(selected.modelUri) && !isAttestedOpenAiBaseUrl(configuredOpenAiBaseUrl(args.cfg))) {
+      throw new VisionRouteRegionError(`table page read on OpenAI's API without an attested data residency: ${selected.modelUri}`);
     }
     const problem = visionPageRouteRegionProblem(selected.modelUri, configuredOpenAiBaseUrl(args.cfg));
     if (problem) throw new VisionRouteRegionError(problem);
@@ -469,7 +490,9 @@ export async function executeVisionRuntime(args: {
   // The project's fallback, else (page reads in a run only) the deployment's fallback ladder: the same model on other
   // providers, a secondary model, the OCR pool (visionFallbackLadder). Text-only is what the caller keeps when every
   // step fails, and it reports that page as a failed read.
-  const ladder: LadderStep[] = selected.remoteFallbackModelUri
+  const ladder: LadderStep[] = args.tablePage
+    ? []
+    : selected.remoteFallbackModelUri
     ? [{ uri: selected.remoteFallbackModelUri, member: null }]
     : pageRead && args.gate && selected.runtime !== "remote-openai"
       ? visionFallbackLadder(selected.modelUri, process.env, undefined, inheritedDefault).map((member) => ({ uri: member.model, member }))
@@ -481,22 +504,32 @@ export async function executeVisionRuntime(args: {
   // The built-in page reader is an automatic pick, sent under its model's best-priced band (vision-host-sets.ts:
   // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
   // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
-  const primaryCeiling = args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
+  // A table page read goes under its member's own ceiling (the model's wide band: all its measured hosts).
+  const tableCeiling = args.tablePage ? poolMemberCeilings(args.tablePage.member)[0] ?? null : null;
+  const primaryCeiling = args.tablePage ? tableCeiling
+    : args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
   // With a ladder behind it, the primary does not retry a possibly billed failure (5xx, timeout): under its best band it
   // may reach a single host, and retrying that host spends the page's attempt bound before the ladder (the model's other
   // hosts) can run. Unbilled throttles still back off and retry: they never count toward that bound.
   const primaryArgs: RouteRequestArgs = {
     ...routeArgs,
     ...(primaryCeiling ? { priceCeiling: visionPriceCeiling(primaryCeiling) } : {}),
-    ...(ladder.length > 0 && selected.runtime !== "remote-openai" && args.billedRetries === undefined ? { billedRetries: 0 } : {}),
+    // A table page read has the caller's own read behind it: the same rule.
+    ...((ladder.length > 0 && selected.runtime !== "remote-openai") || args.tablePage ? (args.billedRetries === undefined ? { billedRetries: 0 } : {}) : {}),
   };
   try {
-    const primaryDecision = args.gate && inheritedDefault
+    let tableDecision: AutomaticCallDecision | null = null;
+    if (args.gate && args.tablePage) {
+      const route = poolMemberAutomaticRoute(args.tablePage.member, tableCeiling);
+      await prepareAutomaticCallPrices("page-transcription", [route]);
+      tableDecision = assertAutomaticModelCallAllowed(selected.modelUri, "table page reader", { kind: "page-transcription", route });
+    }
+    const primaryDecision = tableDecision ?? (args.gate && inheritedDefault && !args.tablePage
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
           kind: "page-transcription",
           route: primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri),
         })
-      : null;
+      : null);
     preparingPrimary = true;
     const image = await prepareImage();
     preparingPrimary = false;
@@ -759,7 +792,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 /** What one route's request needs from `executeVisionRuntime`'s call, plus whether it is plain page transcription. */
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
-  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling"
+  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
 > & { transcription: boolean };
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
@@ -864,6 +897,8 @@ async function sendRouteVisionRequest(
     ...(args.requestText ? { requestText: args.requestText } : {}),
     ...(args.cacheOrderedPrompt ? { cacheOrderedPrompt: true } : {}),
     ...(args.reasoning ? { reasoning: args.reasoning } : {}),
+    // OpenAI's own API takes a caller's effort only for a table page read; any other direct read keeps its profile's.
+    ...(args.tablePage && args.reasoning ? { directReasoning: args.reasoning } : {}),
     ...(requestProfile ? { requestProfile } : {}),
     outputCap,
     ...(args.singleAttempt ? { singleAttempt: true } : {}),
@@ -871,9 +906,12 @@ async function sendRouteVisionRequest(
   };
   // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
   const reasoning = args.reasoning as unknown;
+  // The effort the request is sent at (runVisionRequest): OpenAI's own API takes a caller's only for a table page read.
+  const sentReasoning = (route.runtime === "remote-openai" && !args.tablePage ? undefined : args.reasoning as { effort?: string } | undefined)
+    ?? visionReasoningParams(model).reasoning;
   const modelConfig = {
     promptMode: requestProfile?.promptMode ?? "template",
-    temperature: requestProfile?.temperature ?? 0,
+    temperature: visionTemperature(model, visionReasoningEffort(sentReasoning), requestProfile?.temperature),
     topP: requestProfile?.topP,
     maxTokens: outputCap.maxTokens ?? undefined,
     reasoning: typeof reasoning === "string" ? reasoning
@@ -1139,6 +1177,8 @@ export async function runVisionRequest(args: {
   providerOnly?: readonly string[];
   /** Overrides the model's page-transcription reasoning default (OpenRouter only). */
   reasoning?: OpenRouterReasoning;
+  /** Overrides the model's page-transcription effort on OpenAI's own API (a table page read only). */
+  directReasoning?: OpenRouterReasoning;
   /** Per-model request shape (prompt mode, system message, sampling); see `visionRequestProfileForRoute`. */
   requestProfile?: VisionRequestProfile;
   /** The cap admission weighed (`visionOutputCap`); unset: resolved here from the model and `requestProfile`. */
@@ -1263,21 +1303,25 @@ export async function runVisionRequest(args: {
             { role: "user", content: shaped.promptMode === "image-only" ? [imagePart] : [{ type: "text", text: args.prompt }, imagePart] },
           ]
         : visionPromptMessages(args.prompt, args.requestText, imagePart, { cacheOrdered });
+      // Page transcription pins each verified model to its measured effort (the profile's, the shared floor, or the
+      // caller's: a table page read sends effort low). On OpenAI's own API the same effort goes as `reasoning_effort`
+      // (GPT-6 Luna accepts none and low, not minimal), from the direct model's own profile, never a caller's (a
+      // primary's `minimal` or `{enabled: false}`), except a table page read's own effort.
+      const openRouterReasoning = isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {};
+      const directReasoning = directOpenAi ? directOpenAiReasoning(args.directReasoning ?? visionReasoningParams(args.model).reasoning) : undefined;
+      const sentEffort = directReasoning ? directReasoning.reasoning_effort : isOpenRouter ? visionReasoningEffort(openRouterReasoning.reasoning) : "none";
+      // A model that takes a temperature only at effort none (GPT-6 Luna) gets none above it: OpenAI rejects 0 there.
+      const temperature = visionTemperature(args.model, sentEffort, profile?.temperature);
       const body = {
         model: args.model,
         messages,
-        temperature: profile?.temperature ?? 0,
+        ...(temperature === undefined ? {} : { temperature }),
         ...(profile?.topP !== undefined ? { top_p: profile.topP } : {}),
         // null (`server`, no call cap): no max_tokens, so the served context limit applies; admission weighed contextTokens.
         // OpenAI's own API takes the cap as `max_completion_tokens` (GPT-6 models reject `max_tokens`, probe 2026-12-04).
         ...(outputCap.maxTokens === null ? {} : directOpenAi ? { max_completion_tokens: outputCap.maxTokens } : { max_tokens: outputCap.maxTokens }),
-        // Page transcription never needs thinking: pin each verified model to its lowest accepted effort.
-        ...(isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {}),
-        // On OpenAI's own API the same effort goes as `reasoning_effort` (GPT-6 Luna accepts none, not minimal; a
-        // temperature of 0 is accepted only with none, probe 2026-12-04).
-        // Always the direct model's own profile, never a caller's (a primary's `minimal` or `{enabled: false}`, which
-        // OpenAI's API rejects with a temperature of 0).
-        ...(directOpenAi ? directOpenAiReasoning(visionReasoningParams(args.model).reasoning) : {}),
+        ...openRouterReasoning,
+        ...(directReasoning ?? {}),
         // Per-model routing restricted to providers measured to transcribe faithfully.
         ...(isOpenRouter ? openRouterProviderParams(args.model) : {}),
       };
@@ -1416,8 +1460,9 @@ export function openRouterMaxPrice(price: VisionMaxPrice): { prompt: number; com
 }
 
 /**
- * `reasoning_effort` for OpenAI's own API from the direct model's profile effort, `none` when the profile names none:
- * OpenAI rejects a temperature of 0 under any other effort, and rejects `minimal` outright (probe 2026-12-04).
+ * `reasoning_effort` for OpenAI's own API from the direct model's profile effort (or a table page read's), `none` when
+ * it names none or `minimal` (which OpenAI rejects outright for GPT-6 Luna, probe 2026-12-04). Above `none` the request
+ * carries no temperature (visionTemperature), since OpenAI rejects a temperature of 0 there (probe 2026-12-05).
  */
 function directOpenAiReasoning(reasoning: { effort?: string } | { enabled: false } | undefined): { reasoning_effort: string } {
   const effort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
