@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { dopplerComponent, engineComponent, writeProvenance } from "./write-component-provenance.mjs";
+import { dopplerBinaryTarget, dopplerComponent, engineComponent, writeProvenance } from "./write-component-provenance.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pin = JSON.parse(readFileSync(path.join(root, "worker/doppler.json"), "utf8"));
@@ -66,4 +66,35 @@ test("refuses an engine whose manifest lacks a public repository or commit", () 
   assert.throws(() => engineComponent({ ...base, commit: undefined }, "/nonexistent"), /lacks commit/);
   assert.throws(() => engineComponent({ ...base, commit: "8709e8c" }, "/nonexistent"), /40-hex commit/);
   assert.throws(() => engineComponent({ ...base, repository: "file:///srv/private" }, "/nonexistent"), /public repository/);
+});
+
+test("records the pinned prebuilt release tarball, and requires its third-party notices", () => {
+  const dir = mkdtempSync(path.join(process.env.TMPDIR || tmpdir(), "provenance-"));
+  try {
+    const prefix = path.join(dir, "usr/lib/doppler");
+    mkdirSync(path.join(prefix, "bin"), { recursive: true });
+    mkdirSync(path.join(prefix, "share/doc/doppler"), { recursive: true });
+    for (const tool of ["pdftotext", "pdfpagecount", "pdfregions", "pdftomarkdown"]) writeFileSync(path.join(prefix, "bin", tool), "elf");
+    writeFileSync(path.join(prefix, "share/doc/doppler/COPYING"), "GNU GENERAL PUBLIC LICENSE Version 2");
+    writeFileSync(path.join(prefix, "share/doc/doppler/COPYING3"), "GNU GENERAL PUBLIC LICENSE Version 3");
+    const target = "linux-x86_64";
+    const component = dopplerComponent(pin, prefix, { prebuilt: target });
+    assert.deepEqual(component.binary, { target, url: pin.binaries[target].url, sha256: pin.binaries[target].sha256 });
+    assert.match(component.built, new RegExp(`prebuilt release binaries for ${target}`));
+    assert.equal(component.files.length, 4);
+    const licenses = path.join(dir, "licenses");
+    assert.throws(() => writeProvenance({ components: [component], licensesDir: licenses, sbomPath: path.join(dir, "sbom.json") }), /THIRD-PARTY-NOTICES/);
+    writeFileSync(path.join(prefix, "share/doc/doppler/THIRD-PARTY-NOTICES"), "zlib, libpng, ...");
+    writeProvenance({ components: [component], licensesDir: licenses, sbomPath: path.join(dir, "sbom.json") });
+    assert.equal(JSON.parse(readFileSync(path.join(licenses, "doppler/PROVENANCE.json"), "utf8")).binary.sha256, pin.binaries[target].sha256);
+    assert.throws(() => dopplerComponent(pin, prefix, { prebuilt: "plan9-mips" }), /pins no prebuilt Doppler for plan9-mips/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("names the doppler.json binaries key for this machine", () => {
+  assert.equal(dopplerBinaryTarget("linux", "x64"), "linux-x86_64");
+  assert.equal(dopplerBinaryTarget("linux", "arm64"), "linux-aarch64");
+  assert.equal(dopplerBinaryTarget("darwin", "arm64"), "macos-arm64");
 });

@@ -9,6 +9,14 @@
 # No OCR engine: lean workers OCR through an extractor plugin's VM provider
 # (DOCSLURP_OCR_MODE=vm), hosted mode, or not at all (docs/extraction/ocr.md).
 #
+# DOCSLURP_HOST_PARSERS (build arg, default local) chooses what the host carries:
+#   local    every tool above (self-hosting, local sandboxes, development).
+#   vm-only  a host for the remote VM parser sandbox (DOCSLURP_PARSER_SANDBOX=modal), which runs every parser in its own
+#            image: no pandoc, ffmpeg, poppler-utils, poppler-data, fonts, cwebp, qpdf, bubblewrap, landrun or clamd. It
+#            keeps what the host itself reads: the Python venv and Doppler (the runner resolves their paths on the host),
+#            and clamscan, freshclam and the signature database (the scanner VMs are seeded from the host's signatures).
+#            scripts/start-worker.sh refuses any other parser sandbox in this image (docs/worker-image.md).
+#
 # Every build stage starts from the same pinned base so the venv (which links
 # /usr/bin/python3) and native addons match the runtime stage exactly.
 
@@ -79,66 +87,53 @@ RUN node /tmp/fetch-native-pdf-assets.mjs --out /opt/native-pdf \
 # landrun (Landlock sandbox provider, MIT, pinned by worker/sandbox-tools.json), built from its pinned commit with a fixed Go
 # toolchain (the v0.1.17 release binary was built with Go 1.26.5, which carries standard-library CVEs). The checkout must be
 # exactly the pinned commit, and module downloads are verified against the repository's go.sum. Static (CGO_ENABLED=0).
+# A vm-only host has no local sandbox provider: the stage then leaves /out empty and builds nothing.
 FROM golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS landrun
 ARG TARGETARCH=amd64
+ARG DOCSLURP_HOST_PARSERS=local
 COPY worker/sandbox-tools.json /tmp/sandbox-tools.json
 RUN set -e; \
+    mkdir -p /out/usr/local/bin; \
+    if [ "$DOCSLURP_HOST_PARSERS" = vm-only ]; then exit 0; fi; \
     commit="$(sed -n 's/.*"commit": "\([0-9a-f]\{40\}\)".*/\1/p' /tmp/sandbox-tools.json)"; \
     test -n "$commit"; \
     git clone -q --filter=blob:none https://github.com/Zouuup/landrun /src/landrun; \
     cd /src/landrun && git checkout -q "$commit" && test "$(git rev-parse HEAD)" = "$commit"; \
-    CGO_ENABLED=0 GOOS=linux GOARCH="$TARGETARCH" GOFLAGS=-mod=readonly go build -trimpath -ldflags="-s -w" -o /usr/local/bin/landrun ./cmd/landrun; \
-    /usr/local/bin/landrun --version
+    CGO_ENABLED=0 GOOS=linux GOARCH="$TARGETARCH" GOFLAGS=-mod=readonly go build -trimpath -ldflags="-s -w" -o /out/usr/local/bin/landrun ./cmd/landrun; \
+    /out/usr/local/bin/landrun --version
 
 # Doppler (DocSlurp/doppler, GPL-2.0-or-later), the default PDF extractor: the Poppler fork's command-line utilities and the
-# doppler-md / pdftomarkdown converter, from the public source pinned in worker/doppler.json (sha256-verified), installed under
-# /usr/lib/doppler, off PATH: every other host PDF tool stays Debian's poppler-utils. They run only as separate executables in
-# the parser sandbox, and only in customer-owned local PDF mode (DOCSLURP_PDF_MODE=local); a VM deployment runs Doppler in its VM.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS doppler-src
+# doppler-md / pdftomarkdown converter, installed under /usr/lib/doppler, off PATH: every other host PDF tool stays Debian's
+# poppler-utils. They run only as separate executables in the parser sandbox, and only in customer-owned local PDF mode
+# (DOCSLURP_PDF_MODE=local); a VM deployment runs Doppler in its VM. Installed from the prebuilt release tarball pinned in
+# worker/doppler.json (binaries.<target>, sha256-verified before unpacking): built from the same pinned commit, statically
+# linked except glibc, so this image compiles no C++ or Rust. The tarball's COPYING, COPYING3, SOURCE (the corresponding
+# source of this exact build) and THIRD-PARTY-NOTICES (the statically linked libraries) ship beside the tools.
+# The stage name is kept: CI's real-tool page-count job builds this target.
+FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS doppler-utils
+ARG TARGETARCH=amd64
 COPY worker/doppler.json /tmp/doppler.json
 RUN node -e ' \
       const fs = require("node:fs"); const crypto = require("node:crypto"); \
-      const pin = JSON.parse(fs.readFileSync("/tmp/doppler.json", "utf8")).source; \
-      fetch(pin.url).then((r) => { if (!r.ok) throw new Error("doppler source download failed: " + r.status); return r.arrayBuffer(); }).then((buf) => { \
+      const target = { amd64: "linux-x86_64", arm64: "linux-aarch64" }[process.argv[1]]; \
+      const pin = target && JSON.parse(fs.readFileSync("/tmp/doppler.json", "utf8")).binaries?.[target]; \
+      if (!pin) { console.error("worker/doppler.json pins no prebuilt Doppler for " + process.argv[1]); process.exit(1); } \
+      fetch(pin.url).then((r) => { if (!r.ok) throw new Error("doppler binaries download failed: " + r.status); return r.arrayBuffer(); }).then((buf) => { \
         const data = Buffer.from(buf); \
         const sum = crypto.createHash("sha256").update(data).digest("hex"); \
-        if (sum !== pin.sha256) throw new Error("doppler source sha256 mismatch: " + sum); \
-        fs.writeFileSync("/tmp/doppler-src.tar.gz", data); \
-      }).catch((e) => { console.error(e.message); process.exit(1); });' \
-    && mkdir -p /src \
-    && tar -xzf /tmp/doppler-src.tar.gz -C /src \
-    && mv "/src/$(node -p 'require("/tmp/doppler.json").source.prefix')" /src/doppler
-
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS doppler-utils
-COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
-RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build-snapshot.sh \
- && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential cmake ninja-build pkg-config ca-certificates \
-      libfreetype-dev libfontconfig-dev libjpeg-dev libopenjp2-7-dev libpng-dev \
-      libtiff-dev liblcms2-dev zlib1g-dev libboost-dev \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=doppler-src /src/doppler /src/doppler
-RUN cmake -S /src/doppler -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_INSTALL_PREFIX=/usr/lib/doppler -DCMAKE_INSTALL_RPATH=/usr/lib/doppler/lib -DPOPPLER_DATADIR=/usr/share/poppler \
-      -DENABLE_QT5=OFF -DENABLE_QT6=OFF -DENABLE_GLIB=OFF -DENABLE_GOBJECT_INTROSPECTION=OFF \
-      -DENABLE_CPP=OFF -DENABLE_NSS3=OFF -DENABLE_GPGME=OFF -DENABLE_LIBCURL=OFF \
-      -DENABLE_BROTLI=OFF -DENABLE_HARFBUZZ=OFF -DBUILD_GTK_TESTS=OFF -DBUILD_MANUAL_TESTS=OFF \
-      -DBUILD_CPP_TESTS=OFF -DENABLE_UNSTABLE_API_ABI_HEADERS=OFF -DRUN_GPERF_IF_PRESENT=OFF \
-    && cmake --build /src/build -j"$(nproc)" \
-    && DESTDIR=/out cmake --install /src/build \
-    && rm -rf /out/usr/lib/doppler/include /out/usr/lib/doppler/lib/pkgconfig /out/usr/lib/doppler/lib/cmake /out/usr/lib/doppler/share/man \
-    && install -D -m 0644 /src/doppler/COPYING /out/usr/lib/doppler/share/doc/doppler/COPYING \
-    && install -D -m 0644 /src/doppler/COPYING3 /out/usr/lib/doppler/share/doc/doppler/COPYING3 \
-    && printf 'Doppler (GPL-2.0-or-later). Corresponding source: https://github.com/DocSlurp/doppler/tree/cbf0f218382743184ad6ae36b216fe400314e174 (tarball: https://github.com/DocSlurp/doppler/releases/download/docslurp-cbf0f21/doppler-cbf0f21-src.tar.gz)\n' > /out/usr/lib/doppler/share/doc/doppler/SOURCE \
-    && for tool in pdftotext pdftohtml pdfinfo pdfimages pdftoppm pdfseparate pdfunite pdfpagecount; do test -x "/out/usr/lib/doppler/bin/$tool"; done
-
-FROM rust:1.100.0-slim-trixie@sha256:6f14b2b4b278ec0d50aa1d69541c304ce0f95e0f6268487aa9924af1c2e9aebe AS doppler-md
-COPY --from=doppler-src /src/doppler/docslurp/ /src/
-# From the crate's directory, so cargo reads its .cargo/config.toml (glibc linked statically, +crt-static).
-WORKDIR /src/doppler-md
-RUN cargo build --release --locked --manifest-path /src/doppler-md/Cargo.toml \
-    && install -D -m 0755 /src/doppler-md/target/release/doppler-md /out/usr/lib/doppler/bin/doppler-md \
-    && install -D -m 0755 /src/doppler-md/target/release/pdftomarkdown /out/usr/lib/doppler/bin/pdftomarkdown
+        if (sum !== pin.sha256) throw new Error("doppler binaries sha256 mismatch: " + sum); \
+        fs.writeFileSync("/tmp/doppler.tar.gz", data); \
+        fs.writeFileSync("/tmp/doppler.prefix", pin.prefix); \
+      }).catch((e) => { console.error(e.message); process.exit(1); });' "${TARGETARCH}" \
+    && mkdir -p /tmp/doppler && tar -xzf /tmp/doppler.tar.gz -C /tmp/doppler --no-same-owner \
+    && top="/tmp/doppler/$(cat /tmp/doppler.prefix)" && test -d "$top/bin" \
+    && install -d -m 0755 /out/usr/lib/doppler/bin /out/usr/lib/doppler/share/doc/doppler \
+    && install -m 0755 "$top"/bin/* /out/usr/lib/doppler/bin/ \
+    && for doc in COPYING COPYING3 SOURCE THIRD-PARTY-NOTICES AUTHORS README; do install -m 0644 "$top/$doc" /out/usr/lib/doppler/share/doc/doppler/; done \
+    && grep -q "$(node -p 'require("/tmp/doppler.json").commit')" /out/usr/lib/doppler/share/doc/doppler/SOURCE \
+    && for tool in pdftotext pdftohtml pdfinfo pdfimages pdftoppm pdfseparate pdfunite pdfpagecount doppler-md pdftomarkdown; do test -x "/out/usr/lib/doppler/bin/$tool"; done \
+    && /out/usr/lib/doppler/bin/pdftotext -v && /out/usr/lib/doppler/bin/pdfpagecount -v \
+    && rm -rf /tmp/doppler /tmp/doppler.tar.gz /tmp/doppler.prefix
 
 # Production stage: runtime only (no TypeScript toolchain, pnpm store or devDeps)
 FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
@@ -157,15 +152,16 @@ ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 WORKDIR /app
 
 # System dependencies first: they change least often, so this layer is reused.
+# DOCSLURP_HOST_PARSERS (see the header): local installs the host parsers; vm-only only what the host itself runs.
+ARG DOCSLURP_HOST_PARSERS=local
 COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
-RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build-snapshot.sh \
- && apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-       bash \
+RUN case "$DOCSLURP_HOST_PARSERS" in local|vm-only) ;; *) echo "DOCSLURP_HOST_PARSERS must be local or vm-only, not '$DOCSLURP_HOST_PARSERS'" >&2; exit 1 ;; esac \
+ && host_parsers="" \
+ # qpdf: quarantine decrypts empty-user-password PDFs in the parser VM before scanning them (runner.decryptPdfForScan).
+ # Pinned: a parser image's startup probe reports qpdf and the host refuses an image without it (parser-vm-contract.mjs),
+ # so a vm-only build never qualifies as a parser image.
+ && if [ "$DOCSLURP_HOST_PARSERS" = local ]; then host_parsers=" \
        bubblewrap \
-       ca-certificates \
-       clamav \
        clamav-daemon \
        clamdscan \
        ffmpeg \
@@ -176,6 +172,17 @@ RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build
        pandoc \
        poppler-data \
        poppler-utils \
+       webp \
+       qpdf=12.2.0-1 \
+       libqpdf30=12.2.0-1"; fi \
+ && sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build-snapshot.sh \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       bash \
+       ca-certificates \
+       clamav \
+       clamav-freshclam \
        libfontconfig1 \
        libfreetype6 \
        libjpeg62-turbo \
@@ -185,22 +192,20 @@ RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build
        libtiff6 \
        zlib1g \
        python3 \
-       webp \
-       # Quarantine decrypts empty-user-password PDFs in the parser VM before scanning them (runner.decryptPdfForScan).
-       # Pinned: the startup probe refuses an image without qpdf (parser-vm-contract.mjs).
-       qpdf=12.2.0-1 \
-       libqpdf30=12.2.0-1 \
-    && qpdf --version \
+       $host_parsers \
+    && if [ "$DOCSLURP_HOST_PARSERS" = local ]; then qpdf --version; fi \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
     && rm -rf /opt/yarn-* /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 RUN groupadd --system --gid 10001 docslurp \
     && useradd --system --uid 10001 --gid docslurp --home-dir /home/docslurp --create-home --shell /usr/sbin/nologin docslurp \
     && usermod -a -G clamav docslurp \
-    && sed -ri 's/^#?User .*/User docslurp/' /etc/clamav/clamd.conf \
-    && sed -ri 's|^#?LocalSocket .*|LocalSocket /tmp/clamav/clamd.ctl|' /etc/clamav/clamd.conf \
-    && sed -ri 's/^#?LocalSocketGroup .*/LocalSocketGroup docslurp/' /etc/clamav/clamd.conf \
-    && sed -ri 's|^#?PidFile .*|PidFile /tmp/clamav/clamd.pid|' /etc/clamav/clamd.conf \
+    && if [ -f /etc/clamav/clamd.conf ]; then \
+      sed -ri 's/^#?User .*/User docslurp/' /etc/clamav/clamd.conf \
+      && sed -ri 's|^#?LocalSocket .*|LocalSocket /tmp/clamav/clamd.ctl|' /etc/clamav/clamd.conf \
+      && sed -ri 's/^#?LocalSocketGroup .*/LocalSocketGroup docslurp/' /etc/clamav/clamd.conf \
+      && sed -ri 's|^#?PidFile .*|PidFile /tmp/clamav/clamd.pid|' /etc/clamav/clamd.conf; \
+    fi \
     && sed -ri 's/^#?DatabaseOwner .*/DatabaseOwner docslurp/' /etc/clamav/freshclam.conf \
     && mkdir -p /tmp/docslurp-parser-sandbox /tmp/clamav /var/log/clamav /var/lib/clamav /home/docslurp/.cache/docslurp/vendor-bundles \
     && chown -R docslurp:docslurp /home/docslurp /tmp/docslurp-parser-sandbox /tmp/clamav /var/log/clamav /var/lib/clamav
@@ -210,7 +215,8 @@ RUN groupadd --system --gid 10001 docslurp \
 # DOCSLURP_BAKE_CLAMAV_SIGNATURES=true downloads signatures once per image
 # build, so 125 starting machines do not each hit the ClamAV CDN.
 ARG DOCSLURP_BAKE_CLAMAV_SIGNATURES=false
-RUN if grep -q '^#\?ConcurrentDatabaseReload' /etc/clamav/clamd.conf; then \
+RUN if [ ! -f /etc/clamav/clamd.conf ]; then :; \
+    elif grep -q '^#\?ConcurrentDatabaseReload' /etc/clamav/clamd.conf; then \
       sed -ri 's/^#?ConcurrentDatabaseReload .*/ConcurrentDatabaseReload no/' /etc/clamav/clamd.conf; \
     else echo 'ConcurrentDatabaseReload no' >> /etc/clamav/clamd.conf; fi \
     && if [ "${DOCSLURP_BAKE_CLAMAV_SIGNATURES}" = "true" ]; then \
@@ -220,16 +226,16 @@ RUN if grep -q '^#\?ConcurrentDatabaseReload' /etc/clamav/clamd.conf; then \
 
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES ./LICENSES
-COPY --from=landrun /usr/local/bin/landrun /usr/local/bin/landrun
+COPY --from=landrun /out/ /
 # Doppler under /usr/lib/doppler (inside the sandbox's read-only /usr), off PATH: pdftomarkdown runs the fork's pdftotext from
 # beside itself, and every other host PDF tool stays Debian's poppler-utils.
 COPY --from=doppler-utils /out/usr/lib/doppler/ /usr/lib/doppler/
-COPY --from=doppler-md /out/usr/lib/doppler/bin/ /usr/lib/doppler/bin/
 ENV DOCSLURP_DOPPLER_BIN_DIR=/usr/lib/doppler/bin
 ENV DOCSLURP_DOPPLER_REQUIRED=1
 RUN /usr/lib/doppler/bin/pdftotext -v && test -x /usr/lib/doppler/bin/pdftomarkdown \
-    && /usr/lib/doppler/bin/pdfpagecount -v && command -v prlimit \
-    && test "$(command -v pdftotext)" = /usr/bin/pdftotext && ! command -v pdftomarkdown
+    && /usr/lib/doppler/bin/pdfpagecount -v && command -v prlimit && ! command -v pdftomarkdown \
+    && if [ "$DOCSLURP_HOST_PARSERS" = local ]; then test "$(command -v pdftotext)" = /usr/bin/pdftotext; \
+    else ! command -v pdftotext && ! command -v pandoc && ! command -v ffmpeg && ! command -v bwrap && ! command -v landrun; fi
 # Python base parsers (root-owned, read-only for the worker user).
 COPY --from=python-venv /app/.venv /app/.venv
 # Production node_modules, then compiled output (changes most often, so last).
@@ -256,7 +262,8 @@ COPY --from=builder /app/worker/dist ./worker/dist
 RUN node --input-type=module -e 'import { pinnedOcrModels } from "./worker/dist/ocr/models.js"; if (!pinnedOcrModels().size) throw new Error("OCR model pins missing");'
 RUN rm -rf ./worker/scripts/__pycache__ \
     && chmod +x ./worker/scripts/parser-sandbox.sh ./scripts/start-worker.sh \
-    && PYTHON_VENV=/app/.venv node scripts/check-worker-prerequisites.mjs --profile=lean
+    && if [ "$DOCSLURP_HOST_PARSERS" = vm-only ]; then profile=vm-host; else profile=lean; fi \
+    && PYTHON_VENV=/app/.venv node scripts/check-worker-prerequisites.mjs --profile="$profile"
 
 # No OCR engine, package, binary or language data is installed or linked: no native addon embeds Tesseract, Leptonica
 # or PaddleOCR (worker/src/__tests__/no-tesseract.test.ts and scripts/scan-ocr-engines.mjs check this). OCR runs only
@@ -266,6 +273,8 @@ ENV PYTHON_VENV=/app/.venv
 ENV DOCSLURP_CLAMAV_RUN_DIR=/tmp/clamav
 ENV DOCSLURP_PARSER_SANDBOX_WRITABLE_PATHS=
 ENV DOCSLURP_DEPLOYMENT_PROFILE=lean
+# What this host carries (local or vm-only, the build arg above); scripts/start-worker.sh reads it.
+ENV DOCSLURP_HOST_PARSERS=${DOCSLURP_HOST_PARSERS}
 ENV DOCSLURP_WORKER_IMAGE=worker-lean
 ENV DOCSLURP_ALLOCATED_VCPU=1
 ENV DOCSLURP_ALLOCATED_MEMORY_GB=1
@@ -289,7 +298,7 @@ ENV DOCSLURP_NATIVE_PDF_INSTALLED=${DOCSLURP_NATIVE_PDF:+1}
 COPY scripts/write-component-provenance.mjs ./scripts/write-component-provenance.mjs
 COPY worker/doppler.json ./worker/doppler.json
 RUN node scripts/write-component-provenance.mjs \
-      --doppler worker/doppler.json --doppler-prefix /usr/lib/doppler \
+      --doppler worker/doppler.json --doppler-prefix /usr/lib/doppler --doppler-prebuilt \
       --engine-manifest /app/vendor-artifacts/native-pdf/manifest.json
 LABEL io.docslurp.doppler.source="https://github.com/DocSlurp/doppler" \
       io.docslurp.doppler.commit="cbf0f218382743184ad6ae36b216fe400314e174" \
