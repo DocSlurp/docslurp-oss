@@ -1,3 +1,4 @@
+import { boundWorkflowArtifacts } from "../temporal/workflow-artifacts.js";
 import { planDocumentShards, quarantineShardOptions } from "../temporal/document-shards.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
 import { resolvedRunModels } from "./resolved-models.js";
@@ -357,7 +358,8 @@ export function createStageExecution(deps: {
 
     return {
       documentIds,
-      artifacts: { ...state.artifacts },
+      // Bounded: per-document keys of a big run are read back from the run row, never carried in workflow history.
+      artifacts: { ...boundWorkflowArtifacts(state.artifacts) },
       documentPages,
       ...(initialQuarantineDemand > 1 ? { initialQuarantineDemand } : {}),
       documentMimeTypes: documents.map((d) => d.mimeType ?? ""),
@@ -731,7 +733,9 @@ export function createStageExecution(deps: {
       );
 
       // Compute new artifacts (diff from input)
-      const newArtifacts = state.artifactLedger.changedSince(artifacts);
+      // Bounded like the input: the run row already holds every key (writeProgress), so a big run's result stays under
+      // Temporal's payload limit instead of terminating the workflow.
+      const newArtifacts = boundWorkflowArtifacts(state.artifactLedger.changedSince(artifacts));
 
       return {
         artifacts: newArtifacts,

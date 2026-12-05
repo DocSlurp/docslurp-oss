@@ -41,6 +41,25 @@ export async function normalizeImageOrientation(input: string, recordUsage: (eve
 }
 
 /**
+ * Orientation is optional preparation for a vision read: when the provider fails (a VM exit, a refused or malformed result),
+ * the caller reads the image as uploaded instead of failing the page. Nothing is decoded on the host either way: the bytes go
+ * to the model unchanged, exactly as with orientation off. The provider's spend is still recorded. A cancelled read
+ * (`signal` aborted) still throws, so cancellation is never mistaken for a failed preparation.
+ */
+export async function normalizeImageOrientationOrKeep(
+  input: string,
+  recordUsage: (event: UsageEvent) => void,
+  signal?: AbortSignal,
+): Promise<{ normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null; error: Error | null }> {
+  try {
+    return { normalized: await normalizeImageOrientation(input, recordUsage, signal), error: null };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { normalized: null, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+}
+
+/**
  * Provider output is untrusted: a strict, bounded record whose `model` (recorded as the derived artifact's producer id)
  * is the provider's own id. Anything else refuses the image rather than recording what the provider claimed.
  */
