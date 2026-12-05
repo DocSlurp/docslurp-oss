@@ -253,6 +253,18 @@ fn a_giant_page_counts_its_area_up_to_the_cap() {
 }
 
 #[test]
+fn an_a4_page_is_one_page_and_a_legal_page_is_two() {
+    let a4 = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 595.276, 841.89], None));
+    assert_eq!((a4.sampled_area_equivalents, a4.sampled_page_equivalents, a4.max_page_equivalents), (1, 1, 1));
+    assert_eq!(a4.area_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0, 0]);
+    let legal = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 612.0, 1_008.0], None));
+    assert_eq!(legal.sampled_area_equivalents, 2);
+    // 600 x 866 pt is 519,600 pt2, just past the one-page ceiling.
+    let over = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 600.0, 866.0], None));
+    assert_eq!(over.sampled_area_equivalents, 2);
+}
+
+#[test]
 fn tiny_glyphs_over_the_extraction_limit_are_dropped_as_extraction_drops_them() {
     // 60,000 glyphs of 0.1 pt: extraction keeps 50,000 a page.
     let pdf = profile_of(&one_page_pdf(&text_block(600, 100, 0.1, 0, 72.0, 720.0), LETTER, None));

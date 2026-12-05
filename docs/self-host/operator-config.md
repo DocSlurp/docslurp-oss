@@ -179,7 +179,7 @@ Refused, whatever the values, in every non-development environment.
 Flags for unfinished features. Each entry names its owner and the ticket that removes it:
 
 ```json
-{ "rollout": { "layoutSource": { "value": "selective", "owner": "extraction", "removalTicket": "acme/docslurp#42" } } }
+{ "rollout": { "layoutSource": { "value": "selective", "owner": "extraction", "removalTicket": "mvidia/docslurp#42" } } }
 ```
 
 | Field | Variable | Values |

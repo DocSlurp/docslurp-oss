@@ -23,7 +23,7 @@ npm install @docslurp/sdk@^0.4.0
 export DOCSLURP_API_KEY='your-server-key'
 ```
 
-Save as `search.mjs`, put `handbook.pdf` next to it, and run `node search.mjs`:
+Save as `search.mjs`, put `employee-handbook-v47.pdf` next to it, and run `node search.mjs`:
 
 ```js
 import { createReadStream } from "node:fs";
@@ -31,7 +31,7 @@ import { createDocSlurpClient } from "@docslurp/sdk";
 
 const client = createDocSlurpClient(); // Reads DOCSLURP_API_KEY.
 const { project, run, warnings } = await client.upload(
-  createReadStream("handbook.pdf"),
+  createReadStream("employee-handbook-v47.pdf"),
 );
 
 // Save these IDs so a restarted process can check the same run instead of uploading again.
@@ -40,7 +40,7 @@ for (const warning of warnings ?? []) console.error(warning);
 await client.waitForRun(run.id, { timeoutMs: 600_000 });
 
 for await (const hit of client.search({
-  q: "What is the parental leave policy?",
+  q: "Does our handbook mention export controls?",
   limit: 5,
 })) {
   console.log(hit.text);
@@ -87,7 +87,7 @@ for await (const event of client.streamActivity({ types: ["document.replaced"] }
 
 ```js
 const search = client.search({
-  q: "Are we on track to beat our FY2027 earnings?",
+  q: "Why does Rubecon need 41 stages?",
 });
 for await (const hit of search) {
   console.log(hit.text, hit.citation);
@@ -107,7 +107,7 @@ import { createDocSlurpClient, formatSearchContext } from "@docslurp/sdk";
 
 // Searches your organization's default project unless DOCSLURP_PROJECT is set.
 const client = createDocSlurpClient();
-const evidence = await client.search({ q: "Are we on track to beat our FY2027 earnings?" });
+const evidence = await client.search({ q: "Why does Rubecon need 41 stages?" });
 if (evidence.availability?.status !== "complete") {
   throw new Error("Wait for the project to finish indexing before answering.");
 }
@@ -123,7 +123,7 @@ Keep `evidence.results` to map `[1]` back to the first citation, and `evidence.s
 
 ```js
 const first = await client.chat({
-  q: "What does the handbook say about parental leave?",
+  q: "What does the handbook say about document retention?",
 });
 console.log(first.answer, first.citations, first.availability);
 console.log(first.usage, first.runtime);
@@ -145,7 +145,7 @@ This continues the quickstart. Send follow-ups in a session one at a time, and o
 import { createDocSlurpClient, emptySearchStreamView, mergeSearchStream } from "@docslurp/sdk";
 
 const client = createDocSlurpClient();
-const stream = client.searchStream({ q: "Which regions drove the Q3 earnings beat?", stats: true });
+const stream = client.searchStream({ q: "Where are our chips right now?", stats: true });
 let view = emptySearchStreamView();
 for await (const event of stream) {
   view = mergeSearchStream(view, event);
@@ -161,7 +161,7 @@ A search is billed once it has produced hits, even if you disconnect, so the SDK
 ```js
 import { openAsBlob } from "node:fs";
 
-const files = await Promise.all(["handbook.pdf", "benefits.pdf"].map(async (filename) => ({
+const files = await Promise.all(["employee-handbook-v47.pdf", "rubecon-whitepaper.pdf"].map(async (filename) => ({
   data: await openAsBlob(filename),
   filename,
 })));
@@ -178,7 +178,7 @@ A `createReadStream()` upload reads with backpressure and retries individual buf
 
 ```js
 const accepted = await client.upload({
-  urls: ["https://your-public-host.example/handbook.pdf"], // Replace with your URL.
+  urls: ["https://your-public-host.example/employee-handbook-v47.pdf"], // Replace with your URL.
 });
 await client.waitForRun(accepted.run.id);
 ```

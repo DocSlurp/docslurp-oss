@@ -67,27 +67,27 @@ website ingest take them in the request's `pipeline`; reprocess and the estimate
 `quality` and `visuals` changed; `visuals` wins over the deprecated `figures` and `chartExport.tier` it carries:
 
 ```bash
-pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/q3-earnings" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "fastest", visuals: "charts" }')
-curl -X PATCH "$DOCSLURP_URL/v1/projects/q3-earnings" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
+pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "fastest", visuals: "charts" }')
+curl -X PATCH "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d "{ \"pipeline\": $pipeline }"
 
 curl -X POST "$DOCSLURP_URL/v1/uploads/url" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" \
-  -d '{ "urls": ["https://example.com/q3-earnings.pdf"], "pipeline": { "quality": "smartest", "visuals": "charts-ai" } }'
+  -d '{ "urls": ["https://example.com/board-update.pdf"], "pipeline": { "quality": "smartest", "visuals": "charts-ai" } }'
 
 curl -X POST "$DOCSLURP_URL/v1/runs/$RUN_ID/reprocess" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d '{ "visuals": "charts" }'
 ```
 
 ```ts
-const project = await client.getProject("q3-earnings");
-await client.updateProject("q3-earnings", { pipeline: { ...project.pipeline, quality: "fastest", visuals: "charts" } });
-await client.upload({ urls: ["https://example.com/q3-earnings.pdf"] }, { quality: "smartest", visuals: "charts-ai" });
+const project = await client.getProject("board-update");
+await client.updateProject("board-update", { pipeline: { ...project.pipeline, quality: "fastest", visuals: "charts" } });
+await client.upload({ urls: ["https://example.com/board-update.pdf"] }, { quality: "smartest", visuals: "charts-ai" });
 await client.reprocessRun(runId, { visuals: "charts" });
 ```
 
 ```bash
-docslurp upload q3-earnings.pdf --quality smartest --visuals charts-ai
+docslurp upload board-update.pdf --quality smartest --visuals charts-ai
 docslurp reprocess <runId> --visuals charts --estimate
 ```
 

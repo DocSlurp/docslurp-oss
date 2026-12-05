@@ -8,7 +8,7 @@ Use search when you already have an LLM or a search UI. Use chat when you want D
 curl https://docslurp.io/v1/search \
   -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H 'Content-Type: application/json' \
-  --data '{"q": "How much parental leave do we get?", "limit": 5}'
+  --data '{"q": "How long is our export compliance training?", "limit": 5}'
 ```
 
 Each result has `text`, a `score` and a `citation` with the `filename`, `pageNumber` and `documentId`. Without a `project`, the request searches your organization's default project. To upload documents first, run [the complete HTTP flow](#the-complete-http-flow) below.
@@ -127,7 +127,7 @@ The SDK, search adapters and search widget refuse to send a `dslp_priv_` key fro
 
 ## The complete HTTP flow
 
-This script uploads a file, waits for processing, and searches it. You need Bash, `curl`, `jq`, a `handbook.pdf` and a [server key](https://docslurp.io/app/api-keys) with the `ingest` and `search:deep` scopes. The script stops on HTTP errors, on runs that fail or stop, and after a 10-minute polling deadline. It saves the returned IDs before polling and never repeats the upload on timeout.
+This script uploads a file, waits for processing, and searches it. You need Bash, `curl`, `jq`, an `employee-handbook-v47.pdf` and a [server key](https://docslurp.io/app/api-keys) with the `ingest` and `search:deep` scopes. The script stops on HTTP errors, on runs that fail or stop, and after a 10-minute polling deadline. It saves the returned IDs before polling and never repeats the upload on timeout.
 
 ```bash
 export DOCSLURP_API_KEY='dslp_priv_…'  # Your server key.
@@ -147,7 +147,7 @@ api_url="${api_url%/}"
 curl --fail-with-body --silent --show-error --max-time 120 \
   "$api_url/v1/uploads/bulk" \
   -H "Authorization: Bearer $DOCSLURP_API_KEY" \
-  -F 'files=@handbook.pdf' > accepted.json
+  -F 'files=@employee-handbook-v47.pdf' > accepted.json
 
 project_id="$(jq -er '.project.id' accepted.json)"
 run_id="$(jq -er '.run.id' accepted.json)"
@@ -173,7 +173,7 @@ while true; do
   sleep 2
 done
 
-jq -n --arg q 'What is the parental leave policy?' '{q: $q, limit: 5}' |
+jq -n --arg q 'Does our handbook mention export controls?' '{q: $q, limit: 5}' |
   curl --fail-with-body --silent --show-error --max-time 30 \
     "$api_url/v1/search" \
     -H "Authorization: Bearer $DOCSLURP_API_KEY" \
@@ -193,7 +193,7 @@ Keep server keys out of browser bundles. The base URL is the service **origin**;
 Chat uses the same default project when `project` is omitted:
 
 ```bash
-jq -n --arg q 'Summarize the parental leave policy and cite your sources.' '{q: $q}' |
+jq -n --arg q 'Summarize the document retention policy and cite your sources.' '{q: $q}' |
   curl --fail-with-body --silent --show-error --max-time 120 \
     "${DOCSLURP_URL:-https://docslurp.io}/v1/chat" \
     -H "Authorization: Bearer $DOCSLURP_API_KEY" \
@@ -1412,7 +1412,7 @@ Remove the field to go back to the caller's default. In a project chat, the sett
 (`proposeProjectSettings`) offers the same change as an Apply card: `{ changes: { pipeline: { chartExport: { tier: "free" } } } }`.
 
 ```bash
-curl -X PATCH "https://docslurp.io/v1/projects/q3-earnings" \
+curl -X PATCH "https://docslurp.io/v1/projects/board-update" \
   -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" \
   -d '{ "pipeline": { "chartExport": { "tier": "free" } } }'
@@ -1422,7 +1422,7 @@ curl -X PATCH "https://docslurp.io/v1/projects/q3-earnings" \
 import { createDocSlurpClient } from "@docslurp/sdk";
 
 const client = createDocSlurpClient(); // Reads DOCSLURP_API_KEY.
-await client.updateProject("q3-earnings", { pipeline: { chartExport: { tier: "free" } } });
+await client.updateProject("board-update", { pipeline: { chartExport: { tier: "free" } } });
 ```
 
 **Replays never raise the tier.** Reprocess, bulk reprocess, reindex and full index run each document at its source run's tier capped at what the project resolves to now: after a project moves from `models` to `off` (or unset), a plain reprocess or a later reindex runs without billed chart reads, and a contributor's plain reprocess is not refused. Only an explicit request override (`chartExport: { "tier": "models" }`) raises it, and it then needs project editor rights (and, for an API key, `pipeline:billed-features`).
@@ -1433,20 +1433,20 @@ await client.updateProject("q3-earnings", { pipeline: { chartExport: { tier: "fr
 curl -X POST "https://docslurp.io/v1/uploads/url" \
   -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" \
-  -d '{ "urls": ["https://example.com/q3-earnings.pptx"], "pipeline": { "chartExport": { "tier": "free" } } }'
+  -d '{ "urls": ["https://example.com/board-update.pptx"], "pipeline": { "chartExport": { "tier": "free" } } }'
 ```
 
 ```ts
 import { createReadStream } from "node:fs";
 
-await client.upload(createReadStream("q3-earnings.pptx"), { chartExport: { tier: "free" } });
-await client.upload({ urls: ["https://example.com/q3-earnings.pdf"] }, { chartExport: { tier: "models" } });
+await client.upload(createReadStream("board-update.pptx"), { chartExport: { tier: "free" } });
+await client.upload({ urls: ["https://example.com/board-update.pdf"] }, { chartExport: { tier: "models" } });
 await client.reprocessRun(runId, { chartExport: { tier: "free" } });
 ```
 
 ```bash
-docslurp upload q3-earnings.pptx --chart-export free
-docslurp ingest-url https://example.com/q3-earnings.pdf --chart-export models --estimate
+docslurp upload board-update.pptx --chart-export free
+docslurp ingest-url https://example.com/board-update.pdf --chart-export models --estimate
 docslurp reprocess <runId> --chart-export free
 ```
 
@@ -1458,13 +1458,13 @@ The same bodies over JSON:
 
 ```json
 POST /v1/uploads/url
-{ "urls": ["https://example.com/q3-earnings.pdf"], "pipeline": { "chartExport": { "tier": "off" } } }
+{ "urls": ["https://example.com/board-update.pdf"], "pipeline": { "chartExport": { "tier": "off" } } }
 
 POST /v1/runs/:runId/reprocess
 { "chartExport": { "tier": "models" } }
 
 POST /v1/uploads/estimate
-{ "files": [{ "name": "q3-earnings.pdf", "size": 2400000 }], "chartExport": { "tier": "models" } }
+{ "files": [{ "name": "board-update.pdf", "size": 2400000 }], "chartExport": { "tier": "models" } }
 ```
 
 The upload estimate answers `chartExport: { tier, source, credits }`, where `source` is `request`, `project` or `default`. Only `models` adds credits. The quote in every estimate (`POST /v1/estimate`, the `quote` of `POST /v1/uploads/estimate`, SDK, CLI and MCP `uploadEstimate`) also takes `settings.chartExport` (`off`, `free` or `models`), resolves an omitted one the same way, and shows `models` as a separate `charts` line. Anonymous `POST /v1/estimate` calls are treated as API calls (default `off`). `POST /v1/runs/:runId/reprocess/estimate` prices the same override.
