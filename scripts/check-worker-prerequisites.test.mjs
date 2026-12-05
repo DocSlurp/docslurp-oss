@@ -20,6 +20,26 @@ test('reports all missing executables and exits nonzero before worker execution'
   assert.match(result.stderr, /missing executable: cwebp/);
   assert.match(result.stdout, /status=failed/);
 });
+test('vm-host requires what the host itself runs (clamscan, freshclam, Python), not the parsers its VM image carries', () => {
+  const result = spawnSync(process.execPath, [script, '--profile=vm-host'], {
+    encoding: 'utf8', env: { ...process.env, PATH: '/nonexistent-docslurp-path', ...noOcr },
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing executable: clamscan/);
+  assert.match(result.stderr, /missing executable: freshclam/);
+  assert.match(result.stderr, /missing executable: python3/);
+  for (const parser of ['pandoc', 'pdftotext', 'pdftoppm', 'cwebp', 'clamdscan']) assert.doesNotMatch(result.stderr, new RegExp(`missing executable: ${parser}\\b`));
+});
+test('vm-host never runs a host pdftotext, even one on PATH', () => {
+  const bin = mkdtempSync(path.join(os.tmpdir(), 'docslurp-prereq-'));
+  try {
+    writeFileSync(path.join(bin, 'pdftotext'), `#!/bin/sh\ntouch "${bin}/ran"\nexit 3\n`);
+    chmodSync(path.join(bin, 'pdftotext'), 0o755);
+    const result = spawnSync(process.execPath, [script, '--profile=vm-host'], { encoding: 'utf8', env: { ...process.env, PATH: bin, ...noOcr } });
+    assert.doesNotMatch(result.stderr, /CMap/);
+    assert.equal(existsSync(path.join(bin, 'ran')), false);
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
 test('rejects unknown profiles instead of silently checking a partial runtime', () => {
   const result = spawnSync(process.execPath, [script, '--profile=typo'], { encoding: 'utf8' });
   assert.equal(result.status, 2);
@@ -65,7 +85,7 @@ test('reports a pdftotext that cannot run instead of blaming poppler-data', () =
 test('no profile requires a system OCR binary', () => {
   const bin = mkdtempSync(path.join(os.tmpdir(), 'docslurp-prereq-'));
   try {
-    for (const profile of ['lean', 'full', 'test']) {
+    for (const profile of ['lean', 'vm-host', 'full', 'test']) {
       const result = spawnSync(process.execPath, [script, `--profile=${profile}`], { encoding: 'utf8', env: { ...process.env, PATH: bin, ...noOcr } });
       assert.doesNotMatch(result.stderr, /tesseract|ocrmypdf|OCR self-test|OCR runtime|DOCSLURP_OCR/i);
     }
