@@ -91,7 +91,26 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Output only the transcription, with no code fence.",
 ].join("\n");
 
-export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
+/**
+ * page-markdown-latex's text, math and figure rules with page-table-grid's table definition and four-step grid procedure in
+ * place of its table rule. The grid prompt's own text rules cost headings, forms and non-Latin pages on some models; this
+ * keeps the page prompt's wording for everything that is not a table.
+ */
+export const PAGE_LATEX_TABLE_GRID_VISION_PROMPT = [
+  "Transcribe this document page into GitHub-flavored Markdown. Copy every visible word verbatim in natural reading order: finish each column before starting the next, and keep headers, footers, captions and labels where they appear. Do not summarize, translate or add unrelated commentary.",
+  "- Headings as # headings; lists as - or numbered lists.",
+  "- Math: write every formula and equation in LaTeX, inline as $...$ and each equation set on its own line as $$...$$ (keep equation numbers with \\tag{}). Never write math as Unicode symbols, plain text or \\( \\) delimiters.",
+  "- Tables: a table is any grid of rows and columns: data tables, schedules, registers, and also form grids whose body cells are blank. Page columns, side-by-side articles, diagrams and label-value lines are not tables. Write every table as one HTML <table> with <thead> (all header rows), <tbody>, <tr>, <th> and <td>, using only rowspan and colspan attributes and plain text in cells. Build it on its grid:",
+  "  1. Find the finest set of columns: every vertical position where a body cell starts. A printed column, including a narrow column of line numbers or codes, is its own column.",
+  "  2. A header cell that sits over several of those columns gets colspan; a cell that runs down several rows gets rowspan. Do not drop or merge a column because its header is blank.",
+  "  3. Every row must cover exactly the same number of columns: count each cell's colspan plus the slots filled by rowspans from rows above.",
+  "  4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
+  "- Text inside charts, diagrams and figures: transcribe it with its visible relationships.",
+  VISUAL_RELATIONSHIP_INSTRUCTIONS,
+  "- Do not pad lines with alignment spaces. Output only the Markdown.",
+].join("\n");
+
+export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid" | "page-latex-table-grid";
 
 export interface OpenRouterProviderPreferences {
   order: string[];
@@ -124,6 +143,12 @@ export interface VisionModelProfile {
    * never changes how the same model reasons in chat. Models without one fall back to `openRouterReasoningParams`.
    */
   reasoning?: OpenRouterReasoning;
+  /**
+   * The model takes a sampling temperature only while it does not reason: OpenAI's GPT-6 models reject any temperature
+   * but the default (1) at an effort above `none` (probe 2026-12-05: HTTP 400 "does not support 0 with this model").
+   * With this set, a request whose effort is not `none` sends no `temperature`; at `none` it keeps temperature 0.
+   */
+  temperatureOnlyWithoutReasoning?: boolean;
   /** OpenAI-style `image_url.detail` sent with the page image. Unset sends no `detail`. */
   imageDetail?: "low" | "high" | "auto";
   /**
@@ -199,7 +224,8 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     imageDetail: "high",
-    reasoning: { effort: "none" },
+    reasoning: { effort: "low" },
+    temperatureOnlyWithoutReasoning: true,
     // Rare: some models wrap the whole page in a ```markdown fence.
     postProcess: unwrapWholeMarkdownFence,
     // No content-filter retry route: OpenAI's own output filter stopped some ordinary pages, and Bedrock and Azure US, the
@@ -302,6 +328,24 @@ export function postProcessVisionText(model: string | undefined, text: string): 
 export function visionReasoningParams(model: string | undefined): { reasoning?: OpenRouterReasoning } {
   const reasoning = visionModelProfile(model)?.reasoning;
   return reasoning ? { reasoning: { ...reasoning } } : openRouterReasoningParams(model);
+}
+
+/** The reasoning effort a request carries: `none` for `{ enabled: false }`, undefined when it sends no reasoning control. */
+export function visionReasoningEffort(reasoning: { effort?: string } | { enabled: false } | undefined): string | undefined {
+  if (!reasoning) return undefined;
+  if ("enabled" in reasoning && reasoning.enabled === false) return "none";
+  return "effort" in reasoning && typeof reasoning.effort === "string" ? reasoning.effort : undefined;
+}
+
+/**
+ * The `temperature` a page read sends for `model` at reasoning `effort`: a request profile's own value, else 0, except
+ * that a model whose profile sets `temperatureOnlyWithoutReasoning` sends none (undefined: omit the field) at any effort
+ * other than `none`.
+ */
+export function visionTemperature(model: string | undefined, effort: string | undefined, profileTemperature?: number): number | undefined {
+  if (profileTemperature !== undefined) return profileTemperature;
+  if (visionModelProfile(model)?.temperatureOnlyWithoutReasoning && effort !== "none") return undefined;
+  return 0;
 }
 
 /** `image_url` fields beyond `url` for `model` (currently the profile's `detail`). */

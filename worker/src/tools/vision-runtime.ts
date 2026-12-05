@@ -11,13 +11,16 @@ import {
   MARKDOWN_LATEX_VISION_PROMPT,
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
+  PAGE_LATEX_TABLE_GRID_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
   openRouterProviderParams,
   visionImageUrlOptions,
   postProcessVisionText,
   visionOutputCapForModel,
+  visionReasoningEffort,
   visionReasoningParams,
+  visionTemperature,
   visionPromptKeyForModel,
   visionModelProfile,
 } from "./vision-model-profiles.js";
@@ -114,7 +117,7 @@ export function visionRequestProfileForRoute(route: { provider?: string; model: 
 }
 
 /** Prompt template keys that ask for a plain transcription of the page. */
-const PAGE_TRANSCRIPTION_PROMPTS = new Set(["<OCR>", "markdown", "markdown-latex", "markdown-transcription", "page-markdown-latex", "page-table-grid", "layout"]);
+const PAGE_TRANSCRIPTION_PROMPTS = new Set(["<OCR>", "markdown", "markdown-latex", "markdown-transcription", "page-markdown-latex", "page-table-grid", "page-latex-table-grid", "layout"]);
 
 /**
  * Plain page transcription: a transcription template (or none), no output schema and no caller-supplied task prompt.
@@ -171,6 +174,7 @@ export const visionPromptTemplates = {
   "markdown-transcription": MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   "page-markdown-latex": PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   "page-table-grid": PAGE_TABLE_GRID_VISION_PROMPT,
+  "page-latex-table-grid": PAGE_LATEX_TABLE_GRID_VISION_PROMPT,
   markdown:
     "Convert the visible document page into concise GitHub-flavored markdown. Preserve tables, headings, lists, formulas, and code blocks." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   layout:
@@ -873,7 +877,8 @@ async function sendRouteVisionRequest(
   const reasoning = args.reasoning as unknown;
   const modelConfig = {
     promptMode: requestProfile?.promptMode ?? "template",
-    temperature: requestProfile?.temperature ?? 0,
+    temperature: visionTemperature(model, visionReasoningEffort((args.reasoning as { effort?: string } | undefined) ?? visionReasoningParams(model).reasoning),
+      requestProfile?.temperature),
     topP: requestProfile?.topP,
     maxTokens: outputCap.maxTokens ?? undefined,
     reasoning: typeof reasoning === "string" ? reasoning
@@ -1263,21 +1268,24 @@ export async function runVisionRequest(args: {
             { role: "user", content: shaped.promptMode === "image-only" ? [imagePart] : [{ type: "text", text: args.prompt }, imagePart] },
           ]
         : visionPromptMessages(args.prompt, args.requestText, imagePart, { cacheOrdered });
+      // Page transcription pins each verified model to its measured effort (the profile's, or the shared floor). On OpenAI's
+      // own API the same effort goes as `reasoning_effort` (GPT-6 Luna accepts none and low, not minimal), always from the
+      // direct model's own profile, never a caller's (a primary's `minimal` or `{enabled: false}`).
+      const openRouterReasoning = isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {};
+      const directReasoning = directOpenAi ? directOpenAiReasoning(visionReasoningParams(args.model).reasoning) : undefined;
+      const sentEffort = directReasoning ? directReasoning.reasoning_effort : isOpenRouter ? visionReasoningEffort(openRouterReasoning.reasoning) : "none";
+      // A model that takes a temperature only at effort none (GPT-6 Luna) gets none above it: OpenAI rejects 0 there.
+      const temperature = visionTemperature(args.model, sentEffort, profile?.temperature);
       const body = {
         model: args.model,
         messages,
-        temperature: profile?.temperature ?? 0,
+        ...(temperature === undefined ? {} : { temperature }),
         ...(profile?.topP !== undefined ? { top_p: profile.topP } : {}),
         // null (`server`, no call cap): no max_tokens, so the served context limit applies; admission weighed contextTokens.
         // OpenAI's own API takes the cap as `max_completion_tokens` (GPT-6 models reject `max_tokens`, probe 2026-12-04).
         ...(outputCap.maxTokens === null ? {} : directOpenAi ? { max_completion_tokens: outputCap.maxTokens } : { max_tokens: outputCap.maxTokens }),
-        // Page transcription never needs thinking: pin each verified model to its lowest accepted effort.
-        ...(isOpenRouter ? (args.reasoning ? { reasoning: { ...args.reasoning } } : visionReasoningParams(args.model)) : {}),
-        // On OpenAI's own API the same effort goes as `reasoning_effort` (GPT-6 Luna accepts none, not minimal; a
-        // temperature of 0 is accepted only with none, probe 2026-12-04).
-        // Always the direct model's own profile, never a caller's (a primary's `minimal` or `{enabled: false}`, which
-        // OpenAI's API rejects with a temperature of 0).
-        ...(directOpenAi ? directOpenAiReasoning(visionReasoningParams(args.model).reasoning) : {}),
+        ...openRouterReasoning,
+        ...(directReasoning ?? {}),
         // Per-model routing restricted to providers measured to transcribe faithfully.
         ...(isOpenRouter ? openRouterProviderParams(args.model) : {}),
       };
@@ -1416,8 +1424,9 @@ export function openRouterMaxPrice(price: VisionMaxPrice): { prompt: number; com
 }
 
 /**
- * `reasoning_effort` for OpenAI's own API from the direct model's profile effort, `none` when the profile names none:
- * OpenAI rejects a temperature of 0 under any other effort, and rejects `minimal` outright (probe 2026-12-04).
+ * `reasoning_effort` for OpenAI's own API from the direct model's profile effort, `none` when the profile names none or
+ * `minimal` (which OpenAI rejects outright for GPT-6 Luna, probe 2026-12-05). Above `none` the request carries no
+ * temperature (visionTemperature), since OpenAI rejects a temperature of 0 there.
  */
 function directOpenAiReasoning(reasoning: { effort?: string } | { enabled: false } | undefined): { reasoning_effort: string } {
   const effort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
