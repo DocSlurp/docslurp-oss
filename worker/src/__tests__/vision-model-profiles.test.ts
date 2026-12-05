@@ -107,9 +107,18 @@ describe("visual evidence prompt construction contract", () => {
     expect(prompt).not.toContain("Estimate values only when no labels");
   });
 
+  // page-table-grid carries the same rules in a compact section of its own style (the long block cost GLM its table gain).
+  it("keeps the chart and diagram evidence rules in page-table-grid", () => {
+    const prompt = resolveVisionPromptTemplate("page-table-grid");
+    for (const requirement of ["axis labels, units, tick labels", "tied to its series and category", "Write printed values as printed", "labelled \"approximate\"", "illegible one \"unreadable\"", "Never guess hidden values", "arrow direction", "containment", "one line per visible relationship", "\"uncertain\""]) {
+      expect(prompt).toContain(requirement);
+    }
+  });
+
   it("applies the contract to every model default and the unknown-key fallback", () => {
     for (const model of [undefined, ...Object.keys(VISION_MODEL_PROFILES)]) {
-      expect(resolveVisionPromptTemplate(visionPromptKeyForModel(undefined, model))).toContain("Never invent relationships");
+      const prompt = resolveVisionPromptTemplate(visionPromptKeyForModel(undefined, model));
+      expect(prompt.includes("Never invent relationships") || prompt.includes("Never guess hidden values")).toBe(true);
     }
     expect(resolveVisionPromptTemplate("unknown")).toBe(visionPromptTemplates["<OCR>"]);
   });

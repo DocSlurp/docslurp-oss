@@ -24,6 +24,7 @@ import { findVisionGuardStop, recordVisionRead, withVisionCall } from "../lib/vi
 import { visionConfigForModel } from "../routing/routed-vision.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { executeVisionRuntime, visionCall } from "../tools/vision-runtime.js";
+import { visionPromptKeyForModel } from "../tools/vision-model-profiles.js";
 import { recordOcrEscalationPages, type OcrEscalationSkipReason } from "./escalation-stats.js";
 import { findProviderRoutingExclusion } from "../lib/provider-retry.js";
 import { recordPoolFailover, recordPoolServed, secondReadPoolMemberId } from "../lib/capability-pools.js";
@@ -180,8 +181,10 @@ export function createHostedOcrReader(args: {
       // reader a step down the ladder; a reader that is first because the ones before it were skipped is the primary.
       let earlierReaderEligible = false;
       for (const [readerIndex, { route: reader, memberId }] of readers.entries()) {
-        const vision: VisionConfig = { ...visionConfigForModel(state.run.pipeline.vision, reader.model), prompt: "markdown-transcription", remoteFallbackModelUri: null };
-        const route = resolveVisionRoute(vision);
+        const base: VisionConfig = { ...visionConfigForModel(state.run.pipeline.vision, reader.model), prompt: "markdown-transcription", remoteFallbackModelUri: null };
+        const route = resolveVisionRoute(base);
+        // A reader with a reviewed profile reads with its own page prompt (GLM: page-table-grid); others keep the transcription prompt.
+        const vision: VisionConfig = { ...base, prompt: visionPromptKeyForModel(undefined, route.model) ?? "markdown-transcription" };
         if (!HOSTED_OCR_PROVIDERS.has(route.provider)) {
           console.error(`[ocr] ${purpose} reader refused: DOCSLURP_OCR_ESCALATION_MODEL must be a hosted, priced model (provider=${route.provider})`);
           refusal ??= new HostedOcrSkipped("disabled", `${purpose} model is not a hosted route`);

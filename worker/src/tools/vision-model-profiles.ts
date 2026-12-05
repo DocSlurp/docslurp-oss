@@ -54,7 +54,42 @@ export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
   "- Do not pad lines with alignment spaces. Output only the Markdown.",
 ].join("\n");
 
-export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex";
+/**
+ * Page transcription built around table grids (2026-12-04): short text rules, a definition of a table that includes form
+ * grids with blank bodies, every table as HTML, and a four-step grid procedure (finest columns, spans, equal row width,
+ * one empty cell per blank). Against the transcription and page-markdown-latex prompts it fixed the three table failures
+ * seen on multi-level headers: a column under a blank header dropped (rows stop summing to one width), header-only form
+ * grids written as bold text instead of a table, and printed line-number columns merged into the label column. The chart
+ * and diagram evidence rules of VISUAL_RELATIONSHIP_INSTRUCTIONS are kept in a compact section in the same style: appended
+ * verbatim, the long block took back GLM's whole gain (page-OCR dev composite 0.876 against 0.893 without it).
+ */
+export const PAGE_TABLE_GRID_VISION_PROMPT = [
+  "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
+  "",
+  "Text",
+  "- Headings as # headings, list items as Markdown lists, each paragraph on one line with a blank line between paragraphs.",
+  "- Form fields as \"Label: value\" lines. Page headers, footers, captions and footnotes stay where they are printed.",
+  "- Math in LaTeX: inline as $...$, each displayed equation in its own $$...$$ block.",
+  "- Transcribe text printed inside figures and charts; do not describe pictures.",
+  "",
+  "Tables",
+  "A table is any grid of rows and columns: data tables, schedules, registers, and also form grids whose body cells are blank. Page columns, side-by-side articles and label-value lines are not tables.",
+  "Write every table as one HTML <table> with <thead> (all header rows), <tbody>, <tr>, <th> and <td>, using only rowspan and colspan attributes and plain text in cells.",
+  "Build the table on its grid:",
+  "1. Find the finest set of columns: every vertical position where a body cell starts. A printed column, including a narrow column of line numbers or codes, is its own column.",
+  "2. A header cell that sits over several of those columns gets colspan; a cell that runs down several rows gets rowspan. Do not drop or merge a column because its header is blank.",
+  "3. Every row must cover exactly the same number of columns: count each cell's colspan plus the slots filled by rowspans from rows above.",
+  "4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
+  "Copy cell text exactly; leader dots after a label may be dropped.",
+  "",
+  "Charts and diagrams",
+  "- Charts: keep the title, axis labels, units, tick labels, legend and every series, with each value tied to its series and category. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
+  "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
+  "",
+  "Output only the transcription, with no code fence.",
+].join("\n");
+
+export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
 
 export interface OpenRouterProviderPreferences {
   order: string[];
@@ -154,8 +189,10 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // but blurred dense non-Latin script (Hebrew content F1 0.99 -> 0.95), so pages go at full size.
   // Probes: effort none, minimal and `{ enabled: false }` all return 200; unset spends ~240 reasoning tokens on a page.
   // One rotated table page ran to the shared cap on the holdout, so the profile bounds long outputs.
+  // Prompt (2026-12-04): page-table-grid replaced page-markdown-latex (page-OCR dev split, scorer v4, 2 repeats; combined
+  // table-span study, held-out layouts included); see docs/evals in DocSlurp/app, table-quality-099-2026-12-04.
   "openai/gpt-6-luna": {
-    defaultPrompt: "page-markdown-latex",
+    defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     imageDetail: "high",
@@ -184,8 +221,9 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // band); the default read is sent under the set's best band (vision-runtime.ts).
   // Output: the longest complete page was ~2.4k tokens; rare separator loops (`- - -`, `_ _ _`) ran to the
   // 16k cap, so 8k bounds their cost and latency and can only lower a smaller shared cap.
+  // Prompt (2026-12-04): page-table-grid replaced markdown-transcription (same evidence as Luna's above).
   "z-ai/glm-5.3-flash": {
-    defaultPrompt: "markdown-transcription",
+    defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     // Same as the shared chat floor, pinned here so chat changes never move vision. Its endpoints reject
