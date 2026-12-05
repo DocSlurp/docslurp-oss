@@ -664,10 +664,11 @@ export class PostgresRunLedger implements CheckpointStore {
    * since its last committed checkpoint, so two in flight at once would both
    * add the same delta.
    *
-   * Lock order inside the transaction: vector registrations (vector_indexes,
-   * then documents, each sorted by key; the order completeDocumentStage keeps),
-   * the prelude's own rows (stage state rows), then the run row, then child rows
-   * that reference it. The worker
+   * Lock order inside the transaction: the prelude's own rows (stage state
+   * rows), then the run row, then child rows that reference it (vector
+   * registrations and documents sorted by key). completeDocumentStage locks the
+   * run row first too, so a checkpoint and a sibling document's completion
+   * queue on the run row instead of crossing on vector or document rows. The worker
    * locks the run row only in FOR NO KEY UPDATE mode (plain UPDATE, spendCounterSql),
    * which never conflicts with the FOR KEY SHARE locks that foreign-key checks
    * on child rows take, so page and stage writes outside the checkpoint cannot
@@ -803,11 +804,7 @@ export class PostgresRunLedger implements CheckpointStore {
       let preloadIndex = -1;
       const insertedCost = (results: readonly unknown[]) => usageCost(results.slice(usageFrom, usageTo) as unknown[][]);
       const results = await (transaction ? pipelineInTransaction : pipelineTransaction)(transaction?.client ?? this.sql, (client) => {
-        // Vector registrations (vector_indexes, then documents.index_config_hash) go first, before the prelude and the
-        // run row: completeDocumentStage writes the same rows in that order (vectors, documents, then the run row through
-        // the usage trigger) while sibling documents of this state checkpoint, so the run row last on both sides keeps the
-        // two from closing a cycle (2026-12-05 `deadlock detected` on vector_indexes). Rows are sorted (lock-order.ts).
-        const statements: PendingQuery<any>[] = [...this.vectorIndexStatements(vectors, client)];
+        const statements: PendingQuery<any>[] = [];
         if (prelude) statements.push(...prelude(client));
 
         const counter = leases
@@ -902,6 +899,10 @@ export class PostgresRunLedger implements CheckpointStore {
         usageCost = usage.cost;
         usageObserve = usage.observe;
 
+        // After the run row, sorted by key (lock-order.ts): every writer of a run's documents takes the run row first
+        // (completeDocumentStage locks it at its head, finalizeRun with FOR UPDATE), so checkpoints, completions and
+        // terminal writes queue on the run row instead of crossing on vector_indexes or documents rows (2026-12-05).
+        statements.push(...this.vectorIndexStatements(vectors, client));
         statements.push(...this.performanceRowStatements(client, state, performance));
         statements.push(...this.parserEvaluationStatements(client, parserEvaluations));
         statements.push(...pageExtractStatements(client, pageExtracts, pageExtractTags));
@@ -1806,6 +1807,12 @@ export class PostgresRunLedger implements CheckpointStore {
         let supersedeIndex = 0;
         const results = await pipelineTransaction(this.sql, (client) => {
           const statements: PendingQuery<any>[] = [
+            // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
+            // and documents rows that a sibling document's checkpoint (same state) writes after the run row too, and it
+            // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
+            // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
+            // FOR KEY SHARE locks foreign-key checks take.
+            client`select 1 from project_runs where id = ${state.run.id} for no key update`,
             ...this.vectorIndexStatements(vectors, client),
             stageStateUpdate(client),
             client`
@@ -2119,6 +2126,10 @@ export class PostgresRunLedger implements CheckpointStore {
     // Search serves each document from the index config it was built with (projects.index_configs).
     const hashes = documentIndexConfigHashes(vectors);
     if (hashes.length > 0) {
+      // UPDATE ... FROM unnest() locks rows in plan order (a hash join follows heap order), so lock them in id order first.
+      statements.push(client`
+        select 1 from documents where id = any(${hashes.map(([id]) => id)}::text[]) order by id for no key update
+      `);
       statements.push(client`
         update documents d set index_config_hash = v.hash
         from unnest(${hashes.map(([id]) => id)}::text[], ${hashes.map(([, hash]) => hash)}::text[]) as v(id, hash)
