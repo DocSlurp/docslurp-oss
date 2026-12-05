@@ -91,26 +91,7 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Output only the transcription, with no code fence.",
 ].join("\n");
 
-/**
- * page-markdown-latex's text, math and figure rules with page-table-grid's table definition and four-step grid procedure in
- * place of its table rule. The grid prompt's own text rules cost headings, forms and non-Latin pages on some models; this
- * keeps the page prompt's wording for everything that is not a table.
- */
-export const PAGE_LATEX_TABLE_GRID_VISION_PROMPT = [
-  "Transcribe this document page into GitHub-flavored Markdown. Copy every visible word verbatim in natural reading order: finish each column before starting the next, and keep headers, footers, captions and labels where they appear. Do not summarize, translate or add unrelated commentary.",
-  "- Headings as # headings; lists as - or numbered lists.",
-  "- Math: write every formula and equation in LaTeX, inline as $...$ and each equation set on its own line as $$...$$ (keep equation numbers with \\tag{}). Never write math as Unicode symbols, plain text or \\( \\) delimiters.",
-  "- Tables: a table is any grid of rows and columns: data tables, schedules, registers, and also form grids whose body cells are blank. Page columns, side-by-side articles, diagrams and label-value lines are not tables. Write every table as one HTML <table> with <thead> (all header rows), <tbody>, <tr>, <th> and <td>, using only rowspan and colspan attributes and plain text in cells. Build it on its grid:",
-  "  1. Find the finest set of columns: every vertical position where a body cell starts. A printed column, including a narrow column of line numbers or codes, is its own column.",
-  "  2. A header cell that sits over several of those columns gets colspan; a cell that runs down several rows gets rowspan. Do not drop or merge a column because its header is blank.",
-  "  3. Every row must cover exactly the same number of columns: count each cell's colspan plus the slots filled by rowspans from rows above.",
-  "  4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
-  "- Text inside charts, diagrams and figures: transcribe it with its visible relationships.",
-  VISUAL_RELATIONSHIP_INSTRUCTIONS,
-  "- Do not pad lines with alignment spaces. Output only the Markdown.",
-].join("\n");
-
-export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid" | "page-latex-table-grid";
+export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
 
 export interface OpenRouterProviderPreferences {
   order: string[];
@@ -216,15 +197,20 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // but blurred dense non-Latin script (Hebrew content F1 0.99 -> 0.95), so pages go at full size.
   // Probes: effort none, minimal and `{ enabled: false }` all return 200; unset spends ~240 reasoning tokens on a page.
   // One rotated table page ran to the shared cap on the holdout, so the profile bounds long outputs.
-  // page-table-grid was measured here too (2026-12-04, production request shape, Bedrock us-east-1, 2 repeats): combined
-  // table spans +1.4, page-OCR dev composite 0.889 against 0.891, math +0.08 but headings -0.033 and forms -0.031, so Luna
-  // keeps page-markdown-latex until more repeats settle it.
+  // Effort low with page-table-grid (2026-12-05, production request shape, 2-3 repeats per lane against same-run effort-none
+  // page-markdown-latex controls, Bedrock us-east-1, Azure us and the unpinned allowlist): combined table-span study +3.4
+  // to +4.0 (table-encoding@v2 +5.2 to +8.0), with every 95% layout-bootstrap interval above zero; page-OCR dev composite
+  // +0.005 to +0.017 with tables, headings and math up and no component down beyond noise. Effort low with
+  // page-markdown-latex gained neither (intervals span zero), and page-table-grid at effort none lost headings and forms
+  // (2026-12-04). Reasoning spends 150-550 tokens a page; the longest output was under 2.8k tokens of the 8k cap. Cost:
+  // about 25-35% fewer pages per $1 and roughly double p50 latency.
   "openai/gpt-6-luna": {
-    defaultPrompt: "page-markdown-latex",
+    defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     imageDetail: "high",
     reasoning: { effort: "low" },
+    // OpenAI rejects a temperature of 0 above effort none, so the request sends none.
     temperatureOnlyWithoutReasoning: true,
     // Rare: some models wrap the whole page in a ```markdown fence.
     postProcess: unwrapWholeMarkdownFence,
@@ -234,8 +220,8 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     // documentation processes a project without data residency globally), so it is not on the list; a worker that attests
     // OpenAI data residency reads Luna on OpenAI's regional API instead (`llm://openai/gpt-6-luna`, which takes this
     // profile through DIRECT_OPENAI_PROFILE_ALIASES). Both US endpoints are missing from
-    // OpenRouter's listings but serve from their own regional endpoint ids (probed 2026-12-04). Measured with this prompt on
-    // the page-OCR development split (dev-page-ocr-20261204-luna-us-pareto-particle, two repeats): Bedrock us-east-1 0.935
+    // OpenRouter's listings but serve from their own regional endpoint ids (probed 2026-12-04). Measured with page-markdown-latex at
+    // effort none on the page-OCR development split (dev-page-ocr-20261204-luna-us-pareto-particle, two repeats): Bedrock us-east-1 0.935
     // and 0.922, Azure us 0.929 and 0.932. A project that picks Luna and DOCSLURP_VISION_FALLBACK_MODEL=<luna> use this
     // same allowlist.
     openRouterProvider: { only: [...VISION_LUNA_HOSTS], sort: "price", allow_fallbacks: true },

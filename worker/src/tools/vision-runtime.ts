@@ -11,7 +11,6 @@ import {
   MARKDOWN_LATEX_VISION_PROMPT,
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
-  PAGE_LATEX_TABLE_GRID_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
   openRouterProviderParams,
@@ -117,7 +116,7 @@ export function visionRequestProfileForRoute(route: { provider?: string; model: 
 }
 
 /** Prompt template keys that ask for a plain transcription of the page. */
-const PAGE_TRANSCRIPTION_PROMPTS = new Set(["<OCR>", "markdown", "markdown-latex", "markdown-transcription", "page-markdown-latex", "page-table-grid", "page-latex-table-grid", "layout"]);
+const PAGE_TRANSCRIPTION_PROMPTS = new Set(["<OCR>", "markdown", "markdown-latex", "markdown-transcription", "page-markdown-latex", "page-table-grid", "layout"]);
 
 /**
  * Plain page transcription: a transcription template (or none), no output schema and no caller-supplied task prompt.
@@ -174,7 +173,6 @@ export const visionPromptTemplates = {
   "markdown-transcription": MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   "page-markdown-latex": PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   "page-table-grid": PAGE_TABLE_GRID_VISION_PROMPT,
-  "page-latex-table-grid": PAGE_LATEX_TABLE_GRID_VISION_PROMPT,
   markdown:
     "Convert the visible document page into concise GitHub-flavored markdown. Preserve tables, headings, lists, formulas, and code blocks." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   layout:

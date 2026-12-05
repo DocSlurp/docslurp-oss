@@ -183,7 +183,7 @@ export function createHostedOcrReader(args: {
       for (const [readerIndex, { route: reader, memberId }] of readers.entries()) {
         const base: VisionConfig = { ...visionConfigForModel(state.run.pipeline.vision, reader.model), prompt: "markdown-transcription", remoteFallbackModelUri: null };
         const route = resolveVisionRoute(base);
-        // A reader with a reviewed profile reads with its own page prompt (GLM: page-table-grid); others keep the transcription prompt.
+        // A reader with a reviewed profile reads with its own page prompt (GLM and Luna: page-table-grid); others keep the transcription prompt.
         const vision: VisionConfig = { ...base, prompt: visionPromptKeyForModel(undefined, route.model) ?? "markdown-transcription" };
         if (!HOSTED_OCR_PROVIDERS.has(route.provider)) {
           console.error(`[ocr] ${purpose} reader refused: DOCSLURP_OCR_ESCALATION_MODEL must be a hosted, priced model (provider=${route.provider})`);
