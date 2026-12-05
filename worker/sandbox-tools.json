@@ -6,7 +6,7 @@
     "commit": "62823c05e58ec22c1f91b4c8468318c1f97f2d32",
     "build": {
       "go": "go1.27.4",
-      "image": "golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d",
+      "image": "mirror.gcr.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28",
       "note": "built from the pinned commit (tag v0.1.17) with CGO_ENABLED=0 -trimpath; the release binaries were built with Go 1.26.5"
     }
   }
