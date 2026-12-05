@@ -23,7 +23,7 @@
 # Build stage: compile TypeScript, then produce a self-contained production
 # node_modules for the worker only (no pnpm store, no project-root deps).
 
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS builder
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS builder
 ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 WORKDIR /app
 RUN corepack enable
@@ -48,7 +48,7 @@ RUN \
     && node scripts/prune-worker-node-modules.mjs --dir /prod/worker --arch "$(node -p process.arch)"
 
 # Base Python parsers: wheel-only venv built against the runtime image's python3.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS python-venv
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS python-venv
 COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
 RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build-snapshot.sh \
  && apt-get update \
@@ -63,7 +63,7 @@ RUN bash /tmp/build-worker-venv.sh /app/.venv /tmp/req/requirements-base.lock.tx
 # tarball supplied in the build context (gitignored). Absent tarball = no-op (Poppler path).
 # DOCSLURP_NATIVE_PDF=1 requires it (missing or unloadable binding fails the build).
 # Installed in its own stage so the tarball itself never lands in an image layer.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS native-pdf
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS native-pdf
 ARG DOCSLURP_NATIVE_PDF=
 WORKDIR /app
 COPY scripts/install-native-pdf.mjs ./scripts/install-native-pdf.mjs
@@ -77,7 +77,7 @@ RUN mkdir -p vendor-artifacts/native-pdf \
 # every file are sha256-pinned in scripts/fetch-native-pdf-assets.mjs.
 #   DOCSLURP_NATIVE_PDF_OCR_MODELS=1  PP-OCRv6 small OCR models (~30 MB, Apache-2.0)
 #   DOCSLURP_NATIVE_PDF_CJK_FONTS=1   Noto CJK fallback fonts (~54 MB, OFL-1.1)
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS native-pdf-assets
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS native-pdf-assets
 ARG DOCSLURP_NATIVE_PDF_OCR_MODELS=
 ARG DOCSLURP_NATIVE_PDF_CJK_FONTS=
 COPY scripts/fetch-native-pdf-assets.mjs /tmp/fetch-native-pdf-assets.mjs
@@ -88,7 +88,7 @@ RUN node /tmp/fetch-native-pdf-assets.mjs --out /opt/native-pdf \
 # toolchain (the v0.1.17 release binary was built with Go 1.26.5, which carries standard-library CVEs). The checkout must be
 # exactly the pinned commit, and module downloads are verified against the repository's go.sum. Static (CGO_ENABLED=0).
 # A vm-only host has no local sandbox provider: the stage then leaves /out empty and builds nothing.
-FROM golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS landrun
+FROM mirror.gcr.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS landrun
 ARG TARGETARCH=amd64
 ARG DOCSLURP_HOST_PARSERS=local
 COPY worker/sandbox-tools.json /tmp/sandbox-tools.json
@@ -110,7 +110,7 @@ RUN set -e; \
 # linked except glibc, so this image compiles no C++ or Rust. The tarball's COPYING, COPYING3, SOURCE (the corresponding
 # source of this exact build) and THIRD-PARTY-NOTICES (the statically linked libraries) ship beside the tools.
 # The stage name is kept: CI's real-tool page-count job builds this target.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS doppler-utils
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS doppler-utils
 ARG TARGETARCH=amd64
 COPY worker/doppler.json /tmp/doppler.json
 RUN node -e ' \
@@ -139,7 +139,7 @@ RUN node -e ' \
 # CDN. DOCSLURP_CLAMAV_BAKE_ID (any value that changes per release, e.g. the build time) re-runs only this stage: without
 # it the builder reused a cached download, the baked set was already older than the worker's refresh threshold, and
 # every machine ran freshclam at boot. Copied in near the end of the runtime stage, so a fresh set leaves earlier layers cached.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS clamav-signatures
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS clamav-signatures
 ARG DOCSLURP_BAKE_CLAMAV_SIGNATURES=false
 ARG DOCSLURP_CLAMAV_BAKE_ID=
 COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
@@ -151,7 +151,7 @@ RUN mkdir -p /out/clamav && if [ "${DOCSLURP_BAKE_CLAMAV_SIGNATURES}" = "true" ]
     fi
 
 # Production stage: runtime only (no TypeScript toolchain, pnpm store or devDeps)
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143
 # Node's bundled npm 11.19.1 carries undici 6.28.0 and brace-expansion 5.0.9 (Trivy HIGH); npm 11.21.2 bundles the fixed
 # versions. Installed from its registry tarball, checked against the pinned sha512 first. Nothing at runtime runs npm.
 RUN node -e ' \

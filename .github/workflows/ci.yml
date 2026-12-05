@@ -54,7 +54,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         if: matrix.worker-tools
         with:
-          version: '0.13.0'
+          version: '0.13.4'
           python-version: '3.11'
           enable-cache: true
           cache-dependency-glob: worker/requirements-base.lock.txt
@@ -190,7 +190,7 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:17-bookworm@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5
+        image: mirror.gcr.io/library/postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7
         env:
           POSTGRES_PASSWORD: ci
           POSTGRES_DB: docslurp_native_ci
@@ -238,7 +238,7 @@ jobs:
           cache: 'pnpm'
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: '0.13.0'
+          version: '0.13.4'
           python-version: '3.11'
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @docslurp/shared build
@@ -287,7 +287,7 @@ jobs:
         run: pnpm --filter @docslurp/worker exec vitest run ../packages/estimate/test/production-parity.test.ts
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: '0.13.0'
+          version: '0.13.4'
           python-version: '3.11'
       - name: Python package tests (wasmtime)
         run: pnpm --filter @docslurp/estimate test:python

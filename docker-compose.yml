@@ -11,7 +11,7 @@ services:
     # Drizzle owns schema initialization. Vectors live in LanceDB, so stock Postgres.
     # Bookworm keeps glibc 2.36 collations, matching volumes created by the former
     # pgvector/pgvector:pg17 image (trixie's 2.41 would mismatch their text indexes).
-    image: ${POSTGRES_IMAGE:-postgres:17-bookworm@sha256:839fbb5a4942a7758dd93e18b42ea5649807491a0545b5eeeb8f0b8bb11857a5}
+    image: ${POSTGRES_IMAGE:-mirror.gcr.io/library/postgres:17-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7}
     environment:
       POSTGRES_DB: docslurp
       POSTGRES_USER: docslurp
@@ -27,7 +27,7 @@ services:
       retries: 10
 
   redis:
-    image: redis:7.4-alpine
+    image: mirror.gcr.io/library/redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:${REDIS_PORT:-6379}:6379"
@@ -69,7 +69,7 @@ services:
       "
 
   temporal:
-    image: temporalio/auto-setup:1.29.7@sha256:f14912b699cf73015ad5c4fc18d522d4b014db90e794039214dfb7c022c2644f
+    image: mirror.gcr.io/temporalio/auto-setup:1.29.7@sha256:f14912b699cf73015ad5c4fc18d522d4b014db90e794039214dfb7c022c2644f
     environment:
       - DB=postgres12
       - DB_PORT=5432
@@ -84,7 +84,7 @@ services:
       - "127.0.0.1:${TEMPORAL_PORT:-7233}:7233"
 
   temporal-ui:
-    image: temporalio/ui:2.57.0@sha256:d944f959d0923c35cd991a17a0edbe087770eff843724b181933e0cfdd563ab2
+    image: mirror.gcr.io/temporalio/ui:2.57.0@sha256:d944f959d0923c35cd991a17a0edbe087770eff843724b181933e0cfdd563ab2
     environment:
       - TEMPORAL_ADDRESS=temporal:7233
     depends_on:

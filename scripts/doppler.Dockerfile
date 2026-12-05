@@ -3,13 +3,13 @@
 # builds it as docslurp-doppler:<commit7> and writes wrappers that run its tools offline; when the pin names a published
 # image (it does since v0.1.0), the wrappers use that one instead and this file is only the fallback. The build context holds only scripts/install-doppler.sh and worker/doppler.json.
 # This is not the worker image (worker/Dockerfile.lean, worker/Dockerfile.full), which builds Doppler itself.
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS build
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS build
 COPY scripts/install-doppler.sh /src/scripts/install-doppler.sh
 COPY worker/doppler.json /src/worker/doppler.json
 RUN bash /src/scripts/install-doppler.sh --from-source --install-deps --prefix /usr/lib/doppler \
     && rm -rf /var/lib/apt/lists/*
 
-FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       libfreetype6 libfontconfig1 libjpeg62-turbo libopenjp2-7 libpng16-16t64 libtiff6 liblcms2-2 zlib1g libcairo2 \
       poppler-data \
