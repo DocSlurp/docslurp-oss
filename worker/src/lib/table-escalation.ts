@@ -99,10 +99,10 @@ export function tableEscalationPageCap(visionPages: number): number {
 }
 
 /**
- * Share of the org's daily uncharged vision budget escalations may fill. An escalated read is never charged, so without a
+ * Share of the org's daily uncharged vision budget escalations may fill (a quarter: the rest stays for the reads pages need). An escalated read is never charged, so without a
  * share a large scanned ingest could fill the budget and leave the org's own (billed) first reads refused for the day.
  */
-export const TABLE_ESCALATION_ORG_SHARE = 0.5;
+export const TABLE_ESCALATION_ORG_SHARE = 0.25;
 
 /**
  * An escalated read keeps less than this token F1 of the first read's words: the reader answered in another mode (a

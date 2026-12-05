@@ -79,6 +79,13 @@ export const WHOLE_PAGE_READ_PURPOSES: readonly VisionAttemptPurpose[] = ["page"
  */
 
 /** Purposes with a durable per-document distinct-page budget (`documentPageLimit`) for reads one signal family authorized. */
+/**
+ * Purposes whose requests and failures stay out of the run's rejection breaker: an optional second read of a page the run
+ * already read (table escalation) must never stop the run's own reads. Its own spend is bounded by its per-page bound,
+ * its per-document cap, its org share and the table page reader's pause.
+ */
+export const BREAKER_EXCLUDED_PURPOSES: readonly VisionAttemptPurpose[] = ["table-escalation"];
+
 export type BudgetedReadPurpose = "table-rescue" | "encoding-read";
 
 export interface VisionAttemptTarget {
@@ -449,7 +456,9 @@ export function decideVisionAdmission(
   // This page only: other pages of the run keep their own budget.
   if (snapshot.pageAttempts >= pageLimit) return stop("page-attempt-limit", false);
   // An optional read stops at its share of the org budget; the org's other reads keep the rest (never sticky).
-  if (target.orgShare !== undefined && snapshot.orgCents + weightCents > config.orgLimitCents * Math.min(1, Math.max(0, target.orgShare))) {
+  // A share that is not a finite number refuses (fail closed), never falls back to the whole budget.
+  const share = target.orgShare === undefined ? 1 : Number.isFinite(target.orgShare) ? Math.min(1, Math.max(0, target.orgShare)) : 0;
+  if (target.orgShare !== undefined && snapshot.orgCents + weightCents > config.orgLimitCents * share) {
     return stop("org-share-limit", false);
   }
   if (snapshot.orgCents + weightCents > config.orgLimitCents) {
@@ -479,7 +488,9 @@ export class MemoryVisionAttemptBackend implements VisionAttemptBackend {
   constructor(private readonly now: () => number = Date.now) {}
 
   async admit(request: VisionAdmitRequest): Promise<VisionBackendAdmission> {
-    const runPages = [...this.pages.entries()].filter(([key]) => key.startsWith(`${request.runId}\u0000`)).map(([, row]) => row);
+    // Optional escalation reads never count toward the run's rejection breaker (BREAKER_EXCLUDED_PURPOSES).
+    const runPages = [...this.pages.entries()].filter(([key]) => key.startsWith(`${request.runId}\u0000`)
+      && !BREAKER_EXCLUDED_PURPOSES.some((purpose) => key.endsWith(`\u0000${purpose}`))).map(([, row]) => row);
     const page = this.pages.get(pageKey(request.runId, request.target));
     const shared = sharedPagePurposes(request.target).reduce((sum, purpose) =>
       sum + (this.pages.get(pageKey(request.runId, { ...request.target, purpose }))?.attempts ?? 0), 0);

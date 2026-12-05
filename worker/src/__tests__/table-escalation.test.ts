@@ -10,7 +10,7 @@ import {
   SHAPE_CHECK_PAUSE_MS, shapeCheckPaused, TABLE_ESCALATION_MIN_PAGES, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap,
 } from "../lib/table-escalation.js";
 import { resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, tablePageReaderPaused } from "../lib/table-page-reader.js";
-import { decideVisionAdmission, resolveVisionGuardConfig, VisionGuardStopError, type VisionGuardStop } from "../lib/vision-attempt-guard.js";
+import { decideVisionAdmission, MemoryVisionAttemptBackend, resolveVisionGuardConfig, VisionGuardStopError, type VisionGuardStop } from "../lib/vision-attempt-guard.js";
 import { visionTableShape, visionTableShapesBatch } from "../pipeline/vision-tables-guest.js";
 import { readVisionTableShape } from "../pipeline/vision-tables-vm.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
@@ -164,12 +164,27 @@ describe("lanes, triggers, the cap and the setting", () => {
     const config = { ...resolveVisionGuardConfig({}), orgLimitCents: 100 };
     const snapshot = (orgCents: number) => ({ scoped: true, pageAttempts: 0, ownPageAttempts: 0, runAttempts: 0, runFailures: 0, orgCents, orgSettledCents: orgCents, routeOverruns: 0, routeCorrection: 1, documentPages: 0 }) as never;
     const escalation = { documentId: "d", pageNumber: 9, purpose: "table-escalation", documentPageLimit: 25, orgShare: TABLE_ESCALATION_ORG_SHARE } as const;
-    expect(decideVisionAdmission(snapshot(40), escalation, config, 5)).toBeNull();
-    const stop = decideVisionAdmission(snapshot(48), escalation, config, 5);
+    expect(decideVisionAdmission(snapshot(15), escalation, config, 5)).toBeNull();
+    const stop = decideVisionAdmission(snapshot(23), escalation, config, 5);
     expect(stop).toMatchObject({ reason: "org-share-limit", sticky: false });
     // A page's own read is still admitted with the escalations' half used, and up to the full budget.
-    expect(decideVisionAdmission(snapshot(48), { documentId: "d", pageNumber: 9, purpose: "page" }, config, 5)).toBeNull();
+    expect(decideVisionAdmission(snapshot(23), { documentId: "d", pageNumber: 9, purpose: "page" }, config, 5)).toBeNull();
+    // A share that is not a number refuses rather than falling back to the whole budget.
+    expect(decideVisionAdmission(snapshot(0), { ...escalation, orgShare: Number.NaN }, config, 5)?.reason).toBe("org-share-limit");
     expect(decideVisionAdmission(snapshot(96), { documentId: "d", pageNumber: 9, purpose: "page" }, config, 5)?.reason).toBe("org-attempt-limit");
+  });
+
+  it("keeps failed escalations out of the run's rejection breaker", async () => {
+    const backend = new MemoryVisionAttemptBackend();
+    const config = resolveVisionGuardConfig({});
+    const request = (purpose: "table-escalation" | "page", pageNumber: number) => ({ runId: "run-b", orgId: "org-b", weightCents: 0.01, config,
+      target: { documentId: "d", pageNumber, purpose } });
+    for (let page = 1; page <= config.breakerMinFailures + 5; page += 1) {
+      const admitted = await backend.admit(request("table-escalation", page));
+      expect(admitted.admitted).toBe(true);
+      await backend.settle({ runId: "run-b", target: request("table-escalation", page).target, tickets: [(admitted as { ticketId: string }).ticketId], failed: [(admitted as { ticketId: string }).ticketId] } as never);
+    }
+    expect((await backend.admit(request("page", 1))).admitted).toBe(true);
   });
 
   it("pauses the shape check after repeated failures", () => {

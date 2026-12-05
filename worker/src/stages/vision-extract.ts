@@ -327,10 +327,13 @@ export function pageTaskHints(
     tablePages: page(task.tablePage),
     // A table page is read by the table page reader directly; it never also escalates.
     cascadePages: new Map(task.tableCascade && !task.tablePage && CASCADE_REASONS.has(task.tableCascade) ? [[task.pageNumber, task.tableCascade]] : []),
-    ...(typeof task.visionPages === "number" && Number.isInteger(task.visionPages) && task.visionPages > 0 ? { visionPages: task.visionPages }
+    ...(typeof task.visionPages === "number" && Number.isInteger(task.visionPages) && task.visionPages > 0 ? { visionPages: Math.min(task.visionPages, MAX_TASK_VISION_PAGES) }
       : typeof task.pageCount === "number" && task.pageCount > 0 ? { visionPages: task.pageCount } : {}),
   };
 }
+
+/** Upper bound on a page task's `visionPages` (defense in depth against a corrupted stored payload). */
+const MAX_TASK_VISION_PAGES = 100_000;
 
 const CASCADE_REASONS: ReadonlySet<string> = new Set<CascadeReason>(["scan", "neighbour"]);
 

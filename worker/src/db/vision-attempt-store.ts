@@ -7,6 +7,7 @@ import { readEncodingFactsRouting } from "../routing/flags.js";
 
 import {
   decideVisionAdmission,
+  BREAKER_EXCLUDED_PURPOSES,
   sharedPagePurposes,
   VISION_ORG_WINDOW_HOURS,
   type VisionAdmitRequest,
@@ -150,7 +151,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
         where run_id = ${runId} and document_id = ${target.documentId} and purpose = ${target.purpose}`;
       const [totals] = await tx<{ attempts: number; failures: number }[]>`
         select coalesce(sum(attempts), 0)::int as attempts, coalesce(sum(failures), 0)::int as failures
-        from vision_run_attempts where run_id = ${runId}`;
+        from vision_run_attempts where run_id = ${runId} and purpose <> all(${[...BREAKER_EXCLUDED_PURPOSES]})`;
       let org = { cents: 0, settled: 0 };
       if (orgId) {
         await tx`delete from vision_org_attempts
