@@ -650,8 +650,9 @@ export type RunEffectiveExtraction = {
   quality: QualityLevel;
   visuals: VisualsLevel;
   /**
-   * True when the run may read pages with a vision model beyond OCR: `smartest` with vision on (`visionFallback`). The
-   * autoscaler counts these runs' pages as page demand. `fastest` never reads a page with a vision model.
+   * True when the run may send pages to OCR or a model reader: Fastest with Read scans (the Auto preset, ladder rung
+   * `ocr`), or Smartest with vision on (`visionFallback`). Text (Fastest without Read scans) never does. The
+   * autoscaler counts these runs' pages as page demand.
    */
   readsPages: boolean;
   capsApplied: ExtractionCap[];
@@ -667,8 +668,8 @@ export const runEffectiveExtractionSchema = z.object({
 
 /**
  * The effective values a resolved legacy run pipeline runs: `quality` from its stored quality and ladder, `visuals`
- * from its figures flag and resolved tier, `readsPages` = Smartest with vision on (`visionFallback`). Stamped at run
- * creation; readers use it instead of raw legacy keys.
+ * from its figures flag and resolved tier, `readsPages` = Read scans on Fastest, or Smartest with vision on (`visionFallback`).
+ * Stamped at run creation; readers use it instead of raw legacy keys.
  */
 export function runEffectiveExtraction(pipeline: {
   quality?: QualityMode | RetiredQualityMode | null;
@@ -677,11 +678,11 @@ export function runEffectiveExtraction(pipeline: {
   figures?: boolean | null;
   chartExport?: { tier?: ChartExportTier | null } | null;
 }, capsApplied: ExtractionCap[] = []): RunEffectiveExtraction {
-  const quality = qualityLevelOfPipeline(pipeline).quality;
+  const { quality, readScans } = qualityLevelOfPipeline(pipeline);
   return {
     quality,
     visuals: visualsLevelForRun(pipeline.figures !== false, pipeline.chartExport?.tier ?? "off"),
-    readsPages: quality === "smartest" && pipeline.visionFallback !== false,
+    readsPages: quality === "smartest" ? pipeline.visionFallback !== false : readScans,
     capsApplied,
   };
 }

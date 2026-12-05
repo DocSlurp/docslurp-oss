@@ -308,10 +308,13 @@ describe("policy and stamped values", () => {
   });
 
   it("stamps readsPages from the resolved legacy pipeline", () => {
+    // Text (Fastest, rung fast) reads no page through OCR or a model.
     expect(runEffectiveExtraction({ quality: "fast", visionFallback: true }).readsPages).toBe(false);
-    expect(runEffectiveExtraction({ quality: "auto", visionFallback: false }).readsPages).toBe(false);
-    // Fastest never reads a page with a vision model; Smartest does while vision is on.
-    expect(runEffectiveExtraction({ quality: "auto", visionFallback: true }).readsPages).toBe(false);
+    expect(runEffectiveExtraction({ quality: "auto", ladder: { maxRung: "fast" }, visionFallback: true }).readsPages).toBe(false);
+    // Auto (Fastest with Read scans, rung ocr) sends scanned pages to OCR whatever the vision flag says.
+    expect(runEffectiveExtraction({ quality: "auto", ladder: { maxRung: "ocr" }, visionFallback: false })).toMatchObject({ quality: "fastest", readsPages: true });
+    expect(runEffectiveExtraction({ quality: "auto", ladder: { maxRung: "ocr" }, visionFallback: true }).readsPages).toBe(true);
+    // Smartest reads pages with a model while vision is on.
     expect(runEffectiveExtraction({ quality: "auto", ladder: { maxRung: "intelligent" }, visionFallback: true }).readsPages).toBe(true);
     expect(runEffectiveExtraction({ quality: "auto", ladder: { maxRung: "intelligent" }, visionFallback: false }).readsPages).toBe(false);
     expect(runEffectiveExtraction({ quality: "good", visionFallback: true })).toMatchObject({ quality: "smartest", readsPages: true });
