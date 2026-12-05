@@ -64,7 +64,7 @@ import { configuredVisionModel, maxCatalogWorstCaseVisionRequestCents, worstCase
  * leave the page bound, the breaker and the org count. Throttles are bounded per call by
  * `VISION_THROTTLE_ALLOWANCE` (default 5); past it the wait goes to Temporal with its Retry-After.
  */
-export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | "ocr" | "table-rescue" | "encoding-read";
+export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | "ocr" | "table-rescue" | "encoding-read" | "table-escalation";
 
 /**
  * Whole-page reads of one page, whatever authorized them: an ordinary read, a table-leak rescue or an encoding read. They
@@ -73,7 +73,20 @@ export type VisionAttemptPurpose = "page" | "region" | "map-ocr" | "critique" | 
  */
 export const WHOLE_PAGE_READ_PURPOSES: readonly VisionAttemptPurpose[] = ["page", "table-rescue", "encoding-read"];
 
+/**
+ * `table-escalation` (lib/table-escalation.ts) is a second whole-page read of a page whose first read held a complex table.
+ * It is not one of WHOLE_PAGE_READ_PURPOSES: it has its own per-page bound, so the page's own read never loses requests to
+ * it, and its own durable per-document distinct-page cap (tableEscalationPageCap).
+ */
+
 /** Purposes with a durable per-document distinct-page budget (`documentPageLimit`) for reads one signal family authorized. */
+/**
+ * Purposes whose requests and failures stay out of the run's rejection breaker: an optional second read of a page the run
+ * already read (table escalation) must never stop the run's own reads. Its own spend is bounded by its per-page bound,
+ * its per-document cap, its org share and the table page reader's pause.
+ */
+export const BREAKER_EXCLUDED_PURPOSES: readonly VisionAttemptPurpose[] = ["table-escalation"];
+
 export type BudgetedReadPurpose = "table-rescue" | "encoding-read";
 
 export interface VisionAttemptTarget {
@@ -103,6 +116,13 @@ export interface VisionAttemptTarget {
    * with fewer requests than it had without it.
    */
   afterTablePageRead?: true;
+  /**
+   * Share (0..1] of the org's uncharged budget (`orgLimitCents`) this request may fill: refused, never sticky, when the
+   * org's uncharged cents in the window plus this request pass `orgShare * orgLimitCents`. An optional, never-charged read
+   * (table escalation) sets it, so it stops while the rest of the budget stays for the reads a page needs.
+   * Absent: the whole budget.
+   */
+  orgShare?: number;
 }
 
 export interface VisionGuardConfig {
@@ -142,7 +162,9 @@ export type VisionGuardStopReason =
   /** The document already used its `documentPageLimit` distinct pages for this purpose in the run. */
   | "document-page-limit"
   /** The document already used its `documentAttemptLimit` requests for this purpose in the run. */
-  | "document-attempt-limit";
+  | "document-attempt-limit"
+  /** An optional read (`orgShare`) reached its share of the org's uncharged budget. */
+  | "org-share-limit";
 
 export interface VisionGuardStop {
   reason: VisionGuardStopReason;
@@ -439,6 +461,12 @@ export function decideVisionAdmission(
   }
   // This page only: other pages of the run keep their own budget.
   if (snapshot.pageAttempts >= pageLimit) return stop("page-attempt-limit", false);
+  // An optional read stops at its share of the org budget; the org's other reads keep the rest (never sticky).
+  // A share that is not a finite number refuses (fail closed), never falls back to the whole budget.
+  const share = target.orgShare === undefined ? 1 : Number.isFinite(target.orgShare) ? Math.min(1, Math.max(0, target.orgShare)) : 0;
+  if (target.orgShare !== undefined && snapshot.orgCents + weightCents > config.orgLimitCents * share) {
+    return stop("org-share-limit", false);
+  }
   if (snapshot.orgCents + weightCents > config.orgLimitCents) {
     // Sticky only when finished uncharged requests alone leave no room; in-flight ones may still be charged.
     return stop("org-attempt-limit", snapshot.orgSettledCents + weightCents > config.orgLimitCents);
@@ -466,7 +494,9 @@ export class MemoryVisionAttemptBackend implements VisionAttemptBackend {
   constructor(private readonly now: () => number = Date.now) {}
 
   async admit(request: VisionAdmitRequest): Promise<VisionBackendAdmission> {
-    const runPages = [...this.pages.entries()].filter(([key]) => key.startsWith(`${request.runId}\u0000`)).map(([, row]) => row);
+    // Optional escalation reads never count toward the run's rejection breaker (BREAKER_EXCLUDED_PURPOSES).
+    const runPages = [...this.pages.entries()].filter(([key]) => key.startsWith(`${request.runId}\u0000`)
+      && !BREAKER_EXCLUDED_PURPOSES.some((purpose) => key.endsWith(`\u0000${purpose}`))).map(([, row]) => row);
     const page = this.pages.get(pageKey(request.runId, request.target));
     const shared = sharedPagePurposes(request.target).reduce((sum, purpose) =>
       sum + (this.pages.get(pageKey(request.runId, { ...request.target, purpose }))?.attempts ?? 0), 0);

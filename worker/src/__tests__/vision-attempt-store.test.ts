@@ -574,6 +574,24 @@ describe("startup schema check", () => {
     // The widened check refuses an unknown purpose as before.
     await expect(db.query(`insert into vision_run_attempts (run_id, document_id, page_number, purpose, attempts) values ('x', 'y', 1, 'escalate', 1)`)).rejects.toThrow(/purpose_check/);
   }, 60_000);
+
+  it("with table escalation on, refuses a ledger whose purpose check predates table-escalation", async () => {
+    // The CHECK widening ships one release after the code that stops naming the constraint (expand/contract gate), so
+    // migrated databases still refuse table-escalation; on refuses to start, off and shadow never write it.
+    await expect(store.visionAttempts.assertSchema({ tableEscalation: true })).rejects.toThrow(/table-escalation.*DOCSLURP_TABLE_ESCALATION/);
+    await expect(store.visionAttempts.assertSchema({ tableEscalation: false })).resolves.toBeUndefined();
+    // Any CHECK on the table that admits it satisfies the guard, whatever the constraint is called.
+    await db.exec(`alter table vision_run_attempts drop constraint vision_run_attempts_purpose_check;
+      alter table vision_run_attempts add constraint vision_run_attempts_purpose_v2_check check (purpose in ('page', 'region', 'map-ocr', 'critique', 'ocr', 'table-rescue', 'encoding-read', 'table-escalation')) not valid;`);
+    try {
+      await expect(store.visionAttempts.assertSchema({ tableEscalation: true, encodingRouting: true })).resolves.toBeUndefined();
+      // The purpose check accepts it (only the unknown run's foreign key refuses this row).
+      await expect(db.query(`insert into vision_run_attempts (run_id, document_id, page_number, purpose, attempts) values ('x', 'y', 1, 'table-escalation', 1)`)).rejects.toThrow(/run_id_fkey/);
+    } finally {
+      await db.exec(`alter table vision_run_attempts drop constraint vision_run_attempts_purpose_v2_check;
+        alter table vision_run_attempts add constraint vision_run_attempts_purpose_check check (purpose in ('page', 'region', 'map-ocr', 'critique', 'ocr', 'table-rescue', 'encoding-read')) not valid;`);
+    }
+  }, 60_000);
 });
 
 it("refuses new unscoped active work after migration", async () => {

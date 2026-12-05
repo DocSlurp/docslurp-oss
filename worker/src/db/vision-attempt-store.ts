@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 
 import type { Sql, TransactionSql } from "postgres";
 
+import { readTableEscalation } from "../lib/table-escalation.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
 
 import {
   decideVisionAdmission,
+  BREAKER_EXCLUDED_PURPOSES,
   sharedPagePurposes,
   VISION_ORG_WINDOW_HOURS,
   type VisionAdmitRequest,
@@ -75,16 +77,26 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
    * records it as applied but lacks `vision_org_attempts.weight_cents` and still has
    * `vision_run_charged_pages`; migrating cannot fix that, and the guard would misbehave on it.
    */
-  async assertSchema(options: { encodingRouting?: boolean } = { encodingRouting: readEncodingFactsRouting() }): Promise<void> {
-    // Encoding routing admits reads under purpose `encoding-read` (migration 20261119T1648): without the widened CHECK every such
-    // read would fail at insert time, after the page was routed. Refuse to start instead.
-    if (options.encodingRouting) {
+  async assertSchema(options: { encodingRouting?: boolean; tableEscalation?: boolean } = {
+    encodingRouting: readEncodingFactsRouting(), tableEscalation: readTableEscalation() === "on",
+  }): Promise<void> {
+    // Encoding routing admits reads under purpose `encoding-read` (migration 20261119T1648), and table escalation under
+    // `table-escalation` (the widening ships after this release): without the widened CHECK every such read would fail at insert time, after the
+    // page was routed. Refuse to start instead.
+    if (options.encodingRouting || options.tableEscalation) {
+      // Read every CHECK on the ledger rather than one by name, so a migration may replace the purpose CHECK under a
+      // new or the same name without the running release depending on it.
       const [check] = await this.sql<{ def: string | null }[]>`
-        select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'vision_run_attempts_purpose_check' and conrelid = to_regclass('vision_run_attempts')`;
-      if (!check?.def?.includes("'encoding-read'")) {
+        select string_agg(pg_get_constraintdef(oid), ' ') as def from pg_constraint where contype = 'c' and conrelid = to_regclass('vision_run_attempts')`;
+      if (options.encodingRouting && !check?.def?.includes("'encoding-read'")) {
         throw new VisionLedgerSchemaError(
           "vision attempt ledger does not accept purpose encoding-read (migration 20261119T1648_vision_attempts_encoding_read_purpose not applied) " +
             "while DOCSLURP_ENCODING_FACTS_ROUTING is on; run pnpm db:migrate or turn encoding routing off");
+      }
+      if (options.tableEscalation && !check?.def?.includes("'table-escalation'")) {
+        throw new VisionLedgerSchemaError(
+          "vision attempt ledger does not accept purpose table-escalation (its CHECK widening migration is not applied) " +
+            "while DOCSLURP_TABLE_ESCALATION is on; run pnpm db:migrate or set DOCSLURP_TABLE_ESCALATION=shadow or off");
       }
     }
     const [row] = await this.sql<{ org_table: boolean; weight: boolean; stale: boolean; overruns: boolean; tickets: boolean }[]>`
@@ -141,7 +153,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
         where run_id = ${runId} and document_id = ${target.documentId} and purpose = ${target.purpose}`;
       const [totals] = await tx<{ attempts: number; failures: number }[]>`
         select coalesce(sum(attempts), 0)::int as attempts, coalesce(sum(failures), 0)::int as failures
-        from vision_run_attempts where run_id = ${runId}`;
+        from vision_run_attempts where run_id = ${runId} and purpose <> all(${[...BREAKER_EXCLUDED_PURPOSES]})`;
       let org = { cents: 0, settled: 0 };
       if (orgId) {
         await tx`delete from vision_org_attempts

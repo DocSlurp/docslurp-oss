@@ -1,3 +1,7 @@
+## Table escalation for scans (2026-12-05)
+
+Table escalation: a scan, an uploaded image or a table page's numeric neighbour that vision reads whole keeps the run's own read first; when the parser VM reports that read's tables have merged cells, two or more header rows or ragged rows, the page is read again by the table page reader. The page bills once, as its first read (the second is recorded cost-only); a per-document cap of max(25, 25% of vision pages) is durable under guard purpose `table-escalation` (its CHECK widening ships in the following release). `DOCSLURP_TABLE_ESCALATION=on|shadow|off`, default `shadow` until then ([model configuration](docs/model-configuration.md#table-escalation)).
+
 ## Table pages read by GPT-6 Luna at effort low (2026-12-05)
 
 A page that page routing marks as table-bearing, and that the hosted vision route reads whole anyway, is read by the vision pool's automatic GPT-6 Luna member at reasoning effort `low` with the `page-table-grid` prompt and no temperature (`worker/src/lib/table-page-reader.ts`). Every other page keeps the run's own read. A failed or refused table read falls back to the run's own read and ladder; usage rows and failure metrics carry `tablePageReader`. `DOCSLURP_TABLE_PAGE_READER=off` turns it off ([model configuration](docs/model-configuration.md#table-pages)). Luna's request sends no temperature above effort `none`, which OpenAI's API rejects.

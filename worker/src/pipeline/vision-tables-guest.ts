@@ -423,3 +423,66 @@ export function readVisionTablesBatch(pages: unknown, strictRegion = false): Vis
     try { return readVisionTables(page, strictRegion); } catch { return false; }
   });
 }
+
+/**
+ * The shape of the tables a page transcription holds, as counts only: whether a cheap page read wrote a table a stronger
+ * reader should read again (lib/table-escalation.ts). Computed in the guest from the same typed rows `readVisionTables`
+ * builds, so the host never reads model HTML; the host receives integers.
+ * - `tables`: rebuilt table regions; `raw`: regions kept as source (too large or malformed to rebuild);
+ * - `spanCells`: cells with rowspan or colspan above 1;
+ * - `multiHeader`: tables with two or more header rows (`<thead>` rows, or leading rows of header cells only);
+ * - `ragged`: tables whose non-empty rows cover different numbers of grid columns once spans are placed.
+ */
+export interface VisionTableShape { tables: number; raw: number; spanCells: number; multiHeader: number; ragged: number }
+
+function tableShape(rows: VisionTableRow[]): { spanCells: number; multiHeader: boolean; ragged: boolean } {
+  let spanCells = 0;
+  for (const row of rows) for (const cell of row.cells) if (cell.rs > 1 || cell.cs > 1) spanCells += 1;
+  const theadRows = rows.filter((row) => row.head).length;
+  let leading = 0;
+  while (leading < rows.length && rows[leading]!.cells.length > 0 && rows[leading]!.cells.every((cell) => cell.h)) leading += 1;
+  // A table whose every row is header cells has no header band to speak of.
+  const headerRows = Math.max(theadRows, leading === rows.length ? 0 : leading);
+  // Occupied grid columns per row, spans placed (bounded: spans are capped at VISION_TABLE_MAX_SPAN, rows at MAX_ROWS).
+  const covered: number[] = rows.map(() => 0);
+  const occupied: Array<Set<number>> = rows.map(() => new Set());
+  rows.forEach((row, r) => {
+    let col = 0;
+    for (const cell of row.cells) {
+      while (occupied[r]!.has(col)) col += 1;
+      for (let rr = r; rr < Math.min(rows.length, r + cell.rs); rr++) {
+        for (let cc = col; cc < col + cell.cs; cc++) occupied[rr]!.add(cc);
+      }
+      col += cell.cs;
+    }
+  });
+  rows.forEach((_, r) => { covered[r] = occupied[r]!.size; });
+  const widths = new Set(covered.filter((width, r) => width > 0 && rows[r]!.cells.length > 0));
+  return { spanCells, multiHeader: headerRows >= 2, ragged: widths.size > 1 };
+}
+
+/** The table shape of one page transcription; null when it holds no table markup. */
+export function visionTableShape(text: string): VisionTableShape | null {
+  const segments = readVisionTables(text);
+  if (segments === null) return null;
+  if (segments === false) throw new Error("unreadable");
+  const shape: VisionTableShape = { tables: 0, raw: 0, spanCells: 0, multiHeader: 0, ragged: 0 };
+  for (const segment of segments) {
+    if (segment.k === "raw") shape.raw += 1;
+    if (segment.k !== "table" || segment.rows.length === 0) continue;
+    shape.tables += 1;
+    const one = tableShape(segment.rows);
+    shape.spanCells += one.spanCells;
+    if (one.multiHeader) shape.multiHeader += 1;
+    if (one.ragged) shape.ragged += 1;
+  }
+  return shape;
+}
+
+/** One VM job of table shapes; false for a page the guest could not read. */
+export function visionTableShapesBatch(pages: unknown): Array<VisionTableShape | null | false> {
+  if (!Array.isArray(pages) || pages.length > VISION_TABLE_MAX_PAGES || pages.some((page) => typeof page !== "string")) throw new Error("invalid vision table batch");
+  return (pages as string[]).map((page) => {
+    try { return visionTableShape(page); } catch { return false; }
+  });
+}

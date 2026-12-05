@@ -284,6 +284,41 @@ with the grid prompt reads hard tables better (+3 to +5 on three table scorers)
 at about half Luna's pages per $1 and twice its p50 latency, which is why only
 table pages take it.
 
+#### Table escalation
+
+Pages that page routing cannot judge before the read (scans, full-page images,
+uploaded images) and a table page's neighbours whose text layer reads as rows
+of figures keep the run's own read first. The parser VM then reports the shape
+of that read's HTML tables, as counts only (the worker never parses model
+HTML). When a table has merged cells, two or more header rows or rows of
+different widths, the same image is read again by the table page reader
+(`worker/src/lib/table-escalation.ts`).
+
+- The page bills once, as its first read: the second read is recorded for its
+  provider cost with outcome `discarded`. Escalation never adds a page to the
+  pages vision reads.
+- The first read is kept when the check is unavailable, the table page reader
+  is paused, the document's cap is spent (max(25, 25% of its vision-read pages),
+  counted durably under guard purpose `table-escalation`), escalations already
+  fill a quarter of the organization's uncharged vision budget
+  (`VISION_ORG_UNCHARGED_LIMIT_CENTS`; the rest stays for the reads pages
+  need), or the second read fails, is refused, is empty, is cut off or shares
+  under 0.6 token F1 with the first read.
+- Failed escalation requests stay out of the run's rejection breaker.
+- Five failed checks in a row pause the check for ten minutes in that worker
+  process. Only sent read failures count toward the table page reader's pause;
+  an empty or off-mode answer follows from the page and does not.
+- Page records carry `tablePageReader` `escalated:<trigger>` or
+  `kept:<reason>`; the second read's usage row carries
+  `luna-low:escalation:<trigger>`; the worker logs `[table-escalation]` per page.
+- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `shadow` until the next
+  release widens the ledger CHECK). `shadow` runs the
+  check and logs its decision without a second read.
+  `DOCSLURP_TABLE_PAGE_READER=off` turns escalation off too. With `on`, the
+  worker refuses to start unless the ledger's purpose CHECK admits
+  `table-escalation`.
+- Pages the vision page reader reads in batches are not escalated.
+
 ### Global default override and kill switch
 
 `DOCSLURP_VISION_MODEL_URI` (for example `llm://openrouter/openai/gpt-6-luna`) replaces the built-in default
