@@ -702,7 +702,9 @@ export function estimatePipelineWork(args: {
     : 0;
   // Flat per-option pricing (billing.ts optionPageClass): every page bills its option's class whatever reads it, a read in
   // full when it happens and an unread page at completion at the completion share. Replaces the per-reader page prices.
-  const optionClass = optionPagePricingEnabled(args.env) ? optionPageClass(args.features) : null;
+  // A run with on-demand (deferred) indexing keeps per-read pricing (worker pipeline/option-page-class.ts), so it quotes per read.
+  const deferredIndexing = (args.env ?? process.env).DOCSLURP_DEFERRED_PROFILES === "1" && (args.features.indexingMode ?? "full") !== "full";
+  const optionClass = optionPagePricingEnabled(args.env) && !deferredIndexing ? optionPageClass(args.features) : null;
   const optionPrice = (n: number) => (optionClass ? pageCredits(optionClass, Math.max(0, n)) : 0);
   const lowOption = optionClass
     ? (pageReading && offPlan.pageEmbeddings && selected.includes(OFF_PLAN_RICH_STAGES.pageEmbed) ? optionPrice(lowPages - lowFastOnlyPages) + optionPrice(lowFastOnlyPages) * Math.min(share, fullShare)

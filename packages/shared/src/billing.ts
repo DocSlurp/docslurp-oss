@@ -652,7 +652,9 @@ export function optionPagePricingEnabled(env: Readonly<Record<string, string | u
 
 /** The page class every page of a run with this pipeline bills at under flat per-option pricing (OPTION_PAGE_CLASS). */
 export function optionPageClass(pipeline: { quality?: QualityMode | null; ladder?: unknown; indexingMode?: unknown }): PageMode {
-  if (pipeline.indexingMode === "visual") return "rich";
+  // Visual indexing is live only with DOCSLURP_DEFERRED_PROFILES=1 (deferred-indexing.ts effectiveIndexingMode); with the
+  // flag off a stored "visual" mode runs, and bills, as full indexing.
+  if (pipeline.indexingMode === "visual" && typeof process !== "undefined" && process.env.DOCSLURP_DEFERRED_PROFILES === "1") return "rich";
   return OPTION_PAGE_CLASS[pipelineProfileIdFor(pipeline)];
 }
 

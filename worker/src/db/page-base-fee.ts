@@ -743,13 +743,11 @@ export function staleStampSql(client: Sql<Record<string, unknown>>) {
 }
 
 /**
- * Margin telemetry for a run on flat per-option pricing, once it completes: what its page charges billed (credits, one
- * credit is one cent) against the provider cost of every model and OCR call it made, and how many page reads each reader
- * made. Auto's table and region re-reads and escalations are admitted at their Rich-based value (option-page-class.ts
- * marginPageClass), so this line is where their cost against the Auto list price shows (owner decision 2026-12-05). One
- * query over the run's own usage (its id and organization); best effort, never throws, never charges.
+ * Usage summary for a run on flat per-option pricing, once it completes: its billed page credits (one credit is one cent),
+ * the provider cost its calls recorded, and its page reads by metric. One query over the run's own usage (its id and
+ * organization); best effort, never throws, never charges.
  */
-export async function logRunOptionMargin(sql: Sql<Record<string, unknown>>, state: Pick<WorkflowState, "run" | "artifactLedger">): Promise<void> {
+export async function logRunOptionUsage(sql: Sql<Record<string, unknown>>, state: Pick<WorkflowState, "run" | "artifactLedger">): Promise<void> {
   const optionClass = runOptionPageClass(state.artifactLedger);
   const orgId = state.run.orgId ?? null;
   if (!optionClass || !orgId) return;
@@ -772,9 +770,9 @@ export async function logRunOptionMargin(sql: Sql<Record<string, unknown>>, stat
     const billed = Number(row?.billed ?? 0) || 0;
     const provider = Number(row?.provider ?? 0) || 0;
     const reads = Object.entries(row?.reads ?? {}).slice(0, 24).map(([metric, n]) => `${metric}:${n}`).join(",");
-    console.log(`[option-pricing] run-margin run=${state.run.id} class=${optionClass} billed_credits=${billed.toFixed(4)} provider_cents=${provider.toFixed(4)}`
-      + ` ratio=${provider > 0 ? (billed / provider).toFixed(3) : "inf"} page_reads=${reads || "none"}`);
+    console.log(`[option-pricing] run-usage run=${state.run.id} class=${optionClass} billed_credits=${billed.toFixed(4)} provider_cents=${provider.toFixed(4)}`
+      + ` page_reads=${reads || "none"}`);
   } catch (error) {
-    console.warn(`[option-pricing] run-margin run=${state.run.id} unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+    console.warn(`[option-pricing] run-usage run=${state.run.id} unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
   }
 }

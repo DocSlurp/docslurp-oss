@@ -110,9 +110,11 @@ Limits never change prices. Under flat per-option pricing ([option-page-pricing.
 page bills its option's price whatever reads it; on per-read pricing a page bills OCR when OCR reads it, Rich when a vision model
 reads it, and Fast otherwise. Either way the ladder only decides which pages are read.
 
-Estimates follow the limits, so a capped page is not estimated as Rich: `maxRung: "fast"` is quoted as Fast, and an
-above-fast share caps an upload quote, the project estimate (`POST /v1/estimate`, setting `aboveFastShare`) and
-reprocess or settings-change estimates at Fast plus the Rich surcharge of the pages the share allows. The run cost cap
+Estimates follow the limits. Under flat per-option pricing a `maxRung` limit lowers the option, so `maxRung: "fast"` is
+quoted and billed as Fast on every page, while a fractional share (`aboveFast`, `aboveOcr` between 0 and 1) only limits
+which pages are read: every page still bills the option's price. On per-read pricing an above-fast share caps an upload
+quote, the project estimate (`POST /v1/estimate`, setting `aboveFastShare`) and reprocess or settings-change estimates at
+Fast plus the Rich surcharge of the pages the share allows. The run cost cap
 (`maxCostCents`) applies as before.
 
 Raising a limit (a higher rung, a larger or removed share) is `reindex-recommended`; lowering one applies to new uploads.

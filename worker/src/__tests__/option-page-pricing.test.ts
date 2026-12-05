@@ -272,7 +272,14 @@ describe("option class pin and helpers", () => {
     expect(optionPageClass({ ...pipelineFieldsForQuality("fastest", { readScans: false }) } as never)).toBe("fast");
     expect(optionPageClass({ ...pipelineFieldsForQuality("auto") } as never)).toBe("ocr");
     expect(optionPageClass({ ...pipelineFieldsForQuality("smartest") } as never)).toBe("rich");
-    expect(optionPageClass({ ...pipelineFieldsForQuality("auto"), indexingMode: "visual" } as never)).toBe("rich");
+    // Visual indexing is live only with DOCSLURP_DEFERRED_PROFILES=1; with the flag off a stored "visual" runs as full.
+    expect(optionPageClass({ ...pipelineFieldsForQuality("auto"), indexingMode: "visual" } as never)).toBe("ocr");
+    vi.stubEnv("DOCSLURP_DEFERRED_PROFILES", "1");
+    try {
+      expect(optionPageClass({ ...pipelineFieldsForQuality("auto"), indexingMode: "visual" } as never)).toBe("rich");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("pins a first start when the operator has it on and the fleet advertises it; keeps the pin; earlier runs stay per-read", async () => {
@@ -333,5 +340,64 @@ describe("margin gate input under option pricing", () => {
     automaticCallValue("page-transcription", "vision/a", { inputTokens: 1, outputTokens: 1 }, "pick", { pageClass: null });
     automaticCallValue("chart-read", "vision/a", { inputTokens: 1, outputTokens: 1 }, "pick", { pageClass: "rich" });
     expect(seen.map((call) => call.pageClass)).toEqual(["rich", undefined, undefined]);
+  });
+});
+
+describe("option pricing: database backstop and uncharged-read budget", () => {
+  /** A page charge as a worker from before option pricing writes it: priced by its reader, no metadata.optionClass. */
+  const oldCharge = (id: string, runId: string, documentId: string, metric: string, cost: number) => db.query(
+    `insert into usage_events (id, user_id, run_id, org_id, project_id, provider, model, metric, amount, unit, cost_cents, metadata)
+     values ($1, 'u1', $2, 'o1', 'w', 'docslurp', 'price-card', $3, 1, 'page', $4, $5)`,
+    [id, runId, metric, cost, JSON.stringify({ billable: true, unitCharge: true, documentId, pageNumber: 1, pageRules: 3, perDocument: true })]);
+
+  it("refuses an older worker's page charges on a pinned run; an unpinned run and the rollback switch accept them", async () => {
+    const pinned = await seedRun("rich", 2);
+    for (const [prefix, metric] of [["ocr", "ingest-page-ocr"], ["rich", "ingest-page-rich"], ["fast", "ingest-page-fast"]] as const) {
+      await expect(oldCharge(`${prefix}:${pinned.runId}:${pinned.documentId}:1`, pinned.runId, pinned.documentId, metric, 0.01))
+        .rejects.toMatchObject({ code: "DS001", message: expect.stringMatching(/option class/) });
+    }
+    expect((await billed(pinned.runId)).credits).toBe(0);
+    // A current worker's charges on the same run are accepted.
+    await activity(pinned.runId, pinned.documentId, ocrRead);
+    expect((await billed(pinned.runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
+
+    const perRead = await seedRun(null, 2);
+    await expect(oldCharge(`ocr:${perRead.runId}:${perRead.documentId}:1`, perRead.runId, perRead.documentId, "ingest-page-ocr", 0.01)).resolves.toBeDefined();
+
+    const other = await seedRun("ocr", 2);
+    await db.exec(`set docslurp.page_rules_guard = 'off'`);
+    try {
+      await expect(oldCharge(`ocr:${other.runId}:${other.documentId}:1`, other.runId, other.documentId, "ingest-page-ocr", 0.01)).resolves.toBeDefined();
+    } finally {
+      await db.exec(`reset docslurp.page_rules_guard`);
+    }
+  });
+
+  it("a model read that settles to 0 credits stays in the org's uncharged-read budget; a charged read leaves it", async () => {
+    const { runId, documentId } = await seedRun("ocr", 2);
+    const ticket = `ticket-${runId}`;
+    const firstTicket = `ticket-first-${runId}`;
+    await db.query(`insert into vision_org_attempts (id, org_id, weight_cents) values ($1, 'o1', 1), ($2, 'o1', 1)`, [ticket, firstTicket]);
+    const withTicket = (events: UsageEvent[], value: string) => events.map((event) => (event.metric === "ingest-page-rich" ? { ...event, visionAttemptTicket: value } : event));
+    // Page 2: an OCR read, then a model re-read of the page (an Auto table-region read). The re-read adds 0.
+    await activity(runId, documentId, (state, doc) => state.usageLedger.chargeOcrPage({ documentId: doc, pageNumber: 2, readBy: "page-ocr" }));
+    await withStore(async (store) => {
+      const state = await loadRunState(store, runId);
+      state.usageLedger.enqueue(read("page-analysis", documentId, 2));
+      const batch = state.usageLedger.checkpoint();
+      await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: withTicket(batch.events, ticket) });
+      batch.commit();
+    });
+    // Page 1: a first model read charges the Auto price and releases its request.
+    await withStore(async (store) => {
+      const state = await loadRunState(store, runId);
+      state.usageLedger.enqueue(read("page-analysis", documentId, 1));
+      const batch = state.usageLedger.checkpoint();
+      await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: withTicket(batch.events, firstTicket) });
+      batch.commit();
+    });
+    const { rows } = await db.query<{ id: string }>(`select id from vision_org_attempts where id = any($1::text[])`, [[ticket, firstTicket]]);
+    expect(rows.map((row) => row.id)).toEqual([ticket]);
+    expect((await billed(runId)).credits).toBeCloseTo(2 * TEST_PAGE_CREDITS.ocr, 9);
   });
 });

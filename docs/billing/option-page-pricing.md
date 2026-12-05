@@ -9,7 +9,7 @@ the quality and our cost, never the customer's bill.
 | Text | Fastest with Read scans off (`fast` profile) | `fast` |
 | Auto | Fastest with Read scans on (`fastest` profile) | `ocr` |
 | Smartest | `smartest` profile | `rich` |
-| Visual indexing | `indexingMode: "visual"` (embeds every page image with a model) | `rich` |
+| Visual indexing | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
 
 The pricing provider prices each class (`pageCredits(mode, pages)`, [pricing-provider.md](pricing-provider.md)); core
 decides which class a page bills at. `optionPageClass` in `packages/shared/src/billing.ts` maps a pipeline to its class.
@@ -45,14 +45,17 @@ Run, reprocess and settings-change estimates (`estimatePipelineWork`) price page
 the same figure at both ends. Office pages bill the option class too. Upload quotes and `/v1/billing/prices` come from
 the deployment's pricing provider, which applies the same rule.
 
-## Automatic-call margin gate
+## Automatic-call value
 
-The margin gate passes the run's class to the provider (`AutomaticCallValueInput.pageClass`) for vision page reads, so the
-provider can value a read at its page's list price. Table page reads and escalations pass no class and are valued as
-before. Which classes the worker passes is `marginPageClass` in `pipeline/option-page-class.ts`.
+The automatic-call gate can pass the run's class to the pricing provider (`AutomaticCallValueInput.pageClass`) for a
+vision page read; the provider decides what the read is worth. Which reads pass a class is `marginPageClass` in
+`pipeline/option-page-class.ts`; the others are valued as before.
 
-On a run's completion the worker logs `[option-pricing] run-margin` with the run's billed page credits, the provider cost
-of its calls and its page reads by metric.
+A model read that adds no credits (the page was already charged) does not release its request from the organization's
+uncharged-read budget: it still counts there.
+
+On a run's completion the worker logs `[option-pricing] run-usage` with the run's billed page credits, the provider cost
+its calls recorded and its page reads by metric.
 
 ## Rollout and rollback
 
@@ -61,4 +64,11 @@ of its calls and its page reads by metric.
   per-read pricing until it ends, so no run is priced under both rules.
 - A run with on-demand (deferred) indexing keeps per-read pricing: its pages bill through the materialization decision.
 - `DOCSLURP_OPTION_PAGE_PRICING=off` stops new runs from using option pricing and makes estimates price per read again.
-  Set it before rolling workers back to a release without the capability, and let pinned runs finish.
+  Set it on every process that quotes or runs work (API, web and workers) so quotes keep matching bills. Set it before
+  rolling workers back to a release without the capability, and let pinned runs finish.
+- The database refuses a page charge without `metadata.optionClass` on a run pinned to an option class (migration
+  `20261205T1900_option_page_class_backstop`, error `DS001`): a worker of an earlier release cannot price a pinned run's
+  pages by their reader; its activity fails and a current worker retries it. `docslurp.page_rules_guard = 'off'` turns
+  the check off, as for the earlier page-rule backstops.
+- Quotes follow the deployment's switch, not a run's pin: a run that starts while the fleet is still rolling out (pinned
+  per read) can bill per read against a flat quote. Roll workers out before the API.

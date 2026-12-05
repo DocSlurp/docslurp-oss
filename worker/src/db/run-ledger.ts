@@ -6,7 +6,7 @@ import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
-import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionMargin, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
+import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
 import postgres, { type JSONValue, type PendingQuery, type Sql } from "postgres";
@@ -1140,7 +1140,7 @@ export class PostgresRunLedger implements CheckpointStore {
     }
     for (const commit of afterCommit) commit();
     // Flat per-option pricing: the run's billed page charges against its provider cost (telemetry only, never awaited).
-    void logRunOptionMargin(this.sql, state);
+    void logRunOptionUsage(this.sql, state);
   }
 
   async settleLateUsage(state: WorkflowState, owner: ExecutionOwner): Promise<void> {

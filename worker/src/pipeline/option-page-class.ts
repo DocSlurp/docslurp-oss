@@ -74,11 +74,8 @@ function parseOptionPageClass(value: string | undefined | null): PageMode | null
 
 /**
  * The option class the automatic-call margin gate values a vision page read at (AutomaticCallValueInput.pageClass), or null
- * to value it as before. Owner decision 2026-12-05: first reads and Smartest reads are valued at the option's list price
- * (Text `fast`, Smartest `rich`); Auto's vision reads (table and region re-reads, escalations of OCR pages) keep their
- * Rich-based value, so they still run under flat pricing. Their cost against the Auto list price is accepted margin,
- * bounded by the region and escalation caps, and visible per run (`[option-pricing] run-margin`). Table page reads never
- * pass a class (vision-runtime.ts).
+ * to value the read as before. Text (`fast`) and Smartest (`rich`) reads pass their class; other reads, and table page
+ * reads (vision-runtime.ts), pass none and keep their earlier value.
  */
 export function marginPageClass(pageClass: PageMode | null | undefined): PageMode | null {
   return pageClass === "fast" || pageClass === "rich" ? pageClass : null;
