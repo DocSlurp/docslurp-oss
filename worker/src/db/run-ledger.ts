@@ -35,6 +35,7 @@ import { PostgresKnowledgeGraph } from "../graph/knowledge-graph-store.js";
 import { RunNotifications, type CanonicalReplacement } from "./run-notifications.js";
 import type { PageBasisLedger } from "../pipeline/page-basis.js";
 import { enforceRunSpend, spendCounterSql } from "./spend-check.js";
+import { documentIndexConfigHashes, orderVectorIndexes } from "./lock-order.js";
 import { retryTransaction } from "./transaction-retry.js";
 import { finalizePageExtracts, logFinalizeOutcome, pageExtractStatements } from "../pipeline/page-extracts.js";
 import { consumeRunCreditLease, creditLeasesActive, RunCreditLeases, type LeaseObservation } from "./credit-lease.js";
@@ -663,8 +664,10 @@ export class PostgresRunLedger implements CheckpointStore {
    * since its last committed checkpoint, so two in flight at once would both
    * add the same delta.
    *
-   * Lock order inside the transaction: the prelude's own rows (stage state
-   * rows), then the run row, then child rows that reference it. The worker
+   * Lock order inside the transaction: vector registrations (vector_indexes,
+   * then documents, each sorted by key; the order completeDocumentStage keeps),
+   * the prelude's own rows (stage state rows), then the run row, then child rows
+   * that reference it. The worker
    * locks the run row only in FOR NO KEY UPDATE mode (plain UPDATE, spendCounterSql),
    * which never conflicts with the FOR KEY SHARE locks that foreign-key checks
    * on child rows take, so page and stage writes outside the checkpoint cannot
@@ -800,7 +803,11 @@ export class PostgresRunLedger implements CheckpointStore {
       let preloadIndex = -1;
       const insertedCost = (results: readonly unknown[]) => usageCost(results.slice(usageFrom, usageTo) as unknown[][]);
       const results = await (transaction ? pipelineInTransaction : pipelineTransaction)(transaction?.client ?? this.sql, (client) => {
-        const statements: PendingQuery<any>[] = [];
+        // Vector registrations (vector_indexes, then documents.index_config_hash) go first, before the prelude and the
+        // run row: completeDocumentStage writes the same rows in that order (vectors, documents, then the run row through
+        // the usage trigger) while sibling documents of this state checkpoint, so the run row last on both sides keeps the
+        // two from closing a cycle (2026-12-05 `deadlock detected` on vector_indexes). Rows are sorted (lock-order.ts).
+        const statements: PendingQuery<any>[] = [...this.vectorIndexStatements(vectors, client)];
         if (prelude) statements.push(...prelude(client));
 
         const counter = leases
@@ -895,7 +902,6 @@ export class PostgresRunLedger implements CheckpointStore {
         usageCost = usage.cost;
         usageObserve = usage.observe;
 
-        statements.push(...this.vectorIndexStatements(vectors, client));
         statements.push(...this.performanceRowStatements(client, state, performance));
         statements.push(...this.parserEvaluationStatements(client, parserEvaluations));
         statements.push(...pageExtractStatements(client, pageExtracts, pageExtractTags));
@@ -2078,7 +2084,10 @@ export class PostgresRunLedger implements CheckpointStore {
       return [];
     }
 
-    const rows = vectors.map((vector) => ({
+    // One row per conflict key, in conflict-key order: concurrent upserts of overlapping documents lock their
+    // vector_indexes rows (and then the documents rows) in the same order, so they queue instead of deadlocking.
+    const ordered = orderVectorIndexes(vectors);
+    const rows = ordered.map((vector) => ({
       id: randomUUID(),
       document_id: vector.documentId,
       backend: vector.backend,
@@ -2108,11 +2117,11 @@ export class PostgresRunLedger implements CheckpointStore {
         embedding_model_uri = excluded.embedding_model_uri, embedding_model_class = excluded.embedding_model_class
     `);
     // Search serves each document from the index config it was built with (projects.index_configs).
-    const hashes = new Map(vectors.filter((vector) => vector.indexConfigHash).map((vector) => [vector.documentId, vector.indexConfigHash!]));
-    if (hashes.size > 0) {
+    const hashes = documentIndexConfigHashes(vectors);
+    if (hashes.length > 0) {
       statements.push(client`
         update documents d set index_config_hash = v.hash
-        from unnest(${[...hashes.keys()]}::text[], ${[...hashes.values()]}::text[]) as v(id, hash)
+        from unnest(${hashes.map(([id]) => id)}::text[], ${hashes.map(([, hash]) => hash)}::text[]) as v(id, hash)
         where d.id = v.id
       `);
     }

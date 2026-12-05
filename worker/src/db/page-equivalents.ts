@@ -27,7 +27,9 @@ export async function recordPageEquivalents(
       text_equivalents: Number.isFinite(row.text) && row.text! > 1 ? Math.floor(row.text!) : null,
       area_equivalents: Number.isFinite(row.area) && row.area! > 1 ? Math.floor(row.area!) : null,
     }))
-    .filter((row) => row.text_equivalents !== null || row.area_equivalents !== null);
+    .filter((row) => row.text_equivalents !== null || row.area_equivalents !== null)
+    // Page order: concurrent measurements of one document lock its page rows in the same order.
+    .sort((a, b) => a.page_number - b.page_number);
   if (rows.length > 0) {
     await sql`
       insert into document_page_facts (document_id, page_number, run_id, text_equivalents, area_equivalents)

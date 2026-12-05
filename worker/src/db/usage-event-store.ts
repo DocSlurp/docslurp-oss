@@ -7,6 +7,7 @@ import type { UsageEvent } from "../models.js";
 import { billableCents, receiptId } from "../pipeline/usage-ledger.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { chargeComparison, observeDuplicateBilling, skippedCharges } from "./duplicate-billing-observation.js";
+import { compareKeys } from "./lock-order.js";
 
 type AfterCommit = { client: Sql<Record<string, unknown>>; callbacks: Array<() => Promise<void>> };
 
@@ -312,6 +313,9 @@ export async function persistScopedUsageEvents(args: {
       api_key_id: stringOrNull(usage.metadata?.apiKeyId) ?? scope.apiKeyId ?? null,
     };
   });
+  // Id order: two writers of the same receipts (a retried activity) lock the ids in one order. No run row serializes
+  // scoped events.
+  rows.sort((a, b) => compareKeys(a.id, b.id));
   let cost = 0;
   for (const batch of batchedRows(rows)) {
     const compare = batch.some((row) => row.comparison !== undefined);
