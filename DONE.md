@@ -1,3 +1,7 @@
+## Table pages read by GPT-6 Luna at effort low (2026-12-05)
+
+A page that page routing marks as table-bearing, and that the hosted vision route reads whole anyway, is read by the vision pool's automatic GPT-6 Luna member at reasoning effort `low` with the `page-table-grid` prompt and no temperature (`worker/src/lib/table-page-reader.ts`). Every other page keeps the run's own read. A failed or refused table read falls back to the run's own read and ladder; usage rows and failure metrics carry `tablePageReader`. `DOCSLURP_TABLE_PAGE_READER=off` turns it off ([model configuration](docs/model-configuration.md#table-pages)). Luna's request sends no temperature above effort `none`, which OpenAI's API rejects.
+
 ## Doppler pinned to release v0.1.3 (2026-12-04)
 
 The worker images build Doppler v0.1.3 (`cbf0f21`) from its pinned and verified public source. The converter build preserves the relative path of the bundled WebP crate used by the new encoder. The pin includes the verified Linux x86_64 and aarch64 archives and the immutable multi-architecture image. macOS installs build from source. All 38 routing-eval Markdown, streaming HTML and XHTML outputs regenerate byte-identically.

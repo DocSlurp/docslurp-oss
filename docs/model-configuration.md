@@ -227,7 +227,7 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | --- | --- |
 | `llm://openrouter/deepseek/deepseek-v4.1-flash-1017` (explicit choice) | Markdown + LaTeX prompt, 8,192 output cap, reasoning effort `none`. Fireworks and Parasail (US), lowest latency first ([provider regions](provider-regions.md)). |
 | `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
-| `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. |
+| `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. Table pages: effort `low`, `page-table-grid`, no temperature ([table pages](#table-pages)). |
 | `llm://openai/gpt-6-luna` (vision pool only, under `OPENAI_DATA_RESIDENCY`) | Luna's profile on OpenAI's regional API: `max_completion_tokens` instead of `max_tokens`, `reasoning_effort: "none"`, no OpenRouter routing fields. Not selectable by projects. |
 | `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
 
@@ -257,6 +257,32 @@ The ladder is on by default, also for self-hosted deployments;
 Set the same value on the worker and the API/app so the cost preview prices the
 same route. A hard model-policy denial surfaces as an extraction error or a
 deferred page failure.
+
+#### Table pages
+
+A page that page routing marks as table-bearing (a `table-heavy` route from table
+evidence, a table read authorization, or a facts-routed table region; never
+unknown grids alone) and that the hosted vision route reads whole anyway is read
+by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt and no
+`temperature` (OpenAI rejects a temperature of 0 above effort `none`). Every other
+page keeps the run's own read: the same model, prompt and effort. The reader is
+the vision pool's automatic Luna member: its US hosts on OpenRouter, or OpenAI's
+regional API when the worker attests OpenAI data residency. It applies to plain
+page transcription on a built-in hosted pool route (no output schema, no chosen
+prompt, no named project fallback); region reads, page-router plans and the vision
+page reader's own pages are unchanged, and table pages are not sent to the vision
+page reader while this is on. The read passes the margin gate and the run's
+attempt guard like any page read and bills as one page. When it fails or is
+refused, the page is read again on the run's own route with its own ladder, and
+that read keeps its full per-page attempt bound. After five failed table reads in
+a row a worker pauses table reads for ten minutes (logged at error), so a
+systematic failure cannot trip the run's rejection breaker.
+Usage rows and failure metrics carry `tablePageReader` (`luna-low`, or
+`fallback:<reason>`), and the worker logs `[table-page-reader]` per page.
+`DOCSLURP_TABLE_PAGE_READER=off` turns it off (default `luna-low`). Effort `low`
+with the grid prompt reads hard tables better (+3 to +5 on three table scorers)
+at about half Luna's pages per $1 and twice its p50 latency, which is why only
+table pages take it.
 
 ### Global default override and kill switch
 

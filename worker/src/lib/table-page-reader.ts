@@ -1,0 +1,154 @@
+/**
+ * Table page reads: a page that page routing marks as table-bearing, and that is read whole by the hosted vision route
+ * anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
+ * OpenAI rejects above effort `none`). Every other page keeps the run's own read: the same model, prompt and effort.
+ *
+ * Measured against Luna's ordinary read (effort `none`, `page-markdown-latex`) on the production request shape: combined
+ * table spans +2.9 / +4.9 / +5.2 (three table scorers, every 95% layout-bootstrap interval above zero) and page-OCR dev
+ * composite +0.010, at about half the pages per $1 and twice the p50 latency, which is why only table pages take it.
+ *
+ * The reader is the active vision pool's own automatic GPT-6 Luna member (capability-pools.ts): Luna on OpenRouter's
+ * measured US hosts, or on OpenAI's regional API under an attested data residency. Nothing here widens a host, region
+ * or tenant rule; the read is admitted by the run's vision guard and the automatic-call margin gate like every page read.
+ * When it fails, or the gate or a policy refuses it, the page is read again on the run's own route, with its own fallback
+ * ladder (vision degrades gradually).
+ *
+ * Routing evidence only: the choice never changes what a page bills (one page read, as before).
+ */
+import { activeCapabilityPools, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
+
+import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL } from "../stages/classify-route.js";
+import { isPageTranscription } from "../tools/vision-runtime.js";
+
+/**
+ * DOCSLURP_TABLE_PAGE_READER: how table pages are read.
+ * - `luna-low` (the default): GPT-6 Luna at effort low with page-table-grid.
+ * - `off`: like every other page.
+ * Unknown values read as the default, logged once.
+ */
+export type TablePageReaderSetting = "luna-low" | "off";
+export const TABLE_PAGE_READER_ENV = "DOCSLURP_TABLE_PAGE_READER";
+export const DEFAULT_TABLE_PAGE_READER: TablePageReaderSetting = "luna-low";
+
+/** The prompt and reasoning a table page read sends. */
+export const TABLE_PAGE_READ_PROMPT = "page-table-grid";
+export const TABLE_PAGE_READ_REASONING: OpenRouterReasoning = Object.freeze({ effort: "low" }) as OpenRouterReasoning;
+
+/** The engine of the vision pool members that read table pages (GPT-6 Luna on OpenRouter or on OpenAI's own API). */
+const TABLE_READER_ENGINE = /^gpt-6-luna(\+|$)/;
+
+const warned = new Set<string>();
+
+export function readTablePageReader(env: NodeJS.ProcessEnv = process.env): TablePageReaderSetting {
+  const value = env[TABLE_PAGE_READER_ENV]?.trim().toLowerCase();
+  if (!value) return DEFAULT_TABLE_PAGE_READER;
+  if (value === "off" || value === "0" || value === "false") return "off";
+  if (value === "luna-low" || value === "on" || value === "1" || value === "true") return "luna-low";
+  if (!warned.has(value)) {
+    warned.add(value);
+    console.warn(`[table-page-reader] unknown ${TABLE_PAGE_READER_ENV}=${value.slice(0, 32)}; using ${DEFAULT_TABLE_PAGE_READER}`);
+  }
+  return DEFAULT_TABLE_PAGE_READER;
+}
+
+/**
+ * Whether page routing marks the page as table-bearing:
+ * - its route is `table-heavy` from table evidence (grids, the text's tables, a table encoding), not because its grids are
+ *   unknown (`grids-unknown` takes the table path only so no document can steer a page out of it; it says nothing
+ *   about a table being there);
+ * - a table read authorized it (`ocr-authorized:table-unreliable`, `ocr-authorized:encoding-table-outlines`);
+ * - or page facts found a table region on it (lib/table-region.ts).
+ */
+export function isTablePage(page: {
+  route?: string;
+  signals?: readonly string[];
+  ocrDecision?: { signals: readonly string[] } | null;
+  mixedRasterRegion?: { kind?: string } | null;
+}): boolean {
+  if (page.route === "table-heavy" && !(page.signals ?? []).includes("grids-unknown")) return true;
+  const authorized = page.ocrDecision?.signals ?? [];
+  if (authorized.includes(TABLE_UNRELIABLE_SIGNAL) || authorized.includes(ENCODING_TABLE_READ_SIGNAL)) return true;
+  return page.mixedRasterRegion?.kind === "table";
+}
+
+/**
+ * The pool member that reads table pages: the active vision pool's first automatic GPT-6 Luna member (OpenAI's regional
+ * API under an attested data residency, else OpenRouter's US hosts), or null when the pool has none.
+ */
+export function tablePageReaderMember(pools: CapabilityPools = activeCapabilityPools()): LlmPoolMember | null {
+  for (const member of pools.vision) {
+    if (member.kind === "llm" && member.stage === "read" && member.automaticFailover && TABLE_READER_ENGINE.test(member.engine)) return member;
+  }
+  return null;
+}
+
+/**
+ * Consecutive failed table reads (sent and failed: an error, a refusal, a rejected output) after which this process pauses
+ * table reads, and for how long. Each failure costs a request the run's vision attempt guard counts, so a systematic one
+ * (a revoked key, a request shape a provider starts refusing) must not keep counting toward the run's rejection breaker,
+ * which would stop every vision read of the run. While paused, table pages take the run's own read.
+ */
+export const TABLE_READ_PAUSE_AFTER_FAILURES = 5;
+export const TABLE_READ_PAUSE_MS = 10 * 60_000;
+
+let consecutiveFailures = 0;
+let pausedUntil = 0;
+
+/** Whether table reads are paused in this process after repeated failures. */
+export function tablePageReaderPaused(now: number = Date.now()): boolean {
+  return now < pausedUntil;
+}
+
+/** Records a sent table read's outcome; the TABLE_READ_PAUSE_AFTER_FAILURES-th failure in a row pauses table reads. */
+export function recordTablePageReadOutcome(ok: boolean, now: number = Date.now()): void {
+  if (ok) {
+    consecutiveFailures = 0;
+    return;
+  }
+  consecutiveFailures += 1;
+  if (consecutiveFailures >= TABLE_READ_PAUSE_AFTER_FAILURES) {
+    consecutiveFailures = 0;
+    pausedUntil = now + TABLE_READ_PAUSE_MS;
+    console.error(`[table-page-reader] paused minutes=${TABLE_READ_PAUSE_MS / 60_000} after=${TABLE_READ_PAUSE_AFTER_FAILURES} consecutive failed table reads; ` +
+      "table pages take the run's own read meanwhile");
+  }
+}
+
+export function resetTablePageReaderPauseForTests(): void {
+  consecutiveFailures = 0;
+  pausedUntil = 0;
+}
+
+/** A table page read: the member that reads it and the vision config it is sent with. */
+export interface TablePageRead {
+  member: LlmPoolMember;
+  vision: VisionConfig;
+}
+
+/**
+ * The table page read for a run's page read on `vision`, or null when the run keeps its own read for every page: the
+ * setting is off; the read is not plain page transcription on the default prompt (an output schema, a chosen prompt);
+ * the route is not a hosted pool member (a local, private or operator route keeps its own egress); a project fallback is
+ * named; or the pool has no reader.
+ */
+export function tablePageRead(
+  vision: VisionConfig,
+  outputSchema: Record<string, unknown> | null | undefined,
+  options: { env?: NodeJS.ProcessEnv; pools?: CapabilityPools } = {},
+): TablePageRead | null {
+  if (readTablePageReader(options.env) === "off") return null;
+  const prompt = vision.prompt?.trim();
+  if (prompt && prompt !== "<OCR>") return null;
+  if (!isPageTranscription({ vision, outputSchema: outputSchema ?? null })) return null;
+  if (vision.target !== "hosted" || vision.remoteFallbackModelUri) return null;
+  const pools = options.pools ?? activeCapabilityPools();
+  // Only a run reading on a built-in vision pool member (the default route, or a project's choice of one).
+  const model = vision.modelUri?.trim().toLowerCase();
+  if (!model || !pools.vision.some((member) => member.kind === "llm" && member.builtin && member.model.toLowerCase() === model)) return null;
+  const member = tablePageReaderMember(pools);
+  if (!member) return null;
+  return {
+    member,
+    vision: { ...vision, modelUri: member.model, prompt: TABLE_PAGE_READ_PROMPT, remoteFallbackModelUri: null },
+  };
+}

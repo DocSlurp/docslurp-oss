@@ -96,6 +96,12 @@ export interface VisionAttemptTarget {
    * Default: `region` for purpose `region`, else `page`.
    */
   scope?: "page" | "region";
+  /**
+   * The run's own read of a page after its table page read failed (lib/table-page-reader.ts): the page bound grows by one
+   * more page bound, the most the table read could have taken, so a failed table read never leaves the page's own read
+   * with fewer requests than it had without it.
+   */
+  afterTablePageRead?: true;
 }
 
 export interface VisionGuardConfig {
@@ -399,7 +405,7 @@ export function decideVisionAdmission(
   config: VisionGuardConfig,
   weightCents: number,
 ): VisionGuardStop | null {
-  const pageLimit = pageAttemptLimit(config, target.purpose, target.scope);
+  const pageLimit = pageAttemptLimit(config, target.purpose, target.scope) + (target.afterTablePageRead ? config.pageAttempts : 0);
   const stop = (reason: VisionGuardStopReason, sticky: boolean): VisionGuardStop => ({
     reason, sticky,
     pageAttempts: snapshot.pageAttempts, pageLimit,

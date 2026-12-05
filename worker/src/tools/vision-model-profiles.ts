@@ -138,6 +138,12 @@ export interface VisionModelProfile {
   postProcess?: (text: string) => string;
   /** Request shape for this hosted model (prompt mode, sampling, output cap, page long edge); see vision-request-profile.ts. */
   request?: VisionRequestProfile;
+  /**
+   * The model takes a sampling temperature only while it does not reason: OpenAI's GPT-6 models reject any temperature
+   * but the default (1) at an effort above `none` (probe 2026-12-05: HTTP 400 "does not support 0 with this model").
+   * With this set, a request whose effort is not `none` sends no `temperature`; at `none` it keeps temperature 0.
+   */
+  temperatureOnlyWithoutReasoning?: boolean;
 }
 
 /** Add a model with one entry; add a template to `visionPromptTemplates` only if it needs a new prompt. */
@@ -200,6 +206,9 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     maxOutputTokensMode: "ceiling",
     imageDetail: "high",
     reasoning: { effort: "none" },
+    // Table pages are read at effort low with page-table-grid (lib/table-page-reader.ts); OpenAI rejects a temperature of
+    // 0 above effort none, so that read sends none.
+    temperatureOnlyWithoutReasoning: true,
     // Rare: some models wrap the whole page in a ```markdown fence.
     postProcess: unwrapWholeMarkdownFence,
     // No content-filter retry route: OpenAI's own output filter stopped some ordinary pages, and Bedrock and Azure US, the
@@ -302,6 +311,24 @@ export function postProcessVisionText(model: string | undefined, text: string): 
 export function visionReasoningParams(model: string | undefined): { reasoning?: OpenRouterReasoning } {
   const reasoning = visionModelProfile(model)?.reasoning;
   return reasoning ? { reasoning: { ...reasoning } } : openRouterReasoningParams(model);
+}
+
+/** The reasoning effort a request carries: `none` for `{ enabled: false }`, undefined when it sends no reasoning control. */
+export function visionReasoningEffort(reasoning: { effort?: string } | { enabled: false } | undefined): string | undefined {
+  if (!reasoning) return undefined;
+  if ("enabled" in reasoning && reasoning.enabled === false) return "none";
+  return "effort" in reasoning && typeof reasoning.effort === "string" ? reasoning.effort : undefined;
+}
+
+/**
+ * The `temperature` a page read sends for `model` at reasoning `effort`: a request profile's own value, else 0, except
+ * that a model whose profile sets `temperatureOnlyWithoutReasoning` sends none (undefined: omit the field) at any effort
+ * other than `none`.
+ */
+export function visionTemperature(model: string | undefined, effort: string | undefined, profileTemperature?: number): number | undefined {
+  if (profileTemperature !== undefined) return profileTemperature;
+  if (visionModelProfile(model)?.temperatureOnlyWithoutReasoning && effort !== "none") return undefined;
+  return 0;
 }
 
 /** `image_url` fields beyond `url` for `model` (currently the profile's `detail`). */

@@ -1,5 +1,6 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
+import { isTablePage, recordTablePageReadOutcome, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -38,6 +39,8 @@ import {
   type ParserPlaybookKey,
   type VisionConfig,
   type VisionRuntime,
+  AutomaticCallRefusedError,
+  ModelCallRefusedError,
   extractionContractSchema,
 } from "@docslurp/shared";
 
@@ -59,7 +62,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -162,6 +165,8 @@ export interface VisionPageOutput {
   orientation?: import("../lib/image-orientation.js").OrientationResult | { status: "skipped-limit" };
   /** Present when the served model differs from the requested one (see `VISION_MODEL_SWAP_POLICY`). */
   modelSwap?: { requested: string; served: string; provider: string | null };
+  /** A table page's reader (lib/table-page-reader.ts): `luna-low`, or `fallback:<reason>` for the run's own read after it. */
+  tablePageReader?: string;
 }
 
 /**
@@ -202,6 +207,8 @@ export interface LegacyPageHints {
   figurePages?: ReadonlySet<number>;
   /** Built from page triage (legacyPageHints): without it no page is known not to be a figure, so none goes to the reader. */
   triaged?: boolean;
+  /** Pages page routing marks table-bearing (lib/table-page-reader.ts isTablePage): read by the table page reader when on. */
+  tablePages?: ReadonlySet<number>;
 }
 
 export { VisionGuardStopError } from "../lib/vision-attempt-guard.js";
@@ -215,14 +222,16 @@ export function isVisionPageSkip(value: unknown): value is VisionPageSkip {
 const USABLE_FALLBACK_DENSITY = 0.02;
 
 export function legacyPageHints(pages: Array<{ pageNumber: number; textDensityScore: number; signals: string[];
-  route?: string; ocrDecision?: { signals: string[] } }>): LegacyPageHints {
+  route?: string; ocrDecision?: { signals: string[] }; mixedRasterRegion?: { kind?: string } | null }>): LegacyPageHints {
   const inkCheckPages = new Set<number>();
   const fallbackTextPages = new Set<number>();
   const vmOcrPages = new Set<number>();
   const tableRescuePages = new Set<number>();
   const encodingReadPages = new Set<number>();
   const figurePages = new Set<number>();
+  const tablePages = new Set<number>();
   for (const page of pages) {
+    if (isTablePage(page)) tablePages.add(page.pageNumber);
     // Stored triage of an earlier release only (figurePages).
     if (page.route === "chart-or-figure" || page.route === "image-heavy") figurePages.add(page.pageNumber);
     // A read the encodings alone authorized takes their budget, even where a table-leak signal also rides on it.
@@ -235,7 +244,7 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
       fallbackTextPages.add(page.pageNumber);
     }
   }
-  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, triaged: true };
+  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages, triaged: true };
 }
 
 /**
@@ -295,7 +304,7 @@ export function taskReadPurpose(hints: Pick<LegacyPageHints, "tableRescuePages" 
  * so the page is admitted as the document's own run would admit it (budgetedReadPurpose).
  */
 export function pageTaskHints(
-  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion">,
+  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage">,
   trusted: "encoding-read" | "table-rescue" | null = null,
 ): LegacyPageHints {
   const page = (flag: boolean | undefined) => new Set(flag ? [task.pageNumber] : []);
@@ -308,6 +317,7 @@ export function pageTaskHints(
     vmOcrPages: page(task.vmOcr),
     tableRescuePages: page(purpose === "table-rescue"),
     encodingReadPages: page(purpose === "encoding-read"),
+    tablePages: page(task.tablePage),
   };
 }
 
@@ -321,6 +331,22 @@ const TASK_READ_BUDGETS = new Map<string, Promise<Map<number, "encoding-read" | 
 const recordedVisionErrors = new WeakSet<object>();
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
+
+/** The table page reader's label on a page's records (DOCSLURP_TABLE_PAGE_READER value). */
+const TABLE_PAGE_READER_LABEL = "luna-low";
+
+/** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
+type VisionReaderChoice = { tablePage?: TablePageRead; tableFallback?: string };
+
+/**
+ * The reader choice on a read's usage and failure records (`tablePageReader`): `luna-low` for a table page read,
+ * `fallback:<reason>` for the run's own read after one failed. Absent on every other read.
+ */
+function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string> {
+  if (reader.tablePage) return { tablePageReader: TABLE_PAGE_READER_LABEL };
+  if (reader.tableFallback) return { tablePageReader: `fallback:${reader.tableFallback}` };
+  return {};
+}
 
 /** Per worker process: the pages a document's ladder plan allows, by run, document and limits (page tasks, ladderAllowsPageTask). */
 const LADDER_TASK_PLANS = new Map<string, Promise<Set<number>>>();
@@ -404,6 +430,7 @@ export class VisionExtractStage implements Stage {
           ...(routing.hints.inkCheckPages.has(pageNumber) ? { inkCheck: true } : {}),
           ...(routing.hints.fallbackTextPages.has(pageNumber) ? { fallbackText: true } : {}),
           ...(routing.hints.vmOcrPages?.has(pageNumber) ? { vmOcr: true } : {}),
+          ...(routing.hints.tablePages?.has(pageNumber) ? { tablePage: true } : {}),
           // The budgeted purpose travels with the task (payload version 2); runPageTask checks it against the plan data.
           payloadVersion: VISION_PAGE_TASK_PAYLOAD_VERSION,
           ...taskReadPurpose(routing.hints, pageNumber),
@@ -1904,16 +1931,13 @@ export class VisionExtractStage implements Stage {
           rasterPages.length,
           "processing",
         );
-        const output = await this.callVisionOnImage(
-          state,
-          document,
-          vision,
-          { imagePath, mimeType: page.mimeType, pageNumber: page.pageNumber, artifactUri: page.artifactUri,
-            widthPx: image.widthPx, heightPx: image.heightPx },
-          signal,
-          usageSink,
-          ...budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount)),
-        );
+        const pageImage = { imagePath, mimeType: page.mimeType, pageNumber: page.pageNumber, artifactUri: page.artifactUri,
+          widthPx: image.widthPx, heightPx: image.heightPx };
+        const [purpose, limits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
+        const tableRead = hints.tablePages?.has(page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+        const output = tableRead
+          ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
+          : await this.callVisionOnImage(state, document, vision, pageImage, signal, usageSink, purpose, limits);
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
           state,
@@ -1990,8 +2014,10 @@ export class VisionExtractStage implements Stage {
    */
   private pageReaderCandidates(state: WorkflowState, document: import("../models.js").Document, vision: VisionConfig, pages: readonly number[], hints: LegacyPageHints): number[] {
     if (document.mimeType !== "application/pdf" || !hints.triaged || !visionPageReaderFor(state, vision)) return [];
+    // Table pages go to the table page reader when it is on (lib/table-page-reader.ts).
+    const tables = tablePageRead(vision, state.run.pipeline.outputSchema) ? hints.tablePages : undefined;
     return pages.filter((page) => !hints.inkCheckPages.has(page) && !hints.tableRescuePages?.has(page) && !hints.encodingReadPages?.has(page) &&
-      !hints.figurePages?.has(page));
+      !hints.figurePages?.has(page) && !tables?.has(page));
   }
 
   /**
@@ -2188,6 +2214,51 @@ export class VisionExtractStage implements Stage {
    * One vision call over an image on disk: runs the runtime, prices it, and records the usage
    * event. Shared by whole-page extraction and the page router's region/image-scoped calls.
    */
+  /**
+   * A table page's read (lib/table-page-reader.ts): the table page reader first; when it fails, or a policy or the margin
+   * gate refuses it before anything is sent, the run's own read with its own fallback ladder (vision degrades gradually).
+   * A guard stop or a cancellation ends the page as it would any read. Each call records its own usage; the page bills once.
+   */
+  private async readTablePage(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    vision: VisionConfig,
+    read: TablePageRead,
+    image: Parameters<VisionExtractStage["callVisionOnImage"]>[3],
+    signal: AbortSignal | undefined,
+    usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
+    purpose: VisionAttemptPurpose,
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
+  ): Promise<VisionPageOutput> {
+    const where = `document=${document.id} page=${image.pageNumber} member=${read.member.id}`;
+    // Paused after repeated failures in this process: the page takes the run's own read, untouched.
+    if (tablePageReaderPaused()) {
+      return await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, limits);
+    }
+    let reason: string;
+    try {
+      const output = await this.callVisionOnImage(state, document, read.vision, image, signal, usageSink, purpose, limits, undefined, { tablePage: read });
+      recordTablePageReadOutcome(true);
+      console.log(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=served`);
+      return { ...output, tablePageReader: TABLE_PAGE_READER_LABEL };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const stop = findVisionGuardStop(error);
+      if (stop && stop.reason !== "route-overrun") throw error;
+      reason = error instanceof AutomaticCallRefusedError ? "margin" : error instanceof ModelCallRefusedError ? "policy" : visionFallbackReasonCode(error, signal);
+      // A margin or policy refusal sent nothing; only a sent read that failed counts toward the pause.
+      if (reason !== "margin" && reason !== "policy") recordTablePageReadOutcome(false);
+      // The error text can quote a provider response: the worker log only, never the page's record.
+      console.warn(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=fallback reason=${reason} ` +
+        `detail=${JSON.stringify(toError(error).message.slice(0, 300))}`);
+    }
+    // The page's own read keeps every request it had without a sent table read (afterTablePageRead).
+    const sent = reason !== "margin" && reason !== "policy";
+    const output = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, purpose, sent ? { ...limits, afterTablePageRead: true } : limits,
+      undefined, { tableFallback: reason });
+    return { ...output, tablePageReader: `fallback:${reason}` };
+  }
+
   private async callVisionOnImage(
     state: WorkflowState,
     document: import("../models.js").Document,
@@ -2199,12 +2270,14 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     purpose: VisionAttemptPurpose = "page",
-    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope"> = {},
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "afterTablePageRead"> = {},
     /**
      * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
      * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.
      */
     accept?: (text: string) => Promise<string | null>,
+    /** The reader choice (lib/table-page-reader.ts): a table page read, or the run's own read after one failed. */
+    reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
     const imagePath = image.imagePath;
     const page = { mimeType: image.mimeType, pageNumber: image.pageNumber, artifactUri: image.artifactUri ?? "" };
@@ -2235,7 +2308,7 @@ export class VisionExtractStage implements Stage {
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
-          page, gate, signal, usageSink, prepareImage, accept);
+          page, gate, signal, usageSink, prepareImage, accept, reader);
         return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
       } finally { await orientation.normalized?.release(); }
     });
@@ -2252,8 +2325,10 @@ export class VisionExtractStage implements Stage {
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     prepareImage?: Parameters<typeof executeVisionRuntime>[0]["prepareImage"],
     accept?: (text: string) => Promise<string | null>,
+    reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
+    const readerMetadata = visionReaderMetadata(reader);
     const pageRef = { documentId: document.id, pageNumber: page.pageNumber };
     try {
       let result: Awaited<ReturnType<typeof executeVisionRuntime>>;
@@ -2273,13 +2348,14 @@ export class VisionExtractStage implements Stage {
           // A page read of the vision capability: region-checked routes, pool serves and the pool default fallback.
           pageRead: true,
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
+          ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
         // request refused by the guard was never sent; requests before it are recorded if billed.
         const error = caught instanceof Object ? caught : toError(caught);
         if (!findVisionGuardStop(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
-          this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error);
+          this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error, readerMetadata);
         } else {
           // Refused before this request was sent: record only what was billed before it, once (the route's own
           // earlier attempts, and a billed primary whose fallback was refused), with no zero-cost failure marker.
@@ -2353,6 +2429,7 @@ export class VisionExtractStage implements Stage {
             usageSource: result.usageSource,
             ...(result.servedModel ? { servedModel: result.servedModel } : {}),
             ...(result.modelSwap ? { modelSwap: result.modelSwap } : {}),
+            ...readerMetadata,
           },
         },
       );
@@ -2382,6 +2459,7 @@ export class VisionExtractStage implements Stage {
     page: Pick<RasterPageArtifact, "pageNumber" | "artifactUri">,
     reason: string,
     error?: unknown,
+    readerMetadata: Record<string, string> = {},
   ): { providerCostCents: number; rejected: boolean } {
     // Priced and labelled on the route each request was billed on (a fallback's, the configured OpenAI base URL),
     // never the configured primary: both attempts of a rejected page, a failure billed mid-stream, and the primary's
@@ -2419,6 +2497,7 @@ export class VisionExtractStage implements Stage {
         rejected: rejected !== null,
         providerCostCents,
         routingVersion: state.artifactLedger?.read(VISION_ROUTING_VERSION_SLOT) ?? null,
+        ...readerMetadata,
       },
     });
     return { providerCostCents, rejected: rejected !== null };
