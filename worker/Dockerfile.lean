@@ -135,6 +135,21 @@ RUN node -e ' \
     && /out/usr/lib/doppler/bin/pdftotext -v && /out/usr/lib/doppler/bin/pdfpagecount -v \
     && rm -rf /tmp/doppler /tmp/doppler.tar.gz /tmp/doppler.prefix
 
+# ClamAV signatures, baked when DOCSLURP_BAKE_CLAMAV_SIGNATURES=true so starting machines do not each hit the ClamAV
+# CDN. DOCSLURP_CLAMAV_BAKE_ID (any value that changes per release, e.g. the build time) re-runs only this stage: without
+# it the builder reused a cached download, the baked set was already older than the worker's refresh threshold, and
+# every machine ran freshclam at boot. Copied in near the end of the runtime stage, so a fresh set leaves earlier layers cached.
+FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0 AS clamav-signatures
+ARG DOCSLURP_BAKE_CLAMAV_SIGNATURES=false
+ARG DOCSLURP_CLAMAV_BAKE_ID=
+COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
+RUN mkdir -p /out/clamav && if [ "${DOCSLURP_BAKE_CLAMAV_SIGNATURES}" = "true" ]; then \
+      sh /tmp/configure-debian-build-snapshot.sh && apt-get update \
+      && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates clamav-freshclam \
+      && chown clamav /out/clamav && echo "bake id: ${DOCSLURP_CLAMAV_BAKE_ID:-none}" \
+      && (freshclam --stdout --datadir=/out/clamav --config-file=/etc/clamav/freshclam.conf || echo "warning: freshclam bake failed; workers will refresh on start"); \
+    fi
+
 # Production stage: runtime only (no TypeScript toolchain, pnpm store or devDeps)
 FROM node:24-trixie-slim@sha256:af02d57b57719b9657a45199a79264a9437940cd55b3c7b3fc99615654f124a0
 # Node's bundled npm 11.19.1 carries undici 6.28.0 and brace-expansion 5.0.9 (Trivy HIGH); npm 11.21.2 bundles the fixed
@@ -212,17 +227,12 @@ RUN groupadd --system --gid 10001 docslurp \
 
 # One clamd per machine serves all 8 slots. Without concurrent reloads clamd
 # briefly pauses scans on signature reload instead of doubling its ~1.2 GB RSS.
-# DOCSLURP_BAKE_CLAMAV_SIGNATURES=true downloads signatures once per image
-# build, so 125 starting machines do not each hit the ClamAV CDN.
-ARG DOCSLURP_BAKE_CLAMAV_SIGNATURES=false
+# Signatures are baked late, from the clamav-signatures stage (see the end of this file).
 RUN if [ ! -f /etc/clamav/clamd.conf ]; then :; \
     elif grep -q '^#\?ConcurrentDatabaseReload' /etc/clamav/clamd.conf; then \
       sed -ri 's/^#?ConcurrentDatabaseReload .*/ConcurrentDatabaseReload no/' /etc/clamav/clamd.conf; \
     else echo 'ConcurrentDatabaseReload no' >> /etc/clamav/clamd.conf; fi \
-    && if [ "${DOCSLURP_BAKE_CLAMAV_SIGNATURES}" = "true" ]; then \
-      freshclam --stdout --config-file=/etc/clamav/freshclam.conf || echo "warning: freshclam bake failed; workers will refresh on start"; \
-      chown -R docslurp:docslurp /var/lib/clamav; \
-    fi
+    && true
 
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY LICENSES ./LICENSES
@@ -307,6 +317,9 @@ LABEL io.docslurp.doppler.source="https://github.com/DocSlurp/doppler" \
       io.docslurp.sbom.native-components="/usr/share/doc/docslurp/sbom/native-components.spdx.json"
 ENV NATIVE_PDF_OCR_MODEL_DIR=${DOCSLURP_NATIVE_PDF_OCR_MODELS:+/opt/native-pdf/ocr-models}
 ENV NATIVE_PDF_FONTS_DIR=${DOCSLURP_NATIVE_PDF_CJK_FONTS:+/opt/native-pdf/fonts}
+
+# Baked ClamAV signatures (empty unless DOCSLURP_BAKE_CLAMAV_SIGNATURES=true), late so a fresh set rebuilds little.
+COPY --from=clamav-signatures --chown=docslurp:docslurp /out/clamav/ /var/lib/clamav/
 
 # Release version of this image (set by .github/workflows/worker-images.yml; empty for
 # local builds). The Modal parser sandbox defaults to worker-full:<this version>.
