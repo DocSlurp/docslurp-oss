@@ -250,7 +250,7 @@ batch?: {
   the batch belongs to the job's run (checked against the database), so results land on the right documents.
 - **Options.** `math` (`pdftomarkdown --math`: on unless the project's `documentExtraction.options["vm-pdf"].math` is
   `false`, with `DOCSLURP_DOPPLER_MATH_DEFAULT` on, the default; still behind the deploy gate `DOCSLURP_FIRST_PASS_MATH`),
-  `figures` (the deploy's figure extraction) and `pageFacts` (as a single-file job's `pageFacts`). Workers advertise `workflow.first-pass` only when a batch provider is registered.
+  `figures` (the deploy's figure extraction) and `pageFacts` (as a single-file job's `pageFacts`). Workers advertise `workflow.first-pass` only when a batch provider is registered. They advertise `workflow.first-pass-overlap` with it: a deployment may then record `firstPass.overlapIndex` (the app's `DOCSLURP_FIRST_PASS_OVERLAP`), which leaves each batch's vector index to a `runFirstPassIndex` activity that runs beside the stage loop's early stages and finishes before any stage that could change the indexed chunks. Keyword search is unaffected: documents are keyword searchable as soon as they are embedded.
 
 The first pass runs only when the deploy sets `DOCSLURP_FIRST_PASS=on`, the pipeline's `firstPass` is not `off`, and the
 whole fleet advertises the capability; unsetting the flag is the rollback. To roll out to a few organizations first, also
