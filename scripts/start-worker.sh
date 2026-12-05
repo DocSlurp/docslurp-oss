@@ -55,9 +55,29 @@ is_development_env() {
     && [[ -z "${node_env}" || "${node_env}" == "development" || "${node_env}" == "test" ]]
 }
 
+# The parser sandbox provider the worker will select, by worker/src/sandbox/registry.ts resolveSandboxProviderId: the
+# configured one, else modal outside development and a local provider in development. Outside development the worker
+# accepts only modal (sandbox/policy.ts); this script never relaxes that, it only decides which checks to run here.
+resolve_parser_sandbox_provider() {
+  local configured
+  configured="$(normalize_env_setting "${DOCSLURP_PARSER_SANDBOX:-}")"
+  if [[ -n "${configured}" ]]; then
+    printf '%s' "${configured}"
+  elif is_development_env; then
+    printf 'local-default'
+  else
+    printf 'modal'
+  fi
+}
 if [[ "${1:-}" == "--environment-class" ]]; then
   # Prints how this script classifies the environment, for the parity test; starts nothing.
   if is_development_env; then echo development; else echo deployed; fi
+  exit 0
+fi
+if [[ "${1:-}" == "--parser-sandbox-provider" ]]; then
+  # Prints the provider this script resolves, for the parity test with registry.ts; starts nothing.
+  resolve_parser_sandbox_provider
+  echo
   exit 0
 fi
 
@@ -138,6 +158,25 @@ if [[ ! -f "$WORKER_ENTRYPOINT" || -L "$WORKER_ENTRYPOINT" ]]; then
 fi
 CLAMAV_ENABLED="$(normalize_env_setting "${CLAMAV_ENABLED}")"
 CLAMAV_MAX_DB_AGE_HOURS="$(normalize_env_setting "${CLAMAV_MAX_DB_AGE_HOURS}")"
+
+PARSER_SANDBOX_PROVIDER="$(resolve_parser_sandbox_provider)"
+
+# What the image carries (worker/Dockerfile.lean DOCSLURP_HOST_PARSERS). A vm-only image has no host parsers, so it runs only
+# with the remote VM parser sandbox; any other provider would find its tools missing, so it is refused here.
+HOST_PARSERS="$(normalize_env_setting "${DOCSLURP_HOST_PARSERS:-local}")"
+case "${HOST_PARSERS}" in
+  local|"") HOST_PARSERS=local ;;
+  vm-only)
+    if [[ "${PARSER_SANDBOX_PROVIDER}" != "modal" ]]; then
+      echo "[worker-start] error: this image has no host parsers (DOCSLURP_HOST_PARSERS=vm-only) and runs only with the remote VM parser sandbox (DOCSLURP_PARSER_SANDBOX=modal), not '${PARSER_SANDBOX_PROVIDER}'. Refusing to start." >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "[worker-start] error: DOCSLURP_HOST_PARSERS must be local or vm-only, not '${HOST_PARSERS}'. Refusing to start." >&2
+    exit 1
+    ;;
+esac
 
 # Stale or missing signatures stop startup unless a developer explicitly opts in (only reachable in development).
 if [[ -z "${CLAMAV_FAIL_OPEN_ON_STALE_DB}" ]]; then
@@ -636,11 +675,23 @@ if [[ "${INSTALL_ON_STARTUP}" != "false" ]]; then
 fi
 
 profile="${DOCSLURP_DEPLOYMENT_PROFILE:-heavy}"
-if [[ "${profile}" == "lean" ]]; then
-  node "${ROOT_DIR}/scripts/check-worker-prerequisites.mjs" --profile=lean --sandbox
+if [[ "${HOST_PARSERS}" == "vm-only" ]]; then
+  prerequisites=(--profile=vm-host)
+elif [[ "${profile}" == "lean" ]]; then
+  prerequisites=(--profile=lean)
 else
-  node "${ROOT_DIR}/scripts/check-worker-prerequisites.mjs" --profile=full --sandbox
+  prerequisites=(--profile=full)
 fi
+# A local provider is probed here and runs the real parser binaries inside it (sandbox/probe-cli.ts). The remote provider
+# skips those binary checks (its tools live in the VM image), so the probe here would only repeat, in a second process
+# and VM, the probe the worker runs before it polls (sandbox/startup.ts initializeParserSandbox, which fails closed and
+# which every parser command also goes through). Its time is the worker's boot time, so it runs once, in the worker.
+if [[ "${PARSER_SANDBOX_PROVIDER}" == "modal" ]]; then
+  echo "[worker-start] parser sandbox provider=modal: probed by the worker before it polls"
+else
+  prerequisites+=(--sandbox)
+fi
+node "${ROOT_DIR}/scripts/check-worker-prerequisites.mjs" "${prerequisites[@]}"
 
 bootstrap_clamav
 

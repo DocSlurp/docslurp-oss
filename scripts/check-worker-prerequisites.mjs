@@ -13,11 +13,15 @@ const profile = args.find((arg) => arg.startsWith('--profile='))?.split('=')[1] 
 const profiles = {
   routing: ['node'],
   lean: ['node', 'python3', 'pandoc', 'pdfinfo', 'pdftotext', 'pdftohtml', 'pdftoppm', 'pdfimages', 'cwebp', 'clamscan', 'clamdscan'],
+  // A host for the remote VM parser sandbox (worker/Dockerfile.lean DOCSLURP_HOST_PARSERS=vm-only): parsers run in the VM image,
+  // so none is required here. It keeps the Python venv and Doppler (the runner resolves their paths on this host) and clamscan
+  // with freshclam (the scanner VMs are seeded from this host's signature database).
+  'vm-host': ['node', 'python3', 'clamscan', 'freshclam'],
   test: ['node', 'pandoc', 'pdfinfo', 'pdftotext', 'pdftohtml', 'pdftoppm', 'pdfimages'],
   full: ['node', 'pandoc', 'pdfinfo', 'pdftotext', 'pdftohtml', 'pdftoppm', 'pdfimages', 'cwebp', 'soffice', 'qpdf', 'gs', ...(process.platform === 'linux' ? ['catdoc'] : []), 'unrtf', 'tiffcp', 'xlsx2csv', 'clamscan', 'clamdscan'],
 };
 if (!Object.hasOwn(profiles, profile) || args.some((arg) => arg !== `--profile=${profile}` && arg !== '--sandbox')) {
-  console.error('Usage: node scripts/check-worker-prerequisites.mjs --profile=lean|full|test|routing [--sandbox]');
+  console.error('Usage: node scripts/check-worker-prerequisites.mjs --profile=lean|vm-host|full|test|routing [--sandbox]');
   process.exit(2);
 }
 const failures = [];
@@ -73,7 +77,7 @@ if ((process.env.DOCSLURP_DOPPLER_REQUIRED ?? '').trim() === '1') {
   if (!(await binaryPath('prlimit'))) failures.push('missing prlimit (util-linux): the PDF page count runs under it');
   if (spawnSync(path.join(dopplerBin, 'pdfpagecount'), ['-v'], { timeout: 30000 }).status !== 0) failures.push(`${dopplerBin}/pdfpagecount does not run`);
 }
-if (profile === 'full' || profile === 'test' || profile === 'lean') {
+if (profile === 'full' || profile === 'test' || profile === 'lean' || profile === 'vm-host') {
   // Every image bakes the base parsers into its venv (runtime pip installs are off).
   const python = existsSync(path.join(venv, 'bin/python3')) ? path.join(venv, 'bin/python3') : await binaryPath('python3');
   if (!python) failures.push('missing Python interpreter');
@@ -84,7 +88,8 @@ if (profile === 'full' || profile === 'test' || profile === 'lean') {
   }
   // Poppler needs poppler-data's predefined CMaps (UniGB-UCS2-H, UniCNS-UCS2-H, ...) to map CJK CID fonts
   // without a usable ToUnicode; without them pdftotext silently drops that text.
-  const pdftotext = await binaryPath('pdftotext');
+  // A vm-host has no host pdftotext; its PDFs are read in the VM image, whose own checks cover the CMaps.
+  const pdftotext = profile === 'vm-host' ? undefined : await binaryPath('pdftotext');
   if (pdftotext) {
     let dir;
     try {
