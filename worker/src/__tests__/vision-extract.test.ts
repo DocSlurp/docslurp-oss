@@ -942,6 +942,9 @@ describe("facts-routed table regions through final page assembly", () => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
+    // Region reads only: with DOCSLURP_SMARTEST_TABLE_VISION on, Smartest reads a table region page whole instead
+    // (smartest-table-vision.test.ts).
+    vi.stubEnv("DOCSLURP_SMARTEST_TABLE_VISION", "off");
     if (kind === "off") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "off");
     // Fastest reads table regions only when they are turned on for it (the default is Smartest only).
     else if (kind !== "fastest-default" && kind !== "smartest") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");

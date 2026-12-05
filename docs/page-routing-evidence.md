@@ -95,7 +95,9 @@ A table the page's route would drop is read on its own. `DOCSLURP_TABLE_REGION_R
 (the default) reads them in Smartest only, `on` in Smartest and Fastest, `off` in none. In Fastest a page whose read keeps a
 table bills as a model read, so `on` is a pricing choice as well as a quality one. Fast and Auto with "Read scans"
 off read no page and so no region. A ladder share cap turns them off for the run, and
-`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document.
+`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Smartest a table region page is read whole
+by the table page reader instead ([model configuration](model-configuration.md#table-pages),
+`DOCSLURP_SMARTEST_TABLE_VISION`), unless that is off or its per-document cap is spent; it is never read both ways.
 
 Regions come from evidence the run already has (`worker/src/lib/table-region.ts`), never from decoding the file on the
 host:

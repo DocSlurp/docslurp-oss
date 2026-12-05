@@ -1,3 +1,7 @@
+## Smartest reads every table page whole (2026-12-05)
+
+Smartest now reads every table page with a vision model, born-digital pages included, so the table page reader (GPT-6 Luna, effort `low`, `page-table-grid`) reads them instead of the text layer; before, evidence routing selected only pages whose own evidence authorized a read. `DOCSLURP_SMARTEST_TABLE_VISION=off` turns it off and `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES` (default 1000) caps it per document. A failed read keeps the text layer; each read bills as a vision read. Routing stats and `docslurp.pages.routed` count them as `table-page`. Page-router page tasks and routed reads now carry `tablePage` too, so the table page reader also serves routed whole-page reads ([model configuration](docs/model-configuration.md#table-pages)).
+
 ## Table pages read by GPT-6 Luna at effort low (2026-12-05)
 
 A page that page routing marks as table-bearing, and that the hosted vision route reads whole anyway, is read by the vision pool's automatic GPT-6 Luna member at reasoning effort `low` with the `page-table-grid` prompt and no temperature (`worker/src/lib/table-page-reader.ts`). Every other page keeps the run's own read. A failed or refused table read falls back to the run's own read and ladder; usage rows and failure metrics carry `tablePageReader`. `DOCSLURP_TABLE_PAGE_READER=off` turns it off ([model configuration](docs/model-configuration.md#table-pages)). Luna's request sends no temperature above effort `none`, which OpenAI's API rejects.
