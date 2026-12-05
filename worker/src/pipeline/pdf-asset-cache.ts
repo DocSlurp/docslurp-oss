@@ -76,10 +76,17 @@ export interface RasterCacheOptions {
 /** Hard ceiling for `PDF_PDFTOPPM_CONCURRENCY`: each lane is a sandboxed process holding a full-page bitmap. */
 export const PDFTOPPM_CONCURRENCY_MAX = 4;
 
-/** pdftoppm lanes per selected-page render: `PDF_PDFTOPPM_CONCURRENCY` (default 2, 1-4). Independent of native lanes. */
+/** pdftoppm lanes per selected-page render when `PDF_PDFTOPPM_CONCURRENCY` is unset or invalid. */
+export const PDFTOPPM_CONCURRENCY_DEFAULT = 4;
+
+/**
+ * pdftoppm lanes per selected-page render: `PDF_PDFTOPPM_CONCURRENCY` (default 4, 1-4). Independent of native lanes. A render
+ * of several selected pages used to run two at a time, so a document's page images waited on a serial tail of VM commands;
+ * the process-wide raster slots (`defaultPdftoppmProcessConcurrency`) still bound every render's commands together.
+ */
 export function defaultPdftoppmConcurrency(env: NodeJS.ProcessEnv = process.env): number {
   const configured = Number.parseInt(env.PDF_PDFTOPPM_CONCURRENCY ?? "", 10);
-  return Number.isInteger(configured) && configured >= 1 ? Math.min(configured, PDFTOPPM_CONCURRENCY_MAX) : 2;
+  return Number.isInteger(configured) && configured >= 1 ? Math.min(configured, PDFTOPPM_CONCURRENCY_MAX) : PDFTOPPM_CONCURRENCY_DEFAULT;
 }
 
 /** Hard ceiling for `PDF_PDFTOPPM_PROCESS_CONCURRENCY`. */

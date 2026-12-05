@@ -1797,7 +1797,7 @@ export class VisionExtractStage implements Stage {
     for (const page of rasterPages) {
       state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
     }
-    const attempts = await mapWithConcurrency(rasterPages, 2, async (page) => {
+    const attempts = await mapWithConcurrency(rasterPages, visionPagesInFlight(), async (page) => {
       const imagePath = await this.storage.downloadToTempFile(
         page.artifactKey,
         trustedTempDownloadPattern("docslurp-vision-raster-", document),
@@ -3003,6 +3003,22 @@ export function shouldFailOpenVisionError(error: unknown): boolean {
     "incorrect_api_key",
     "billing",
   ].some((needle) => message.includes(needle));
+}
+
+/** Per-document hosted page reads in flight when `VISION_PAGES_IN_FLIGHT` is unset or invalid. */
+export const VISION_PAGES_IN_FLIGHT_DEFAULT = 8;
+/** Hard ceiling for `VISION_PAGES_IN_FLIGHT`. */
+export const VISION_PAGES_IN_FLIGHT_MAX = 32;
+
+/**
+ * Hosted vision reads one document keeps in flight (`VISION_PAGES_IN_FLIGHT`, default 8, 1-32). Every read is admitted one
+ * at a time by the run's attempt guard (withVisionCall) and bounded by the provider limiter (`AI_PROVIDER_MAX_CONCURRENCY`),
+ * so this only sets how many a document offers those two; a cost-capped run reads one page at a time regardless
+ * (isSequentialCappedVision), and each page is read by exactly one lane.
+ */
+export function visionPagesInFlight(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = Number.parseInt(env.VISION_PAGES_IN_FLIGHT ?? "", 10);
+  return Number.isInteger(configured) && configured >= 1 ? Math.min(configured, VISION_PAGES_IN_FLIGHT_MAX) : VISION_PAGES_IN_FLIGHT_DEFAULT;
 }
 
 function isSequentialCappedVision(state: WorkflowState): boolean {
