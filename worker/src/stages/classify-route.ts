@@ -1,5 +1,6 @@
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -173,10 +174,18 @@ export class ClassifyRouteStage implements Stage {
             state.artifactLedger.recordDocument(document.id, "parser-playbook", surface.suggestedPlaybook);
           }
 
+          // Table pages Smartest reads whole although no read was authorized for them (lib/table-page-reader.ts): the same
+          // selection vision-extract's triage path makes, so stats and counters show them as `table-page` reads.
+          const tablePageReads = routingV2 && document.mimeType === "application/pdf" && state.run.pipeline.visionFallback
+            && smartestTableVisionAllowed(state.run.pipeline) && effectivePageRouterMode(state, this.cfg) !== "active"
+            && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })
+            ? smartestTablePageReads(surface.pages, { pageCount: Math.max(1, document.pageCount) }).length
+            : 0;
           const decisions = summarizeRoutingDecisions(surface.pages, {
             intakePageCount: document.pageCount,
             measuredPages: imageEvidence?.pages.size ?? 0,
             imageEvidence: imageEvidence?.pages,
+            tablePageReads,
           });
           // Page extract records: what routing learned about each page (tables, math, garbled layer, drawn, scanned).
           tagPageExtracts(state, document, routingPageTags(surface.pages, pageReadReason, BLANK_PAGE_SIGNAL));
@@ -791,8 +800,12 @@ function capTableLeakPages(pages: AdaptivePageRoutingEntry[], pageCount: number)
 
 export { DRAWN_CONTENT_SIGNAL };
 
-/** Why a page was sent to a vision/OCR read, from the signals of its routing decision. */
+/**
+ * Why a page was sent to a vision/OCR read, from the signals of its routing decision. `table-page` (summarizeRoutingDecisions'
+ * `tablePageReads`) is a Smartest table page read whole although no read was authorized for it (lib/table-page-reader.ts).
+ */
 export type PageReadReason = "raster" | "garbled" | "drawn" | "yield-deficit" | "encoding" | "other";
+export type RoutedPageReadReason = PageReadReason | "table-page";
 
 export function pageReadReason(signals: readonly string[]): PageReadReason {
   if (signals.includes(GARBLED_TEXT_LAYER_SIGNAL) || signals.includes(TEXT_LAYER_DISAGREES_SIGNAL) ||
@@ -812,9 +825,10 @@ export function pageReadReason(signals: readonly string[]): PageReadReason {
  */
 export function summarizeRoutingDecisions(
   pages: readonly AdaptivePageRoutingEntry[],
-  args: { intakePageCount: number; measuredPages: number; imageEvidence?: ReadonlyMap<number, PageImageEvidence> },
+  args: { intakePageCount: number; measuredPages: number; imageEvidence?: ReadonlyMap<number, PageImageEvidence>; tablePageReads?: number },
 ) {
-  const pagesReadByReason: Record<PageReadReason, number> = { raster: 0, garbled: 0, drawn: 0, "yield-deficit": 0, encoding: 0, other: 0 };
+  const pagesReadByReason: Partial<Record<RoutedPageReadReason, number>> & Record<PageReadReason, number> =
+    { raster: 0, garbled: 0, drawn: 0, "yield-deficit": 0, encoding: 0, other: 0 };
   let pagesRead = 0;
   let blankPages = 0;
   for (const page of pages) {
@@ -824,6 +838,12 @@ export function summarizeRoutingDecisions(
     } else if (page.ocrDecision?.signals.includes(BLANK_PAGE_SIGNAL)) {
       blankPages += 1;
     }
+  }
+  // Present only when a Smartest run adds table page reads, so other runs' stats keep their shape.
+  const tablePageReads = Math.max(0, Math.trunc(args.tablePageReads ?? 0));
+  if (tablePageReads > 0) {
+    pagesReadByReason["table-page"] = tablePageReads;
+    pagesRead += tablePageReads;
   }
   const textLayerVerdicts: Record<string, number> = {};
   let repeatedImagePages = 0;

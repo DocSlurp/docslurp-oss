@@ -1,3 +1,7 @@
+## Smartest reads every table page whole (2026-12-05)
+
+Smartest now reads every table page with a vision model, born-digital pages included, so the table page reader (GPT-6 Luna, effort `low`, `page-table-grid`) reads them instead of the text layer; before, evidence routing selected only pages whose own evidence authorized a read. `DOCSLURP_SMARTEST_TABLE_VISION=off` turns it off and `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES` (default 1000) caps it per document. A failed read keeps the text layer. The change is routing only: it decides which reader reads a page, not what the page bills. Routing stats and `docslurp.pages.routed` count them as `table-page`. Page-router page tasks and routed reads now carry `tablePage` too, so the table page reader also serves routed whole-page reads ([model configuration](docs/model-configuration.md#table-pages)).
+
 ## Table escalation for scans (2026-12-05)
 
 Table escalation: a scan, an uploaded image or a table page's numeric neighbour that vision reads whole keeps the run's own read first; when the parser VM reports that read's tables have merged cells, two or more header rows or ragged rows, the page is read again by the table page reader. The page bills once, as its first read (the second is recorded cost-only); a per-document cap of max(25, 25% of vision pages) is durable under guard purpose `table-escalation` (its CHECK widening ships in the following release). `DOCSLURP_TABLE_ESCALATION=on|shadow|off`, default `shadow` until then ([model configuration](docs/model-configuration.md#table-escalation)).
