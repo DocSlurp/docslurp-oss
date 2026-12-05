@@ -464,7 +464,7 @@ export async function materializePageRange(
   const guardHost = { run, visionAttempts: deps.store?.visionAttempts ?? null };
   // Fastest: the OCR engine reads what the credit budget covers at the OCR page price; the rest stay claimable.
   if (ocrEnginePages.length > 0) {
-    const ocrCost = pageCredits("ocr", 1);
+    const ocrCost = pageCredits(deps.usage.optionPageClass() ?? "ocr", 1);
     const affordable = Number.isFinite(budgetCents) ? Math.max(0, Math.floor((budgetCents - spentCents) / ocrCost)) : ocrEnginePages.length;
     const reading = ocrEnginePages.slice(0, affordable);
     for (const page of ocrEnginePages.slice(affordable)) {
@@ -553,7 +553,9 @@ export async function materializePageRange(
     }
     const ocr = guarded.result;
     const richPages = richPagesForOutputTokens(ocr.outputTokens);
-    const cost = pageCredits("rich", richPages);
+    // Flat per-option pricing: a pinned run's page owes its option price, whatever the read's output length.
+    const optionClass = deps.usage.optionPageClass();
+    const cost = optionClass ? pageCredits(optionClass, 1) : pageCredits("rich", richPages);
     spentCents += cost;
     readCents.set(page, cost);
     if (ocr.text.replace(/\s+/g, "").length === 0) failed.set(page, "empty-page");

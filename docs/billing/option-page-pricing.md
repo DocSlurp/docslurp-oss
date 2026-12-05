@@ -37,6 +37,14 @@ PII-blocked document's unread pages bill nothing. A withheld PII page of a compl
 Spend checks (page-basis measurements, OCR frame counts) weigh measured pages at the option class, so an Auto or
 Smartest run is checked against its real price. An upgrade read of a page owes nothing more.
 
+### On-demand (deferred) indexing
+
+A page materialized on demand bills like a page of a full run: once, at the materializing run's option class, whatever
+read it (`billLockedMaterializedPages`). The page's single cross-run decision (`fee_billed_run`) is unchanged: a page another
+run already decided is not charged again. A run that reads, with a model, a page another run decided at a cheaper class
+adds only the difference up to its own option price (`rich-upgrade:<document>:<page>`, once per page). The per-query credit
+budget counts each read at the option price.
+
 Audio and video still bill by the minute. Optional features, chart export and storage are unchanged.
 
 ## Quotes
@@ -62,7 +70,8 @@ its calls recorded and its page reads by metric.
 - A run uses option pricing only when, at its first start, every live worker advertises `billing.option-page-class`
   and `DOCSLURP_OPTION_PAGE_PRICING` is not `off`. A run that an earlier release started, billed or completed keeps
   per-read pricing until it ends, so no run is priced under both rules.
-- A run with on-demand (deferred) indexing keeps per-read pricing: its pages bill through the materialization decision.
+- A run that materializes pages on demand (a query or backfill run under deferred indexing) is pinned on its first range,
+  by the same rule; a run that already charged a page keeps per-read pricing.
 - `DOCSLURP_OPTION_PAGE_PRICING=off` stops new runs from using option pricing and makes estimates price per read again.
   Set it on every process that quotes or runs work (API, web and workers) so quotes keep matching bills. Set it before
   rolling workers back to a release without the capability, and let pinned runs finish.

@@ -20,7 +20,7 @@ import { billableCents, type PipelineUsageBatch, type PipelineUsageEventLedger }
 import { retryTransaction } from "./transaction-retry.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
-import { runOptionPageClass } from "../pipeline/option-page-class.js";
+import { OPTION_PAGE_CLASS_SLOT, runOptionPageClass, storedOptionPageClass } from "../pipeline/option-page-class.js";
 import { debitRunUsageCredits, persistRunUsageEvents, runUsageEventStatements, runUsageScope, type RunUsageState } from "./usage-event-store.js";
 
 /**
@@ -542,14 +542,18 @@ export async function billLockedMaterializedPages(
   },
 ): Promise<{ inserted: number; credits: number; richBatch?: PipelineUsageBatch }> {
   const { runId, documentId, requested, moved } = args;
-  const rateCents = pageCredits("fast", 1);
   await client`select id from project_runs where id = ${runId} for update`;
   const candidates = moved ? requested.filter((page) => moved.has(page)) : requested;
-  const [row] = await client<{ id: string; org_id: string | null; user_id: string; project_id: string | null; stats: Record<string, unknown> | null; pipeline: PipelineFeatures }[]>`
+  const [row] = await client<{ id: string; org_id: string | null; user_id: string; project_id: string | null; stats: Record<string, unknown> | null; pipeline: PipelineFeatures; option_class: string | null }[]>`
     select r.id, coalesce(r.org_id, (select w.org_id from projects w where w.id = r.project_id)) as org_id,
-      r.user_id, r.project_id, r.stats, r.pipeline from project_runs r where r.id = ${runId}
+      r.user_id, r.project_id, r.stats, r.pipeline, r.artifacts ->> ${OPTION_PAGE_CLASS_SLOT} as option_class from project_runs r where r.id = ${runId}
   `;
   if (!row) throw new Error(`run not found: ${runId}`);
+  // Flat per-option pricing: a pinned run's materialized pages bill its option class, whatever read them, like the
+  // pages of a full run (pipeline/option-page-class.ts). The pin is read from the locked run row.
+  const optionClass = storedOptionPageClass(row.option_class);
+  const optionMeta = optionClass ? { optionClass } : {};
+  const rateCents = pageCredits(optionClass ?? "fast", 1);
   // This path has no WorkflowState: take pricing from the locked run snapshot,
   // never a caller's mutable project configuration or a fabricated ledger.
   speedBoostMultiplier(row.pipeline.speedBoost);
@@ -642,8 +646,8 @@ export async function billLockedMaterializedPages(
     const pagesRead = Math.max(1, Number(read.model_read_pages) || 1);
     return {
       id: `rich:${runId}:${documentId}:${page}`, provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.richPage,
-      amount: pagesRead, unit: "page", costCents: pageCredits("rich", pagesRead),
-      metadata: unitChargeMetadata({ projectId: row.project_id, documentId, pageNumber: page, readBy: "model-read", readRun: read.model_read_run, materialized: true }),
+      amount: optionClass ? 1 : pagesRead, unit: "page", costCents: optionClass ? pageCredits(optionClass, 1) : pageCredits("rich", pagesRead),
+      metadata: unitChargeMetadata({ projectId: row.project_id, documentId, pageNumber: page, readBy: "model-read", readRun: read.model_read_run, materialized: true, ...optionMeta }),
     };
   });
   const fastPages = undecided.filter((page) => !readElsewhereByPage.has(page));
@@ -652,16 +656,16 @@ export async function billLockedMaterializedPages(
     ...fastPages.map(page => ({
       id: `${runId}:${documentId}:${page}`, provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric: BILLABLE_UNIT_METRICS.fastPage,
       amount: 1, unit: "page", costCents: rateCents,
-      metadata: unitChargeMetadata({ projectId: row.project_id, documentId, page, materialized: true, pageRules: PAGE_BILLING_RULES_VERSION }),
+      metadata: unitChargeMetadata({ projectId: row.project_id, documentId, page, materialized: true, pageRules: PAGE_BILLING_RULES_VERSION, ...optionMeta }),
     })),
   ] });
   // This run read pages another run decided Fast or OCR: upgrade those decisions to Rich (the difference only, once).
   const upgradeCandidates = [...modelReads.keys()].filter((page) => !ownedSet.has(page));
-  const upgrades = upgradeCandidates.length === 0 ? [] : await client<{ page_number: number; fee_billed_run: string; fast_id: string; decided_metric: string }[]>`
-    select s.page_number, s.fee_billed_run, fast.id as fast_id, fast.metric as decided_metric
+  const upgrades = upgradeCandidates.length === 0 ? [] : await client<{ page_number: number; fee_billed_run: string; fast_id: string; decided_metric: string; decided_class: string | null }[]>`
+    select s.page_number, s.fee_billed_run, fast.id as fast_id, fast.metric as decided_metric, fast.option_class as decided_class
     from document_page_states s
     join lateral (
-      select au.id, au.metric from usage_attribution au
+      select au.id, au.metric, au.metadata ->> 'optionClass' as option_class from usage_attribution au
       where au.run_id = s.fee_billed_run and au.metric in (${BILLABLE_UNIT_METRICS.fastPage}, ${BILLABLE_UNIT_METRICS.ocrPage})
         and au.metadata ->> 'documentId' = s.document_id
         and coalesce(au.metadata ->> 'pageNumber', au.metadata ->> 'page') = s.page_number::text
@@ -684,9 +688,13 @@ export async function billLockedMaterializedPages(
     return {
       id: `rich-upgrade:${documentId}:${upgrade.page_number}`, provider: UNIT_CHARGE_PROVIDER, model: "price-card",
       metric: BILLABLE_UNIT_METRICS.richPage, amount: pagesRead, unit: "page",
-      costCents: Math.max(0, pageCredits("rich", pagesRead) - pageCredits(from, 1)),
+      // Under option pricing the page owes this run's option price less what the deciding run charged for it (its
+      // option class, or its per-read class), never more than one page.
+      costCents: optionClass
+        ? Math.max(0, pageCredits(optionClass, 1) - pageCredits(storedOptionPageClass(upgrade.decided_class) ?? from, 1))
+        : Math.max(0, pageCredits("rich", pagesRead) - pageCredits(from, 1)),
       metadata: unitChargeMetadata({ projectId: row.project_id, documentId, pageNumber: upgrade.page_number, readBy: "model-read",
-        upgradeOf: upgrade.fast_id, upgradeFrom: from, decidedBy: upgrade.fee_billed_run, materialized: true }),
+        upgradeOf: upgrade.fast_id, upgradeFrom: from, decidedBy: upgrade.fee_billed_run, materialized: true, ...optionMeta }),
     };
   }) });
   const inserted = richInserted + decidedInserted + upgradeInserted;
