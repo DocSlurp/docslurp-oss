@@ -108,6 +108,13 @@ export interface VisionAttemptTarget {
    * with fewer requests than it had without it.
    */
   afterTablePageRead?: true;
+  /**
+   * Share (0..1] of the org's uncharged budget (`orgLimitCents`) this request may fill: refused, never sticky, when the
+   * org's uncharged cents in the window plus this request pass `orgShare * orgLimitCents`. An optional, never-charged read
+   * (table escalation) sets it, so it stops while the rest of the budget stays for the reads a page needs.
+   * Absent: the whole budget.
+   */
+  orgShare?: number;
 }
 
 export interface VisionGuardConfig {
@@ -147,7 +154,9 @@ export type VisionGuardStopReason =
   /** The document already used its `documentPageLimit` distinct pages for this purpose in the run. */
   | "document-page-limit"
   /** The document already used its `documentAttemptLimit` requests for this purpose in the run. */
-  | "document-attempt-limit";
+  | "document-attempt-limit"
+  /** An optional read (`orgShare`) reached its share of the org's uncharged budget. */
+  | "org-share-limit";
 
 export interface VisionGuardStop {
   reason: VisionGuardStopReason;
@@ -439,6 +448,10 @@ export function decideVisionAdmission(
   }
   // This page only: other pages of the run keep their own budget.
   if (snapshot.pageAttempts >= pageLimit) return stop("page-attempt-limit", false);
+  // An optional read stops at its share of the org budget; the org's other reads keep the rest (never sticky).
+  if (target.orgShare !== undefined && snapshot.orgCents + weightCents > config.orgLimitCents * Math.min(1, Math.max(0, target.orgShare))) {
+    return stop("org-share-limit", false);
+  }
   if (snapshot.orgCents + weightCents > config.orgLimitCents) {
     // Sticky only when finished uncharged requests alone leave no room; in-flight ones may still be charged.
     return stop("org-attempt-limit", snapshot.orgSettledCents + weightCents > config.orgLimitCents);

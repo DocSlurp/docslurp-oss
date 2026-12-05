@@ -99,7 +99,47 @@ export function tableEscalationPageCap(visionPages: number): number {
 }
 
 /**
+ * Share of the org's daily uncharged vision budget escalations may fill. An escalated read is never charged, so without a
+ * share a large scanned ingest could fill the budget and leave the org's own (billed) first reads refused for the day.
+ */
+export const TABLE_ESCALATION_ORG_SHARE = 0.5;
+
+/**
  * An escalated read keeps less than this token F1 of the first read's words: the reader answered in another mode (a
  * refusal, a description, another page's layout), so the first read is kept.
  */
 export const ESCALATION_MIN_TOKEN_F1 = 0.6;
+
+/**
+ * Consecutive failed shape checks (the parser VM unreachable, or a guest that does not know the check) after which this
+ * process skips the check, and for how long. While paused, candidates keep their first read without paying a VM call.
+ */
+export const SHAPE_CHECK_PAUSE_AFTER_FAILURES = 5;
+export const SHAPE_CHECK_PAUSE_MS = 10 * 60_000;
+
+let checkFailures = 0;
+let checkPausedUntil = 0;
+
+export function shapeCheckPaused(now: number = Date.now()): boolean {
+  return now < checkPausedUntil;
+}
+
+/** Records a shape check's outcome; the SHAPE_CHECK_PAUSE_AFTER_FAILURES-th failure in a row pauses checks. */
+export function recordShapeCheckOutcome(ok: boolean, now: number = Date.now()): void {
+  if (ok) {
+    checkFailures = 0;
+    return;
+  }
+  checkFailures += 1;
+  if (checkFailures >= SHAPE_CHECK_PAUSE_AFTER_FAILURES) {
+    checkFailures = 0;
+    checkPausedUntil = now + SHAPE_CHECK_PAUSE_MS;
+    console.error(`[table-escalation] check paused minutes=${SHAPE_CHECK_PAUSE_MS / 60_000} after=${SHAPE_CHECK_PAUSE_AFTER_FAILURES} ` +
+      "consecutive failed shape checks; candidates keep their first read meanwhile");
+  }
+}
+
+export function resetShapeCheckPauseForTests(): void {
+  checkFailures = 0;
+  checkPausedUntil = 0;
+}

@@ -381,6 +381,11 @@ export interface VisionPageTask {
    */
   tableCascade?: "scan" | "neighbour";
   /**
+   * The document's vision-read page count, which sizes its table escalation cap (tableEscalationPageCap) the same way the
+   * document's own run does. Set with `tableCascade`. Absent: `pageCount` (the document's fanned-out pages).
+   */
+  visionPages?: number;
+  /**
    * Payload version: 2 carries `readPurpose`. Absent (1): a payload persisted before it (page_work_tasks), whose purpose
    * runPageTask resolves from the run's plan data alone. A payload's purpose can only make a read stricter.
    */

@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultPipelineFeatures } from "@docslurp/shared";
 
 import {
-  cascadePages, escalationTrigger, readTableEscalation, TABLE_ESCALATION_MIN_PAGES, tableEscalationPageCap,
+  cascadePages, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, resetShapeCheckPauseForTests, SHAPE_CHECK_PAUSE_AFTER_FAILURES,
+  SHAPE_CHECK_PAUSE_MS, shapeCheckPaused, TABLE_ESCALATION_MIN_PAGES, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap,
 } from "../lib/table-escalation.js";
 import { resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, tablePageReaderPaused } from "../lib/table-page-reader.js";
 import { decideVisionAdmission, resolveVisionGuardConfig, VisionGuardStopError, type VisionGuardStop } from "../lib/vision-attempt-guard.js";
@@ -15,7 +16,9 @@ import { readVisionTableShape } from "../pipeline/vision-tables-vm.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
-import { cascadeReasonFor, legacyPageHints, pageTaskHints, VisionExtractStage } from "../stages/vision-extract.js";
+import { cascadeReasonFor, legacyPageHints, pageTaskHints, VisionExtractStage, withImageScanCandidates } from "../stages/vision-extract.js";
+
+const NO_TABLE_HINTS = { inkCheckPages: new Set<number>(), fallbackTextPages: new Set<number>() };
 
 const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
 const LUNA = "llm://openrouter/openai/gpt-6-luna";
@@ -34,6 +37,7 @@ const TWO_HEADER_ROWS = "<table><tr><th>Region</th><th>2025</th></tr><tr><th>Uni
 
 beforeEach(() => {
   resetTablePageReaderPauseForTests();
+  resetShapeCheckPauseForTests();
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
   vi.spyOn(console, "log").mockImplementation(() => undefined);
 });
@@ -130,9 +134,13 @@ describe("lanes, triggers, the cap and the setting", () => {
     expect(pageTaskHints({ pageNumber: 4, tableCascade: "scan", pageCount: 40 }).visionPages).toBe(40);
     expect(pageTaskHints({ pageNumber: 4, tableCascade: "bogus" as never }).cascadePages!.size).toBe(0);
     expect(pageTaskHints({ pageNumber: 4, tableCascade: "scan", tablePage: true }).cascadePages!.size).toBe(0);
-    expect(cascadeReasonFor({}, { mimeType: "image/png" }, 1)).toBe("scan");
-    expect(cascadeReasonFor({}, { mimeType: "application/pdf" }, 1)).toBeNull();
-    expect(cascadeReasonFor({ tablePages: new Set([1]) }, { mimeType: "image/png" }, 1)).toBeNull();
+    expect(pageTaskHints({ pageNumber: 4, tableCascade: "scan", pageCount: 40, visionPages: 400 }).visionPages).toBe(400);
+    const image = withImageScanCandidates({ ...NO_TABLE_HINTS, tablePages: new Set([2]) }, { mimeType: "image/tiff" }, 3);
+    expect([...image.cascadePages!]).toEqual([[1, "scan"], [3, "scan"]]);
+    expect(cascadeReasonFor(image, 1)).toBe("scan");
+    expect(cascadeReasonFor(image, 2)).toBeNull();
+    expect(withImageScanCandidates(NO_TABLE_HINTS, { mimeType: "application/pdf" }, 3).cascadePages).toBeUndefined();
+    expect(cascadeReasonFor({}, 1)).toBeNull();
   });
 
   it("escalates on merged cells, header bands or ragged rows only", () => {
@@ -150,6 +158,30 @@ describe("lanes, triggers, the cap and the setting", () => {
     const config = resolveVisionGuardConfig({});
     const snapshot = { scoped: true, pageAttempts: 0, ownPageAttempts: 0, runAttempts: 0, runFailures: 0, orgCents: 0, orgSettledCents: 0, routeOverruns: 0, routeCorrection: 1, documentPages: 25 } as never;
     expect(decideVisionAdmission(snapshot, { documentId: "d", pageNumber: 9, purpose: "table-escalation", documentPageLimit: 25 }, config, 0.1)?.reason).toBe("document-page-limit");
+  });
+
+  it("stops escalating at its share of the org's uncharged budget; the org's own reads keep the rest", () => {
+    const config = { ...resolveVisionGuardConfig({}), orgLimitCents: 100 };
+    const snapshot = (orgCents: number) => ({ scoped: true, pageAttempts: 0, ownPageAttempts: 0, runAttempts: 0, runFailures: 0, orgCents, orgSettledCents: orgCents, routeOverruns: 0, routeCorrection: 1, documentPages: 0 }) as never;
+    const escalation = { documentId: "d", pageNumber: 9, purpose: "table-escalation", documentPageLimit: 25, orgShare: TABLE_ESCALATION_ORG_SHARE } as const;
+    expect(decideVisionAdmission(snapshot(40), escalation, config, 5)).toBeNull();
+    const stop = decideVisionAdmission(snapshot(48), escalation, config, 5);
+    expect(stop).toMatchObject({ reason: "org-share-limit", sticky: false });
+    // A page's own read is still admitted with the escalations' half used, and up to the full budget.
+    expect(decideVisionAdmission(snapshot(48), { documentId: "d", pageNumber: 9, purpose: "page" }, config, 5)).toBeNull();
+    expect(decideVisionAdmission(snapshot(96), { documentId: "d", pageNumber: 9, purpose: "page" }, config, 5)?.reason).toBe("org-attempt-limit");
+  });
+
+  it("pauses the shape check after repeated failures", () => {
+    resetShapeCheckPauseForTests();
+    for (let i = 0; i < SHAPE_CHECK_PAUSE_AFTER_FAILURES - 1; i += 1) recordShapeCheckOutcome(false, 0);
+    recordShapeCheckOutcome(true, 0);
+    for (let i = 0; i < SHAPE_CHECK_PAUSE_AFTER_FAILURES - 1; i += 1) recordShapeCheckOutcome(false, 0);
+    expect(shapeCheckPaused(1)).toBe(false);
+    recordShapeCheckOutcome(false, 0);
+    expect(shapeCheckPaused(1)).toBe(true);
+    expect(shapeCheckPaused(SHAPE_CHECK_PAUSE_MS + 1)).toBe(false);
+    resetShapeCheckPauseForTests();
   });
 });
 
@@ -172,7 +204,7 @@ describe("billing: an escalated page bills once, as its first read", () => {
 });
 
 describe("vision-extract escalates cascade pages whose read holds a complex table", () => {
-  type Mode = "serve" | "fail" | "cap" | "empty" | "flip";
+  type Mode = "serve" | "fail" | "cap" | "org" | "empty" | "flip";
   function harness(options: { firstText?: string; luna?: Mode; mimeType?: string } = {}) {
     const document = { id: "doc-1", filename: "s.pdf", mimeType: options.mimeType ?? "application/pdf", sourceKey: "s.pdf", pageCount: 2 } as never;
     const state = WorkflowState.create({ id: "run-1", orgId: "org-1", userId: "user-1", spentCents: 0, pipeline: { ...defaultPipelineFeatures } } as never, [document]);
@@ -193,15 +225,16 @@ describe("vision-extract escalates cascade pages whose read holds a complex tabl
       const mode = options.luna ?? "serve";
       if (mode === "fail") throw new Error("upstream 503");
       if (mode === "cap") throw new VisionGuardStopError({ reason: "document-page-limit" } as VisionGuardStop);
+      if (mode === "org") throw new VisionGuardStopError({ reason: "org-share-limit" } as VisionGuardStop);
       const text = mode === "empty" ? " " : mode === "flip" ? "I cannot help with reading this image of quarterly revenue." : `Station report\n\n${SPANNED.replace("7.2", "7.3")}`;
       // The stage records this read as discarded: the accept hook keeps nothing for billing.
       const kept = accept ? await (accept as (t: string) => Promise<string | null>)(text) : text;
       return { ...base, text: kept ?? "" };
     });
-    const hints = legacyPageHints([
+    const hints = withImageScanCandidates(legacyPageHints([
       { pageNumber: 1, textDensityScore: 0, signals: [], ocrDecision: { signals: ["ocr-authorized:no-native-text"] } },
       { pageNumber: 2, textDensityScore: 0.5, signals: ["dense-prose"], route: "straightforward-text" },
-    ]);
+    ]), document, 2);
     const read = () => internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, [1, 2], undefined, undefined, undefined, false, { hints, skips: new Map() });
     return { read, calls };
   }
@@ -211,7 +244,7 @@ describe("vision-extract escalates cascade pages whose read holds a complex tabl
     const outputs = await h.read();
     const page1 = h.calls.filter((call) => call.page === 1);
     expect(page1.map((call) => [call.model, call.purpose])).toEqual([[GLM, "page"], [LUNA, "table-escalation"]]);
-    expect(page1[1]!.limits).toEqual({ documentPageLimit: TABLE_ESCALATION_MIN_PAGES });
+    expect(page1[1]!.limits).toEqual({ documentPageLimit: TABLE_ESCALATION_MIN_PAGES, orgShare: TABLE_ESCALATION_ORG_SHARE });
     expect(page1[1]!.reader).toMatchObject({ escalation: "spans" });
     // The second read keeps nothing for billing (outcome discarded): the hook returns null.
     expect(await (page1[1]!.accept as (t: string) => Promise<string | null>)("x")).toBeNull();
@@ -222,7 +255,7 @@ describe("vision-extract escalates cascade pages whose read holds a complex tabl
   });
 
   it("keeps the first read when the escalated read fails, is capped, comes back empty or answers in another mode", async () => {
-    for (const [mode, label] of [["fail", /^kept:fallback:/], ["cap", /^kept:capped$/], ["empty", /^kept:fallback:empty$/], ["flip", /^kept:fallback:mode$/]] as const) {
+    for (const [mode, label] of [["fail", /^kept:fallback:/], ["cap", /^kept:capped$/], ["org", /^kept:org-budget$/], ["empty", /^kept:fallback:empty$/], ["flip", /^kept:fallback:mode$/]] as const) {
       resetTablePageReaderPauseForTests();
       const outputs = await harness({ luna: mode }).read();
       const out1 = outputs.find((page) => page.pageNumber === 1);
@@ -259,5 +292,10 @@ describe("vision-extract escalates cascade pages whose read holds a complex tabl
     const outputs = await h.read();
     expect(h.calls.map((call) => call.model)).toEqual([GLM, GLM]);
     expect(outputs.find((page) => page.pageNumber === 1)?.tablePageReader).toBe("kept:paused");
+  });
+
+  it("empty and mode-flipped answers (page content) never pause the shared table page reader", async () => {
+    for (let i = 0; i < TABLE_READ_PAUSE_AFTER_FAILURES * 2; i += 1) await harness({ luna: i % 2 ? "empty" : "flip" }).read();
+    expect(tablePageReaderPaused()).toBe(false);
   });
 });
