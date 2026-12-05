@@ -332,6 +332,12 @@ export const WORKER_SLOT_UNAVAILABLE = "WorkerSlotUnavailable";
  * Temporal does not retry it against a paused run; the page fan-out requeues the bundle and waits for the run to resume.
  */
 export const PAGE_TASK_SPEND_PAUSED = "PageTaskSpendPaused";
+
+/**
+ * Temporal attempts of one vision page task. The last attempt of a page whose read keeps failing records the page as a
+ * failed read (it keeps its native or OCR text, with a warning) instead of failing the batch and with it the run.
+ */
+export const VISION_PAGE_TASK_MAX_ATTEMPTS = 8;
 /** Provider 429/5xx that survived in-process retries; Temporal retries with nextRetryDelay. */
 export const PROVIDER_RATE_LIMITED = "ProviderRateLimited";
 /**

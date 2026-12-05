@@ -16,7 +16,7 @@ import { authorizeOcrRead } from "../ocr/image-frames.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
-import { imageOrientationEnabled, normalizeImageOrientation, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { rm } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
@@ -2220,9 +2220,16 @@ export class VisionExtractStage implements Stage {
         orientation.normalized = await withOrientationAdmission(gate, async () => {
           if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
           if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
-          return await normalizeImageOrientation(imagePath, event => {
+          // A failed orientation job never fails the page: the model reads the image as uploaded (vision degrades
+          // gradually; the VM exit is logged with its spend recorded).
+          const prepared = await normalizeImageOrientationOrKeep(imagePath, event => {
             state.usageLedger.enqueue({ ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-orientation", pageNumber: image.pageNumber } });
           }, signal);
+          if (prepared.error) {
+            console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} failed; reading the image as uploaded: ` +
+              prepared.error.message.slice(0, 200));
+          }
+          return prepared.normalized;
         });
         return { imagePath: orientation.normalized?.path ?? imagePath, mimeType: orientation.normalized ? "image/png" : page.mimeType };
       };
