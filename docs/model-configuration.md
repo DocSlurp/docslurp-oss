@@ -287,9 +287,8 @@ table pages take it.
 In Smartest, every table page is read whole this way, born-digital pages
 included, not only the pages whose own evidence authorized a read (scans, raster
 pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
-`on`) returns Smartest to reading only those pages. Each such page bills as a
-vision read (a Rich page, plus a Rich page per further 1,000 output tokens)
-instead of a text-layer page. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
+`on`) returns Smartest to reading only those pages. This decides which reader
+reads a page, not what the page bills. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
 (default 1000, at most 20000, `0` adds none) caps the table pages one document
 adds, in page order. A page is a table page when routing marks it `table-heavy`
 from table evidence (not from unknown grids alone), a table read authorized it,
