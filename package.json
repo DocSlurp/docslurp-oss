@@ -62,7 +62,9 @@
       "@earendil-works/pi-coding-agent>undici": "8.12.3",
       "express>body-parser": "^2.4.0",
       "ajv>fast-uri": "^3.1.9",
-      "jose": "^6.2.15"
+      "jose": "^6.2.15",
+      "onnxruntime-node@1.19.2>tar": "8.1.2",
+      "terser": "^5.51.4"
     },
     "onlyBuiltDependencies": [
       "@prisma/engines",
