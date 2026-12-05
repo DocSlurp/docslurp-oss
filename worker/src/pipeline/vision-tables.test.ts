@@ -7,6 +7,7 @@ import {
   MARKDOWN_LATEX_VISION_PROMPT,
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
+  PAGE_TABLE_GRID_VISION_PROMPT,
   postProcessVisionText,
 } from "../tools/vision-model-profiles.js";
 
@@ -210,6 +211,11 @@ describe("vision prompts and post-processing", () => {
       expect(prompt).toContain("rowspan or colspan");
       expect(prompt).toContain("use no other tags or attributes");
     }
+  });
+
+  it("the table-grid template writes every table as HTML with spans and plain-text cells", () => {
+    expect(PAGE_TABLE_GRID_VISION_PROMPT).toContain("Write every table as one HTML <table>");
+    expect(PAGE_TABLE_GRID_VISION_PROMPT).toContain("using only rowspan and colspan attributes and plain text in cells");
   });
 
   // Council #338 High 1: the host-side post-process never parses model HTML; tables are rebuilt per document from the VM.
