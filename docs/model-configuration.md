@@ -325,11 +325,12 @@ different widths, the same image is read again by the table page reader
 - Page records carry `tablePageReader` `escalated:<trigger>` or
   `kept:<reason>`; the second read's usage row carries
   `luna-low:escalation:<trigger>`; the worker logs `[table-escalation]` per page.
-- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `on`). `shadow` runs the
+- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `shadow` until the next
+  release widens the ledger CHECK). `shadow` runs the
   check and logs its decision without a second read.
   `DOCSLURP_TABLE_PAGE_READER=off` turns escalation off too. With `on`, the
-  worker refuses to start unless migration
-  `20261205T2210_vision_attempts_table_escalation_purpose` is applied.
+  worker refuses to start unless the ledger's purpose CHECK admits
+  `table-escalation`.
 - Pages the vision page reader reads in batches are not escalated.
 
 ### Global default override and kill switch
