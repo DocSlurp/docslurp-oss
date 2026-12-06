@@ -11,7 +11,7 @@ import {
   DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES, readSmartestTableVision, smartestTablePageReads, smartestTableVisionAllowed, smartestTableVisionMaxPages,
 } from "../lib/table-page-reader.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
-import { buildAdaptiveRoutingDecisionSurface, summarizeRoutingDecisions } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, summarizeRoutingDecisions, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { VisionExtractStage, type LegacyPageHints, type VisionPageOutput } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
@@ -166,6 +166,13 @@ describe("the settings and the pure selection", () => {
   it("skips authorized, excluded, grids-unknown and out-of-range pages", () => {
     const pages = [page(1, "table"), page(2, "scan"), page(3, "grids-unknown"), page(4, "table"), page(9, "table")];
     expect(smartestTablePageReads(pages, { exclude: new Set([4]), pageCount: 8 })).toEqual([1]);
+  });
+
+  it("reads an unknown-grid page whose own evidence holds a table, unless DOCSLURP_UNKNOWN_GRID_TABLE_PAGES is off", () => {
+    const withTables = { ...page(3, "grids-unknown"), signals: ["grids-unknown", UNKNOWN_GRID_TABLE_SIGNAL] };
+    const pages = [page(1, "table"), page(2, "grids-unknown"), withTables];
+    expect(smartestTablePageReads(pages, { env: {} })).toEqual([1, 3]);
+    expect(smartestTablePageReads(pages, { env: { DOCSLURP_UNKNOWN_GRID_TABLE_PAGES: "off" } })).toEqual([1]);
   });
 
   it("routing stats count table-page reads only when there are some", () => {

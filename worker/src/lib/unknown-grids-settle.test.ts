@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { acceptSandboxedPdfResult, sandboxedPdfGridSettlement, sandboxedPdfLayoutFacts, type SandboxedPdfJob } from "../extractors/plugins.js";
-import { classifyAdaptivePage } from "../stages/classify-route.js";
+import { classifyAdaptivePage, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { docLine, jsonl, runLine, textPage } from "../test/doppler-page-facts-fixture.js";
 import { parseDopplerPageFacts } from "./doppler-page-facts.js";
 import { settleUnknownGrids } from "./page-evidence-doppler.js";
@@ -48,6 +48,25 @@ describe("unknown walker grids settle from page facts", () => {
     expect(unknown.signals).toContain("grids-unknown");
     expect(classifyAdaptivePage(1, prose, { layout: walkerPage([]) }).route).not.toBe("table-heavy");
     expect(classifyAdaptivePage(1, prose, { layout: walkerPage(null) }).route).not.toBe("table-heavy");   // walker source: unchanged
+  });
+
+  it("marks an unknown page whose own tables make it table-heavy, whatever its route", () => {
+    // The production `facts` layout source: no walker tables, so the extractor's Markdown tables count.
+    const unknownLayout = { ...walkerPage(null), tables: null, gridsUnknown: true as const };
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => `<tr><td>Line ${i + 1}</td><td>${100 + i}</td><td>${200 + i}</td></tr>`).join("");
+    const table = `Schedule of transactions\n\n<table><tbody>${rows(6)}</tbody></table>`;
+    const page = classifyAdaptivePage(1, table, { layout: unknownLayout });
+    expect(page.route).toBe("table-heavy");
+    expect(page.signals).toEqual(expect.arrayContaining(["grids-unknown", UNKNOWN_GRID_TABLE_SIGNAL]));
+    // A form page keeps its route; the mark still says a table is there.
+    const form = classifyAdaptivePage(1, `Name: ____\n\nAddress: ____\n\nDate: ____\n\n<table><tbody>${rows(6)}</tbody></table>`, { layout: unknownLayout });
+    expect(form.route).toBe("form");
+    expect(form.signals).toContain(UNKNOWN_GRID_TABLE_SIGNAL);
+    // Prose, or a two-row table, beside unknown grids: no mark (unknown grids alone say nothing about a table).
+    expect(classifyAdaptivePage(1, prose, { layout: unknownLayout }).signals).not.toContain(UNKNOWN_GRID_TABLE_SIGNAL);
+    expect(classifyAdaptivePage(1, `<table><tbody>${rows(2)}</tbody></table>`, { layout: unknownLayout }).signals).not.toContain(UNKNOWN_GRID_TABLE_SIGNAL);
+    // Known grids never carry it.
+    expect(classifyAdaptivePage(1, table, { layout: { ...walkerPage([]), tables: null } }).signals).not.toContain(UNKNOWN_GRID_TABLE_SIGNAL);
   });
 
   it("keeps the mark through the stored artifact, and only beside unknown grids", () => {

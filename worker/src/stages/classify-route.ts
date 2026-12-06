@@ -83,6 +83,12 @@ export const TABLE_UNRELIABLE_SIGNAL = "ocr-authorized:table-unreliable";
 export const TABLE_LEAK_ONLY_SIGNAL = "table:leak-only";
 /** A leak-qualified page past the document's cap: served from the extraction, recorded for telemetry. */
 export const TABLE_LEAK_CAPPED_SIGNAL = "table:leak-capped";
+/**
+ * A page whose grids are unknown and whose other table evidence (its extractor's tables, aligned rows, a text-layer table
+ * encoding) makes it table-heavy on its own (page-evidence.ts `tablesBesideGrids`), whatever its route: a table page
+ * (lib/table-page-reader.ts isTablePage). Without it, unknown grids alone say nothing about a table being there.
+ */
+export const UNKNOWN_GRID_TABLE_SIGNAL = "grids-unknown:tables";
 
 export class ClassifyRouteStage implements Stage {
   readonly name = "classify-route";
@@ -1442,6 +1448,8 @@ export function classifyAdaptivePage(
     // pixels is measured (page-image evidence, the text layer's own quality), and that decides a read.
     signals.push("dense-prose");
   }
+  // Whatever the route (a form, a formula page): unknown grids beside the page's own table evidence.
+  if (table.reason === "grids-unknown" && table.tablesBesideGrids === true) signals.push(UNKNOWN_GRID_TABLE_SIGNAL);
   if (encodings) {
     // Signals only: the route stays what the page's text and grids made it (an encoding never relabels a page, so it never
     // reaches the complexity or playbook summaries).
