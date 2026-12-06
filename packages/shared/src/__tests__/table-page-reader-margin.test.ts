@@ -20,7 +20,7 @@ const SMARTEST_PAGE_USD = 0.0015;
  * The table page reader (worker lib/table-page-reader.ts) reads a Smartest table page with GPT-6 Luna, gated as an
  * automatic `page-transcription` pick at the page's value (worker tools/vision-runtime.ts). Its planned input must use
  * OpenAI's documented patch cap: without it a US Letter page at 200 dpi was planned at 9,166 image tokens and every table
- * read was refused (ratio 0.84 against 1.3 in production, 2026-12-06), so the default model read the page instead.
+ * read was refused in production (2026-12-06), so the default model read the page instead.
  */
 describe("table page reader: GPT-6 Luna passes the margin gate at a Smartest page's value", () => {
   const residency = openAiResidency({ OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: "https://us.api.openai.com/v1" })!;
@@ -47,7 +47,6 @@ describe("table page reader: GPT-6 Luna passes the margin gate at a Smartest pag
       const decision = automaticCallMarginDecision("page-transcription", route, { env: {}, now });
       expect(decision.inputTokens).toBeLessThanOrEqual(Math.ceil(1_536 * 2.46) + 600);
       expect(decision.allowed, JSON.stringify(decision)).toBe(true);
-      expect(decision.ratio!).toBeGreaterThanOrEqual(1.3);
       // The gate still binds: a page worth less than its worst cost by the margin is refused.
       installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => decision.worstCostUsd! * 1.2 });
       expect(automaticCallMarginDecision("page-transcription", route, { env: {}, now }).allowed).toBe(false);

@@ -1010,10 +1010,10 @@ export function visionListPriceCents(
  *   an image needing more than 1,536 patches is scaled down to fit 1,536 first (`maxPatches`).
  * - `openai-patch-max-multiplier`: the same formula at the largest multiplier OpenAI lists (2.46, gpt-4.1-nano),
  *   for an OpenAI model with no listed multiplier. GPT-6 Luna (2026-12-06): without the 1,536-patch cap a US Letter
- *   page at 200 dpi was planned at 9,166 image tokens, so the margin gate refused every table page read on it (ratio
- *   0.84 against 1.3 at a Rich page's value) and Smartest read table pages with its default model instead. Measured
- *   single calls stay inside the capped bound (5,888 recorded Luna page reads, at most about 3,700 input tokens with
- *   the prompt; a Letter page reads at about 3,300), so the cap applies here too.
+ *   page at 200 dpi was planned at 9,166 image tokens, and the margin gate refused every table page read on it, so
+ *   Smartest read table pages with its default model instead. Measured single calls stay inside the capped bound
+ *   (5,888 recorded Luna page reads, at most about 3,700 input tokens with the prompt; a Letter page reads at about
+ *   3,300), so the cap applies here too.
  * - `gemini-media-resolution`: Gemini 3's largest per-image count (`ultra_high`, 2,240; the default is 1,120).
  * - `gemini-tiles`: Gemini 2.x's 258 tokens per tile, counted per 256-px square rather than its documented 768-px
  *   tile (9x), which covers its crop-unit rescaling.
