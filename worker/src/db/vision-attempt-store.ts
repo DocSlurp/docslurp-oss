@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { Sql, TransactionSql } from "postgres";
 
-import { readTableEscalation } from "../lib/table-escalation.js";
+import { tableEscalationSends } from "../lib/table-escalation.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
 
 import {
@@ -78,7 +78,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
    * `vision_run_charged_pages`; migrating cannot fix that, and the guard would misbehave on it.
    */
   async assertSchema(options: { encodingRouting?: boolean; tableEscalation?: boolean } = {
-    encodingRouting: readEncodingFactsRouting(), tableEscalation: readTableEscalation() === "on",
+    encodingRouting: readEncodingFactsRouting(), tableEscalation: tableEscalationSends(),
   }): Promise<void> {
     // Encoding routing admits reads under purpose `encoding-read` (migration 20261119T1648), and table escalation under
     // `table-escalation` (20261206T0010): without the widened CHECK every such read would fail at insert time, after the
@@ -96,7 +96,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
       if (options.tableEscalation && !check?.def?.includes("'table-escalation'")) {
         throw new VisionLedgerSchemaError(
           "vision attempt ledger does not accept purpose table-escalation (migration 20261206T0010_vision_attempts_table_escalation_purpose not applied) " +
-            "while DOCSLURP_TABLE_ESCALATION is on; run pnpm db:migrate or set DOCSLURP_TABLE_ESCALATION=shadow or off");
+            "while DOCSLURP_TABLE_ESCALATION is on or ruled; run pnpm db:migrate or set DOCSLURP_TABLE_ESCALATION=shadow or off");
       }
     }
     const [row] = await this.sql<{ org_table: boolean; weight: boolean; stale: boolean; overruns: boolean; tickets: boolean }[]>`

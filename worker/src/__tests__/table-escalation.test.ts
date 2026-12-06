@@ -5,8 +5,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { defaultPipelineFeatures } from "@docslurp/shared";
 
+// The raster ruling probe decodes page images in the parser VM; here its answer is scripted per case.
+const ruling = vi.hoisted(() => ({ answer: null as null | { grids: number } | Error, calls: [] as string[] }));
+vi.mock("../pipeline/raster-ruling-vm.js", () => ({
+  readRasterRuling: vi.fn(async (imagePath: string) => {
+    ruling.calls.push(imagePath);
+    if (ruling.answer instanceof Error || ruling.answer === null) throw ruling.answer ?? new Error("parser VM unavailable");
+    return { ruling: { width: 1200, height: 1600, horizontal: 7, vertical: 6, grids: ruling.answer.grids, score: ruling.answer.grids ? 1000 : 0, boxes: [] }, vmMs: 3 };
+  }),
+}));
+
 import {
-  cascadePages, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, resetShapeCheckPauseForTests, SHAPE_CHECK_PAUSE_AFTER_FAILURES,
+  cascadePages, escalationTrigger, readTableEscalation, tableEscalationSends, recordShapeCheckOutcome, resetShapeCheckPauseForTests, SHAPE_CHECK_PAUSE_AFTER_FAILURES,
   SHAPE_CHECK_PAUSE_MS, shapeCheckPaused, TABLE_ESCALATION_MIN_PAGES, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap,
 } from "../lib/table-escalation.js";
 import { resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, tablePageReaderPaused } from "../lib/table-page-reader.js";
@@ -104,6 +114,9 @@ describe("lanes, triggers, the cap and the setting", () => {
     expect(readTableEscalation({})).toBe("shadow");
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "on" })).toBe("on");
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "OFF" })).toBe("off");
+    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "Ruled" })).toBe("ruled");
+    // `ruled` sends escalated reads too, so it needs the same ledger migration at startup as `on`.
+    expect((["off", "shadow", "ruled", "on"] as const).map((setting) => tableEscalationSends(setting))).toEqual([false, false, true, true]);
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "bogus" })).toBe("shadow");
   });
 
@@ -315,5 +328,40 @@ describe("vision-extract escalates cascade pages whose read holds a complex tabl
   it("empty and mode-flipped answers (page content) never pause the shared table page reader", async () => {
     for (let i = 0; i < TABLE_READ_PAUSE_AFTER_FAILURES * 2; i += 1) await harness({ luna: i % 2 ? "empty" : "flip" }).read();
     expect(tablePageReaderPaused()).toBe(false);
+  });
+
+  it("ruled escalates only a page whose image shows a ruled grid; unruled or unanswered probes keep the first read", async () => {
+    vi.stubEnv("DOCSLURP_TABLE_ESCALATION", "ruled");
+    const cases: Array<[null | { grids: number } | Error, string, number]> = [
+      [{ grids: 1 }, "escalated:spans", 1],
+      [{ grids: 0 }, "kept:unruled", 0],
+      [new Error("guest refused"), "kept:ruling-unavailable", 0],
+    ];
+    for (const [answer, label, lunaReads] of cases) {
+      resetShapeCheckPauseForTests();
+      ruling.answer = answer;
+      ruling.calls = [];
+      const h = harness();
+      const outputs = await h.read();
+      expect(outputs.find((page) => page.pageNumber === 1)?.tablePageReader).toBe(label);
+      expect(h.calls.filter((call) => call.model === LUNA)).toHaveLength(lunaReads);
+      // Probed once, only for the candidate whose read triggered, with the page image the read used.
+      expect(ruling.calls).toHaveLength(1);
+      expect(ruling.calls[0]).toMatch(/page\.png$/);
+    }
+    // A read without a complex table is never probed.
+    ruling.calls = [];
+    await harness({ firstText: SIMPLE }).read();
+    expect(ruling.calls).toHaveLength(0);
+  });
+
+  it("the probe is never run in shadow or on", async () => {
+    for (const setting of ["shadow", "on"]) {
+      vi.stubEnv("DOCSLURP_TABLE_ESCALATION", setting);
+      ruling.answer = { grids: 1 };
+      ruling.calls = [];
+      await harness().read();
+      expect(ruling.calls).toHaveLength(0);
+    }
   });
 });

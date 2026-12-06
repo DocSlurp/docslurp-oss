@@ -126,6 +126,7 @@ import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
 import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { readRasterRuling } from "../pipeline/raster-ruling-vm.js";
 import type { PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -2386,9 +2387,25 @@ export class VisionExtractStage implements Stage {
     const trigger = escalationTrigger(check.shape);
     const timing = ` checkMs=${check.vmMs}`;
     if (!trigger) return first;
-    const shape = ` trigger=${trigger}${timing} tables=${check.shape!.tables} spanCells=${check.shape!.spanCells}`;
-    if (readTableEscalation() === "shadow") return keep("shadow", shape);
+    let shape = ` trigger=${trigger}${timing} tables=${check.shape!.tables} spanCells=${check.shape!.spanCells}`;
+    const setting = readTableEscalation();
+    if (setting === "shadow") return keep("shadow", shape);
     if (tablePageReaderPaused()) return keep("paused", shape);
+    if (setting === "ruled") {
+      // Only a page whose image shows a ruled grid escalates. The image is decoded in the parser VM; the host gets counts.
+      // A probe that cannot answer never escalates the page.
+      if (shapeCheckPaused()) return keep("check-paused", shape);
+      try {
+        const { ruling, vmMs } = await readRasterRuling(image.imagePath, this.runner, { signal });
+        recordShapeCheckOutcome(true);
+        shape += ` rulingMs=${vmMs} ruledGrids=${ruling.grids} rulingScore=${ruling.score} hLines=${ruling.horizontal} vLines=${ruling.vertical}`;
+        if (ruling.grids === 0) return keep("unruled", shape);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        recordShapeCheckOutcome(false);
+        return keep("ruling-unavailable", `${shape} detail=${JSON.stringify(toError(error).message.slice(0, 120))}`);
+      }
+    }
     let escalatedText: string | null = null;
     let output: VisionPageOutput;
     try {

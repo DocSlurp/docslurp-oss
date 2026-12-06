@@ -22,18 +22,20 @@ import type { VisionTableShape } from "../pipeline/vision-tables-guest.js";
 /**
  * DOCSLURP_TABLE_ESCALATION:
  * - `on`: candidates whose read holds a complex table are read again by the table page reader;
+ * - `ruled`: as `on`, but only when the page image also shows a ruled grid (the raster ruling probe,
+ *   pipeline/raster-ruling-vm.ts, run in the parser VM); other triggered candidates are logged and keep their read;
  * - `shadow` (the default): the check runs and its decision is logged; no second read is sent;
  * - `off`: no check.
  * Unknown values read as the default, logged once. DOCSLURP_TABLE_PAGE_READER=off also turns escalation off (there is no
  * table page reader to escalate to).
  */
-export type TableEscalationSetting = "off" | "shadow" | "on";
+export type TableEscalationSetting = "off" | "shadow" | "ruled" | "on";
 export const TABLE_ESCALATION_ENV = "DOCSLURP_TABLE_ESCALATION";
 /**
  * `shadow` by default (2026-12-06): on scanned pages the trigger cannot tell a ruled grid from a whitespace table, and
  * measured against the run's own read on a private table corpus, escalating every triggered page gained on ruled forms
- * and statements and lost more on whitespace financial, scientific and multilingual tables. Until a scan carries a
- * ruling signal, the check only logs.
+ * and statements and lost more on whitespace financial, scientific and multilingual tables. `ruled` adds the ruling
+ * signal a scan lacks, from its pixels.
  */
 export const DEFAULT_TABLE_ESCALATION: TableEscalationSetting = "shadow";
 
@@ -44,12 +46,18 @@ export function readTableEscalation(env: NodeJS.ProcessEnv = process.env): Table
   if (!value) return DEFAULT_TABLE_ESCALATION;
   if (value === "off" || value === "0" || value === "false") return "off";
   if (value === "shadow") return "shadow";
+  if (value === "ruled") return "ruled";
   if (value === "on" || value === "1" || value === "true") return "on";
   if (!warned.has(value)) {
     warned.add(value);
     console.warn(`[table-escalation] unknown ${TABLE_ESCALATION_ENV}=${value.slice(0, 32)}; using ${DEFAULT_TABLE_ESCALATION}`);
   }
   return DEFAULT_TABLE_ESCALATION;
+}
+
+/** Whether the setting can send escalated reads (purpose `table-escalation`): `on` and `ruled`. */
+export function tableEscalationSends(setting: TableEscalationSetting = readTableEscalation()): boolean {
+  return setting === "on" || setting === "ruled";
 }
 
 /** Routing signals (classify-route) of a page vision reads because it has no text layer to route on. */
