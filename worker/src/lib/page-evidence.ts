@@ -373,12 +373,19 @@ export type PageTableReason = "encoding-vision" | "grids-unknown" | "table-heavy
 export interface PageTableDecision {
   decision: "table" | "no-table" | "unknown";
   reason: PageTableReason;
+  /**
+   * Grids unknown only: whether the page's other table evidence (the extractor's tables, the rows its text kept aligned, a
+   * text-layer table encoding) makes it table-heavy with the unknown grids counted as none. Unknown grids still take the
+   * table path either way; this says whether a table is there.
+   */
+  tablesBesideGrids?: boolean;
 }
 
 /**
  * Whether the page is a table page, from its evidence and the tables its text shows. In order:
  * 1. a table Doppler's encodings say only a read recovers (`outlined-text-grid`): a table;
- * 2. grids unknown: unknown, which takes the table path (a document can never steer its pages into "no table");
+ * 2. grids unknown: unknown, which takes the table path (a document can never steer its pages into "no table"), with
+ *    `tablesBesideGrids` from steps 3 and 4 over the rest of the evidence (the unknown grids counted as none);
  * 3. table-heavy (shared isTableHeavy) over the extractor's tables (the walker's with geometry, else the text's Markdown
  *    tables), the known grids, and the rows the text kept aligned: a table;
  * 4. a table encoding the text layer holds, on a page with no known grid: a table (encodings only add);
@@ -391,7 +398,10 @@ export function pageTableDecision(
 ): PageTableDecision {
   const encodings = args.encodings ?? null;
   if (encodings?.table === "vision") return { decision: "table", reason: "encoding-vision" };
-  if (evidence?.grids.state === "unknown") return { decision: "unknown", reason: "grids-unknown" };
+  if (evidence?.grids.state === "unknown") {
+    const rest = pageTableDecision({ ...evidence, grids: { state: "known", grids: [] }, tableCoverage: null }, args);
+    return { decision: "unknown", reason: "grids-unknown", tablesBesideGrids: rest.decision === "table" };
+  }
   const knownGrids = evidence?.grids.state === "known" ? evidence.grids.grids : [];
   const tables: PageTable[] = [...(evidence?.tables ?? args.markdownTables ?? []), ...knownGrids, ...(args.textRows ?? [])];
   if (isTableHeavy(tables, evidence?.tableCoverage ?? null)) return { decision: "table", reason: "table-heavy" };
