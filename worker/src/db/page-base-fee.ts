@@ -430,11 +430,16 @@ export function noteDocumentsFastCharge(state: Pick<WorkflowState, "run" | "usag
  */
 export async function chargeCompletedDocumentsFast(sql: Sql<Record<string, unknown>>, state: WorkflowState): Promise<void> {
   if (!runChargesFastPerDocument(state.artifactLedger)) return;
-  // One statement: atomic on its own, retried on a deadlock or serialization failure.
-  const rows = await retryTransaction(`fast-documents run=${state.run.id}`, async () => {
-    const statement = chargeDocumentsFastStatement(sql, state, "run", { accrue: true });
+  // The run row lock first, as every page charge writer takes it (the settlement trigger, migration 0185): a page read
+  // still committing holds it, so the charge's snapshot, taken after the lock, sees that read and does not count its page
+  // again; a read that waits behind this charge sees the charge and settles against it (migration 20261206T0200).
+  // Retried on a deadlock or serialization failure.
+  const rows = await retryTransaction(`fast-documents run=${state.run.id}`, () => sql.begin(async (tx) => {
+    const client = tx as unknown as Sql<Record<string, unknown>>;
+    await client`select 1 from project_runs where id = ${state.run.id} for no key update`;
+    const statement = chargeDocumentsFastStatement(client, state, "run", { accrue: true });
     return statement ? await statement : [];
-  });
+  }) as Promise<DocumentFastChargeRow[]>);
   noteDocumentsFastCharge(state, rows);
 }
 

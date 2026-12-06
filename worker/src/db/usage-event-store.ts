@@ -136,6 +136,17 @@ function chargedVisionTickets(usageEvents: UsageEvent[]): { eventIds: string[]; 
   return { eventIds, tickets };
 }
 
+/**
+ * Whether an inserted page read is the page's first read and its document's completion charge already paid it (the
+ * settlement trigger, migration 20261206T0200, sets `upgradeFrom` 'fast' and `paidBy` on exactly those rows; it drops a
+ * `paidBy` a writer supplies). Such a read settles to 0 under flat per-option pricing but is the page's one paid read, so it
+ * releases its vision request like a charged read. A second read of a page (an escalation, an Auto region read of an OCR
+ * page: `upgradeFrom` 'ocr') never matches, so it stays in the org's uncharged budget.
+ */
+const PAID_AT_COMPLETION_SQL = (client: Sql<Record<string, unknown>>) =>
+  client`(metadata ->> 'unitCharge' = 'true' and metadata ->> 'upgradeFrom' = 'fast' and metadata ->> 'paidBy' like 'fast:%'
+    and metric in ('ingest-page-ocr', 'ingest-page-rich'))`;
+
 const USAGE_EVENT_COLUMNS = [
   "id", "user_id", "run_id", "provider", "model", "metric", "amount", "unit",
   "cost_cents", "input_tokens", "output_tokens", "metadata", "org_id", "project_id", "api_key_id",
@@ -161,12 +172,12 @@ export async function persistRunUsageEvents(args: {
   }
 
   const rows = runUsageRows(client, state, usageEvents);
-  const inserted: Array<{ id: string; cost_cents: number }> = [];
+  const inserted: Array<{ id: string; cost_cents: number; paid_at_completion?: boolean | null }> = [];
   for (const batch of batchedRows(rows)) {
-    const written = await client<{ id: string; cost_cents: number }[]>`
+    const written = await client<{ id: string; cost_cents: number; paid_at_completion: boolean | null }[]>`
       insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
       on conflict (id) do nothing
-      returning id, cost_cents
+      returning id, cost_cents, ${PAID_AT_COMPLETION_SQL(client)} as paid_at_completion
     `;
     inserted.push(...written);
     if (args.afterCommit) queueDuplicateBilling(args.afterCommit, runUsageScope(state), skippedCharges(batch, written));
@@ -175,8 +186,9 @@ export async function persistRunUsageEvents(args: {
   const orgId = runUsageScope(state).orgId;
   if (charged.tickets.length > 0 && orgId) {
     // Only a charge that adds credits releases its request: under flat per-option pricing a model read of a page the run
-    // already charged settles to 0 (migration 0185), so it stays an uncharged read in the org's budget.
-    const insertedIds = new Set(inserted.filter((row) => Number(row.cost_cents ?? 0) > 0).map((row) => row.id));
+    // already charged settles to 0 (migration 0185), so it stays an uncharged read in the org's budget. A page's first read
+    // that its document's completion charge already paid (migration 20261206T0200) releases like a charged read.
+    const insertedIds = new Set(inserted.filter((row) => Number(row.cost_cents ?? 0) > 0 || row.paid_at_completion === true).map((row) => row.id));
     // An OCR charge the database skipped because the run already charged the page Rich (migration 0185): the read is
     // covered by that charge, so its request is a charged one too.
     const skippedOcr = charged.eventIds.filter((id) => id.startsWith("ocr:") && !insertedIds.has(id));
@@ -225,7 +237,7 @@ export function runUsageEventStatements(args: {
       with inserted as (
         insert into usage_events ${client(batch, ...USAGE_EVENT_COLUMNS)}
         on conflict (id) do nothing
-        returning id, cost_cents
+        returning id, cost_cents, ${PAID_AT_COMPLETION_SQL(client)} as paid_at_completion
       ), total as (select coalesce(sum(cost_cents), 0) as cents from inserted),
       debit as (
         select enqueue_org_credit_debit(
@@ -235,7 +247,7 @@ export function runUsageEventStatements(args: {
       released as (
         delete from vision_org_attempts a
         using unnest(${client.array(charged.eventIds)}::text[], ${client.array(charged.tickets)}::text[]) as t(event_id, ticket)
-        where a.org_id = ${orgId} and a.id = t.ticket and (t.event_id in (select id from inserted where cost_cents > 0)
+        where a.org_id = ${orgId} and a.id = t.ticket and (t.event_id in (select id from inserted where cost_cents > 0 or paid_at_completion)
           -- An OCR charge skipped because the run already charged the page Rich (migration 0185) is covered by that charge.
           or (t.event_id like 'ocr:%' and t.event_id not in (select id from inserted)
             and exists (select 1 from usage_events e where e.id = 'rich:' || substr(t.event_id, 5) and e.run_id = ${state.run.id})))
