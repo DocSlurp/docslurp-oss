@@ -17,6 +17,9 @@
  *   when no fresh listing is loaded. A direct provider route (DeepInfra, OpenAI) is priced at its verified list price.
  *   No fresh listing and no cap: the price is unknown and the call is refused (fail closed); never priced from a stale
  *   or partial listing.
+ * - Tokens: the planning tokens below, raised to the model's largest page image. A page transcription the provider
+ *   states an expected size for (`automaticCallExpectedUse`, a measured average with its headroom) is priced at that
+ *   size instead, at the same highest price, and must reach the ratio the provider states with it.
  * - Operator private routes (`llm://private/...`) are the operator's own cost: not checked.
  *
  * Only automatic calls go through here. A model a caller or project names explicitly keeps the plain call-time policy
@@ -32,6 +35,7 @@ import {
   pricing,
   pricingRequired,
   type AutomaticCallKind,
+  type AutomaticCallExpectedUse,
   type AutomaticCallValueInput,
   type PageMode,
 } from "./pricing-provider.js";
@@ -231,6 +235,11 @@ export type AutomaticCallDecision = {
   readonly at: string;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /**
+   * What the tokens are: `planning` (the kind's planning tokens, raised to the route's page image and the call's known
+   * size: a worst case) or `expected` (the provider's expected size for the call, automaticCallExpectedUse).
+   */
+  readonly costBasis: "planning" | "expected";
 };
 
 function routeBilling(route: AutomaticCallRoute): "openrouter" | "direct" | "private" {
@@ -341,6 +350,49 @@ export function automaticCallValue(
 }
 
 /**
+ * The provider's expected size and ratio for a page transcription (PricingProvider.automaticCallExpectedUse), or null to
+ * keep the planning worst case: no hook, null, a throw, or an invalid answer (a ratio below break-even included).
+ */
+function automaticCallExpectedUse(
+  kind: AutomaticCallKind,
+  model: string,
+  tokens: { inputTokens: number; outputTokens: number },
+  role: AutomaticCallRole,
+  extra: { primaryBilled?: boolean; billsPage?: boolean; pageClass?: PageMode | null },
+  priceSource: string,
+): AutomaticCallExpectedUse | null {
+  if (kind !== "page-transcription") return null;
+  try {
+    const provider = pricing();
+    if (typeof provider.automaticCallExpectedUse !== "function") return null;
+    const stated: unknown = provider.automaticCallExpectedUse({
+      kind, model, role, ...tokens, priceSource,
+      ...(role === "fallback" && extra.primaryBilled !== undefined ? { primaryBilled: extra.primaryBilled } : {}),
+      ...(role === "fallback" && extra.billsPage !== undefined ? { billsPage: extra.billsPage } : {}),
+      ...(extra.pageClass ? { pageClass: extra.pageClass } : {}),
+    });
+    if (stated === null || stated === undefined) return null;
+    const use = stated as Partial<AutomaticCallExpectedUse>;
+    const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0;
+    if (!count(use.inputTokens) || !count(use.outputTokens) || typeof use.minMargin !== "number" || !Number.isFinite(use.minMargin) || use.minMargin < 1) {
+      warnExpectedUseOnce("an invalid answer");
+      return null;
+    }
+    return { inputTokens: Math.ceil(use.inputTokens!), outputTokens: Math.ceil(use.outputTokens!), minMargin: use.minMargin };
+  } catch (error) {
+    warnExpectedUseOnce(`a failure (${error instanceof Error ? error.message.slice(0, 80) : "error"})`);
+    return null;
+  }
+}
+
+let warnedExpectedUse = false;
+function warnExpectedUseOnce(what: string): void {
+  if (warnedExpectedUse) return;
+  warnedExpectedUse = true;
+  console.warn(`[automatic-margin] the pricing provider's expected call size gave ${what}; pricing the planning worst case`);
+}
+
+/**
  * Decide one automatic call. Pure apart from reading the price cache and the pricing provider; never throws.
  * `at` is when the call would be made (default now).
  */
@@ -376,7 +428,7 @@ export function automaticCallMarginDecision(
   const minMargin = ladderStep && kind === "page-transcription" ? automaticFallbackMinMargin(env) : automaticMinMargin(env);
   const model = policyModelId(route.model);
   if (!AUTOMATIC_CALL_KINDS.includes(kind)) {
-    return { kind, model, minMargin, at: at.toISOString(), inputTokens: 0, outputTokens: 0, allowed: false, reason: "unknown call kind",
+    return { kind, model, minMargin, at: at.toISOString(), inputTokens: 0, outputTokens: 0, costBasis: "planning", allowed: false, reason: "unknown call kind",
       valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };
   }
   const planned = AUTOMATIC_CALL_PLANNING_TOKENS[kind];
@@ -385,24 +437,35 @@ export function automaticCallMarginDecision(
     inputTokens: Math.max(planned.inputTokens, kind === "page-transcription" ? positive(route.minInputTokens) : 0, positive(options.tokens?.inputTokens)),
     outputTokens: Math.max(planned.outputTokens, positive(options.tokens?.outputTokens)),
   };
-  const base = { kind, model, minMargin, at: at.toISOString(), inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens };
+  const base = { kind, model, minMargin, at: at.toISOString(), inputTokens: tokens.inputTokens, outputTokens: tokens.outputTokens, costBasis: "planning" as const };
   const refuse = (reason: string, extra: Partial<AutomaticCallDecision> = {}): AutomaticCallDecision =>
     ({ ...base, allowed: false, reason, valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null, ...extra });
   if (routeBilling(route) === "private") {
     return { ...base, allowed: true, reason: "private-route", valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };
   }
-  const value = automaticCallValue(kind, model, tokens, options.role ?? "pick", { primaryBilled: options.primaryBilled, billsPage: options.billsPage, pageClass: options.pageClass });
+  const role = options.role ?? "pick";
+  const extra = { primaryBilled: options.primaryBilled, billsPage: options.billsPage, pageClass: options.pageClass };
+  const value = automaticCallValue(kind, model, tokens, role, extra);
   if ("error" in value) return refuse(value.error);
   if (value.value === null) {
     return { ...base, allowed: true, reason: "not-billed", valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };
   }
   const worst = automaticRouteWorstPrice(route, { at, now, maxAgeMs: options.maxAgeMs ?? automaticPriceMaxAgeMs(env), promptTokens: tokens.inputTokens });
   if ("unknown" in worst) return refuse(`price unknown: ${worst.unknown}`, { valueUsd: value.value });
-  const cost = (tokens.inputTokens * worst.price.inputUsdPerMTok + tokens.outputTokens * worst.price.outputUsdPerMTok) / 1e6
+  // A stated expected size replaces the planning worst case (never below the call's own known size); the listed
+  // per-request and per-image fees still apply. Its ratio replaces the default one.
+  const expected = automaticCallExpectedUse(kind, model, tokens, role, extra, worst.source);
+  const priced = expected
+    ? { inputTokens: Math.max(expected.inputTokens, positive(options.tokens?.inputTokens)), outputTokens: Math.max(expected.outputTokens, positive(options.tokens?.outputTokens)) }
+    : tokens;
+  const sized = expected
+    ? { inputTokens: priced.inputTokens, outputTokens: priced.outputTokens, costBasis: "expected" as const, minMargin: expected.minMargin }
+    : {};
+  const cost = (priced.inputTokens * worst.price.inputUsdPerMTok + priced.outputTokens * worst.price.outputUsdPerMTok) / 1e6
     + worst.requestUsd + worst.imageUsd * Math.max(0, route.images ?? 0);
   const ratio = cost > 0 ? value.value / cost : Number.POSITIVE_INFINITY;
-  const decided = { valueUsd: value.value, worstCostUsd: cost, ratio, price: worst.price, priceSource: worst.source };
-  if (ratio + 1e-9 < minMargin) return refuse("below the minimum margin", decided);
+  const decided = { valueUsd: value.value, worstCostUsd: cost, ratio, price: worst.price, priceSource: worst.source, ...sized };
+  if (ratio + 1e-9 < (expected?.minMargin ?? minMargin)) return refuse("below the minimum margin", decided);
   return { ...base, allowed: true, reason: "margin", ...decided };
 }
 
@@ -418,7 +481,7 @@ export function logAutomaticCallDecision(decision: AutomaticCallDecision, label:
     + `model=${decision.model.slice(0, 120)} reason=${JSON.stringify(decision.reason)} value_usd=${fmt(decision.valueUsd)} `
     + `worst_cost_usd=${fmt(decision.worstCostUsd)} ratio=${fmt(decision.ratio, 3)} min_margin=${decision.minMargin} `
     + `price_in=${fmt(decision.price?.inputUsdPerMTok, 4)} price_out=${fmt(decision.price?.outputUsdPerMTok, 4)} `
-    + `price_source=${decision.priceSource ?? "na"} at=${decision.at}`;
+    + `price_source=${decision.priceSource ?? "na"} cost_basis=${decision.costBasis} at=${decision.at}`;
   if (decision.allowed) console.log(line);
   else console.warn(line);
 }
@@ -447,13 +510,14 @@ export async function prepareAutomaticCallPrices(kind: AutomaticCallKind, routes
  * After an admitted automatic call: compare its actual provider cost (the provider-reported charge where there is one)
  * with the estimate and the billed value. A call that cost more than its billed value lost money: `[automatic-margin]
  * overrun ... loss=true` at error, for the provider-cost alert. One that only exceeded the planning estimate (a larger
- * page or chart than planned) logs the same line at warn. Never throws.
+ * page or chart than planned) logs the same line at warn; an expected-size estimate is an average, so exceeding it alone
+ * is not reported. Never throws.
  */
 export function reportAutomaticCallOutcome(decision: AutomaticCallDecision, actual: { costUsd: number | null | undefined; inputTokens?: number; outputTokens?: number }, label: string): void {
   try {
     if (decision.reason !== "margin" || actual.costUsd === null || actual.costUsd === undefined || !Number.isFinite(actual.costUsd)) return;
     const loss = decision.valueUsd !== null && actual.costUsd > decision.valueUsd;
-    const over = decision.worstCostUsd !== null && actual.costUsd > decision.worstCostUsd * 1.0001;
+    const over = decision.costBasis !== "expected" && decision.worstCostUsd !== null && actual.costUsd > decision.worstCostUsd * 1.0001;
     if (!loss && !over) return;
     const line = `[automatic-margin] overrun label=${label} kind=${decision.kind} model=${decision.model.slice(0, 120)} `
       + `actual_cost_usd=${fmt(actual.costUsd)} estimate_usd=${fmt(decision.worstCostUsd)} value_usd=${fmt(decision.valueUsd)} `

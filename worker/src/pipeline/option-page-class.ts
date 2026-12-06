@@ -122,8 +122,8 @@ function parseOptionPageClass(value: string | undefined | null): PageMode | null
 
 /**
  * The option class the automatic-call margin gate values a vision page read at (AutomaticCallValueInput.pageClass), or null
- * to value the read as before. Text (`fast`) and Smartest (`rich`) reads pass their class; other reads, and table page
- * reads (vision-runtime.ts), pass none and keep their earlier value.
+ * to value the read as before. Text (`fast`) and Smartest (`rich`) reads pass their class, table page reads included (the
+ * page bills its class once, whoever reads it); other classes pass none and keep their earlier value.
  */
 export function marginPageClass(pageClass: PageMode | null | undefined): PageMode | null {
   return pageClass === "fast" || pageClass === "rich" ? pageClass : null;

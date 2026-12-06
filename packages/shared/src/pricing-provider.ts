@@ -172,6 +172,9 @@ export type AutomaticCallValueInput = {
   pageClass?: PageMode;
 };
 
+/** The expected size of one automatic call and the ratio it must reach on it (PricingProvider.automaticCallExpectedUse). */
+export type AutomaticCallExpectedUse = { inputTokens: number; outputTokens: number; minMargin: number };
+
 /** Price ceilings for a chart & diagram export generator, USD per million tokens. */
 export type ChartGeneratorPriceCeiling = { inputUsdPerMTok: number; outputUsdPerMTok: number };
 
@@ -248,6 +251,15 @@ export interface PricingProvider {
    * cost at the highest current price the route can reach (automatic-call-margin.ts).
    */
   automaticCallValueUsd?(call: AutomaticCallValueInput): number | null;
+  /**
+   * Optional: the tokens a page-transcription call is expected to use (a measured average for its model, with any
+   * headroom the provider wants) and the ratio billed value / expected cost it must reach, or null to keep the planning
+   * worst case. When stated, core prices these tokens at the same highest current route price instead of the planning
+   * tokens and the model's largest image (automatic-call-margin.ts). `priceSource` says how that price was found
+   * (`listing`, `cap`, `list-price`) so a provider can hold more headroom on a cap. An invalid answer, a throw, or a
+   * ratio below 1 keeps the planning worst case.
+   */
+  automaticCallExpectedUse?(call: AutomaticCallValueInput & { priceSource: string }): AutomaticCallExpectedUse | null;
   /** Multiplier on unit charges for the opt-in speed boost (1 when off). */
   speedBoostMultiplier(speedBoost: boolean): number;
   /** Share of the completion page charge a run pays, given the stages it executes and reuses. */
