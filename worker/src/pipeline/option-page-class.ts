@@ -94,7 +94,8 @@ export async function pinMaterializingRunOptionPageClass(
     // Read after the lock, in its own statement, so charges committed while this waited are seen.
     const [charged] = await tx<{ any_charge: boolean; option_class: string | null }[]>`
       select count(*) > 0 as any_charge, max(e.metadata ->> 'optionClass') as option_class
-      from usage_events e where e.run_id = ${state.run.id as never} and e.metric = any(${[...pageChargeMetrics] as never}::text[])`;
+      from usage_attribution e where e.run_id = ${state.run.id as never} and e.stamped_org_id = (select coalesce(r.org_id, (select w.org_id from projects w where w.id = r.project_id)) from project_runs r where r.id = ${state.run.id as never})
+        and e.metric = any(${[...pageChargeMetrics] as never}::text[])`;
     const value = charged?.any_charge ? (storedOptionPageClass(charged.option_class) ?? "0") : (wanted ?? "0");
     await tx`update project_runs set artifacts = artifacts || jsonb_build_object(${OPTION_PAGE_CLASS_SLOT as never}::text, ${value as never}::text)
       where id = ${state.run.id as never}`;

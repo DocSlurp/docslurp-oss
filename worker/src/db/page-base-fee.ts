@@ -574,7 +574,8 @@ export async function billLockedMaterializedPages(
     if (ingestRun) {
       const idPage = new Map(chargeCandidates.flatMap((page) => [[`rich:${ingestRun}:${documentId}:${page}`, page], [`ocr:${ingestRun}:${documentId}:${page}`, page]] as Array<[string, number]>));
       const paid = await client<{ id: string }[]>`
-        select e.id from usage_events e where e.id = any(${[...idPage.keys()]}::text[]) and e.run_id = ${ingestRun} and e.cost_cents > 0
+        select e.id from usage_attribution e where e.id = any(${[...idPage.keys()]}::text[]) and e.run_id = ${ingestRun}
+          and e.stamped_org_id = ${row.org_id} and e.cost_cents > 0
       `;
       for (const r of paid) ingestPaid.add(idPage.get(r.id)!);
       if (ingestPaid.size > 0) {
