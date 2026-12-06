@@ -81,7 +81,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
     encodingRouting: readEncodingFactsRouting(), tableEscalation: readTableEscalation() === "on",
   }): Promise<void> {
     // Encoding routing admits reads under purpose `encoding-read` (migration 20261119T1648), and table escalation under
-    // `table-escalation` (the widening ships after this release): without the widened CHECK every such read would fail at insert time, after the
+    // `table-escalation` (20261206T0010): without the widened CHECK every such read would fail at insert time, after the
     // page was routed. Refuse to start instead.
     if (options.encodingRouting || options.tableEscalation) {
       // Read every CHECK on the ledger rather than one by name, so a migration may replace the purpose CHECK under a
@@ -95,7 +95,7 @@ export class PostgresVisionAttemptBackend implements VisionAttemptBackend {
       }
       if (options.tableEscalation && !check?.def?.includes("'table-escalation'")) {
         throw new VisionLedgerSchemaError(
-          "vision attempt ledger does not accept purpose table-escalation (its CHECK widening migration is not applied) " +
+          "vision attempt ledger does not accept purpose table-escalation (migration 20261206T0010_vision_attempts_table_escalation_purpose not applied) " +
             "while DOCSLURP_TABLE_ESCALATION is on; run pnpm db:migrate or set DOCSLURP_TABLE_ESCALATION=shadow or off");
       }
     }

@@ -21,16 +21,15 @@ import type { VisionTableShape } from "../pipeline/vision-tables-guest.js";
 
 /**
  * DOCSLURP_TABLE_ESCALATION:
- * - `on`: candidates whose read holds a complex table are read again by the table page reader;
- * - `shadow` (the default until the ledger CHECK admits `table-escalation` in the next release): the check runs and
- *   its decision is logged; no second read is sent;
+ * - `on` (the default): candidates whose read holds a complex table are read again by the table page reader;
+ * - `shadow`: the check runs and its decision is logged; no second read is sent;
  * - `off`: no check.
  * Unknown values read as the default, logged once. DOCSLURP_TABLE_PAGE_READER=off also turns escalation off (there is no
  * table page reader to escalate to).
  */
 export type TableEscalationSetting = "off" | "shadow" | "on";
 export const TABLE_ESCALATION_ENV = "DOCSLURP_TABLE_ESCALATION";
-export const DEFAULT_TABLE_ESCALATION: TableEscalationSetting = "shadow";
+export const DEFAULT_TABLE_ESCALATION: TableEscalationSetting = "on";
 
 const warned = new Set<string>();
 
