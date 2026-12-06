@@ -307,6 +307,71 @@ describe("automatic call margin gate", () => {
     expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/\[automatic-margin\] overrun .*loss=true/));
   });
 
+  describe("a provider's expected call size (automaticCallExpectedUse)", () => {
+    // Synthetic: a page read expected at 1,000 input and 200 output tokens, held to a ratio of 1.2.
+    const EXPECTED = { inputTokens: 1_000, outputTokens: 200, minMargin: 1.2 };
+    const glm = () => ({ ...visionAutomaticRoute("llm://openrouter/z-ai/glm-5.3-flash"), model: MODEL, hosts: ["deepseek"] });
+    const install = (expected: (call: { kind: string; priceSource: string; pageClass?: string }) => unknown, value = 0.003) => {
+      resetPricingProviderForTests();
+      installTestPricing({ automaticCallValueUsd: () => value, automaticCallExpectedUse: expected as never });
+    };
+
+    it("prices a page read at the stated size, not the planning size or the page image, and holds it to the stated ratio", () => {
+      const seen: Array<{ priceSource: string; pageClass?: string }> = [];
+      install((call) => { seen.push(call); return EXPECTED; });
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, pageClass: "rich" });
+      expect(decision).toMatchObject({ allowed: true, costBasis: "expected", minMargin: 1.2, inputTokens: 1_000, outputTokens: 200, priceSource: "listing" });
+      expect(decision.worstCostUsd).toBeCloseTo((1_000 * 0.15 + 200 * 0.6) / 1e6, 12);
+      expect(seen[0]).toMatchObject({ priceSource: "listing", pageClass: "rich" });
+      // The stated ratio decides: a value just under 1.2 x the expected cost is refused.
+      install(() => EXPECTED, ((1_000 * 0.15 + 200 * 0.6) / 1e6) * 1.19);
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} })).toMatchObject({ allowed: false, costBasis: "expected", reason: "below the minimum margin" });
+    });
+
+    it("tells the provider when the price is the request's cap, and never asks for other kinds", () => {
+      const sources: string[] = [];
+      install((call) => { sources.push(`${call.kind}:${call.priceSource}`); return EXPECTED; });
+      const capped = { ...glm(), capUsdPerMTok: { inputUsdPerMTok: 0.2, outputUsdPerMTok: 0.8 } };
+      const decision = automaticCallMarginDecision("page-transcription", capped, { at: OFF_PEAK, now: NOW, env: {} });
+      expect(decision).toMatchObject({ priceSource: "cap", costBasis: "expected" });
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      expect(automaticCallMarginDecision("chart-read", { model: MODEL, hosts: ["deepseek"] }, { at: OFF_PEAK, now: NOW, env: {} }).costBasis).toBe("planning");
+      expect(sources).toEqual(["page-transcription:cap"]);
+    });
+
+    it("never prices below the call's own known size, and keeps listed per-image fees", () => {
+      install(() => EXPECTED);
+      setEndpointPricesForTests({ [MODEL]: { fetchedAt: NOW, endpoints: [{ endpoint: "deepseek", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.6, imageUsd: 0.0005 }] } });
+      const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, tokens: { outputTokens: 900 } });
+      expect(decision).toMatchObject({ inputTokens: 1_000, outputTokens: 900 });
+      expect(decision.worstCostUsd).toBeCloseTo((1_000 * 0.15 + 900 * 0.6) / 1e6 + 0.0005, 12);
+    });
+
+    it("keeps the planning worst case on no answer, an invalid answer, a ratio below break-even or a throw", () => {
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      for (const answer of [null, { ...EXPECTED, minMargin: 0.9 }, { ...EXPECTED, inputTokens: Number.NaN }, { ...EXPECTED, outputTokens: 0 }, { inputTokens: 1 }]) {
+        install(() => answer);
+        const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} });
+        expect(decision.costBasis).toBe("planning");
+        expect(decision.minMargin).toBe(DEFAULT_AUTOMATIC_MIN_MARGIN);
+        expect(decision.inputTokens).toBe(glm().minInputTokens);
+      }
+      install(() => { throw new Error("boom"); });
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} }).costBasis).toBe("planning");
+    });
+
+    it("reports a loss on an expected-size call but not a read merely above the average", () => {
+      install(() => EXPECTED);
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} });
+      reportAutomaticCallOutcome(decision, { costUsd: decision.worstCostUsd! * 2 }, "t");
+      expect(console.warn).not.toHaveBeenCalled();
+      reportAutomaticCallOutcome(decision, { costUsd: 0.004 }, "t");
+      expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/loss=true/));
+    });
+  });
+
   it("never fetches outside a process that started the refresher", async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
