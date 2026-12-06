@@ -523,7 +523,8 @@ export async function executeVisionRuntime(args: {
     if (args.gate && args.tablePage) {
       const route = poolMemberAutomaticRoute(args.tablePage.member, tableCeiling);
       await prepareAutomaticCallPrices("page-transcription", [route]);
-      tableDecision = assertAutomaticModelCallAllowed(selected.modelUri, "table page reader", { kind: "page-transcription", route });
+      // Valued at the run's option class like any page read of the run: a table page bills that class once, whoever reads it.
+      tableDecision = assertAutomaticModelCallAllowed(selected.modelUri, "table page reader", { kind: "page-transcription", route, pageClass: marginPageClass(args.gate.pageClass) });
     }
     const primaryDecision = tableDecision ?? (args.gate && inheritedDefault && !args.tablePage
       ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
@@ -648,8 +649,7 @@ export async function executeVisionRuntime(args: {
           const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : visionAutomaticRoute(step.uri);
           await prepareAutomaticCallPrices("page-transcription", [route]);
           const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead,
-            // A table page read's fallback is valued as before (option-page-class.ts marginPageClass).
-            pageClass: args.tablePage ? null : marginPageClass(args.gate.pageClass) };
+            pageClass: marginPageClass(args.gate.pageClass) };
           const candidateDecision = at < ceilings.length - 1
             ? automaticCallMarginDecision("page-transcription", route, options)
             : admitAutomaticCall("page-transcription", route, "vision fallback model", options);

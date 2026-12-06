@@ -180,11 +180,12 @@ describe("the table page request", () => {
     }));
   });
 
-  async function read(vision: ReturnType<typeof visionConfigSchema.parse>, extra: Record<string, unknown>) {
+  async function read(vision: ReturnType<typeof visionConfigSchema.parse>, extra: Record<string, unknown>, pageClass: "fast" | "ocr" | "rich" | null = null) {
     const dir = await mkdtemp(join(process.env.TMPDIR || tmpdir(), "table-page-reader-"));
     const imagePath = join(dir, "page.png");
     await writeFile(imagePath, PNG);
-    const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend() };
+    const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend(),
+      ...(pageClass ? { usageLedger: { optionPageClass: () => pageClass } } : {}) };
     return guardedVisionCall({
       host, vision, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "page" }, record: () => null,
       call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, pageRead: true, visionModelFromProfile: true, ...extra }),
@@ -225,6 +226,18 @@ describe("the table page request", () => {
     const result = await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }));
     expect(result).toBeInstanceOf(AutomaticCallRefusedError);
     expect(sent).toHaveLength(0);
+  });
+
+  it("is valued at the run's option class, like the run's own page reads", async () => {
+    const seen: Array<string | undefined> = [];
+    installTestPricing({ automaticCallValueUsd: (call) => { seen.push((call as { pageClass?: string }).pageClass); return 1; } });
+    const table = tablePageRead(defaultVisionConfig, null)!;
+    await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }, "rich"));
+    expect(seen[0]).toBe("rich");
+    seen.length = 0;
+    // A run whose class is not stated for the gate (an Auto run) keeps the earlier value.
+    await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }, "ocr"));
+    expect(seen[0]).toBeUndefined();
   });
 
   it("under an attested residency, reads on OpenAI's regional API at reasoning_effort low with no temperature", async () => {
