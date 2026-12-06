@@ -379,6 +379,11 @@ export interface PageTableDecision {
    * table path either way; this says whether a table is there.
    */
   tablesBesideGrids?: boolean;
+  /**
+   * Known grids only, when there are some: how many ruled grids (connected, with the walker's minimum rules) the page draws.
+   * Whatever the decision, a page with one reads as a ruled table to the table page reader (lib/table-page-reader.ts).
+   */
+  ruledGrids?: number;
 }
 
 /**
@@ -403,10 +408,11 @@ export function pageTableDecision(
     return { decision: "unknown", reason: "grids-unknown", tablesBesideGrids: rest.decision === "table" };
   }
   const knownGrids = evidence?.grids.state === "known" ? evidence.grids.grids : [];
+  const ruled = knownGrids.length > 0 ? { ruledGrids: knownGrids.length } : {};
   const tables: PageTable[] = [...(evidence?.tables ?? args.markdownTables ?? []), ...knownGrids, ...(args.textRows ?? [])];
-  if (isTableHeavy(tables, evidence?.tableCoverage ?? null)) return { decision: "table", reason: "table-heavy" };
+  if (isTableHeavy(tables, evidence?.tableCoverage ?? null)) return { decision: "table", reason: "table-heavy", ...ruled };
   if (encodings?.table === "text-layer" && knownGrids.length === 0) return { decision: "table", reason: "encoding-text-layer" };
-  return { decision: "no-table", reason: "none" };
+  return { decision: "no-table", reason: "none", ...ruled };
 }
 
 /** The page's grids put it on the table path: unknown, or known and table-heavy. Structure alone (no text). */

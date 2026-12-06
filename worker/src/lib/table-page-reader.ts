@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -97,6 +97,42 @@ export function isTablePage(page: {
   const authorized = page.ocrDecision?.signals ?? [];
   if (authorized.includes(TABLE_UNRELIABLE_SIGNAL) || authorized.includes(ENCODING_TABLE_READ_SIGNAL)) return true;
   return page.mixedRasterRegion?.kind === "table";
+}
+
+/**
+ * DOCSLURP_TABLE_PAGE_READER_PAGES: which table pages the table page reader reads.
+ * - `ruled` (the default): table pages whose page facts know a ruled grid (RULED_GRID_SIGNAL: connected vertical and
+ *   horizontal rules). Every other table page is read whole by the run's own read, the same model, prompt and effort.
+ * - `all`: every table page (isTablePage).
+ * Unknown values read as the default, logged once.
+ *
+ * Measured 2026-12-06 on a private table corpus (training split, 635 table layouts: SEC and FinTabNet filings, government
+ * releases, invoices and statements, forms, scientific and multilingual pages, born-digital and scanned), v5.1 tables,
+ * each read once: the run's own read 89.3, GPT-6 Luna 87.4. Luna gains on ruled grids (+2.6 on born-digital pages whose
+ * gold marks a ruled grid, 95% paired interval +0.4 to +5.3; government +1.8) and loses on whitespace and horizontal-rule
+ * financial statements (SEC filings -7.6) and scientific tables, where it splits currency signs into their own columns
+ * and reads multi-level headers into extra rows. Reading only ruled table pages with Luna moves born-digital tables
+ * +0.5 and no source class below its current score beyond noise.
+ */
+export type TablePageReaderPages = "ruled" | "all";
+export const TABLE_PAGE_READER_PAGES_ENV = "DOCSLURP_TABLE_PAGE_READER_PAGES";
+export const DEFAULT_TABLE_PAGE_READER_PAGES: TablePageReaderPages = "ruled";
+
+export function readTablePageReaderPages(env: NodeJS.ProcessEnv = process.env): TablePageReaderPages {
+  const value = env[TABLE_PAGE_READER_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return DEFAULT_TABLE_PAGE_READER_PAGES;
+  if (value === "ruled" || value === "all") return value;
+  if (!warned.has(`reader-pages:${value}`)) {
+    warned.add(`reader-pages:${value}`);
+    console.warn(`[table-page-reader] unknown ${TABLE_PAGE_READER_PAGES_ENV}=${value.slice(0, 32)}; using ${DEFAULT_TABLE_PAGE_READER_PAGES}`);
+  }
+  return DEFAULT_TABLE_PAGE_READER_PAGES;
+}
+
+/** Whether the table page reader reads this page: a table page (isTablePage) the reader's page setting takes. */
+export function isTableReaderPage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isTablePage(page, env)) return false;
+  return readTablePageReaderPages(env) === "all" || (page.signals ?? []).includes(RULED_GRID_SIGNAL);
 }
 
 /**

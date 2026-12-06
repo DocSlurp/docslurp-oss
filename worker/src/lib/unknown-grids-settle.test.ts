@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { acceptSandboxedPdfResult, sandboxedPdfGridSettlement, sandboxedPdfLayoutFacts, type SandboxedPdfJob } from "../extractors/plugins.js";
-import { classifyAdaptivePage, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { classifyAdaptivePage, RULED_GRID_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { docLine, jsonl, runLine, textPage } from "../test/doppler-page-facts-fixture.js";
 import { parseDopplerPageFacts } from "./doppler-page-facts.js";
 import { settleUnknownGrids } from "./page-evidence-doppler.js";
@@ -48,6 +48,13 @@ describe("unknown walker grids settle from page facts", () => {
     expect(unknown.signals).toContain("grids-unknown");
     expect(classifyAdaptivePage(1, prose, { layout: walkerPage([]) }).route).not.toBe("table-heavy");
     expect(classifyAdaptivePage(1, prose, { layout: walkerPage(null) }).route).not.toBe("table-heavy");   // walker source: unchanged
+  });
+
+  it("marks a page whose known grids include a ruled grid, and no other", () => {
+    const grid = { rows: 8, columns: 4, coverage: 0.3 };
+    expect(classifyAdaptivePage(1, prose, { layout: walkerPage([grid]) }).signals).toContain(RULED_GRID_SIGNAL);
+    expect(classifyAdaptivePage(1, prose, { layout: walkerPage([]) }).signals).not.toContain(RULED_GRID_SIGNAL);
+    expect(classifyAdaptivePage(1, prose, { layout: { ...walkerPage(null), gridsUnknown: true as const } }).signals).not.toContain(RULED_GRID_SIGNAL);
   });
 
   it("marks an unknown page whose own tables make it table-heavy, whatever its route", () => {
