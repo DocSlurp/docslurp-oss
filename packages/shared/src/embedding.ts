@@ -1060,9 +1060,14 @@ export function visionModelImageTokenBound(idOrUri: string): VisionImageTokenBou
 
 /**
  * Upper bound on one image's input tokens on `idOrUri`, at its pixel size (unknown: the largest raster).
- * Null when the model has no catalog bound.
+ * Null when the model has no catalog bound. `asSent` ignores `maxPatches` and counts the image at the size we send,
+ * before the provider scales it down: an image size limit (chart export) measures that, while pricing uses the cap.
  */
-export function visionImageTokens(idOrUri: string, image: { widthPx: number | null; heightPx: number | null } | null): number | null {
+export function visionImageTokens(
+  idOrUri: string,
+  image: { widthPx: number | null; heightPx: number | null } | null,
+  options: { asSent?: boolean } = {},
+): number | null {
   const bound = visionModelImageTokenBound(idOrUri);
   if (!bound) return null;
   if (bound.kind === "fixed") return bound.tokens;
@@ -1070,7 +1075,7 @@ export function visionImageTokens(idOrUri: string, image: { widthPx: number | nu
   const width = known ? image!.widthPx! : VISION_MAX_IMAGE_EDGE_PX;
   const height = known ? image!.heightPx! : VISION_MAX_IMAGE_EDGE_PX;
   const patches = Math.ceil(width / bound.patchPx) * Math.ceil(height / bound.patchPx);
-  const tokens = Math.ceil((bound.maxPatches ? Math.min(patches, bound.maxPatches) : patches) * bound.tokensPerPatch);
+  const tokens = Math.ceil((bound.maxPatches && !options.asSent ? Math.min(patches, bound.maxPatches) : patches) * bound.tokensPerPatch);
   return Math.max(tokens, bound.minTokens ?? 0) + (bound.framingTokens ?? 0);
 }
 

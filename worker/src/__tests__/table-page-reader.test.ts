@@ -253,9 +253,11 @@ describe("the table page request", () => {
   });
 
   // The direct lane (a table page) and the escalation lane (lib/table-escalation.ts) both read with tablePageRead's member
-  // through this call, so one admission covers both. A Smartest page's public list value: 150 credits per 1,000 pages.
-  it("is admitted at a Smartest page's value on both Luna routes, the direct and the escalation lane alike", async () => {
-    installTestPricing({ automaticCallValueUsd: () => 0.0015 });
+  // through this call, so one admission covers both. The page here is worth its read only when the read is planned
+  // within OpenAI's documented 1,536-patch image maximum (plus the prompt): an uncapped Letter page plans far above it.
+  it("is admitted on both Luna routes when planned at OpenAI's patch maximum, the direct and the escalation lane alike", async () => {
+    const cappedInput = Math.ceil(1_536 * 2.46) + 600;
+    installTestPricing({ automaticCallValueUsd: ({ inputTokens }) => (inputTokens <= cappedInput ? 1 : 1e-9) });
     const pooled = tablePageRead(defaultVisionConfig, null)!;
     expect(await inAllowingRun(() => read(pooled.vision, { tablePage: { member: pooled.member }, reasoning: TABLE_PAGE_READ_REASONING })))
       .toMatchObject({ result: { fallbackUsed: false } });
