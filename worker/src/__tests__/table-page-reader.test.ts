@@ -219,6 +219,21 @@ describe("the table page request", () => {
     expect(new Set(sent.map((call) => call.body.model))).toEqual(new Set(["openai/gpt-6-luna"]));
   });
 
+  // The direct lane (a table page) and the escalation lane (lib/table-escalation.ts) both read with tablePageRead's member
+  // through this call, so one admission covers both. A Smartest page's public list value: 150 credits per 1,000 pages.
+  it("is admitted at a Smartest page's value on both Luna routes, the direct and the escalation lane alike", async () => {
+    installTestPricing({ automaticCallValueUsd: () => 0.0015 });
+    const pooled = tablePageRead(defaultVisionConfig, null)!;
+    expect(await inAllowingRun(() => read(pooled.vision, { tablePage: { member: pooled.member }, reasoning: TABLE_PAGE_READ_REASONING })))
+      .toMatchObject({ result: { fallbackUsed: false } });
+    await attest();
+    const direct = tablePageRead(defaultVisionConfig, null)!;
+    expect(direct.vision.modelUri).toBe(DIRECT);
+    expect(await inAllowingRun(() => read(direct.vision, { tablePage: { member: direct.member }, reasoning: TABLE_PAGE_READ_REASONING })))
+      .toMatchObject({ result: { fallbackUsed: false, poolMemberId: "vision.llm.gpt-6-luna+openai.us" } });
+    expect(sent.map((call) => call.body.model)).toEqual(["openai/gpt-6-luna", "gpt-6-luna"]);
+  });
+
   it("is refused before sending when the margin gate refuses it", async () => {
     installTestPricing({ automaticCallValueUsd: () => 1e-9 });
     const table = tablePageRead(defaultVisionConfig, null)!;
