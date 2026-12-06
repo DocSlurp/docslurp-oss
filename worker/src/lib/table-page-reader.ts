@@ -1,6 +1,6 @@
 /**
- * Table page reads: a page that page routing marks as table-bearing, and that is read whole by the hosted vision route
- * anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
+ * Table page reads: a page that page routing marks as table-bearing with a ruled grid (DOCSLURP_TABLE_PAGE_READER_PAGES), and
+ * that is read whole by the hosted vision route anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
  * OpenAI rejects above effort `none`). Every other page keeps the run's own read: the same model, prompt and effort.
  *
  * Measured against Luna's ordinary read (effort `none`, `page-markdown-latex`) on the production request shape: combined
@@ -106,13 +106,12 @@ export function isTablePage(page: {
  * - `all`: every table page (isTablePage).
  * Unknown values read as the default, logged once.
  *
- * Measured 2026-12-06 on a private table corpus (training split, 635 table layouts: SEC and FinTabNet filings, government
- * releases, invoices and statements, forms, scientific and multilingual pages, born-digital and scanned), v5.1 tables,
- * each read once: the run's own read 89.3, GPT-6 Luna 87.4. Luna gains on ruled grids (+2.6 on born-digital pages whose
- * gold marks a ruled grid, 95% paired interval +0.4 to +5.3; government +1.8) and loses on whitespace and horizontal-rule
- * financial statements (SEC filings -7.6) and scientific tables, where it splits currency signs into their own columns
- * and reads multi-level headers into extra rows. Reading only ruled table pages with Luna moves born-digital tables
- * +0.5 and no source class below its current score beyond noise.
+ * Measured 2026-12-06 against the run's own read on a private table corpus (filings, government releases, invoices and
+ * statements, forms, scientific and multilingual pages, born-digital and scanned; tuned on its training split, checked on
+ * its validation split with two repeats): GPT-6 Luna reads ruled grids better (cell association and structure) and reads
+ * whitespace and horizontal-rule financial statements and scientific tables worse (currency signs split into their own
+ * columns, multi-level headers read into extra rows). Reading only ruled table pages with Luna lifts those pages and
+ * leaves every other class of table page as it was.
  */
 export type TablePageReaderPages = "ruled" | "all";
 export const TABLE_PAGE_READER_PAGES_ENV = "DOCSLURP_TABLE_PAGE_READER_PAGES";
