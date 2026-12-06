@@ -14,7 +14,7 @@
 -- reads than it charged pages. The read records `paidBy` (the completion charge's id), `upgradeFrom` 'fast' and
 -- `paidByCents` (the per-page price it was credited). No `upgradeOf`: usage readers take that to mean the named charge was
 -- replaced, and a completion charge covers the document's other pages too. A later Rich read of a page whose OCR read was
--- settled that way is credited the OCR charge plus `paidByCents`, so the page still pays its dearest class once. The
+-- settled that way is credited the OCR charge plus the completion charge's price per page, so the page still pays its dearest class once. The
 -- trigger drops `paidBy`/`paidByCents` a writer supplies itself: only this function sets them.
 --
 -- The run-wide charge (`fast:<run>`, runs not on the per-document rule) is written when the run completes, after every
@@ -153,11 +153,19 @@ BEGIN
     SELECT e.cost_cents, e.metadata INTO v_other, v_other_meta FROM public.usage_events e
     WHERE e.id = 'ocr:' || v_page AND e.run_id = NEW.run_id;
     IF FOUND THEN
-      -- An OCR read the completion charge paid (paidByCents, set only above) cost the page that much more.
+      -- An OCR read the completion charge paid (paidBy, set only above, on a unit charge) also cost the page that charge's
+      -- price per page, read again from the charge itself (same run, organization and document).
       IF NEW.metadata ->> 'optionClass' IS NOT NULL AND v_other_meta ->> 'optionClass' IS NOT NULL
-         AND v_other_meta ->> 'paidBy' = 'fast:' || NEW.run_id || ':' || (v_other_meta ->> 'documentId') AND (v_other_meta ->> 'paidByCents') ~ '^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN
-        v_other := coalesce(v_other, 0) + (v_other_meta ->> 'paidByCents')::numeric;
-        NEW.metadata := NEW.metadata || jsonb_build_object('paidBy', v_other_meta ->> 'paidBy');
+         AND v_other_meta ->> 'unitCharge' = 'true'
+         AND v_other_meta ->> 'paidBy' = 'fast:' || NEW.run_id || ':' || (v_other_meta ->> 'documentId') THEN
+        SELECT e.cost_cents / (e.metadata ->> 'pages')::numeric INTO v_paid_cents FROM public.usage_events e
+        WHERE e.id = v_other_meta ->> 'paidBy' AND e.run_id = NEW.run_id AND e.org_id = NEW.org_id AND e.metric = 'ingest-page-fast'
+          AND e.metadata ->> 'perDocument' = 'true' AND e.metadata ->> 'documentId' = v_other_meta ->> 'documentId'
+          AND (e.metadata ->> 'pages') ~ '^[1-9][0-9]{0,8}$' AND e.cost_cents >= 0;
+        IF FOUND THEN
+          v_other := coalesce(v_other, 0) + v_paid_cents;
+          NEW.metadata := NEW.metadata || jsonb_build_object('paidBy', v_other_meta ->> 'paidBy');
+        END IF;
       END IF;
       NEW.cost_cents := greatest(0, NEW.cost_cents - coalesce(v_other, 0));
       NEW.metadata := NEW.metadata || jsonb_build_object('upgradeOf', 'ocr:' || v_page, 'upgradeFrom', 'ocr');

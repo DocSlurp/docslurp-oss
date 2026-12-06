@@ -604,4 +604,17 @@ describe("a page read after its document's completion charge paid it (migration 
     expect((await db.query(`select id from vision_org_attempts where id = $1`, [ticket])).rows).toEqual([]);
     expect((await billed(runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
   });
+
+  it("a non-unit OCR row naming a completion charge earns a later model read no credit", async () => {
+    const { runId, documentId } = await seedRun("rich", 1);
+    await db.query(
+      `insert into usage_events (id, user_id, run_id, org_id, project_id, provider, model, metric, amount, unit, cost_cents, metadata)
+       values ($1, 'u1', $2, 'o1', 'w', 'docslurp', 'price-card', 'ingest-page-ocr', 1, 'page', 0, $3)`,
+      [`ocr:${runId}:${documentId}:1`, runId, JSON.stringify({ documentId, pageNumber: 1, optionClass: "rich",
+        paidBy: `fast:${runId}:${documentId}`, paidByCents: 1e9 })]);
+    await twice(runId, documentId, visionAt(1));
+    const read = (await rows(runId)).find((row) => row.id.startsWith("rich:"))!;
+    expect(read.cost).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
+    expect(read.metadata).not.toHaveProperty("paidBy");
+  });
 });
