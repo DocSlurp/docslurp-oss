@@ -424,7 +424,8 @@ describe("a page read after its document's completion charge paid it (migration 
       expect((await billed(runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS[pageClass], 9);
       const read = (await rows(runId)).find((row) => row.id.startsWith("rich:"))!;
       expect(read.cost).toBe(0);
-      expect(read.metadata).toMatchObject({ upgradeOf: `fast:${runId}:${documentId}`, upgradeFrom: "fast", paidBy: `fast:${runId}:${documentId}` });
+      expect(read.metadata).toMatchObject({ upgradeFrom: "fast", paidBy: `fast:${runId}:${documentId}` });
+      expect(read.metadata).not.toHaveProperty("upgradeOf");
       expect(Number(read.metadata.paidByCents)).toBeCloseTo(TEST_PAGE_CREDITS[pageClass], 9);
     });
 
@@ -551,6 +552,56 @@ describe("a page read after its document's completion charge paid it (migration 
     });
     const { rows: left } = await db.query(`select id from vision_org_attempts where id = $1`, [ticket]);
     expect(left).toEqual([]);
+    expect((await billed(runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
+  });
+
+  it("a dearer read than the completion charge's price per page owes the difference (reprocess share, speed boost)", async () => {
+    // A completion charge at half the class per page (a reprocess run's completion share): the later read owes the rest.
+    const { runId, documentId } = await seedRun("rich", 2);
+    await db.query(
+      `insert into usage_events (id, user_id, run_id, org_id, project_id, provider, model, metric, amount, unit, cost_cents, metadata)
+       values ($1, 'u1', $2, 'o1', 'w', 'docslurp', 'price-card', 'ingest-page-fast', 2, 'page', $3, $4)`,
+      [`fast:${runId}:${documentId}`, runId, TEST_PAGE_CREDITS.rich, JSON.stringify({ billable: true, unitCharge: true, documentId, pages: 2,
+        perDocument: true, pageRules: 3, optionClass: "rich", multiplier: 0.5 })]);
+    await twice(runId, documentId, visionAt(1));
+    expect((await billed(runId)).credits).toBeCloseTo(1.5 * TEST_PAGE_CREDITS.rich, 9);
+    expect((await rows(runId)).find((row) => row.id.startsWith("rich:"))!.cost).toBeCloseTo(TEST_PAGE_CREDITS.rich / 2, 9);
+
+    // Speed boost multiplies both the completion charge and the read: the read still owes 0.
+    const boosted = await seedRun("rich", 2, { pipeline: { speedBoost: true } });
+    await completeDocument(boosted.runId, boosted.documentId);
+    await twice(boosted.runId, boosted.documentId, visionAt(2));
+    const { credits } = await billed(boosted.runId);
+    const fastCost = (await rows(boosted.runId)).find((row) => row.id.startsWith("fast:"))!.cost;
+    expect(credits).toBeCloseTo(fastCost, 9);
+    expect((await rows(boosted.runId)).find((row) => row.id.startsWith("rich:"))!.cost).toBe(0);
+  });
+
+  it("one completion charge pays at most as many later reads as it charged pages", async () => {
+    // billing_pages below page_count: the completion charge counted 2 pages, the text splits into 4.
+    const { runId, documentId } = await seedRun("rich", 4);
+    await db.query(`update documents set billing_pages = 2 where id = $1`, [documentId]);
+    await completeDocument(runId, documentId);
+    await twice(runId, documentId, (state, doc) => { for (const page of [1, 2, 3, 4]) visionAt(page)(state, doc); });
+    expect((await rows(runId)).filter((row) => row.metadata.paidBy).length).toBe(2);
+    expect((await billed(runId)).credits).toBeCloseTo(4 * TEST_PAGE_CREDITS.rich, 9);
+  });
+
+  it("an OCR read of a page a completion-paid model read already charged inserts nothing and releases its request", async () => {
+    const { runId, documentId } = await seedRun("rich", 1);
+    const ticket = `ticket-covered-${runId}`;
+    await db.query(`insert into vision_org_attempts (id, org_id, weight_cents) values ($1, 'o1', 1)`, [ticket]);
+    await completeDocument(runId, documentId);
+    await twice(runId, documentId, visionAt(1));
+    await withStore(async (store) => {
+      const state = await loadRunState(store, runId);
+      ocrAt(1)(state, documentId);
+      const batch = state.usageLedger.checkpoint();
+      const events = batch.events.map((event) => (event.metric === "ingest-page-ocr" ? { ...event, visionAttemptTicket: ticket } : event));
+      await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: events });
+    });
+    expect((await rows(runId)).map((row) => row.id.split(":")[0])).toEqual(["fast", "rich"]);
+    expect((await db.query(`select id from vision_org_attempts where id = $1`, [ticket])).rows).toEqual([]);
     expect((await billed(runId)).credits).toBeCloseTo(TEST_PAGE_CREDITS.rich, 9);
   });
 });

@@ -8,25 +8,42 @@
 --
 -- When: the read and the completion charge both carry metadata.optionClass (a pinned run; per-read runs are unchanged), the
 -- completion charge is that document's own per-document charge in the same run and organization, no read of the page was
--- charged before it (an earlier read is covered by the existing branches), and the page is one the completion charge
--- counted (1..least(page_count, billing_pages)). The read records `upgradeOf`/`paidBy` (the completion charge's id),
--- `upgradeFrom` 'fast' and `paidByCents` (the per-page price it was credited). A later Rich read of a page whose OCR read
--- was settled that way is credited the OCR charge plus `paidByCents`, so the page still pays its dearest class once.
--- The trigger drops `paidBy`/`paidByCents` a writer supplies itself: only this function sets them.
+-- charged before it (an earlier read is covered by the existing branches), the page is inside the document's pages, and the
+-- completion charge has a page left: it pays at most metadata.pages later reads (completion_paid_page_reads counts them),
+-- so a count that left some pages out (a full-index run's stamped pages, billing_pages below page_count) never pays more
+-- reads than it charged pages. The read records `paidBy` (the completion charge's id), `upgradeFrom` 'fast' and
+-- `paidByCents` (the per-page price it was credited). No `upgradeOf`: usage readers take that to mean the named charge was
+-- replaced, and a completion charge covers the document's other pages too. A later Rich read of a page whose OCR read was
+-- settled that way is credited the OCR charge plus `paidByCents`, so the page still pays its dearest class once. The
+-- trigger drops `paidBy`/`paidByCents` a writer supplies itself: only this function sets them.
 --
 -- The run-wide charge (`fast:<run>`, runs not on the per-document rule) is written when the run completes, after every
 -- stage, so no read of the run follows it; it is not considered.
 --
--- Compatible with the running release: it writes the same ids, metrics and metadata, and a read it settles to 0 is one that
+-- Compatible with the running release: it writes the same ids and metrics, adds a table only this trigger uses, and a read it settles to 0 is one that
 -- release counts as uncharged in the org's vision budget (stricter), until the worker that releases it rolls out.
 -- Everything else in the function is 20261205T1900's definition, unchanged. CREATE OR REPLACE: idempotent.
 SET LOCAL lock_timeout = '10s';
 --> statement-breakpoint
--- The id of the per-document completion charge that already paid the page a first read (`ocr:`/`rich:<run>:<document>:<page>`,
--- no earlier read of the page) is charging, or null. Both rows carry metadata.optionClass; the completion charge is the
--- document's own in the same run and organization, counted pages (metadata.pages > 0), and the page is one it counted.
--- Lookups by primary key. Called by settle_page_read_charge with the run row locked.
-CREATE OR REPLACE FUNCTION page_read_completion_charge(p_read public.usage_events) RETURNS text
+-- How many of a per-document completion charge's pages later reads have claimed (page_read_completion_charge): never more
+-- than the charge counted (metadata.pages), so its pages can pay at most that many reads. Written only by the settlement
+-- trigger, inside the read's insert, under the run row lock; a retried read whose id already exists claims nothing.
+CREATE TABLE IF NOT EXISTS completion_paid_page_reads (
+  -- The completion charge's id: fast:<run>:<document>.
+  charge_id text PRIMARY KEY,
+  run_id text NOT NULL REFERENCES project_runs(id) ON DELETE CASCADE,
+  pages_claimed integer NOT NULL DEFAULT 0 CHECK (pages_claimed >= 0)
+);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS completion_paid_page_reads_run_idx ON completion_paid_page_reads (run_id);
+--> statement-breakpoint
+-- The per-document completion charge that already paid the page a first read (`ocr:`/`rich:<run>:<document>:<page>`, no
+-- earlier read of the page) is charging: its id and price per page (cost_cents / metadata.pages), or nulls. Both rows carry
+-- metadata.optionClass; the completion charge is the document's own in the same run and organization and counted pages;
+-- the page is inside the document's pages; and the charge has a page left to claim (completion_paid_page_reads), which this
+-- claims. A read whose id already exists (a retry, about to conflict) claims nothing. Lookups by primary key. Called by
+-- settle_page_read_charge with the run row locked.
+CREATE OR REPLACE FUNCTION page_read_completion_charge(p_read public.usage_events, OUT charge_id text, OUT page_cents numeric)
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   v_doc text;
@@ -34,39 +51,56 @@ DECLARE
   v_page int;
   v_prefix text;
   v_fast public.usage_events;
+  v_pages bigint;
   v_bound bigint;
 BEGIN
   IF p_read.metadata ->> 'optionClass' IS NULL OR p_read.org_id IS NULL THEN
-    RETURN NULL;
+    RETURN;
   END IF;
   v_doc := p_read.metadata ->> 'documentId';
   v_page_text := p_read.metadata ->> 'pageNumber';
   IF v_doc IS NULL OR v_page_text IS NULL OR v_page_text !~ '^[0-9]{1,9}$' THEN
-    RETURN NULL;
+    RETURN;
   END IF;
   v_page := v_page_text::int;
   v_prefix := CASE p_read.metric WHEN 'ingest-page-ocr' THEN 'ocr:' WHEN 'ingest-page-rich' THEN 'rich:' END;
   -- The charge's id names the same run, document and page its metadata does.
   IF v_prefix IS NULL OR p_read.id <> v_prefix || p_read.run_id || ':' || v_doc || ':' || v_page THEN
-    RETURN NULL;
+    RETURN;
+  END IF;
+  -- A retried read: the insert will conflict and change nothing, so it claims nothing either.
+  IF EXISTS (SELECT 1 FROM public.usage_events e WHERE e.id = p_read.id) THEN
+    RETURN;
   END IF;
   SELECT e.* INTO v_fast FROM public.usage_events e
   WHERE e.id = 'fast:' || p_read.run_id || ':' || v_doc
     AND e.run_id = p_read.run_id AND e.org_id = p_read.org_id AND e.metric = 'ingest-page-fast';
   IF NOT FOUND OR v_fast.metadata ->> 'perDocument' IS DISTINCT FROM 'true' OR v_fast.metadata ->> 'optionClass' IS NULL
      OR v_fast.metadata ->> 'documentId' IS DISTINCT FROM v_doc
-     OR coalesce(v_fast.metadata ->> 'pages', '') !~ '^[0-9]{1,9}$' OR (v_fast.metadata ->> 'pages')::bigint <= 0
-     OR v_fast.cost_cents IS NULL OR v_fast.cost_cents < 0 THEN
-    RETURN NULL;
+     OR coalesce(v_fast.metadata ->> 'pages', '') !~ '^[0-9]{1,9}$' OR v_fast.cost_cents IS NULL OR v_fast.cost_cents < 0 THEN
+    RETURN;
   END IF;
-  -- A page the completion charge counted: inside the document's pages (its page_count, and its measured billing pages when
-  -- fewer). A page a read had charged before completion has its own read row and never reaches this function.
-  SELECT least(coalesce(d.page_count, 0), coalesce(d.billing_pages, d.page_count, 0)) INTO v_bound FROM public.documents d
+  v_pages := (v_fast.metadata ->> 'pages')::bigint;
+  IF v_pages <= 0 THEN
+    RETURN;
+  END IF;
+  -- Inside the document's pages (page_count, else its measured billing pages). A page a read charged before completion has
+  -- its own read row and never reaches this function.
+  SELECT coalesce(d.page_count, d.billing_pages, 0) INTO v_bound FROM public.documents d
   WHERE d.id = v_doc AND d.run_id = p_read.run_id AND d.org_id = p_read.org_id;
   IF NOT FOUND OR v_page < 1 OR v_page > v_bound THEN
-    RETURN NULL;
+    RETURN;
   END IF;
-  RETURN v_fast.id;
+  -- Claim one of the charge's pages; none left: the read is charged as before.
+  INSERT INTO public.completion_paid_page_reads AS c (charge_id, run_id, pages_claimed)
+  VALUES (v_fast.id, p_read.run_id, 1)
+  ON CONFLICT ON CONSTRAINT completion_paid_page_reads_pkey DO UPDATE SET pages_claimed = c.pages_claimed + 1
+    WHERE c.pages_claimed < v_pages AND c.run_id = p_read.run_id;
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+  charge_id := v_fast.id;
+  page_cents := v_fast.cost_cents / v_pages;
 END;
 $$;
 --> statement-breakpoint
@@ -106,11 +140,10 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public.usage_events e WHERE e.id = 'rich:' || v_page AND e.run_id = NEW.run_id) THEN
       RETURN NULL;
     END IF;
-    v_paid_id := public.page_read_completion_charge(NEW);
+    SELECT p.charge_id, p.page_cents INTO v_paid_id, v_paid_cents FROM public.page_read_completion_charge(NEW) p;
     IF v_paid_id IS NOT NULL THEN
-      SELECT e.cost_cents / (e.metadata ->> 'pages')::numeric INTO v_paid_cents FROM public.usage_events e WHERE e.id = v_paid_id;
       NEW.cost_cents := greatest(0, NEW.cost_cents - v_paid_cents);
-      NEW.metadata := NEW.metadata || jsonb_build_object('upgradeOf', v_paid_id, 'upgradeFrom', 'fast', 'paidBy', v_paid_id, 'paidByCents', v_paid_cents);
+      NEW.metadata := NEW.metadata || jsonb_build_object('upgradeFrom', 'fast', 'paidBy', v_paid_id, 'paidByCents', v_paid_cents);
     END IF;
     RETURN NEW;
   END IF;
@@ -122,7 +155,7 @@ BEGIN
     IF FOUND THEN
       -- An OCR read the completion charge paid (paidByCents, set only above) cost the page that much more.
       IF NEW.metadata ->> 'optionClass' IS NOT NULL AND v_other_meta ->> 'optionClass' IS NOT NULL
-         AND v_other_meta ->> 'paidBy' LIKE 'fast:%' AND (v_other_meta ->> 'paidByCents') ~ '^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN
+         AND v_other_meta ->> 'paidBy' = 'fast:' || NEW.run_id || ':' || (v_other_meta ->> 'documentId') AND (v_other_meta ->> 'paidByCents') ~ '^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$' THEN
         v_other := coalesce(v_other, 0) + (v_other_meta ->> 'paidByCents')::numeric;
         NEW.metadata := NEW.metadata || jsonb_build_object('paidBy', v_other_meta ->> 'paidBy');
       END IF;
@@ -130,11 +163,10 @@ BEGIN
       NEW.metadata := NEW.metadata || jsonb_build_object('upgradeOf', 'ocr:' || v_page, 'upgradeFrom', 'ocr');
       RETURN NEW;
     END IF;
-    v_paid_id := public.page_read_completion_charge(NEW);
+    SELECT p.charge_id, p.page_cents INTO v_paid_id, v_paid_cents FROM public.page_read_completion_charge(NEW) p;
     IF v_paid_id IS NOT NULL THEN
-      SELECT e.cost_cents / (e.metadata ->> 'pages')::numeric INTO v_paid_cents FROM public.usage_events e WHERE e.id = v_paid_id;
       NEW.cost_cents := greatest(0, NEW.cost_cents - v_paid_cents);
-      NEW.metadata := NEW.metadata || jsonb_build_object('upgradeOf', v_paid_id, 'upgradeFrom', 'fast', 'paidBy', v_paid_id, 'paidByCents', v_paid_cents);
+      NEW.metadata := NEW.metadata || jsonb_build_object('upgradeFrom', 'fast', 'paidBy', v_paid_id, 'paidByCents', v_paid_cents);
     END IF;
     RETURN NEW;
   END IF;

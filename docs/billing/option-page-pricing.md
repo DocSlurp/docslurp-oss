@@ -30,10 +30,12 @@ The worker pins each new run to its option class on its first start (`run:page-b
   reindex runs pay the provider's completion share of those pages, as before.
 - A page read after its document's completion charge paid it (index-before-enrich: the document becomes searchable,
   then an enrichment stage reads the page) owes only the difference between its price and that charge's price per page,
-  which is 0 under the option class (migration 20261206T0200). The read records `upgradeOf` and `paidBy` (the
-  completion charge's id), `upgradeFrom: "fast"` and `paidByCents`. Only a page's first read settles this way, and only
-  for a page the completion charge counted (inside the document's pages); a later model read of a page whose OCR read
-  was settled so is credited both. The run-wide completion charge is written after every stage, so no read follows it.
+  which is 0 under the option class (migration 20261206T0200). The read records `paidBy` (the completion charge's id),
+  `upgradeFrom: "fast"` and `paidByCents`; it has no `upgradeOf`, since the completion charge also covers the document's
+  other pages. Only a page's first read settles this way, only for a page inside the document's pages, and one completion
+  charge pays at most as many later reads as it charged pages (`completion_paid_page_reads`). A later model read of a
+  page whose OCR read was settled so is credited both. The run-wide completion charge is written after every stage, so
+  no read follows it.
 - Every charge carries `metadata.optionClass`. `readBy` still names what read the page.
 
 Failed and withheld pages follow the earlier rules. A read that did not complete (timed out, failed, rejected or

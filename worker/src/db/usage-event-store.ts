@@ -144,7 +144,8 @@ function chargedVisionTickets(usageEvents: UsageEvent[]): { eventIds: string[]; 
  * page: `upgradeFrom` 'ocr') never matches, so it stays in the org's uncharged budget.
  */
 const PAID_AT_COMPLETION_SQL = (client: Sql<Record<string, unknown>>) =>
-  client`(metadata ->> 'upgradeFrom' = 'fast' and metadata ->> 'paidBy' like 'fast:%' and metric in ('ingest-page-ocr', 'ingest-page-rich'))`;
+  client`(metadata ->> 'unitCharge' = 'true' and metadata ->> 'upgradeFrom' = 'fast' and metadata ->> 'paidBy' like 'fast:%'
+    and metric in ('ingest-page-ocr', 'ingest-page-rich'))`;
 
 const USAGE_EVENT_COLUMNS = [
   "id", "user_id", "run_id", "provider", "model", "metric", "amount", "unit",
