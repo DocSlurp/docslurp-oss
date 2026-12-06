@@ -1,6 +1,6 @@
 /**
- * Table page reads: a page that page routing marks as table-bearing, and that is read whole by the hosted vision route
- * anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
+ * Table page reads: a page that page routing marks as table-bearing with a ruled grid (DOCSLURP_TABLE_PAGE_READER_PAGES), and
+ * that is read whole by the hosted vision route anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
  * OpenAI rejects above effort `none`). Every other page keeps the run's own read: the same model, prompt and effort.
  *
  * Measured against Luna's ordinary read (effort `none`, `page-markdown-latex`) on the production request shape: combined
@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -97,6 +97,41 @@ export function isTablePage(page: {
   const authorized = page.ocrDecision?.signals ?? [];
   if (authorized.includes(TABLE_UNRELIABLE_SIGNAL) || authorized.includes(ENCODING_TABLE_READ_SIGNAL)) return true;
   return page.mixedRasterRegion?.kind === "table";
+}
+
+/**
+ * DOCSLURP_TABLE_PAGE_READER_PAGES: which table pages the table page reader reads.
+ * - `ruled` (the default): table pages whose page facts know a ruled grid (RULED_GRID_SIGNAL: connected vertical and
+ *   horizontal rules). Every other table page is read whole by the run's own read, the same model, prompt and effort.
+ * - `all`: every table page (isTablePage).
+ * Unknown values read as the default, logged once.
+ *
+ * Measured 2026-12-06 against the run's own read on a private table corpus (filings, government releases, invoices and
+ * statements, forms, scientific and multilingual pages, born-digital and scanned; tuned on its training split, checked on
+ * its validation split with two repeats): GPT-6 Luna reads ruled grids better (cell association and structure) and reads
+ * whitespace and horizontal-rule financial statements and scientific tables worse (currency signs split into their own
+ * columns, multi-level headers read into extra rows). Reading only ruled table pages with Luna lifts those pages and
+ * leaves every other class of table page as it was.
+ */
+export type TablePageReaderPages = "ruled" | "all";
+export const TABLE_PAGE_READER_PAGES_ENV = "DOCSLURP_TABLE_PAGE_READER_PAGES";
+export const DEFAULT_TABLE_PAGE_READER_PAGES: TablePageReaderPages = "ruled";
+
+export function readTablePageReaderPages(env: NodeJS.ProcessEnv = process.env): TablePageReaderPages {
+  const value = env[TABLE_PAGE_READER_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return DEFAULT_TABLE_PAGE_READER_PAGES;
+  if (value === "ruled" || value === "all") return value;
+  if (!warned.has(`reader-pages:${value}`)) {
+    warned.add(`reader-pages:${value}`);
+    console.warn(`[table-page-reader] unknown ${TABLE_PAGE_READER_PAGES_ENV}=${value.slice(0, 32)}; using ${DEFAULT_TABLE_PAGE_READER_PAGES}`);
+  }
+  return DEFAULT_TABLE_PAGE_READER_PAGES;
+}
+
+/** Whether the table page reader reads this page: a table page (isTablePage) the reader's page setting takes. */
+export function isTableReaderPage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isTablePage(page, env)) return false;
+  return readTablePageReaderPages(env) === "all" || (page.signals ?? []).includes(RULED_GRID_SIGNAL);
 }
 
 /**
