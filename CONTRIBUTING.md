@@ -103,7 +103,7 @@ Database schema changes go only through `server/db/migrations`: run `pnpm db:new
 
 ### Real Postgres and Redis tests
 
-Most tests use an in-memory PGlite database. Tests that need real Postgres (lock contention, concurrent transactions, roles) or Redis read `TEST_DATABASE_URL` and/or `TEST_REDIS_URL` and skip without them. `scripts/run-database-tests.mjs` finds them by those two names, gives each file its own fresh copy of a migrated template database, and fails on any skipped test. CI runs it in the `database integration` job. To run it locally against disposable services:
+Most tests use an in-memory PGlite database built from `server/db/migrations` (`worker/src/test/migrated-db.ts`). The first test in a run applies every migration and dumps the result to a cache under the OS temp directory (`DOCSLURP_TEST_PGLITE_CACHE_DIR` overrides it), keyed by the sha256 of every migration file; later tests load that dump instead of migrating again. The cache only saves time: an unusable cache directory, a dump that fails its checksum or ledger check, or a build lock held by another process for over a minute falls back to migrating from zero with a warning. `DOCSLURP_TEST_PGLITE_SNAPSHOT=off` migrates from zero every time. Tests that need real Postgres (lock contention, concurrent transactions, roles) or Redis read `TEST_DATABASE_URL` and/or `TEST_REDIS_URL` and skip without them. `scripts/run-database-tests.mjs` finds them by those two names, gives each file its own fresh copy of a migrated template database, and fails on any skipped test. CI runs it in the `database integration` job. To run it locally against disposable services:
 
 ```bash
 docker compose up -d postgres redis   # or any local Postgres/Redis whose databases you can throw away
