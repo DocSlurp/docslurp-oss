@@ -47,19 +47,31 @@ function findTag(tags: string[], name: string): number {
   return tags.findIndex((tag) => tag === name || tag.replace(/^\d+(?:T\d+)?_/, "") === name);
 }
 
+/** A migration file read once: the same bytes key the snapshot and run against the database. */
+export type MigrationFile = { tag: string; bytes: Buffer };
+
+/** Read each migration in `tags` once, in order. */
+export function readMigrations(tags: string[] = readMigrationTags()): MigrationFile[] {
+  return tags.map((tag) => ({ tag, bytes: readFileSync(testMigrationPath(`${tag}.sql`)) }));
+}
+
 /**
  * One transaction per migration, as production applies them
  * (server/db/migration-runner.mjs): a lock a migration takes is released when
  * that migration commits, and a SET LOCAL or an ON COMMIT DROP temp table ends
  * with it.
  */
-export async function applyMigration(db: PGlite, tag: string): Promise<void> {
-  const sql = readFileSync(testMigrationPath(`${tag}.sql`), "utf8");
+async function applyMigrationSql(db: PGlite, sql: string): Promise<void> {
   await db.transaction(async (tx) => {
     for (const statement of sql.split("--> statement-breakpoint")) {
       if (statement.trim()) await tx.exec(statement);
     }
   });
+}
+
+/** Apply one migration file by tag (see `applyMigrationSql`). */
+export async function applyMigration(db: PGlite, tag: string): Promise<void> {
+  await applyMigrationSql(db, readFileSync(testMigrationPath(`${tag}.sql`), "utf8"));
 }
 
 const LEDGER = `create schema if not exists docslurp_migrations;
@@ -74,11 +86,11 @@ async function recordApplied(db: PGlite, tags: string[]): Promise<void> {
   }
 }
 
-/** Apply `tags` to a fresh in-memory database and record them in the ledger. */
-async function migrateFromZero(tags: string[]): Promise<PGlite> {
+/** Apply `migrations` to a fresh in-memory database and record them in the ledger. */
+async function migrateFromZero(migrations: MigrationFile[]): Promise<PGlite> {
   const db = new PGlite({ extensions: { pgcrypto } });
-  for (const tag of tags) await applyMigration(db, tag);
-  await recordApplied(db, tags);
+  for (const migration of migrations) await applyMigrationSql(db, migration.bytes.toString("utf8"));
+  await recordApplied(db, migrations.map((migration) => migration.tag));
   return db;
 }
 
@@ -89,11 +101,15 @@ async function migrateFromZero(tags: string[]): Promise<PGlite> {
  * there is no committed snapshot to drift from it.
  *
  * Without `stopBefore`, the database loads from a data-dir dump of that same
- * build (see `migratedSnapshot`): the first caller in a test run applies every
- * migration and dumps the result, keyed by the sha256 of every migration file and
- * of this harness, and later callers load the dump (well under a second, against
- * seconds to migrate). The dump lives outside Git and is rebuilt whenever a
- * migration changes, so it cannot drift either.
+ * build (see `ensureMigratedSnapshot`): the first caller in a test run applies
+ * every migration and dumps the result, keyed by the sha256 of every migration
+ * file, of this harness and of the PGlite version, and later callers load the
+ * dump (well under a second, against seconds to migrate). The dump lives
+ * outside Git and is rebuilt whenever a migration changes, so it cannot drift
+ * either. The cache only ever saves time: a cache that cannot be read or
+ * written, a dump that fails its checksum or does not hold every expected
+ * migration, or a build lock held too long all fall back to migrating from zero
+ * with a warning. Errors from the migrations themselves still fail the test.
  * DOCSLURP_TEST_PGLITE_SNAPSHOT=off migrates from zero every time.
  *
  * `stopBefore` (a migration tag or its unprefixed name, e.g.
@@ -105,43 +121,39 @@ export async function createMigratedDatabase(options: { stopBefore?: string } = 
   const tags = readMigrationTags();
   const problems = migrationNameProblems(tags);
   if (problems.length > 0) throw new Error(`server/db/migrations has invalid file names:\n${problems.join("\n")}`);
-  if (options.stopBefore === undefined && snapshotsEnabled()) {
-    const snapshot = await migratedSnapshot(tags);
-    if (snapshot) {
-      const db = new PGlite({ extensions: { pgcrypto }, loadDataDir: snapshot.blob });
-      try {
-        await db.waitReady;
-        return db;
-      } catch (error) {
-        // A dump that does not load (truncated by a full disk, say) is dropped, so the next run rebuilds it.
-        console.warn(`[migrated-db] migrated snapshot ${snapshot.file} did not load; migrating from zero: ${String(error)}`);
-        await db.close().catch(() => {});
-        rmQuiet(snapshot.file);
-        snapshotMemo = undefined;
-      }
+  const migrations = readMigrations(tags);
+  if (options.stopBefore === undefined) {
+    if (snapshotsEnabled()) {
+      const db = await loadMigratedSnapshot(migrations);
+      if (db) return db;
     }
-    return migrateFromZero(tags);
+    return migrateFromZero(migrations);
   }
-  const stop = options.stopBefore ? findTag(tags, options.stopBefore) : tags.length;
+  const stop = findTag(tags, options.stopBefore);
   if (stop < 0) throw new Error(`Unknown migration ${options.stopBefore}`);
-  return migrateFromZero(tags.slice(0, stop));
+  return migrateFromZero(migrations.slice(0, stop));
 }
+
 /** Apply the migrations from `from` (a tag or its unprefixed name) onwards. */
 export async function applyRemainingMigrations(db: PGlite, from: string): Promise<void> {
   const tags = readMigrationTags();
   const start = findTag(tags, from);
   if (start < 0) throw new Error(`Unknown migration ${from}`);
-  for (const tag of tags.slice(start)) await applyMigration(db, tag);
-  await recordApplied(db, tags.slice(start));
+  const remaining = readMigrations(tags.slice(start));
+  for (const migration of remaining) await applyMigrationSql(db, migration.bytes.toString("utf8"));
+  await recordApplied(db, remaining.map((migration) => migration.tag));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Migrated data-dir snapshot
 
+const SNAPSHOT_FORMAT = "docslurp-migrated-pglite-v2";
 const SNAPSHOT_PREFIX = "migrated-pglite-";
-const SNAPSHOT_SUFFIX = ".tar";
-/** Another process holds the build lock for at most this long before the lock counts as abandoned. */
-const STALE_LOCK_MS = 10 * 60_000;
+const SNAPSHOT_SUFFIX = ".snapshot";
+/** How long a caller waits for another process's build before migrating from zero itself: inside vitest hook budgets. */
+const LOCK_WAIT_MS = 60_000;
+/** A build lock older than this is abandoned: it is ignored (never taken over) and the caller migrates from zero. */
+const ABANDONED_LOCK_MS = 15 * 60_000;
 /** Snapshots nobody has loaded for this long are deleted when a new one is built. */
 const PRUNE_AFTER_MS = 24 * 60 * 60_000;
 
@@ -155,7 +167,17 @@ export function migratedSnapshotDir(): string {
   return process.env.DOCSLURP_TEST_PGLITE_CACHE_DIR || join(tmpdir(), "docslurp-pglite-snapshots");
 }
 
-function pgliteVersion(): string {
+/** The snapshot file for `key` in `dir`. */
+export function migratedSnapshotFile(dir: string, key: string): string {
+  return join(dir, `${SNAPSHOT_PREFIX}${key}${SNAPSHOT_SUFFIX}`);
+}
+
+function warn(message: string): void {
+  console.warn(`[migrated-db] ${message}`);
+}
+
+/** The installed PGlite version, or undefined when it cannot be found (the snapshot cache is then bypassed). */
+function pgliteVersion(): string | undefined {
   try {
     const require = createRequire(import.meta.url);
     let dir = dirname(require.resolve("@electric-sql/pglite"));
@@ -163,29 +185,41 @@ function pgliteVersion(): string {
       const manifest = join(dir, "package.json");
       if (!existsSync(manifest)) continue;
       const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { name?: string; version?: string };
-      if (parsed.name === "@electric-sql/pglite") return parsed.version ?? "unknown";
+      if (parsed.name === "@electric-sql/pglite") return parsed.version || undefined;
     }
   } catch {
-    // Fall through: the harness source and the migrations still key the snapshot.
+    // Unknown version: no key.
   }
-  return "unknown";
+  return undefined;
 }
 
 /**
  * The snapshot key: sha256 over every migration file (name and bytes), this harness's own source (how migrations
  * apply, the ledger, the extensions) and the PGlite version (the data-dir format). Anything that changes the migrated
- * database changes one of them.
+ * database changes one of them. Undefined when an input cannot be read, so the caller bypasses the cache rather than
+ * share a key that does not pin the database.
  */
-export function migratedSnapshotKey(tags: string[] = readMigrationTags()): string {
+export function migratedSnapshotKey(migrations: MigrationFile[] = readMigrations()): string | undefined {
+  const version = pgliteVersion();
+  if (!version) return undefined;
+  let harness: Buffer;
+  try {
+    harness = readFileSync(fileURLToPath(import.meta.url));
+  } catch {
+    return undefined;
+  }
   const hash = createHash("sha256");
-  hash.update("docslurp-migrated-pglite-v1\0");
-  hash.update(`pglite ${pgliteVersion()}\0`);
-  hash.update(readFileSync(fileURLToPath(import.meta.url)));
-  for (const tag of tags) {
-    hash.update(`\0${tag}.sql\0`);
-    hash.update(readFileSync(testMigrationPath(`${tag}.sql`)));
+  hash.update(`${SNAPSHOT_FORMAT}\0pglite ${version}\0`);
+  hash.update(harness);
+  for (const migration of migrations) {
+    hash.update(`\0${migration.tag}.sql\0`);
+    hash.update(migration.bytes);
   }
   return hash.digest("hex");
+}
+
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function rmQuiet(file: string): void {
@@ -196,121 +230,225 @@ function rmQuiet(file: string): void {
   }
 }
 
-function lockIsStale(lock: string): boolean {
+/**
+ * A snapshot file is one header line, `<format> <key> <sha256 of the dump>`, then the dump. The header binds the
+ * checksum to the key, and both are written in one rename, so a reader never pairs a dump with another key's checksum.
+ */
+function encodeSnapshot(key: string, dump: Uint8Array): Buffer {
+  return Buffer.concat([Buffer.from(`${SNAPSHOT_FORMAT} ${key} ${sha256(dump)}\n`), dump]);
+}
+
+/**
+ * The verified dump in `file`, or undefined when there is none. A file whose header, key or checksum does not match is
+ * deleted with a warning, so the caller rebuilds it. Filesystem errors other than a missing file are thrown.
+ */
+function readSnapshot(file: string, key: string): Uint8Array | undefined {
+  let bytes: Buffer;
   try {
-    const age = Date.now() - statSync(lock).mtimeMs;
-    if (age > STALE_LOCK_MS) return true;
-    const pid = Number(readFileSync(lock, "utf8").trim());
-    // The holder writes its pid right after creating the lock; an empty lock is a holder that has not written yet.
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "ESRCH";
-    }
+    bytes = readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const newline = bytes.indexOf(0x0a);
+  const header = newline > 0 && newline < 256 ? bytes.subarray(0, newline).toString("latin1").split(" ") : [];
+  const dump = bytes.subarray(newline + 1);
+  if (header.length !== 3 || header[0] !== SNAPSHOT_FORMAT || header[1] !== key || header[2] !== sha256(dump)) {
+    warn(`snapshot ${file} failed its checksum; deleting it`);
+    rmQuiet(file);
+    return undefined;
+  }
+  // Loading marks it in use, so pruning by age spares snapshots other checkouts still load.
+  const now = new Date();
+  try {
+    utimesSync(file, now, now);
   } catch {
-    // The lock vanished between the failed create and this check: not stale, just retry.
-    return false;
+    // Read-only cache directory: pruning may take it early, and the next run rebuilds it.
+  }
+  return dump;
+}
+
+function writeSnapshot(file: string, key: string, dump: Uint8Array): void {
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, encodeSnapshot(key, dump), { mode: 0o600 });
+    renameSync(temporary, file);
+  } finally {
+    rmQuiet(temporary);
+  }
+}
+
+/** Delete the lock only while it still holds our token: a lock someone else wrote is never removed. */
+function releaseLock(lock: string, token: string): void {
+  try {
+    if (readFileSync(lock, "utf8") === token) unlinkSync(lock);
+  } catch {
+    // Already gone.
   }
 }
 
 function pruneSnapshots(dir: string, keep: string): void {
-  for (const name of readdirSync(dir)) {
-    if (!name.startsWith(SNAPSHOT_PREFIX) || join(dir, name) === keep) continue;
-    const file = join(dir, name);
-    try {
-      if (Date.now() - statSync(file).mtimeMs > PRUNE_AFTER_MS) unlinkSync(file);
-    } catch {
-      // Another run pruned it first.
+  try {
+    for (const name of readdirSync(dir)) {
+      const file = join(dir, name);
+      if (!name.startsWith(SNAPSHOT_PREFIX) || file === keep || file === `${keep}.lock`) continue;
+      try {
+        if (Date.now() - statSync(file).mtimeMs > PRUNE_AFTER_MS) unlinkSync(file);
+      } catch {
+        // Another run pruned it first.
+      }
     }
+  } catch {
+    // Pruning is housekeeping; the next build tries again.
   }
 }
 
 /**
- * The path of the snapshot for `key` in `dir`, built by `build` if it is missing. Concurrent test workers (and
- * concurrent runs sharing the directory) build it once: the first takes `<file>.lock` with an exclusive create, writes
- * the dump to a unique temporary file and renames it into place, so a reader never sees a partial dump; the others
- * wait for the file. A lock whose holder died is taken over. Returns undefined when the wait times out, so the caller
- * migrates from zero instead of failing.
+ * The verified snapshot dump for `key` in `dir`, built by `build` if it is missing. Concurrent test workers (and
+ * concurrent runs sharing the directory) build it once: the first takes `<file>.lock` with an exclusive create and
+ * writes a random token into it, writes the dump to a unique temporary file and renames it into place, so a reader
+ * never sees a partial dump, then deletes the lock only if it still holds its token. Nobody takes a lock over.
+ *
+ * Returns undefined, so the caller migrates from zero, when another holder keeps the lock past `waitMs`, when the lock
+ * is older than `abandonedMs` (it is left in place, with a warning), or on any cache filesystem error. Errors from
+ * `build` (the migrations) are thrown. When the build succeeds but the dump cannot be written, the dump is returned
+ * without a file.
  */
 export async function ensureMigratedSnapshot(
   dir: string,
   key: string,
   build: () => Promise<Uint8Array>,
-  options: { waitMs?: number; pollMs?: number } = {},
-): Promise<string | undefined> {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${SNAPSHOT_PREFIX}${key}${SNAPSHOT_SUFFIX}`);
-  const lock = `${file}.lock`;
-  const deadline = Date.now() + (options.waitMs ?? 5 * 60_000);
+  options: { waitMs?: number; pollMs?: number; abandonedMs?: number } = {},
+): Promise<{ file?: string; dump: Uint8Array } | undefined> {
+  const waitMs = options.waitMs ?? LOCK_WAIT_MS;
   const pollMs = options.pollMs ?? 100;
+  const abandonedMs = options.abandonedMs ?? ABANDONED_LOCK_MS;
+  const file = migratedSnapshotFile(dir, key);
+  const lock = `${file}.lock`;
+  const unavailable = (step: string, error: unknown) => {
+    warn(`snapshot cache ${step} failed in ${dir}; migrating from zero: ${String(error)}`);
+    return undefined;
+  };
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return unavailable("mkdir", error);
+  }
+  const deadline = Date.now() + waitMs;
   for (;;) {
-    if (existsSync(file)) return file;
+    try {
+      const dump = readSnapshot(file, key);
+      if (dump) return { file, dump };
+    } catch (error) {
+      return unavailable("read", error);
+    }
     let fd: number;
     try {
       fd = openSync(lock, "wx", 0o600);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (lockIsStale(lock)) {
-        rmQuiet(lock);
-        continue;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return unavailable("lock", error);
+      let age: number;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch (statError) {
+        // Released between the failed create and the stat: try again.
+        if ((statError as NodeJS.ErrnoException).code === "ENOENT") continue;
+        return unavailable("lock stat", statError);
       }
-      if (Date.now() > deadline) return undefined;
+      if (age > abandonedMs) {
+        warn(`build lock ${lock} is ${Math.round(age / 60_000)} min old and counts as abandoned; migrating from zero (delete it to use the cache again)`);
+        return undefined;
+      }
+      if (Date.now() >= deadline) {
+        warn(`another process held ${lock} for over ${Math.round(waitMs / 1000)} s; migrating from zero`);
+        return undefined;
+      }
       await new Promise((resolve) => setTimeout(resolve, pollMs));
       continue;
     }
+    const token = randomUUID();
     try {
-      writeSync(fd, String(process.pid));
-      // Built by another holder between the existence check and taking the lock.
-      if (existsSync(file)) return file;
-      const bytes = await build();
-      const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
       try {
-        writeFileSync(temporary, bytes, { mode: 0o600 });
-        renameSync(temporary, file);
-      } finally {
-        rmQuiet(temporary);
+        writeSync(fd, token);
+        // Built by another holder between the read and taking the lock.
+        const dump = readSnapshot(file, key);
+        if (dump) return { file, dump };
+      } catch (error) {
+        return unavailable("lock write", error);
+      }
+      const dump = await build();
+      try {
+        writeSnapshot(file, key, dump);
+      } catch (error) {
+        warn(`snapshot cache write failed in ${dir}; using this build without caching it: ${String(error)}`);
+        return { dump };
       }
       pruneSnapshots(dir, file);
-      return file;
+      return { file, dump };
     } finally {
-      closeSync(fd);
-      rmQuiet(lock);
+      try {
+        closeSync(fd);
+      } catch {
+        // Closed already.
+      }
+      releaseLock(lock, token);
     }
   }
 }
 
-let snapshotMemo: { key: string; snapshot: Promise<{ file: string; blob: Blob } | undefined> } | undefined;
+/** Verified dumps this module has loaded successfully, by cache directory and key. */
+const loadedSnapshots = new Map<string, Blob>();
 
-/** The migrated snapshot for the current migrations, read once per module instance. */
-async function migratedSnapshot(tags: string[]): Promise<{ file: string; blob: Blob } | undefined> {
-  const key = migratedSnapshotKey(tags);
-  if (snapshotMemo?.key !== key) {
-    const snapshot = (async () => {
-      const file = await ensureMigratedSnapshot(migratedSnapshotDir(), key, async () => {
-        const db = await migrateFromZero(tags);
-        try {
-          const dump = await db.dumpDataDir("none");
-          return new Uint8Array(await dump.arrayBuffer());
-        } finally {
-          await db.close();
-        }
-      });
-      if (!file) return undefined;
-      // Loading marks it in use, so pruning by age spares snapshots other checkouts still load.
-      const now = new Date();
-      try {
-        utimesSync(file, now, now);
-      } catch {
-        // Read-only cache directory: pruning may take it early, and the next run rebuilds it.
-      }
-      return { file, blob: new Blob([readFileSync(file)]) };
-    })();
-    snapshotMemo = { key, snapshot };
-    snapshot.catch(() => {
-      if (snapshotMemo?.snapshot === snapshot) snapshotMemo = undefined;
-    });
+/** Why `db` is not the database `migrations` build, or undefined when its ledger lists exactly those files. */
+async function ledgerMismatch(db: PGlite, migrations: MigrationFile[]): Promise<string | undefined> {
+  const { rows } = await db.query<{ filename: string }>("select filename from docslurp_migrations.applied");
+  const applied = rows.map((row) => row.filename).sort();
+  const expected = migrations.map((migration) => `${migration.tag}.sql`).sort();
+  if (applied.length === expected.length && applied.every((filename, index) => filename === expected[index])) return undefined;
+  const missing = expected.filter((filename) => !applied.includes(filename));
+  const extra = applied.filter((filename) => !expected.includes(filename));
+  return `ledger has ${applied.length} of ${expected.length} migrations (missing ${missing.slice(0, 3).join(", ") || "none"}; unexpected ${extra.slice(0, 3).join(", ") || "none"})`;
+}
+
+/** A database loaded from the migrated snapshot, or undefined when the caller should migrate from zero. */
+async function loadMigratedSnapshot(migrations: MigrationFile[]): Promise<PGlite | undefined> {
+  const key = migratedSnapshotKey(migrations);
+  if (!key) {
+    warn("could not key the snapshot (PGlite version or harness source unreadable); migrating from zero");
+    return undefined;
   }
-  return snapshotMemo.snapshot;
+  const dir = migratedSnapshotDir();
+  const memoKey = `${dir}\0${key}`;
+  const memo = loadedSnapshots.get(memoKey);
+  if (memo) {
+    const db = new PGlite({ extensions: { pgcrypto }, loadDataDir: memo });
+    await db.waitReady;
+    return db;
+  }
+  const snapshot = await ensureMigratedSnapshot(dir, key, async () => {
+    const db = await migrateFromZero(migrations);
+    try {
+      const dump = await db.dumpDataDir("none");
+      return new Uint8Array(await dump.arrayBuffer());
+    } finally {
+      await db.close();
+    }
+  });
+  if (!snapshot) return undefined;
+  const blob = new Blob([snapshot.dump as Uint8Array<ArrayBuffer>]);
+  let db: PGlite | undefined;
+  try {
+    db = new PGlite({ extensions: { pgcrypto }, loadDataDir: blob });
+    await db.waitReady;
+    const mismatch = await ledgerMismatch(db, migrations);
+    if (mismatch) throw new Error(mismatch);
+  } catch (error) {
+    // A dump that does not load or holds another database is dropped, so the next run rebuilds it.
+    warn(`snapshot ${snapshot.file ?? "(unsaved)"} is not the migrated database; deleting it and migrating from zero: ${String(error)}`);
+    await db?.close().catch(() => {});
+    if (snapshot.file) rmQuiet(snapshot.file);
+    return undefined;
+  }
+  loadedSnapshots.set(memoKey, blob);
+  return db;
 }
