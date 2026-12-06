@@ -28,6 +28,12 @@ The worker pins each new run to its option class on its first start (`run:page-b
 - Pages no read charged bill at the option class when their document completes (`fast:<run>:<document>`, metric
   `ingest-page-fast`, `metadata.optionClass`), or at run completion for runs on the run-wide rule. Reprocess and
   reindex runs pay the provider's completion share of those pages, as before.
+- A page read after its document's completion charge paid it (index-before-enrich: the document becomes searchable,
+  then an enrichment stage reads the page) owes only the difference between its price and that charge's price per page,
+  which is 0 under the option class (migration 20261206T0200). The read records `upgradeOf` and `paidBy` (the
+  completion charge's id), `upgradeFrom: "fast"` and `paidByCents`. Only a page's first read settles this way, and only
+  for a page the completion charge counted (inside the document's pages); a later model read of a page whose OCR read
+  was settled so is credited both. The run-wide completion charge is written after every stage, so no read follows it.
 - Every charge carries `metadata.optionClass`. `readBy` still names what read the page.
 
 Failed and withheld pages follow the earlier rules. A read that did not complete (timed out, failed, rejected or
@@ -68,7 +74,9 @@ vision page read; the provider decides what the read is worth. Which reads pass 
 `pipeline/option-page-class.ts`; the others are valued as before.
 
 A model read that adds no credits (the page was already charged) does not release its request from the organization's
-uncharged-read budget: it still counts there.
+uncharged-read budget: it still counts there. The exception is a page's first read that its document's completion charge
+paid (`upgradeFrom: "fast"`): the page's one paid read, it releases like a charged read. A second read of that page (an
+escalation, a region read of an OCR page) stays counted.
 
 On a run's completion the worker logs `[option-pricing] run-usage` with the run's billed page credits, the provider cost
 its calls recorded and its page reads by metric.
