@@ -101,10 +101,10 @@ describe("readVisionTableShape on the host", () => {
 
 describe("lanes, triggers, the cap and the setting", () => {
   it("is on by default; shadow, off and unknown values", () => {
-    expect(readTableEscalation({})).toBe("shadow");
+    expect(readTableEscalation({})).toBe("on");
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "shadow" })).toBe("shadow");
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "OFF" })).toBe("off");
-    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "bogus" })).toBe("shadow");
+    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "bogus" })).toBe("on");
   });
 
   it("makes scans candidates, and a table page's numeric neighbours one step out only", () => {
@@ -219,8 +219,6 @@ describe("billing: an escalated page bills once, as its first read", () => {
 });
 
 describe("vision-extract escalates cascade pages whose read holds a complex table", () => {
-  // The default is shadow until the ledger CHECK widening ships; these cover the on path.
-  beforeEach(() => { vi.stubEnv("DOCSLURP_TABLE_ESCALATION", "on"); });
   type Mode = "serve" | "fail" | "cap" | "org" | "empty" | "flip";
   function harness(options: { firstText?: string; luna?: Mode; mimeType?: string } = {}) {
     const document = { id: "doc-1", filename: "s.pdf", mimeType: options.mimeType ?? "application/pdf", sourceKey: "s.pdf", pageCount: 2 } as never;
