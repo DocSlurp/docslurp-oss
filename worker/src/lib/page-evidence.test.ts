@@ -152,6 +152,21 @@ describe("page evidence decisions", () => {
     expect(pageTableDecision(walker, { markdownTables: rows(6) }).decision).toBe("no-table");
   });
 
+  it("unknown grids stay unknown, and say whether the rest of the evidence holds a table", () => {
+    const rows = (n: number): PageTable[] => [{ rows: n, columns: 3, coverage: null }];
+    const unknown = EDGE["truncated grids"]!.evidence();
+    const booktabs = encodingRouteFromFlags([], ["booktabs"], false);
+    // The same evidence that makes a page with no grid a table page: the extractor's tables, aligned rows, a text-layer table.
+    expect(pageTableDecision(unknown, { markdownTables: rows(6) })).toEqual({ decision: "unknown", reason: "grids-unknown", tablesBesideGrids: true });
+    expect(pageTableDecision(unknown, { textRows: rows(6) }).tablesBesideGrids).toBe(true);
+    expect(pageTableDecision(unknown, { encodings: booktabs }).tablesBesideGrids).toBe(true);
+    // Too small to be table-heavy, or nothing at all: unknown, and no table beside the grids.
+    expect(pageTableDecision(unknown, { markdownTables: rows(2) })).toEqual({ decision: "unknown", reason: "grids-unknown", tablesBesideGrids: false });
+    expect(pageTableDecision(unknown).tablesBesideGrids).toBe(false);
+    // Known grids carry no such field.
+    expect(pageTableDecision(EDGE["thin-rule build, no walker grid"]!.evidence(), { markdownTables: rows(6) })).not.toHaveProperty("tablesBesideGrids");
+  });
+
   it("the router's table rule score is never lowered, and full on the table path", () => {
     expect(routerTableRuleScore(EDGE["thin-rule build, walker table"]!.evidence())).toBe(5);
     // Known no table leaves the source's own score (the router's rule may still say table): never a removed table route.

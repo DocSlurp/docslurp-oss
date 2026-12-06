@@ -12,9 +12,9 @@ import type { Config } from "../config.js";
 import { initializeCapabilityPools } from "../lib/capability-pools.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
 import { resetOpenAiResidencyProbeForTests, verifyOpenAiResidency } from "../lib/openai-residency-probe.js";
-import { isTablePage, readTablePageReader, recordTablePageReadOutcome, resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, TABLE_READ_PAUSE_MS, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
+import { isTablePage, readTablePageReader, readUnknownGridTablePages, UNKNOWN_GRID_TABLE_PAGES_ENV, recordTablePageReadOutcome, resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, TABLE_READ_PAUSE_MS, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
 import { decideVisionAdmission, MemoryVisionAttemptBackend, resolveVisionGuardConfig } from "../lib/vision-attempt-guard.js";
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { legacyPageHints, pageTaskHints, VisionExtractStage } from "../stages/vision-extract.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { CommandRunner } from "../tools/runner.js";
@@ -65,6 +65,20 @@ describe("which pages are table pages", () => {
     expect(isTablePage({ route: "straightforward-text", ocrDecision: { signals: [ENCODING_TABLE_READ_SIGNAL] } })).toBe(true);
     expect(isTablePage({ route: "straightforward-text", mixedRasterRegion: { kind: "table" } })).toBe(true);
     expect(isTablePage({ route: "straightforward-text", mixedRasterRegion: {} })).toBe(false);
+  });
+
+  it("takes unknown grids with the page's own table evidence, any route, unless the setting is off", () => {
+    const unknownTable = { route: "table-heavy", signals: ["grids-unknown", UNKNOWN_GRID_TABLE_SIGNAL] };
+    const formTable = { route: "form", signals: ["field-markers", UNKNOWN_GRID_TABLE_SIGNAL] };
+    expect(isTablePage(unknownTable, {})).toBe(true);
+    expect(isTablePage(formTable, {})).toBe(true);
+    for (const off of ["off", "0", "false", " OFF "]) {
+      expect(isTablePage(unknownTable, { [UNKNOWN_GRID_TABLE_PAGES_ENV]: off })).toBe(false);
+      expect(isTablePage(formTable, { [UNKNOWN_GRID_TABLE_PAGES_ENV]: off })).toBe(false);
+    }
+    expect(readUnknownGridTablePages({})).toBe(true);
+    expect(readUnknownGridTablePages({ [UNKNOWN_GRID_TABLE_PAGES_ENV]: "on" })).toBe(true);
+    expect(readUnknownGridTablePages({ [UNKNOWN_GRID_TABLE_PAGES_ENV]: "maybe" })).toBe(true);
   });
 
   it("carries table pages through triage hints and fanned-out page tasks", () => {
