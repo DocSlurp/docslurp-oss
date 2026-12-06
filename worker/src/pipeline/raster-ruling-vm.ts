@@ -74,7 +74,7 @@ export function validRasterRuling(value: unknown): RasterRulingResult {
 
 /**
  * The ruling probe of one page image (PNG, JPEG or WebP on disk). Throws when the probe is unavailable or its result is
- * invalid. `cpuMs` is the guest's own probe CPU time (0 in development); `vmMs` the host's wall time for the call.
+ * invalid. `vmMs` is the host's wall time for the call.
  */
 export async function readRasterRuling(
   imagePath: string,
