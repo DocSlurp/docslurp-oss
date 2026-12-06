@@ -341,12 +341,18 @@ different widths, the same image is read again by the table page reader
 - Page records carry `tablePageReader` `escalated:<trigger>` or
   `kept:<reason>`; the second read's usage row carries
   `luna-low:escalation:<trigger>`; the worker logs `[table-escalation]` per page.
-- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `shadow`). `shadow` runs the
+- `DOCSLURP_TABLE_ESCALATION=on|ruled|shadow|off` (default `shadow`). `shadow` runs the
   check and logs its decision without a second read. A scan carries no ruling
   signal, and escalating every triggered page gained on ruled forms and
   statements but lost more on whitespace financial, scientific and multilingual
   tables, so the default only logs.
-  `DOCSLURP_TABLE_PAGE_READER=off` turns escalation off too. With `on`, the
+  `ruled` escalates a triggered page only when the raster ruling probe finds a
+  ruled grid in the page image: long thin ink lines across and down that cross
+  each other. The probe decodes the image in the parser VM and returns line
+  counts, a score and grid boxes. A page the probe cannot answer for keeps its
+  first read. Its log line adds `ruledGrids`, `rulingScore`, `hLines`, `vLines`
+  and `rulingMs`, and a triggered page without a grid is `kept:unruled`.
+  `DOCSLURP_TABLE_PAGE_READER=off` turns escalation off too. With `on` or `ruled`, the
   worker refuses to start unless migration
   `20261206T0010_vision_attempts_table_escalation_purpose` is applied.
 - Pages the vision page reader reads in batches are not escalated.

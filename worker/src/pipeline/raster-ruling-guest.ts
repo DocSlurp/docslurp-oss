@@ -46,10 +46,10 @@ export interface RasterRulingOptions {
 }
 
 export const DEFAULT_RASTER_RULING_OPTIONS: Readonly<RasterRulingOptions> = Object.freeze({
-  minRun: 32,
-  bridge: 2,
-  minHorizontal: 0.08,
-  minVertical: 0.025,
+  minRun: 48,
+  bridge: 1,
+  minHorizontal: 0.05,
+  minVertical: 0.04,
   maxThickness: 0.03,
   thickSlack: 8,
   touch: 6,
