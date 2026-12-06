@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -52,10 +52,37 @@ export function readTablePageReader(env: NodeJS.ProcessEnv = process.env): Table
 }
 
 /**
+ * DOCSLURP_UNKNOWN_GRID_TABLE_PAGES: whether a page whose grids are unknown but whose own table evidence makes it
+ * table-heavy (UNKNOWN_GRID_TABLE_SIGNAL) is a table page (`on`, the default) or not (`off`: only its other evidence can
+ * make it one, as before). Unknown values read as the default, logged once.
+ *
+ * Measured 2026-12-06 (pinned Doppler v0.1.3, grids from page facts as in production): 186 of 7,778 born-digital pages of
+ * government, SEC and table-benchmark PDFs had unknown grids, nearly all from ruled grids Doppler counted but did not
+ * list; 178 held a table, 130 with spans, several header rows or ragged rows. 43 were table pages already; the signal adds
+ * 135 (1.7% of the pages), 6 of them forms or an infographic with no table, and leaves 6 small tables out. On the 24 with
+ * gold tables, the table read lifts v5.1 tables 0.790 -> 0.933.
+ */
+export const UNKNOWN_GRID_TABLE_PAGES_ENV = "DOCSLURP_UNKNOWN_GRID_TABLE_PAGES";
+
+export function readUnknownGridTablePages(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[UNKNOWN_GRID_TABLE_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return true;
+  if (value === "off" || value === "0" || value === "false") return false;
+  if (value === "on" || value === "1" || value === "true") return true;
+  if (!warned.has(`unknown-grid:${value}`)) {
+    warned.add(`unknown-grid:${value}`);
+    console.warn(`[table-page-reader] unknown ${UNKNOWN_GRID_TABLE_PAGES_ENV}=${value.slice(0, 32)}; using on`);
+  }
+  return true;
+}
+
+/**
  * Whether page routing marks the page as table-bearing:
  * - its route is `table-heavy` from table evidence (grids, the text's tables, a table encoding), not because its grids are
  *   unknown (`grids-unknown` takes the table path only so no document can steer a page out of it; it says nothing
  *   about a table being there);
+ * - its grids are unknown and its other table evidence makes it table-heavy (UNKNOWN_GRID_TABLE_SIGNAL, any route), unless
+ *   DOCSLURP_UNKNOWN_GRID_TABLE_PAGES is off;
  * - a table read authorized it (`ocr-authorized:table-unreliable`, `ocr-authorized:encoding-table-outlines`);
  * - or page facts found a table region on it (lib/table-region.ts).
  */
@@ -64,8 +91,9 @@ export function isTablePage(page: {
   signals?: readonly string[];
   ocrDecision?: { signals: readonly string[] } | null;
   mixedRasterRegion?: { kind?: string } | null;
-}): boolean {
+}, env: NodeJS.ProcessEnv = process.env): boolean {
   if (page.route === "table-heavy" && !(page.signals ?? []).includes("grids-unknown")) return true;
+  if ((page.signals ?? []).includes(UNKNOWN_GRID_TABLE_SIGNAL) && readUnknownGridTablePages(env)) return true;
   const authorized = page.ocrDecision?.signals ?? [];
   if (authorized.includes(TABLE_UNRELIABLE_SIGNAL) || authorized.includes(ENCODING_TABLE_READ_SIGNAL)) return true;
   return page.mixedRasterRegion?.kind === "table";
@@ -132,7 +160,7 @@ export function smartestTablePageReads(
     if (selected.size >= cap) break;
     if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
     if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
-    if (isTablePage(page)) selected.add(page.pageNumber);
+    if (isTablePage(page, options.env)) selected.add(page.pageNumber);
   }
   return [...selected];
 }

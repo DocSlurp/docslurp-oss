@@ -261,8 +261,9 @@ deferred page failure.
 #### Table pages
 
 A page that page routing marks as table-bearing (a `table-heavy` route from table
-evidence, a table read authorization, or a facts-routed table region; never
-unknown grids alone) and that the hosted vision route reads whole anyway is read
+evidence, unknown grids beside the page's own table evidence, a table read
+authorization, or a facts-routed table region; never unknown grids alone) and
+that the hosted vision route reads whole anyway is read
 by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt and no
 `temperature` (OpenAI rejects a temperature of 0 above effort `none`). Every other
 page keeps the run's own read: the same model, prompt and effort. The reader is
@@ -291,10 +292,15 @@ pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
 reads a page, not what the page bills. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
 (default 1000, at most 20000, `0` adds none) caps the table pages one document
 adds, in page order. A page is a table page when routing marks it `table-heavy`
-from table evidence (not from unknown grids alone), a table read authorized it,
+from table evidence (not from unknown grids alone), its grids are unknown and its
+own table evidence (the extractor's tables, aligned rows or a text-layer table
+encoding) makes it table-heavy with those grids counted as none (signal
+`grids-unknown:tables`, whatever the page's route), a table read authorized it,
 or page facts found a table region on it; such a page is read whole once and
 never also as a table region. Fastest, Fast and Auto with a share cap never add
-these reads. Routing stats count them as `table-page` in `pagesReadByReason`
+these reads. `DOCSLURP_UNKNOWN_GRID_TABLE_PAGES=off` (default `on`) stops the
+unknown-grid pages from counting as table pages; their other evidence still
+can. Routing stats count them as `table-page` in `pagesReadByReason`
 and in `docslurp.pages.routed`; vision-extract's density metric records
 `tablePageReads`. A failed read keeps the page's text layer.
 
