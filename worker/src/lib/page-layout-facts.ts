@@ -39,6 +39,12 @@ export interface PageLayoutFacts {
    * Routing reads it only with DOCSLURP_ENCODING_FACTS_ROUTING on (routing/flags.ts).
    */
   encodings?: PageEncodingRoute;
+  /**
+   * Doppler's count of the page's text-layer tables whose grid it is not confident in (page facts
+   * `tableLayout.untrustedTables`, lib/doppler-page-facts.ts), from the same job's page facts: absent when they do not state
+   * it (older Doppler), which never reads as "every table is confident".
+   */
+  untrustedTables?: number;
 }
 
 const TEXT_LAYERS = new Set(["none", "invisible", "visible", "mixed"]);
@@ -82,6 +88,8 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
     // Encodings stored with the page: re-derived from their flags (never trusted as a stored route), unknown when malformed.
     const encodings = page.encodings === undefined ? undefined : parsePageEncodingRoute(page.encodings);
     const region = page.mixedRasterRegion === undefined ? null : mixedRasterRegionSchema.safeParse(page.mixedRasterRegion);
+    const untrusted = num(page.untrustedTables);
+    const untrustedTables = untrusted !== null && Number.isSafeInteger(untrusted) && untrusted >= 0 ? untrusted : null;
     out.set(pageNumber, { images, tables, words: num(page.words), grids, tableCoverage: num(page.tableCoverage),
       ...(grids === null && page.gridsUnknown === true ? { gridsUnknown: true as const } : {}),
       ...(size ? { widthPt: size.widthPt, heightPt: size.heightPt } : {}),
@@ -89,7 +97,8 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
       ...(region?.success ? { mixedRasterRegion: region.data } : {}),
       ...(invisibleWords !== null ? { invisibleWords } : {}), ...(textLayer !== null ? { textLayer } : {}),
       ...(largestImageCoverage !== null ? { largestImageCoverage } : {}),
-      ...(encodings ? { encodings } : {}) });
+      ...(encodings ? { encodings } : {}),
+      ...(untrustedTables !== null ? { untrustedTables } : {}) });
   }
   return out;
 }
