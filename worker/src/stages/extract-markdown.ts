@@ -122,6 +122,7 @@ import { allowHostedCall } from "../lib/privacy-guard.js";
 import { resolveRunRoutingV2 } from "../lib/vision-routing-v2.js";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
+import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
@@ -1046,7 +1047,8 @@ export class ExtractMarkdownStage implements Stage {
                   const factsEvidence = hostPdfProbes === "skipped-sandboxed-route"
                     ? await this.recordDopplerFactsEvidence(document, state, winningCandidate, winningText,
                       // Pages whose winning text a model read (the provider's OCR, host scan-fill, accepted critique): not the layer.
-                      new Set([...(winningCandidate.ocrPages ?? []), ...(scanFill?.pages ?? []), ...(critique?.acceptedPages ?? [])]))
+                      new Set([...(winningCandidate.ocrPages ?? []), ...(scanFill?.pages ?? []), ...(critique?.acceptedPages ?? [])]),
+                      scanFill?.rulings)
                     : null;
                   const pageImageEvidenceUri = hostPdfProbes === "skipped-sandboxed-route"
                     ? factsEvidence?.pageImageEvidenceUri ?? this.skipHostPdfEvidence(document, "page-image-evidence", sandboxReason ?? "sandboxed-pdf-winner")
@@ -1551,7 +1553,7 @@ export class ExtractMarkdownStage implements Stage {
     document: import("../models.js").Document,
     args: { sourcePath: string; text: string; textKey: string; ocrLanguage?: string; contentHash: string; ladderBudget?: number },
     signal?: AbortSignal,
-  ): Promise<{ text: string; textUri: string; pages: number[]; reads: Map<number, ScanFillPageRead> } | null> {
+  ): Promise<{ text: string; textUri: string; pages: number[]; reads: Map<number, ScanFillPageRead>; rulings: Map<number, OcrPageRulings> } | null> {
     const pageCount = Math.max(1, Math.trunc(document.pageCount) || 1);
     // A fully scanned PDF often comes back as no text at all (some extractors add page breaks only around text): every page
     // is empty then.
@@ -1586,6 +1588,8 @@ export class ExtractMarkdownStage implements Stage {
     const pages = [...split];
     const read: number[] = [];
     const reads = new Map<number, ScanFillPageRead>();
+    // Ruling strokes the OCR boundary counted on each page it read (table routing evidence, recordDopplerFactsEvidence).
+    const rulings = new Map<number, OcrPageRulings>();
     const hostedReader = createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
     const failed: number[] = [];
     let consecutiveFailedBatches = 0;
@@ -1609,6 +1613,7 @@ export class ExtractMarkdownStage implements Stage {
         reads.set(page.pageNumber, { reader: page.reader, confidence: page.confidence ?? null,
           durationMs: Math.round((Date.now() - batchStarted) / selected.length),
           ...(page.escalationHeld ? { escalationHeld: page.escalationHeld } : {}) });
+        if (page.rulings) rulings.set(page.pageNumber, page.rulings);
       };
       reader.pages.forEach(keep);
       const batch = selected.filter((page) => !reads.has(page));
@@ -1674,7 +1679,7 @@ export class ExtractMarkdownStage implements Stage {
     const key = `${args.textKey}.ocr.md`;
     await this.storage.putBytes(key, Buffer.from(text, "utf8"), "text/markdown; charset=utf-8");
     console.log(`[ocr] document=${document.id} scanned pages read=${read.length}/${empty.length}`);
-    return { text, textUri: this.storage.uri(key), pages: read, reads };
+    return { text, textUri: this.storage.uri(key), pages: read, reads, rulings };
   }
 
   /**
@@ -1978,6 +1983,7 @@ export class ExtractMarkdownStage implements Stage {
     candidate: ExtractedCandidate,
     winningText: string,
     modelReadPages: ReadonlySet<number> = new Set(),
+    ocrRulings: ReadonlyMap<number, OcrPageRulings> = new Map(),
   ): Promise<{ pageImageEvidenceUri: string | null; layoutFacts?: ExtractedCandidate["layoutFacts"]; stats: Record<string, unknown> }> {
     const skipped = (reason: string) => {
       console.log(`[doppler-page-facts] document=${document.id} evidence=skipped reason=${reason}`);
@@ -2045,13 +2051,14 @@ export class ExtractMarkdownStage implements Stage {
       for (const [pageNumber, layout] of measured) {
         const facts = check.checked.facts.pages.get(pageNumber);
         // A table region (facts-routed, lib/table-region.ts) comes first: it is the narrower read. A scanned page OCR read is
-        // a table region when its OCR text reads like a flattened table and holds no table already.
+        // a table region when it holds no table already and its OCR text reads like a flattened table or the OCR boundary
+        // counted table rulings on it.
         let region: NonNullable<typeof layout.mixedRasterRegion> | null = null;
         if (tableRegions && facts) {
           if (!ocrPages.has(pageNumber)) region = discoverTableRegion(facts) ?? (textTables ? textTableRegion(facts) : null);
           else if (texts) {
             const text = texts[pageNumber - 1] ?? "";
-            region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text);
+            region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text, ocrRulings.get(pageNumber));
           }
         }
         if (!region && mixedRegions && !ocrPages.has(pageNumber)) region = discoverMixedRasterRegion(layout) || null;

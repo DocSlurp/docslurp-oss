@@ -6,6 +6,7 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
+  autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
   placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
@@ -109,6 +110,31 @@ describe("scanned pages", () => {
     expect(scanTableRegion(scan, "A letter with no figures at all.")).toBeNull();
     expect(scanTableRegion(facts(), flattened)).toBeNull();
     expect(scanTableRegion(undefined, flattened)).toBeNull();
+  });
+
+  it("makes a scanned page a table region when the OCR boundary counted table rulings on it", () => {
+    const scan = facts({ images: { ...facts().images!, scan: "single", items: [{ ...inset, bbox: [0, 0, 612, 792], coverage: 1 }] } });
+    const prose = "A letter with no figures at all.";
+    expect(scanTableRegion(scan, prose, { horizontal: 2, vertical: 0 })?.source).toBe("scan");
+    expect(scanTableRegion(scan, prose, { horizontal: 0, vertical: 3 })?.source).toBe("scan");
+    expect(scanTableRegion(scan, prose, { horizontal: 1, vertical: 1 })).toBeNull();
+    expect(scanTableRegion(scan, prose, undefined)).toBeNull();
+    // Rulings never make a born-digital page (no scan) a scan region.
+    expect(scanTableRegion(facts(), prose, { horizontal: 9, vertical: 9 })).toBeNull();
+    expect(ocrRulingsSuggestTable({ horizontal: Number.NaN, vertical: 1 })).toBe(false);
+    expect(ocrRulingsSuggestTable({ horizontal: RULED_PAGE_MIN_RULES, vertical: 0 })).toBe(true);
+  });
+
+  it("renders Auto's whole-page table reads at the configured long edge", () => {
+    expect(autoTableReadLongEdge({})).toBe(AUTO_TABLE_READ_LONG_EDGE);
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "1200" })).toBe(1200);
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "off" })).toBeUndefined();
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "0" })).toBeUndefined();
+    for (const bad of ["255", "4001", "12.5", "big"]) expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: bad }), bad).toBe(AUTO_TABLE_READ_LONG_EDGE);
+    expect(wholePageTableRegion({ kind: "table", source: "scan" })).toBe(true);
+    expect(wholePageTableRegion({ kind: "table", source: "text" })).toBe(true);
+    expect(wholePageTableRegion({ kind: "table", source: "raster" })).toBe(false);
+    expect(wholePageTableRegion({ kind: "figure", source: "scan" })).toBe(false);
   });
 
   it("makes an uploaded image's whole frame a table region only from OCR text that reads like a table", () => {

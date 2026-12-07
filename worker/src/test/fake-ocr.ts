@@ -17,6 +17,8 @@ export interface FakeFrame {
   recogniser?: string | null;
   /** Write an escalation PNG of this size (defaults to 100x50 when the frame qualifies). */
   image?: boolean;
+  /** Ruling counts the boundary reports for the frame (`table-rulings` jobs). */
+  rulings?: { horizontal: number; vertical: number };
 }
 
 const MANIFEST = JSON.parse(readFileSync(new URL("../../ocr-models.json", import.meta.url), "utf8")) as {
@@ -58,6 +60,7 @@ export function ocrResultFor(job: SandboxedOcrJob, frames: FakeFrame[], override
     chars: frame.text.length,
     elapsedMs: 10,
     image: frame.image ? `frame-${String(frame.frame).padStart(4, "0")}.png` : null,
+    ...(frame.rulings ? { rulings: frame.rulings } : {}),
   }));
   return {
     protocol: "docslurp-ocr@1",

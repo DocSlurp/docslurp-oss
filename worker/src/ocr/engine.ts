@@ -55,6 +55,8 @@ export interface OcrPageRead {
   /** The frame's decoded pixel size before any downscaling (the boundary decoded it): its page area. */
   sourceWidth?: number;
   sourceHeight?: number;
+  /** Long ruling strokes the boundary counted on the frame (OcrFrameRecord.rulings), when the job asked for them. */
+  rulings?: { horizontal: number; vertical: number };
 }
 
 export interface OcrReadOutcome {
@@ -335,6 +337,8 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
       ...(mode === "vm" && input.kind === "pdf" && ocrOrientationPolicy(input.pdfShape, env) ? { normalizeOrientation: true } : {}),
       // Renditions only where the boundary makes them (local CLI, or a VM provider whose guest declares them).
       ...(input.rendition && input.kind === "image" && (mode === "local" || provider?.renditions === true) ? { rendition: { ...input.rendition } } : {}),
+      // Ruling counts only where the boundary makes them: the local CLI, or a VM provider whose guest declares them.
+      ...(mode === "local" || provider?.tableRulings === true ? { tableRulings: true as const } : {}),
     };
     const started = Date.now();
     const result = await withOcrSlot(env, async () => {
@@ -384,6 +388,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
         ...(image ? { image } : {}),
         sourceWidth: frame.sourceWidth,
         sourceHeight: frame.sourceHeight,
+        ...(frame.rulings ? { rulings: { ...frame.rulings } } : {}),
       });
     }
     pages.sort((a, b) => a.pageNumber - b.pageNumber);
