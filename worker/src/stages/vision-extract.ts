@@ -3065,7 +3065,7 @@ export class VisionExtractStage implements Stage {
   private async reconcileExtractionArtifacts(
     state: WorkflowState,
     document: import("../models.js").Document,
-    selection: any,
+    _selection: VisionConfig,
     outputs: VisionPageOutput[],
     visionArtifactUri: string,
   ): Promise<{
@@ -3187,8 +3187,11 @@ export class VisionExtractStage implements Stage {
     const acceptedConfidence = reconciled.decisions
       .filter((decision) => decision.outcome === "accepted" && decision.source.adapter === "vision")
       .map((decision) => decision.source.confidence);
+    // Always a string: the contract schema requires one, and this reconciled contract is what a retried attempt, render-images
+    // and chart export parse next. VisionConfig names no model of its own (it was `selection.model`, always undefined,
+    // which JSON dropped, so every retry after a reconciliation failed schema validation).
     reconciled.extractionContract.metadata.ocrStats = {
-      method: selection.model,
+      method: "vision",
       confidence:
         acceptedConfidence.length > 0
           ? acceptedConfidence.reduce((sum, value) => sum + value, 0) / acceptedConfidence.length
