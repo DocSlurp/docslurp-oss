@@ -12,12 +12,12 @@
   "binaries": {
     "linux-x86_64": {
       "url": "https://github.com/DocSlurp/doppler/releases/download/v0.2.0/doppler-0.2.0-linux-x86_64.tar.gz",
-      "sha256": "f8edd77dbd3cfb2d914f4f46885229e222dd41bf30bb10a01a7c0dbd02d8b484",
+      "sha256": "93aefbbb744c6100e90f75c9a84ac5e4379455c84552b03a7d1e83a27ffcc45d",
       "prefix": "doppler-0.2.0-linux-x86_64"
     },
     "linux-aarch64": {
       "url": "https://github.com/DocSlurp/doppler/releases/download/v0.2.0/doppler-0.2.0-linux-aarch64.tar.gz",
-      "sha256": "7f6a2813e49a4c0e8116aa237e2de0a3b77916a385547c02e319f25b804b3184",
+      "sha256": "0e2273717a203667d31cf8a07432d761f8d8486e008022b9ca2aff5a11320e6e",
       "prefix": "doppler-0.2.0-linux-aarch64"
     }
   },
