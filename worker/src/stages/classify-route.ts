@@ -90,6 +90,12 @@ export const TABLE_LEAK_CAPPED_SIGNAL = "table:leak-capped";
  */
 export const UNKNOWN_GRID_TABLE_SIGNAL = "grids-unknown:tables";
 /**
+ * The page's own extracted text holds a table (a Markdown pipe table or an HTML table the parser VM scanned, at least two
+ * rows and two columns), whatever its route: a prose-led page, a form or a page without layout table evidence can still
+ * carry one. A signal only: it changes no route or read by itself; Smartest reads such pages whole (table-page-reader.ts).
+ */
+export const TEXT_LAYER_TABLE_SIGNAL = "text-layer-table";
+/**
  * Page facts know a ruled grid on the page (lib/page-evidence.ts `ruledGrids`): a drawn table with connected vertical and
  * horizontal rules. The table page reader takes such table pages (lib/table-page-reader.ts isTableReaderPage).
  */
@@ -1467,6 +1473,7 @@ export function classifyAdaptivePage(
   if (digitCount > Math.max(12, charCount * 0.18)) {
     signals.push("numeric-heavy");
   }
+  if (markdownTables(text, tableScan).some((found) => found.rows >= 2 && found.columns >= 2)) signals.push(TEXT_LAYER_TABLE_SIGNAL);
   // The parser VM did not read this page's HTML tables: none was counted (fail closed), and the reason is kept.
   if (tableScan === null) signals.push(TABLE_HTML_UNSCANNED_SIGNAL);
 
