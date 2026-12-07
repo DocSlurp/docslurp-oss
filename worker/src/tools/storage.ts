@@ -261,6 +261,10 @@ export class ArtifactStore {
       if (total > options.maxBytes) throw new StorageObjectTooLargeError(key, total, options.maxBytes);
       return Buffer.concat(chunks);
     }
+    // A bounded read of a body that neither states its length nor streams is refused, never buffered whole.
+    if (typeof options?.maxBytes === "number" && typeof response.ContentLength !== "number" && response.Body) {
+      throw new StorageReadError(new Error("storage body has no length and cannot be streamed under a read limit"));
+    }
 
     let bytes: Uint8Array | undefined;
     try {

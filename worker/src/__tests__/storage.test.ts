@@ -213,11 +213,8 @@ describe("ArtifactStore object inspection", () => {
     });
     (store as unknown as { client: { send: typeof send } }).client = { send };
 
-    await expect(store.getBytes("demo/run-1/raw/sample.pdf", { maxBytes: 10 })).rejects.toMatchObject({
-      key: "demo/run-1/raw/sample.pdf",
-      sizeBytes: 11,
-      maxBytes: 10,
-    });
+    // A body that cannot be streamed is refused before it is buffered.
+    await expect(store.getBytes("demo/run-1/raw/sample.pdf", { maxBytes: 10 })).rejects.toBeInstanceOf(StorageReadError);
   });
 
   it("stops reading a body without a stated length once it passes maxBytes", async () => {
