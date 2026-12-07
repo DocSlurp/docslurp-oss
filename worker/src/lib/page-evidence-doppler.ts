@@ -326,6 +326,22 @@ export function withEncodingRoutes(layout: ReadonlyMap<number, PageLayoutFacts>,
 }
 
 /**
+ * Each layout page's `untrustedTables` from the same job's page facts (`tableLayout.untrustedTables`), replacing any it had:
+ * a page whose facts do not state the count (older Doppler, no facts line) has none. Only `untrustedTables` comes from the
+ * facts.
+ */
+export function withTableTrust(layout: ReadonlyMap<number, PageLayoutFacts>, facts: Pick<DopplerPageFactsDocument, "pages">):
+  Map<number, PageLayoutFacts> {
+  const out = new Map<number, PageLayoutFacts>();
+  for (const [number, page] of layout) {
+    const { untrustedTables: _previous, ...rest } = page;
+    const count = facts.pages.get(number)?.tableLayout?.untrustedTables;
+    out.set(number, count !== undefined && Number.isSafeInteger(count) && count >= 0 ? { ...rest, untrustedTables: count } : rest);
+  }
+  return out;
+}
+
+/**
  * A page's routing facts as document_page_facts stores them (buildRoutingPageFacts): closed enums and Doppler's packed
  * encoding words (integers it validated; never text).
  */

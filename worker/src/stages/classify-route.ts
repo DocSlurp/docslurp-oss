@@ -97,6 +97,33 @@ export const UNKNOWN_GRID_TABLE_SIGNAL = "grids-unknown:tables";
  */
 export const TEXT_LAYER_TABLE_SIGNAL = "text-layer-table";
 /**
+ * The page's text holds a table (TEXT_LAYER_TABLE_SIGNAL) and Doppler's page facts state that it is confident in the grid of
+ * every text-layer table on the page (`tableLayout.untrustedTables` is 0). Absent when the facts do not state the count:
+ * an unknown count never reads as confident. A signal only.
+ */
+export const TEXT_LAYER_TABLES_TRUSTED_SIGNAL = "text-layer-tables-trusted";
+/**
+ * The page's text outside its tables reads as an index or a table of contents: at least INDEX_LAYOUT_MIN_LINES lines of
+ * three or more words that each end in a page reference (`12`, `F-3`, `A-12`). The text layer keeps such a page as prose
+ * lines, though it is a two-column table of entries and pages. A signal only: Smartest reads such pages whole
+ * (table-page-reader.ts isSmartestTablePage).
+ */
+export const TEXT_LAYER_INDEX_SIGNAL = "text-layer-index";
+export const INDEX_LAYOUT_MIN_LINES = 4;
+/** An index entry is a short line; a longer one is prose, and is never split into words. */
+const INDEX_LINE_MAX_CHARS = 240;
+/** Three or more words, the last a page reference. */
+const INDEX_ENTRY = /^\s*\S+\s+\S+.*\s(?:[A-Z]{1,2}-)?\d{1,3}\s*$/;
+
+/** Whether lines of page text read as an index (TEXT_LAYER_INDEX_SIGNAL). Pure; linear in the lines it is given. */
+export function readsAsIndex(lines: readonly string[]): boolean {
+  let found = 0;
+  for (const line of lines) {
+    if (line.length <= INDEX_LINE_MAX_CHARS && INDEX_ENTRY.test(line) && ++found >= INDEX_LAYOUT_MIN_LINES) return true;
+  }
+  return false;
+}
+/**
  * Page facts know a ruled grid on the page (lib/page-evidence.ts `ruledGrids`): a drawn table with connected vertical and
  * horizontal rules. The table page reader takes such table pages (lib/table-page-reader.ts isTableReaderPage).
  */
@@ -1494,7 +1521,12 @@ export function classifyAdaptivePage(
   if (digitCount > Math.max(12, charCount * 0.18)) {
     signals.push("numeric-heavy");
   }
-  if (markdownTables(text, tableScan).some((found) => found.rows >= 2 && found.columns >= 2)) signals.push(TEXT_LAYER_TABLE_SIGNAL);
+  if (markdownTables(text, tableScan).some((found) => found.rows >= 2 && found.columns >= 2)) {
+    signals.push(TEXT_LAYER_TABLE_SIGNAL);
+    if (options.layout?.untrustedTables === 0) signals.push(TEXT_LAYER_TABLES_TRUSTED_SIGNAL);
+  }
+  // v2 only, over the bounded scan prefix like the other v2 scans (PAGE_SCAN_MAX_CHARS).
+  if (routingV2 && readsAsIndex(withoutTables.slice(0, PAGE_SCAN_MAX_CHARS).split("\n"))) signals.push(TEXT_LAYER_INDEX_SIGNAL);
   // The parser VM did not read this page's HTML tables: none was counted (fail closed), and the reason is kept.
   if (tableScan === null) signals.push(TABLE_HTML_UNSCANNED_SIGNAL);
 

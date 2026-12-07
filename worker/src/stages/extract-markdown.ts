@@ -134,7 +134,7 @@ import { collectPageLayoutFacts } from "../lib/page-layout-evidence.js";
 import { routingFactsWithDopplerFacts } from "../lib/page-evidence-doppler.js";
 import { dopplerPageFactsJsonl } from "../lib/doppler-page-facts.js";
 import { sandboxedPdfPageFacts } from "../extractors/sandboxed-pdf-page-facts.js";
-import { pageLayoutFactsFromDopplerFacts, withEncodingRoutes } from "../lib/page-evidence-doppler.js";
+import { pageLayoutFactsFromDopplerFacts, withEncodingRoutes, withTableTrust } from "../lib/page-evidence-doppler.js";
 import { sandboxedPdfPageFactsMathRead } from "../extractors/sandboxed-pdf-page-facts.js";
 import { dopplerPageFactsMode } from "../lib/doppler-page-facts.js";
 import { documentCostStats } from "../lib/document-cost-stats.js";
@@ -2025,10 +2025,11 @@ export class ExtractMarkdownStage implements Stage {
     await recordPageFacts(state, rows);
     console.log(`[doppler-page-facts] document=${document.id} evidence=built pages=${pageCount} evidencePages=${evidencePages} rows=${rows.length}${unpinned ? " rows-skipped=legacy-billing" : ""}`);
     const mathRead = candidate.plan.sandboxedPdf ? sandboxedPdfPageFactsMathRead(candidate.plan.sandboxedPdf) : false;
+    // Smartest routing also carries Doppler's count of untrusted text-layer tables (classify-route TEXT_LAYER_TABLES_TRUSTED_SIGNAL).
     let layoutFacts = smartestRouting
-      ? candidate.layoutFacts
+      ? withTableTrust(candidate.layoutFacts
         ? withEncodingRoutes(candidate.layoutFacts, check.checked.facts, { mathRead }).layout
-        : pageLayoutFactsFromDopplerFacts(check.checked.facts, { mathRead })
+        : pageLayoutFactsFromDopplerFacts(check.checked.facts, { mathRead }), check.checked.facts)
       : undefined;
     const mixedRegions = mixedRasterRegionsEnabled() && ladderSkipsOcr(state.run.pipeline) && state.run.pipeline.visionFallback;
     const tableRegions = tableRegionReadsAllowed(state.run.pipeline) && state.run.pipeline.visionFallback;
