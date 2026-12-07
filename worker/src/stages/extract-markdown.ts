@@ -570,6 +570,12 @@ export class ExtractMarkdownStage implements Stage {
                   options: extractorOptions,
                   dirs: candidateDirs,
                 });
+                // Removed headers and footers are never asked for under a PII policy: the withheld pages' text would come back.
+                if (state.run.pipeline.piiPolicy?.enabled) {
+                  for (const prepared of [isolated.primary.extractor, isolated.secondary?.extractor]) {
+                    if (prepared?.plan.sandboxedPdf) delete prepared.plan.sandboxedPdf.furniture;
+                  }
+                }
                 if (requestedImages) {
                   for (const prepared of [isolated.primary.extractor, isolated.secondary?.extractor]) {
                     if (prepared && !prepared.plan.sandboxedPdf) throw new Error("Embedded image extraction refuses a non-VM candidate");

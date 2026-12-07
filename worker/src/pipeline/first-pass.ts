@@ -317,6 +317,11 @@ export async function readFirstPassScanFill(
 
 export const FIRST_PASS_RESULT_ARTIFACT = "first-pass-result";
 
+/** Where a document's stored batch result lives: under its own run's artifact root. */
+function firstPassResultKey(state: WorkflowState, document: Document): string {
+  return `${runArtifactRoot(state.run, document.userId)}/first-pass/${document.id}.json`;
+}
+
 /**
  * Before any parser command, as for every other parser command (tools/runner.ts admitCommand): a latched teardown failure
  * or an open teardown breaker stops the whole batch; a quarantined source or organization refuses that document.
@@ -674,7 +679,7 @@ export async function countFirstPassPages(
 
 /** Keep a batch result in storage so an ordinary extract-markdown that runs again is served from it (no second VM). */
 export async function persistBatchResult(storage: ArtifactStore, state: WorkflowState, document: Document, cached: CachedResult): Promise<void> {
-  const resultKey = `${runArtifactRoot(state.run, document.userId)}/first-pass/${document.id}.json`;
+  const resultKey = firstPassResultKey(state, document);
   const markdown = await readFile(cached.markdownPath, "utf8");
   // Never persist removed headers and footers for a run with a PII policy (the PII stage never scans them).
   const result = state.run.pipeline?.piiPolicy?.enabled ? { ...cached.result, furniture: undefined } : cached.result;
@@ -701,7 +706,8 @@ export async function primeFirstPassResults(state: WorkflowState, storage: Pick<
       if (checkpoint?.status !== "completed" || !firstPassCheckpointStale(state, document.id, "extract-markdown", checkpoint)) continue;
       const uri = state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
       const resultKey = uri ? keyFromStorageUri(uri, storage.bucket) : null;
-      if (!resultKey) continue;
+      // Only this run's own result object for this document.
+      if (!resultKey || resultKey !== firstPassResultKey(state, document)) continue;
       const stored = await storage.getJson<{ documentId?: unknown; markdown?: unknown; result?: unknown; glyphs?: unknown }>(resultKey).catch(() => null);
       // Our own artifact, still checked: the result is validated again when it is served (acceptSandboxedPdfResult).
       if (!stored || stored.documentId !== document.id || typeof stored.markdown !== "string" || !stored.result || typeof stored.result !== "object") continue;
@@ -709,7 +715,10 @@ export async function primeFirstPassResults(state: WorkflowState, storage: Pick<
       dirs.push(dir);
       const markdownPath = path.join(dir, "output.md");
       await writeFile(markdownPath, stored.markdown, { mode: 0o600 });
-      results.set(key(state.run.id, document.id), { markdownPath, result: stored.result as SandboxedPdfResult, ...(stored.glyphs === true ? { glyphs: true } : {}) });
+      let result = stored.result as SandboxedPdfResult;
+      // A result stored before the run's PII policy was on never serves its removed headers and footers.
+      if (state.run.pipeline?.piiPolicy?.enabled && result.furniture !== undefined) result = { ...result, furniture: undefined };
+      results.set(key(state.run.id, document.id), { markdownPath, result, ...(stored.glyphs === true ? { glyphs: true } : {}) });
       primed.push(key(state.run.id, document.id));
     }
   } catch (error) {

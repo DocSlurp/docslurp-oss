@@ -338,6 +338,10 @@ describe("the sandboxed PDF route on the worker host", () => {
     (pii.state.run.pipeline as { piiPolicy?: unknown }).piiPolicy = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
     try {
       await pii.stage.run(pii.state);
+      // The VM job itself never asks for them.
+      const vmJobs = pii.commands.filter((command) => command.sandboxedPdf);
+      expect(vmJobs.length).toBeGreaterThan(0);
+      expect(vmJobs.every((command) => command.sandboxedPdf!.furniture === undefined)).toBe(true);
       expect(pii.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBeUndefined();
       expect([...pii.bytes.keys()].filter((key) => key.endsWith("furniture.jsonl"))).toEqual([]);
     } finally { await pii.cleanup(); }

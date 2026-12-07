@@ -103,3 +103,50 @@ describe("first-pass furniture under a PII policy", () => {
     }
   });
 });
+
+describe("first-pass replay of removed lines", () => {
+  const pii = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
+
+  async function primeAndServe(pipeline: Record<string, unknown>, recordedKey: string) {
+    const { primeFirstPassResults, serveFirstPassResult, resetFirstPassResultsForTest } = await import("../pipeline/first-pass.js");
+    const { FIRST_PASS_CHECKPOINT } = await import("../pipeline/checkpoints.js");
+    resetFirstPassResultsForTest();
+    const furniture = stream(header(1), { type: "end", lines: 1, truncated: false });
+    const document = { id: "doc-1", userId: "user-1", runId: "run-1" };
+    const gets: string[] = [];
+    const state = {
+      run: { id: "run-1", pipeline }, documents: [document], firstPassRun: true, firstPassShard: false, firstPassExtractionDiffers: true,
+      documentStage: () => ({ status: "completed", stats: { [FIRST_PASS_CHECKPOINT]: { markdown: true } } }),
+      artifactLedger: { readDocument: () => `s3://b/${recordedKey}` },
+    };
+    const storage = { bucket: "b", getJson: async (key: string) => { gets.push(key); return { documentId: "doc-1", markdown: "One", result: { ...base, furniture } }; } };
+    const release = await primeFirstPassResults(state as never, storage as never);
+    try {
+      const { mkdtemp, rm } = await import("node:fs/promises");
+      const path = await import("node:path");
+      const dir = await mkdtemp(path.join((await import("node:os")).tmpdir(), "furniture-serve-"));
+      try {
+        const served = await serveFirstPassResult({ runId: "run-1", documentId: "doc-1" }, { input: "/a", output: path.join(dir, "out.md"), furniture: true });
+        return { served, gets };
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    } finally {
+      await release();
+      resetFirstPassResultsForTest();
+    }
+  }
+
+  it("serves a stored result's removed lines only without a PII policy", async () => {
+    expect((await primeAndServe({}, "user-1/run-1/first-pass/doc-1.json")).served?.furniture).toContain("DS-4417");
+    const underPii = await primeAndServe({ piiPolicy: pii }, "user-1/run-1/first-pass/doc-1.json");
+    expect(underPii.served).not.toBeNull();
+    expect(underPii.served?.furniture).toBeUndefined();
+  });
+
+  it("never reads a replay result recorded at another key", async () => {
+    const other = await primeAndServe({}, "user-2/run-9/first-pass/doc-1.json");
+    expect(other.gets).toEqual([]);
+    expect(other.served).toBeNull();
+  });
+});
