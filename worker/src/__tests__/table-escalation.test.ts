@@ -100,11 +100,11 @@ describe("readVisionTableShape on the host", () => {
 });
 
 describe("lanes, triggers, the cap and the setting", () => {
-  it("is on by default; shadow, off and unknown values", () => {
-    expect(readTableEscalation({})).toBe("on");
-    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "shadow" })).toBe("shadow");
+  it("is shadow by default; on, off and unknown values", () => {
+    expect(readTableEscalation({})).toBe("shadow");
+    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "on" })).toBe("on");
     expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "OFF" })).toBe("off");
-    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "bogus" })).toBe("on");
+    expect(readTableEscalation({ DOCSLURP_TABLE_ESCALATION: "bogus" })).toBe("shadow");
   });
 
   it("makes scans candidates, and a table page's numeric neighbours one step out only", () => {
@@ -219,6 +219,9 @@ describe("billing: an escalated page bills once, as its first read", () => {
 });
 
 describe("vision-extract escalates cascade pages whose read holds a complex table", () => {
+  // Escalation is shadow by default; these cases turn it on (the shadow case below sets its own settings).
+  beforeEach(() => vi.stubEnv("DOCSLURP_TABLE_ESCALATION", "on"));
+  afterEach(() => vi.unstubAllEnvs());
   type Mode = "serve" | "fail" | "cap" | "org" | "empty" | "flip";
   function harness(options: { firstText?: string; luna?: Mode; mimeType?: string } = {}) {
     const document = { id: "doc-1", filename: "s.pdf", mimeType: options.mimeType ?? "application/pdf", sourceKey: "s.pdf", pageCount: 2 } as never;

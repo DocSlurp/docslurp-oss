@@ -426,6 +426,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -438,6 +439,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -7376,6 +7378,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -7390,6 +7393,7 @@
      "signals": [
       "encoding-math-grid",
       "encoding-math:text",
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9548,6 +9552,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9568,6 +9573,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9750,6 +9756,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9770,6 +9777,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9826,6 +9834,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9838,6 +9847,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9950,6 +9960,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9962,6 +9973,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -10328,6 +10340,7 @@
     "hint": "layout-aware",
     "read": false,
     "signals": [
+     "grid:ruled",
      "ocr-not-authorized",
      "table-markers"
     ]
