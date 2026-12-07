@@ -1,5 +1,5 @@
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
 import { isOcrLayerScan, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
@@ -195,7 +195,7 @@ export class ClassifyRouteStage implements Stage {
               && !effectiveLadder(state.run.pipeline).active && effectivePageRouterMode(state, this.cfg) !== "active"
               && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
             // Facts-routed table regions (lib/table-region.ts): Smartest, and Fastest when DOCSLURP_TABLE_REGION_READS is on.
-            tableRegions: tableRegionReadsAllowed(state.run.pipeline) && document.mimeType === "application/pdf"
+            tableRegions: tableRegionReadsAllowed(state.run.pipeline) && tableRegionDocument(document.mimeType)
               && state.run.pipeline.visionFallback && effectivePageRouterMode(state, this.cfg) !== "active"
               && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
