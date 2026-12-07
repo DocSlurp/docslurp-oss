@@ -382,7 +382,7 @@ export class StructuredExtractStage implements Stage {
             // Running headers and footers a vision read left out of the Markdown, given to the model as page context so a
             // field printed only there is still found. The Markdown itself is unchanged.
             const furniture = canonicalDoc
-              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), pageCount)
+              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), document.pageCount)
               : new Map<number, string[]>();
             if (furniture.size) {
               console.log(`[structured-extract] document=${document.id} furniturePages=${furniture.size} furnitureLines=${[...furniture.values()].reduce((n, l) => n + l.length, 0)}`);

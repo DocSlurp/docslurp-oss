@@ -102,6 +102,8 @@ export function droppedPageFurniture(args: {
     const lines = fromFallback ? [...(args.fallbackLines?.get(pageNumber) ?? [])] : own!;
     if (!lines.length) continue;
     const ownFinal = finalLines.get(pageNumber);
+    // Without the page's own final lines an OCR misreading of a body line cannot be told from furniture.
+    if (fromFallback && !ownFinal?.length) continue;
     const final = ownFinal?.length
       ? pageText(ownFinal.join("\n"))
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
@@ -124,7 +126,7 @@ export function droppedPageFurniture(args: {
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
       if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;
       seen.add(key);
-      kept.push(stripMarkdownMarkers(line));
+      kept.push(fromFallback ? stripMarkdownMarkers(line) : line);
     }
     if (kept.length) result.set(pageNumber, kept);
   }
@@ -166,8 +168,10 @@ export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[
  * into exactly `pageCount` pages.
  */
 export function pageLinesFromMarkdown(markdown: string, pageCount: number, wanted: ReadonlySet<number>): Map<number, string[]> {
-  const pages = splitTextIntoPagesStrict(markdown, pageCount);
   const result = new Map<number, string[]>();
+  // An unknown page count would put the whole document on page 1.
+  if (!Number.isInteger(pageCount) || pageCount < 1) return result;
+  const pages = splitTextIntoPagesStrict(markdown, pageCount);
   pages?.forEach((text, index) => {
     if (!wanted.has(index + 1)) return;
     const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -176,9 +180,15 @@ export function pageLinesFromMarkdown(markdown: string, pageCount: number, wante
   return result;
 }
 
-/** Leading heading and list markers and emphasis asterisks or underscores removed: the line as printed. */
-function stripMarkdownMarkers(line: string): string {
-  return line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "").replace(/(\*\*|__|\*|_)(\S(?:.*?\S)?)\1/g, "$2").trim() || line;
+/**
+ * Leading heading, list and quote markers and whole-word bold markers removed: the line as printed. Underscores and
+ * asterisks inside a word ("ABC_123_X") are kept, since they can be part of a value.
+ */
+export function stripMarkdownMarkers(line: string): string {
+  return line
+    .replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "")
+    .replace(/(^|\s)(\*\*|__)(\S(?:.*?\S)?)\2(?=$|[\s.,;:!?)])/g, "$1$3")
+    .trim() || line;
 }
 
 /** Two keys within one edit per eight characters of each other (and of similar length): the same line read twice. */

@@ -5,7 +5,7 @@ import { fromEnv } from "../config.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { StructuredExtractStage } from "../stages/structured-extract.js";
 import { generateOpenRouterText } from "../lib/ai.js";
-import { droppedPageFurniture, furnitureContextForWindow, MAX_FURNITURE_CHARS_PER_WINDOW, nearMatch } from "../lib/page-furniture-context.js";
+import { droppedPageFurniture, furnitureContextForWindow, MAX_FURNITURE_CHARS_PER_WINDOW, nearMatch, pageLinesFromMarkdown, stripMarkdownMarkers } from "../lib/page-furniture-context.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import type { Document, ProjectRun } from "../models.js";
 
@@ -83,6 +83,31 @@ describe("dropped page furniture", () => {
       fallbackLines: new Map([[1, ["Shipment Confirrnation", "Dear Ms. Rivera, thank you for your order", "Form DS-4417 Rev. 03/2026"]]]),
     });
     expect(furniture.get(1)).toEqual(["Form DS-4417 Rev. 03/2026"]);
+  });
+
+  it("keeps underscores and asterisks inside values", () => {
+    expect(stripMarkdownMarkers("# Acme_Corp_Ltd")).toBe("Acme_Corp_Ltd");
+    expect(stripMarkdownMarkers("**Policy** ABC_123_X 2*3*4")).toBe("Policy ABC_123_X 2*3*4");
+    expect(stripMarkdownMarkers("- __Form__ DS-4417.")).toBe("Form DS-4417.");
+    const source = canonical([["Ref ABC_123_X policy", "Body"]]);
+    const fromSource = droppedPageFurniture({ source, final: canonical([["Body"]]), pages: [1] });
+    expect(fromSource.get(1)).toEqual(["Ref ABC_123_X policy"]);
+    const fromFallback = droppedPageFurniture({ source: canonical([[]]), final: canonical([["Body"]]), pages: [1], fallbackLines: new Map([[1, ["# Acme_Corp_Ltd"]]]) });
+    expect(fromFallback.get(1)).toEqual(["Acme_Corp_Ltd"]);
+  });
+
+  it("uses no first-pass lines for a page whose final read has no page-numbered text", () => {
+    const final = { ...canonical([["Body"]]) };
+    final.blocks = final.blocks.map((block) => ({ ...block, pageNumber: null }));
+    const furniture = droppedPageFurniture({ source: canonical([[]]), final, pages: [1], fallbackLines: new Map([[1, ["Due 08/16/2026"]]]) });
+    expect(furniture.size).toBe(0);
+  });
+
+  it("splits first-pass Markdown only for a known page count", () => {
+    expect(pageLinesFromMarkdown("Header\n\nBody", 0, new Set([1])).size).toBe(0);
+    expect(pageLinesFromMarkdown("Header\n\nBody\n\nFooter", 1, new Set([1])).get(1)).toEqual(["Header", "Body", "Footer"]);
+    expect(pageLinesFromMarkdown("A\fB\fC", 2, new Set([1, 2])).size).toBe(0);
+    expect(pageLinesFromMarkdown("A head\fB head\n![img](x.png)", 2, new Set([2])).get(2)).toEqual(["B head", "![img](x.png)"]);
   });
 
   it("reads only the pages reconciliation changed", () => {
