@@ -11,7 +11,7 @@ import {
   DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES, readSmartestTableVision, smartestTablePageReads, smartestTableVisionAllowed, smartestTableVisionMaxPages,
 } from "../lib/table-page-reader.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
-import { buildAdaptiveRoutingDecisionSurface, summarizeRoutingDecisions, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, summarizeRoutingDecisions, TEXT_LAYER_TABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { VisionExtractStage, type LegacyPageHints, type VisionPageOutput } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
@@ -173,6 +173,27 @@ describe("the settings and the pure selection", () => {
     const pages = [page(1, "table"), page(2, "grids-unknown"), withTables];
     expect(smartestTablePageReads(pages, { env: {} })).toEqual([1, 3]);
     expect(smartestTablePageReads(pages, { env: { DOCSLURP_UNKNOWN_GRID_TABLE_PAGES: "off" } })).toEqual([1]);
+  });
+
+  it("reads a page whose extracted text holds a table that routing did not mark, unless DOCSLURP_SMARTEST_TEXT_TABLE_PAGES is off", () => {
+    const textTable = { ...page(2, "text"), signals: ["dense-prose", TEXT_LAYER_TABLE_SIGNAL] };
+    const pages = [page(1, "table"), textTable, page(3, "text")];
+    expect(smartestTablePageReads(pages, { env: {} })).toEqual([1, 2]);
+    expect(smartestTablePageReads(pages, { env: { DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: "off" } })).toEqual([1]);
+    expect(smartestTablePageReads(pages, { env: { DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: "bogus" } })).toEqual([1, 2]);
+  });
+
+  it("routing marks a prose-led page carrying a pipe or HTML table with the text-layer-table signal, and plain prose without it", () => {
+    const prose = "Management discussed results for the quarter in detail. ".repeat(30);
+    const pipe = `${prose}\n\n| Item | 2025 | 2024 |\n| --- | --- | --- |\n| Revenue | 591 | 540 |\n| Cost | 178 | 160 |\n`;
+    const html = `${prose}\n\n<table>\n<tr><td>Revenue</td><td>591</td></tr>\n<tr><td>Cost</td><td>178</td></tr>\n</table>\n`;
+    const surface = buildAdaptiveRoutingDecisionSurface({
+      documentId: "d", filename: "d.pdf", text: [prose, pipe, html].join("\f"), pageCount: 3,
+      evidence: { source: "canonical-document", artifactUri: "s3://b/c.json" },
+      pageImageEvidence: new Map([1, 2, 3].map((n) => [n, { pageNumber: n, wordCount: 120, imageCount: 0, imageCoverage: 0, largestImageCoverage: 0 }])), routingV2: true,
+    });
+    if (surface.status !== "ready") throw new Error("not ready");
+    expect(surface.pages.map((p) => p.signals.includes(TEXT_LAYER_TABLE_SIGNAL))).toEqual([false, true, true]);
   });
 
   it("routing stats count table-page reads only when there are some", () => {
