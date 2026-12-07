@@ -1153,7 +1153,10 @@ export class VisionExtractStage implements Stage {
     // The page's text layer beside each read that holds a table: a cell the image showed empty (a value under a drawn box)
     // takes the value the layer holds for it (fillCoveredCells). Content under a cosmetic cover is shown.
     const layers = ordinary.some((text) => /<table\b/i.test(text)) ? await this.canonicalPageTexts(state, document) : null;
-    const textLayers = layers ? outputs.map((page, index) => (ordinary[index] ? layers.get(page.pageNumber) ?? null : null)) : undefined;
+    // A region read holds only its crop: the whole page's text layer around it would match lines outside the region.
+    const textLayers = layers
+      ? outputs.map((page, index) => (ordinary[index] && !page.mixedRasterRegion ? layers.get(page.pageNumber) ?? null : null))
+      : undefined;
     const { texts, stats } = await sanitizeVisionPageTables(ordinary, this.runner, { signal, documentId: document.id, ...(textLayers ? { textLayers } : {}) });
     if (stats.pages > 0) {
       console.log(
