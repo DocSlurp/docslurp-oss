@@ -380,7 +380,9 @@ export const extractionContractSchema = z.object({
     chunkCount: z.number().int().nonnegative(),
     ocrStats: z
       .object({
-        method: z.string(),
+        // Informational only. Contracts reconciled before this fix stored no method; one unreadable label must never fail
+        // the whole contract (and with it every retry of the document's vision read).
+        method: z.string().catch("unknown"),
         confidence: z.number().min(0).max(1),
         pageCount: z.number().int().nonnegative(),
       })

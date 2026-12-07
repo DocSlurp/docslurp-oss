@@ -779,6 +779,27 @@ describe("modal provider session lifecycle", () => {
     await opened.close();
   });
 
+  it("a leftover kill cut short by the session closing is the sandbox's plain retry, not a document verdict or strike", async () => {
+    // Modal out of sandboxes (2026-12-06): another document's failure closed the shared session, which terminated this
+    // busy VM while its leftover kill ran. The kill cannot verify, but nothing points at this document's processes.
+    let release!: () => void;
+    const killGate = new Promise<void>((resolve) => { release = resolve; });
+    const { state, session } = await open({ killGate, killFails: true, exec: async () => finished() });
+    const opened = await session();
+    const run = opened.run!(command).catch((error: unknown) => error);
+    for (let i = 0; i < 200 && !state.events.includes("kill-start"); i++) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(state.events).toContain("kill-start");
+    const closing = opened.close();
+    release();
+    const failure = await run;
+    await closing;
+    expect(failure).toBeInstanceOf(SandboxInfrastructureError);
+    // Another document's failure closed the session: a plain retry, never this document's strike.
+    expect((failure as SandboxInfrastructureError).afterCommand).toBe(false);
+    expect((failure as SandboxInfrastructureError).sessionLevel).toBe(true);
+    expect(String((failure as Error).message)).toMatch(/session closed while its leftover kill ran/);
+  });
+
   it("a VM whose disk or job roots a command left unusable is that command's strike, never the next document's (council U #8)", async () => {
     const { state, session } = await open({ resetUnhealthyInVm: 1, exec: async () => finished() });
     const opened = await session();

@@ -521,10 +521,45 @@ class MaliciousInputTest(OcrCliCase):
         self.assertLess(elapsed, 15)
 
     def test_png_decompression_bomb_over_pixel_limit(self):
-        for size in ((20000, 20000), (8000, 7000)):  # past 2x MAX_IMAGE_PIXELS, then just past it
+        # Past 2x Pillow's MAX_IMAGE_PIXELS (the JPEG cap), then past the full-size decode cap (64 MP) though under it.
+        for size in ((21000, 20000), (9000, 8000)):
             path = self.write('bomb.png', png_bomb(*size))
             proc, _, _ = self.run_cli(path)
             self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+
+    def test_large_jpeg_page_photo_is_read_at_reduced_scale(self):
+        # Page photos of 88-145 MP are common: JPEG decodes at 1/2..1/8 size, so such a photo is read, not refused.
+        image = Image.new('RGB', (11000, 8000), 'white')
+        ImageDraw.Draw(image).text((400, 400), 'Large page photo 2026', fill='black')
+        buffer = io.BytesIO()
+        image.save(buffer, format='JPEG', quality=70)
+        proc, payload, _ = self.run_cli(self.write('large.jpg', buffer.getvalue()))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(payload['frames']), 1)
+        # Past the JPEG cap it is still refused.
+        proc, _, _ = self.run_cli(self.write('larger.jpg', jpeg_with_dimensions(15000, 15000)))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+
+    def test_jpeg_marker_scan_is_fast_on_crafted_fill(self):
+        # A scan padded with megabytes of 0xFF bytes and stuffed FF 00 pairs must not cost a Python step per byte.
+        spec = importlib.util.spec_from_file_location('docslurp_ocr_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        data = bytearray(jpeg_with_dimensions(64, 64))
+        del data[-2:]
+        data += b'\xff' * (10 << 20) + b'\xff\x00' * (5 << 20) + b'\xff\xd9'
+        started = time.monotonic()
+        module.jpeg_is_single_scan_sequential(io.BytesIO(bytes(data)))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_progressive_jpeg_keeps_the_full_size_cap(self):
+        # A progressive (or multi-scan) JPEG buffers every full-resolution coefficient whatever the draft scale: a 3 MB
+        # progressive CMYK file declaring 200 MP peaked at 1.6 GB before the models loaded. Over 64 MP it is refused.
+        buffer = io.BytesIO()
+        Image.new('CMYK', (9000, 8000), (0, 0, 0, 0)).save(buffer, format='JPEG', progressive=True, subsampling=0, quality=50)
+        proc, _, elapsed = self.run_cli(self.write('progressive.jpg', buffer.getvalue()))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+        self.assertLess(elapsed, 15)
 
     def test_jpeg_huge_declared_dimensions(self):
         path = self.write('huge.jpg', jpeg_with_dimensions(29000, 29000))
@@ -774,6 +809,111 @@ class RenditionTests(unittest.TestCase):
         args = self.ocr.parse_args(['--input', 'x', '--kind', 'image', '--output', 'y', '--models', 'm', '--manifest', 'f', '--rendition-max-edge', '512'])
         with self.assertRaises(self.ocr.UsageError):
             self.ocr.run(args)
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location('docslurp_ocr_module', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _word(text, x0, x1, top, height, degrees, origin=(360.0, 400.0)):
+    """A detected box for `text` on a page tilted by `degrees`: its four corners turned about `origin`, with the upright
+    box the CLI keeps beside them."""
+    import math
+    theta = math.radians(degrees)
+    ox, oy = origin
+    corners = [(x0, top), (x1, top), (x1, top + height), (x0, top + height)]
+    quad = [[ox + (x - ox) * math.cos(theta) - (y - oy) * math.sin(theta), oy + (x - ox) * math.sin(theta) + (y - oy) * math.cos(theta)]
+            for x, y in corners]
+    xs, ys = [p[0] for p in quad], [p[1] for p in quad]
+    return {'text': text, 'confidence': 0.9, 'box': [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))], 'quad': quad}
+
+
+class AssembleSkewTest(unittest.TestCase):
+    """Line grouping on a photo taken at an angle: a row's amount stays with its item."""
+
+    ROWS = [('Garden tools x3', '84.50'), ('Seed packets', '12.75'), ('Potting soil (2)', '31.20'), ('Delivery', '15.00'),
+            ('Subtotal', '143.45'), ('Tax 8%', '11.48')]
+
+    def receipt(self, degrees, with_quads=True):
+        items = []
+        for index, (label, amount) in enumerate(self.ROWS):
+            top = 300 + 21 * index
+            for word in (_word(label, 190, 320, top, 15, degrees), _word(amount, 467, 535, top, 15, degrees)):
+                if not with_quads:
+                    del word['quad']
+                items.append(word)
+        return items
+
+    def lines(self, items):
+        return _load_module().assemble(items, False)[1].split('\n')
+
+    def test_tilted_rows_keep_each_amount_with_its_item(self):
+        expected = [f'{label} {amount}' for label, amount in self.ROWS]
+        for degrees in (-4.0, 4.0, -6.0, 2.5):
+            with self.subTest(degrees=degrees):
+                self.assertEqual(self.lines(self.receipt(degrees)), expected)
+
+    def test_without_the_correction_a_4_degree_tilt_splits_the_rows(self):
+        # Upright boxes alone (the old input): the amounts drift one row up, the failure the correction fixes.
+        self.assertNotEqual(self.lines(self.receipt(-4.0, with_quads=False)), [f'{label} {amount}' for label, amount in self.ROWS])
+
+    def test_level_page_reads_as_before(self):
+        module = _load_module()
+        level = self.receipt(0.0)
+        plain = [dict(item) for item in level]
+        for item in plain:
+            del item['quad']
+        self.assertEqual(module.page_skew(level), 0.0)
+        self.assertEqual(module.assemble(level, False), module.assemble(plain, False))
+
+    def test_skew_ignores_rotated_labels_and_needs_enough_boxes(self):
+        module = _load_module()
+        self.assertEqual(module.page_skew([_word('Total', 100, 200, 100, 15, -4.0)]), 0.0)
+        # Vertical text (90 degrees) never sets the page's angle.
+        self.assertEqual(module.page_skew([_word(f'w{i}', 100, 200, 100 + 30 * i, 15, 90.0) for i in range(5)]), 0.0)
+        self.assertAlmostEqual(module.page_skew(self.receipt(-4.0)), -4.0, places=3)
+        # Too few boxes, however well they agree.
+        self.assertEqual(module.page_skew(self.receipt(-4.0)[:6]), 0.0)
+        # A tilted inset on a level page: the tilted boxes are not most of the page's boxes.
+        level = [_word(f'w{i}', 100, 120, 600 + 20 * i, 15, 0.0) for i in range(14)]
+        self.assertEqual(module.page_skew(self.receipt(-4.0) + level), 0.0)
+
+    def test_malformed_quads_read_level(self):
+        module = _load_module()
+        for bad in ([], [[1, 2]] * 3, [['x', 1]] * 4, [[float('nan'), 1.0]] * 4, [[float('inf'), 1.0]] * 4, None):
+            with self.subTest(quad=bad):
+                items = self.receipt(-4.0)
+                items[3] = dict(items[3])
+                if bad is None:
+                    del items[3]['quad']
+                else:
+                    items[3]['quad'] = bad
+                self.assertEqual(module.page_skew(items), 0.0)
+                # Grouping still completes (the page reads as level).
+                module.assemble(items, False)
+
+    def test_tilted_rows_keep_order_right_to_left_and_paragraph_gaps(self):
+        module = _load_module()
+        items = self.receipt(-4.0)
+        rtl = module.assemble(items, True)[1].split('\n')
+        self.assertEqual(rtl[0], f'{self.ROWS[0][1]} {self.ROWS[0][0]}')
+        # A wide gap between the third and fourth rows starts a paragraph; the tilt alone never does.
+        gapped = [dict(item, quad=[[x, y + (60 if index >= 6 else 0)] for x, y in item['quad']],
+                       box=[item['box'][0], item['box'][1] + (60 if index >= 6 else 0), item['box'][2], item['box'][3] + (60 if index >= 6 else 0)])
+                  for index, item in enumerate(items)]
+        self.assertEqual(module.assemble(gapped, False)[1].count('\n\n'), 1)
+        self.assertNotIn('\n\n', module.assemble(items, False)[1])
+
+    def test_scattered_or_slight_angles_read_level(self):
+        module = _load_module()
+        # A level page of math and italics: box angles scatter, so no tilt is read even when their median is not zero.
+        scattered = [_word(f'w{i}', 100, 220, 100 + 30 * i, 15, angle) for i, angle in enumerate((0.0, 0.2, 5.0, 2.4, 4.8, 0.1, 3.9, 2.6, 0.4, 5.3))]
+        self.assertEqual(module.page_skew(scattered), 0.0)
+        # Under a degree a line drifts less than the grouping tolerance: the page reads as level.
+        self.assertEqual(module.page_skew(self.receipt(-0.7)), 0.0)
 
 
 if __name__ == '__main__':

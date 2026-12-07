@@ -413,30 +413,115 @@ def _join(left, right):
     return left + ' ' + right
 
 
+# Text lines tilted less than this are read as level (the boxes group as they are: under a degree, a line drifts less
+# than the grouping tolerance); more than SKEW_MAX_DEGREES is not a tilt but rotated text (a vertical label), which never
+# sets the page's angle.
+SKEW_MIN_DEGREES = 1.0
+SKEW_MAX_DEGREES = 20.0
+# The page's tilt is read from boxes at least this many times wider than tall (a word's top edge is a short baseline).
+SKEW_MIN_ASPECT = 2.0
+# A tilt needs this many such boxes, agreeing to within SKEW_MAX_SPREAD degrees between their quartiles: a photo taken at
+# an angle tilts every line alike, while math, italics and figure labels on a level page give scattered angles.
+SKEW_MIN_BOXES = 8
+SKEW_MAX_SPREAD = 1.5
+
+
+def _quad_angle(quad):
+    """Angle in degrees of a detected box's top edge (its first two corners), with its width and height, or None."""
+    try:
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = [(float(p[0]), float(p[1])) for p in quad]
+    except (TypeError, ValueError):
+        return None
+    width = math.hypot(x1 - x0, y1 - y0)
+    height = (math.hypot(x3 - x0, y3 - y0) + math.hypot(x2 - x1, y2 - y1)) / 2
+    if width <= 0 or height <= 0:
+        return None
+    return math.degrees(math.atan2(y1 - y0, x1 - x0)), width, height
+
+
+def _level_points(quad):
+    """A detected box's four corners as finite floats, or None when the quad is malformed."""
+    try:
+        points = [(float(p[0]), float(p[1])) for p in quad]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(points) != 4 or not all(math.isfinite(v) for point in points for v in point):
+        return None
+    return points
+
+
+def page_skew(items):
+    """The page's text tilt in degrees (median top-edge angle of wide detected boxes), or 0.0 when the text reads level,
+    too few boxes say, they are not most of the page's boxes, any box lacks a usable quad, or the boxes disagree with any
+    tilt (rotated labels, math)."""
+    angles = []
+    for item in items:
+        quad = item.get('quad')
+        # Every box is turned back by the tilt, so every box needs its corners: otherwise the page reads as level.
+        if quad is None or _level_points(quad) is None:
+            return 0.0
+        measured = _quad_angle(quad)
+        if measured is None:
+            continue
+        angle, width, height = measured
+        if width >= SKEW_MIN_ASPECT * height and abs(angle) <= SKEW_MAX_DEGREES:
+            angles.append(angle)
+    # Tilted boxes must be most of the page's boxes (a tilted inset on a level page does not turn the page).
+    if len(angles) < SKEW_MIN_BOXES or 2 * len(angles) < len(items):
+        return 0.0
+    angles.sort()
+    count = len(angles)
+    if angles[(3 * count) // 4] - angles[count // 4] > SKEW_MAX_SPREAD:
+        return 0.0
+    median = angles[count // 2]
+    return median if abs(median) >= SKEW_MIN_DEGREES else 0.0
+
+
+def _placement(item, cos, sin):
+    """An item's horizontal sort key, vertical centre and height in the level frame (the page turned back by its skew).
+    A level page keeps the upright box: its left edge orders a line, as it always has."""
+    points = _level_points(item['quad']) if sin != 0.0 and item.get('quad') is not None else None
+    if points is None:
+        x0, y0, x1, y1 = item['box']
+        return x0, (y0 + y1) / 2, max(1.0, y1 - y0)
+    level = [(x * cos + y * sin, -x * sin + y * cos) for x, y in points]
+    cx = sum(p[0] for p in level) / len(level)
+    cy = sum(p[1] for p in level) / len(level)
+    height = max(1.0, max(p[1] for p in level) - min(p[1] for p in level))
+    return cx, cy, height
+
+
 def assemble(items, rtl):
-    """items: [{'text','confidence','box':[x0,y0,x1,y1]}]. Groups boxes into
-    visual lines (top-to-bottom by centre, merged when centres sit within half a
-    line height) and orders each line left-to-right (right-to-left for RTL).
-    Returns (lines, text) where a vertical gap above ~0.8 line heights starts a
-    new paragraph."""
+    """items: [{'text','confidence','box':[x0,y0,x1,y1]}, optionally 'quad': the detected box's four corners]. Groups
+    boxes into visual lines (top-to-bottom by centre, merged when centres sit within half a line height) and orders each
+    line left-to-right (right-to-left for RTL). On a tilted page (a photo taken at an angle) the boxes are placed in the
+    level frame first, turned back by the median tilt of their top edges, so a line's last word is not taken for the line
+    above. Returns (lines, text) where a vertical gap above ~0.8 line heights starts a new paragraph."""
     if not items:
         return [], ''
-    items = sorted(items, key=lambda it: ((it['box'][1] + it['box'][3]) / 2, it['box'][0]))
-    rows = []
+    skew = page_skew(items)
+    cos, sin = (math.cos(math.radians(skew)), math.sin(math.radians(skew))) if skew else (1.0, 0.0)
+    placed = []
     for item in items:
-        x0, y0, x1, y1 = item['box']
-        cy, height = (y0 + y1) / 2, max(1.0, y1 - y0)
+        cx, cy, height = _placement(item, cos, sin)
+        placed.append({'item': item, 'cx': cx, 'cy': cy, 'height': height})
+    placed.sort(key=lambda it: (it['cy'], it['cx']))
+    rows = []
+    for entry in placed:
+        cy, height = entry['cy'], entry['height']
         row = rows[-1] if rows else None
         if row is not None and abs(cy - row['cy']) <= 0.5 * min(height, row['height']):
-            row['items'].append(item)
+            row['items'].append(entry)
             count = len(row['items'])
             row['cy'] += (cy - row['cy']) / count
             row['height'] += (height - row['height']) / count
+            row['top'] = min(row['top'], cy - height / 2)
+            row['bottom'] = max(row['bottom'], cy + height / 2)
         else:
-            rows.append({'cy': cy, 'height': height, 'items': [item]})
+            rows.append({'cy': cy, 'height': height, 'items': [entry], 'top': cy - height / 2, 'bottom': cy + height / 2})
     lines = []
     for row in rows:
-        members = sorted(row['items'], key=lambda it: it['box'][0], reverse=rtl)
+        members = [entry['item'] for entry in sorted(row['items'], key=lambda entry: entry['cx'], reverse=rtl)]
         text = ''
         for member in members:
             text = _join(text, member['text'])
@@ -448,12 +533,14 @@ def assemble(items, rtl):
                 max(m['box'][2] for m in members), max(m['box'][3] for m in members),
             ],
         })
-    heights = sorted(line['box'][3] - line['box'][1] for line in lines)
+    # Paragraph gaps are measured in the level frame (on a tilted page the upright boxes of neighbouring lines overlap).
+    extents = [(row['top'], row['bottom']) for row in rows] if skew else [(line['box'][1], line['box'][3]) for line in lines]
+    heights = sorted(bottom - top for top, bottom in extents)
     median_height = max(1, heights[len(heights) // 2])
     parts = []
     for index, line in enumerate(lines):
         if index:
-            gap = line['box'][1] - lines[index - 1]['box'][3]
+            gap = extents[index][0] - extents[index - 1][1]
             parts.append('\n\n' if gap > 0.8 * median_height else '\n')
         parts.append(line['text'])
     return lines, ''.join(parts)
@@ -535,7 +622,80 @@ def _exif_method(image):
     return EXIF_TRANSPOSE.get(orientation) if isinstance(orientation, int) else None
 
 
-def open_image(rt, fileobj, max_pixels):
+JPEG_SEQUENTIAL_SOF = (0xC0, 0xC1)
+JPEG_SCAN_CHUNK = 1 << 20
+# The end of entropy-coded data: 0xFF followed by a byte other than a stuffed 0x00, a restart marker or another 0xFF.
+JPEG_SCAN_END = re.compile(rb'\xff[^\x00\xd0-\xd7\xff]')
+
+
+def jpeg_is_single_scan_sequential(fileobj):
+    """True only for a sequential (SOF0/SOF1) JPEG whose one scan interleaves every component. Only such a file decodes
+    at reduced scale in bounded memory: a progressive or multi-scan JPEG keeps every full-resolution DCT coefficient
+    until its last scan (~2 bytes per pixel per component), whatever the draft scale. Reads markers only, in chunks;
+    anything unexpected is False (the full-size cap applies). The file position is restored."""
+    start = fileobj.tell()
+    try:
+        fileobj.seek(0)
+        if fileobj.read(2) != b'\xff\xd8':
+            return False
+        frame_components = None
+        scans = 0
+        while True:
+            marker = fileobj.read(2)
+            if len(marker) != 2 or marker[0] != 0xFF:
+                return False
+            code = marker[1]
+            if code == 0xFF:  # fill byte
+                fileobj.seek(-1, os.SEEK_CUR)
+                continue
+            if code == 0xD9:  # EOI
+                return frame_components is not None and scans == 1
+            if 0xD0 <= code <= 0xD7 or code == 0x01:
+                continue
+            length_bytes = fileobj.read(2)
+            if len(length_bytes) != 2:
+                return False
+            length = struct.unpack('>H', length_bytes)[0]
+            if length < 2:
+                return False
+            body = fileobj.read(length - 2)
+            if len(body) != length - 2:
+                return False
+            if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+                if code not in JPEG_SEQUENTIAL_SOF or frame_components is not None or len(body) < 6:
+                    return False
+                frame_components = body[5]
+            elif code == 0xDA:
+                scans += 1
+                if frame_components is None or scans > 1 or not body or body[0] != frame_components:
+                    return False
+                # Skip the entropy-coded data up to the next marker (0xFF not followed by 0x00 or a restart marker).
+                while True:
+                    chunk_start = fileobj.tell()
+                    chunk = fileobj.read(JPEG_SCAN_CHUNK)
+                    if len(chunk) < 2:
+                        return False
+                    # One C-level search per chunk: crafted 0xFF fill never costs a Python step per byte.
+                    found = JPEG_SCAN_END.search(chunk)
+                    if found is not None:
+                        fileobj.seek(chunk_start + found.start())
+                        break
+                    # Keep a trailing 0xFF for the next chunk.
+                    fileobj.seek(chunk_start + len(chunk) - 1)
+    except (OSError, ValueError):
+        return False
+    finally:
+        fileobj.seek(start)
+
+
+def pixel_limit(image_format, max_pixels, max_jpeg_pixels, single_scan=False):
+    """A single-scan sequential JPEG decodes in the DCT domain at 1/2, 1/4 or 1/8 size (_decode_frame's draft), so its
+    decoded frame stays small whatever its declared size: it may declare more pixels than formats decoded at full size.
+    A progressive or multi-scan JPEG buffers full-resolution coefficients and keeps the full-size cap."""
+    return max(max_pixels, max_jpeg_pixels) if image_format == 'JPEG' and single_scan else max_pixels
+
+
+def open_image(rt, fileobj, max_pixels, max_jpeg_pixels=0):
     Image = rt.Image
     try:
         image = Image.open(fileobj, formats=ALLOWED_IMAGE_FORMATS)
@@ -549,7 +709,11 @@ def open_image(rt, fileobj, max_pixels):
         raise InputRefused('decode-failed') from None
     if image.format not in ALLOWED_IMAGE_FORMATS:
         raise InputRefused('unsupported-format')
-    _check_size(image.size, max_pixels)
+    # Parsed only when the larger JPEG cap could matter: a JPEG within the full-size cap never pays for the scan.
+    width, height = image.size
+    single_scan = image.format == 'JPEG' and width * height > max_pixels and jpeg_is_single_scan_sequential(fileobj)
+    _check_size(image.size, pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan))
+    image.docslurp_pixel_limit = pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan)
     return image
 
 
@@ -558,7 +722,8 @@ def iter_image_frames(rt, fileobj, args, pages, state):
     sequentially (never n_frames, which walks a whole TIFF IFD chain) and stops
     at --max-frames processed or MAX_FRAME_INDEX walked; state['truncated'] is set
     when more frames remained."""
-    image = open_image(rt, fileobj, args.max_pixels)
+    image = open_image(rt, fileobj, args.max_pixels, args.max_jpeg_pixels)
+    limit = image.docslurp_pixel_limit
     wanted = set(pages) if pages else None
     last_wanted = max(wanted) if wanted else None
     index = processed = 0
@@ -574,7 +739,7 @@ def iter_image_frames(rt, fileobj, args, pages, state):
                 if processed >= args.max_frames:
                     state['truncated'] = True
                     break
-                _check_size(image.size, args.max_pixels)
+                _check_size(image.size, limit)
                 exif_method = _exif_method(image)
                 source = image.size
                 if exif_method in ('TRANSPOSE', 'TRANSVERSE', 'ROTATE_90', 'ROTATE_270'):
@@ -663,11 +828,12 @@ def ocr_frame(rt, engines, rgb, families, args):
     if not crops:
         return None, [], [], '', None, False
     crops = crops[:MAX_LINES]
-    rects = []
+    rects, quads = [], []
     for quad in boxes[:len(crops)]:
         xs, ys = quad[:, 0], quad[:, 1]
         rects.append([int(math.floor(xs.min())), int(math.floor(ys.min())),
                                     int(math.ceil(xs.max())), int(math.ceil(ys.max()))])
+        quads.append([[float(x), float(y)] for x, y in quad[:4]])
     attempts, best = [], None
     for family in families[:args.max_attempts]:
         txts, scores = engines.recognise(family, crops)
@@ -676,8 +842,8 @@ def ocr_frame(rt, engines, rgb, families, args):
         # wrong-script recogniser cannot look confident by filtering itself.
         mean = round(sum(scores) / len(scores), 4) if scores else None
         items = [
-            {'text': txt.strip(), 'confidence': round(score, 4), 'box': rect}
-            for txt, score, rect in zip(txts, scores, rects)
+            {'text': txt.strip(), 'confidence': round(score, 4), 'box': rect, 'quad': quad}
+            for txt, score, rect, quad in zip(txts, scores, rects, quads)
             if txt.strip() and score >= TEXT_SCORE
         ]
         # A recogniser for the wrong script can read detected text confidently as punctuation or as nothing at all
@@ -815,7 +981,12 @@ def parse_args(argv):
     parser.add_argument('--pages', type=_pages, default=None)
     parser.add_argument('--max-frames', type=_bounded(int, 1, MAX_FRAME_INDEX), default=64)
     parser.add_argument('--max-long-edge', type=_bounded(int, 32, 8000), default=2000)
-    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=50_000_000)
+    # Decoded at full size (PNG, TIFF, WebP, BMP, GIF). Measured peak RSS with the pinned models (2026-12-06): 64 MP RGBA
+    # PNG 1.32 GB, 61 MP RGB PNG 0.81 GB, 100 MP RGBA PNG 2.0 GB; the OCR VM has 2 GiB.
+    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=64_000_000)
+    # A single-scan sequential JPEG, decoded at reduced scale: a 145 MP photo of a page peaked at 0.61 GB, a 200 MP JPEG
+    # at 0.56 GB. A progressive or multi-scan JPEG keeps --max-pixels (it buffers full-resolution coefficients).
+    parser.add_argument('--max-jpeg-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=200_000_000)
     parser.add_argument('--max-input-bytes', type=_bounded(int, 1, 1 << 34), default=104_857_600)
     parser.add_argument('--threads', type=_bounded(int, 1, 64), default=1)
     parser.add_argument('--pdftoppm')
@@ -929,7 +1100,8 @@ def run(args):
 
     rt = import_ocr_runtime(args.threads)
     check_engine_version(rt, manifest)
-    rt.Image.MAX_IMAGE_PIXELS = args.max_pixels
+    # Pillow's own bomb check at open() knows no format yet: the larger cap, then open_image applies the format's own.
+    rt.Image.MAX_IMAGE_PIXELS = max(args.max_pixels, args.max_jpeg_pixels)
     rt.ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)
