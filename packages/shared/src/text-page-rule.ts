@@ -156,7 +156,7 @@ export function measuredTextPages(text: string, options: { markup?: boolean } = 
 export const PAGED_WHITESPACE_RUN_CHARS = 64;
 
 /**
- * Characters of one extracted page (a PDF page or an image frame) for billing: the trimmed text with each run of white
+ * Characters of one extracted page (a PDF page) for billing: the trimmed text with each run of white
  * space (spaces, tabs, line breaks, blank lines) counted as one character per PAGED_WHITESPACE_RUN_CHARS (so one for any
  * ordinary gap), East Asian code points weighted TEXT_PAGE_CJK_WEIGHT. Line breaks and spacing on an extracted page are
  * ours, not the customer's: blank lines between Markdown paragraphs, one line per OCR box, table padding. Collapsing them
@@ -193,7 +193,7 @@ export function pagedTextChars(text: string): number {
 }
 
 /**
- * Pages of text on one extracted page (PDF page, image frame): one per TEXT_PAGE_CHARS characters (pagedTextChars), at
+ * Pages of text on one extracted page (PDF page): one per TEXT_PAGE_CHARS characters (pagedTextChars), at
  * least 1. Characters only: the TEXT_PAGE_LINES rule is for text, HTML and Office files, whose line breaks are the
  * customer's own.
  */

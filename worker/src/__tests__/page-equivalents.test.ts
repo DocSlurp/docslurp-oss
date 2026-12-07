@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -673,6 +673,11 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
       expect((await loadFixtureDocument(store, documentId))!.billingPages, option).toBeNull();
       expect(await billedFastPages(runId, documentId), option).toBe(1);
     }
+    // The recorder's early return covers every option only if no stage reaches around it: extract-markdown calls it once,
+    // for extracted documents, and the image OCR path (which used to measure Auto's OCR text) no longer calls it at all.
+    const stage = await readFile(path.join(import.meta.dirname, "../stages/extract-markdown.ts"), "utf8");
+    expect(stage.match(/recordExtractedPageEquivalents\(/g)).toHaveLength(1);
+    expect(stage.indexOf("recordExtractedPageEquivalents(")).toBeLessThan(stage.indexOf("An uploaded image bills one page a frame on every option"));
   });
 
   it("a Chinese newspaper page of about 17,000 characters bills 16 before and after: the CJK weight, not line breaks", () => {
