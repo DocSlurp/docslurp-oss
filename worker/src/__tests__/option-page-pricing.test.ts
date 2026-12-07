@@ -329,10 +329,10 @@ describe("option class pin and helpers", () => {
 });
 
 describe("margin gate input under option pricing", () => {
-  it("values Text and Smartest page reads at the option class; Auto reads and table reads keep the earlier value", () => {
+  it("values every option's page reads at its class, Auto's table and region reads included; per-read runs keep the earlier value", () => {
     expect(marginPageClass("fast")).toBe("fast");
     expect(marginPageClass("rich")).toBe("rich");
-    expect(marginPageClass("ocr")).toBeNull();
+    expect(marginPageClass("ocr")).toBe("ocr");
     expect(marginPageClass(null)).toBeNull();
     const seen: Array<Parameters<NonNullable<PricingProvider["automaticCallValueUsd"]>>[0]> = [];
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: (call) => { seen.push(call); return 1; } });

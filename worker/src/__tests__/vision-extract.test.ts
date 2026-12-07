@@ -1039,6 +1039,13 @@ describe("facts-routed table regions through final page assembly", () => {
       const reads = !["off", "fast", "fastest-default", "image-large"].includes(kind);
       expect(crop).toHaveBeenCalledTimes(Number(reads));
       if (reads) expect(prompts).toEqual(["table-region"]);
+      // Auto's whole-page table reads (scan, text, an uploaded image's whole frame) ask for a smaller render
+      // (autoTableReadLongEdge); every other read keeps the default render. An uploaded image's whole frame is still sent
+      // as the customer's original, which the render does not resize.
+      if (reads) {
+        const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number }])[0];
+        expect(asked.maxLongEdgePx).toBe(kind === "scan" || kind === "text" || kind.startsWith("image") ? 1_400 : undefined);
+      }
       // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
       expect(discarded).toBe(Number(kind === "figure" || kind === "existing" || kind === "image-unplaced"));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");

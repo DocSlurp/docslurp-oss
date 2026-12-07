@@ -122,9 +122,10 @@ function parseOptionPageClass(value: string | undefined | null): PageMode | null
 
 /**
  * The option class the automatic-call margin gate values a vision page read at (AutomaticCallValueInput.pageClass), or null
- * to value the read as before. Text (`fast`) and Smartest (`rich`) reads pass their class, table page reads included (the
- * page bills its class once, whoever reads it); other classes pass none and keep their earlier value.
+ * to value the read as before (a run on per-read pricing). Every option passes its class, table and region reads included:
+ * the page bills its class once, whoever reads it, so a read is worth at most that page. An escalation states its own
+ * role and the provider values it by that role.
  */
 export function marginPageClass(pageClass: PageMode | null | undefined): PageMode | null {
-  return pageClass === "fast" || pageClass === "rich" ? pageClass : null;
+  return pageClass === "fast" || pageClass === "ocr" || pageClass === "rich" ? pageClass : null;
 }

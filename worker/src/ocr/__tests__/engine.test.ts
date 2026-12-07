@@ -83,6 +83,15 @@ describe("readWithOcr", () => {
     expect(jobs.map((job) => job.normalizeOrientation)).toEqual([undefined, true, undefined, undefined]);
   });
 
+  it("asks for table rulings only where the boundary makes them and carries each frame's counts", async () => {
+    const { runner, jobs } = fakeOcrRunner(() => [{ frame: 1, text: "a", rulings: { horizontal: 3, vertical: 2 } }, { frame: 2, text: "b" }]);
+    const outcome = await readWithOcr(runner, { source, kind: "pdf", pages: [1, 2], escalation: false, env });
+    await outcome.dispose();
+    // The fake VM provider declares no table rulings: an older guest refuses an unknown job key.
+    expect(jobs[0]!.tableRulings).toBeUndefined();
+    expect(outcome.pages.map((page) => page.rulings)).toEqual([{ horizontal: 3, vertical: 2 }, undefined]);
+  });
+
   it("reads every frame up to the frame cap when no pages are named", async () => {
     const { runner, jobs } = fakeOcrRunner(() => [{ frame: 1, text: "a" }, { frame: 2, text: "b" }, { frame: 3, text: "c" }]);
     const outcome = await readWithOcr(runner, { source, kind: "image", escalation: false, env });

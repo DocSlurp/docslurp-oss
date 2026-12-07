@@ -72,6 +72,8 @@ export interface OcrDocumentPage {
   /** The frame's decoded pixel size (page area equivalents of an uploaded image). */
   sourceWidth?: number;
   sourceHeight?: number;
+  /** Long ruling strokes the boundary counted on the frame (table routing evidence), when it counted them. */
+  rulings?: { horizontal: number; vertical: number };
 }
 
 export interface OcrDocumentResult {
@@ -169,7 +171,8 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       pages.push({ pageNumber: page.pageNumber, text: page.text, reader: page.recogniser, ...(rendition ? { rendition } : {}),
         ...(firstRead && typeof page.meanConfidence === "number" ? { confidence: page.meanConfidence } : {}),
         ...(page.escalationHeld ? { escalationHeld: page.escalationHeld } : {}),
-        ...(page.sourceWidth && page.sourceHeight ? { sourceWidth: page.sourceWidth, sourceHeight: page.sourceHeight } : {}) });
+        ...(page.sourceWidth && page.sourceHeight ? { sourceWidth: page.sourceWidth, sourceHeight: page.sourceHeight } : {}),
+        ...(page.rulings ? { rulings: page.rulings } : {}) });
     }
     // A page reader or hosted escalation read may hold model HTML tables: read in the parser VM (one job per document) and rebuilt.
     // Decided from the pages themselves, so pages a reader replaced before a later error in its path are still rebuilt.

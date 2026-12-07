@@ -51,6 +51,11 @@ export const ocrFrameSchema = z.strictObject({
   rendition: z.string().regex(/^rendition-[0-9]{4,6}\.rgb$/).nullable().optional(),
   /** The frame's text was cut at OCR_MAX_FRAME_TEXT_CHARS. */
   textTruncated: z.boolean().optional(),
+  /**
+   * Long ruling strokes the boundary counted on the frame (`table-rulings` jobs only): horizontal rules spanning a quarter
+   * of its width, vertical ones an 8th of its height. Table routing evidence only; never billing.
+   */
+  rulings: z.strictObject({ horizontal: int(0, 1_000), vertical: int(0, 1_000) }).optional(),
 });
 export type OcrFrameRecord = z.infer<typeof ocrFrameSchema>;
 

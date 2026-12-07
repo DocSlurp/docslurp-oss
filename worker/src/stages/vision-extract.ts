@@ -3,7 +3,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoTableReadLongEdge, htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -1028,6 +1028,8 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput[]> {
     const outputs: VisionPageOutput[] = [];
     let pageTexts: Promise<Map<number, string> | null> | undefined;
+    // Auto's whole-page table reads render the page smaller (autoTableReadLongEdge): fewer image tokens per read.
+    const autoLongEdge = ladderForbidsVision(state.run.pipeline) ? autoTableReadLongEdge() : undefined;
     // Sequential within the document so each read observes the latest spend and attempt state.
     for (const [pageNumber, region] of regions) {
       signal?.throwIfAborted();
@@ -1037,7 +1039,9 @@ export class VisionExtractStage implements Stage {
         continue;
       }
       try {
-        const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal });
+        const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
+        const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
+          ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}) });
         // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is, never decoded or
         // cropped here (the same image a vision page read of it sends).
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {

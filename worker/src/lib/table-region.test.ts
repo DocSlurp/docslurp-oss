@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { readCompleted } from "../pipeline/usage-ledger.js";
 
@@ -6,6 +6,7 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
+  autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
   placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
@@ -111,6 +112,31 @@ describe("scanned pages", () => {
     expect(scanTableRegion(undefined, flattened)).toBeNull();
   });
 
+  it("makes a scanned page a table region when the OCR boundary counted table rulings on it", () => {
+    const scan = facts({ images: { ...facts().images!, scan: "single", items: [{ ...inset, bbox: [0, 0, 612, 792], coverage: 1 }] } });
+    const prose = "A letter with no figures at all.";
+    expect(scanTableRegion(scan, prose, { horizontal: 2, vertical: 0 })?.source).toBe("scan");
+    expect(scanTableRegion(scan, prose, { horizontal: 0, vertical: 3 })?.source).toBe("scan");
+    expect(scanTableRegion(scan, prose, { horizontal: 1, vertical: 1 })).toBeNull();
+    expect(scanTableRegion(scan, prose, undefined)).toBeNull();
+    // Rulings never make a born-digital page (no scan) a scan region.
+    expect(scanTableRegion(facts(), prose, { horizontal: 9, vertical: 9 })).toBeNull();
+    expect(ocrRulingsSuggestTable({ horizontal: Number.NaN, vertical: 1 })).toBe(false);
+    expect(ocrRulingsSuggestTable({ horizontal: RULED_PAGE_MIN_RULES, vertical: 0 })).toBe(true);
+  });
+
+  it("renders Auto's whole-page table reads at the configured long edge", () => {
+    expect(autoTableReadLongEdge({})).toBe(AUTO_TABLE_READ_LONG_EDGE);
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "1200" })).toBe(1200);
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "off" })).toBeUndefined();
+    expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: "0" })).toBeUndefined();
+    for (const bad of ["255", "4001", "12.5", "big"]) expect(autoTableReadLongEdge({ DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: bad }), bad).toBe(AUTO_TABLE_READ_LONG_EDGE);
+    expect(wholePageTableRegion({ kind: "table", source: "scan" })).toBe(true);
+    expect(wholePageTableRegion({ kind: "table", source: "text" })).toBe(true);
+    expect(wholePageTableRegion({ kind: "table", source: "raster" })).toBe(false);
+    expect(wholePageTableRegion({ kind: "figure", source: "scan" })).toBe(false);
+  });
+
   it("makes an uploaded image's whole frame a table region only from OCR text that reads like a table", () => {
     const region = imageScanTableRegion(flattened)!;
     expect(region).toMatchObject({ kind: "table", source: "scan" });
@@ -134,21 +160,21 @@ describe("scanned pages", () => {
     const run = (pipeline: Record<string, unknown>) => ({ run: { pipeline: normalizePipelineFeatures(pipeline) } }) as never;
     const auto = { visionFallback: true, ladder: { maxRung: "ocr" } };
     const doc = { id: "doc", pageCount: 1 };
-    const on = { DOCSLURP_TABLE_REGION_READS: "on" };
-    const withEnv = <T,>(env: Record<string, string>, fn: () => T): T => {
-      const saved = { ...process.env };
-      Object.assign(process.env, env);
-      try { return fn(); } finally { for (const key of Object.keys(env)) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; } }
-    };
-    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, flattened))?.get(1)?.mixedRasterRegion).toEqual(imageScanTableRegion(flattened));
-    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, "Just a caption."))).toBeNull();
-    // Several frames (a TIFF): no single frame to read whole.
-    expect(withEnv(on, () => imageTableRegionLayout(run(auto), { id: "doc", pageCount: 2 }, flattened))).toBeNull();
-    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, `${flattened}\f${flattened}`))).toBeNull();
-    // Smartest reads the image whole with vision; no fallback, no region reads, or a Fastest run without them: no region.
-    expect(withEnv(on, () => imageTableRegionLayout(run({ visionFallback: true, ladder: { maxRung: "intelligent" } }), doc, flattened))).toBeNull();
-    expect(withEnv(on, () => imageTableRegionLayout(run({ ...auto, visionFallback: false }), doc, flattened))).toBeNull();
-    expect(withEnv({ DOCSLURP_TABLE_REGION_READS: "smartest" }, () => imageTableRegionLayout(run(auto), doc, flattened))).toBeNull();
+    try {
+      vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
+      expect(imageTableRegionLayout(run(auto), doc, flattened)?.get(1)?.mixedRasterRegion).toEqual(imageScanTableRegion(flattened));
+      expect(imageTableRegionLayout(run(auto), doc, "Just a caption.")).toBeNull();
+      // Several frames (a TIFF): no single frame to read whole.
+      expect(imageTableRegionLayout(run(auto), { id: "doc", pageCount: 2 }, flattened)).toBeNull();
+      expect(imageTableRegionLayout(run(auto), doc, `${flattened}\f${flattened}`)).toBeNull();
+      // Smartest reads the image whole with vision; no fallback, no region reads, or a Fastest run without them: no region.
+      expect(imageTableRegionLayout(run({ visionFallback: true, ladder: { maxRung: "intelligent" } }), doc, flattened)).toBeNull();
+      expect(imageTableRegionLayout(run({ ...auto, visionFallback: false }), doc, flattened)).toBeNull();
+      vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "smartest");
+      expect(imageTableRegionLayout(run(auto), doc, flattened)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("puts the table in place of the flattened rows and keeps the rest of the OCR text", () => {

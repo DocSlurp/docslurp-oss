@@ -285,9 +285,13 @@ describe("the table page request", () => {
     await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }, "rich"));
     expect(seen[0]).toBe("rich");
     seen.length = 0;
-    // A run whose class is not stated for the gate (an Auto run) keeps the earlier value.
+    // An Auto run states its class too: the read is valued at the Auto page.
     await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }, "ocr"));
-    expect(seen[0]).toBeUndefined();
+    expect(seen[0]).toBe("ocr");
+    seen.length = 0;
+    // A Text run states its class as well.
+    await inAllowingRun(() => read(table.vision, { tablePage: { member: table.member }, reasoning: TABLE_PAGE_READ_REASONING }, "fast"));
+    expect(seen[0]).toBe("fast");
   });
 
   it("under an attested residency, reads on OpenAI's regional API at reasoning_effort low with no temperature", async () => {
