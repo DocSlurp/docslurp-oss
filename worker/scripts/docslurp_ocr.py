@@ -535,7 +535,13 @@ def _exif_method(image):
     return EXIF_TRANSPOSE.get(orientation) if isinstance(orientation, int) else None
 
 
-def open_image(rt, fileobj, max_pixels):
+def pixel_limit(image_format, max_pixels, max_jpeg_pixels):
+    """A JPEG decodes in the DCT domain at 1/2, 1/4 or 1/8 size (_decode_frame's draft), so its decoded frame stays
+    small whatever its declared size: it may declare more pixels than formats decoded at full size."""
+    return max(max_pixels, max_jpeg_pixels) if image_format == 'JPEG' else max_pixels
+
+
+def open_image(rt, fileobj, max_pixels, max_jpeg_pixels=0):
     Image = rt.Image
     try:
         image = Image.open(fileobj, formats=ALLOWED_IMAGE_FORMATS)
@@ -549,7 +555,7 @@ def open_image(rt, fileobj, max_pixels):
         raise InputRefused('decode-failed') from None
     if image.format not in ALLOWED_IMAGE_FORMATS:
         raise InputRefused('unsupported-format')
-    _check_size(image.size, max_pixels)
+    _check_size(image.size, pixel_limit(image.format, max_pixels, max_jpeg_pixels))
     return image
 
 
@@ -558,7 +564,8 @@ def iter_image_frames(rt, fileobj, args, pages, state):
     sequentially (never n_frames, which walks a whole TIFF IFD chain) and stops
     at --max-frames processed or MAX_FRAME_INDEX walked; state['truncated'] is set
     when more frames remained."""
-    image = open_image(rt, fileobj, args.max_pixels)
+    image = open_image(rt, fileobj, args.max_pixels, args.max_jpeg_pixels)
+    limit = pixel_limit(image.format, args.max_pixels, args.max_jpeg_pixels)
     wanted = set(pages) if pages else None
     last_wanted = max(wanted) if wanted else None
     index = processed = 0
@@ -574,7 +581,7 @@ def iter_image_frames(rt, fileobj, args, pages, state):
                 if processed >= args.max_frames:
                     state['truncated'] = True
                     break
-                _check_size(image.size, args.max_pixels)
+                _check_size(image.size, limit)
                 exif_method = _exif_method(image)
                 source = image.size
                 if exif_method in ('TRANSPOSE', 'TRANSVERSE', 'ROTATE_90', 'ROTATE_270'):
@@ -815,7 +822,11 @@ def parse_args(argv):
     parser.add_argument('--pages', type=_pages, default=None)
     parser.add_argument('--max-frames', type=_bounded(int, 1, MAX_FRAME_INDEX), default=64)
     parser.add_argument('--max-long-edge', type=_bounded(int, 32, 8000), default=2000)
-    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=50_000_000)
+    # Decoded at full size (PNG, TIFF, WebP, BMP, GIF). Measured peak RSS with the pinned models (2026-12-06): 64 MP RGBA
+    # PNG 1.32 GB, 61 MP RGB PNG 0.81 GB, 100 MP RGBA PNG 2.0 GB; the OCR VM has 2 GiB.
+    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=64_000_000)
+    # JPEG, decoded at reduced scale: a 145 MP photo of a page peaked at 0.61 GB, a 200 MP JPEG at 0.56 GB.
+    parser.add_argument('--max-jpeg-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=200_000_000)
     parser.add_argument('--max-input-bytes', type=_bounded(int, 1, 1 << 34), default=104_857_600)
     parser.add_argument('--threads', type=_bounded(int, 1, 64), default=1)
     parser.add_argument('--pdftoppm')
@@ -929,7 +940,8 @@ def run(args):
 
     rt = import_ocr_runtime(args.threads)
     check_engine_version(rt, manifest)
-    rt.Image.MAX_IMAGE_PIXELS = args.max_pixels
+    # Pillow's own bomb check at open() knows no format yet: the larger cap, then open_image applies the format's own.
+    rt.Image.MAX_IMAGE_PIXELS = max(args.max_pixels, args.max_jpeg_pixels)
     rt.ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)

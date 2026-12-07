@@ -521,10 +521,24 @@ class MaliciousInputTest(OcrCliCase):
         self.assertLess(elapsed, 15)
 
     def test_png_decompression_bomb_over_pixel_limit(self):
-        for size in ((20000, 20000), (8000, 7000)):  # past 2x MAX_IMAGE_PIXELS, then just past it
+        # Past 2x Pillow's MAX_IMAGE_PIXELS (the JPEG cap), then past the full-size decode cap (64 MP) though under it.
+        for size in ((21000, 20000), (9000, 8000)):
             path = self.write('bomb.png', png_bomb(*size))
             proc, _, _ = self.run_cli(path)
             self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+
+    def test_large_jpeg_page_photo_is_read_at_reduced_scale(self):
+        # OmniDocBench ships 88 and 145 MP page photos (2026-12-06): JPEG decodes at 1/2..1/8 size, so it is read, not refused.
+        image = Image.new('RGB', (11000, 8000), 'white')
+        ImageDraw.Draw(image).text((400, 400), 'Large page photo 2026', fill='black')
+        buffer = io.BytesIO()
+        image.save(buffer, format='JPEG', quality=70)
+        proc, payload, _ = self.run_cli(self.write('large.jpg', buffer.getvalue()))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(payload['frames']), 1)
+        # Past the JPEG cap it is still refused.
+        proc, _, _ = self.run_cli(self.write('larger.jpg', jpeg_with_dimensions(15000, 15000)))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
 
     def test_jpeg_huge_declared_dimensions(self):
         path = self.write('huge.jpg', jpeg_with_dimensions(29000, 29000))
