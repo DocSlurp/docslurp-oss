@@ -40,6 +40,13 @@ describe("stripPageFurniture", () => {
     expect(stripPageFurniture("<page_header class=\"x\">H</page_header>\nBody. <page-number>3</page-number> <page_number/>")).toBe("Body.");
   });
 
+  it("is linear on long runs of spaces before a tag", () => {
+    const started = performance.now();
+    const page = ("| a |" + " ".repeat(1_400) + "|\n").repeat(100) + "<page_number>2</page_number>" + " ".repeat(40_000) + "x";
+    expect(stripPageFurniture(page)).not.toContain("<page_number>");
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("is linear on a long run of unclosed tags", () => {
     const started = performance.now();
     stripPageFurniture("<page_header>x ".repeat(40_000));

@@ -23,7 +23,7 @@ import { allowHostedCall } from "../lib/privacy-guard.js";
 import { findVisionGuardStop, recordVisionRead, withVisionCall } from "../lib/vision-attempt-guard.js";
 import { visionConfigForModel } from "../routing/routed-vision.js";
 import type { CommandRunner } from "../tools/runner.js";
-import { executeVisionRuntime, visionCall } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, schemaSafePromptKey, visionCall } from "../tools/vision-runtime.js";
 import { visionPromptKeyForModel } from "../tools/vision-model-profiles.js";
 import { recordOcrEscalationPages, type OcrEscalationSkipReason } from "./escalation-stats.js";
 import { findProviderRoutingExclusion } from "../lib/provider-retry.js";
@@ -183,8 +183,12 @@ export function createHostedOcrReader(args: {
       for (const [readerIndex, { route: reader, memberId }] of readers.entries()) {
         const base: VisionConfig = { ...visionConfigForModel(state.run.pipeline.vision, reader.model), prompt: "markdown-transcription", remoteFallbackModelUri: null };
         const route = resolveVisionRoute(base);
-        // A reader with a reviewed profile reads with its own page prompt (GLM: page-table-grid-furniture); others keep the transcription prompt.
-        const vision: VisionConfig = { ...base, prompt: visionPromptKeyForModel(undefined, route.model) ?? "markdown-transcription" };
+        // A reader with a reviewed profile reads with its own page prompt (GLM: page-table-grid-furniture); others keep the
+        // transcription prompt. A schema run keeps page furniture (schemaSafePromptKey): the read stays a page transcription.
+        const vision: VisionConfig = {
+          ...base,
+          prompt: schemaSafePromptKey(visionPromptKeyForModel(undefined, route.model), state.run.pipeline.outputSchema) ?? "markdown-transcription",
+        };
         if (!HOSTED_OCR_PROVIDERS.has(route.provider)) {
           console.error(`[ocr] ${purpose} reader refused: DOCSLURP_OCR_ESCALATION_MODEL must be a hosted, priced model (provider=${route.provider})`);
           refusal ??= new HostedOcrSkipped("disabled", `${purpose} model is not a hosted route`);

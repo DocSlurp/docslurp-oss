@@ -16,7 +16,8 @@ const NAME = String.raw`page[_-](?:header|footer|number)`;
 const MAX_SPAN = 600;
 const SPAN = String.raw`<(${NAME})(?:\s[^<>]{0,80})?>((?:(?!<\/?page[_-])[^]){0,${MAX_SPAN}}?)<\/\1\s*>`;
 const LINE_SPAN = new RegExp(String.raw`^[ \t]*${SPAN}[ \t]*(?:\r?\n|$)`, "gim");
-const INLINE_SPAN = new RegExp(String.raw`[ \t]*${SPAN}`, "gi");
+// Starts only at the first blank of a run, so a long run of spaces before a tag stays linear.
+const INLINE_SPAN = new RegExp(String.raw`(?<![ \t])[ \t]*${SPAN}`, "gi");
 const STRAY_TAG = new RegExp(String.raw`<\/?${NAME}(?:\s[^<>]{0,80})?\s*\/?>`, "gi");
 const ANY_TAG = new RegExp(String.raw`<\/?${NAME}`, "i");
 const FENCE = /^(?:```|~~~)/;
