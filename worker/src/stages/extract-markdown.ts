@@ -102,6 +102,7 @@ import { runNativePdfShadow } from "../native-pdf/shadow.js";
 import { nativePdfEngineState } from "../native-pdf/loader.js";
 import { logNativePdfFallback } from "../native-pdf/types.js";
 import { isDocumentLevelFailure, RunPolicyError } from "../lib/document-failure.js";
+import { ExtractorsFailedError } from "../lib/trusted-document-failure.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { reportExtractionDecision, summarizeNativePdfShadow, type NativePdfStageStats } from "../native-pdf/telemetry.js";
@@ -669,8 +670,11 @@ export class ExtractMarkdownStage implements Stage {
                       : "unavailable"
                     : "skipped";
                   const failure = `${plannedExtractors.primary.label}=${errA}, ${secondaryLabel}=${errB}`;
-                  // A failed OCR read fails the image: no other reader stands in for it.
-                  throw new Error(`no extractor produced output: ${failure}`);
+                  // A failed OCR read fails the image: no other reader stands in for it. The sole reader's own error
+                  // goes along (never as `cause`, which retry classification walks), so the stored failure code can say
+                  // why: an OCR input refusal is the source's.
+                  throw new ExtractorsFailedError(`no extractor produced output: ${failure}`,
+                    !plannedExtractors.secondary && errA instanceof Error ? errA : undefined);
                 }
 
                 try {
