@@ -537,6 +537,8 @@ def _exif_method(image):
 
 JPEG_SEQUENTIAL_SOF = (0xC0, 0xC1)
 JPEG_SCAN_CHUNK = 1 << 20
+# The end of entropy-coded data: 0xFF followed by a byte other than a stuffed 0x00, a restart marker or another 0xFF.
+JPEG_SCAN_END = re.compile(rb'\xff[^\x00\xd0-\xd7\xff]')
 
 
 def jpeg_is_single_scan_sequential(fileobj):
@@ -586,16 +588,10 @@ def jpeg_is_single_scan_sequential(fileobj):
                     chunk = fileobj.read(JPEG_SCAN_CHUNK)
                     if len(chunk) < 2:
                         return False
-                    index = chunk.find(b'\xff')
-                    found = None
-                    while index != -1 and index + 1 < len(chunk):
-                        following = chunk[index + 1]
-                        if following != 0x00 and not (0xD0 <= following <= 0xD7) and following != 0xFF:
-                            found = index
-                            break
-                        index = chunk.find(b'\xff', index + 1)
+                    # One C-level search per chunk: crafted 0xFF fill never costs a Python step per byte.
+                    found = JPEG_SCAN_END.search(chunk)
                     if found is not None:
-                        fileobj.seek(chunk_start + found)
+                        fileobj.seek(chunk_start + found.start())
                         break
                     # Keep a trailing 0xFF for the next chunk.
                     fileobj.seek(chunk_start + len(chunk) - 1)
@@ -626,7 +622,9 @@ def open_image(rt, fileobj, max_pixels, max_jpeg_pixels=0):
         raise InputRefused('decode-failed') from None
     if image.format not in ALLOWED_IMAGE_FORMATS:
         raise InputRefused('unsupported-format')
-    single_scan = image.format == 'JPEG' and jpeg_is_single_scan_sequential(fileobj)
+    # Parsed only when the larger JPEG cap could matter: a JPEG within the full-size cap never pays for the scan.
+    width, height = image.size
+    single_scan = image.format == 'JPEG' and width * height > max_pixels and jpeg_is_single_scan_sequential(fileobj)
     _check_size(image.size, pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan))
     image.docslurp_pixel_limit = pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan)
     return image

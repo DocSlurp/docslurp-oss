@@ -540,6 +540,18 @@ class MaliciousInputTest(OcrCliCase):
         proc, _, _ = self.run_cli(self.write('larger.jpg', jpeg_with_dimensions(15000, 15000)))
         self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
 
+    def test_jpeg_marker_scan_is_fast_on_crafted_fill(self):
+        # A scan padded with megabytes of 0xFF bytes and stuffed FF 00 pairs must not cost a Python step per byte.
+        spec = importlib.util.spec_from_file_location('docslurp_ocr_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        data = bytearray(jpeg_with_dimensions(64, 64))
+        del data[-2:]
+        data += b'\xff' * (10 << 20) + b'\xff\x00' * (5 << 20) + b'\xff\xd9'
+        started = time.monotonic()
+        module.jpeg_is_single_scan_sequential(io.BytesIO(bytes(data)))
+        self.assertLess(time.monotonic() - started, 2.0)
+
     def test_progressive_jpeg_keeps_the_full_size_cap(self):
         # A progressive (or multi-scan) JPEG buffers every full-resolution coefficient whatever the draft scale: a 3 MB
         # progressive CMYK file declaring 200 MP peaked at 1.6 GB before the models loaded. Over 64 MP it is refused.
