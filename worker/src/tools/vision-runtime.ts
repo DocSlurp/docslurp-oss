@@ -1,4 +1,4 @@
-import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
+import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
@@ -862,8 +862,10 @@ async function sendRouteVisionRequest(
   // catalog, or an unknown hosted destination, is refused here: nothing is admitted or sent.
   const imageSize = route.runtime === "local-cli" ? null : await readImageSize(args.imagePath);
   if (args.maxImageTokens !== undefined) {
-    // Unknown size counts as the largest raster (visionImageTokenBound), so it is refused: fail closed.
-    const imageTokens = visionImageTokenBound(imageSize?.widthPx && imageSize.heightPx ? imageSize : null, model);
+    // Unknown size counts as the largest raster (visionImageTokenBound), so it is refused: fail closed. The limit
+    // measures the image as sent, before a provider's documented downscale (`maxPatches`), which only bounds price.
+    const sized = imageSize?.widthPx && imageSize.heightPx ? imageSize : null;
+    const imageTokens = visionImageTokens(model, sized, { asSent: true }) ?? visionImageTokenBound(sized, model);
     if (imageTokens > args.maxImageTokens) throw new VisionImageOverBudgetError(model, imageTokens, args.maxImageTokens);
   }
   // Profiles describe page transcription: a schema-field or task prompt keeps the generic request, so it is never dropped.

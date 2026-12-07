@@ -167,6 +167,15 @@ describe("page evidence decisions", () => {
     expect(pageTableDecision(EDGE["thin-rule build, no walker grid"]!.evidence(), { markdownTables: rows(6) })).not.toHaveProperty("tablesBesideGrids");
   });
 
+  it("counts the ruled grids page facts know, whatever the decision, and only when there are some", () => {
+    const rows = (n: number): PageTable[] => [{ rows: n, columns: 3, coverage: null }];
+    expect(pageTableDecision(EDGE["thin-rule build, walker table"]!.evidence())).toMatchObject({ decision: "table", ruledGrids: 1 });
+    // A grid whose rules do not connect, or unknown grids: no ruled grid.
+    expect(pageTableDecision(EDGE["thin-rule build, no walker grid"]!.evidence(), { markdownTables: rows(6) })).not.toHaveProperty("ruledGrids");
+    expect(pageTableDecision(EDGE["truncated grids"]!.evidence(), { markdownTables: rows(6) })).not.toHaveProperty("ruledGrids");
+    expect(pageTableDecision(null, { markdownTables: rows(6) })).not.toHaveProperty("ruledGrids");
+  });
+
   it("the router's table rule score is never lowered, and full on the table path", () => {
     expect(routerTableRuleScore(EDGE["thin-rule build, walker table"]!.evidence())).toBe(5);
     // Known no table leaves the source's own score (the router's rule may still say table): never a removed table route.

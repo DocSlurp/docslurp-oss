@@ -285,6 +285,16 @@ with the grid prompt reads hard tables better (+3 to +5 on three table scorers)
 at about half Luna's pages per $1 and twice its p50 latency, which is why only
 table pages take it.
 
+Of the table pages, the reader takes those whose page facts know a ruled grid
+(connected vertical and horizontal rules; routing signal `grid:ruled`). Every
+other table page is read whole by the run's own read. Against the run's own
+read, Luna reads ruled grids better and whitespace or horizontal-rule financial
+statements and scientific tables worse (it splits currency signs into their own
+columns and reads multi-level headers into extra rows).
+`DOCSLURP_TABLE_PAGE_READER_PAGES=all` (default `ruled`) sends every table page
+to the reader. Page tasks carry the choice (`tableReader`); a task queued before
+the setting existed keeps the reader.
+
 In Smartest, every table page is read whole this way, born-digital pages
 included, not only the pages whose own evidence authorized a read (scans, raster
 pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
@@ -331,8 +341,11 @@ different widths, the same image is read again by the table page reader
 - Page records carry `tablePageReader` `escalated:<trigger>` or
   `kept:<reason>`; the second read's usage row carries
   `luna-low:escalation:<trigger>`; the worker logs `[table-escalation]` per page.
-- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `on`). `shadow` runs the
-  check and logs its decision without a second read.
+- `DOCSLURP_TABLE_ESCALATION=on|shadow|off` (default `shadow`). `shadow` runs the
+  check and logs its decision without a second read. A scan carries no ruling
+  signal, and escalating every triggered page gained on ruled forms and
+  statements but lost more on whitespace financial, scientific and multilingual
+  tables, so the default only logs.
   `DOCSLURP_TABLE_PAGE_READER=off` turns escalation off too. With `on`, the
   worker refuses to start unless migration
   `20261206T0010_vision_attempts_table_escalation_purpose` is applied.
