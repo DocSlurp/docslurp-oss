@@ -35,8 +35,19 @@ describe("bounded video policies",()=>{
   it("clamps project settings to the policy and bounds total candidate work",()=>{
     const p=videoPolicy(600,{maxFrames:1200,imagesPerCall:32,scanFps:10});expect(p.frames).toBe(120);expect(p.images).toBe(24);
     expect(videoPolicy(7200,{scanFps:10}).scanFps).toBe(2);
+    expect(videoPolicy(60,{scanFps:10}).scanFps).toBe(2);
+    expect(videoPolicy(60,{scanFps:.5}).scanFps).toBe(.5);
     expect(()=>videoPolicy(7201)).toThrow();expect(()=>videoPolicy(30,{scanFps:NaN})).toThrow();
     expect(()=>selectVideoFrames([{seconds:NaN,delta:0,area:0,tile:0,histogram:0}],p)).toThrow();
+  });
+  it("never lets a setting split frames into more vision calls than the preset", () => {
+    const preset=videoPolicy(600);
+    for (const settings of [{imagesPerCall:1},{maxVisualTokensPerCall:2048},{maxClipSeconds:1}]) {
+      const p=videoPolicy(600,settings);
+      expect([p.images,p.visualTokens,p.clipSeconds]).toEqual([preset.images,preset.visualTokens,preset.clipSeconds]);
+      const frames=Array.from({length:120},(_,i)=>({seconds:i*5,delta:.1,area:0,tile:0,histogram:0}));
+      expect(packVideoFrames(frames,p)).toHaveLength(packVideoFrames(frames,preset).length);
+    }
   });
 });
 describe("vision usage transport",()=>{
