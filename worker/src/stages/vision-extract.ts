@@ -1,7 +1,8 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
-import { isTablePage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
+import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
+import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -208,8 +209,13 @@ export interface LegacyPageHints {
   figurePages?: ReadonlySet<number>;
   /** Built from page triage (legacyPageHints): without it no page is known not to be a figure, so none goes to the reader. */
   triaged?: boolean;
-  /** Pages page routing marks table-bearing (lib/table-page-reader.ts isTablePage): read by the table page reader when on. */
+  /** Pages page routing marks table-bearing (lib/table-page-reader.ts isTablePage). */
   tablePages?: ReadonlySet<number>;
+  /**
+   * The table pages the table page reader reads when it is on (isTableReaderPage: ruled grids by default). Absent: every
+   * table page (hints built before the reader's page setting).
+   */
+  tableReaderPages?: ReadonlySet<number>;
   /** Pages whose read may escalate to the table page reader (lib/table-escalation.ts cascadePages), and why. */
   cascadePages?: ReadonlyMap<number, CascadeReason>;
   /** Pages of the document vision reads (sizes the per-document escalation cap); absent: the document's page count. */
@@ -235,8 +241,10 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
   const encodingReadPages = new Set<number>();
   const figurePages = new Set<number>();
   const tablePages = new Set<number>();
+  const tableReaderPages = new Set<number>();
   for (const page of pages) {
     if (isTablePage(page)) tablePages.add(page.pageNumber);
+    if (isTableReaderPage(page)) tableReaderPages.add(page.pageNumber);
     // Stored triage of an earlier release only (figurePages).
     if (page.route === "chart-or-figure" || page.route === "image-heavy") figurePages.add(page.pageNumber);
     // A read the encodings alone authorized takes their budget, even where a table-leak signal also rides on it.
@@ -249,7 +257,7 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
       fallbackTextPages.add(page.pageNumber);
     }
   }
-  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages,
+  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages, tableReaderPages,
     cascadePages: cascadePages(pages, tablePages), triaged: true };
 }
 
@@ -310,7 +318,7 @@ export function taskReadPurpose(hints: Pick<LegacyPageHints, "tableRescuePages" 
  * so the page is admitted as the document's own run would admit it (budgetedReadPurpose).
  */
 export function pageTaskHints(
-  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableCascade"> &
+  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableReader" | "tableCascade"> &
     Partial<Pick<import("../temporal/shared.js").VisionPageTask, "pageCount" | "visionPages">>,
   trusted: "encoding-read" | "table-rescue" | null = null,
 ): LegacyPageHints {
@@ -325,6 +333,8 @@ export function pageTaskHints(
     tableRescuePages: page(purpose === "table-rescue"),
     encodingReadPages: page(purpose === "encoding-read"),
     tablePages: page(task.tablePage),
+    // A payload from before the reader's page setting carries no `tableReader`: its table page keeps the reader.
+    tableReaderPages: page(task.tablePage && task.tableReader !== false),
     // A table page is read by the table page reader directly; it never also escalates.
     cascadePages: new Map(task.tableCascade && !task.tablePage && CASCADE_REASONS.has(task.tableCascade) ? [[task.pageNumber, task.tableCascade]] : []),
     ...(typeof task.visionPages === "number" && Number.isInteger(task.visionPages) && task.visionPages > 0 ? { visionPages: Math.min(task.visionPages, MAX_TASK_VISION_PAGES) }
@@ -342,6 +352,12 @@ const CASCADE_REASONS: ReadonlySet<string> = new Set<CascadeReason>(["scan", "ne
  * table page's neighbour), or an uploaded image, which vision reads whole with no text layer to route on. A table page is
  * read by the table page reader directly and never escalates.
  */
+/** Whether the table page reader reads this table page (hints without `tableReaderPages`: every table page). */
+export function tableReaderOf(hints: Pick<LegacyPageHints, "tablePages" | "tableReaderPages">, pageNumber: number): boolean {
+  if (!hints.tablePages?.has(pageNumber)) return false;
+  return hints.tableReaderPages ? hints.tableReaderPages.has(pageNumber) : true;
+}
+
 export function cascadeReasonFor(hints: Pick<LegacyPageHints, "cascadePages" | "tablePages">, pageNumber: number): CascadeReason | null {
   if (hints.tablePages?.has(pageNumber)) return null;
   return hints.cascadePages?.get(pageNumber) ?? null;
@@ -432,7 +448,7 @@ export class VisionExtractStage implements Stage {
         }
         // The budget each routed page's read is admitted under: the plan's stamped assignments and page triage, stricter wins.
         // Page triage also says which pages are table pages, read by the table page reader as on the triage path.
-        const { budgets, complete, tablePages } = await this.loadDocumentReadBudgets(state, document, routed.plan);
+        const { budgets, complete, tablePages, tableReaderPages } = await this.loadDocumentReadBudgets(state, document, routed.plan);
         if (!complete) throw new Error("Could not read the persisted vision budgets");
         const fanOut = [...groupsByPage.entries()]
           .filter(([page, groups]) => groups.length === 1 && !routed.execution.fallbackPages.includes(page))
@@ -450,7 +466,7 @@ export class VisionExtractStage implements Stage {
             vision: visionConfigForModel(vision, group!.modelUri),
             payloadVersion: VISION_PAGE_TASK_PAYLOAD_VERSION,
             ...(budgets.get(pageNumber) ? { readPurpose: budgets.get(pageNumber)! } : {}),
-            ...(tablePages.has(pageNumber) ? { tablePage: true } : {}),
+            ...(tablePages.has(pageNumber) ? { tablePage: true, tableReader: tableReaderPages.has(pageNumber) } : {}),
           });
         }
         continue;
@@ -477,7 +493,8 @@ export class VisionExtractStage implements Stage {
           ...(routing.hints.inkCheckPages.has(pageNumber) ? { inkCheck: true } : {}),
           ...(routing.hints.fallbackTextPages.has(pageNumber) ? { fallbackText: true } : {}),
           ...(routing.hints.vmOcrPages?.has(pageNumber) ? { vmOcr: true } : {}),
-          ...(routing.hints.tablePages?.has(pageNumber) ? { tablePage: true } : {}),
+          ...(routing.hints.tablePages?.has(pageNumber)
+            ? { tablePage: true, tableReader: tableReaderOf(routing.hints, pageNumber) } : {}),
           ...(cascadeReasonFor(routing.hints, pageNumber)
             ? { tableCascade: cascadeReasonFor(routing.hints, pageNumber)!, visionPages: routing.selectedPages.length } : {}),
           // The budgeted purpose travels with the task (payload version 2); runPageTask checks it against the plan data.
@@ -546,13 +563,14 @@ export class VisionExtractStage implements Stage {
    * the triage it read was complete (no classification, or one that parsed).
    */
   private async loadDocumentReadBudgets(state: WorkflowState, document: import("../models.js").Document, plan: RoutePlan | null):
-    Promise<{ budgets: Map<number, "encoding-read" | "table-rescue">; complete: boolean; tablePages: ReadonlySet<number> }> {
+    Promise<{ budgets: Map<number, "encoding-read" | "table-rescue">; complete: boolean; tablePages: ReadonlySet<number>; tableReaderPages: ReadonlySet<number> }> {
     try {
       const adaptive = await this.loadAdaptiveRouting(state, document.id, { strict: true });
       const triage = adaptive ? legacyPageHints(adaptive.pages) : null;
-      return { budgets: mergedReadBudgets(triage, plan?.assignments ?? []), complete: true, tablePages: triage?.tablePages ?? new Set() };
+      return { budgets: mergedReadBudgets(triage, plan?.assignments ?? []), complete: true, tablePages: triage?.tablePages ?? new Set(),
+        tableReaderPages: triage?.tableReaderPages ?? new Set() };
     } catch {
-      return { budgets: new Map(), complete: false, tablePages: new Set() };
+      return { budgets: new Map(), complete: false, tablePages: new Set(), tableReaderPages: new Set() };
     }
   }
 
@@ -1246,6 +1264,17 @@ export class VisionExtractStage implements Stage {
         needed = true;
       }
     }
+    // Smartest reads an invisible OCR layer's scan whole as it reads a scan without one (lib/ocr-layer-page-reader.ts): the
+    // run's own vision read, and a failed read keeps the layer. After the table pages, before regions.
+    let ocrLayerPageReads: number[] = [];
+    if (routingV2 && routing !== null && pdf && transcription && smartestOcrLayerVisionAllowed(state.run.pipeline)) {
+      ocrLayerPageReads = smartestOcrLayerPageReads(routing.pages, { exclude: new Set(selectedPages), pageCount });
+      if (ocrLayerPageReads.length) {
+        selectedPages = [...selectedPages, ...ocrLayerPageReads];
+        if (!needed) reason = OCR_LAYER_PAGE_READ_REASON;
+        needed = true;
+      }
+    }
     const mixedRegions = routingV2 && mixedRasterRegionsEnabled() && routing !== null && pdf &&
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
@@ -1335,6 +1364,7 @@ export class VisionExtractStage implements Stage {
         documentComplexity: routing?.documentComplexity ?? null,
         routingVersion: routingVersion(routingV2),
         ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
+        ...(ocrLayerPageReads.length ? { ocrLayerPageReads: countSelected(ocrLayerPageReads, selectedPages) } : {}),
       },
     });
 
@@ -1565,6 +1595,7 @@ export class VisionExtractStage implements Stage {
       fallbackTextPages: triage ? triage.fallbackTextPages : new Set(),
       // Table pages take the table page reader on their whole-page reads, as fanned-out page tasks do (planPageTasks).
       ...(triage?.tablePages ? { tablePages: triage.tablePages } : {}),
+      ...(triage?.tableReaderPages ? { tableReaderPages: triage.tableReaderPages } : {}),
       // Budgeted pages keep their durable budget on every routed read: groups, fallbacks and executor regions.
       ...budgetHints(mergedReadBudgets(triage, routed.plan.assignments)),
     };
@@ -1997,7 +2028,7 @@ export class VisionExtractStage implements Stage {
         const pageImage = { imagePath, mimeType: page.mimeType, pageNumber: page.pageNumber, artifactUri: page.artifactUri,
           widthPx: image.widthPx, heightPx: image.heightPx };
         const [purpose, limits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
-        const tableRead = hints.tablePages?.has(page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+        const tableRead = tableReaderOf(hints, page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
         const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, page.pageNumber) : null;
         const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
         const output = tableRead

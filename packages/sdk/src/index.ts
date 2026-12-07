@@ -238,7 +238,7 @@ export type UploadMediaEstimate = {
   videoMinutes: number;
   /** True when a duration was not supplied and was guessed from the file size. */
   durationsAssumed: boolean;
-  /** Whether the project reads sampled video frames, which triples a video minute's price. */
+  /** Whether the project reads sampled video frames, which raises a video minute's price above an audio minute's. */
   videoFrames: boolean;
   /** `low` reads video from its audio track only; `high` also reads frames. */
   credits: { low: number; high: number };

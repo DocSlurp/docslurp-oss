@@ -81,6 +81,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "ocr-layer-scan",
       "ocr-not-authorized"
      ]
     },
@@ -110,6 +111,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "ocr-layer-scan",
       "ocr-not-authorized"
      ]
     },
@@ -426,6 +428,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -438,6 +441,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -7376,6 +7380,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -7390,6 +7395,7 @@
      "signals": [
       "encoding-math-grid",
       "encoding-math:text",
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9548,6 +9554,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9568,6 +9575,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9750,6 +9758,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9770,6 +9779,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "ocr-not-authorized",
       "table-markers"
      ]
@@ -9826,6 +9836,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9838,6 +9849,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9950,6 +9962,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -9962,6 +9975,7 @@
      "hint": "layout-aware",
      "read": false,
      "signals": [
+      "grid:ruled",
       "numeric-heavy",
       "ocr-not-authorized",
       "table-markers"
@@ -10328,6 +10342,7 @@
     "hint": "layout-aware",
     "read": false,
     "signals": [
+     "grid:ruled",
      "ocr-not-authorized",
      "table-markers"
     ]
