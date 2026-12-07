@@ -139,10 +139,11 @@ describe("structured extraction with page furniture", () => {
   const document = { id: "doc", userId: "user", runId: "run", filename: "footer-only.pdf", mimeType: "application/pdf", pageCount: 2, sourceKey: "s", pageCountSource: "counted" } as Document;
   const finalMarkdown = FINAL_PAGES.map((lines) => lines.join("\n\n")).join("\f");
 
-  function setup(withReconciliation: boolean, options: { piiPolicy?: Record<string, unknown>; recordDocumentId?: string; imageOnly?: { firstPass: string | null; recordSlot?: boolean; mixed?: boolean } } = {}) {
+  function setup(withReconciliation: boolean, options: { piiPolicy?: Record<string, unknown>; recordDocumentId?: string; imageOnly?: { firstPass: string | null; recordSlot?: boolean; mixed?: boolean }; final?: string[][]; removed?: string | null } = {}) {
     const objects = new Map<string, unknown>([
-      ["markdown/doc.md", finalMarkdown],
-      ["canonical-reconciled/doc.json", canonical(FINAL_PAGES)],
+      ["markdown/doc.md", options.final ? options.final.map((lines) => lines.join("\n\n")).join("\f") : finalMarkdown],
+      ["canonical-reconciled/doc.json", canonical(options.final ?? FINAL_PAGES)],
+      ...(typeof options.removed === "string" ? [["doppler/doc/furniture.jsonl", options.removed] as [string, unknown]] : []),
       // An image-only document read straight by vision: the canonical document before vision has no text.
       ["canonical/doc.json", options.imageOnly ? canonical(options.imageOnly.mixed ? [SOURCE_PAGES[0]!, []] : [[], []]) : canonical(SOURCE_PAGES)],
       ...(options.imageOnly?.firstPass != null ? [["doppler/doc/document.md", options.imageOnly.firstPass] as [string, unknown]] : []),
@@ -169,8 +170,80 @@ describe("structured extraction with page furniture", () => {
     state.artifactLedger.recordDocument(document.id, "canonical-document", "s3://bucket/canonical-reconciled/doc.json");
     if (withReconciliation) state.artifactLedger.recordDocument(document.id, "canonical-reconciliation", "s3://bucket/canonical-reconciliation/doc.json");
     if (options.imageOnly && (options.imageOnly.firstPass != null || options.imageOnly.recordSlot)) state.artifactLedger.recordDocument(document.id, "doppler-markdown", "s3://bucket/doppler/doc/document.md");
+    if (options.removed !== undefined) state.artifactLedger.recordDocument(document.id, "doppler-furniture", "s3://bucket/doppler/doc/furniture.jsonl");
     return { storage, state, objects };
   }
+
+  // The born-digital footer-only fixture read from its text layer: Doppler removed the identical running header on both
+  // pages (and kept the footer, whose page number differs), and no page went through vision.
+  const BORN_DIGITAL_FINAL = SOURCE_PAGES.map((lines) => lines.slice(1));
+  const removedHeaders = (text = "Example Corp - Form DS-4417 Rev. 03/2026") => [
+    JSON.stringify({ type: "header", schema: "doppler-furniture/1" }),
+    JSON.stringify({ type: "line", page: 1, edge: "top", text }),
+    JSON.stringify({ type: "line", page: 2, edge: "top", text }),
+    JSON.stringify({ type: "end", lines: 2, truncated: false }),
+  ].join("\n") + "\n";
+
+  it("finds a field printed only in a repeated running header Doppler removed from a text-layer read", async () => {
+    const { storage, state, objects } = setup(false, { final: BORN_DIGITAL_FINAL, removed: removedHeaders() });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).toContain("Page 1: Example Corp - Form DS-4417 Rev. 03/2026");
+    expect(request.prompt).toMatch(/<<<page-furniture [0-9a-f]{16}>>>/);
+    // The footer is still in the Markdown, so it is not repeated as furniture.
+    expect(request.prompt).not.toContain("Page 1: Invoice Ref");
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
+    expect(envelope.fields.formNumber!.value).toBe("DS-4417");
+    expect(envelope.fields.invoiceRef!.value).toBe("INV-2026-0042");
+    // The document's Markdown is not rewritten.
+    expect(objects.get("markdown/doc.md")).toBe(BORN_DIGITAL_FINAL.map((lines) => lines.join("\n\n")).join("\f"));
+  });
+
+  it("adds Doppler's removed lines to what vision reconciliation dropped, once each", async () => {
+    const { storage, state } = setup(true, { removed: removedHeaders("Example Corp — Form DS-4417 Rev. 03/2026") });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt.match(/Page 1: Example Corp — Form DS-4417/g)).toHaveLength(1);
+    expect(request.prompt).toContain("Page 2: Invoice Ref INV-2026-0042 · Page 2 of 2");
+  });
+
+  it("gives Doppler's removed lines no context on a run with a PII policy", async () => {
+    const { storage, state } = setup(false, { final: BORN_DIGITAL_FINAL, removed: removedHeaders(), piiPolicy: { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+    expect(request.prompt).not.toContain("Form DS-4417");
+  });
+
+  it("reads the Markdown alone when the removed-lines file is missing or refused", async () => {
+    for (const removed of [null, "not a furniture stream\n", removedHeaders().replace("doppler-furniture/1", "doppler-furniture/9")]) {
+      vi.mocked(generateOpenRouterText).mockClear();
+      const { storage, state, objects } = setup(false, { final: BORN_DIGITAL_FINAL, removed });
+      await new StructuredExtractStage(storage, config).run(state);
+      const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+      expect(request.prompt).not.toContain("page-furniture");
+      expect((objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> }).fields.invoiceRef!.value).toBe("INV-2026-0042");
+    }
+  });
+
+  it("fails the document on a transient error reading the removed-lines file", async () => {
+    const { storage, state, objects } = setup(false, { final: BORN_DIGITAL_FINAL, removed: removedHeaders() });
+    const getBytes = storage.getBytes.bind(storage);
+    (storage as unknown as { getBytes: (key: string) => Promise<Buffer> }).getBytes = async (key: string) => {
+      if (key === "doppler/doc/furniture.jsonl") throw Object.assign(new Error("throttled"), { name: "SlowDown" });
+      return getBytes(key);
+    };
+    await new StructuredExtractStage(storage, config).run(state).catch(() => undefined);
+    expect(vi.mocked(generateOpenRouterText)).not.toHaveBeenCalled();
+    expect(objects.has("user/run/structured/doc.json")).toBe(false);
+  });
+
+  it("drops a removed line the final page still has", async () => {
+    const { storage, state } = setup(false, { final: BORN_DIGITAL_FINAL, removed: removedHeaders("Invoice Ref INV-2026-0042 · Page 1 of 2") });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("Page 1: Invoice Ref");
+  });
 
   beforeEach(() => {
     vi.mocked(generateOpenRouterText).mockReset();

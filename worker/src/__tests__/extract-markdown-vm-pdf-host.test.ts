@@ -18,7 +18,7 @@ import type { CommandPlan, CommandRunner } from "../tools/runner.js";
 import { PRODUCER_MARKER, docLine, figurePage, fullFixture, jsonl, runLine, scanPage, textPage } from "../test/doppler-page-facts-fixture.js";
 import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
 import { PAGE_BILLING_RULES_SLOT } from "../db/page-base-fee.js";
-import { DOPPLER_PAGE_FACTS_SLOT } from "../extractors/doppler-figures.js";
+import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT } from "../extractors/doppler-figures.js";
 import { DOPPLER_MATH_FLAGS, dopplerFlagBit } from "../lib/doppler-encoding-facts.js";
 import { dopplerPageFactsJsonl, parseDopplerPageFacts } from "../lib/doppler-page-facts.js";
 
@@ -43,7 +43,7 @@ function run(documentExtraction: Record<string, unknown> = {}): ProjectRun {
   } as ProjectRun;
 }
 
-async function harness(providerResult: { ocrPages?: unknown; layoutFacts?: unknown; pageFacts?: unknown; markdown: string }, documentExtraction: Record<string, unknown> = {}, documentOverrides: Partial<Document> = {}) {
+async function harness(providerResult: { ocrPages?: unknown; layoutFacts?: unknown; pageFacts?: unknown; furniture?: unknown; markdown: string }, documentExtraction: Record<string, unknown> = {}, documentOverrides: Partial<Document> = {}) {
   const scratch = await mkdtemp(path.join(tmpdir(), "docslurp-vm-pdf-host-test-"));
   const calls: string[] = [];
   const commands: CommandPlan[] = [];
@@ -62,7 +62,8 @@ async function harness(providerResult: { ocrPages?: unknown; layoutFacts?: unkno
       acceptSandboxedPdfResult(command.sandboxedPdf as SandboxedPdfJob,
         { exitCode: 0, stdout: "", stderr: "", ...(providerResult.ocrPages !== undefined ? { ocrPages: providerResult.ocrPages as number[] } : {}),
           ...(providerResult.layoutFacts !== undefined ? { layoutFacts: providerResult.layoutFacts } : {}),
-          ...(providerResult.pageFacts !== undefined ? { pageFacts: providerResult.pageFacts } : {}) }, 3);
+          ...(providerResult.pageFacts !== undefined ? { pageFacts: providerResult.pageFacts } : {}),
+          ...(providerResult.furniture !== undefined ? { furniture: providerResult.furniture } : {}) }, 3);
       return { stdout: "", stderr: "" };
     },
   };
@@ -307,6 +308,45 @@ describe("the sandboxed PDF route on the worker host", () => {
       } finally { await h.cleanup(); }
     }
     vi.restoreAllMocks();
+  });
+
+  it("stores Doppler's removed headers as canonical lines beside the Markdown, under the document's own root, and none with a PII policy", async () => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    const raw = [
+      { type: "header", schema: "doppler-furniture/1" },
+      { type: "line", page: 1, edge: "top", text: "Example Corp - Form DS-4417 Rev. 03/2026", producer: "ignored" },
+      { type: "line", page: 7, edge: "top", text: "past the host's page count" },
+      { type: "end", lines: 2, truncated: false },
+    ].map((line) => JSON.stringify(line)).join("\n") + "\n";
+    for (const [overrides, prefix] of [
+      [{ userId: "user-1" }, "user-1/run-1/doppler/doc-1/"],
+      [{ artifactRoot: "extracts/org-9/ex-1" }, "extracts/org-9/ex-1/doppler/doc-1/"],
+    ] as const) {
+      const h = await harness({ markdown: "One\fTwo\fThree", furniture: Buffer.from(raw) }, {}, overrides as Partial<Document>);
+      try {
+        await h.stage.run(h.state);
+        expect(h.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBe(`s3://test/${prefix}furniture.jsonl`);
+        const stored = h.bytes.get(`${prefix}furniture.jsonl`)!.toString("utf8");
+        expect(stored.split("\n").filter(Boolean).map((line) => JSON.parse(line))).toEqual([
+          { type: "header", schema: "doppler-furniture/1" },
+          { type: "line", page: 1, edge: "top", text: "Example Corp - Form DS-4417 Rev. 03/2026" },
+          { type: "end", lines: 1, truncated: false },
+        ]);
+      } finally { await h.cleanup(); }
+    }
+    const pii = await harness({ markdown: "One\fTwo\fThree", furniture: raw });
+    (pii.state.run.pipeline as { piiPolicy?: unknown }).piiPolicy = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
+    try {
+      await pii.stage.run(pii.state);
+      expect(pii.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBeUndefined();
+      expect([...pii.bytes.keys()].filter((key) => key.endsWith("furniture.jsonl"))).toEqual([]);
+    } finally { await pii.cleanup(); }
+    const refused = await harness({ markdown: "One\fTwo\fThree", furniture: "garbage\n" });
+    try {
+      await refused.stage.run(refused.state);
+      expect(refused.state.documentStage("doc-1", "extract-markdown")?.status).toBe("completed");
+      expect(refused.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBeUndefined();
+    } finally { await refused.cleanup(); }
   });
 
   it("keys the page-facts object under the document's own artifact root, never another tenant's", async () => {

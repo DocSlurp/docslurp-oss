@@ -76,7 +76,8 @@ function isCandidateLine(line: string): boolean {
  * can only keep fewer lines.
  */
 export function droppedPageFurniture(args: {
-  source: CanonicalDocument;
+  /** The page text before vision; null when only `fallbackLines` are known (Doppler's removed lines, say). */
+  source: CanonicalDocument | null;
   final: CanonicalDocument;
   pages: readonly number[];
   /**
@@ -84,6 +85,8 @@ export function droppedPageFurniture(args: {
    * vision without a text read before it has an empty source page, while the first pass's OCR still printed its header.
    */
   fallbackLines?: ReadonlyMap<number, readonly string[]>;
+  /** Fallback lines are Markdown (the first pass's OCR text), so their markers are stripped; false for plain text. */
+  fallbackMarkdown?: boolean;
 }): Map<number, string[]> {
   const result = new Map<number, string[]>();
   const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
@@ -93,7 +96,7 @@ export function droppedPageFurniture(args: {
     if (block.pageNumber !== null && (block.metadata as { piiWithheld?: unknown } | null)?.piiWithheld === true) pages.delete(block.pageNumber);
   }
   if (!pages.size) return result;
-  const sourceLines = linesByPage(args.source, pages);
+  const sourceLines = args.source ? linesByPage(args.source, pages) : new Map<number, string[]>();
   const finalLines = linesByPage(args.final, pages);
   let wholeFinal: PageText | null = null;
   for (const pageNumber of [...pages].sort((a, b) => a - b)) {
@@ -126,7 +129,7 @@ export function droppedPageFurniture(args: {
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
       if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;
       seen.add(key);
-      kept.push(fromFallback ? stripMarkdownMarkers(line) : line);
+      kept.push(fromFallback && args.fallbackMarkdown !== false ? stripMarkdownMarkers(line) : line);
     }
     if (kept.length) result.set(pageNumber, kept);
   }
@@ -210,4 +213,25 @@ export function nearMatch(a: string, b: string): boolean {
     previous = current;
   }
   return previous[b.length]! <= budget;
+}
+
+/**
+ * Two pages-to-lines maps as one: `a`'s lines first, then `b`'s lines whose furniture key `a` does not already hold for that
+ * page, at most {@link MAX_LINES_PER_PAGE} a page.
+ */
+export function mergePageFurniture(a: ReadonlyMap<number, readonly string[]>, b: ReadonlyMap<number, readonly string[]>): Map<number, string[]> {
+  const result = new Map<number, string[]>();
+  for (const page of [...new Set([...a.keys(), ...b.keys()])].sort((x, y) => x - y)) {
+    const lines: string[] = [];
+    const keys = new Set<string>();
+    for (const line of [...(a.get(page) ?? []), ...(b.get(page) ?? [])]) {
+      if (lines.length >= MAX_LINES_PER_PAGE) break;
+      const key = furnitureKey(line);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      lines.push(line);
+    }
+    if (lines.length) result.set(page, lines);
+  }
+  return result;
 }

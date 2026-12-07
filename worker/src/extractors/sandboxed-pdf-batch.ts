@@ -47,6 +47,8 @@ export interface SandboxedPdfBatchOptions {
   figures: boolean;
   /** Page facts families to add to basic for every file (SandboxedPdfJob.pageFacts); omitted when page facts are off. */
   pageFacts?: { include: import("../lib/doppler-page-facts.js").DopplerPageFactsFamily[] };
+  /** Return each file's removed running headers and footers (SandboxedPdfJob.furniture); omitted when they are off. */
+  furniture?: true;
 }
 
 export interface SandboxedPdfBatchJob {

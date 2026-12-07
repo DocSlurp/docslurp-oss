@@ -33,9 +33,10 @@ import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { buildEvidenceIndex, locateEvidence } from "../lib/evidence-locator.js";
 import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow } from "../lib/structured-windows.js";
-import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
-import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
-import { DOPPLER_MARKDOWN_SLOT } from "../extractors/doppler-figures.js";
+import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText, readUtf8Artifact } from "./embedding-runtime.js";
+import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, mergePageFurniture, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
+import { DOPPLER_FURNITURE_SLOT, DOPPLER_MARKDOWN_SLOT } from "../extractors/doppler-figures.js";
+import { dopplerFurnitureByPage, parseDopplerFurniture } from "../lib/doppler-furniture.js";
 import { artifactReadFailureKind, findArtifactReadError } from "../lib/artifact-read-error.js";
 
 /** Characters of document text per model read, and the most reads per document (about 800 pages of prose). */
@@ -214,10 +215,11 @@ export class StructuredExtractStage implements Stage {
   ) {}
 
   /**
-   * Edge lines of the pages vision reconciliation changed that the final canonical document no longer has, for the pages
-   * in `pagesInScope` (the pages the windows read; empty means every page).
+   * Running headers and footers the final canonical document no longer has, for the pages in `pagesInScope` (the pages the
+   * windows read; empty means every page): edge lines of the pages vision reconciliation changed, and the lines Doppler
+   * removed from the Markdown as page furniture.
    *
-   * The pre-reconciliation canonical document is never redacted by pii-detect, so a run with a PII policy gets no
+   * Neither source is redacted by pii-detect, so a run with a PII policy gets no
    * furniture context at all (it reads the Markdown alone, as before), and a page the final document withholds is
    * skipped. A record or source that is missing, invalid or belongs to another document gives no context; a transient
    * storage failure fails the stage so it retries instead of answering from less text.
@@ -230,8 +232,57 @@ export class StructuredExtractStage implements Stage {
     pagesInScope: ReadonlySet<number>,
     pageCount: number,
   ): Promise<Map<number, string[]>> {
+    if (state.run.pipeline.piiPolicy?.enabled) return new Map();
+    const reconciled = await this.reconciledFurniture(state, documentId, finalDoc, finalUri, pagesInScope, pageCount);
+    const removed = await this.dopplerRemovedFurniture(state, documentId, finalDoc, pagesInScope, pageCount);
+    return removed.size ? mergePageFurniture(reconciled, removed) : reconciled;
+  }
+
+  /**
+   * The running headers and footers Doppler removed from the Markdown (`furniture.jsonl`, DOPPLER_FURNITURE_SLOT), for the
+   * pages in scope, less any line the final page still has or nearly has. Born-digital pages read from their text layer
+   * lose a repeated header this way without any vision read. A missing slot or a file that is unreadable for good gives
+   * none; a transient storage failure fails the stage so it retries.
+   */
+  private async dopplerRemovedFurniture(
+    state: WorkflowState,
+    documentId: string,
+    finalDoc: CanonicalDocument,
+    pagesInScope: ReadonlySet<number>,
+    pageCount: number,
+  ): Promise<Map<number, string[]>> {
     const none = new Map<number, string[]>();
-    if (state.run.pipeline.piiPolicy?.enabled) return none;
+    const uri = state.artifactLedger.readDocument(documentId, DOPPLER_FURNITURE_SLOT);
+    if (!uri || !Number.isSafeInteger(pageCount) || pageCount < 1) return none;
+    let raw: string;
+    try {
+      raw = await readUtf8Artifact(this.storage, uri);
+    } catch (error) {
+      if (findArtifactReadError(error)?.retryable !== false) throw error;
+      console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`);
+      return none;
+    }
+    const parsed = parseDopplerFurniture(raw, { pageCount });
+    if (!parsed.ok) {
+      console.warn(`[structured-extract] document=${documentId} furniture-context removed-refused reason=${parsed.reason}`);
+      return none;
+    }
+    const byPage = dopplerFurnitureByPage(parsed.furniture);
+    const pages = [...byPage.keys()].filter((page) => !pagesInScope.size || pagesInScope.has(page));
+    if (!pages.length) return none;
+    return droppedPageFurniture({ source: null, final: finalDoc, pages, fallbackLines: byPage, fallbackMarkdown: false });
+  }
+
+  /** Edge lines the vision read dropped: the pre-vision canonical (or the first pass's Markdown) against the final page. */
+  private async reconciledFurniture(
+    state: WorkflowState,
+    documentId: string,
+    finalDoc: CanonicalDocument,
+    finalUri: string | null,
+    pagesInScope: ReadonlySet<number>,
+    pageCount: number,
+  ): Promise<Map<number, string[]>> {
+    const none = new Map<number, string[]>();
     const reconciliationUri = state.artifactLedger.readDocument(documentId, "canonical-reconciliation");
     if (!reconciliationUri) return none;
     let record: { documentId?: unknown; changedPages?: unknown; sourceCanonicalUri?: unknown } | null;

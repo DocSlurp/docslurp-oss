@@ -27,6 +27,8 @@ import {
 import { markFirstPassServedFigures, SANDBOXED_PDF_MAX_MARKDOWN_BYTES, sandboxedPdfLayoutFacts, sandboxedPdfProvider, type SandboxedPdfFigureOutcome, type SandboxedPdfJob, type SandboxedPdfResult } from "../extractors/plugins.js";
 import type { PageLayoutFacts } from "../lib/page-layout-facts.js";
 import { pageFactsForResend } from "../extractors/sandboxed-pdf-page-facts.js";
+import { furnitureForResend } from "../extractors/sandboxed-pdf-furniture.js";
+import { dopplerFurnitureRequested } from "../lib/doppler-furniture.js";
 import { dopplerPageFactsRequest } from "../lib/doppler-page-facts.js";
 import { DOPPLER_MARKDOWN_SLOT, DopplerFigureRejection, disposeDopplerFigureSet, dopplerFigureSlotUris, dopplerSourcePointer, readDopplerFigureDir, storeDopplerFigures, type DopplerFigureStorage } from "../extractors/doppler-figures.js";
 import { figureLedgerHooks, ledgerWriteForFailedFigures, ledgerWriteForStoredFigures, queueAssetLedger } from "../db/document-asset-ledger.js";
@@ -102,6 +104,7 @@ export function firstPassBatchOptions(pipeline: PipelineFeatures, env: NodeJS.Pr
     math: projectWantsMath && env.DOCSLURP_FIRST_PASS_MATH?.trim().toLowerCase() === "on",
     figures: figuresEnabled(pipeline as { figures?: boolean | null }, env) && !!sandboxedPdfProvider()?.figures,
     ...(pageFacts ? { pageFacts } : {}),
+    ...(dopplerFurnitureRequested(env) ? { furniture: true as const } : {}),
   };
 }
 
@@ -488,7 +491,9 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
       await recordBatchPageCount(state, document, event.pages, event.processedPages);
       // Page facts go on as the validated canonical lines (never the guest's raw bytes), to be accepted again when served.
       const resentFacts = pageFactsForResend(batchFileJob(job, event.index)!);
-      const cached: CachedResult = { markdownPath: file.output, result: { ...event.result, ...(sent?.layoutFacts !== undefined ? { layoutFacts: sent.layoutFacts } : {}), ...(resentFacts !== undefined ? { pageFacts: resentFacts } : {}) }, ...(job.options.math ? { glyphs: true } : {}) };
+      // Furniture likewise: the validated canonical lines, or none (never the guest's raw bytes).
+      const resentFurniture = furnitureForResend(batchFileJob(job, event.index)!);
+      const cached: CachedResult = { markdownPath: file.output, result: { ...event.result, furniture: resentFurniture, ...(sent?.layoutFacts !== undefined ? { layoutFacts: sent.layoutFacts } : {}), ...(resentFacts !== undefined ? { pageFacts: resentFacts } : {}) }, ...(job.options.math ? { glyphs: true } : {}) };
       if (persistResults) await persistBatchResult(deps.storage, state, document, cached);
       results.set(key(input.runId, file.documentId), cached);
       cachedKeys.push(key(input.runId, file.documentId));

@@ -1,3 +1,4 @@
+import { dopplerFurnitureRequested } from "../lib/doppler-furniture.js";
 import { authorizeComputeCohort, runBacklogHint } from "../extractors/plugins.js";
 import { firstPassResultGlyphs, serveFirstPassResult } from "../pipeline/first-pass.js";
 import { dopplerBinDir } from "./doppler.js";
@@ -913,7 +914,7 @@ export class CommandRunner {
     const provider = requireSandboxedPdfProvider();
     provider.assertConfigured();
     const pageFacts = dopplerPageFactsRequest();
-    return { binary: provider.id, args: [], available: true, sandboxedPdf: { input: source, output, ...(pageFacts ? { pageFacts } : {}) } };
+    return { binary: provider.id, args: [], available: true, sandboxedPdf: { input: source, output, ...(pageFacts ? { pageFacts } : {}), ...(dopplerFurnitureRequested() ? { furniture: true as const } : {}) } };
   }
 
   async extractText(source: string, pages: number, preservePageBreaks = false): Promise<CommandPlan> {
