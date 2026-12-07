@@ -316,8 +316,10 @@ The host parses it with a strict reader (`worker/src/lib/doppler-furniture.ts`):
 the host's page count, at most 8 lines a page, 512 characters a line and 20,000 lines a document, pages within the host's
 own count. Control and direction characters and runs of `<<<` or `>>>` become spaces. A refused stream is dropped and never
 fails the run. What it keeps is stored as canonical lines at `doppler/<document>/furniture.jsonl` (slot
-`doppler-furniture`), never on a run with a PII policy. Structured extraction appends the lines a page's final text does not
-still carry, as untrusted context between run-derived markers. They are never billed, routed on or written to the Markdown.
+`doppler-furniture`), never on a run with a PII policy (which also never asks for them or keeps them in the first-pass replay
+cache). Structured extraction reads that file only at the document's own key, bounded by the same byte budget, and appends
+the lines a page's final text does not contain whole, as untrusted context between run-derived markers; evidence cites a
+furniture page only when its line was in a read. `DOCSLURP_DOPPLER_FURNITURE=off` also stops that read. They are never billed, routed on or written to the Markdown.
 
 ## Page router
 

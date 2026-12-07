@@ -52,3 +52,38 @@ describe("sandboxed PDF furniture", () => {
     expect(firstPassBatchOptions({} as never, { DOCSLURP_DOPPLER_FURNITURE: "off" }).furniture).toBeUndefined();
   });
 });
+
+describe("first-pass furniture under a PII policy", () => {
+  const pii = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
+
+  it("does not ask the batch for removed lines on a run with a PII policy", () => {
+    expect(firstPassBatchOptions({ piiPolicy: pii } as never, {}).furniture).toBeUndefined();
+  });
+
+  it("never persists removed lines in the replay cache on a run with a PII policy", async () => {
+    const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+    const path = await import("node:path");
+    const { WorkflowState } = await import("../pipeline/pipeline.js");
+    const { persistBatchResult } = await import("../pipeline/first-pass.js");
+    const dir = await mkdtemp(path.join((await import("node:os")).tmpdir(), "furniture-persist-"));
+    try {
+      const markdownPath = path.join(dir, "doc.md");
+      await writeFile(markdownPath, "One\fTwo");
+      const furniture = stream(header(1), { type: "end", lines: 1, truncated: false });
+      const document = { id: "doc-1", userId: "user-1", runId: "run-1" };
+      for (const policy of [pii, undefined]) {
+        const stored = new Map<string, unknown>();
+        const storage = { bucket: "b", uri: (key: string) => `s3://b/${key}`, putJson: async (key: string, value: unknown) => void stored.set(key, value) };
+        const state = WorkflowState.create({ id: "run-1", orgId: "org", userId: "user-1", projectId: "p", spentCents: 0, stats: {}, artifacts: {},
+          pipeline: policy ? { piiPolicy: policy } : {} } as never, [document as never]);
+        await persistBatchResult(storage as never, state, document as never, { markdownPath, result: { ...base, furniture } } as never);
+        const [value] = [...stored.values()] as Array<{ result: { furniture?: unknown } }>;
+        expect(JSON.stringify(value)).toContain('"markdown":"One\\fTwo"');
+        if (policy) expect(JSON.stringify(value)).not.toContain("DS-4417");
+        else expect(value!.result.furniture).toBe(furniture);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

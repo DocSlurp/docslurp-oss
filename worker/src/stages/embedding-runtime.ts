@@ -335,7 +335,7 @@ export function artifactKeyOf(storage: ArtifactStore, artifactUri: string): stri
   }
 }
 
-export async function readUtf8Artifact(storage: ArtifactStore, artifactUri: string): Promise<string> {
+async function readUtf8Artifact(storage: ArtifactStore, artifactUri: string): Promise<string> {
   const key = artifactKeyOf(storage, artifactUri);
   let data: Buffer;
   try {

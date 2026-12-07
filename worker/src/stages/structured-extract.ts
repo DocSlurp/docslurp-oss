@@ -33,10 +33,10 @@ import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { buildEvidenceIndex, locateEvidence } from "../lib/evidence-locator.js";
 import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow } from "../lib/structured-windows.js";
-import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText, readUtf8Artifact } from "./embedding-runtime.js";
-import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, mergePageFurniture, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
-import { DOPPLER_FURNITURE_SLOT, DOPPLER_MARKDOWN_SLOT } from "../extractors/doppler-figures.js";
-import { dopplerFurnitureByPage, parseDopplerFurniture } from "../lib/doppler-furniture.js";
+import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
+import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, furnitureShownInWindow, mergePageFurniture, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
+import { DOPPLER_FURNITURE_SLOT, DOPPLER_MARKDOWN_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
+import { dopplerFurnitureByPage, dopplerFurnitureByteBudget, dopplerFurnitureRequested, parseDopplerFurniture } from "../lib/doppler-furniture.js";
 import { artifactReadFailureKind, findArtifactReadError } from "../lib/artifact-read-error.js";
 
 /** Characters of document text per model read, and the most reads per document (about 800 pages of prose). */
@@ -231,10 +231,11 @@ export class StructuredExtractStage implements Stage {
     finalUri: string | null,
     pagesInScope: ReadonlySet<number>,
     pageCount: number,
+    document: import("../models.js").Document,
   ): Promise<Map<number, string[]>> {
     if (state.run.pipeline.piiPolicy?.enabled) return new Map();
     const reconciled = await this.reconciledFurniture(state, documentId, finalDoc, finalUri, pagesInScope, pageCount);
-    const removed = await this.dopplerRemovedFurniture(state, documentId, finalDoc, pagesInScope, pageCount);
+    const removed = await this.dopplerRemovedFurniture(state, document, finalDoc, pagesInScope, pageCount);
     return removed.size ? mergePageFurniture(reconciled, removed) : reconciled;
   }
 
@@ -246,21 +247,38 @@ export class StructuredExtractStage implements Stage {
    */
   private async dopplerRemovedFurniture(
     state: WorkflowState,
-    documentId: string,
+    document: import("../models.js").Document,
     finalDoc: CanonicalDocument,
     pagesInScope: ReadonlySet<number>,
     pageCount: number,
   ): Promise<Map<number, string[]>> {
     const none = new Map<number, string[]>();
+    const documentId = document.id;
+    // The switch stops the read too, so a retry after an operator turns it off sends no stored lines.
+    if (!dopplerFurnitureRequested()) return none;
     const uri = state.artifactLedger.readDocument(documentId, DOPPLER_FURNITURE_SLOT);
     if (!uri || !Number.isSafeInteger(pageCount) || pageCount < 1) return none;
-    let raw: string;
+    // Only this document's own file: the key extract-markdown writes for it, never another object a slot names.
+    let key: string;
     try {
-      raw = await readUtf8Artifact(this.storage, uri);
-    } catch (error) {
-      if (findArtifactReadError(error)?.retryable !== false) throw error;
-      console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`);
+      key = artifactKeyOf(this.storage, uri);
+    } catch {
+      key = "";
+    }
+    if (key !== dopplerFolderKey(document, state.run.id, "furniture")) {
+      console.warn(`[structured-extract] document=${documentId} furniture-context removed-foreign-key`);
       return none;
+    }
+    let raw: Buffer;
+    try {
+      // Bounded by the reader's own budget: a larger object is refused before it is buffered.
+      raw = await this.storage.getBytes(key, { maxBytes: dopplerFurnitureByteBudget(pageCount) });
+    } catch (error) {
+      if (error instanceof StorageObjectTooLargeError || artifactReadFailureKind(error) === "missing") {
+        console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`);
+        return none;
+      }
+      throw error;
     }
     const parsed = parseDopplerFurniture(raw, { pageCount });
     if (!parsed.ok) {
@@ -270,7 +288,7 @@ export class StructuredExtractStage implements Stage {
     const byPage = dopplerFurnitureByPage(parsed.furniture);
     const pages = [...byPage.keys()].filter((page) => !pagesInScope.size || pagesInScope.has(page));
     if (!pages.length) return none;
-    return droppedPageFurniture({ source: null, final: finalDoc, pages, fallbackLines: byPage, fallbackMarkdown: false });
+    return droppedPageFurniture({ source: null, final: finalDoc, pages, fallbackLines: byPage, fallbackMarkdown: false, fallbackExact: true });
   }
 
   /** Edge lines the vision read dropped: the pre-vision canonical (or the first pass's Markdown) against the final page. */
@@ -433,7 +451,7 @@ export class StructuredExtractStage implements Stage {
             // Running headers and footers a vision read left out of the Markdown, given to the model as page context so a
             // field printed only there is still found. The Markdown itself is unchanged.
             const furniture = canonicalDoc
-              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), document.pageCount)
+              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), document.pageCount, document)
               : new Map<number, string[]>();
             if (furniture.size) {
               console.log(`[structured-extract] document=${document.id} furniturePages=${furniture.size} furnitureLines=${[...furniture.values()].reduce((n, l) => n + l.length, 0)}`);
@@ -465,6 +483,16 @@ export class StructuredExtractStage implements Stage {
             // that cannot be read back is asked again, and billing is unchanged either way (its charge is idempotent per run).
             // A document without page breaks gives every window the same pages; its furniture goes with the first window only.
             // The furniture is not billed: the price follows the Markdown read (a few lines a page at most).
+            // The furniture lines the reads actually carried (each window's share under its cap): the only ones evidence may cite.
+            const shownFurniture = new Map<number, string[]>();
+            plan.windows.forEach((window, windowIndex) => {
+              if (!window.pages.length && windowIndex > 0) return;
+              for (const [page, lines] of furnitureShownInWindow(furniture, window.pages)) {
+                const list = shownFurniture.get(page) ?? [];
+                for (const line of lines) if (!list.includes(line)) list.push(line);
+                shownFurniture.set(page, list);
+              }
+            });
             const windowContent = (window: ReadWindow, windowIndex: number) => {
               if (!window.pages.length && windowIndex > 0) return window.text;
               const context = furnitureContextForWindow(furniture, window.pages, furnitureMarker);
@@ -674,7 +702,7 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
               }
               // A quotation from a running header or footer is not in the final blocks: its page is the furniture line's page.
               if (!provenance.pageNumbers.length && snippet) {
-                const furniturePages = furniturePagesOf(furniture, snippet);
+                const furniturePages = furniturePagesOf(shownFurniture, snippet);
                 if (furniturePages.length) provenance.pageNumbers.push(...furniturePages);
               }
               // One page only when every block is on it; a quotation across pages has no single page.

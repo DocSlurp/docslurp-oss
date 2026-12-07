@@ -87,6 +87,12 @@ export function droppedPageFurniture(args: {
   fallbackLines?: ReadonlyMap<number, readonly string[]>;
   /** Fallback lines are Markdown (the first pass's OCR text), so their markers are stripped; false for plain text. */
   fallbackMarkdown?: boolean;
+  /**
+   * Fallback lines are exact text the converter removed (Doppler's furniture), not an OCR reading: a line is dropped only
+   * when the final text contains it whole (letters and digits compared), never for word coverage or a near match, so a
+   * header whose identifier appears nowhere else is kept even when its other words do.
+   */
+  fallbackExact?: boolean;
 }): Map<number, string[]> {
   const result = new Map<number, string[]>();
   const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
@@ -105,8 +111,9 @@ export function droppedPageFurniture(args: {
     const lines = fromFallback ? [...(args.fallbackLines?.get(pageNumber) ?? [])] : own!;
     if (!lines.length) continue;
     const ownFinal = finalLines.get(pageNumber);
+    const exact = fromFallback && args.fallbackExact === true;
     // Without the page's own final lines an OCR misreading of a body line cannot be told from furniture.
-    if (fromFallback && !ownFinal?.length) continue;
+    if (fromFallback && !exact && !ownFinal?.length) continue;
     const final = ownFinal?.length
       ? pageText(ownFinal.join("\n"))
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
@@ -125,6 +132,11 @@ export function droppedPageFurniture(args: {
       if (!isCandidateLine(line)) continue;
       const key = furnitureKey(line);
       if (seen.has(key) || finalKey.includes(key)) continue;
+      if (exact) {
+        seen.add(key);
+        kept.push(line);
+        continue;
+      }
       const words = furnitureWords(line);
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
       if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;
@@ -142,20 +154,32 @@ export function droppedPageFurniture(args: {
  * caller explains the block in the trusted part of the prompt. Empty when there is none.
  */
 export function furnitureContextForWindow(furniture: ReadonlyMap<number, readonly string[]>, windowPages: readonly number[], marker: string): string {
-  if (!furniture.size) return "";
+  const shown = furnitureShownInWindow(furniture, windowPages);
+  const lines = [...shown].flatMap(([pageNumber, pageLines]) => pageLines.map((line) => `Page ${pageNumber}: ${line}`));
+  if (!lines.length) return "";
+  return [`<<<page-furniture ${marker}>>>`, ...lines, `<<<end page-furniture ${marker}>>>`].join("\n");
+}
+
+/**
+ * The furniture lines {@link furnitureContextForWindow} puts in one read (the window's pages, every page when it has none),
+ * in order, under {@link MAX_FURNITURE_CHARS_PER_WINDOW}: what evidence may cite as shown to the model.
+ */
+export function furnitureShownInWindow(furniture: ReadonlyMap<number, readonly string[]>, windowPages: readonly number[]): Map<number, string[]> {
+  const shown = new Map<number, string[]>();
+  if (!furniture.size) return shown;
   const pages = windowPages.length ? windowPages : [...furniture.keys()].sort((a, b) => a - b);
-  const lines: string[] = [];
   let chars = 0;
   outer: for (const pageNumber of pages) {
     for (const line of furniture.get(pageNumber) ?? []) {
       const entry = `Page ${pageNumber}: ${line}`;
       if (chars + entry.length > MAX_FURNITURE_CHARS_PER_WINDOW) break outer;
-      lines.push(entry);
+      const list = shown.get(pageNumber);
+      if (list) list.push(line);
+      else shown.set(pageNumber, [line]);
       chars += entry.length + 1;
     }
   }
-  if (!lines.length) return "";
-  return [`<<<page-furniture ${marker}>>>`, ...lines, `<<<end page-furniture ${marker}>>>`].join("\n");
+  return shown;
 }
 
 /** The pages whose furniture lines contain `snippet` (letters and digits compared, as in {@link furnitureKey}). */

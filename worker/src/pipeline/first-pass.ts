@@ -104,7 +104,8 @@ export function firstPassBatchOptions(pipeline: PipelineFeatures, env: NodeJS.Pr
     math: projectWantsMath && env.DOCSLURP_FIRST_PASS_MATH?.trim().toLowerCase() === "on",
     figures: figuresEnabled(pipeline as { figures?: boolean | null }, env) && !!sandboxedPdfProvider()?.figures,
     ...(pageFacts ? { pageFacts } : {}),
-    ...(dopplerFurnitureRequested(env) ? { furniture: true as const } : {}),
+    // Removed headers and footers are document text the PII stage never scans: a run with a PII policy never asks for them.
+    ...(dopplerFurnitureRequested(env) && !(pipeline as { piiPolicy?: { enabled?: boolean } | null }).piiPolicy?.enabled ? { furniture: true as const } : {}),
   };
 }
 
@@ -672,10 +673,12 @@ export async function countFirstPassPages(
 }
 
 /** Keep a batch result in storage so an ordinary extract-markdown that runs again is served from it (no second VM). */
-async function persistBatchResult(storage: ArtifactStore, state: WorkflowState, document: Document, cached: CachedResult): Promise<void> {
+export async function persistBatchResult(storage: ArtifactStore, state: WorkflowState, document: Document, cached: CachedResult): Promise<void> {
   const resultKey = `${runArtifactRoot(state.run, document.userId)}/first-pass/${document.id}.json`;
   const markdown = await readFile(cached.markdownPath, "utf8");
-  await storage.putJson(resultKey, { version: 1, documentId: document.id, markdown, result: cached.result, ...(cached.glyphs ? { glyphs: true } : {}) });
+  // Never persist removed headers and footers for a run with a PII policy (the PII stage never scans them).
+  const result = state.run.pipeline?.piiPolicy?.enabled ? { ...cached.result, furniture: undefined } : cached.result;
+  await storage.putJson(resultKey, { version: 1, documentId: document.id, markdown, result, ...(cached.glyphs ? { glyphs: true } : {}) });
   state.artifactLedger.recordDocument(document.id, FIRST_PASS_RESULT_ARTIFACT, storage.uri(resultKey));
 }
 
