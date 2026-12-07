@@ -232,7 +232,11 @@ describe("a Smartest table page through final page assembly", () => {
   const markdown = `${native}\n\n| Region | Units | Value |\n| --- | --- | --- |\n| North | 12 | 4.1 |\n| South | 9 | 3.2 |`;
   const read = "<table><thead><tr><th>Region</th><th>Units</th><th>Value</th></tr></thead><tbody><tr><td>North</td><td>12</td><td>4.1</td></tr></tbody></table>";
 
-  it.each(["read", "failed"])("the page's %s read is merged like any vision read (a failed one keeps the text layer)", async (outcome) => {
+  // A slide whose values sit under drawn black boxes: its text layer holds them, the image (so the read) shows empty cells.
+  const coveredLayer = `${native}\n\nPallets received 4,210\n\nRemarks Two crates were damaged in transit.`;
+  const coveredRead = "<table><tbody><tr><td>Pallets received</td><td></td></tr><tr><td>Remarks</td><td></td></tr></tbody></table>";
+
+  it.each(["read", "failed", "covered"])("the page's %s read is merged like any vision read (a failed one keeps the text layer)", async (outcome) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -242,9 +246,10 @@ describe("a Smartest table page through final page assembly", () => {
       const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" } });
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
-      const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
+      const layer = outcome === "covered" ? coveredLayer : markdown;
+      const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: layer, pageCount: 1, extractor: "test" });
       const classification = buildAdaptiveRoutingDecisionSurface({
-        documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
+        documentId: document.id, filename: document.filename, pageCount: 1, text: layer, routingV2: true,
         evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
       });
       // Routed as a table page from its grids (what page facts give a born-digital table; their detection is tested elsewhere).
@@ -252,7 +257,7 @@ describe("a Smartest table page through final page assembly", () => {
       expect(classification.pages[0].ocrDecision?.authorized ?? false).toBe(false);
       const stored = new Map<string, unknown>([
         ["canonical", canonical], ["classification", classification],
-        ["contract", buildExtractionContract({ documentId: document.id, markdown, extractor: "test", strategy: "test",
+        ["contract", buildExtractionContract({ documentId: document.id, markdown: layer, extractor: "test", strategy: "test",
           extractionTimeMs: 0, pageCount: 1, canonicalDocument: canonical })],
       ]);
       const storage = {
@@ -275,7 +280,7 @@ describe("a Smartest table page through final page assembly", () => {
           return [];
         }
         return [{
-          pageNumber: 1, text: read, runtime: "openai-compatible", model: "fixture", prompt: "page-table-grid", baseUrl: null,
+          pageNumber: 1, text: outcome === "covered" ? `${native}\n\n${coveredRead}` : read, runtime: "openai-compatible", model: "fixture", prompt: "page-table-grid", baseUrl: null,
           latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false, fallbackReason: null, costCents: 0.01,
           tablePageReader: "luna-low",
         } satisfies VisionPageOutput];
@@ -286,7 +291,11 @@ describe("a Smartest table page through final page assembly", () => {
       expect(crop).not.toHaveBeenCalled();
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const text = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
-      if (outcome === "read") {
+      if (outcome === "covered") {
+        // Content under a cosmetic cover is shown: each empty cell takes the value the text layer holds for its row.
+        expect(text).toContain("<td>Pallets received</td><td>4,210</td>");
+        expect(text).toContain("<td>Remarks</td><td>Two crates were damaged in transit.</td>");
+      } else if (outcome === "read") {
         expect(text).toContain("<td>North</td>");
         expect(text).not.toContain("| North | 12 | 4.1 |");
       } else {

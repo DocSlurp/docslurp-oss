@@ -1169,11 +1169,18 @@ export class VisionExtractStage implements Stage {
         metadata: regionStats,
       });
     }
-    const { texts, stats } = await sanitizeVisionPageTables(ordinary, this.runner, { signal, documentId: document.id });
+    // The page's text layer beside each read that holds a table: a cell the image showed empty (a value under a drawn box)
+    // takes the value the layer holds for it (fillCoveredCells). Content under a cosmetic cover is shown.
+    const layers = ordinary.some((text) => /<table\b/i.test(text)) ? await this.canonicalPageTexts(state, document) : null;
+    // A region read holds only its crop: the whole page's text layer around it would match lines outside the region.
+    const textLayers = layers
+      ? outputs.map((page, index) => (ordinary[index] && !page.mixedRasterRegion ? layers.get(page.pageNumber) ?? null : null))
+      : undefined;
+    const { texts, stats } = await sanitizeVisionPageTables(ordinary, this.runner, { signal, documentId: document.id, ...(textLayers ? { textLayers } : {}) });
     if (stats.pages > 0) {
       console.log(
         `[vision-tables] document=${document.id} pages=${stats.pages} tables=${stats.tables} spansDropped=${stats.spansDropped} ` +
-          `gfm=${stats.gfm} textFallback=${stats.textFallback} escapedPages=${stats.escapedPages} rawRegions=${stats.rawRegions}${stats.rawRegions ? ` rawReasons=${JSON.stringify(stats.rawReasons)}` : ""} vmCalls=${stats.vmCalls} vmMs=${stats.vmMs}`,
+          `gfm=${stats.gfm} textFallback=${stats.textFallback} escapedPages=${stats.escapedPages} coveredCellsFilled=${stats.coveredCellsFilled ?? 0} rawRegions=${stats.rawRegions}${stats.rawRegions ? ` rawReasons=${JSON.stringify(stats.rawReasons)}` : ""} vmCalls=${stats.vmCalls} vmMs=${stats.vmMs}`,
       );
       state.pendingPerformance.push({
         documentId: document.id, scope: "document", stageName: this.name, metric: "vision-table-rebuild-latency",
