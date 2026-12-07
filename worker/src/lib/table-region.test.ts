@@ -6,8 +6,8 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
-  placeFlattenedTables, replaceFlattenedRows, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
-  imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
+  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
+  TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
 import { normalizePipelineFeatures } from "@docslurp/shared";
@@ -306,5 +306,70 @@ describe("classify-route with table regions", () => {
       if (previous === undefined) delete process.env.DOCSLURP_TABLE_REGION_MAX_PAGES;
       else process.env.DOCSLURP_TABLE_REGION_MAX_PAGES = previous;
     }
+  });
+});
+
+describe("born-digital text-layer tables (Auto)", () => {
+  const whole = { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table", source: "text" };
+
+  it("reads the whole page of a text page whose text layer holds a table", () => {
+    for (const key of ["ruledGrids", "whitespaceTables", "shadedRowTables"] as const) {
+      expect(textTableRegion(facts({ tableLayout: { ...facts().tableLayout, [key]: 1 } }))).toEqual(whole);
+    }
+  });
+
+  it("follows Doppler's own count of tables it does not trust when it states one", () => {
+    expect(untrustedTextTables(facts({ tableLayout: { ...facts().tableLayout, whitespaceTables: 2, untrustedTables: 0 } }))).toBe(0);
+    expect(textTableRegion(facts({ tableLayout: { ...facts().tableLayout, whitespaceTables: 2, untrustedTables: 0 } }))).toBeNull();
+    expect(textTableRegion(facts({ tableLayout: { ...facts().tableLayout, ruledGrids: 1, untrustedTables: 1 } }))).toEqual(whole);
+  });
+
+  it("leaves pages with no text-layer table, unknown layout, scans and untrusted frames alone", () => {
+    expect(textTableRegion(facts())).toBeNull();
+    expect(textTableRegion(facts({ tableLayout: undefined }))).toBeNull();
+    const table = { tableLayout: { ...facts().tableLayout, whitespaceTables: 1 } };
+    expect(textTableRegion(facts({ ...table, images: { ...facts().images!, scan: "single" } }))).toBeNull();
+    expect(textTableRegion(facts({ ...table, images: undefined }))).toBeNull();
+    expect(textTableRegion(facts({ ...table, failed: true }))).toBeNull();
+    expect(textTableRegion(facts({ ...table, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 } }))).toBeNull();
+  });
+
+  it("is on unless DOCSLURP_AUTO_TEXT_TABLE_READS turns it off", () => {
+    expect(readAutoTextTableReads({})).toBe(true);
+    expect(readAutoTextTableReads({ DOCSLURP_AUTO_TEXT_TABLE_READS: "off" })).toBe(false);
+    expect(readAutoTextTableReads({ DOCSLURP_AUTO_TEXT_TABLE_READS: "bogus" })).toBe(true);
+  });
+
+  const read = "<table><tr><th>Customer</th><th>Q1</th><th>Q2</th></tr><tr><td>North</td><td>1,200</td><td>1,340</td></tr>" +
+    "<tr><td>South</td><td>980</td><td>1,010</td></tr></table>";
+
+  it("puts the read's table in place of the text-layer tables it covers, split ones included", () => {
+    const page = "Intro line.\n\n<table><tr><td>Customer</td><td>Q1</td><td>Q2</td></tr><tr><td>North</td><td>1,200</td><td>1,340</td></tr></table>\n\n" +
+      "South Q1\n\n<table><tr><td>South</td><td>980</td><td>1,010</td></tr></table>\n\nClosing note.";
+    const out = replaceTextLayerTables(page, [read]);
+    expect(out).toContain(read);
+    expect(out.match(/<table/g)?.length).toBe(1);
+    expect(out.indexOf("Intro line.")).toBeLessThan(out.indexOf(read));
+    expect(out).toContain("Closing note.");
+  });
+
+  it("keeps a text-layer table the read does not cover", () => {
+    const other = "<table><tr><td>Plant</td><td>Tons</td></tr><tr><td>East</td><td>77</td></tr></table>";
+    const page = `<table><tr><td>Customer</td><td>Q1</td><td>Q2</td></tr><tr><td>North</td><td>1,200</td><td>1,340</td></tr><tr><td>South</td><td>980</td><td>1,010</td></tr></table>\n\n${other}`;
+    const out = replaceTextLayerTables(page, [read]);
+    expect(out).toContain(read);
+    expect(out).toContain(other);
+  });
+
+  it("replaces flattened rows when the text layer printed the table as lines", () => {
+    const page = "Sales\nCustomer Q1 Q2\nNorth 1,200 1,340\nSouth 980 1,010\nEnd.";
+    const out = replaceTextLayerTables(page, [read]);
+    expect(out).toContain(read);
+    expect(out).not.toContain("North 1,200 1,340");
+    expect(out).toContain("End.");
+  });
+
+  it("returns the page unchanged for a read with no table", () => {
+    expect(replaceTextLayerTables("Text only.", [])).toBe("Text only.");
   });
 });

@@ -940,7 +940,7 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -965,11 +965,11 @@ describe("facts-routed table regions through final page assembly", () => {
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
       const markdown = kind === "scan" || image ? flattened
-        : kind === "existing" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
+        : kind === "existing" || kind === "text" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
       const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
       const region = image ? imageScanTableRegion(flattened)!
-        : kind === "scan"
-        ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "scan" as const }
+        : kind === "scan" || kind === "text"
+        ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: kind as "scan" | "text" }
         : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
       const classification = buildAdaptiveRoutingDecisionSurface({
         documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
@@ -1044,6 +1044,11 @@ describe("facts-routed table regions through final page assembly", () => {
       } else if (kind === "image-unplaced" || kind === "image-large") {
         expect(page).not.toContain("<table");
         expect(page).toContain("West 7.1 0.9 3");
+      } else if (kind === "text") {
+        // A born-digital page's text-layer table the read covers is replaced by the read's table, never kept beside it.
+        expect(page).toContain(native);
+        expect(page).toContain("<th>Station</th>");
+        expect(page).not.toContain("| North | 12.4 |");
       } else if (kind === "scan" || image) {
         // An image's frame is read as uploaded: never decoded or cropped on the host.
         if (image) expect(images).toEqual([{ imagePath: download, mimeType: "image/jpeg", pageNumber: 1 }]);

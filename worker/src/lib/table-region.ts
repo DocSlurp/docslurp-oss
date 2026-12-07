@@ -162,6 +162,50 @@ export function discoverTableRegion(page: DopplerPageFacts): TableRegion | null 
   return null;
 }
 
+/**
+ * DOCSLURP_AUTO_TEXT_TABLE_READS: whether an Auto run (highest rung `ocr`) that reads table regions also reads the tables of
+ * a born-digital page whose text layer holds a table (textTableRegion): `on` (the default) or `off`. Smartest needs none:
+ * it reads every table page whole. Unknown values read as the default, logged once.
+ */
+export const AUTO_TEXT_TABLE_READS_ENV = "DOCSLURP_AUTO_TEXT_TABLE_READS";
+
+export function readAutoTextTableReads(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[AUTO_TEXT_TABLE_READS_ENV]?.trim().toLowerCase();
+  if (!value) return true;
+  if (value === "off" || value === "0" || value === "false") return false;
+  if (value === "on" || value === "1" || value === "true") return true;
+  if (!warned.has(`auto-text:${value}`)) {
+    warned.add(`auto-text:${value}`);
+    console.warn(`[table-region] unknown ${AUTO_TEXT_TABLE_READS_ENV}=${value.slice(0, 32)}; using on`);
+  }
+  return true;
+}
+
+/**
+ * The tables of a born-digital page's text layer that may not carry their grid faithfully: Doppler's own count of such
+ * tables (`tableLayout.untrustedTables`) when it states one, else every table the text layer holds (ruled, whitespace and
+ * shaded-row tables). A text-layer table's cells are the page's own text, but its grid (row and column splits, header
+ * rows, spans) is inferred from placement, and that is what a read of the page image gets right more often.
+ */
+export function untrustedTextTables(page: DopplerPageFacts): number {
+  const layout = page.tableLayout;
+  if (!layout) return 0;
+  if (layout.untrustedTables !== undefined) return layout.untrustedTables;
+  return (layout.ruledGrids ?? 0) + (layout.whitespaceTables ?? 0) + (layout.shadedRowTables ?? 0);
+}
+
+/**
+ * The whole displayed page as a table region (source `text`) of a born-digital page whose text layer holds a table it may
+ * not carry faithfully (untrustedTextTables), or null. The read returns the page's tables only; they replace the text
+ * layer's tables they cover (replaceTextLayerTables), and the rest of the page keeps its text layer.
+ */
+export function textTableRegion(page: DopplerPageFacts): TableRegion | null {
+  if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
+  const frame = croppableFrame(page);
+  if (!frame || untrustedTextTables(page) <= 0) return null;
+  return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
+}
+
 // ── Scanned pages: table evidence from the OCR text ──
 
 const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%]?$/u;
@@ -426,4 +470,52 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
 /** The page text already holds a table (HTML or a pipe table). */
 export function pageHoldsAnyTable(pageMarkdown: string): boolean {
   return /<table\b/i.test(pageMarkdown) || new RegExp(PIPE_TABLE.source, "m").test(pageMarkdown);
+}
+
+/** A text-layer table is covered by a read when the read's tables hold at least this share of its tokens. */
+export const TEXT_TABLE_COVERED_MIN_SHARE = 0.8;
+
+/**
+ * A born-digital page's text with the read's tables in place of the text-layer tables they cover.
+ * - A text-layer table (HTML or pipe) is covered when the read's tables together hold at least 80% of its tokens, counted
+ *   with multiplicity: the read carries the same cells. Covered tables are removed and the read's tables take the place of
+ *   the first one. A text-layer table the read does not cover stays.
+ * - With no covered table (the text layer printed the table as lines), the read's tables take the place of the lines
+ *   they flatten (replaceFlattenedRows).
+ */
+export function replaceTextLayerTables(pageText: string, tableOrTables: string | readonly string[]): string {
+  const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
+  if (!tables.length) return pageText;
+  const read = bag(tokens(tables.join("\n")));
+  const text = pageText.slice(0, MAX_COMPARED_CHARS);
+  const spans: Array<{ start: number; end: number }> = [];
+  const lower = text.toLowerCase();
+  for (let from = 0; spans.length < MAX_COMPARED_TABLES;) {
+    const start = openingTableTag(lower, from);
+    if (start < 0) break;
+    const end = lower.indexOf("</table>", start);
+    if (end < 0) break;
+    spans.push({ start, end: end + "</table>".length });
+    from = end + "</table>".length;
+  }
+  for (const match of text.matchAll(PIPE_TABLE)) {
+    if (spans.length >= MAX_COMPARED_TABLES) break;
+    const start = match.index ?? 0;
+    if (!spans.some((span) => start < span.end && span.start < start + match[0].length)) spans.push({ start, end: start + match[0].length });
+  }
+  const covered = spans.filter((span) => {
+    const counts = bag(tokens(text.slice(span.start, span.end)));
+    const size = bagSize(counts);
+    return size > 0 && sharedTokens(counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+  }).sort((a, b) => a.start - b.start);
+  if (!covered.length) return replaceFlattenedRows(pageText, tables);
+  let out = "";
+  let at = 0;
+  covered.forEach((span, index) => {
+    out += text.slice(at, span.start);
+    if (index === 0) out += `\n\n${tables.join("\n\n")}\n\n`;
+    at = span.end;
+  });
+  out += pageText.slice(at);
+  return out.replace(/\n{3,}/g, "\n\n");
 }

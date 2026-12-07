@@ -113,6 +113,8 @@ export interface VisionTableStats {
   /** Regions kept as their own escaped source because a rebuild would have cut text, by reason. */
   rawRegions: number; rawReasons: Partial<Record<VisionTableRawReason, number>>;
   vmMs: number; vmCalls: number;
+  /** Empty cells filled from the page's text layer (fillCoveredCells): text the image does not show, such as under a box. */
+  coveredCellsFilled?: number;
 }
 const emptyStats = (): VisionTableStats => ({ pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 });
 const RAW_REASONS = new Set<string>(VISION_TABLE_RAW_REASONS);
@@ -133,6 +135,104 @@ function validRows(rows: unknown): VisionTableRow[] {
     }
   }
   return rows as VisionTableRow[];
+}
+
+// ── Covered cells: text the page's text layer holds and its image does not show ──
+
+/** A filled value is at most this long: a cell's value, never a paragraph. */
+const COVERED_CELL_MAX_CHARS = 160;
+/** At most this many text-layer lines are compared (a page's worth); later ones are not. */
+const COVERED_CELL_MAX_LINES = 2_000;
+/** Text-layer characters compared per page at most: hidden text cannot make the comparison slow. */
+const COVERED_CELL_MAX_LAYER_CHARS = 200_000;
+/** A line longer than this is prose, never a table row with one covered cell. */
+const COVERED_CELL_MAX_LINE_CHARS = 400;
+const WORD = /[\p{L}\p{N}]+/gu;
+const LETTER = /\p{L}/gu;
+const flat = (value: string) => value.normalize("NFKC").replace(/\s+/g, " ").trim();
+const words = (value: string) => value.toLowerCase().match(WORD) ?? [];
+
+/**
+ * A text-layer line as plain words: list, heading and table-row punctuation dropped (a Markdown pipe row reads as its cells),
+ * emphasis markers dropped only at word edges (`snake_case_id` keeps its underscores) and Markdown escapes undone.
+ */
+function layerLine(line: string): string {
+  return flat(line
+    .replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "")
+    .replace(/(?:^|\s)\|(?=\s|$)/g, " ")
+    .replace(/(^|\s)[*_`]+|(?<!\\)[*_`]+(?=\s|$)/g, "$1")
+    .replace(/\\([\\`*_{}[\]()#+\-.!|])/g, "$1"));
+}
+
+/** A page's text layer prepared once for every table on it: each kept line with its lower-case form (same length). */
+export interface CoveredTextLayer { lines: ReadonlyArray<{ line: string; lower: string }> }
+
+export function prepareCoveredTextLayer(textLayer: string): CoveredTextLayer | null {
+  const lines: Array<{ line: string; lower: string }> = [];
+  let chars = 0;
+  for (const raw of textLayer.split("\n", COVERED_CELL_MAX_LINES)) {
+    chars += raw.length;
+    if (chars > COVERED_CELL_MAX_LAYER_CHARS) break;
+    if (raw.length > COVERED_CELL_MAX_LINE_CHARS) continue;
+    const line = layerLine(raw);
+    const lower = line.toLowerCase();
+    // A line whose lower case changes length (such as "İ") cannot be sliced by the lower-case anchors: it is skipped.
+    if (line && lower.length === line.length) lines.push({ line, lower });
+  }
+  return lines.length ? { lines } : null;
+}
+
+/** An anchor that cannot match by accident: at least two words, or one word of four letters or more. */
+function strongAnchor(anchor: string): boolean {
+  return words(anchor).length >= 2 || (anchor.match(LETTER)?.length ?? 0) >= 4;
+}
+
+/**
+ * Fills a read table's empty cell from the page's text layer, when the image did not show what the layer holds (a value
+ * under a drawn box: content under a cosmetic cover is shown). A body row qualifies when exactly one of its cells is empty (no
+ * span) and the others are not; its value is what remains of the one text-layer line that starts with the row's cells before
+ * the empty one and ends with those after it. The leading cells must form a strong anchor (a first-column empty cell needs
+ * strong trailing cells), and header rows never fill. It is filled only when that value is short, is not on the read page
+ * already, and at least half its words appear nowhere on the read page: a value the image showed elsewhere, or prose the read
+ * also holds, is never moved into the table. Ambiguous rows (several lines match with different values) stay empty.
+ * Works on the guest's typed cells: the host never parses model markup.
+ */
+export function fillCoveredCells(
+  rows: VisionTableRow[], textLayer: string | CoveredTextLayer | null, readPage: string,
+): { rows: VisionTableRow[]; filled: number } {
+  const layer = typeof textLayer === "string" ? prepareCoveredTextLayer(textLayer) : textLayer;
+  if (!layer) return { rows, filled: 0 };
+  const pageFlat = flat(readPage).toLowerCase();
+  const pageWords = new Set(words(flat(readPage)));
+  let filled = 0;
+  const out = rows.map((row) => {
+    // A header row (every filled cell a header) never fills: an empty corner cell is a layout gap, not a covered value.
+    if (row.head || row.cells.length < 2 || row.cells.every((cell) => cell.h || !flat(cell.t))) return row;
+    const empty = row.cells.flatMap((cell, index) => (flat(cell.t) ? [] : [index]));
+    if (empty.length !== 1) return row;
+    const at = empty[0]!;
+    if (row.cells[at]!.rs !== 1 || row.cells[at]!.cs !== 1) return row;
+    const before = flat(row.cells.slice(0, at).map((cell) => cell.t).join(" ")).toLowerCase();
+    const after = flat(row.cells.slice(at + 1).map((cell) => cell.t).join(" ")).toLowerCase();
+    if (before ? !strongAnchor(before) : !strongAnchor(after)) return row;
+    const values = new Set<string>();
+    for (const { line, lower } of layer.lines) {
+      if (lower.length > before.length + after.length + COVERED_CELL_MAX_CHARS + 2) continue;
+      if (before && !lower.startsWith(`${before} `)) continue;
+      if (after && !lower.endsWith(` ${after}`)) continue;
+      const value = line.slice(before.length, line.length - after.length).trim();
+      if (value) values.add(value);
+      if (values.size > 1) return row;
+    }
+    if (values.size !== 1) return row;
+    const value = [...values][0]!;
+    const valueWords = words(value);
+    if (!valueWords.length || value.length > COVERED_CELL_MAX_CHARS || pageFlat.includes(value.toLowerCase())) return row;
+    if (valueWords.filter((word) => !pageWords.has(word)).length * 2 < valueWords.length) return row;
+    filled += 1;
+    return { ...row, cells: row.cells.map((cell, index) => (index === at ? { ...cell, t: value } : cell)) };
+  });
+  return { rows: filled ? out : rows, filled };
 }
 
 interface Placed { row: number; col: number; rs: number; cs: number; cell: VisionTableCell }
@@ -277,7 +377,7 @@ function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
 }
 
 /** Render one page from the guest's result; throws InvalidResult on any contract violation. */
-function renderPage(text: string, result: VisionTablePageResult, stats: VisionTableStats): string {
+function renderPage(text: string, result: VisionTablePageResult, stats: VisionTableStats, textLayerText?: string | null): string {
   if (result === null) {
     // The guest saw no table markup; the host's own presence check must agree.
     if (HAS_TABLE_MARKUP.test(text)) throw new InvalidResult("missed markup");
@@ -289,6 +389,7 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
   // escapes; one linear regex pass, no HTML or Markdown parsing). A tag in code is escaped by the guest too (`lt`), so a
   // keep over any table tag, in code or not, is a contract violation (fail closed), however well-formed its offsets are.
   const tagStarts: number[] = [];
+  let textLayer: CoveredTextLayer | null | undefined;
   for (const match of text.matchAll(TABLE_FAMILY)) tagStarts.push(match.index);
   let nextTag = 0;
   let cursor = 0;
@@ -320,8 +421,14 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
       // Line-edge whitespace goes too, so an indented line cannot become a code block (which would show the escapes).
       block = escapeMarkdownText(text.slice(segment.from, segment.to)).replace(/^[ \t]+|[ \t]+$/gm, "").replace(/^\n+|\n+$/g, "");
     } else {
-      const rows = validRows(segment.rows);
+      let rows = validRows(segment.rows);
       if (!Array.isArray(segment.extra) || segment.extra.length > VISION_TABLE_MAX_EXTRA || !segment.extra.every(isText)) throw new InvalidResult("extra");
+      if (textLayerText) {
+        textLayer ??= prepareCoveredTextLayer(textLayerText);
+        const covered = fillCoveredCells(rows, textLayer, text);
+        rows = covered.rows;
+        if (covered.filled) stats.coveredCellsFilled = (stats.coveredCellsFilled ?? 0) + covered.filled;
+      }
       const table = renderTable(rows, stats);
       const extra = segment.extra.map(inertText).filter(Boolean).join("\n\n");
       block = [table, extra].filter(Boolean).join("\n\n");
@@ -338,11 +445,13 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
 }
 
 /** Validate and render every page; a page whose result breaks the contract is escaped instead (fail closed). */
-export function renderVisionTablePages(texts: string[], results: unknown, stats: VisionTableStats = emptyStats()): string[] {
+export function renderVisionTablePages(
+  texts: string[], results: unknown, stats: VisionTableStats = emptyStats(), textLayers?: ReadonlyArray<string | null | undefined>,
+): string[] {
   if (!Array.isArray(results) || results.length !== texts.length) throw new InvalidResult("batch");
   return texts.map((text, index) => {
     try {
-      return renderPage(text, results[index] as VisionTablePageResult, stats);
+      return renderPage(text, results[index] as VisionTablePageResult, stats, textLayers?.[index]);
     } catch (error) {
       if (!(error instanceof InvalidResult)) throw error;
       console.error(`[vision-tables] invalid guest result page-index=${index} reason=${error.message}; table tags escaped`);
@@ -473,7 +582,11 @@ export async function readVisionRegionTable(
 export async function sanitizeVisionPageTables(
   texts: string[],
   runner: Pick<CommandRunner, "run"> | null | undefined,
-  options: { signal?: AbortSignal; documentId?: string; vmOnly?: boolean } = {},
+  options: {
+    signal?: AbortSignal; documentId?: string; vmOnly?: boolean;
+    /** Each page's text layer (aligned with `texts`): an empty table cell it holds a covered value for is filled (fillCoveredCells). */
+    textLayers?: ReadonlyArray<string | null | undefined>;
+  } = {},
 ): Promise<{ texts: string[]; stats: VisionTableStats }> {
   const stats = emptyStats();
   texts = texts.map(neutralizeReservedMarkers);
@@ -492,7 +605,8 @@ export async function sanitizeVisionPageTables(
   if (oversized.length) fallback(oversized, "page exceeds parse limit");
   const pending = work.filter(({ text }) => text.length <= VISION_TABLE_MAX_PAGE_CHARS);
   if (!vmOnly) {
-    const rendered = renderVisionTablePages(pending.map((p) => p.text), readVisionTablesBatch(pending.map((p) => p.text)), stats);
+    const rendered = renderVisionTablePages(pending.map((p) => p.text), readVisionTablesBatch(pending.map((p) => p.text)), stats,
+      pending.map((p) => options.textLayers?.[p.index]));
     pending.forEach(({ index }, i) => { out[index] = rendered[i]!; });
     return { texts: out, stats };
   }
@@ -508,7 +622,7 @@ export async function sanitizeVisionPageTables(
     const started = Date.now();
     try {
       const results = await runGuest(batch.map((p) => p.text), runner, options.signal);
-      const rendered = renderVisionTablePages(batch.map((p) => p.text), results, stats);
+      const rendered = renderVisionTablePages(batch.map((p) => p.text), results, stats, batch.map((p) => options.textLayers?.[p.index]));
       batch.forEach(({ index }, i) => { out[index] = rendered[i]!; });
     } catch (error) {
       if (options.signal?.aborted) throw error;

@@ -1,5 +1,5 @@
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { discoverTableRegion, imageScanTableRegion, pageHoldsAnyTable, scanTableRegion, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { discoverTableRegion, imageScanTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion } from "../lib/table-region.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
 import { FIGURE_CHARTS_SCHEMA, FIGURE_CHARTS_SLOT, figureChartsHaveWork, figureChartsObjectName, figureChartsRequest, takeFigureCharts, validateFigureCharts, type TakenFigureCharts } from "../chart-export/figure-charts.js";
 import { createHash } from "node:crypto";
@@ -2033,6 +2033,8 @@ export class ExtractMarkdownStage implements Stage {
       const base = layoutFacts ?? candidate.layoutFacts ?? measured;
       // A scanned page's table region is Fastest's: Smartest reads the scan whole, never as a region.
       const texts = tableRegions && ocrPages.size && ladderForbidsVision(state.run.pipeline) ? pageAlignedTexts(winningText, pageCount) : null;
+      // Auto reads no page whole: a born-digital page whose text layer holds a table gets a read of its tables instead.
+      const textTables = tableRegions && ladderForbidsVision(state.run.pipeline) && readAutoTextTableReads();
       let enriched: typeof base | undefined;
       const counts: Record<string, number> = {};
       for (const [pageNumber, layout] of measured) {
@@ -2041,7 +2043,7 @@ export class ExtractMarkdownStage implements Stage {
         // a table region when its OCR text reads like a flattened table and holds no table already.
         let region: NonNullable<typeof layout.mixedRasterRegion> | null = null;
         if (tableRegions && facts) {
-          if (!ocrPages.has(pageNumber)) region = discoverTableRegion(facts);
+          if (!ocrPages.has(pageNumber)) region = discoverTableRegion(facts) ?? (textTables ? textTableRegion(facts) : null);
           else if (texts) {
             const text = texts[pageNumber - 1] ?? "";
             region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text);
