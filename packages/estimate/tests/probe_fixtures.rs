@@ -244,24 +244,24 @@ fn text_outside_the_crop_box_is_counted_and_flagged() {
 }
 
 #[test]
-fn a_giant_page_counts_its_area_up_to_the_cap() {
+fn a_giant_page_counts_the_area_read_not_its_page_box() {
+    // Billing measures area from the pixels read (the page at 300 dpi, long edge capped at 2,000 px): 1 for every size.
     let inches = 200.0 * 72.0;
     let pdf = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, inches, inches], None));
-    assert_eq!((pdf.sampled_area_equivalents, pdf.sampled_page_equivalents, pdf.max_page_equivalents), (8, 8, 8));
+    assert_eq!((pdf.sampled_area_equivalents, pdf.sampled_page_equivalents, pdf.max_page_equivalents), (1, 1, 1));
     let tabloid = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 792.0, 1_224.0], None));
-    assert_eq!(tabloid.sampled_area_equivalents, 2);
+    assert_eq!(tabloid.sampled_area_equivalents, 1);
 }
 
 #[test]
-fn an_a4_page_is_one_page_and_a_legal_page_is_two() {
+fn a4_legal_and_oversized_pages_are_one_page_each() {
     let a4 = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 595.276, 841.89], None));
     assert_eq!((a4.sampled_area_equivalents, a4.sampled_page_equivalents, a4.max_page_equivalents), (1, 1, 1));
     assert_eq!(a4.area_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0, 0]);
     let legal = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 612.0, 1_008.0], None));
-    assert_eq!(legal.sampled_area_equivalents, 2);
-    // 600 x 866 pt is 519,600 pt2, just past the one-page ceiling.
+    assert_eq!(legal.sampled_area_equivalents, 1);
     let over = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 600.0, 866.0], None));
-    assert_eq!(over.sampled_area_equivalents, 2);
+    assert_eq!(over.sampled_area_equivalents, 1);
 }
 
 #[test]
@@ -290,10 +290,10 @@ fn text_outside_the_media_box_is_dropped_and_reported() {
 fn reports_page_dimensions_and_area_distribution() {
     let pdf = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 792.0, 1_224.0], None));
     assert_eq!((pdf.median_page_width_pt, pdf.median_page_height_pt, pdf.max_page_width_pt, pdf.max_page_height_pt), (792, 1_224, 792, 1_224));
-    assert_eq!(pdf.area_equivalents_per_page, [0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(pdf.area_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(pdf.text_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0]);
-    // Tabloid (twice Letter) with little text: its area counts in full under every allowance.
-    assert_eq!((pdf.page_equivalents_by_allowance, pdf.max_page_equivalents_by_allowance), ([2, 2, 2], [2, 2, 2]));
+    // Tabloid (twice Letter) with little text: one page; the page box bills no area.
+    assert_eq!((pdf.page_equivalents_by_allowance, pdf.max_page_equivalents_by_allowance), ([1, 1, 1], [1, 1, 1]));
 }
 
 #[test]
@@ -348,8 +348,8 @@ fn the_allowance_applies_to_text_only_and_area_always_counts() {
     let two = profile_of(&one_page_pdf(&text_block(68, 100, 5.0, 0, 72.0, 720.0), LETTER, None));
     assert_eq!(two.sampled_text_equivalents, 2);
     assert_eq!(two.page_equivalents_by_allowance, [2, 1, 1]);
-    // A twice-Letter page with three pages of text: text 3 is within allowance 3, but the area's 2 still counts.
+    // A twice-Letter page with three pages of text: text 3 is within allowance 3; the page box adds no area.
     let three = profile_of(&one_page_pdf(&text_block(102, 100, 5.0, 0, 72.0, 1_100.0), [0.0, 0.0, 792.0, 1_224.0], None));
-    assert_eq!((three.sampled_text_equivalents, three.sampled_area_equivalents), (3, 2));
-    assert_eq!(three.page_equivalents_by_allowance, [3, 3, 2]);
+    assert_eq!((three.sampled_text_equivalents, three.sampled_area_equivalents), (3, 1));
+    assert_eq!(three.page_equivalents_by_allowance, [3, 3, 1]);
 }

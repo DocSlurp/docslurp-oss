@@ -153,6 +153,47 @@ export function measuredTextPages(text: string, options: { markup?: boolean } = 
 }
 
 /**
+ * Characters of one extracted page (a PDF page or an image frame) for billing: the trimmed text with every run of white
+ * space (spaces, tabs, line breaks, blank lines) counted as one character, East Asian code points weighted
+ * TEXT_PAGE_CJK_WEIGHT. Line breaks and spacing on an extracted page are ours, not the customer's: blank lines between
+ * Markdown paragraphs, one line per OCR box, table padding. Collapsing them makes the same page count the same whichever
+ * extractor or reader wrote it. One scan, constant extra memory.
+ */
+export function pagedTextChars(text: string): number {
+  let chars = 0, pendingSpace = false, seen = false;
+  for (let at = 0; at < text.length; at++) {
+    let code = text.charCodeAt(at);
+    if (isTrimSpace(code)) {
+      if (seen) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) chars++;
+    pendingSpace = false;
+    seen = true;
+    chars++;
+    if (code >= 0xd800 && code <= 0xdbff && at + 1 < text.length) {
+      const low = text.charCodeAt(at + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = (code - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+        chars++;
+        at++;
+      }
+    }
+    if (isCjkCodePoint(code)) chars += TEXT_PAGE_CJK_WEIGHT - 1;
+  }
+  return chars;
+}
+
+/**
+ * Pages of text on one extracted page (PDF page, image frame): one per TEXT_PAGE_CHARS characters (pagedTextChars), at
+ * least 1. Characters only: the TEXT_PAGE_LINES rule is for text, HTML and Office files, whose line breaks are the
+ * customer's own.
+ */
+export function pagedTextPages(text: string): number {
+  return Math.max(1, Math.ceil(pagedTextChars(text) / TEXT_PAGE_CHARS));
+}
+
+/**
  * measuredTextPages with markup, counted while walking the visible text (visitHtmlVisible) instead of building it: only
  * lines holding a character `trim` keeps, and the characters of the trimmed visible text, East Asian code points weighted.
  * The same count as the rule over stripHtmlMarkup's output, in constant extra memory.

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Document } from "../models.js";
 import { configurePageAreaSink } from "../pipeline/page-area-sink.js";
@@ -18,8 +18,13 @@ import {
 
 const SOURCE_BYTES = "pdf bytes for page size reuse";
 const SOURCE_SHA = createHash("sha256").update(SOURCE_BYTES).digest("hex");
-/** A page just over the one-page ceiling (A4 plus 3%): two standard pages of area, so the rendered area is recorded for billing. */
-const OVERSIZE = { widthPt: 600, heightPt: 866, rotate: 0 as const };
+/**
+ * A giant page: rendered near the 16 MP raster bound, its read pixels at a raised 4,000 px read cap count two standard pages
+ * of area, so the rendered area is recorded for billing (the observation these tests use to see which sizes were used).
+ * At the default read cap no page records area.
+ */
+const OVERSIZE = { widthPt: 2_000, heightPt: 2_000, rotate: 0 as const };
+beforeEach(() => { vi.stubEnv("DOCSLURP_OCR_MAX_LONG_EDGE", "4000"); });
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -172,9 +177,11 @@ describe("raster page size reuse (render-images then vision-extract)", () => {
     await second.cache.renderSelectedPages({ document: makeDocument(), runId: "run-1", pageNumbers: [17, 18], maxLongEdgePx: 1_288 });
     expect(first.pdfinfo).toEqual([[1, 30]]);
     expect(second.pdfinfo).toEqual([]);
-    expect(first.renders).toEqual([[1, 2]]);
+    // Giant full-size pages render one per command (the batching size limit); the capped 1,288 px renders batch.
+    expect(first.renders).toEqual([[1, 1], [2, 2]]);
     expect(second.renders).toEqual([[17, 18]]);
-    expect(rows.map((row) => row.area)).toEqual([2, 2]);
+    // A 1,288 px vision render reads under one standard page: no area is billed.
+    expect(rows).toEqual([]);
     await first.sources.clear();
     await second.sources.clear();
   });

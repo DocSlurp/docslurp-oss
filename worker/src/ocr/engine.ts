@@ -23,8 +23,8 @@ import { pinnedOcrModelEntries, type PinnedOcrModel } from "./models.js";
 export const OCR_RESULT_MAX_BYTES = 64 * 1024 * 1024;
 /** Bound on one escalation PNG read back from the boundary. */
 export const OCR_ESCALATION_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
-/** Default long-edge cap (pixels): PP-OCRv6 small holds ~1.4-1.7 GB RSS per call at full A4 resolution. */
-export const OCR_DEFAULT_MAX_LONG_EDGE = 2000;
+export { OCR_DEFAULT_MAX_LONG_EDGE, ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
+import { ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
 /** A frame below this mean confidence is retried with the next recogniser in the plan. */
 export const OCR_RETRY_BELOW = 0.8;
 /** A frame below this mean confidence after every attempt is escalated (when escalation is on). */
@@ -108,11 +108,6 @@ export interface OcrReadInput {
 
 type OcrRunner = Pick<CommandRunner, "run" | "sandboxedOcrRead" | "localOcrRead">;
 
-/** Long-edge cap for OCR input (`DOCSLURP_OCR_MAX_LONG_EDGE`, 640 to 4000). */
-export function ocrMaxLongEdge(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env.DOCSLURP_OCR_MAX_LONG_EDGE?.trim());
-  return Number.isInteger(parsed) && parsed >= 640 && parsed <= 4000 ? parsed : OCR_DEFAULT_MAX_LONG_EDGE;
-}
 
 /** Concurrent OCR jobs this process runs (`DOCSLURP_OCR_MAX_CONCURRENT`): 1 by default, so one ~1.7 GB call per slot. */
 export function ocrMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {

@@ -222,6 +222,9 @@ pub struct PageEquivalentRules {
     pub area_equivalents_cap: f64,
     /** A page whose text counts as more than this many pages is dense (possible hidden or stuffed text). */
     pub dense_page_equivalents: f64,
+    /** DPI a page's read pixels are taken at, and the long-edge cap they are read at (billing's read area). */
+    pub image_area_dpi: f64,
+    pub read_long_edge_px: f64,
 }
 
 /// What the worker's PDF text extraction keeps (`EXTRACTION_LIMITS` in `@docslurp/shared`).
@@ -234,22 +237,38 @@ pub struct ExtractionLimits {
 }
 
 impl Rules {
-    /// Text pages of `chars` glyphs on `lines` lines: at least 1, else the larger of lines and characters per page. The
-    /// text rule counts the extracted text's characters, so the line breaks between the lines count too.
+    /// Text pages of a PDF page with `chars` glyphs on `lines` lines, as billing counts an extracted page: characters only,
+    /// at least 1. Each line break in the extracted text is one white-space character; the number of lines never counts
+    /// on its own (line breaks on an extracted page are the extractor's formatting).
     pub fn text_equivalents(&self, chars: f64, lines: f64) -> f64 {
         if chars <= 0.0 {
             return 1.0;
         }
         let characters = chars + (lines - 1.0).max(0.0);
-        1f64.max((lines / self.text_pages.lines).ceil()).max((characters / self.text_pages.chars).ceil())
+        1f64.max((characters / self.text_pages.chars).ceil())
     }
 
-    /// Standard pages a page of `area_pt2` square points counts as, 1..cap.
+    /// Standard pages a page of `area_pt2` square points covers, 1..cap (its size, not what billing measures).
     pub fn area_equivalents(&self, area_pt2: f64) -> f64 {
         if !(area_pt2.is_finite() && area_pt2 > 0.0) {
             return 1.0;
         }
         self.page_equivalents.area_equivalents_cap.min(1f64.max((area_pt2 / self.page_equivalents.standard_page_area_pt2 - 1e-9).ceil()))
+    }
+
+    /// Area equivalents a page of `width_pt` x `height_pt` points bills when read: its pixels at `image_area_dpi`, scaled
+    /// down so the long edge is at most `read_long_edge_px`, against the standard page (page-equivalents.ts
+    /// `readAreaEquivalentsPt`). With the default read cap this is 1 for every page size.
+    pub fn read_area_equivalents(&self, width_pt: f64, height_pt: f64) -> f64 {
+        if !(width_pt.is_finite() && height_pt.is_finite() && width_pt > 0.0 && height_pt > 0.0) {
+            return 1.0;
+        }
+        let rules = &self.page_equivalents;
+        let (width_px, height_px) = (width_pt * rules.image_area_dpi / 72.0, height_pt * rules.image_area_dpi / 72.0);
+        let long_edge = width_px.max(height_px);
+        let scale = if rules.read_long_edge_px > 0.0 && long_edge > rules.read_long_edge_px { rules.read_long_edge_px / long_edge } else { 1.0 };
+        let to_pt = 72.0 / rules.image_area_dpi;
+        self.area_equivalents((width_px * scale * to_pt) * (height_px * scale * to_pt))
     }
 
 }

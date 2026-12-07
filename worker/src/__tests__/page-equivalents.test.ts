@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   DENSE_PAGE_EQUIVALENTS, PAGE_AREA_EQUIVALENTS_CAP, defaultPipelineFeatures, imageAreaEquivalents, measuredTextPages, pageAreaEquivalentsPt,
+  pagedTextChars, pagedTextEquivalents, PAGE_READ_LONG_EDGE_PX, readAreaEquivalentsPt, renderedAreaEquivalents,
   pageTextEquivalents, stripHtmlMarkup, textPageCount, billedPageEquivalents, billedPagePageEquivalents, DEFAULT_PAGE_EQUIVALENT_ALLOWANCE, DISTINCT_TEST_PRICING, installTestPricing,
 } from "@docslurp/shared";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadFixtureDocument } from "../test/load-document.js";
 
 import { recordPageBaseFee } from "../db/page-base-fee.js";
@@ -155,7 +156,7 @@ describe("stuffed PDFs bill the text extraction actually produced", () => {
     expect(text.length).toBeLessThan(60_000);
     const { state, document, runId, documentId } = await documentRun(1);
     const measured = (await recordExtractedPageEquivalents(state, document, "pdf", text))!;
-    expect(measured.equivalents).toBe(pageTextEquivalents(text));
+    expect(measured.equivalents).toBe(pagedTextEquivalents(text));
     expect(measured.equivalents).toBe(15);
     expect(measured.densePages).toEqual([1]);
     // Far above the dense-page allowance: it bills every page it holds.
@@ -295,8 +296,8 @@ describe("dense-page allowance (owner decision 2026-11-05): paged pages bill 1 u
     const text = await extract(pdfPage(twoColumns(40, 82)));
     expect(text.length).toBeGreaterThan(6_500);
     expect(text.length).toBeLessThan(8_000);
-    // What it holds by the text rule: more than a page (two columns of short lines), within the allowance.
-    const holds = pageTextEquivalents(text);
+    // What it holds by its characters: more than a page, within the allowance.
+    const holds = pagedTextEquivalents(text);
     expect(holds).toBeGreaterThan(1);
     expect(holds).toBeLessThanOrEqual(DEFAULT_PAGE_EQUIVALENT_ALLOWANCE);
     const { state, document, runId, documentId } = await documentRun(1);
@@ -327,8 +328,10 @@ describe("dense-page allowance (owner decision 2026-11-05): paged pages bill 1 u
     }
   });
 
-  it("a twice-Letter page with little text bills 2: the allowance covers text, never area", async () => {
-    expect(pageAreaEquivalentsPt(792, 1_224)).toBe(2);
+  it("a twice-Letter page read at a raised cap bills 2: the allowance covers text, never area", async () => {
+    // Area bills only from read pixels: at the default cap a tabloid page is 1; at a 4,000 px read cap it is 2.
+    expect(readAreaEquivalentsPt(792, 1_224)).toBe(1);
+    expect(readAreaEquivalentsPt(792, 1_224, 4_000)).toBe(2);
     expect(billedPagePageEquivalents(1, 2)).toBe(2);
     expect(billedPagePageEquivalents(3, 2)).toBe(2); // text within the allowance, the area still counts
     const { state, document, runId, documentId } = await documentRun(1);
@@ -336,7 +339,7 @@ describe("dense-page allowance (owner decision 2026-11-05): paged pages bill 1 u
     expect(measured).toMatchObject({ equivalents: 1, billed: 1 });
     // Its area arrives when the page is rendered (the raster cache's sink), under the same allowance.
     configurePageAreaSink(createPageAreaSink(store));
-    await recordRenderedPageAreas(runId, document, [{ pageNumber: 1, area: pageAreaEquivalentsPt(792, 1_224) }]);
+    await recordRenderedPageAreas(runId, document, [{ pageNumber: 1, area: readAreaEquivalentsPt(792, 1_224, 4_000) }]);
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(2);
     expect(await billedFastPages(runId, documentId)).toBe(2);
   });
@@ -428,7 +431,11 @@ describe("whole-document text formats bill their true count from intake through 
 });
 
 describe("rendered-area equivalents are authorized like every measured page (council F #2)", () => {
-  afterEach(() => { setSpendCheckConfig(null); });
+  // Rendered area counts the pixels read, at the OCR read cap: only a raised cap (4,000 px) lets a giant page count 2, so
+  // the authorization path is exercised there. AREA is what the 200-inch page bills then.
+  const AREA = 2;
+  beforeEach(() => { vi.stubEnv("DOCSLURP_OCR_MAX_LONG_EDGE", "4000"); });
+  afterEach(() => { setSpendCheckConfig(null); vi.unstubAllEnvs(); });
 
   /** A raster cache over a fake pdfinfo/pdftoppm: page 1 is 200 inches square, the rest Letter. Counts each command. */
   function rasterHarness() {
@@ -483,8 +490,8 @@ describe("rendered-area equivalents are authorized like every measured page (cou
     expect(await usageEvents(runId)).toBe(0);
     expect(await balance("o3")).toBe(before);
     // The measurement is durable and the in-memory document carries it: page 1 at the cap plus page 2.
-    expect(document.billingPages).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
+    expect(document.billingPages).toBe(AREA + 1);
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(AREA + 1);
   });
 
   it("a retry after a failed authorization authorizes again, though the count is already stored", async () => {
@@ -503,7 +510,7 @@ describe("rendered-area equivalents are authorized like every measured page (cou
     expect(calls.pdftoppm).toBe(0);
     // The retry loads the document with billing_pages already raised; it is authorized anyway, then renders.
     const retried = (await loadFixtureDocument(store, documentId))!;
-    expect(retried.billingPages).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
+    expect(retried.billingPages).toBe(AREA + 1);
     const pages = await cache.renderSelectedPages({ document: retried, runId, pageNumbers: [1, 2] });
     expect(authorize).toHaveBeenCalledTimes(2);
     authorize.mockRestore();
@@ -523,7 +530,7 @@ describe("rendered-area equivalents are authorized like every measured page (cou
     expect(authorize).toHaveBeenCalledTimes(1);
     authorize.mockRestore();
     expect(calls).toEqual({ pdfinfo: 1, pdftoppm: 2 });
-    expect(await billedFastPages(runId, documentId)).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
+    expect(await billedFastPages(runId, documentId)).toBe(AREA + 1);
   });
 
   it("a page area that cannot be recorded leaves nothing cached, so the retry measures it", async () => {
@@ -540,7 +547,7 @@ describe("rendered-area equivalents are authorized like every measured page (cou
     expect(artifacts.size).toBe(0);
     await cache.renderSelectedPages({ document: (await loadFixtureDocument(store, documentId))!, runId, pageNumbers: [1, 2] });
     record.mockRestore();
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(AREA + 1);
   });
 
   it("the native engine's renders are authorized the same way: an unfunded run caches nothing", async () => {
@@ -589,74 +596,138 @@ describe("rendered-area equivalents are authorized like every measured page (cou
     expect(document.billingPages).toBeGreaterThan(2);
   });
 
+  it("at the default read cap a rendered page bills no area, whatever its page box (audit 2026-12-07)", async () => {
+    vi.unstubAllEnvs();
+    expect(renderedAreaEquivalents(4_000, 4_000)).toBe(1);
+    configurePageAreaSink(createPageAreaSink(store));
+    const { runId, documentId } = await documentRun(2);
+    const { calls, cache } = rasterHarness();
+    await cache.renderSelectedPages({ document: (await loadFixtureDocument(store, documentId))!, runId, pageNumbers: [1, 2] });
+    expect(calls.pdftoppm).toBe(2);
+    // Before: the 200-inch page billed the area cap (8) plus page 2. After: 1 + 1.
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
+    expect(await billedFastPages(runId, documentId)).toBe(2);
+  });
+
   it("the worker refuses to start with a database but no store to authorize rendered areas", async () => {
     const { createStages } = await import("../stages/index.js");
     expect(() => createStages({ runner: {} as never, storage: {} as never, config: {} as never, sql: sql() as never })).toThrow(/need a store/);
   });
 });
 
-describe("VM-extracted page areas bill from the layout facts' page boxes (real-Modal finding F4)", () => {
+/**
+ * The dense-page fairness audit (2026-12-07): the count depended on our own line breaks and on the page box, so one page
+ * billed 1 to 16 by option. PDF pages and image frames now count characters only (white space runs as one) and area only
+ * from read pixels. Each case below shows the count before (the whole text rule, still used for text, HTML and Office) and
+ * after.
+ */
+describe("fair page counts: characters only on paged formats (audit 2026-12-07)", () => {
+  /** `n` distinct OCR-box lines of 20 characters: what the OCR reader writes, one line per detected text line. */
+  const ocrLines = (n: number) => Array.from({ length: n }, (_, i) => `w${String(i).padStart(4, "0")} ${WORDS.slice(0, 14)}`);
+  const bill = (text: string) => billedPageEquivalents(pagedTextEquivalents(text));
+  const billBefore = (text: string) => billedPageEquivalents(pageTextEquivalents(text));
+
+  it("a newspaper image OCR'd on Auto (960 OCR lines, about 20,000 characters): 16 before, 6 after", () => {
+    const ocr = ocrLines(960).join("\n");
+    expect(ocr.length).toBeGreaterThan(19_500);
+    expect(ocr.length).toBeLessThan(21_000);
+    expect(billBefore(ocr)).toBe(16);
+    expect(bill(ocr)).toBe(6);
+  });
+
+  it("the same text bills the same however we format it: OCR lines, Markdown paragraphs, a padded table", () => {
+    const lines = ocrLines(960);
+    const ocr = lines.join("\n");
+    const paragraphs = Array.from({ length: 96 }, (_, p) => lines.slice(p * 10, p * 10 + 10).join(" ")).join("\n\n");
+    const table = lines.map((line) => `${line.slice(0, 5)}      ${line.slice(6)}     `).join("\n");
+    const counts = [ocr, paragraphs, table].map(pagedTextEquivalents);
+    expect(new Set(counts).size).toBe(1);
+    expect(pagedTextChars(ocr)).toBe(pagedTextChars(paragraphs));
+    expect(pagedTextChars(ocr)).toBe(pagedTextChars(table));
+    // Before, the line rule made the OCR lines and the padded table 16 and the paragraphs 6.
+    expect([ocr, paragraphs, table].map(pageTextEquivalents)).toEqual([16, 6, 16]);
+  });
+
+  it("a dictionary page on Text (136 entries, a blank line between each, about 5,000 characters): 5 before, 1 after", () => {
+    const entries = Array.from({ length: 136 }, (_, i) => `entry${String(i).padStart(3, "0")} n. a short gloss of words`);
+    const markdown = entries.join("\n\n");
+    expect(markdown.split("\n")).toHaveLength(271);
+    expect(markdown.length).toBeGreaterThan(4_500);
+    expect(markdown.length).toBeLessThan(5_500);
+    expect(billBefore(markdown)).toBe(5);
+    expect(bill(markdown)).toBe(1);
+  });
+
+  it("truly dense pages still bill their volume: 14,000 to 20,000 characters bill 4 to 6", () => {
+    const prose = (chars: number) => WORDS.repeat(Math.ceil(chars / WORDS.length)).slice(0, chars).trim();
+    expect(bill(prose(14_000))).toBe(4);
+    expect(bill(prose(17_000))).toBe(5);
+    expect(bill(prose(20_000))).toBe(6);
+    // CJK keeps its weight: 6,000 East Asian characters count as 18,000.
+    expect(bill("漢".repeat(6_000))).toBe(6);
+    // Stuffing with white space buys nothing: it collapses.
+    expect(bill(" \n\n\t ".repeat(100_000))).toBe(1);
+    // The allowance is unchanged: 3 pages of text bill 1, a little over bills its full volume.
+    expect(bill(prose(3 * 3_500))).toBe(1);
+    expect(bill(prose(3 * 3_500 + 10))).toBe(4);
+  });
+
+  it("an Auto image upload bills 6 for the newspaper, through the page basis", async () => {
+    const image = { declaredMimeType: "image/jpeg", sniffedMimeType: "image/jpeg", mimeType: "image/jpeg", format: "image", container: null, encoding: null, mismatch: "none" };
+    const { state, document, runId, documentId } = await documentRun(1, "image/jpeg", image);
+    const measured = (await recordExtractedPageEquivalents(state, document, "image", ocrLines(960).join("\n"), [{ pageNumber: 1, sourceWidth: 3_000, sourceHeight: 4_500 }]))!;
+    expect(measured).toMatchObject({ equivalents: 6, billed: 6, densePages: [1] });
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(6);
+    expect(await billedFastPages(runId, documentId)).toBe(6);
+  });
+
+  it("text and HTML files keep the line rule: their line breaks are the customer's", async () => {
+    const lines = Array.from({ length: 600 }, (_, i) => `row ${i}`).join("\n");
+    expect(pageTextEquivalents(lines)).toBe(10);
+    const { state, document } = await documentRun(1, "text/plain", { declaredMimeType: "text/plain", sniffedMimeType: null, mimeType: "text/plain", format: "text", container: null, encoding: "utf-8", mismatch: "none" });
+    expect((await recordExtractedPageEquivalents(state, document, "text", lines))!.equivalents).toBe(10);
+  });
+
+  it("the read cap is the OCR default, and read area is 1 for every page size at it", () => {
+    expect(PAGE_READ_LONG_EDGE_PX).toBe(2_000);
+    for (const [w, h] of [[612, 792], [1_224, 1_584], [14_400, 14_400], [100, 14_400]] as const) expect(readAreaEquivalentsPt(w, h)).toBe(1);
+  });
+});
+
+describe("a page box never bills area at extraction: only read pixels do (audit 2026-12-07, was real-Modal finding F4)", () => {
   afterEach(() => { setSpendCheckConfig(null); });
   const facts = (pages: Array<Record<string, unknown>>) => parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: pages.map((page) => ({ known: true, words: 3, ...page })) });
 
-  it("a twice-Letter page with little text bills 2; Letter pages bill 1", async () => {
-    const { state, document, runId, documentId } = await documentRun(2);
-    const sizes = facts([{ pageNumber: 1, widthPt: 792, heightPt: 1224 }, { pageNumber: 2, widthPt: 612, heightPt: 792 }]);
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", "A short caption\fAnother short page", [], { pageSizesPt: sizes }))!;
-    expect(measured).toMatchObject({ pages: 2, equivalents: 3, billed: 3 });
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(3);
+  it("oversized scanned pages bill 1 each on extraction; before, the page box billed 4 and 8", async () => {
+    // A Text run never renders these pages (scanned page image, no text layer), yet the page box billed 4-8 before.
+    expect(pageAreaEquivalentsPt(1_224, 1_584)).toBe(4);
+    expect(pageAreaEquivalentsPt(14_400, 14_400)).toBe(PAGE_AREA_EQUIVALENTS_CAP);
+    const { state, document, runId, documentId } = await documentRun(3);
+    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", "\f\fA short caption", [], { extractor: "vm-pdf" }))!;
+    expect(measured).toMatchObject({ pages: 3, equivalents: 3, billed: 3, billingPages: null });
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
     expect(await billedFastPages(runId, documentId)).toBe(3);
   });
 
-  it("the area increase is authorized: an unfunded run pauses", async () => {
+  it("an unfunded run is not paused by a giant page box: nothing extra is measured", async () => {
     setSpendCheckConfig({ enabled: true, pages: 25, credits: 10 });
     const { state, document, runId } = await documentRun(1, "application/pdf", pdfFacts, { org: "o3", project: "w3" });
-    await expect(recordExtractedPageEquivalents(state, document, "pdf", "caption", [], { pageSizesPt: facts([{ pageNumber: 1, widthPt: 14_400, heightPt: 14_400 }]) }))
-      .rejects.toMatchObject({ name: "RunPolicyError" });
-    expect((await db.query<{ control_state: string }>(`select control_state from project_runs where id = '${runId}'`)).rows[0]!.control_state).toBe("paused");
+    await expect(recordExtractedPageEquivalents(state, document, "pdf", "caption", [], { extractor: "vm-pdf" })).resolves.toMatchObject({ billed: 1 });
+    expect((await db.query<{ control_state: string | null }>(`select control_state from project_runs where id = '${runId}'`)).rows[0]!.control_state).not.toBe("paused");
   });
 
-  it("a blank trailing page keeps its slot and bills its area: Doppler's \"caption\\f\" with a 4-Letter page 2 bills 5 (council H)", async () => {
-    const { state, document, runId, documentId } = await documentRun(2);
-    const sizes = facts([{ pageNumber: 1, widthPt: 612, heightPt: 792 }, { pageNumber: 2, widthPt: 1224, heightPt: 1584 }]);
-    expect(processedPdfPages("caption\f", "vm-pdf")).toBe(2);
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", "caption\f", [], { extractor: "vm-pdf", pageSizesPt: sizes }))!;
-    expect(measured).toMatchObject({ pages: 2, billed: 5 });
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(5);
-    expect(await billedFastPages(runId, documentId)).toBe(5);
-  });
-
-  it("leading blank pages before a frontmatter-looking page keep their slots through the sanitizer: every page's area bills (council I #2)", async () => {
+  it("blank pages keep their slots through the sanitizer and bill 1 each", async () => {
     const { state, document, documentId } = await documentRun(5);
     const raw = "\n\f\n\f\n---\ntitle: x\n---\nbody\fBIG\fBIG";
     const { markdown, strippedFrontmatterLines } = sanitizeExtractedMarkdown(raw);
     expect(strippedFrontmatterLines).toBe(0);
     expect(processedPdfPages(markdown, "vm-pdf")).toBe(5);
-    const sizes = facts([4, 5].map((pageNumber) => ({ pageNumber, widthPt: 1224, heightPt: 1584 })));
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", markdown, [], { extractor: "vm-pdf", pageSizesPt: sizes }))!;
-    expect(measured).toMatchObject({ pages: 5, billed: 1 + 1 + 1 + 4 + 4 });
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(11);
-  });
-
-  it("several trailing blank pages each keep their slot and area; the rows match the processed count", async () => {
-    const { state, document, documentId } = await documentRun(4);
-    const markdown = "caption\f\f\f";
-    expect(splitProcessedPdfPages(markdown, "doppler-md")).toHaveLength(processedPdfPages(markdown, "doppler-md"));
-    expect(processedPdfPages(markdown, "doppler-md")).toBe(4);
-    const sizes = facts([3, 4].map((pageNumber) => ({ pageNumber, widthPt: 1224, heightPt: 792 })));
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", markdown, [], { extractor: "doppler-md", pageSizesPt: sizes }))!;
-    expect(measured).toMatchObject({ pages: 4, billed: 1 + 1 + 2 + 2 });
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(6);
-    // pdftotext terminates every page: the same text from poppler-text is 3 pages, the last blank.
-    expect(splitProcessedPdfPages(markdown, "poppler-text")).toEqual(["caption", "", ""]);
-  });
-
-  it("a blank trailing page's area is authorized: an unfunded run pauses", async () => {
-    setSpendCheckConfig({ enabled: true, pages: 25, credits: 10 });
-    const { state, document, runId } = await documentRun(2, "application/pdf", pdfFacts, { org: "o3", project: "w3" });
-    await expect(recordExtractedPageEquivalents(state, document, "pdf", "caption\f", [],
-      { extractor: "vm-pdf", pageSizesPt: facts([{ pageNumber: 2, widthPt: 14_400, heightPt: 14_400 }]) })).rejects.toMatchObject({ name: "RunPolicyError" });
-    expect((await db.query<{ control_state: string }>(`select control_state from project_runs where id = '${runId}'`)).rows[0]!.control_state).toBe("paused");
+    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", markdown, [], { extractor: "vm-pdf" }))!;
+    expect(measured).toMatchObject({ pages: 5, billed: 5 });
+    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
+    const markdown2 = "caption\f\f\f";
+    expect(splitProcessedPdfPages(markdown2, "doppler-md")).toHaveLength(processedPdfPages(markdown2, "doppler-md"));
+    expect(splitProcessedPdfPages(markdown2, "poppler-text")).toEqual(["caption", "", ""]);
   });
 
   it("parses the walker's page box, bounded; an unknown or hostile size bills no area", () => {

@@ -1,9 +1,10 @@
 // The profile's page equivalents must be what billing will measure: the shared functions core bills with
-// (packages/shared/src/page-equivalents.ts) applied to the text extraction would keep and the page's CropBox size.
+// (packages/shared/src/page-equivalents.ts) applied to the text extraction would keep (characters only) and the pixels a
+// reader reads (the page at 300 dpi under the default read cap), so an upload quote matches the bill.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pageAreaEquivalentsPt, pageEquivalents, pageTextEquivalents } from "@docslurp/shared";
+import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pagedTextEquivalents, pageEquivalents, pageTextEquivalents, readAreaEquivalentsPt } from "@docslurp/shared";
 
 import { createEstimator } from "../js/index.mjs";
 
@@ -66,11 +67,26 @@ const cases = [
   { name: "a twice-Letter page with three pages of text", blocks: [{ lines: 105, perLine: 100, size: 5 }], width: 792, height: 1_224 },
 ];
 
-describe("the dense-page allowance never hides area", () => {
-  it("a twice-Letter page with little text counts 2 under every allowance", () => {
+describe("fair counts (audit 2026-12-07): the quote ignores line breaks and the page box", () => {
+  it("a twice-Letter page with little text counts 1 under every allowance (before: 2)", () => {
     const bytes = pdf([{ lines: 3, perLine: 40, size: 11 }], 792, 1_224);
     const profile = estimator.profile({ name: "tabloid.pdf", size: bytes.length }, bytes);
-    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [2, 2, 2]);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [1, 1, 1]);
+  });
+  it("600 short lines (about 2,400 characters) count 1, where the line rule counted 10", () => {
+    const blocks = [{ lines: 600, perLine: 3, size: 1 }];
+    const bytes = pdf(blocks);
+    const profile = estimator.profile({ name: "lines.pdf", size: bytes.length }, bytes);
+    assert.equal(pageTextEquivalents(extractedText(blocks, 792)), 10);
+    assert.equal(profile.pdf.sampledTextEquivalents, 1);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [1, 1, 1]);
+  });
+  it("a truly dense page still quotes its volume", () => {
+    const blocks = [{ lines: 160, perLine: 100, size: 4 }];
+    const bytes = pdf(blocks);
+    const profile = estimator.profile({ name: "dense.pdf", size: bytes.length }, bytes);
+    assert.equal(profile.pdf.sampledTextEquivalents, 5);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [5, 5, 5]);
   });
 });
 
@@ -79,8 +95,8 @@ describe("profile page equivalents match the shared billing functions", () => {
     it(name, () => {
       const bytes = pdf(blocks, width, height);
       const profile = estimator.profile({ name: "case.pdf", size: bytes.length }, bytes);
-      const text = pageTextEquivalents(extractedText(blocks, height));
-      const area = pageAreaEquivalentsPt(width, height);
+      const text = pagedTextEquivalents(extractedText(blocks, height));
+      const area = readAreaEquivalentsPt(width, height);
       const expected = pageEquivalents(text, area);
       assert.equal(profile.pdf.sampledTextEquivalents, text, "text equivalents");
       assert.equal(profile.pdf.areaEquivalentsPerPage.findIndex((pages) => pages === 1) + 1, area, "area equivalents");

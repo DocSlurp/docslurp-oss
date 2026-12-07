@@ -728,14 +728,12 @@ export class ExtractMarkdownStage implements Stage {
                   let winningText = policyDecision.selectedMarkdown;
                   // The page tree's count (format-detect) against the pages extraction processed: bill and authorize the larger.
                   const pdfPageCheck = isPdf ? await reconcileProcessedPdfPages(state, document, processedPdfPages(winningText, winningCandidate.label)) : null;
-                  // What each extracted page holds, by the text rule: a page carrying many pages of text (tiny, invisible or
+                  // What each extracted page holds, by its characters: a page carrying many pages of text (tiny, invisible or
                   // off-page text included, which is indexed like any other) bills as that many (lib/page-equivalents.ts).
-                  // A VM-extracted PDF's page areas come from its layout facts (the page boxes the walker measured in the VM);
-                  // a host-rendered page records its area when rendered. Either way it is recorded and authorized here.
+                  // No area here: a page's area bills only from the pixels a reader renders (pdf-asset-cache.ts), never
+                  // from the page box, so a page no reader renders (Text, text-layer pages) bills no area.
                   const pageEquivalents = await recordExtractedPageEquivalents(state, document, format, winningText, [],
-                    // Billing input: only layout facts the VM's walker measured (source vm-pdf, fail closed). Doppler page facts
-                    // (DOCSLURP_DOPPLER_PAGE_FACTS=use) are routing evidence and never size a charge.
-                    { extractor: winningCandidate.label, ...(winningCandidate.layoutFacts && winningCandidate.layoutFactsSource === "vm-pdf" ? { pageSizesPt: winningCandidate.layoutFacts } : {}) });
+                    { extractor: winningCandidate.label });
                   // Office, EPUB and spreadsheet files arrive counted as one page. Count what the extractor read, from its own
                   // output (no other parser runs and the source is not read again), and record it as documents.billing_pages
                   // before features and the completion charge read it (page-base-fee.ts). The page basis (page_count) stays what

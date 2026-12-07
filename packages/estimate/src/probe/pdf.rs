@@ -198,7 +198,7 @@ fn probe_document(rules: &Rules, document: &Document, file_bytes: usize, mut res
         profile.invisible_chars = profile.invisible_chars.saturating_add(count(volume.invisible));
         profile.off_crop_chars = profile.off_crop_chars.saturating_add(count(volume.off_crop));
         let text = rules.text_equivalents(volume.chars, volume.lines);
-        let area = rules.area_equivalents(reading.area);
+        let area = rules.read_area_equivalents(reading.width, reading.height);
         profile.sampled_text_equivalents = profile.sampled_text_equivalents.saturating_add(count(text));
         profile.sampled_area_equivalents = profile.sampled_area_equivalents.saturating_add(count(area));
         let page = text.max(area);
