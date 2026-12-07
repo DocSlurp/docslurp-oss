@@ -181,6 +181,33 @@ export function readAutoTextTableReads(env: NodeJS.ProcessEnv = process.env): bo
   return true;
 }
 
+export const AUTO_TABLE_READ_LONG_EDGE_ENV = "DOCSLURP_AUTO_TABLE_READ_LONG_EDGE";
+/**
+ * Longest edge, in pixels, of the page image an Auto whole-page table read (sources `text` and `scan`) sends. A smaller
+ * image costs fewer input tokens; table quality holds within about a point from 1,650 px (the 150 dpi page) down to
+ * 1,400 px, so Auto's reads stay inside its page price.
+ */
+export const AUTO_TABLE_READ_LONG_EDGE = 1_400;
+
+/** DOCSLURP_AUTO_TABLE_READ_LONG_EDGE: an integer 256-4000, or 0/off for the page's default render; else the default. */
+export function autoTableReadLongEdge(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const value = env[AUTO_TABLE_READ_LONG_EDGE_ENV]?.trim().toLowerCase();
+  if (!value) return AUTO_TABLE_READ_LONG_EDGE;
+  if (value === "0" || value === "off") return undefined;
+  const parsed = Number(value);
+  if (Number.isInteger(parsed) && parsed >= 256 && parsed <= 4_000) return parsed;
+  if (!warned.has(`long-edge:${value}`)) {
+    warned.add(`long-edge:${value}`);
+    console.warn(`[table-region] invalid ${AUTO_TABLE_READ_LONG_EDGE_ENV}=${value.slice(0, 32)}; using ${AUTO_TABLE_READ_LONG_EDGE}`);
+  }
+  return AUTO_TABLE_READ_LONG_EDGE;
+}
+
+/** Whether a table region is a whole-page Auto read (its image may be rendered smaller, autoTableReadLongEdge). */
+export function wholePageTableRegion(region: { kind?: string; source?: string }): boolean {
+  return region.kind === "table" && (region.source === "text" || region.source === "scan");
+}
+
 /**
  * The tables of a born-digital page's text layer that may not carry their grid faithfully: Doppler's own count of such
  * tables (`tableLayout.untrustedTables`) when it states one, else every table the text layer holds (ruled, whitespace and
@@ -228,11 +255,35 @@ export function ocrTextHasTableRun(text: string, minRows = 3, window = 6): boole
   return false;
 }
 
-/** The whole displayed page as a table region of a scanned page whose OCR text reads like a table, or null. */
-export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: string): TableRegion | null {
+/** Long ruling strokes the OCR boundary counted on a page (OcrFrameRecord.rulings in @docslurp/shared). */
+export interface OcrPageRulings {
+  horizontal: number;
+  vertical: number;
+}
+
+/**
+ * Rules a scanned page must carry (horizontal or vertical) to read as ruled: a ruled grid or a three-line table draws at
+ * least two, as do some page frames and column rules, so this is a recall-first trigger. A read that finds no table keeps
+ * nothing and charges nothing (vision-extract's region read).
+ */
+export const RULED_PAGE_MIN_RULES = 2;
+
+/** Whether the OCR boundary's ruling counts mark a page as ruled like a table. Absent counts (older boundaries) never do. */
+export function ocrRulingsSuggestTable(rulings: OcrPageRulings | undefined): boolean {
+  if (!rulings) return false;
+  const { horizontal, vertical } = rulings;
+  return (Number.isSafeInteger(horizontal) && horizontal >= RULED_PAGE_MIN_RULES)
+    || (Number.isSafeInteger(vertical) && vertical >= RULED_PAGE_MIN_RULES);
+}
+
+/**
+ * The whole displayed page as a table region of a scanned page whose OCR text reads like a table, or whose OCR read
+ * counted table rulings on it (`rulings`, when the boundary counted them), or null.
+ */
+export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
   if (!page || page.failed || !page.images || page.images.scan === "none") return null;
   const frame = croppableFrame(page);
-  if (!frame || !ocrTextHasTableRun(ocrText)) return null;
+  if (!frame || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "scan" };
 }
 

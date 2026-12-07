@@ -906,6 +906,38 @@ def write_rendition(rt, rgb, directory, frame_no, max_edge, max_bytes):
     return name
 
 
+# Table rulings: long dark horizontal and vertical strokes on a grey copy of the frame (at most 2000 px a side). A ruled or three-line
+# table draws two or more page-wide rules; prose seldom does. Counts only (no geometry), for the host's table routing.
+RULINGS_LONG_EDGE = 2000
+RULINGS_DARK = 160
+RULINGS_H_SHARE = 0.25  # a horizontal rule spans at least a quarter of the frame's width
+RULINGS_V_SHARE = 0.08  # a vertical rule spans at least 8% of its height
+RULINGS_MAX = 1000
+
+
+def _ruled_bands(np, dark, share):
+    """Bands of consecutive rows whose longest dark run is at least `share` of the row: one per drawn rule."""
+    rows, width = dark.shape
+    if rows == 0 or width == 0:
+        return 0
+    pos = np.arange(width)
+    last_light = np.maximum.accumulate(np.where(dark, -1, pos), axis=1)
+    ruled = (pos - last_light).max(axis=1) >= share * width
+    starts = int(np.count_nonzero(ruled[1:] & ~ruled[:-1])) + int(ruled[0])
+    return min(starts, RULINGS_MAX)
+
+
+def table_rulings(rt, rgb):
+    """{'horizontal': n, 'vertical': n}: the frame's long ruling strokes, counted on a bounded grey copy."""
+    grey = rgb.convert('L')
+    width, height = grey.size
+    scale = min(1.0, RULINGS_LONG_EDGE / max(width, height, 1))
+    if scale < 1.0:
+        grey = grey.resize((max(1, round(width * scale)), max(1, round(height * scale))), rt.Image.BILINEAR)
+    dark = rt.np.asarray(grey, dtype=rt.np.uint8) < RULINGS_DARK
+    return {'horizontal': _ruled_bands(rt.np, dark, RULINGS_H_SHARE), 'vertical': _ruled_bands(rt.np, dark.T, RULINGS_V_SHARE)}
+
+
 def write_result_atomically(path, payload):
     data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     if len(data) > MAX_OUTPUT_BYTES:
@@ -1000,6 +1032,8 @@ def parse_args(argv):
     parser.add_argument('--rendition-max-edge', type=_bounded(int, 0, 2048), default=0)
     parser.add_argument('--rendition-max-bytes', type=_bounded(int, 1024, 16 * 1024 * 1024), default=4 * 1024 * 1024)
     parser.add_argument('--normalize-orientation', action='store_true')
+    # Per frame, counts of long horizontal and vertical ruling strokes (`rulings`), for the host's table routing.
+    parser.add_argument('--table-rulings', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     return parser.parse_args(argv)
 
@@ -1160,6 +1194,8 @@ def run(args):
                     name = f'frame-{frame_no:04d}.png'
                     write_png(rgb, args.image_dir, name)
                     frame['image'] = name
+                if args.table_rulings:
+                    frame['rulings'] = {'horizontal': 0, 'vertical': 0} if blank else table_rulings(rt, rgb)
                 if args.rendition_max_edge:
                     frame['rendition'] = write_rendition(rt, rgb, args.image_dir, frame_no, args.rendition_max_edge, args.rendition_max_bytes)
                 frames.append(frame)

@@ -1022,6 +1022,12 @@ describe("facts-routed table regions through final page assembly", () => {
       const reads = !["off", "fast", "fastest-default"].includes(kind);
       expect(crop).toHaveBeenCalledTimes(Number(reads));
       if (reads) expect(prompts).toEqual(["table-region"]);
+      // Auto's whole-page table reads (scan, text) render the page smaller (autoTableReadLongEdge); every other read keeps
+      // the default render.
+      if (reads) {
+        const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number }])[0];
+        expect(asked.maxLongEdgePx).toBe(kind === "scan" || kind === "text" ? 1_400 : undefined);
+      }
       expect(discarded).toBe(Number(kind === "figure" || kind === "existing"));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;

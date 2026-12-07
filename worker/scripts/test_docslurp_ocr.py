@@ -770,6 +770,56 @@ class ScriptRetryTest(unittest.TestCase):
 
 
 @unittest.skipUnless(Image is not None, 'Pillow not installed')
+class TableRulingsTests(unittest.TestCase):
+    """--table-rulings: counts of long ruling strokes per frame, the host's table routing evidence."""
+
+    def setUp(self):
+        sys.path.insert(0, SCRIPTS)
+        import docslurp_ocr
+        import numpy
+        self.ocr = docslurp_ocr
+        self.rt = type('rt', (), {'Image': Image, 'np': numpy})
+
+    def page(self, draw_rules):
+        image = Image.new('RGB', (850, 1100), 'white')
+        draw = ImageDraw.Draw(image)
+        for y in range(120, 1000, 40):
+            draw.text((80, y), 'Ordinary prose line without any rules at all', fill='black')
+        draw_rules(draw)
+        return image
+
+    def test_counts_horizontal_and_vertical_rules(self):
+        def grid(draw):
+            for y in (200, 260, 320, 380):
+                draw.line([(100, y), (750, y)], fill='black', width=2)
+            for x in (100, 400, 750):
+                draw.line([(x, 200), (x, 380)], fill='black', width=2)
+        self.assertEqual(self.ocr.table_rulings(self.rt, self.page(grid)), {'horizontal': 4, 'vertical': 3})
+
+    def test_prose_and_short_underlines_count_nothing(self):
+        def underline(draw):
+            draw.line([(80, 140), (200, 140)], fill='black', width=2)  # under a few words: under a quarter of the width
+        self.assertEqual(self.ocr.table_rulings(self.rt, self.page(underline)), {'horizontal': 0, 'vertical': 0})
+
+    def test_a_thick_rule_counts_once_and_light_grey_counts_never(self):
+        def rules(draw):
+            draw.rectangle([(100, 500), (750, 506)], fill='black')
+            draw.line([(100, 600), (750, 600)], fill=(200, 200, 200), width=2)
+        self.assertEqual(self.ocr.table_rulings(self.rt, self.page(rules))['horizontal'], 1)
+
+    def test_large_frames_are_counted_on_a_bounded_copy(self):
+        image = Image.new('RGB', (6000, 3000), 'white')
+        draw = ImageDraw.Draw(image)
+        for y in (500, 1500, 2500):
+            draw.line([(0, y), (6000, y)], fill='black', width=8)
+        self.assertEqual(self.ocr.table_rulings(self.rt, image), {'horizontal': 3, 'vertical': 0})
+
+    def test_the_flag_is_off_by_default(self):
+        args = self.ocr.parse_args(['--models', 'm', '--manifest', 'x', '--input', 'i', '--kind', 'image', '--output', 'o'])
+        self.assertFalse(args.table_rulings)
+        self.assertTrue(self.ocr.parse_args(['--models', 'm', '--manifest', 'x', '--table-rulings']).table_rulings)
+
+
 class RenditionTests(unittest.TestCase):
     """The bounded, normalized rendition: the only pixels of an uploaded image the worker ever decodes."""
 

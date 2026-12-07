@@ -109,8 +109,13 @@ host:
   ruled both ways.
 - **grid:** a grid ruled both ways that holds drawing clusters, on a page whose text layer holds no ruled, shaded or
   whitespace table: outlined glyphs the flag missed.
-- **scan:** in Auto only (Smartest reads a scan whole), a scanned page whose OCR text reads like a flattened table (three rows of figures within six
-  lines) and holds no table yet; the region is the whole page.
+- **scan:** in Auto only (Smartest reads a scan whole), a scanned page that holds no table yet and whose OCR text reads
+  like a flattened table (three rows of figures within six lines) or on which the OCR boundary counted table rulings (two
+  or more long horizontal strokes, a quarter of the frame's width, or vertical ones, an 8th of its height:
+  `docslurp_ocr.py --table-rulings`, frame `rulings`). The boundary counts rulings only when it declares them (a local CLI,
+  or a VM provider's `tableRulings`); a page without counts is routed on its text alone. Page frames and column rules
+  draw long strokes too, so the trigger favours recall: a read that finds no table keeps nothing. The region is the
+  whole page.
 - **text:** in Auto only (Smartest reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
   count of text-layer tables it does not trust (`tableLayout.untrustedTables`) when it states one, else any ruled,
   whitespace or shaded-row table. The text layer has the cells, but its grid (row and column splits, header rows, spans)
@@ -118,6 +123,10 @@ host:
   (80% of a table's tokens), or the lines they flatten, and the rest of the page keeps its text layer. Unlike other
   regions, a read table is kept even when the page already holds a similar table. `DOCSLURP_AUTO_TEXT_TABLE_READS=off`
   (default `on`) stops these regions.
+
+Auto renders the page image of a whole-page region (scan, text) at a long edge of 1,400 px
+(`DOCSLURP_AUTO_TABLE_READ_LONG_EDGE`, 256-4000, or `off` for the page's default render): fewer image tokens per read
+at a small cost in table fidelity. Other regions keep the default render.
 
 Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
 its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no

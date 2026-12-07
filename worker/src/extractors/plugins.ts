@@ -290,6 +290,8 @@ export interface SandboxedOcrJob {
   pdfShape?: "scanned" | "mixed";
   /** Request the pinned quarter-turn classifier for this scanned PDF. */
   normalizeOrientation?: true;
+  /** Count each frame's long ruling strokes (OcrFrameRecord.rulings), table routing evidence for Auto. */
+  tableRulings?: true;
 }
 
 /** What a sandboxed OCR run returns: the command result. The host reads and validates `job.output` itself. */
@@ -375,6 +377,8 @@ export interface SandboxedOcrProvider {
   id: string;
   /** The provider's guest returns frame renditions (SandboxedOcrJob.rendition). Without it image uploads get no visual index. */
   renditions?: boolean;
+  /** The provider's guest counts frame rulings (SandboxedOcrJob.tableRulings). Without it a guest would refuse the key. */
+  tableRulings?: boolean;
   /** Largest source the provider accepts; larger files are refused before any VM work. */
   maxSourceBytes: number;
   /** Throw when the deployment is not ready (unpinned image, missing models or credentials). Never fall back. */
