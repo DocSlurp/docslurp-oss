@@ -1072,8 +1072,16 @@ function normalizeVisionConfig(
   return {
     ...selected,
     baseUrl: routeBaseUrl(selected, cfg),
-    prompt: buildSchemaAwareVisionPrompt(visionPromptKeyForModel(selected.prompt, selected.model), outputSchema),
+    prompt: buildSchemaAwareVisionPrompt(schemaSafePromptKey(visionPromptKeyForModel(selected.prompt, selected.model), outputSchema), outputSchema),
   };
+}
+
+/**
+ * A schema run keeps page furniture in the page text: fields such as a form number or an invoice reference are often
+ * printed only in a header or footer, and the schema step reads the stripped Markdown.
+ */
+export function schemaSafePromptKey(key: string | undefined, outputSchema?: Record<string, unknown> | null): string | undefined {
+  return outputSchema && key?.trim() === "page-table-grid-furniture" ? "page-table-grid" : key;
 }
 
 export function buildSchemaAwareVisionPrompt(

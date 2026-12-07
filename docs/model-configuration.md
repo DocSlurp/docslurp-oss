@@ -229,7 +229,7 @@ Per-model prompt, output cap, routing and reasoning settings live in
 | `llm://openrouter/xiaomi/mimo-v2.6-flash` (refused, see above) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `none`, math delimiters normalized. |
 | `llm://openrouter/openai/gpt-6-luna` | Page Markdown + LaTeX prompt, image detail `high`, reasoning `none`, output cap ceiling 8,192, whole-page code fence removed. Uses Amazon Bedrock us-east-1 and Azure US. Table pages: effort `low`, `page-table-grid`, no temperature ([table pages](#table-pages)). |
 | `llm://openai/gpt-6-luna` (vision pool only, under `OPENAI_DATA_RESIDENCY`) | Luna's profile on OpenAI's regional API: `max_completion_tokens` instead of `max_tokens`, `reasoning_effort: "none"`, no OpenRouter routing fields. Not selectable by projects. |
-| `llm://openrouter/z-ai/glm-5.3-flash` (default) | Markdown transcription prompt, output cap ceiling 8,192, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
+| `llm://openrouter/z-ai/glm-5.3-flash` (default) | Table-grid page prompt with page furniture tagged (`page-table-grid-furniture`): running headers, footers and printed page numbers are dropped from the page text (schema runs keep them, with `page-table-grid`); output cap ceiling 8,192, a cut-off read retried once at 16,384, reasoning `minimal`, missing table delimiter rows repaired. Uses its measured hosts ([vision host sets](#vision-host-sets)). |
 
 DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
 A page read that fails or is refused steps down a fallback ladder before it keeps

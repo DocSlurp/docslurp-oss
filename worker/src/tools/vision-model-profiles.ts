@@ -264,7 +264,7 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // study (17 layouts as digital, 180 dpi and 120 dpi skewed scans; table-encoding@v2 with exact combined spans) 86.8
   // against 84.8, held-out layouts 89.2 against 88.1, and every table found (63/63 against 60-62/63).
   // Prompt (2026-12-06): page-table-grid-furniture (PAGE_TABLE_GRID_FURNITURE_VISION_PROMPT, measured there); its tags are
-  // dropped by postProcess. Table pages the table page reader reads keep page-table-grid.
+  // dropped by postProcessVisionText. Table pages the table page reader reads, and schema runs, keep page-table-grid.
   "z-ai/glm-5.3-flash": {
     defaultPrompt: "page-table-grid-furniture",
     maxOutputTokens: 8_192,
@@ -281,7 +281,7 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     openRouterProvider: { only: [...VISION_GLM_HOSTS], sort: "price", allow_fallbacks: true },
     // ~3% of its pipe tables (course lists, price lists) arrive without the `| --- |` row and would render
     // as literal text; the repair restored them (tables tolerant +0.32 and +0.51 on the affected pages).
-    postProcess: (text) => insertMissingTableDelimiters(stripPageFurniture(text)),
+    postProcess: insertMissingTableDelimiters,
   },
 };
 
@@ -332,12 +332,16 @@ export function visionOutputCapForModel(model: string | undefined, shared: { val
 }
 
 /**
- * Post-process a page transcription from any vision/OCR model: the model's profile repair (if any), then the
+ * Post-process a page transcription from any vision/OCR model: page furniture tags dropped (vision-page-furniture.ts),
+ * the model's profile repair (if any), then the
  * shared padding-whitespace collapse. Runs after the repair so a whole-page fence is unwrapped before the collapse
  * skips fenced code. Pure text: HTML tables are rebuilt later, per document, from the parser VM (vision-tables-vm.ts).
  */
 export function postProcessVisionText(model: string | undefined, text: string): string {
-  return normalizeVisionWhitespace(visionModelProfile(model)?.postProcess?.(text) ?? text);
+  // Furniture first, for every model (a fallback read sent GLM's prompt tags it too), so a dropped footer line cannot
+  // split the rows the table repair joins.
+  const unfurnished = stripPageFurniture(text);
+  return normalizeVisionWhitespace(visionModelProfile(model)?.postProcess?.(unfurnished) ?? unfurnished);
 }
 
 /** Request-body fragment with the reasoning control for `model`: the profile's, else the shared verified floor. */
