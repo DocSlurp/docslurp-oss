@@ -236,6 +236,43 @@ export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: str
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "scan" };
 }
 
+/**
+ * The nominal frame of an uploaded image's whole-frame region (points carry no meaning for an image: its region is never
+ * cropped, the read takes the uploaded frame as it is).
+ */
+const IMAGE_FRAME = { widthPt: 612, heightPt: 792 } as const;
+
+/**
+ * The whole frame of an uploaded single-frame image as a table region, when its OCR text reads like a flattened table and
+ * holds no table already: the image counterpart of scanTableRegion (an image has no page facts to measure).
+ */
+export function imageScanTableRegion(ocrText: string): TableRegion | null {
+  if (pageHoldsAnyTable(ocrText) || !ocrTextHasTableRun(ocrText)) return null;
+  return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
+}
+
+/**
+ * Uploaded image types a whole-frame table region reads as they are: single-frame types every vision route accepts. WebP
+ * (which may be animated, so the OCR and the read could see different frames) is left out, failing closed.
+ */
+export const WHOLE_FRAME_IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg"]);
+/** A whole-frame region read sends the original file; one larger than this is not sent (providers refuse such images). */
+export const WHOLE_FRAME_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
+
+/**
+ * Whether a document's pages may carry table regions: a PDF (regions from its page facts), or an uploaded single-frame image
+ * of a type the read takes as it is (its whole frame, from its OCR text).
+ */
+export function tableRegionDocument(mimeType: string | null | undefined): boolean {
+  return mimeType === "application/pdf" || (mimeType != null && WHOLE_FRAME_IMAGE_TYPES.has(mimeType));
+}
+
+/** Whether a region covers its whole frame (a scan's region): its read takes the page image uncropped. */
+export function isWholeFrameRegion(region: TableRegion): boolean {
+  const { bbox } = region;
+  return bbox.x <= 0 && bbox.y <= 0 && bbox.width >= region.widthPt && bbox.height >= region.heightPt;
+}
+
 // ── Placing a read table in the page ──
 
 const TOKEN = /[\p{L}\p{N}][\p{L}\p{N}.,%+\-]*/gu;
@@ -344,6 +381,8 @@ const FLATTENED_ROW_MIN_TOKENS = 2;
 const FLATTENED_ROW_MIN_SHARE = 0.6;
 /** Outside the table's rows, a line is removed only when the table holds it nearly word for word (the read took it in). */
 const HELD_LINE_MIN_TOKENS = 4;
+/** A line left outside a table's place sharing this share of its tokens with a table is a near copy of one of its rows. */
+const LEFTOVER_ROW_MIN_SHARE = 0.5;
 const HELD_LINE_MIN_SHARE = 0.9;
 
 /**
@@ -358,13 +397,26 @@ const HELD_LINE_MIN_SHARE = 0.9;
  * Each table takes the place of its first removed row; a table with no rows follows the text.
  */
 export function replaceFlattenedRows(pageText: string, tableOrTables: string | readonly string[]): string {
+  return placeFlattenedTables(pageText, tableOrTables).text;
+}
+
+/**
+ * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false when the fail safe
+ * appended them all, when a table found no rows and follows the text (it then repeats what the lines already say), or when
+ * a line half of whose tokens (a figure among them) a table holds stays outside its place (a row the OCR split or misread would then be on the page
+ * twice).
+ */
+export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
-  const appended = () => `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`;
-  if (!tables.length) return pageText;
+  const appended = () => ({ text: `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`, placed: false });
+  if (!tables.length) return { text: pageText, placed: true };
   const tableBags = tables.map((table) => bag(tokens(table)));
   const lines = pageText.split("\n");
   const rowOf: number[] = [];
   const held: boolean[] = [];
+  // Lines half of whose tokens, a figure among them, a table holds: a row the OCR split or misread stays a near copy of it
+  // (a title naming a column holds no figure).
+  const nearRow: boolean[] = [];
   for (const line of lines) {
     const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(tokens(line));
     const size = bagSize(lineBag);
@@ -376,6 +428,8 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
     });
     rowOf.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= FLATTENED_ROW_MIN_SHARE ? best : -1);
     held.push(size >= HELD_LINE_MIN_TOKENS && bestShare >= HELD_LINE_MIN_SHARE);
+    nearRow.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= LEFTOVER_ROW_MIN_SHARE
+      && [...lineBag.keys()].some((token) => NUMERIC_TOKEN.test(token) && tableBags[best]!.has(token)));
   }
   // Blocks: runs of one table's rows separated only by blank lines.
   type Block = { table: number; start: number; end: number; rows: number; gapBefore: number };
@@ -416,7 +470,9 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
   });
   const unplaced = tables.filter((_table, index) => ![...placeAt.values()].includes(index));
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
-  return unplaced.length ? `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n` : text;
+  if (unplaced.length) return { text: `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n`, placed: false };
+  const rowsLeft = nearRow.some((near, index) => near && !remove.has(index));
+  return { text, placed: !rowsLeft };
 }
 
 /** The page text already holds a table (HTML or a pipe table). */

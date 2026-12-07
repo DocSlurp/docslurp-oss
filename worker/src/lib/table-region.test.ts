@@ -6,9 +6,11 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
-  readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
-  textTableRegion, untrustedTextTables,
+  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
+  TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
+import { imageTableRegionLayout } from "../stages/extract-markdown.js";
+import { normalizePipelineFeatures } from "@docslurp/shared";
 import { buildAdaptiveRoutingDecisionSurface, selectLegacyVisionPages } from "../stages/classify-route.js";
 
 /** A text page of facts: an unrotated letter page, 40 visible words, no images, no rules. */
@@ -109,6 +111,46 @@ describe("scanned pages", () => {
     expect(scanTableRegion(undefined, flattened)).toBeNull();
   });
 
+  it("makes an uploaded image's whole frame a table region only from OCR text that reads like a table", () => {
+    const region = imageScanTableRegion(flattened)!;
+    expect(region).toMatchObject({ kind: "table", source: "scan" });
+    expect(isWholeFrameRegion(region)).toBe(true);
+    expect(isWholeFrameRegion({ ...region, bbox: { ...region.bbox, x: 10 } })).toBe(false);
+    expect(imageScanTableRegion("A letter with no figures at all.")).toBeNull();
+    // OCR text that already holds a table needs no region read.
+    expect(imageScanTableRegion(`${flattened}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |`)).toBeNull();
+    expect(tableRegionDocument("image/jpeg")).toBe(true);
+    expect(tableRegionDocument("image/png")).toBe(true);
+    // WebP may be animated: its OCR and the read could see different frames.
+    expect(tableRegionDocument("image/webp")).toBe(false);
+    expect(tableRegionDocument("application/pdf")).toBe(true);
+    // A TIFF can hold several frames; a GIF or HEIC is not read as uploaded.
+    expect(tableRegionDocument("image/tiff")).toBe(false);
+    expect(tableRegionDocument("image/heic")).toBe(false);
+    expect(tableRegionDocument(null)).toBe(false);
+  });
+
+  it("gives an image a table region only in a run that reads no page with a vision model, with table region reads on", () => {
+    const run = (pipeline: Record<string, unknown>) => ({ run: { pipeline: normalizePipelineFeatures(pipeline) } }) as never;
+    const auto = { visionFallback: true, ladder: { maxRung: "ocr" } };
+    const doc = { id: "doc", pageCount: 1 };
+    const on = { DOCSLURP_TABLE_REGION_READS: "on" };
+    const withEnv = <T,>(env: Record<string, string>, fn: () => T): T => {
+      const saved = { ...process.env };
+      Object.assign(process.env, env);
+      try { return fn(); } finally { for (const key of Object.keys(env)) { if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key]; } }
+    };
+    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, flattened))?.get(1)?.mixedRasterRegion).toEqual(imageScanTableRegion(flattened));
+    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, "Just a caption."))).toBeNull();
+    // Several frames (a TIFF): no single frame to read whole.
+    expect(withEnv(on, () => imageTableRegionLayout(run(auto), { id: "doc", pageCount: 2 }, flattened))).toBeNull();
+    expect(withEnv(on, () => imageTableRegionLayout(run(auto), doc, `${flattened}\f${flattened}`))).toBeNull();
+    // Smartest reads the image whole with vision; no fallback, no region reads, or a Fastest run without them: no region.
+    expect(withEnv(on, () => imageTableRegionLayout(run({ visionFallback: true, ladder: { maxRung: "intelligent" } }), doc, flattened))).toBeNull();
+    expect(withEnv(on, () => imageTableRegionLayout(run({ ...auto, visionFallback: false }), doc, flattened))).toBeNull();
+    expect(withEnv({ DOCSLURP_TABLE_REGION_READS: "smartest" }, () => imageTableRegionLayout(run(auto), doc, flattened))).toBeNull();
+  });
+
   it("puts the table in place of the flattened rows and keeps the rest of the OCR text", () => {
     const table = "<table><tr><th>Plant</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th></tr><tr><td>North</td><td>1,200</td><td>1,340</td><td>1,410</td><td>1,520</td></tr>" +
       "<tr><td>South</td><td>980</td><td>1,020</td><td>1,100</td><td>1,190</td></tr><tr><td>West</td><td>760</td><td>820</td><td>870</td><td>905</td></tr></table>";
@@ -119,6 +161,12 @@ describe("scanned pages", () => {
     expect(out.indexOf(table)).toBeLessThan(out.indexOf("Volumes rose"));
     expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Quarterly"));
     expect(replaceFlattenedRows("Only prose here.", table)).toBe(`Only prose here.\n\n${table}\n`);
+    expect(placeFlattenedTables("Only prose here.", table).placed).toBe(false);
+    expect(placeFlattenedTables(flattened, table).placed).toBe(true);
+    // A row repeated away from the table's place stays on the page beside the table: not placed.
+    expect(placeFlattenedTables(`${flattened}\n\nAppendix\n\nWest 760 820`, table).placed).toBe(false);
+    // A misread copy of a row (one of its two tokens differs) is still a duplicate beside the table.
+    expect(placeFlattenedTables(`${flattened}\n\nWest7 905`, table).placed).toBe(false);
   });
 
   it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {
