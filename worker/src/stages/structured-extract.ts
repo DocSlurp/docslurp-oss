@@ -33,7 +33,8 @@ import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { buildEvidenceIndex, locateEvidence } from "../lib/evidence-locator.js";
 import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow } from "../lib/structured-windows.js";
-import { readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
+import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
+import { droppedPageFurniture, furnitureContextForWindow } from "../lib/page-furniture-context.js";
 
 /** Characters of document text per model read, and the most reads per document (about 800 pages of prose). */
 export const STRUCTURED_WINDOW_CHARS = 100_000;
@@ -210,6 +211,19 @@ export class StructuredExtractStage implements Stage {
     private readonly config: Config,
   ) {}
 
+  /** Edge lines of the pages vision reconciliation changed that the final canonical document no longer has. */
+  private async droppedFurniture(state: WorkflowState, documentId: string, finalDoc: CanonicalDocument): Promise<Map<number, string[]>> {
+    const reconciliationUri = state.artifactLedger.readDocument(documentId, "canonical-reconciliation");
+    if (!reconciliationUri) return new Map();
+    const record = await this.storage.getJson<{ changedPages?: unknown; sourceCanonicalUri?: unknown }>(artifactKeyOf(this.storage, reconciliationUri));
+    const pages = Array.isArray(record?.changedPages)
+      ? record.changedPages.filter((page): page is number => Number.isInteger(page) && page > 0)
+      : [];
+    if (!pages.length || typeof record?.sourceCanonicalUri !== "string") return new Map();
+    const source = await readCanonicalDocumentArtifact(this.storage, record.sourceCanonicalUri);
+    return droppedPageFurniture({ source, final: finalDoc, pages });
+  }
+
   async run(state: WorkflowState, signal?: AbortSignal): Promise<void> {
     const outputSchema = state.run.pipeline.outputSchema;
     if (!outputSchema) {
@@ -290,6 +304,18 @@ export class StructuredExtractStage implements Stage {
               };
             }
 
+            // Running headers and footers a vision read left out of the Markdown, kept as page context so a field printed only
+            // there is still found. Supplementary: an unreadable reconciliation record logs and reads the Markdown alone.
+            const furniture = canonicalDoc
+              ? await this.droppedFurniture(state, document.id, canonicalDoc).catch((error: unknown) => {
+                  console.warn(`[structured-extract] document=${document.id} furniture-context unavailable: ${toError(error).message}`);
+                  return new Map<number, string[]>();
+                })
+              : new Map<number, string[]>();
+            if (furniture.size) {
+              console.log(`[structured-extract] document=${document.id} furniturePages=${furniture.size} furnitureLines=${[...furniture.values()].reduce((n, l) => n + l.length, 0)}`);
+            }
+
             const schemaDescription = JSON.stringify(outputSchema, null, 2);
             const fieldKeys = Object.keys(schemaDef.fields);
             // Long documents are read in page windows (map), then each field's answers are
@@ -327,10 +353,14 @@ export class StructuredExtractStage implements Stage {
             // Each answered window's model text is kept under the run's own artifacts, keyed by everything that shaped the answer, so
             // a retry of the stage (a later window failed) reads only the windows that never finished. Best effort: a window
             // that cannot be read back is asked again, and billing is unchanged either way (its charge is idempotent per run).
+            const windowContent = (window: ReadWindow) => {
+              const context = furnitureContextForWindow(furniture, window.pages);
+              return context ? `${window.text}\n\n${context}` : window.text;
+            };
             const windowCacheKey = (windowIndex: number) => {
               const digest = createHash("sha256").update(JSON.stringify([
                 extractionConfig.model, schemaDescription, extractionConfig.supportingPrompt ?? "", extractionConfig.maxOutputTokens,
-                plan.windows.length, windowIndex, plan.windows[windowIndex]!.text,
+                plan.windows.length, windowIndex, windowContent(plan.windows[windowIndex]!),
               ])).digest("hex").slice(0, 32);
               return `${key.slice(0, -".json".length)}.windows/${digest}.json`;
             };
@@ -382,7 +412,7 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
                     : []),
                 ],
                 untrustedContentLabel: "document markdown excerpt",
-                untrustedContent: window.text,
+                untrustedContent: windowContent(window),
                 maxContentChars: -1,
               });
 

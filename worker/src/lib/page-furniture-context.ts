@@ -1,0 +1,117 @@
+import type { CanonicalDocument } from "@docslurp/shared";
+
+/**
+ * Page furniture (running headers, footers, page numbers) that a page's final read left out of the document text.
+ *
+ * Vision page reads omit running headers and footers so they do not repeat in every page's Markdown and chunk. Some of
+ * that text still carries values a structured-extraction schema asks for (a form number, an invoice reference printed
+ * only in the footer). The structured-extract stage reads the dropped lines from the canonical document as it stood
+ * before vision reconciliation, and passes them to the model as page context next to the Markdown. The Markdown is
+ * unchanged.
+ */
+
+/** Lines at each end of a page that may be furniture. */
+const EDGE_LINES = 3;
+const MAX_LINE_CHARS = 200;
+const MAX_LINES_PER_PAGE = 4;
+/**
+ * A line counts as dropped only when most of its words are missing from the final page: a body line read again with
+ * different formatting (LaTeX against Unicode math, bold, reflowed punctuation) still shares its words. Measured on 360
+ * olmOCR page pairs (furniture-keeping read against #666's read): at 0.6 the kept lines are mostly running titles, author
+ * lines, stamps and letterheads; a looser cutoff kept body equations.
+ */
+const MAX_WORD_COVERAGE = 0.6;
+/** A cap on the context one model read gets, whatever the page count. */
+export const MAX_FURNITURE_CHARS_PER_WINDOW = 4_000;
+
+/** Letters and digits only, case-folded: formatting, punctuation and spacing differences between reads do not count. */
+export function furnitureKey(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
+/** Words of two or more letters, and numbers. */
+function furnitureWords(text: string): string[] {
+  return text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{M}]{2,}|\p{N}+/gu) ?? [];
+}
+
+function pageLines(document: CanonicalDocument, pageNumber: number): string[] {
+  return document.blocks
+    .filter((block) => block.pageNumber === pageNumber)
+    .sort((a, b) => a.order - b.order)
+    .flatMap((block) => block.text.split("\n"))
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function isCandidateLine(line: string): boolean {
+  if (line.length > MAX_LINE_CHARS) return false;
+  // Table rows, images and HTML belong to the page body, not its furniture.
+  if (line.startsWith("|") || line.startsWith("![") || line.startsWith("<") || line.startsWith("$$")) return false;
+  return furnitureKey(line).length >= 3;
+}
+
+/**
+ * For each changed page, the edge lines of the source (pre-reconciliation) page whose text is missing from the final
+ * page. A page whose final text has no page-numbered blocks is compared with the whole final document instead, which
+ * can only keep fewer lines.
+ */
+export function droppedPageFurniture(args: {
+  source: CanonicalDocument;
+  final: CanonicalDocument;
+  pages: readonly number[];
+}): Map<number, string[]> {
+  const result = new Map<number, string[]>();
+  let wholeFinalText: string | null = null;
+  for (const pageNumber of [...new Set(args.pages)].sort((a, b) => a - b)) {
+    const lines = pageLines(args.source, pageNumber);
+    if (!lines.length) continue;
+    const finalLines = pageLines(args.final, pageNumber);
+    const finalText = finalLines.length
+      ? finalLines.join("\n")
+      : (wholeFinalText ??= args.final.blocks.map((block) => block.text).join("\n"));
+    const finalKey = furnitureKey(finalText);
+    const finalWords = new Set(furnitureWords(finalText));
+    const edges = lines.length <= EDGE_LINES * 2
+      ? lines.map((line, index) => ({ line, index }))
+      : [...lines.slice(0, EDGE_LINES).map((line, index) => ({ line, index })),
+        ...lines.slice(-EDGE_LINES).map((line, offset) => ({ line, index: lines.length - EDGE_LINES + offset }))];
+    const kept: string[] = [];
+    const seen = new Set<string>();
+    for (const { line } of edges) {
+      if (kept.length >= MAX_LINES_PER_PAGE) break;
+      if (!isCandidateLine(line)) continue;
+      const key = furnitureKey(line);
+      if (seen.has(key) || finalKey.includes(key)) continue;
+      const words = furnitureWords(line);
+      if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
+      seen.add(key);
+      kept.push(line);
+    }
+    if (kept.length) result.set(pageNumber, kept);
+  }
+  return result;
+}
+
+/**
+ * The context block appended to one model read: the furniture of the pages the read covers (every page when the read
+ * has no page numbers), capped at {@link MAX_FURNITURE_CHARS_PER_WINDOW}. Empty when there is none.
+ */
+export function furnitureContextForWindow(furniture: ReadonlyMap<number, readonly string[]>, windowPages: readonly number[]): string {
+  if (!furniture.size) return "";
+  const pages = windowPages.length ? windowPages : [...furniture.keys()].sort((a, b) => a - b);
+  const lines: string[] = [];
+  let chars = 0;
+  for (const pageNumber of pages) {
+    for (const line of furniture.get(pageNumber) ?? []) {
+      const entry = `Page ${pageNumber}: ${line}`;
+      if (chars + entry.length > MAX_FURNITURE_CHARS_PER_WINDOW) break;
+      lines.push(entry);
+      chars += entry.length + 1;
+    }
+  }
+  if (!lines.length) return "";
+  return [
+    "[Running headers and footers printed on these pages, left out of the text above. Use them when a field's value appears only here.]",
+    ...lines,
+  ].join("\n");
+}
