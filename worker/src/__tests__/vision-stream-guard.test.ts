@@ -299,8 +299,11 @@ describe("guarded hosted vision request", () => {
       expect(bodies).toHaveLength(2);
       expect(bodies[0]!.max_tokens).toBe(8_192);
       expect(bodies[1]!.max_tokens).toBe(16_384);
-      // Still the alternate host first, like every other rejected outcome.
-      expect(bodies[1]!.provider.ignore).toContain("ProvA");
+      // Same routing as the first attempt (the page's length cut it off, not the host), restrictions kept.
+      expect(bodies[1]!.provider.ignore ?? []).not.toContain("ProvA");
+      expect(bodies[1]!.provider.only).toEqual(bodies[0]!.provider.only);
+      expect(bodies[1]!.provider.max_price).toEqual(bodies[0]!.provider.max_price);
+      expect(bodies[1]!.provider.data_collection).toBe("deny");
       expect(result.text).toContain("All of it");
     });
 

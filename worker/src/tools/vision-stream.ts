@@ -852,10 +852,11 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     current.gate?.failed();
     console.warn(`[vision-stream] attempt ${index} rejected: ${verdict.kind} (${verdict.detail}) provider=${attempt.provider ?? "unknown"}`);
     if (index === maxAttempts || (verdict.kind === "refusal" && args.retryRefusals === false)) throw rejected(index, verdict);
-    // A cut-off answer is the page's length, not its host: the retry gets a larger cap, on another host when there is one.
+    // A cut-off answer is the page's length, not its host: the retry gets a larger cap on the first attempt's own routing
+    // (excluding that host could leave a narrow allowlist with no host to serve it).
     const longer = verdict.kind === "length" && args.lengthRetry ? args.lengthRetry : null;
     if (args.openRouter) {
-      const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute) ?? (longer ? args.body : null);
+      const next = longer ? args.body : alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute);
       if (!next) {
         console.warn(`[vision-stream] no alternate route left after ${attempt.provider}; not retrying`);
         throw rejected(index, verdict);
