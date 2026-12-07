@@ -203,7 +203,7 @@ export function acceptSandboxedPdfBatchEvent(job: SandboxedPdfBatchJob, raw: unk
       if (!result || typeof result !== "object") fail("text without a result");
       // Figures arrive on their own event; the text result never carries them.
       if (result!.figures !== undefined) fail("figures on a text result");
-      const single: SandboxedPdfJob = { input: file.input, output: file.output };
+      const single: SandboxedPdfJob = { input: file.input, output: file.output, ...(job.options.furniture ? { furniture: true as const } : {}) };
       const slots = (processed as number | undefined) ?? (pages as number);
       // A math batch runs pdftotext with -glyphs: its facts lose the walker-parity fields and their grid list, so the
       // page's grids are unknown and the table path stays open (acceptSandboxedPdfPageFacts, withoutWalkerParityFacts).

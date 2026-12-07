@@ -110,6 +110,14 @@ describe("dropped page furniture", () => {
     expect(pageLinesFromMarkdown("A head\fB head\n![img](x.png)", 2, new Set([2])).get(2)).toEqual(["B head", "![img](x.png)"]);
   });
 
+  it("keeps Doppler's removals from a page with no text left, without scanning the whole document", () => {
+    const final = canonical([["Body of page one"], []]);
+    const furniture = droppedPageFurniture({ source: null, final, pages: [1, 2], fallbackExact: true, fallbackMarkdown: false,
+      fallbackLines: new Map([[1, ["Body of page one"]], [2, ["Form DS-4417 Rev. 03/2026"]]]) });
+    expect(furniture.get(1)).toBeUndefined();
+    expect(furniture.get(2)).toEqual(["Form DS-4417 Rev. 03/2026"]);
+  });
+
   it("names as shown only the furniture lines that fit a window's cap", () => {
     const line = "R".repeat(900);
     const furniture = new Map([[1, [line]], [2, [line]], [3, [line]], [4, [line]], [5, [line]], [6, [line]]]);

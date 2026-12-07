@@ -71,6 +71,16 @@ describe("doppler furniture reader", () => {
     expect(parsed.furniture.lines[0]!.text).not.toMatch(/<<<|>>>|[\u0000-\u001f\u202e\u2028]/);
   });
 
+  it("turns invisible tag characters and variation selectors into spaces", () => {
+    const parsed = parseDopplerFurniture(stream(header, `{"type":"line","page":1,"edge":"top","text":"Form\\udb40\\udc41\\udb40\\udc42 DS\\ufe0f-4417"}`, end(1)), { pageCount: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(parsed.furniture.lines[0]!.text).toBe("Form DS -4417");
+  });
+
+  it("caps a document's byte budget at the provider's 12 MiB", () => {
+    expect(dopplerFurnitureByteBudget(100_000)).toBe(12 * 1024 * 1024);
+  });
+
   it("re-serializes what it kept as ASCII lines it reads back the same", () => {
     const parsed = parseDopplerFurniture(stream(header, `{"type":"line","page":1,"edge":"bottom","text":"Caf\\u00e9 \\u2014 p. 1"}`, end(1)), { pageCount: 1 });
     if (!parsed.ok) throw new Error(parsed.reason);

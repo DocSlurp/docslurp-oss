@@ -37,6 +37,22 @@ describe("sandboxed PDF furniture", () => {
     expect(sandboxedPdfFurniture(job)).toBeUndefined();
   });
 
+  it("ignores furniture the job did not ask for", () => {
+    const job: SandboxedPdfJob = { input: "/a", output: "/b" };
+    acceptSandboxedPdfResult(job, { ...base, furniture: stream(header(1)) }, 1);
+    expect(sandboxedPdfFurniture(job)).toBeUndefined();
+  });
+
+  it("asks for and keeps a batch file's furniture when the batch asked", async () => {
+    const { acceptSandboxedPdfBatchEvent, batchFileJob } = await import("./sandboxed-pdf-batch.js");
+    for (const asked of [true, false]) {
+      const batch = { scope: { orgId: "o", runId: "r" }, files: [{ documentId: "d", input: "/a.pdf", output: "/a.md", estimatedPages: 1 }],
+        options: { math: false, figures: false, ...(asked ? { furniture: true as const } : {}) } } as never;
+      acceptSandboxedPdfBatchEvent(batch, { index: 0, phase: "text", pages: 1, result: { ...base, furniture: stream(header(1)) } });
+      expect(sandboxedPdfFurniture(batchFileJob(batch, 0)!) !== undefined).toBe(asked);
+    }
+  });
+
   it("re-sends the validated lines, not the guest's bytes, for a stored batch result", () => {
     const job: SandboxedPdfJob = { input: "/a", output: "/b", furniture: true };
     acceptSandboxedPdfResult(job, { ...base, furniture: stream({ ...header(1), text: "  Form\u0007 DS-4417  " }, { type: "end", lines: 1, truncated: false }) }, 1);

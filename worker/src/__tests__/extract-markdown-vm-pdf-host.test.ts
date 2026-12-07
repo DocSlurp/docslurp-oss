@@ -53,7 +53,7 @@ async function harness(providerResult: { ocrPages?: unknown; layoutFacts?: unkno
   const plan = (binary: string): CommandPlan => ({ binary, args: [], available: true });
   const target: Record<string, unknown> = {
     sandboxedPdfMarkdown: async (input: string, output: string) =>
-      ({ binary: "test-vm", args: [], available: true, sandboxedPdf: { input, output } }),
+      ({ binary: "test-vm", args: [], available: true, sandboxedPdf: { input, output, ...(providerResult.furniture !== undefined ? { furniture: true as const } : {}) } }),
     run: async (command: CommandPlan) => {
       commands.push(command);
       if (!command.sandboxedPdf) throw new Error(`host command refused in test: ${command.binary}`);

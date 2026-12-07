@@ -114,7 +114,10 @@ export function droppedPageFurniture(args: {
     const exact = fromFallback && args.fallbackExact === true;
     // Without the page's own final lines an OCR misreading of a body line cannot be told from furniture.
     if (fromFallback && !exact && !ownFinal?.length) continue;
-    const final = ownFinal?.length
+    // Doppler's removals from a page with no text of its own left: nothing on the page carries them, so they are kept
+    // as they are, without a scan of the whole document's text.
+    const final = exact && !ownFinal?.length ? pageText("")
+      : ownFinal?.length
       ? pageText(ownFinal.join("\n"))
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
     const finalKey = final.key;

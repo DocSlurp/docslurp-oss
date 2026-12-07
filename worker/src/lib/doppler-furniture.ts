@@ -19,6 +19,8 @@ export const DOPPLER_FURNITURE_SCHEMA = "doppler-furniture/1";
 export const MAX_FURNITURE_LINES_PER_PAGE = 8;
 export const MAX_FURNITURE_TEXT_CHARS = 512;
 export const MAX_FURNITURE_LINES = 20_000;
+/** Absolute byte ceiling of one document's stream: the provider's own cap (12 MiB); real running headers are short. */
+export const MAX_FURNITURE_BYTES = 12 * 1024 * 1024;
 /** Bytes of one line at most: the text, escaped to six characters a character in the worst case, plus the keys. */
 const MAX_LINE_BYTES = MAX_FURNITURE_TEXT_CHARS * 6 + 128;
 /** Lines the reader looks at, valid or not: padding cannot buy parse time beyond this. */
@@ -48,7 +50,7 @@ export type DopplerFurnitureRefusal = "unsupported-input" | "oversized" | "non-a
 /** The byte budget of a document's stream: every page at its line cap, under an absolute ceiling. */
 export function dopplerFurnitureByteBudget(pageCount: number): number {
   const lines = Math.min(MAX_FURNITURE_LINES, Math.max(1, pageCount) * MAX_FURNITURE_LINES_PER_PAGE);
-  return 4096 + lines * MAX_LINE_BYTES;
+  return Math.min(MAX_FURNITURE_BYTES, 4096 + lines * MAX_LINE_BYTES);
 }
 
 function record(value: string): Record<string, unknown> | null {
@@ -120,7 +122,8 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
     }
     // Control, format and direction characters read as spaces; the context block's delimiters (`<<<`, `>>>`) never pass.
     // eslint-disable-next-line no-control-regex
-    const trimmed = lineText.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, " ")
+    // Invisible tag characters and variation selectors too: a model reads what a person cannot see.
+    const trimmed = lineText.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu, " ")
       .replace(/<{3,}|>{3,}/g, " ").replace(/\s+/g, " ").trim();
     if (!trimmed || trimmed.length > MAX_FURNITURE_TEXT_CHARS) { dropped++; continue; }
     const count = perPage.get(page as number) ?? 0;

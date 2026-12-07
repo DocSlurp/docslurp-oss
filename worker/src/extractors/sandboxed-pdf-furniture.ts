@@ -23,7 +23,8 @@ const accepted = new WeakMap<Job, DopplerFurnitureDocument>();
  */
 export function acceptSandboxedPdfFurniture(job: Job, raw: unknown, pages: number, env: NodeJS.ProcessEnv = process.env): void {
   accepted.delete(job);
-  if (raw === undefined || !dopplerFurnitureRequested(env)) return;
+  // Only what the job asked for: a provider that sends furniture unasked is ignored.
+  if (raw === undefined || !dopplerFurnitureRequested(env) || (job as { furniture?: unknown }).furniture !== true) return;
   if (!Number.isSafeInteger(pages) || pages < 1) {
     console.warn("[vm-pdf] furniture dropped: no host page count");
     return;
