@@ -3,7 +3,7 @@
   "description": "Doppler's Markdown for the routing-eval fixtures: the PDF extractor's output the eval routes on (doppler-md evidence). Regenerate with Doppler built from the pinned commit: pdftotext -q -bbox-layout -wordmeta -rules -compact-layout FILE - | doppler-md (what pdftomarkdown runs). Each fixture also has its -bbox-layout -wordmeta -rules -compact-layout XHTML (.xhtml): the word boxes and ruling lines the layout walker reads.",
   "doppler": {
     "repository": "https://github.com/DocSlurp/doppler",
-    "commit": "afeb22a7e724d81d4a9dfc0cd0c202e5ba205496"
+    "commit": "22d0a0bf45eace9668e8041a186d466416729bae"
   },
   "files": {
     "academic-latex-ligatures.pdf.md": {
