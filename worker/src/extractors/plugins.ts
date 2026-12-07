@@ -34,6 +34,7 @@ import { SandboxRunError, type SandboxResult } from "../sandbox/types.js";
 import type { UsageEvent } from "../models.js";
 import { currentPerfContext } from "../lib/perf-context.js";
 import { pageLayoutWalkerUnknown, parsePageLayoutFacts, type LayoutWalkerUnknown, type PageLayoutFacts } from "../lib/page-layout-facts.js";
+import { acceptSandboxedPdfFurniture, clearSandboxedPdfFurniture } from "./sandboxed-pdf-furniture.js";
 import { acceptSandboxedPdfPageFacts, clearSandboxedPdfPageFacts, sandboxedPdfPageFacts, sandboxedPdfPageFactsLayout, sandboxedPdfPageFactsMathRead } from "./sandboxed-pdf-page-facts.js";
 import { settleUnknownGrids, withEncodingRoutes } from "../lib/page-evidence-doppler.js";
 import { dopplerPageFactsMode, type DopplerPageFactsFamily } from "../lib/doppler-page-facts.js";
@@ -59,6 +60,12 @@ export interface SandboxedPdfJob {
    * facts at all ignores this.
    */
   pageFacts?: { include: DopplerPageFactsFamily[] };
+  /**
+   * Return the running headers and footers Doppler removed from the Markdown (`pdftomarkdown --furniture-out`,
+   * doppler-furniture/1) as `furniture`. Set by the host unless DOCSLURP_DOPPLER_FURNITURE is off; a provider that cannot
+   * write them ignores it.
+   */
+  furniture?: true;
   /** Return embedded images beside the Markdown, from the same VM job. Bounds in pixels, 1..4096. */
   embeddedImages?: { minWidth: number; minHeight: number };
   /**
@@ -172,6 +179,13 @@ export interface SandboxedPdfResult extends SandboxResult {
    * bounded by the host's own page count. Omit when unknown; missing or malformed facts never authorize a read or bill.
    */
   pageFacts?: unknown;
+  /**
+   * The running headers and footers Doppler removed (doppler-furniture/1 JSON lines, as a string or the raw bytes; page numbers
+   * of the whole document), when the job asked for `furniture`. Untrusted document text: parsed by the host's strict bounded
+   * reader (extractors/sandboxed-pdf-furniture.ts), bounded by the host's own page count, and used only as hint context for
+   * structured extraction. Omit when unknown.
+   */
+  furniture?: unknown;
   /**
    * Required when the job asked for `figures`: `extracted` when the provider wrote the folder (the host still validates
    * all of it), `failed` when Doppler kept the Markdown but could not extract images (its exit status 5). `reason` is raw
@@ -973,6 +987,9 @@ export function acceptSandboxedPdfResult(job: SandboxedPdfJob, result: Sandboxed
   if (result.figures !== undefined) result = { ...result, figures: undefined };
   const pageFacts = result.pageFacts;
   if (pageFacts !== undefined) result = { ...result, pageFacts: undefined };
+  clearSandboxedPdfFurniture(job);
+  const furniture = result.furniture;
+  if (furniture !== undefined) result = { ...result, furniture: undefined };
   if (Number.isSafeInteger(pages) && pages > 0) reportedPageCount.set(job, Math.min(pages, MAX_REPORTED_PAGES));
   if (result.layoutFacts !== undefined) {
     // Routing evidence, not billing evidence: a malformed payload is dropped (routing then has no layout facts), never repaired.
@@ -1001,6 +1018,7 @@ export function acceptSandboxedPdfResult(job: SandboxedPdfJob, result: Sandboxed
   // Last, once nothing else can refuse the result: page facts bounded by the host's own count only (without one, dropped).
   // `glyphs`: the run read math, so its facts are not walker-parity facts (acceptSandboxedPdfPageFacts).
   acceptSandboxedPdfPageFacts(job, pageFacts, pages, process.env, { glyphs: options.glyphs === true });
+  acceptSandboxedPdfFurniture(job, furniture, pages);
   return ocrPages ? { ...result, ocrPages } : result;
 }
 

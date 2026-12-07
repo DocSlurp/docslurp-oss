@@ -7,7 +7,7 @@ import { committedDocumentUris, countDeferredPdfPages, firstPassServesDocument, 
 import { reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { EMBEDDED_IMAGE_TARGETS, embeddedImageGraph, resolveEmbeddedImageRequest } from "../extractors/embedded-images.js";
 import { anchorImageMarkdownFile } from "../extractors/image-markdown.js";
-import { DOPPLER_PAGE_FACTS_SLOT, DopplerFigureRejection, DopplerFigureStoreError, disposeDopplerFigureSet, dopplerFolderKey, dopplerSourcePointer, DOPPLER_MARKDOWN_SLOT, readDopplerFigureDir, storeDopplerFigures } from "../extractors/doppler-figures.js";
+import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, DopplerFigureRejection, DopplerFigureStoreError, disposeDopplerFigureSet, dopplerFolderKey, dopplerSourcePointer, DOPPLER_MARKDOWN_SLOT, readDopplerFigureDir, storeDopplerFigures } from "../extractors/doppler-figures.js";
 import { figureLedgerHooks, ledgerWriteForFailedFigures, ledgerWriteForMarkdownCommitted, ledgerWriteForNoFigures, ledgerWriteForStoredFigures, queueAssetLedger } from "../db/document-asset-ledger.js";
 import {
   SANDBOXED_PDF_MAX_MARKDOWN_BYTES, VM_PDF_EXTRACTOR_ID, firstPassServedFigures, requireSandboxedPdfProvider, sandboxedPdfFigures, sandboxedPdfSalvagedFigures, sandboxedPdfProvider, sandboxedPdfGridSettlement, sandboxedPdfLayoutFacts, sandboxedPdfLayoutFactsSource, sandboxedPdfLayoutWalkerUnknown, sandboxedPdfOcrPages,
@@ -133,6 +133,8 @@ import { recordExtractedPageEquivalents } from "../lib/page-equivalents.js";
 import { collectPageLayoutFacts } from "../lib/page-layout-evidence.js";
 import { routingFactsWithDopplerFacts } from "../lib/page-evidence-doppler.js";
 import { dopplerPageFactsJsonl } from "../lib/doppler-page-facts.js";
+import { dopplerFurnitureJsonl } from "../lib/doppler-furniture.js";
+import { sandboxedPdfFurniture } from "../extractors/sandboxed-pdf-furniture.js";
 import { sandboxedPdfPageFacts } from "../extractors/sandboxed-pdf-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts, withEncodingRoutes, withTableTrust } from "../lib/page-evidence-doppler.js";
 import { sandboxedPdfPageFactsMathRead } from "../extractors/sandboxed-pdf-page-facts.js";
@@ -568,6 +570,12 @@ export class ExtractMarkdownStage implements Stage {
                   options: extractorOptions,
                   dirs: candidateDirs,
                 });
+                // Removed headers and footers are never asked for under a PII policy: the withheld pages' text would come back.
+                if (state.run.pipeline.piiPolicy?.enabled) {
+                  for (const prepared of [isolated.primary.extractor, isolated.secondary?.extractor]) {
+                    if (prepared?.plan.sandboxedPdf) delete prepared.plan.sandboxedPdf.furniture;
+                  }
+                }
                 if (requestedImages) {
                   for (const prepared of [isolated.primary.extractor, isolated.secondary?.extractor]) {
                     if (prepared && !prepared.plan.sandboxedPdf) throw new Error("Embedded image extraction refuses a non-VM candidate");
@@ -1105,6 +1113,21 @@ export class ExtractMarkdownStage implements Stage {
                     : null;
                   if (storedPageFacts) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_PAGE_FACTS_SLOT, storedPageFacts.uri);
+                  }
+                  // The running headers and footers Doppler removed (`furniture.jsonl` beside `document.md`), as canonical lines
+                  // from what the strict reader kept, for structured extraction's hint context. Document text the PII stage never
+                  // scans, so a run with a PII policy stores none.
+                  const storedFurniture = isPdf && winningCandidate.furniture?.lines.length && !state.run.pipeline.piiPolicy?.enabled
+                    ? await this.storeDopplerFurnitureFile(document, state.run.id, winningCandidate.furniture)
+                    : null;
+                  if (storedFurniture) {
+                    state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, storedFurniture.uri);
+                  } else if (state.artifactLedger.readDocument(document.id, DOPPLER_FURNITURE_SLOT)) {
+                    // An earlier extraction of this document stored lines this Markdown did not produce: replace them with an
+                    // empty stream (the ledger has no delete), or fail the stage rather than serve them.
+                    const cleared = await this.storeDopplerFurnitureFile(document, state.run.id, { lines: [], truncated: false, linesDropped: 0, complete: true });
+                    if (!cleared) throw new Error("Earlier Doppler furniture could not be cleared");
+                    state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, cleared.uri);
                   }
                   // Doppler figures of the winning VM candidate: validated whole, stored under the document's artifact root, and
                   // recorded as document artifact slots so the artifact and PII guards (and the file proxy) apply to each file.
@@ -1957,6 +1980,28 @@ export class ExtractMarkdownStage implements Stage {
   }
 
   /**
+   * Write the validated furniture as `<artifact root>/doppler/<document>/furniture.jsonl` (dopplerFolderKey, the document's
+   * own tenant-scoped root). Best effort: a failed write leaves no slot, and structured extraction reads the Markdown alone.
+   */
+  private async storeDopplerFurnitureFile(
+    document: import("../models.js").Document,
+    runId: string,
+    furniture: import("../lib/doppler-furniture.js").DopplerFurnitureDocument,
+  ): Promise<{ uri: string } | null> {
+    const key = dopplerFolderKey(document, runId, "furniture");
+    try {
+      const body = Buffer.from(dopplerFurnitureJsonl(furniture), "utf8");
+      await this.storage.putBytes(key, body, "text/plain; charset=utf-8");
+      console.log(`[extract-debug] document=${document.id} dopplerFurniture lines=${furniture.lines.length} truncated=${furniture.truncated} bytes=${body.byteLength}`);
+      return { uri: this.storage.uri(key) };
+    } catch (error) {
+      rethrowIfTeardown(error);
+      console.warn(`[extract-markdown] furniture not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  }
+
+  /**
    * Why this PDF is kept off the host, or null when it is not: `sandboxed-pdf-deployment` when the deployment is sandboxed
    * (registry.resolve then refuses any other extractor, so the PDF goes to vm-pdf or fails), `sandboxed-pdf-route` when the
    * project's order names vm-pdf on a deployment that would otherwise parse on the host. Host-side evidence probes are
@@ -2407,6 +2452,7 @@ export class ExtractMarkdownStage implements Stage {
     const layoutGrids = plan.sandboxedPdf ? sandboxedPdfGridSettlement(plan.sandboxedPdf) : undefined;
     if (layoutGrids && layoutGrids.unknown > 0) console.log(`[extract-tables] grids unknown pages=${layoutGrids.unknown} fromFacts=${layoutGrids.fromFacts} filled=${layoutGrids.filled}`);
     const pageFacts = plan.sandboxedPdf ? sandboxedPdfPageFacts(plan.sandboxedPdf) : undefined;
+    const furniture = plan.sandboxedPdf ? sandboxedPdfFurniture(plan.sandboxedPdf) : undefined;
     const figureOutcome = plan.sandboxedPdf?.figures ? sandboxedPdfFigures(plan.sandboxedPdf) : undefined;
 
     return {
@@ -2420,6 +2466,7 @@ export class ExtractMarkdownStage implements Stage {
       ...(layoutWalkerUnknown ? { layoutWalkerUnknown } : {}),
       ...(layoutGrids ? { layoutGrids } : {}),
       ...(pageFacts ? { pageFacts } : {}),
+      ...(furniture ? { furniture } : {}),
       ...(plan.sandboxedPdf?.figures && figureOutcome ? { figures: { dir: plan.sandboxedPdf.figures.dir, outcome: figureOutcome, ...(plan.sandboxedPdf.figures.charts ? { charts: true } : {}) } } : {}),
     };
   }

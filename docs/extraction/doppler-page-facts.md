@@ -305,6 +305,22 @@ that returns none, the walker alone) leave every page unknown.
 The v2 page router's trust cascade keeps its own math gate on `mathGlyphRatio` (0.01, `PAGE_MATH_GLYPHS` in
 `worker/src/lib/page-evidence.ts`), which these facts do not change.
 
+## Removed headers and footers
+
+`pdftomarkdown --furniture-out FILE` writes the running headers, footers and page numbers it removed from the Markdown as
+`doppler-furniture/1` JSON lines: a `header` line, one `line` line per removed line (`page`, the PDF page number; `edge`,
+`top` or `bottom`; `text`), and an `end` line (`lines`, `truncated`). A VM PDF provider returns it as
+`SandboxedPdfResult.furniture` when the job asks (`furniture: true`, set unless `DOCSLURP_DOPPLER_FURNITURE=off`).
+
+The host parses it with a strict reader (`worker/src/lib/doppler-furniture.ts`): ASCII only, a byte budget that grows with
+the host's page count, at most 8 lines a page, 512 characters a line and 20,000 lines a document, pages within the host's
+own count. Control and direction characters and runs of `<<<` or `>>>` become spaces. A refused stream is dropped and never
+fails the run. What it keeps is stored as canonical lines at `doppler/<document>/furniture.jsonl` (slot
+`doppler-furniture`), never on a run with a PII policy (which also never asks for them or keeps them in the first-pass replay
+cache). Structured extraction reads that file only at the document's own key, bounded by the same byte budget, and appends
+the lines a page's final text does not contain whole, as untrusted context between run-derived markers; evidence cites a
+furniture page only when its line was in a read. `DOCSLURP_DOPPLER_FURNITURE=off` also stops that read. They are never billed, routed on or written to the Markdown.
+
 ## Page router
 
 With `DOCSLURP_DOPPLER_PAGE_FACTS=use` and the v2 page router in `shadow` or `active`, the router reads its page features

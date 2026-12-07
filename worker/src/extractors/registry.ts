@@ -35,6 +35,8 @@ export interface ExtractedCandidate {
   layoutGrids?: { fromFacts: number; unknown: number; filled: number; walker: number };
   /** Doppler page facts the sandboxed PDF provider returned from the same VM job (validated; see SandboxedPdfResult). */
   pageFacts?: import("../lib/doppler-page-facts.js").DopplerPageFactsDocument;
+  /** The running headers and footers Doppler removed, validated (extractors/sandboxed-pdf-furniture.ts); hint context only. */
+  furniture?: import("../lib/doppler-furniture.js").DopplerFurnitureDocument;
   /** The extractor already charged its OCR reads through the ledger (the OCR engine does); the stage must not again. */
   ocrCharged?: boolean;
   /** Doppler figures the sandboxed PDF provider returned from the same VM job: the folder (unvalidated) and the outcome. */

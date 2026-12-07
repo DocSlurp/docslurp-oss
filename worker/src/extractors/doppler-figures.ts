@@ -699,7 +699,7 @@ function recordOf(row: DocumentAsset, error?: string): DopplerFigureRecord {
 export function dopplerFolderKey(
   document: { id: string; userId: string; runId: string; artifactRoot?: string | null },
   runId: string,
-  object: "markdown" | "source" | "index" | "manifest" | "manifestV3" | "pageFacts" | { id: string; format: DopplerFigureFormat } | { shard: readonly [number, number] },
+  object: "markdown" | "source" | "index" | "manifest" | "manifestV3" | "pageFacts" | "furniture" | { id: string; format: DopplerFigureFormat } | { shard: readonly [number, number] },
 ): string {
   const root = documentArtifactRoot(document, runId);
   const prefix = dopplerDocumentPrefix(root, document.id);
@@ -714,6 +714,8 @@ export function dopplerFolderKey(
     case "manifestV3": return `${images}${DOPPLER_MANIFEST_V3_FILE}`;
     // Written by extract-markdown from the host's validated facts (dopplerPageFactsJsonl), never copied from the provider's folder.
     case "pageFacts": return `${images}${DOPPLER_STORE_LAYOUT.pageFacts}`;
+    // Written by extract-markdown from the host's validated furniture (dopplerFurnitureJsonl), beside the Markdown.
+    case "furniture": return `${prefix}${DOPPLER_FURNITURE_FILE}`;
   }
 }
 
@@ -826,6 +828,10 @@ export const DOPPLER_MANIFEST_SLOT = "doppler-manifest";
 export const DOPPLER_MARKDOWN_SLOT = "doppler-markdown";
 /** The host's canonical page facts (`images/page-facts.jsonl`, extract-markdown), never the provider's file. */
 export const DOPPLER_PAGE_FACTS_SLOT = "doppler-page-facts";
+/** The host's canonical removed headers and footers (`furniture.jsonl` beside `document.md`, extract-markdown). */
+export const DOPPLER_FURNITURE_SLOT = "doppler-furniture";
+/** The file name of {@link DOPPLER_FURNITURE_SLOT} in the document's Doppler folder. */
+export const DOPPLER_FURNITURE_FILE = "furniture.jsonl";
 
 export interface StoredDopplerFigures {
   indexUri: string;

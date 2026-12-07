@@ -47,6 +47,8 @@ export interface SandboxedPdfBatchOptions {
   figures: boolean;
   /** Page facts families to add to basic for every file (SandboxedPdfJob.pageFacts); omitted when page facts are off. */
   pageFacts?: { include: import("../lib/doppler-page-facts.js").DopplerPageFactsFamily[] };
+  /** Return each file's removed running headers and footers (SandboxedPdfJob.furniture); omitted when they are off. */
+  furniture?: true;
 }
 
 export interface SandboxedPdfBatchJob {
@@ -165,6 +167,12 @@ export function assertSingleScopeBatch(
 /** Per-job record of what each file has reported, for event ordering. */
 /** Each file's page count from its text result, which bounds its figure gaps. */
 const textPages = new WeakMap<SandboxedPdfBatchJob, Map<number, number>>();
+/**
+ * Removed headers and footers a whole batch may hand back, in bytes as sent. Each file stays under its own budget, but a
+ * compromised guest could fill every file's; past this total, later files' furniture is dropped unread (the Markdown stays).
+ */
+export const MAX_BATCH_FURNITURE_BYTES = 32 * 1024 * 1024;
+const furnitureSpent = new WeakMap<SandboxedPdfBatchJob, number>();
 const progress = new WeakMap<SandboxedPdfBatchJob, Map<number, "text" | "figures" | "failed">>();
 const textJobs = new WeakMap<SandboxedPdfBatchJob, Map<number, SandboxedPdfJob>>();
 
@@ -201,7 +209,12 @@ export function acceptSandboxedPdfBatchEvent(job: SandboxedPdfBatchJob, raw: unk
       if (!result || typeof result !== "object") fail("text without a result");
       // Figures arrive on their own event; the text result never carries them.
       if (result!.figures !== undefined) fail("figures on a text result");
-      const single: SandboxedPdfJob = { input: file.input, output: file.output };
+      const sentFurniture = (result as { furniture?: unknown }).furniture;
+      const furnitureBytes = typeof sentFurniture === "string" ? Buffer.byteLength(sentFurniture) : sentFurniture instanceof Uint8Array ? sentFurniture.byteLength : 0;
+      const spent = (furnitureSpent.get(job) ?? 0) + furnitureBytes;
+      furnitureSpent.set(job, spent);
+      const keepFurniture = job.options.furniture === true && spent <= MAX_BATCH_FURNITURE_BYTES;
+      const single: SandboxedPdfJob = { input: file.input, output: file.output, ...(keepFurniture ? { furniture: true as const } : {}) };
       const slots = (processed as number | undefined) ?? (pages as number);
       // A math batch runs pdftotext with -glyphs: its facts lose the walker-parity fields and their grid list, so the
       // page's grids are unknown and the table path stays open (acceptSandboxedPdfPageFacts, withoutWalkerParityFacts).
