@@ -117,6 +117,12 @@ export interface VisionModelProfile {
    * `ceiling`: min(VISION_MAX_OUTPUT_TOKENS or the shared default, maxOutputTokens), so the env can only lower it.
    */
   maxOutputTokensMode?: "default" | "ceiling";
+  /**
+   * Output cap of the one retry after a page read cut off at `maxOutputTokens` (`finish_reason=length`): a dense page
+   * (a newspaper's stock or sports tables, an index) whose transcription is longer than the first cap is read whole
+   * instead of failing to an empty page. A configured VISION_MAX_OUTPUT_TOKENS still bounds it. Unset: no larger retry.
+   */
+  lengthRetryMaxOutputTokens?: number;
   /** OpenRouter routing for this model. */
   openRouterProvider?: OpenRouterRoute;
   /**
@@ -204,6 +210,8 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     defaultPrompt: "page-markdown-latex",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
+    // Same dense-page retry as GLM (z-ai/glm-5.3-flash below); Luna's served limit is 128K output tokens.
+    lengthRetryMaxOutputTokens: 24_576,
     imageDetail: "high",
     reasoning: { effort: "none" },
     // Table pages are read at effort low with page-table-grid (lib/table-page-reader.ts); OpenAI rejects a temperature of
@@ -242,6 +250,11 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     defaultPrompt: "page-table-grid",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
+    // 2026-12-06: 6 of 1,651 OmniDocBench pages (dense newspaper and magazine table pages, up to 26 tables) came back
+    // empty in production: their transcription runs past 8,192 tokens, so both attempts stopped at `length`. Offline
+    // with this profile, 2 of the 6 still failed that way and 3 needed the second host's luck; a 24,576 cap retry reads
+    // them whole. A separator loop is still stopped by the degenerate-output check, not by the cap.
+    lengthRetryMaxOutputTokens: 24_576,
     // Same as the shared chat floor, pinned here so chat changes never move vision. Its endpoints reject
     // `none` and `{ enabled: false }` ("Reasoning is mandatory"); minimal spends ~1 reasoning token a page.
     reasoning: { effort: "minimal" },
@@ -329,6 +342,17 @@ export function visionTemperature(model: string | undefined, effort: string | un
   if (profileTemperature !== undefined) return profileTemperature;
   if (visionModelProfile(model)?.temperatureOnlyWithoutReasoning && effort !== "none") return undefined;
   return 0;
+}
+
+/**
+ * The output cap of the retry after a cut-off page read (`lengthRetryMaxOutputTokens`), bounded by a configured
+ * VISION_MAX_OUTPUT_TOKENS; undefined when the model has none or it would not exceed the first cap.
+ */
+export function visionLengthRetryCap(model: string | undefined, firstCap: number, shared: { value: number; configured: boolean }): number | undefined {
+  const retry = visionModelProfile(model)?.lengthRetryMaxOutputTokens;
+  if (retry === undefined) return undefined;
+  const cap = shared.configured ? Math.min(retry, shared.value) : retry;
+  return cap > firstCap ? cap : undefined;
 }
 
 /** `image_url` fields beyond `url` for `model` (currently the profile's `detail`). */

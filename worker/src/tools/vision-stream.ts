@@ -169,6 +169,11 @@ export function classifyAttempt(attempt: VisionAttempt): { kind: RetryableOutcom
   return null;
 }
 
+/** The body with its output cap replaced: `max_completion_tokens` when it sends that (OpenAI's own API), else `max_tokens`. */
+export function withOutputCap(body: Record<string, unknown>, maxTokens: number): Record<string, unknown> {
+  return "max_completion_tokens" in body ? { ...body, max_completion_tokens: maxTokens } : { ...body, max_tokens: maxTokens };
+}
+
 /** Merges `provider.ignore` into any existing provider preferences without dropping them. */
 export function withIgnoredProvider(body: Record<string, unknown>, provider: string): Record<string, unknown> {
   const existing = (body.provider && typeof body.provider === "object" ? body.provider : {}) as Record<string, unknown>;
@@ -522,6 +527,12 @@ export interface GuardedCompletionArgs {
   /** Profile-preferred route for the retry after a refusal or content filter (see `alternateRouteBody`). */
   preferredRetryRoute?: RetryRoute;
   /**
+   * The retry after an answer cut off at its output cap (`finish_reason=length`) is sent with this larger cap and
+   * admitted through this gate (weighted at that cap), so a dense page whose transcription does not fit the first cap
+   * is read whole instead of failing. Still at most two requests per call. Unset: the retry keeps the first cap.
+   */
+  lengthRetry?: { maxTokens: number; gate: VisionRequestGate | null };
+  /**
    * Reads the provider-reported charge from a response's `usage` on this route; unset: `readProviderCharge`
    * (OpenRouter's `usage.cost`). DeepInfra reports `usage.estimated_cost` instead (lib/vision-pricing.ts).
    */
@@ -772,11 +783,13 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
   };
 
   const maxAttempts = args.singleAttempt ? 1 : 2;
+  // The arguments of the attempt being sent: the length retry swaps in its own gate.
+  let current = args;
   for (let index = 1; index <= maxAttempts; index++) {
     let attempt: VisionAttempt;
     try {
       try {
-        attempt = await runAttempt(args, body, streaming, log);
+        attempt = await runAttempt(current, body, streaming, log);
       } catch (error) {
         if (!(error instanceof StreamStartError)) throw error;
         // A 200 stream that broke before its first chunk was still accepted (and may be billed): count it.
@@ -788,7 +801,7 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
         // Endpoint rejects or fails streaming before the first chunk: one non-streaming retry of the same attempt.
         console.warn(`[vision-stream] streaming unavailable (${error.message}); retrying without streaming`);
         streaming = false;
-        attempt = await runAttempt(args, body, false, log);
+        attempt = await runAttempt(current, body, false, log);
         if (error instanceof StreamUnsupportedError && noteStreamingUnsupported(streamingKey(args), error.status)) {
           console.warn(`[vision-stream] model=${args.model} streaming unsupported by this endpoint (${error.status}); non-streaming for ${STREAM_MEMO_TTL_MS / 60_000} min in this process`);
         }
@@ -836,16 +849,23 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     if (!verdict) break;
     // A single-attempt caller takes a cut-off answer as it is (its own tokens and finish reason).
     if (args.singleAttempt && verdict.kind === "length") break;
-    args.gate?.failed();
+    current.gate?.failed();
     console.warn(`[vision-stream] attempt ${index} rejected: ${verdict.kind} (${verdict.detail}) provider=${attempt.provider ?? "unknown"}`);
     if (index === maxAttempts || (verdict.kind === "refusal" && args.retryRefusals === false)) throw rejected(index, verdict);
+    // A cut-off answer is the page's length, not its host: the retry gets a larger cap, on another host when there is one.
+    const longer = verdict.kind === "length" && args.lengthRetry ? args.lengthRetry : null;
     if (args.openRouter) {
-      const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute);
+      const next = alternateRouteBody(args.body, attempt.provider, verdict.kind, args.preferredRetryRoute) ?? (longer ? args.body : null);
       if (!next) {
         console.warn(`[vision-stream] no alternate route left after ${attempt.provider}; not retrying`);
         throw rejected(index, verdict);
       }
       body = next;
+    }
+    if (longer) {
+      body = withOutputCap(body, longer.maxTokens);
+      current = { ...args, gate: longer.gate };
+      console.warn(`[vision-stream] length retry max_tokens=${longer.maxTokens}`);
     }
   }
 
