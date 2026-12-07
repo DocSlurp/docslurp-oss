@@ -279,6 +279,86 @@ describe("guarded hosted vision request", () => {
     expect(lines.filter((l) => l.startsWith("[ai-usage]"))).toHaveLength(0);
   });
 
+  describe("length retry at a larger cap", () => {
+    async function runGlm(extra: { singleAttempt?: boolean } = {}) {
+      const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
+      const imagePath = join(dir, "page.png");
+      await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      return inAllowingRun(() => executeVisionRuntime({
+        imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/z-ai/glm-5.3-flash" }), gate: null,
+        cfg, runner: new CommandRunner(), privacyMode: "standard", ...extra,
+      }));
+    }
+    const cut = (provider: string) => sse([delta("| a | b |\n".repeat(20), { provider }), finish("length", { prompt_tokens: 1000, completion_tokens: 8192, cost: 0.01 }, {})].map((c: any) => ({ ...c, provider })));
+
+    it("retries a cut-off page read once at the profile's larger cap and keeps the whole answer", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const { bodies } = stubFetch([cut("ProvA"), okStream("# Dense page\n\nAll of it", "ProvB")]);
+      const result = await runGlm();
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]!.max_tokens).toBe(8_192);
+      expect(bodies[1]!.max_tokens).toBe(16_384);
+      // Same routing as the first attempt (the page's length cut it off, not the host), restrictions kept.
+      expect(bodies[1]!.provider.ignore ?? []).not.toContain("ProvA");
+      expect(bodies[1]!.provider.only).toEqual(bodies[0]!.provider.only);
+      expect(bodies[1]!.provider.max_price).toEqual(bodies[0]!.provider.max_price);
+      expect(bodies[1]!.provider.data_collection).toBe("deny");
+      expect(result.text).toContain("All of it");
+    });
+
+    it("never retries past a configured VISION_MAX_OUTPUT_TOKENS at or below the first cap", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.stubEnv("VISION_MAX_OUTPUT_TOKENS", "4096");
+      vi.resetModules();
+      const runtime = await import("../tools/vision-runtime.js");
+      const { bodies } = stubFetch([cut("ProvA"), cut("ProvB")]);
+      const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
+      const imagePath = join(dir, "page.png");
+      await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const error = await inAllowingRun(() => runtime.executeVisionRuntime({
+        imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/z-ai/glm-5.3-flash" }), gate: null,
+        cfg, runner: new CommandRunner(), privacyMode: "standard",
+      })).catch((e) => e);
+      expect(error.message).toMatch(/length/);
+      expect(bodies.map((b) => b.max_tokens)).toEqual([4_096, 4_096]);
+    });
+
+    it("takes the larger retry only on Smartest pages in a run (the rich option class)", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const gate = (pageClass: string) => ({ admit: async () => {}, failed: () => {}, unbilled: async () => true, pageClass }) as any;
+      const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
+      const imagePath = join(dir, "page.png");
+      await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const read = (pageClass: string) => inAllowingRun(() => executeVisionRuntime({
+        imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/z-ai/glm-5.3-flash" }), gate: gate(pageClass),
+        cfg, runner: new CommandRunner(), privacyMode: "standard",
+      }));
+      const auto = stubFetch([cut("ProvA"), cut("ProvB")]);
+      await read("ocr").catch(() => {});
+      expect(auto.bodies.map((b) => b.max_tokens)).toEqual([8_192, 8_192]);
+      const smartest = stubFetch([cut("ProvA"), okStream("# Dense", "ProvB")]);
+      await read("rich");
+      expect(smartest.bodies.map((b) => b.max_tokens)).toEqual([8_192, 16_384]);
+    });
+
+    it("leaves a model without a retry cap and a single-attempt call as they were", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const lite = stubFetch([cut("ProvA"), cut("ProvB")]);
+      await run().catch(() => {});
+      expect(lite.bodies[0]!.max_tokens).toBe(lite.bodies[1]!.max_tokens);
+      const single = stubFetch([new Response(JSON.stringify({ id: "gen-1", model: "m", provider: "ProvA",
+        choices: [{ message: { content: "| a | b |" }, finish_reason: "length" }], usage: { prompt_tokens: 1000, completion_tokens: 8192, cost: 0.01 } }),
+        { status: 200, headers: { "content-type": "application/json" } })]);
+      const result = await runGlm({ singleAttempt: true });
+      expect(single.bodies).toHaveLength(1);
+      expect(result.finishReason).toBe("length");
+    });
+  });
+
   it("falls back to non-streaming when the stream fails before the first chunk", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "log").mockImplementation(() => {});
