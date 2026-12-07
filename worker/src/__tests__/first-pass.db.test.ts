@@ -19,7 +19,7 @@ import { currentPerfContext } from "../lib/perf-context.js";
 import { RunPolicyError } from "../lib/document-failure.js";
 import { SourceIntegrityError } from "../sandbox/source-integrity.js";
 import {
-  countFirstPassPages, firstPassDefersPageCount, firstPassPipeline, firstPassResultGlyphs, planFirstPass, primeFirstPassResults, resetFirstPassResultsForTest, runFirstPassBatch, serveFirstPassResult,
+  countFirstPassPages, firstPassDefersPageCount, firstPassPipeline, firstPassResultGlyphs, planFirstPass, primeFirstPassResults, resetFirstPassResultsForTest, runFirstPassBatch, runFirstPassIndex, serveFirstPassResult,
 } from "../pipeline/first-pass.js";
 import { recordedVerdictGate, setFirstPassPublishGate } from "../pipeline/first-pass-gate.js";
 
@@ -615,5 +615,72 @@ describe("first pass: council #340 regressions", () => {
     expect(seen.filter((s) => s.stage !== "vision-extract" && s.stage !== "extract-markdown").map((s) => `${s.stage}:${s.documentId}`))
       .toEqual(["pii-detect:d0", "embed:d0", "index:d0"]);
     expect(await docStage("d0", "index")).toBe("completed");
+  });
+
+  describe("deferred index (overlapIndex)", () => {
+    const indexDeps = () => { const { store: s, runStage, heartbeat } = deps(); return { store: s, runStage, heartbeat }; };
+
+    it("a deferred batch embeds (keyword searchable) but leaves the index to runFirstPassIndex, and accounts for every document once", async () => {
+      script = all3;
+      const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS, deferIndex: true });
+      expect(result.indexed).toEqual([]);
+      expect([...result.deferredIndex].sort()).toEqual(DOCS);
+      expect(result.handedBack).toEqual([]);
+      // Searchable by keyword as before: the early lexical stamp comes with embed, not with the index.
+      expect(await searchable()).toEqual({ d0: true, d1: true, d2: true });
+      expect(seen.filter((s) => s.stage === "index")).toEqual([]);
+      expect(await docStage("d0", "embed")).toBe("completed");
+      expect(await docStage("d0", "index")).toBeUndefined();
+      expect(result.timings.indexMs).toBeNull();
+      expect(result.timings.vmMs).not.toBeNull();
+    });
+
+    it("a batch without deferIndex still indexes its own documents and reports where its wall time went", async () => {
+      script = all3;
+      const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+      expect(result.indexed.sort()).toEqual(DOCS);
+      expect(result.deferredIndex).toEqual([]);
+      expect(result.timings.vmMs).not.toBeNull();
+      expect(result.timings.indexMs).not.toBeNull();
+      expect(result.timings.tailMs).toBe(result.timings.batchMs - result.timings.vmMs!);
+    });
+
+    it("runFirstPassIndex indexes the deferred documents once; the stage loop then runs neither embed nor index again", async () => {
+      script = all3;
+      const batch = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS, deferIndex: true });
+      seen = [];
+      const out = await runFirstPassIndex(indexDeps(), { runId: "r1", documentIds: batch.deferredIndex });
+      expect(out.indexed.sort()).toEqual(DOCS);
+      expect(out.unconfirmed).toEqual([]);
+      expect(seen.map((s) => s.stage)).toEqual(["index", "index", "index"]);
+      for (const id of DOCS) expect(await docStage(id, "index")).toBe("completed");
+      seen = [];
+      for (const stage of ["embed", "index"]) await loopStage(stage);
+      expect(seen).toEqual([]);
+    });
+
+    it("documents the index stage did not complete come back unconfirmed, and the loop indexes them exactly once", async () => {
+      script = all3;
+      const batch = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS, deferIndex: true });
+      indexSkips = new Set(["d1"]);
+      const out = await runFirstPassIndex(indexDeps(), { runId: "r1", documentIds: batch.deferredIndex });
+      expect(out.indexed.sort()).toEqual(["d0", "d2"]);
+      expect(out.unconfirmed).toEqual(["d1"]);
+      indexSkips = new Set();
+      seen = [];
+      for (const stage of ["embed", "index"]) await loopStage(stage);
+      expect(seen.map((s) => `${s.stage}:${s.documentId}`)).toEqual(["index:d1"]);
+    });
+
+    it("refuses documents outside the run, and a stale execution generation, before running the stage (cross-organization)", async () => {
+      script = all3;
+      await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS, deferIndex: true });
+      seen = [];
+      await expect(runFirstPassIndex(indexDeps(), { runId: "r1", documentIds: ["d0", "x0"] })).rejects.toThrow();
+      await db.query("update project_runs set execution_generation = 'current' where id = 'r1'");
+      await expect(runFirstPassIndex(indexDeps(), { runId: "r1", documentIds: ["d0"], executionGeneration: "stale" })).rejects.toThrow("Run execution ownership");
+      expect(seen).toEqual([]);
+      expect(await docStage("x0", "index")).toBeUndefined();
+    });
   });
 });

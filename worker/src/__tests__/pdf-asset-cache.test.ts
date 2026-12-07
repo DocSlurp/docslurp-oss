@@ -414,6 +414,49 @@ describe("PdfRasterCache", () => {
     await sourceCache.clear();
   });
 
+  it("renders selected pages four at a time by default", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "raster-source-test-"));
+    tempRoots.push(root);
+    const sourceStorage = {
+      async downloadToTempFile(_key: string, pattern: string) {
+        const filePath = path.join(root, pattern.replace("*", "fixture"));
+        await writeFile(filePath, "pdf bytes");
+        return filePath;
+      },
+    };
+    const artifacts = new Map<string, Uint8Array>();
+    const storage = {
+      async objectSize(key: string) { return artifacts.get(key)?.byteLength ?? null; },
+      async putBytes(key: string, bytes: Uint8Array) { artifacts.set(key, bytes); },
+      uri(key: string) { return `s3://test/${key}`; },
+    };
+    let active = 0;
+    let peak = 0;
+    const runner = {
+      async pdfPageSizes(_source: string, first: number, last: number) { return { binary: "pdfinfo", args: [String(first), String(last)], available: true }; },
+      async renderPdfPageRange(_source: string, prefix: string, first: number, last: number, dpi: number, edge: number) {
+        return { binary: "pdftoppm", args: [prefix, String(first), String(last), String(dpi), String(edge)], available: true };
+      },
+      async run(plan: { binary?: string; args: string[] }) {
+        if (plan.binary === "pdfinfo") return { stdout: pdfinfoSizes(Number(plan.args[0]), Number(plan.args[1])), stderr: "" };
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        const [prefix, firstText] = plan.args;
+        await writeFile(`${prefix}-${firstText}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from(`page ${firstText}`)]));
+        return { stdout: "", stderr: "" };
+      },
+    };
+    const sourceCache = new PdfSourceCache(sourceStorage as any);
+    // No pdftoppmConcurrency option and no env: the default lane count applies; the process-wide slots (8) are not the limit.
+    const cache = new PdfRasterCache(runner as any, storage as any, sourceCache, { pageSizeReuse: false, rasterSlots: new Semaphore(8) });
+    const pages = await cache.renderSelectedPages({ document: { ...makeDocument(), pageCount: 20 }, runId: "run-1", pageNumbers: [1, 3, 5, 7, 9, 11, 13, 15, 17] });
+    expect(pages).toHaveLength(9);
+    expect(peak).toBe(4);
+    await sourceCache.clear();
+  });
+
   it("stops every lane on the first failed page and drains them before failing", async () => {
     const sourceStorage = {
       async downloadToTempFile(_key: string, pattern: string) {
@@ -501,13 +544,14 @@ describe("PdfRasterCache", () => {
     expect(parsePdfPageSizes("Title: a\nPage    3 size: 99999 x 99999 pts\nPages:  3\nEncrypted: no", 3, 3).size).toBe(0);
   });
 
-  it("caps pdftoppm lanes with PDF_PDFTOPPM_CONCURRENCY (default 2, at most 4), independent of native lanes", () => {
-    expect(defaultPdftoppmConcurrency({})).toBe(2);
-    expect(defaultPdftoppmConcurrency({ PDF_RASTER_CONCURRENCY: "32" })).toBe(2);
+  it("caps pdftoppm lanes with PDF_PDFTOPPM_CONCURRENCY (default 4, at most 4), independent of native lanes", () => {
+    expect(defaultPdftoppmConcurrency({})).toBe(4);
+    expect(defaultPdftoppmConcurrency({ PDF_RASTER_CONCURRENCY: "32" })).toBe(4);
     expect(defaultPdftoppmConcurrency({ PDF_PDFTOPPM_CONCURRENCY: "3" })).toBe(3);
     expect(defaultPdftoppmConcurrency({ PDF_PDFTOPPM_CONCURRENCY: "32" })).toBe(PDFTOPPM_CONCURRENCY_MAX);
     expect(PDFTOPPM_CONCURRENCY_MAX).toBe(4);
-    for (const value of ["0", "-1", "x"]) expect(defaultPdftoppmConcurrency({ PDF_PDFTOPPM_CONCURRENCY: value })).toBe(2);
+    for (const value of ["0", "-1", "x"]) expect(defaultPdftoppmConcurrency({ PDF_PDFTOPPM_CONCURRENCY: value })).toBe(4);
+    expect(defaultPdftoppmConcurrency({ PDF_PDFTOPPM_CONCURRENCY: "1" })).toBe(1);
     expect(defaultPdftoppmProcessConcurrency({})).toBe(8);
     expect(defaultPdftoppmProcessConcurrency({ PDF_PDFTOPPM_PROCESS_CONCURRENCY: "3" })).toBe(3);
     expect(defaultPdftoppmProcessConcurrency({ PDF_PDFTOPPM_PROCESS_CONCURRENCY: "1000" })).toBe(32);

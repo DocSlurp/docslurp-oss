@@ -253,6 +253,11 @@ export interface FirstPassBatchResult {
    * a document embedded but not confirmed indexed is handed back ("index-unconfirmed"), and the stage loop indexes it.
    */
   indexed: string[];
+  /**
+   * With `deferIndex`: documents the batch embedded (keyword searchable) and left for `runFirstPassIndex`, which indexes them
+   * beside the stage loop. Empty otherwise.
+   */
+  deferredIndex: string[];
   /** Documents whose text the batch extracted but that the stage loop finishes (pages that need OCR or vision). */
   extracted: string[];
   /**
@@ -260,7 +265,15 @@ export interface FirstPassBatchResult {
    * refused, its gate or a stage withheld it. Counted (or failed) before it is listed; the stage loop takes it.
    */
   handedBack: Array<{ documentId: string; reason: string }>;
-  timings: { firstTextMs: number | null; allTextMs: number | null; firstSearchableMs: number | null; allSearchableMs: number | null; batchMs: number; pages: number };
+  timings: {
+    firstTextMs: number | null; allTextMs: number | null; firstSearchableMs: number | null; allSearchableMs: number | null; batchMs: number; pages: number;
+    /** The VM job (staging ends, the provider's `run` returns): text, page counts and figures. */
+    vmMs: number | null;
+    /** From the VM job's end to the end of the batch: the figure stores, the index stage when it is not deferred, and the reads that confirm it. */
+    tailMs: number | null;
+    /** The figure stores alone, and the index stage alone (null when none ran or the index is deferred). */
+    figuresMs: number | null; indexMs: number | null;
+  };
 }
 
 const zeroUsage = (): UsageSummary => ({ inputTokens: 0, outputTokens: 0, costCents: 0 });
@@ -369,7 +382,11 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
   const embedded: string[] = [];
   const extracted: string[] = [];
   let usage = zeroUsage();
-  const timings = { firstTextMs: null as number | null, allTextMs: null as number | null, firstSearchableMs: null as number | null, allSearchableMs: null as number | null, batchMs: 0, pages: 0 };
+  const timings = {
+    firstTextMs: null as number | null, allTextMs: null as number | null, firstSearchableMs: null as number | null, allSearchableMs: null as number | null, batchMs: 0, pages: 0,
+    vmMs: null as number | null, tailMs: null as number | null, figuresMs: null as number | null, indexMs: null as number | null,
+  };
+  const deferIndex = input.deferIndex === true;
   const cachedKeys: string[] = [];
   const inflight = new Set<Promise<void>>();
   /** Drains wait for this before returning or rethrowing, so nothing they started is still writing. */
@@ -540,6 +557,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
       // A provider that resolved after the host refused an event broke the contract: the refusal still ends the batch.
       if (handlerFailed) throw handlerFailure;
     }
+    timings.vmMs = now() - started;
     drain();
     await settled();
     if (drainFailure) throw drainFailure;
@@ -549,28 +567,47 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
       if (!handedBack.some((entry) => entry.documentId === file.documentId)) handedBack.push({ documentId: file.documentId, reason: "no-result" });
     }
 
+    // The two things left after the VM job are independent: the figure stores read this process's figure folders and the
+    // document's committed Markdown slot, and the index stage reads the embed checkpoints and chunk rows (a deferred batch
+    // leaves the index to its own activity). Each fails the batch exactly as when they ran one after the other.
+    const tailStarted = now();
     // Figures: stored only for documents whose text was extracted and whose publish gate passed, never failing a document.
     // `document.md` is the document's Markdown slot as the drains committed it (the text the PII stage scanned), never the
     // batch's raw output: the slots are read from a fresh state once.
-    const committed = figureReady.size > 0 ? await loadRunState(deps.store, input.runId, { hydrate: true }) : null;
-    for (const [documentId, { dir, outcome }] of figureReady) {
-      const document = documents.get(documentId)!;
-      if (!results.has(key(input.runId, documentId)) || !cleared.has(documentId)) continue;
-      const markdownSlot = await readMarkdownSlotBytes(deps.storage, committed?.artifactLedger.readDocument(documentId, "markdown")).catch(() => null);
-      await runDocumentStage(state, document, FIRST_PASS_FIGURES_STAGE, `${documentId}:${FIRST_PASS_FIGURES_STAGE}`, "figures stored", () =>
-        storeFirstPassFigures({ state, document, dir, outcome, markdownSlot, storage: deps.storage as unknown as DopplerFigureStorage, runId: input.runId, signal: batch.signal })
-      , batch.signal);
-    }
-
-    if (embedded.length) usage = addUsage(usage, await deps.runStage("index", embedded, batch.signal));
-    // Indexed only what the index stage durably completed (N1): a stage that skipped a document, left its checkpoint
-    // incomplete or failed it is handed back, and the stage loop (which skips completed embed checkpoints) indexes it once.
-    const indexed = await confirmedIndexed(deps.store, input.runId, embedded, pipeline.indexVectors !== false);
-    for (const documentId of embedded) if (!indexed.includes(documentId)) handedBack.push({ documentId, reason: "index-unconfirmed" });
+    const storeFigures = async () => {
+      const committed = figureReady.size > 0 ? await loadRunState(deps.store, input.runId, { hydrate: true }) : null;
+      for (const [documentId, { dir, outcome }] of figureReady) {
+        const document = documents.get(documentId)!;
+        if (!results.has(key(input.runId, documentId)) || !cleared.has(documentId)) continue;
+        const markdownSlot = await readMarkdownSlotBytes(deps.storage, committed?.artifactLedger.readDocument(documentId, "markdown")).catch(() => null);
+        await runDocumentStage(state, document, FIRST_PASS_FIGURES_STAGE, `${documentId}:${FIRST_PASS_FIGURES_STAGE}`, "figures stored", () =>
+          storeFirstPassFigures({ state, document, dir, outcome, markdownSlot, storage: deps.storage as unknown as DopplerFigureStorage, runId: input.runId, signal: batch.signal })
+        , batch.signal);
+      }
+      if (figureReady.size > 0) timings.figuresMs = now() - tailStarted;
+    };
+    let indexed: string[] = [];
+    const indexEmbedded = async () => {
+      if (!embedded.length || deferIndex) return;
+      const indexStarted = now();
+      const indexUsage = await deps.runStage("index", embedded, batch.signal);
+      usage = addUsage(usage, indexUsage);
+      // Indexed only what the index stage durably completed (N1): a stage that skipped a document, left its checkpoint
+      // incomplete or failed it is handed back, and the stage loop (which skips completed embed checkpoints) indexes it once.
+      indexed = await confirmedIndexed(deps.store, input.runId, embedded, pipeline.indexVectors !== false);
+      timings.indexMs = now() - indexStarted;
+    };
+    // The first failure stops the other, and both are settled before anything is rethrown (nothing may still write).
+    const stopOnFailure = <T,>(work: Promise<T>) => work.catch((error: unknown) => { batch.abort(error); throw error; });
+    const [figuresOutcome, indexOutcome] = await Promise.allSettled([stopOnFailure(storeFigures()), stopOnFailure(indexEmbedded())]);
+    if (indexOutcome.status === "rejected") throw indexOutcome.reason;
+    if (figuresOutcome.status === "rejected") throw figuresOutcome.reason;
+    for (const documentId of embedded) if (!deferIndex && !indexed.includes(documentId)) handedBack.push({ documentId, reason: "index-unconfirmed" });
+    const deferredIndex = deferIndex ? [...embedded] : [];
 
     // Every document exactly once: what the first pass neither indexed nor left extracted is handed back (withheld by its
     // gate, a failed or incomplete stage), so the workflow never counts it finished.
-    const accounted = new Set([...indexed, ...extracted, ...handedBack.map((entry) => entry.documentId)]);
+    const accounted = new Set([...indexed, ...deferredIndex, ...extracted, ...handedBack.map((entry) => entry.documentId)]);
     for (const documentId of input.documentIds) if (!accounted.has(documentId)) handedBack.push({ documentId, reason: "withheld" });
     // A handed-back PDF is measured and authorized before the stage loop takes it, so nothing bills an estimate.
     await countDeferredPdfPages({
@@ -583,10 +620,12 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     await deps.store.updateProgress(state);
     usage = addUsage(usage, state.usageLedger.totals());
     timings.batchMs = now() - started;
-    console.log(`[first-pass] run=${input.runId} batch files=${files.length} pages=${timings.pages} indexed=${indexed.length} extracted=${extracted.length} ` +
-      `handedBack=${handedBack.length} firstTextMs=${timings.firstTextMs} allTextMs=${timings.allTextMs} firstSearchableMs=${timings.firstSearchableMs} ` +
-      `allSearchableMs=${timings.allSearchableMs} batchMs=${timings.batchMs}`);
-    return { usage, indexed, extracted, handedBack, timings };
+    timings.tailMs = timings.vmMs === null ? null : timings.batchMs - timings.vmMs;
+    console.log(`[first-pass] run=${input.runId} batch files=${files.length} pages=${timings.pages} indexed=${indexed.length} deferredIndex=${deferredIndex.length} ` +
+      `extracted=${extracted.length} handedBack=${handedBack.length} firstTextMs=${timings.firstTextMs} allTextMs=${timings.allTextMs} ` +
+      `firstSearchableMs=${timings.firstSearchableMs} allSearchableMs=${timings.allSearchableMs} vmMs=${timings.vmMs} tailMs=${timings.tailMs} ` +
+      `figuresMs=${timings.figuresMs} indexMs=${timings.indexMs} batchMs=${timings.batchMs}`);
+    return { usage, indexed, deferredIndex, extracted, handedBack, timings };
   } catch (error) {
     // No drain outlives the batch: stop them, wait for every one, then persist what was spent before rethrowing.
     batch.abort(error);
@@ -602,6 +641,45 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     for (const source of staged) await cleanupTempFile(source).catch(() => undefined);
     await rm(work, { recursive: true, force: true });
   }
+}
+
+export interface FirstPassIndexDeps {
+  store: FirstPassStore;
+  /** Run one ordinary stage for these documents as a shard, with the first-pass pipeline (as FirstPassBatchDeps.runStage). */
+  runStage(stageName: string, documentIds: string[], signal?: AbortSignal): Promise<UsageSummary>;
+  heartbeat(details: Record<string, unknown>): void;
+  signal?: AbortSignal;
+  now?: () => number;
+}
+
+export interface FirstPassIndexResult {
+  usage: UsageSummary;
+  indexed: string[];
+  unconfirmed: string[];
+  indexMs: number;
+}
+
+/**
+ * The index stage of documents a deferred batch (`deferIndex`) embedded, run as its own activity beside the stage loop's early
+ * stages. The same stage, pipeline and confirmation as a batch that indexes its own documents: only documents whose `index` and
+ * `embed` checkpoints are durably completed count as indexed, and the stage loop's `index` stage takes the rest. The documents
+ * must all belong to the run, and the run's execution generation must still be current.
+ */
+export async function runFirstPassIndex(deps: FirstPassIndexDeps, input: FirstPassCountInput): Promise<FirstPassIndexResult> {
+  const now = deps.now ?? Date.now;
+  const started = now();
+  const documentIds = [...new Set(input.documentIds)];
+  const state = await loadFirstPassShard(deps.store, { ...input, documentIds });
+  if (state.documents.length !== documentIds.length || state.documents.some((document) => !documentIds.includes(document.id))) {
+    throw new Error("First-pass index names documents outside its run");
+  }
+  deps.heartbeat({ firstPass: "index", documents: documentIds.length });
+  const usage = documentIds.length ? await deps.runStage("index", documentIds, deps.signal) : zeroUsage();
+  const indexed = await confirmedIndexed(deps.store, input.runId, documentIds, state.run.pipeline.indexVectors !== false);
+  const unconfirmed = documentIds.filter((id) => !indexed.includes(id));
+  const indexMs = now() - started;
+  console.log(`[first-pass] run=${input.runId} index documents=${documentIds.length} indexed=${indexed.length} unconfirmed=${unconfirmed.length} indexMs=${indexMs}`);
+  return { usage, indexed, unconfirmed, indexMs };
 }
 
 /**

@@ -180,6 +180,18 @@ describe("WorkerCapabilityRegistry", () => {
   });
 });
 
+describe("first-pass capabilities", () => {
+  it("advertises the overlap only with a batch provider (it needs the activity and the batch it defers from)", async () => {
+    const base = { creditLeasesActive: async () => false, lexicalColumnPresent: async () => false };
+    const withBatch = await resolveWorkerCapabilities({ ...base, firstPassBatch: () => true });
+    expect(withBatch).toContain("workflow.first-pass");
+    expect(withBatch).toContain("workflow.first-pass-overlap");
+    const without = await resolveWorkerCapabilities({ ...base, firstPassBatch: () => false });
+    expect(without).not.toContain("workflow.first-pass");
+    expect(without).not.toContain("workflow.first-pass-overlap");
+  });
+});
+
 describe("workerInstanceId", () => {
   it("prefers WORKER_INSTANCE_ID, then the Fly machine and pid, then host and pid", () => {
     expect(workerInstanceId({ WORKER_INSTANCE_ID: "x" }, "h", 1)).toBe("x");
