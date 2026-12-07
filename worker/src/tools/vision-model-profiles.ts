@@ -211,7 +211,7 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     // Same dense-page retry as GLM (z-ai/glm-5.3-flash below); Luna's served limit is 128K output tokens.
-    lengthRetryMaxOutputTokens: 24_576,
+    lengthRetryMaxOutputTokens: 16_384,
     imageDetail: "high",
     reasoning: { effort: "none" },
     // Table pages are read at effort low with page-table-grid (lib/table-page-reader.ts); OpenAI rejects a temperature of
@@ -252,9 +252,10 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     maxOutputTokensMode: "ceiling",
     // 2026-12-06: 6 of 1,651 OmniDocBench pages (dense newspaper and magazine table pages, up to 26 tables) came back
     // empty in production: their transcription runs past 8,192 tokens, so both attempts stopped at `length`. Offline
-    // with this profile, 2 of the 6 still failed that way and 3 needed the second host's luck; a 24,576 cap retry reads
-    // them whole. A separator loop is still stopped by the degenerate-output check, not by the cap.
-    lengthRetryMaxOutputTokens: 24_576,
+    // with this profile, 2 of the 6 still failed that way; a larger retry read all 6 whole, its answers 8.7k-10.6k
+    // tokens, so 16,384 (the shared default cap) leaves 1.5x headroom. A separator loop is still stopped by the
+    // degenerate-output check, not by the cap.
+    lengthRetryMaxOutputTokens: 16_384,
     // Same as the shared chat floor, pinned here so chat changes never move vision. Its endpoints reject
     // `none` and `{ enabled: false }` ("Reasoning is mandatory"); minimal spends ~1 reasoning token a page.
     reasoning: { effort: "minimal" },
@@ -351,7 +352,8 @@ export function visionTemperature(model: string | undefined, effort: string | un
 export function visionLengthRetryCap(model: string | undefined, firstCap: number, shared: { value: number; configured: boolean }): number | undefined {
   const retry = visionModelProfile(model)?.lengthRetryMaxOutputTokens;
   if (retry === undefined) return undefined;
-  const cap = shared.configured ? Math.min(retry, shared.value) : retry;
+  // Never above the shared cap (VISION_MAX_OUTPUT_TOKENS, or its default when unset): the env only lowers a read's cap.
+  const cap = Math.min(retry, shared.value);
   return cap > firstCap ? cap : undefined;
 }
 

@@ -885,8 +885,11 @@ async function sendRouteVisionRequest(
     throw new UnpricedVisionRouteError(model, "cannot carry the request's price ceiling and host restriction");
   }
   // A transcription that runs past its cap is retried once at the profile's larger cap, admitted at that cap's weight. A
-  // caller's own cap (chart export) and a single-attempt call keep theirs.
+  // caller's own cap (chart export) and a single-attempt call keep theirs. In a run, only Smartest pages (the `rich`
+  // option class, whose list price covers the larger read) take it: a charged retry leaves the org's uncharged bound, so
+  // a cheaper class would let dense pages spend past it (council review of the change, 2026-12-06).
   const retryCap = args.transcription && !args.singleAttempt && args.maxOutputTokens === undefined && outputCap.maxTokens !== null && !requestProfile
+    && (!args.gate || args.gate.pageClass === "rich")
     ? visionLengthRetryCap(model, outputCap.maxTokens, { value: VISION_MAX_OUTPUT_TOKENS, configured: VISION_MAX_OUTPUT_TOKENS_CONFIGURED })
     : undefined;
   const retryWeightCents = retryCap === undefined ? undefined : visionRequestPricing({
@@ -899,7 +902,8 @@ async function sendRouteVisionRequest(
   console.log(
     `[vision-weight] model=${model} billing=${billing} weightCents=${pricing.weightCents.toFixed(4)} ` +
       `basis=${knownSize ? `known-size:${imageSize!.widthPx}x${imageSize!.heightPx}` : "worst-case"} ` +
-      `imageTokens=${visionImageTokenBound(imageSize, model)} outputTokens=${outputCap.bound} maxTokens=${outputCap.maxTokens ?? "server"}`,
+      `imageTokens=${visionImageTokenBound(imageSize, model)} outputTokens=${outputCap.bound} maxTokens=${outputCap.maxTokens ?? "server"}` +
+      (retryCap !== undefined ? ` lengthRetryMaxTokens=${retryCap} lengthRetryWeightCents=${retryWeightCents!.toFixed(4)}` : ""),
   );
   const base = {
     imagePath: args.imagePath,
@@ -931,6 +935,8 @@ async function sendRouteVisionRequest(
     temperature: visionTemperature(model, visionReasoningEffort(sentReasoning), requestProfile?.temperature),
     topP: requestProfile?.topP,
     maxTokens: outputCap.maxTokens ?? undefined,
+    // The cap of the one retry after a cut-off answer, when this read may send one (the served answer may be its).
+    ...(retryCap !== undefined ? { lengthRetryMaxTokens: retryCap } : {}),
     reasoning: typeof reasoning === "string" ? reasoning
       : reasoning && typeof reasoning === "object" && typeof (reasoning as { effort?: unknown }).effort === "string" ? (reasoning as { effort: string }).effort
       : reasoning ? "on" : undefined,

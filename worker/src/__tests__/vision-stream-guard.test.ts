@@ -298,7 +298,7 @@ describe("guarded hosted vision request", () => {
       const result = await runGlm();
       expect(bodies).toHaveLength(2);
       expect(bodies[0]!.max_tokens).toBe(8_192);
-      expect(bodies[1]!.max_tokens).toBe(24_576);
+      expect(bodies[1]!.max_tokens).toBe(16_384);
       // Still the alternate host first, like every other rejected outcome.
       expect(bodies[1]!.provider.ignore).toContain("ProvA");
       expect(result.text).toContain("All of it");
@@ -320,6 +320,25 @@ describe("guarded hosted vision request", () => {
       })).catch((e) => e);
       expect(error.message).toMatch(/length/);
       expect(bodies.map((b) => b.max_tokens)).toEqual([4_096, 4_096]);
+    });
+
+    it("takes the larger retry only on Smartest pages in a run (the rich option class)", async () => {
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const gate = (pageClass: string) => ({ admit: async () => {}, failed: () => {}, unbilled: async () => true, pageClass }) as any;
+      const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
+      const imagePath = join(dir, "page.png");
+      await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const read = (pageClass: string) => inAllowingRun(() => executeVisionRuntime({
+        imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/z-ai/glm-5.3-flash" }), gate: gate(pageClass),
+        cfg, runner: new CommandRunner(), privacyMode: "standard",
+      }));
+      const auto = stubFetch([cut("ProvA"), cut("ProvB")]);
+      await read("ocr").catch(() => {});
+      expect(auto.bodies.map((b) => b.max_tokens)).toEqual([8_192, 8_192]);
+      const smartest = stubFetch([cut("ProvA"), okStream("# Dense", "ProvB")]);
+      await read("rich");
+      expect(smartest.bodies.map((b) => b.max_tokens)).toEqual([8_192, 16_384]);
     });
 
     it("leaves a model without a retry cap and a single-attempt call as they were", async () => {
