@@ -1,4 +1,4 @@
-import type { CanonicalDocument } from "@docslurp/shared";
+import { splitTextIntoPagesStrict, type CanonicalDocument } from "@docslurp/shared";
 
 /**
  * Page furniture (running headers, footers, page numbers) that a page's final read left out of the document text.
@@ -79,6 +79,11 @@ export function droppedPageFurniture(args: {
   source: CanonicalDocument;
   final: CanonicalDocument;
   pages: readonly number[];
+  /**
+   * Lines of a page as an earlier read saw it, for pages the source document has no text for: an image-only page read by
+   * vision without a text read before it has an empty source page, while the first pass's OCR still printed its header.
+   */
+  fallbackLines?: ReadonlyMap<number, readonly string[]>;
 }): Map<number, string[]> {
   const result = new Map<number, string[]>();
   const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
@@ -92,7 +97,8 @@ export function droppedPageFurniture(args: {
   const finalLines = linesByPage(args.final, pages);
   let wholeFinal: PageText | null = null;
   for (const pageNumber of [...pages].sort((a, b) => a - b)) {
-    const lines = sourceLines.get(pageNumber) ?? [];
+    const own = sourceLines.get(pageNumber);
+    const lines = own?.length ? own : [...(args.fallbackLines?.get(pageNumber) ?? [])];
     if (!lines.length) continue;
     const ownFinal = finalLines.get(pageNumber);
     const final = ownFinal?.length
@@ -149,4 +155,15 @@ export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[
   // Short snippets ("Inc", "2026") match too much to name a page.
   if (key.length < 6) return [];
   return [...furniture].filter(([, lines]) => lines.some((line) => furnitureKey(line).includes(key))).map(([page]) => page).sort((a, b) => a - b);
+}
+
+/** Each page's non-empty, trimmed lines from page-separated (form feed) Markdown; empty when the pages do not split. */
+export function pageLinesFromMarkdown(markdown: string, pageCount: number): Map<number, string[]> {
+  const pages = splitTextIntoPagesStrict(markdown, pageCount);
+  const result = new Map<number, string[]>();
+  pages?.forEach((text, index) => {
+    const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (lines.length) result.set(index + 1, lines);
+  });
+  return result;
 }
