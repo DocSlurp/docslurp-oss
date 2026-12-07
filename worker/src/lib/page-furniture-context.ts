@@ -34,13 +34,33 @@ function furnitureWords(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{M}]{2,}|\p{N}+/gu) ?? [];
 }
 
-function pageLines(document: CanonicalDocument, pageNumber: number): string[] {
-  return document.blocks
-    .filter((block) => block.pageNumber === pageNumber)
-    .sort((a, b) => a.order - b.order)
-    .flatMap((block) => block.text.split("\n"))
-    .map((line) => line.trim())
-    .filter(Boolean);
+/** Each wanted page's lines in reading order, from one pass over the blocks (documents can have thousands of pages). */
+function linesByPage(document: CanonicalDocument, pages: ReadonlySet<number>): Map<number, string[]> {
+  const blocks = new Map<number, CanonicalDocument["blocks"]>();
+  for (const block of document.blocks) {
+    if (block.pageNumber === null || !pages.has(block.pageNumber)) continue;
+    const list = blocks.get(block.pageNumber);
+    if (list) list.push(block);
+    else blocks.set(block.pageNumber, [block]);
+  }
+  const result = new Map<number, string[]>();
+  for (const [pageNumber, list] of blocks) {
+    result.set(pageNumber, list
+      .sort((a, b) => a.order - b.order)
+      .flatMap((block) => block.text.split("\n"))
+      .map((line) => line.trim())
+      .filter(Boolean));
+  }
+  return result;
+}
+
+interface PageText {
+  key: string;
+  words: Set<string>;
+}
+
+function pageText(text: string): PageText {
+  return { key: furnitureKey(text), words: new Set(furnitureWords(text)) };
 }
 
 function isCandidateLine(line: string): boolean {
@@ -61,16 +81,20 @@ export function droppedPageFurniture(args: {
   pages: readonly number[];
 }): Map<number, string[]> {
   const result = new Map<number, string[]>();
-  let wholeFinalText: string | null = null;
-  for (const pageNumber of [...new Set(args.pages)].sort((a, b) => a - b)) {
-    const lines = pageLines(args.source, pageNumber);
+  const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
+  if (!pages.size) return result;
+  const sourceLines = linesByPage(args.source, pages);
+  const finalLines = linesByPage(args.final, pages);
+  let wholeFinal: PageText | null = null;
+  for (const pageNumber of [...pages].sort((a, b) => a - b)) {
+    const lines = sourceLines.get(pageNumber) ?? [];
     if (!lines.length) continue;
-    const finalLines = pageLines(args.final, pageNumber);
-    const finalText = finalLines.length
-      ? finalLines.join("\n")
-      : (wholeFinalText ??= args.final.blocks.map((block) => block.text).join("\n"));
-    const finalKey = furnitureKey(finalText);
-    const finalWords = new Set(furnitureWords(finalText));
+    const ownFinal = finalLines.get(pageNumber);
+    const final = ownFinal?.length
+      ? pageText(ownFinal.join("\n"))
+      : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
+    const finalKey = final.key;
+    const finalWords = final.words;
     const edges = lines.length <= EDGE_LINES * 2
       ? lines.map((line, index) => ({ line, index }))
       : [...lines.slice(0, EDGE_LINES).map((line, index) => ({ line, index })),

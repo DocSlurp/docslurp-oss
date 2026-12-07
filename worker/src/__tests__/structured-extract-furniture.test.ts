@@ -57,6 +57,16 @@ describe("dropped page furniture", () => {
     expect(droppedPageFurniture({ source, final, pages: [1] }).get(1)).toEqual(["Page 3 of 9"]);
   });
 
+  it("handles a 5,000-page document in one pass over its blocks", () => {
+    const body = Array.from({ length: 5_000 }, (_, index) => [`Report title — page ${index + 1}`, ...Array.from({ length: 20 }, (_, line) => `Body line ${line} of page ${index + 1} with ordinary words.`)]);
+    const final = body.map((lines) => lines.slice(1));
+    const started = performance.now();
+    const furniture = droppedPageFurniture({ source: canonical(body), final: canonical(final), pages: body.map((_, index) => index + 1) });
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(furniture.size).toBe(5_000);
+    expect(furniture.get(4_321)).toEqual(["Report title — page 4321"]);
+  });
+
   it("reads only the pages reconciliation changed", () => {
     const furniture = droppedPageFurniture({ source: canonical(SOURCE_PAGES), final: canonical(FINAL_PAGES), pages: [2] });
     expect([...furniture.keys()]).toEqual([2]);
