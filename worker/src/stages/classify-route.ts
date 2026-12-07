@@ -1,6 +1,7 @@
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
+import { isOcrLayerScan, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -192,11 +193,21 @@ export class ClassifyRouteStage implements Stage {
             && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })
             ? smartestTablePageReads(surface.pages, { pageCount: Math.max(1, document.pageCount) }).length
             : 0;
+          // OCR-layer scan pages Smartest reads whole (lib/ocr-layer-page-reader.ts), after the table pages, as vision-extract selects them.
+          const ocrLayerPageReads = routingV2 && document.mimeType === "application/pdf" && state.run.pipeline.visionFallback
+            && smartestOcrLayerVisionAllowed(state.run.pipeline) && effectivePageRouterMode(state, this.cfg) !== "active"
+            && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })
+            ? smartestOcrLayerPageReads(surface.pages, {
+              pageCount: Math.max(1, document.pageCount),
+              exclude: new Set(smartestTablePageReads(surface.pages, { pageCount: Math.max(1, document.pageCount) })),
+            }).length
+            : 0;
           const decisions = summarizeRoutingDecisions(surface.pages, {
             intakePageCount: document.pageCount,
             measuredPages: imageEvidence?.pages.size ?? 0,
             imageEvidence: imageEvidence?.pages,
             tablePageReads,
+            ocrLayerPageReads,
           });
           // Page extract records: what routing learned about each page (tables, math, garbled layer, drawn, scanned).
           tagPageExtracts(state, document, routingPageTags(surface.pages, pageReadReason, BLANK_PAGE_SIGNAL));
@@ -566,9 +577,13 @@ function buildEvidencePages(
     const encodings = encodingRouting ? layout?.encodings ?? null : null;
     const classify = (withEncodings: PageEncodingRoute | null) =>
       classifyAdaptivePage(pageNumber, text, { routingV2: true, layout: layout ?? null, encodings: withEncodings, ...(args.tableScans ? { tableScans: args.tableScans } : {}) });
-    const page = classify(encodings);
+    // An invisible OCR layer over a page-sized scan is marked, whatever the route: Smartest reads it whole
+    // (lib/ocr-layer-page-reader.ts); every other option serves the layer as before.
+    const ocrLayerScan = isOcrLayerScan(layout);
+    const marked = (entry: AdaptivePageRoutingEntry) => ocrLayerScan ? { ...entry, signals: [...entry.signals, OCR_LAYER_SCAN_SIGNAL] } : entry;
+    const page = marked(classify(encodings));
     // The page as it is without extractor encoding facts: what a capped encoding read falls back to (capEncodingReadPages).
-    const pageWithoutEncodings = encodings ? classify(null) : page;
+    const pageWithoutEncodings = encodings ? marked(classify(null)) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
     const imageEvidence = evidence?.get(pageNumber);
     // A table region alone (extraction attaches it under fewer gates than this stage reads it) never makes the layout known.
@@ -816,7 +831,7 @@ export { DRAWN_CONTENT_SIGNAL };
  * `tablePageReads`) is a Smartest table page read whole although no read was authorized for it (lib/table-page-reader.ts).
  */
 export type PageReadReason = "raster" | "garbled" | "drawn" | "yield-deficit" | "encoding" | "other";
-export type RoutedPageReadReason = PageReadReason | "table-page";
+export type RoutedPageReadReason = PageReadReason | "table-page" | typeof OCR_LAYER_PAGE_READ_REASON;
 
 export function pageReadReason(signals: readonly string[]): PageReadReason {
   if (signals.includes(GARBLED_TEXT_LAYER_SIGNAL) || signals.includes(TEXT_LAYER_DISAGREES_SIGNAL) ||
@@ -836,7 +851,7 @@ export function pageReadReason(signals: readonly string[]): PageReadReason {
  */
 export function summarizeRoutingDecisions(
   pages: readonly AdaptivePageRoutingEntry[],
-  args: { intakePageCount: number; measuredPages: number; imageEvidence?: ReadonlyMap<number, PageImageEvidence>; tablePageReads?: number },
+  args: { intakePageCount: number; measuredPages: number; imageEvidence?: ReadonlyMap<number, PageImageEvidence>; tablePageReads?: number; ocrLayerPageReads?: number },
 ) {
   const pagesReadByReason: Partial<Record<RoutedPageReadReason, number>> & Record<PageReadReason, number> =
     { raster: 0, garbled: 0, drawn: 0, "yield-deficit": 0, encoding: 0, other: 0 };
@@ -855,6 +870,12 @@ export function summarizeRoutingDecisions(
   if (tablePageReads > 0) {
     pagesReadByReason["table-page"] = tablePageReads;
     pagesRead += tablePageReads;
+  }
+  // Likewise only when a Smartest run adds OCR-layer scan page reads.
+  const ocrLayerPageReads = Math.max(0, Math.trunc(args.ocrLayerPageReads ?? 0));
+  if (ocrLayerPageReads > 0) {
+    pagesReadByReason[OCR_LAYER_PAGE_READ_REASON] = ocrLayerPageReads;
+    pagesRead += ocrLayerPageReads;
   }
   const textLayerVerdicts: Record<string, number> = {};
   let repeatedImagePages = 0;
