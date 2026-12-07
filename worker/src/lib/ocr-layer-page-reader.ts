@@ -11,7 +11,9 @@
  * A page read this way is a vision read like any other: admitted by the run's vision guard and the automatic-call margin
  * gate, the page keeps its text layer when the read fails, and it bills as the run's option (one page read, as before).
  */
-import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
+import { effectiveLadder, ladderSkipsOcr, type AdaptivePageRoutingEntry } from "@docslurp/shared";
+
+import { isTablePage } from "./table-page-reader.js";
 
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 
@@ -38,7 +40,7 @@ export function isOcrLayerScan(layout: Pick<PageLayoutFacts, "textLayer" | "imag
 /**
  * DOCSLURP_SMARTEST_OCR_LAYER_VISION: whether Smartest reads every OCR-layer scan page whole with its vision model (`on`,
  * the default) or serves the layer (`off`). DOCSLURP_SMARTEST_OCR_LAYER_VISION_MAX_PAGES: the most such pages one document
- * adds (default 1,000; 0 adds none). Unknown values read as the default, logged once.
+ * adds (default 1,000; 0 adds none). An unknown setting reads as off and a malformed cap as the default, logged once.
  */
 export const SMARTEST_OCR_LAYER_VISION_ENV = "DOCSLURP_SMARTEST_OCR_LAYER_VISION";
 export const SMARTEST_OCR_LAYER_VISION_MAX_PAGES_ENV = "DOCSLURP_SMARTEST_OCR_LAYER_VISION_MAX_PAGES";
@@ -54,9 +56,9 @@ export function readSmartestOcrLayerVision(env: NodeJS.ProcessEnv = process.env)
   if (value === "on" || value === "1" || value === "true") return true;
   if (!warned.has(value)) {
     warned.add(value);
-    console.warn(`[ocr-layer-page-reader] unknown ${SMARTEST_OCR_LAYER_VISION_ENV}=${value.slice(0, 32)}; using on`);
+    console.warn(`[ocr-layer-page-reader] unknown ${SMARTEST_OCR_LAYER_VISION_ENV}=${value.slice(0, 32)}; using off`);
   }
-  return true;
+  return false;
 }
 
 export function smartestOcrLayerVisionMaxPages(env: NodeJS.ProcessEnv = process.env): number {
@@ -71,13 +73,21 @@ export function smartestOcrLayerVisionEnabled(env: NodeJS.ProcessEnv = process.e
   return readSmartestOcrLayerVision(env) && smartestOcrLayerVisionMaxPages(env) > 0;
 }
 
+/** Whether a run reads OCR-layer scan pages: Smartest (OCR skipped, no active ladder) with the setting on. Its own switch. */
+export function smartestOcrLayerVisionAllowed(
+  pipeline: Parameters<typeof effectiveLadder>[0],
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return smartestOcrLayerVisionEnabled(env) && ladderSkipsOcr(pipeline) && !effectiveLadder(pipeline).active;
+}
+
 /**
  * The OCR-layer scan pages (OCR_LAYER_SCAN_SIGNAL) a Smartest run adds as whole-page vision reads: pages no read was
- * authorized for, not in `exclude` (already selected), within the document's page count, in page order, at most the
- * per-document cap. Pure.
+ * authorized for, not in `exclude` (already selected), not table pages (the table page reader's own selection and cap
+ * decide those), within the document's page count, in page order, at most the per-document cap. Pure.
  */
 export function smartestOcrLayerPageReads(
-  pages: ReadonlyArray<Pick<AdaptivePageRoutingEntry, "pageNumber" | "signals" | "ocrDecision">>,
+  pages: ReadonlyArray<Pick<AdaptivePageRoutingEntry, "pageNumber" | "signals" | "ocrDecision"> & Partial<Pick<AdaptivePageRoutingEntry, "route" | "mixedRasterRegion">>>,
   options: { exclude?: ReadonlySet<number>; pageCount?: number; env?: NodeJS.ProcessEnv } = {},
 ): number[] {
   if (!smartestOcrLayerVisionEnabled(options.env)) return [];
@@ -87,7 +97,7 @@ export function smartestOcrLayerPageReads(
     if (selected.length >= cap) break;
     if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
     if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
-    if ((page.signals ?? []).includes(OCR_LAYER_SCAN_SIGNAL)) selected.push(page.pageNumber);
+    if ((page.signals ?? []).includes(OCR_LAYER_SCAN_SIGNAL) && !isTablePage(page, options.env)) selected.push(page.pageNumber);
   }
   return selected;
 }

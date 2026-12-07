@@ -1,7 +1,7 @@
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
-import { isOcrLayerScan, OCR_LAYER_PAGE_READ_REASON, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
+import { isOcrLayerScan, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -195,7 +195,7 @@ export class ClassifyRouteStage implements Stage {
             : 0;
           // OCR-layer scan pages Smartest reads whole (lib/ocr-layer-page-reader.ts), after the table pages, as vision-extract selects them.
           const ocrLayerPageReads = routingV2 && document.mimeType === "application/pdf" && state.run.pipeline.visionFallback
-            && smartestTableVisionAllowed(state.run.pipeline) && effectivePageRouterMode(state, this.cfg) !== "active"
+            && smartestOcrLayerVisionAllowed(state.run.pipeline) && effectivePageRouterMode(state, this.cfg) !== "active"
             && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })
             ? smartestOcrLayerPageReads(surface.pages, {
               pageCount: Math.max(1, document.pageCount),

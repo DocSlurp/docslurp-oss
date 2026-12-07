@@ -40,6 +40,12 @@ describe("isOcrLayerScan", () => {
     expect(isOcrLayerScan(layout.get(1))).toBe(false);
     // Kept through the stored layout form.
     expect(isOcrLayerScan(parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: [{ ...layout.get(2), pageNumber: 2, known: true }] }).get(2))).toBe(true);
+    for (const bad of [1.5, -0.1, Number.NaN, "1"]) {
+      const stored = parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: [{ ...layout.get(2), largestImageCoverage: bad, pageNumber: 2, known: true }] }).get(2);
+      expect(stored?.largestImageCoverage).toBeUndefined();
+      expect(isOcrLayerScan(stored)).toBe(false);
+    }
+    expect(isOcrLayerScan(parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: [{ ...layout.get(2), textLayer: "mixed", pageNumber: 2, known: true }] }).get(2))).toBe(false);
   });
 });
 
@@ -55,5 +61,15 @@ describe("smartestOcrLayerPageReads", () => {
     expect(smartestOcrLayerPageReads(pages, { env: { DOCSLURP_SMARTEST_OCR_LAYER_VISION_MAX_PAGES: "2" } })).toEqual([1, 3]);
     expect(smartestOcrLayerPageReads(pages, { env: { DOCSLURP_SMARTEST_OCR_LAYER_VISION_MAX_PAGES: "0" } })).toEqual([]);
     expect(smartestOcrLayerPageReads(pages, { env: { DOCSLURP_SMARTEST_OCR_LAYER_VISION: "off" } })).toEqual([]);
+  });
+
+  it("reads a mistyped switch as off, and is not switched by the table vision setting", () => {
+    expect(smartestOcrLayerPageReads(pages, { env: { DOCSLURP_SMARTEST_OCR_LAYER_VISION: "disabled" } })).toEqual([]);
+    expect(smartestOcrLayerPageReads(pages, { env: { DOCSLURP_SMARTEST_TABLE_VISION: "off" } })).toEqual([1, 3, 5, 9]);
+  });
+
+  it("leaves table pages to the table page reader's selection and cap", () => {
+    const table = { ...page(2, [OCR_LAYER_SCAN_SIGNAL]), route: "table-heavy" as const };
+    expect(smartestOcrLayerPageReads([page(1, [OCR_LAYER_SCAN_SIGNAL]), table], { env: {} })).toEqual([1]);
   });
 });
