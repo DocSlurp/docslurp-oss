@@ -776,10 +776,6 @@ class RenditionTests(unittest.TestCase):
             self.ocr.run(args)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 def _load_module():
     spec = importlib.util.spec_from_file_location('docslurp_ocr_module', SCRIPT)
     module = importlib.util.module_from_spec(spec)
@@ -801,10 +797,10 @@ def _word(text, x0, x1, top, height, degrees, origin=(360.0, 400.0)):
 
 
 class AssembleSkewTest(unittest.TestCase):
-    """Line grouping on a photo taken at an angle: a row's amount stays with its item (app #1052)."""
+    """Line grouping on a photo taken at an angle: a row's amount stays with its item."""
 
-    ROWS = [('Tasting menu x2', '1,200.00'), ('Wine pairing', '600.00'), ('Candles (4)', '48.00'), ('Window table', '100.00'),
-            ('Subtotal', '1,948.00'), ('Service 10%', '194.80')]
+    ROWS = [('Garden tools x3', '84.50'), ('Seed packets', '12.75'), ('Potting soil (2)', '31.20'), ('Delivery', '15.00'),
+            ('Subtotal', '143.45'), ('Tax 8%', '11.48')]
 
     def receipt(self, degrees, with_quads=True):
         items = []
@@ -846,6 +842,35 @@ class AssembleSkewTest(unittest.TestCase):
         self.assertAlmostEqual(module.page_skew(self.receipt(-4.0)), -4.0, places=3)
         # Too few boxes, however well they agree.
         self.assertEqual(module.page_skew(self.receipt(-4.0)[:6]), 0.0)
+        # A tilted inset on a level page: the tilted boxes are not most of the page's boxes.
+        level = [_word(f'w{i}', 100, 120, 600 + 20 * i, 15, 0.0) for i in range(14)]
+        self.assertEqual(module.page_skew(self.receipt(-4.0) + level), 0.0)
+
+    def test_malformed_quads_read_level(self):
+        module = _load_module()
+        for bad in ([], [[1, 2]] * 3, [['x', 1]] * 4, [[float('nan'), 1.0]] * 4, [[float('inf'), 1.0]] * 4, None):
+            with self.subTest(quad=bad):
+                items = self.receipt(-4.0)
+                items[3] = dict(items[3])
+                if bad is None:
+                    del items[3]['quad']
+                else:
+                    items[3]['quad'] = bad
+                self.assertEqual(module.page_skew(items), 0.0)
+                # Grouping still completes (the page reads as level).
+                module.assemble(items, False)
+
+    def test_tilted_rows_keep_order_right_to_left_and_paragraph_gaps(self):
+        module = _load_module()
+        items = self.receipt(-4.0)
+        rtl = module.assemble(items, True)[1].split('\n')
+        self.assertEqual(rtl[0], f'{self.ROWS[0][1]} {self.ROWS[0][0]}')
+        # A wide gap between the third and fourth rows starts a paragraph; the tilt alone never does.
+        gapped = [dict(item, quad=[[x, y + (60 if index >= 6 else 0)] for x, y in item['quad']],
+                       box=[item['box'][0], item['box'][1] + (60 if index >= 6 else 0), item['box'][2], item['box'][3] + (60 if index >= 6 else 0)])
+                  for index, item in enumerate(items)]
+        self.assertEqual(module.assemble(gapped, False)[1].count('\n\n'), 1)
+        self.assertNotIn('\n\n', module.assemble(items, False)[1])
 
     def test_scattered_or_slight_angles_read_level(self):
         module = _load_module()
@@ -854,3 +879,7 @@ class AssembleSkewTest(unittest.TestCase):
         self.assertEqual(module.page_skew(scattered), 0.0)
         # Under a degree a line drifts less than the grouping tolerance: the page reads as level.
         self.assertEqual(module.page_skew(self.receipt(-0.7)), 0.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

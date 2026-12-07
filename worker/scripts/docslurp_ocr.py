@@ -439,18 +439,35 @@ def _quad_angle(quad):
     return math.degrees(math.atan2(y1 - y0, x1 - x0)), width, height
 
 
+def _level_points(quad):
+    """A detected box's four corners as finite floats, or None when the quad is malformed."""
+    try:
+        points = [(float(p[0]), float(p[1])) for p in quad]
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(points) != 4 or not all(math.isfinite(v) for point in points for v in point):
+        return None
+    return points
+
+
 def page_skew(items):
     """The page's text tilt in degrees (median top-edge angle of wide detected boxes), or 0.0 when the text reads level,
-    too few boxes say, or the boxes disagree with any tilt (rotated labels)."""
+    too few boxes say, they are not most of the page's boxes, any box lacks a usable quad, or the boxes disagree with any
+    tilt (rotated labels, math)."""
     angles = []
     for item in items:
-        measured = _quad_angle(item['quad']) if item.get('quad') is not None else None
+        quad = item.get('quad')
+        # Every box is turned back by the tilt, so every box needs its corners: otherwise the page reads as level.
+        if quad is None or _level_points(quad) is None:
+            return 0.0
+        measured = _quad_angle(quad)
         if measured is None:
             continue
         angle, width, height = measured
         if width >= SKEW_MIN_ASPECT * height and abs(angle) <= SKEW_MAX_DEGREES:
             angles.append(angle)
-    if len(angles) < SKEW_MIN_BOXES:
+    # Tilted boxes must be most of the page's boxes (a tilted inset on a level page does not turn the page).
+    if len(angles) < SKEW_MIN_BOXES or 2 * len(angles) < len(items):
         return 0.0
     angles.sort()
     count = len(angles)
@@ -463,10 +480,10 @@ def page_skew(items):
 def _placement(item, cos, sin):
     """An item's horizontal sort key, vertical centre and height in the level frame (the page turned back by its skew).
     A level page keeps the upright box: its left edge orders a line, as it always has."""
-    if sin == 0.0 or item.get('quad') is None:
+    points = _level_points(item['quad']) if sin != 0.0 and item.get('quad') is not None else None
+    if points is None:
         x0, y0, x1, y1 = item['box']
         return x0, (y0 + y1) / 2, max(1.0, y1 - y0)
-    points = [(float(p[0]), float(p[1])) for p in item['quad']]
     level = [(x * cos + y * sin, -x * sin + y * cos) for x, y in points]
     cx = sum(p[0] for p in level) / len(level)
     cy = sum(p[1] for p in level) / len(level)
