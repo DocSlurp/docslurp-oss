@@ -1,4 +1,4 @@
-import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
+import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
@@ -17,6 +17,7 @@ import {
   openRouterProviderParams,
   visionImageUrlOptions,
   postProcessVisionText,
+  visionLengthRetryCap,
   visionOutputCapForModel,
   visionReasoningEffort,
   visionReasoningParams,
@@ -862,8 +863,10 @@ async function sendRouteVisionRequest(
   // catalog, or an unknown hosted destination, is refused here: nothing is admitted or sent.
   const imageSize = route.runtime === "local-cli" ? null : await readImageSize(args.imagePath);
   if (args.maxImageTokens !== undefined) {
-    // Unknown size counts as the largest raster (visionImageTokenBound), so it is refused: fail closed.
-    const imageTokens = visionImageTokenBound(imageSize?.widthPx && imageSize.heightPx ? imageSize : null, model);
+    // Unknown size counts as the largest raster (visionImageTokenBound), so it is refused: fail closed. The limit
+    // measures the image as sent, before a provider's documented downscale (`maxPatches`), which only bounds price.
+    const sized = imageSize?.widthPx && imageSize.heightPx ? imageSize : null;
+    const imageTokens = visionImageTokens(model, sized, { asSent: true }) ?? visionImageTokenBound(sized, model);
     if (imageTokens > args.maxImageTokens) throw new VisionImageOverBudgetError(model, imageTokens, args.maxImageTokens);
   }
   // Profiles describe page transcription: a schema-field or task prompt keeps the generic request, so it is never dropped.
@@ -883,11 +886,26 @@ async function sendRouteVisionRequest(
   if (args.priceCeiling && (isPrivate || billing !== "openrouter" || !pricing.maxPrice)) {
     throw new UnpricedVisionRouteError(model, "cannot carry the request's price ceiling and host restriction");
   }
+  // A transcription that runs past its cap is retried once at the profile's larger cap, admitted at that cap's weight. A
+  // caller's own cap (chart export) and a single-attempt call keep theirs. In a run, only Smartest pages (the `rich`
+  // option class, whose list price covers the larger read) take it: a charged retry leaves the org's uncharged bound, so
+  // a cheaper class would let dense pages spend past it (council review of the change, 2026-12-06).
+  const retryCap = args.transcription && !args.singleAttempt && args.maxOutputTokens === undefined && outputCap.maxTokens !== null && !requestProfile
+    && (!args.gate || args.gate.pageClass === "rich")
+    ? visionLengthRetryCap(model, outputCap.maxTokens, { value: VISION_MAX_OUTPUT_TOKENS, configured: VISION_MAX_OUTPUT_TOKENS_CONFIGURED })
+    : undefined;
+  const retryWeightCents = retryCap === undefined ? undefined : visionRequestPricing({
+    model, runtime: route.runtime, billing,
+    inputTokens: visionInputTokenBound(imageSize, prompt, model),
+    imageTokens: visionImageTokenBound(imageSize, model),
+    outputTokens: retryCap,
+  }).weightCents;
   const knownSize = Boolean(imageSize?.widthPx && imageSize.heightPx);
   console.log(
     `[vision-weight] model=${model} billing=${billing} weightCents=${pricing.weightCents.toFixed(4)} ` +
       `basis=${knownSize ? `known-size:${imageSize!.widthPx}x${imageSize!.heightPx}` : "worst-case"} ` +
-      `imageTokens=${visionImageTokenBound(imageSize, model)} outputTokens=${outputCap.bound} maxTokens=${outputCap.maxTokens ?? "server"}`,
+      `imageTokens=${visionImageTokenBound(imageSize, model)} outputTokens=${outputCap.bound} maxTokens=${outputCap.maxTokens ?? "server"}` +
+      (retryCap !== undefined ? ` lengthRetryMaxTokens=${retryCap} lengthRetryWeightCents=${retryWeightCents!.toFixed(4)}` : ""),
   );
   const base = {
     imagePath: args.imagePath,
@@ -896,6 +914,7 @@ async function sendRouteVisionRequest(
     runner: args.runner,
     signal: args.signal,
     gate: args.gate ? weightedGate(args.gate, pricing.weightCents, servedRoute(route, args.cfg, model)) : null,
+    ...(retryCap !== undefined ? { lengthRetry: { maxTokens: retryCap, gate: args.gate ? weightedGate(args.gate, retryWeightCents!, servedRoute(route, args.cfg, model)) : null } } : {}),
     runtime: route.runtime,
     prompt,
     ...(args.requestText ? { requestText: args.requestText } : {}),
@@ -918,6 +937,8 @@ async function sendRouteVisionRequest(
     temperature: visionTemperature(model, visionReasoningEffort(sentReasoning), requestProfile?.temperature),
     topP: requestProfile?.topP,
     maxTokens: outputCap.maxTokens ?? undefined,
+    // The cap of the one retry after a cut-off answer, when this read may send one (the served answer may be its).
+    ...(retryCap !== undefined ? { lengthRetryMaxTokens: retryCap } : {}),
     reasoning: typeof reasoning === "string" ? reasoning
       : reasoning && typeof reasoning === "object" && typeof (reasoning as { effort?: unknown }).effort === "string" ? (reasoning as { effort: string }).effort
       : reasoning ? "on" : undefined,
@@ -1191,6 +1212,8 @@ export async function runVisionRequest(args: {
   singleAttempt?: boolean;
   /** Retries after a possibly billed failure inside one attempt (`executeVisionRuntime`). */
   billedRetries?: number;
+  /** The larger cap and its admission for the retry after a cut-off answer (GuardedCompletionArgs.lengthRetry). */
+  lengthRetry?: { maxTokens: number; gate: VisionRequestGate | null };
 }): Promise<VisionRequestResult> {
   args = { ...args, model: isOpenRouterBaseUrl(args.baseUrl) ? speedBoostModel(resolveSupportedModelIdWithWarning(args.model), currentProviderPolicy().speedBoost === true) : resolveSupportedModelIdWithWarning(args.model) };
   return withObservation(
@@ -1369,6 +1392,7 @@ export async function runVisionRequest(args: {
         // DeepInfra reports its charge as `usage.estimated_cost`; every other route reads `usage.cost`.
         ...(isDeepInfraVisionBaseUrl(args.baseUrl) ? { providerCharge: (usage: unknown) => readDeepInfraVisionCharge(args.model, usage) } : {}),
         gate: args.gate,
+        ...(args.lengthRetry && !args.singleAttempt ? { lengthRetry: args.lengthRetry } : {}),
       });
       const text = postProcessVisionText(args.model, result.text);
 

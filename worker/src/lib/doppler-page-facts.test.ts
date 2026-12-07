@@ -335,16 +335,16 @@ describe("pageLayoutFactsFromDopplerFacts (golden)", () => {
     const logo = { bbox: [36, 36, 108, 72], coverage: 0.0053, widthPx: 300, heightPx: 150, bitsPerComponent: 8, colorSpace: "rgb", encoding: "image",
       ppi: [300, 300], bytesPerPixel: null, repeated: true, wordsInside: null };
     expect(Object.fromEntries(layout)).toEqual({
-      1: { images: [logo], tables: null, words: 410, grids: null, tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 0, textLayer: "visible" },
+      1: { images: [logo], tables: null, words: 410, grids: null, tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 0, textLayer: "visible", largestImageCoverage: 0.0103 },
       2: {
         images: [
           { bbox: [0, 0, 612, 792], coverage: 1, widthPx: 2550, heightPx: 3300, bitsPerComponent: 1, colorSpace: "gray", encoding: "ccitt",
             ppi: [300, 300], bytesPerPixel: null, repeated: false, wordsInside: null },
           logo,
         ],
-        tables: null, words: 300, grids: [], tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 300, textLayer: "invisible",
+        tables: null, words: 300, grids: [], tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 300, textLayer: "invisible", largestImageCoverage: 1,
       },
-      3: { images: [logo], tables: null, words: 8, grids: [], tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 0, textLayer: "visible" },
+      3: { images: [logo], tables: null, words: 8, grids: [], tableCoverage: null, widthPt: 612, heightPt: 792, invisibleWords: 0, textLayer: "visible", largestImageCoverage: 0.0103 },
     });
     // What it stores reads back through the layout reader unchanged (classify-route's path).
     const stored = { version: "pdf-layout-facts@1", pages: [...layout].map(([pageNumber, page]) => ({ pageNumber, known: true, ...page })) };

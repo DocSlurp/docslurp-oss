@@ -8,17 +8,19 @@ export interface VideoPolicy {
 }
 // One policy for every organization: up to 2 hours at the frame density the video minute price assumes
 // (<= 12 frames/minute). A project or upload can only ask for less (`mediaVideo`), never more; credits, budgets and the
-// per-document cost cap below bound spend.
+// per-document cost cap below bound spend. "Less" means less work: fewer frames, a slower scan or a lower cost cap.
+// Smaller batches (images, visual tokens or clip span per call) would mean more calls for the same frames, so those
+// settings never go below the preset either.
 const preset = { duration: 7200, frames: 1440, images: 24, scanFps: 2, selectedFps: 2, interval: 5, minimum: 24, clipSeconds: 120, visualTokens: 16384, maxCostCents: 1000 };
 export function videoPolicy(duration: number, settings: VideoSettings = {}): VideoPolicy {
   if (!Number.isFinite(duration) || duration <= 0 || duration > preset.duration) throw new Error("Video duration exceeds the 2 hour limit");
   for (const [name, value] of Object.entries(settings)) if (name !== "enabled" && value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value <= 0)) throw new Error(`Invalid video setting: ${name}`);
   return { duration, frames: Math.min(settings.maxFrames ?? preset.frames, preset.frames, Math.max(preset.minimum, Math.ceil(duration / preset.interval))),
-    images: Math.min(settings.imagesPerCall ?? preset.images, preset.images),
-    scanFps: Math.min(settings.scanFps ?? preset.scanFps, 10, 14400 / duration),
+    images: preset.images,
+    scanFps: Math.min(settings.scanFps ?? preset.scanFps, preset.scanFps, 14400 / duration),
     selectedFps: Math.min(settings.maxSelectedFps ?? preset.selectedFps, preset.selectedFps),
-    clipSeconds: Math.min(settings.maxClipSeconds ?? preset.clipSeconds, preset.clipSeconds),
-    visualTokens: Math.min(settings.maxVisualTokensPerCall ?? preset.visualTokens, preset.visualTokens),
+    clipSeconds: preset.clipSeconds,
+    visualTokens: preset.visualTokens,
     maxCostCents: Math.min(settings.maxCostCents ?? preset.maxCostCents, preset.maxCostCents) };
 }
 export interface VideoCandidate { seconds: number; delta: number; area: number; tile: number; histogram: number; }

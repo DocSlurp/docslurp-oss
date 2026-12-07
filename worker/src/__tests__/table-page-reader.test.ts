@@ -12,10 +12,10 @@ import type { Config } from "../config.js";
 import { initializeCapabilityPools } from "../lib/capability-pools.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
 import { resetOpenAiResidencyProbeForTests, verifyOpenAiResidency } from "../lib/openai-residency-probe.js";
-import { isTablePage, readTablePageReader, readUnknownGridTablePages, UNKNOWN_GRID_TABLE_PAGES_ENV, recordTablePageReadOutcome, resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, TABLE_READ_PAUSE_MS, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
+import { isTablePage, isTableReaderPage, readTablePageReaderPages, TABLE_PAGE_READER_PAGES_ENV, readTablePageReader, readUnknownGridTablePages, UNKNOWN_GRID_TABLE_PAGES_ENV, recordTablePageReadOutcome, resetTablePageReaderPauseForTests, TABLE_READ_PAUSE_AFTER_FAILURES, TABLE_READ_PAUSE_MS, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, tablePageRead, tablePageReaderMember } from "../lib/table-page-reader.js";
 import { decideVisionAdmission, MemoryVisionAttemptBackend, resolveVisionGuardConfig } from "../lib/vision-attempt-guard.js";
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
-import { legacyPageHints, pageTaskHints, VisionExtractStage } from "../stages/vision-extract.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { legacyPageHints, pageTaskHints, tableReaderOf, VisionExtractStage } from "../stages/vision-extract.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { CommandRunner } from "../tools/runner.js";
 import { visionTemperature } from "../tools/vision-model-profiles.js";
@@ -89,6 +89,39 @@ describe("which pages are table pages", () => {
     expect([...hints.tablePages!]).toEqual([1]);
     expect([...pageTaskHints({ pageNumber: 3, tablePage: true }).tablePages!]).toEqual([3]);
     expect([...pageTaskHints({ pageNumber: 3 }).tablePages!]).toEqual([]);
+  });
+});
+
+describe("which table pages the table page reader reads", () => {
+  const ruled = { route: "table-heavy", signals: ["table-markers", RULED_GRID_SIGNAL] };
+  const whitespace = { route: "table-heavy", signals: ["table-markers", "numeric-heavy"] };
+  const unknownTable = { route: "table-heavy", signals: ["grids-unknown", UNKNOWN_GRID_TABLE_SIGNAL] };
+
+  it("by default only table pages with a ruled grid; every table page with `all`", () => {
+    expect(isTableReaderPage(ruled, {})).toBe(true);
+    expect(isTableReaderPage(whitespace, {})).toBe(false);
+    expect(isTableReaderPage(unknownTable, {})).toBe(false);
+    expect(isTableReaderPage({ route: "straightforward-text", signals: [RULED_GRID_SIGNAL] }, {})).toBe(false);
+    const all = { [TABLE_PAGE_READER_PAGES_ENV]: "all" };
+    expect([ruled, whitespace, unknownTable].map((page) => isTableReaderPage(page, all))).toEqual([true, true, true]);
+    expect(readTablePageReaderPages({})).toBe("ruled");
+    expect(readTablePageReaderPages({ [TABLE_PAGE_READER_PAGES_ENV]: " ALL " })).toBe("all");
+    expect(readTablePageReaderPages({ [TABLE_PAGE_READER_PAGES_ENV]: "maybe" })).toBe("ruled");
+  });
+
+  it("travels with page hints and fanned-out tasks; a task from before the setting keeps the reader", () => {
+    const hints = legacyPageHints([
+      { pageNumber: 1, textDensityScore: 0.4, ...ruled },
+      { pageNumber: 2, textDensityScore: 0.4, ...whitespace },
+    ]);
+    expect([...hints.tablePages!]).toEqual([1, 2]);
+    expect([1, 2, 3].map((page) => tableReaderOf(hints, page))).toEqual([true, false, false]);
+    // The whitespace table page is still a table page: never an escalation candidate.
+    expect(hints.cascadePages?.size).toBe(0);
+    expect(tableReaderOf(pageTaskHints({ pageNumber: 4, tablePage: true, tableReader: false }), 4)).toBe(false);
+    expect(tableReaderOf(pageTaskHints({ pageNumber: 4, tablePage: true, tableReader: true }), 4)).toBe(true);
+    expect(tableReaderOf(pageTaskHints({ pageNumber: 4, tablePage: true }), 4)).toBe(true);
+    expect(tableReaderOf(pageTaskHints({ pageNumber: 4, tableReader: true }), 4)).toBe(false);
   });
 });
 
@@ -220,6 +253,23 @@ describe("the table page request", () => {
     expect(new Set(sent.map((call) => call.body.model))).toEqual(new Set(["openai/gpt-6-luna"]));
   });
 
+  // The direct lane (a table page) and the escalation lane (lib/table-escalation.ts) both read with tablePageRead's member
+  // through this call, so one admission covers both. The page here is worth its read only when the read is planned
+  // within OpenAI's documented 1,536-patch image maximum (plus the prompt): an uncapped Letter page plans far above it.
+  it("is admitted on both Luna routes when planned at OpenAI's patch maximum, the direct and the escalation lane alike", async () => {
+    const cappedInput = Math.ceil(1_536 * 2.46) + 600;
+    installTestPricing({ automaticCallValueUsd: ({ inputTokens }) => (inputTokens <= cappedInput ? 1 : 1e-9) });
+    const pooled = tablePageRead(defaultVisionConfig, null)!;
+    expect(await inAllowingRun(() => read(pooled.vision, { tablePage: { member: pooled.member }, reasoning: TABLE_PAGE_READ_REASONING })))
+      .toMatchObject({ result: { fallbackUsed: false } });
+    await attest();
+    const direct = tablePageRead(defaultVisionConfig, null)!;
+    expect(direct.vision.modelUri).toBe(DIRECT);
+    expect(await inAllowingRun(() => read(direct.vision, { tablePage: { member: direct.member }, reasoning: TABLE_PAGE_READ_REASONING })))
+      .toMatchObject({ result: { fallbackUsed: false, poolMemberId: "vision.llm.gpt-6-luna+openai.us" } });
+    expect(sent.map((call) => call.body.model)).toEqual(["openai/gpt-6-luna", "gpt-6-luna"]);
+  });
+
   it("is refused before sending when the margin gate refuses it", async () => {
     installTestPricing({ automaticCallValueUsd: () => 1e-9 });
     const table = tablePageRead(defaultVisionConfig, null)!;
@@ -269,7 +319,7 @@ describe("the table page request", () => {
 });
 
 describe("vision-extract reads table pages with the table page reader", () => {
-  function harness(tableRead: "serve" | "fail" | "refuse" = "serve") {
+  function harness(tableRead: "serve" | "fail" | "refuse" = "serve", tableSignals: string[] = ["table-markers", RULED_GRID_SIGNAL]) {
     const document = { id: "doc-1", filename: "t.pdf", mimeType: "application/pdf", sourceKey: "t.pdf", pageCount: 2 } as never;
     const state = WorkflowState.create({ id: "run-1", orgId: "org-1", userId: "user-1", spentCents: 0, pipeline: { ...defaultPipelineFeatures } } as never, [document]);
     const rasters = {
@@ -286,12 +336,19 @@ describe("vision-extract reads table pages with the table page reader", () => {
       return { pageNumber: image.pageNumber, inputTokens: 1, outputTokens: 1, latencyMs: 1, text: `page ${image.pageNumber} by ${vision.modelUri}` };
     });
     const hints = legacyPageHints([
-      { pageNumber: 1, textDensityScore: 0.4, signals: ["table-markers"], route: "table-heavy" },
+      { pageNumber: 1, textDensityScore: 0.4, signals: tableSignals, route: "table-heavy" },
       { pageNumber: 2, textDensityScore: 0.4, signals: ["dense-prose"], route: "straightforward-text" },
     ]);
     const read = () => internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, [1, 2], undefined, undefined, undefined, false, { hints, skips: new Map() });
     return { read, calls };
   }
+
+  it("reads a table page without a ruled grid with the run's own read", async () => {
+    const h = harness("serve", ["table-markers", "numeric-heavy"]);
+    await h.read();
+    expect(h.calls.map((call) => [call.page, call.model, call.reader?.tablePage ? "table" : "own"]).sort()).toEqual([
+      [1, defaultVisionConfig.modelUri, "own"], [2, defaultVisionConfig.modelUri, "own"]]);
+  });
 
   it("reads the table page with Luna low + grid and the other page with the run's own read", async () => {
     const h = harness();

@@ -811,7 +811,7 @@ export const visionModelCatalog = [
       promptCacheWriteUsdPerMillion: 0.1375,
     },
     // Priced at the most expensive allowed host (the content-filter retry hosts, $0.11/$0.55), so max_price admits them.
-    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, basis: "openai-patch-max-multiplier" },
+    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, maxPatches: 1_536, basis: "openai-patch-max-multiplier" },
   },
   {
     // GPT-6 Luna on OpenAI's own API, the vision pool's Luna member when the worker attests OpenAI data residency
@@ -837,7 +837,7 @@ export const visionModelCatalog = [
       providers: ["openai"],
       promptCacheWriteUsdPerMillion: 0.1375,
     },
-    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, basis: "openai-patch-max-multiplier" },
+    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 2.46, maxPatches: 1_536, basis: "openai-patch-max-multiplier" },
     refusedReason: OPENAI_RESIDENCY_ONLY,
     requiresOpenAiResidency: true,
   },
@@ -997,17 +997,23 @@ export function visionListPriceCents(
  * priced catalog model must carry one: the vision guard weighs requests with it and refuses a model without it.
  *
  * - `patch`: ceil(width / patchPx) × ceil(height / patchPx) × tokensPerPatch, with no credit for the provider's
- *   own downscaling, so it bounds any resize; at least `minTokens` (a processor's minimum-size upscaling), plus
- *   `framingTokens` (image start/end markers) when set.
+ *   own downscaling, so it bounds any resize, except a patch count the provider documents as its maximum
+ *   (`maxPatches`: the image is scaled down to fit it before it is counted); at least `minTokens` (a processor's
+ *   minimum-size upscaling), plus `framingTokens` (image start/end markers) when set.
  * - `fixed`: a constant per image, the family's largest documented per-image count.
  *
  * A hosted entry with `refusedReason` (MiMo V2.6 Flash: processor maximum 8,194, `qwen2-vl`; Nemotron 3.5 Super VL:
  * 3,330, `nemotron-h-omni`) has no bound: its processor maximum is not a proven serving maximum, so it is refused.
  *
  * Bases (checked 2026-10-29):
- * - `openai-patch`: OpenAI's patch formula (32-px patches, model multiplier; gpt-4.1-mini 1.62), images-vision guide.
+ * - `openai-patch`: OpenAI's patch formula (32-px patches, model multiplier; gpt-4.1-mini 1.62), images-vision guide:
+ *   an image needing more than 1,536 patches is scaled down to fit 1,536 first (`maxPatches`).
  * - `openai-patch-max-multiplier`: the same formula at the largest multiplier OpenAI lists (2.46, gpt-4.1-nano),
- *   for an OpenAI model with no listed multiplier.
+ *   for an OpenAI model with no listed multiplier. GPT-6 Luna (2026-12-06): without the 1,536-patch cap a US Letter
+ *   page at 200 dpi was planned at 9,166 image tokens, and the margin gate refused every table page read on it, so
+ *   Smartest read table pages with its default model instead. Measured single calls stay inside the capped bound
+ *   (5,888 recorded Luna page reads, at most about 3,700 input tokens with the prompt; a Letter page reads at about
+ *   3,300), so the cap applies here too.
  * - `gemini-media-resolution`: Gemini 3's largest per-image count (`ultra_high`, 2,240; the default is 1,120).
  * - `gemini-tiles`: Gemini 2.x's 258 tokens per tile, counted per 256-px square rather than its documented 768-px
  *   tile (9x), which covers its crop-unit rescaling.
@@ -1031,7 +1037,7 @@ export function visionListPriceCents(
  *     guard's per-route weight correction absorbs that overrun (worker/src/lib/vision-attempt-guard.ts).
  */
 export type VisionImageTokenBound =
-  | { kind: "patch"; patchPx: number; tokensPerPatch: number; minTokens?: number; framingTokens?: number; basis: string }
+  | { kind: "patch"; patchPx: number; tokensPerPatch: number; minTokens?: number; framingTokens?: number; maxPatches?: number; basis: string }
   | { kind: "fixed"; tokens: number; basis: string };
 
 /** Why a cataloged vision model is refused (no request is admitted on it), or null. */
@@ -1054,16 +1060,22 @@ export function visionModelImageTokenBound(idOrUri: string): VisionImageTokenBou
 
 /**
  * Upper bound on one image's input tokens on `idOrUri`, at its pixel size (unknown: the largest raster).
- * Null when the model has no catalog bound.
+ * Null when the model has no catalog bound. `asSent` ignores `maxPatches` and counts the image at the size we send,
+ * before the provider scales it down: an image size limit (chart export) measures that, while pricing uses the cap.
  */
-export function visionImageTokens(idOrUri: string, image: { widthPx: number | null; heightPx: number | null } | null): number | null {
+export function visionImageTokens(
+  idOrUri: string,
+  image: { widthPx: number | null; heightPx: number | null } | null,
+  options: { asSent?: boolean } = {},
+): number | null {
   const bound = visionModelImageTokenBound(idOrUri);
   if (!bound) return null;
   if (bound.kind === "fixed") return bound.tokens;
   const known = Boolean(image?.widthPx && image.heightPx && image.widthPx > 0 && image.heightPx > 0);
   const width = known ? image!.widthPx! : VISION_MAX_IMAGE_EDGE_PX;
   const height = known ? image!.heightPx! : VISION_MAX_IMAGE_EDGE_PX;
-  const tokens = Math.ceil(Math.ceil(width / bound.patchPx) * Math.ceil(height / bound.patchPx) * bound.tokensPerPatch);
+  const patches = Math.ceil(width / bound.patchPx) * Math.ceil(height / bound.patchPx);
+  const tokens = Math.ceil((bound.maxPatches && !options.asSent ? Math.min(patches, bound.maxPatches) : patches) * bound.tokensPerPatch);
   return Math.max(tokens, bound.minTokens ?? 0) + (bound.framingTokens ?? 0);
 }
 

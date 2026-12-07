@@ -1,6 +1,6 @@
 /**
- * Table page reads: a page that page routing marks as table-bearing, and that is read whole by the hosted vision route
- * anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
+ * Table page reads: a page that page routing marks as table-bearing with a ruled grid (DOCSLURP_TABLE_PAGE_READER_PAGES), and
+ * that is read whole by the hosted vision route anyway, is read by GPT-6 Luna at reasoning effort `low` with the `page-table-grid` prompt (and no temperature, which
  * OpenAI rejects above effort `none`). Every other page keeps the run's own read: the same model, prompt and effort.
  *
  * Measured against Luna's ordinary read (effort `none`, `page-markdown-latex`) on the production request shape: combined
@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, TEXT_LAYER_TABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -100,6 +100,41 @@ export function isTablePage(page: {
 }
 
 /**
+ * DOCSLURP_TABLE_PAGE_READER_PAGES: which table pages the table page reader reads.
+ * - `ruled` (the default): table pages whose page facts know a ruled grid (RULED_GRID_SIGNAL: connected vertical and
+ *   horizontal rules). Every other table page is read whole by the run's own read, the same model, prompt and effort.
+ * - `all`: every table page (isTablePage).
+ * Unknown values read as the default, logged once.
+ *
+ * Measured 2026-12-06 against the run's own read on a private table corpus (filings, government releases, invoices and
+ * statements, forms, scientific and multilingual pages, born-digital and scanned; tuned on its training split, checked on
+ * its validation split with two repeats): GPT-6 Luna reads ruled grids better (cell association and structure) and reads
+ * whitespace and horizontal-rule financial statements and scientific tables worse (currency signs split into their own
+ * columns, multi-level headers read into extra rows). Reading only ruled table pages with Luna lifts those pages and
+ * leaves every other class of table page as it was.
+ */
+export type TablePageReaderPages = "ruled" | "all";
+export const TABLE_PAGE_READER_PAGES_ENV = "DOCSLURP_TABLE_PAGE_READER_PAGES";
+export const DEFAULT_TABLE_PAGE_READER_PAGES: TablePageReaderPages = "ruled";
+
+export function readTablePageReaderPages(env: NodeJS.ProcessEnv = process.env): TablePageReaderPages {
+  const value = env[TABLE_PAGE_READER_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return DEFAULT_TABLE_PAGE_READER_PAGES;
+  if (value === "ruled" || value === "all") return value;
+  if (!warned.has(`reader-pages:${value}`)) {
+    warned.add(`reader-pages:${value}`);
+    console.warn(`[table-page-reader] unknown ${TABLE_PAGE_READER_PAGES_ENV}=${value.slice(0, 32)}; using ${DEFAULT_TABLE_PAGE_READER_PAGES}`);
+  }
+  return DEFAULT_TABLE_PAGE_READER_PAGES;
+}
+
+/** Whether the table page reader reads this page: a table page (isTablePage) the reader's page setting takes. */
+export function isTableReaderPage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isTablePage(page, env)) return false;
+  return readTablePageReaderPages(env) === "all" || (page.signals ?? []).includes(RULED_GRID_SIGNAL);
+}
+
+/**
  * DOCSLURP_SMARTEST_TABLE_VISION: whether Smartest reads every table page whole with a vision model (`on`, the default),
  * born-digital pages included, or only the pages whose own evidence authorized a read (`off`). A table page read this
  * way is a vision read like any other: the table page reader reads it when it is on, the page keeps its text layer when
@@ -147,7 +182,31 @@ export function smartestTableVisionAllowed(
 }
 
 /**
- * The table pages (isTablePage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
+ * DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: whether Smartest also reads, whole, the pages whose extracted text holds a table
+ * (TEXT_LAYER_TABLE_SIGNAL) that routing did not mark as table pages (`on`, the default; `off` reads only isTablePage
+ * pages). Routing can miss a born-digital table on a prose-led page or a form, and the text layer's table is then served
+ * as extracted; a model read of the page restores split columns and multi-level headers. Unknown values read as on.
+ */
+export const SMARTEST_TEXT_TABLE_PAGES_ENV = "DOCSLURP_SMARTEST_TEXT_TABLE_PAGES";
+
+export function readSmartestTextTablePages(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[SMARTEST_TEXT_TABLE_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return true;
+  if (value === "off" || value === "0" || value === "false") return false;
+  if (value !== "on" && value !== "1" && value !== "true" && !warned.has(`text-table:${value}`)) {
+    warned.add(`text-table:${value}`);
+    console.warn(`[table-page-reader] unknown ${SMARTEST_TEXT_TABLE_PAGES_ENV}=${value.slice(0, 32)}; using on`);
+  }
+  return true;
+}
+
+/** A page Smartest reads whole as a table page: isTablePage, or (DOCSLURP_SMARTEST_TEXT_TABLE_PAGES) a table in its text. */
+export function isSmartestTablePage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTablePage(page, env) || (readSmartestTextTablePages(env) && (page.signals ?? []).includes(TEXT_LAYER_TABLE_SIGNAL));
+}
+
+/**
+ * The table pages (isSmartestTablePage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
  * `exclude` (already selected), within the document's page count, in page order, at most the per-document cap. Pure.
  */
 export function smartestTablePageReads(
@@ -160,7 +219,7 @@ export function smartestTablePageReads(
     if (selected.size >= cap) break;
     if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
     if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
-    if (isTablePage(page, options.env)) selected.add(page.pageNumber);
+    if (isSmartestTablePage(page, options.env)) selected.add(page.pageNumber);
   }
   return [...selected];
 }

@@ -48,7 +48,7 @@ export const estimateProfileSchema = z.strictObject({
     knowledgeGraph: z.boolean(),
     propositions: z.boolean(),
   }),
-  /** Whether video frames are read (`mediaVideo.enabled`), which triples a video minute's price. */
+  /** Whether video frames are read (`mediaVideo.enabled`), which raises a video minute's price above an audio minute's. */
   videoFrames: z.boolean(),
   /** Org concurrent worker ceiling; omitted uses the provider's funded worker slots. */
   workerSlots: z.number().int().positive().optional(),
