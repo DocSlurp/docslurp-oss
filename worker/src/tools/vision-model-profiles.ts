@@ -64,13 +64,17 @@ export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
  * data is asked for as a series-by-category table: appended verbatim, the long block took back GLM's gain in a scratch
  * harness (page-OCR dev composite 0.876 against 0.893), and without the table rule a bar chart came back as bullets.
  * Measured results are on the profiles that use it.
+ * Page furniture (2026-12-06): an earlier wording kept page headers and footers, so running titles, author lines and page
+ * numbers landed in every page's Markdown and every chunk built from it. The prompt now leaves running headers, footers
+ * and page numbers out, and keeps letterheads, address blocks and footnotes, which carry page content.
  */
 export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
   "",
   "Text",
   "- Headings as # headings, list items as Markdown lists, each paragraph on one line with a blank line between paragraphs.",
-  "- Form fields as \"Label: value\" lines. Page headers, footers, captions and footnotes stay where they are printed.",
+  "- Form fields as \"Label: value\" lines. Captions and footnotes stay where they are printed.",
+  "- Leave out page furniture: page numbers and the running headers and footers in the top and bottom margins (a publication, journal or chapter title, a running author or date line, a document code). Keep a letterhead, address block or footnote that belongs to the page's content.",
   "- Math in LaTeX: inline as $...$, each displayed equation in its own $$...$$ block.",
   "- Transcribe text printed inside figures and charts; do not describe pictures.",
   "",

@@ -115,6 +115,14 @@ describe("visual evidence prompt construction contract", () => {
     }
   });
 
+  // Running headers, footers and page numbers repeat on every page and add noise to chunks; content blocks in the margins stay.
+  it("leaves running page furniture out of page-table-grid but keeps footnotes and letterheads", () => {
+    const prompt = resolveVisionPromptTemplate("page-table-grid");
+    expect(prompt).toContain("Leave out page furniture: page numbers and the running headers and footers");
+    expect(prompt).toContain("Keep a letterhead, address block or footnote that belongs to the page's content.");
+    expect(prompt).not.toContain("Page headers, footers");
+  });
+
   it("applies the contract to every model default and the unknown-key fallback", () => {
     for (const model of [undefined, ...Object.keys(VISION_MODEL_PROFILES)]) {
       const prompt = resolveVisionPromptTemplate(visionPromptKeyForModel(undefined, model));
