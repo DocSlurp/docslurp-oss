@@ -413,13 +413,17 @@ def _join(left, right):
     return left + ' ' + right
 
 
-# Text lines tilted less than this are read as level (the boxes group as they are); more than SKEW_MAX_DEGREES is not a
-# tilt but rotated text (a vertical label), which never sets the page's angle.
-SKEW_MIN_DEGREES = 0.5
+# Text lines tilted less than this are read as level (the boxes group as they are: under a degree, a line drifts less
+# than the grouping tolerance); more than SKEW_MAX_DEGREES is not a tilt but rotated text (a vertical label), which never
+# sets the page's angle.
+SKEW_MIN_DEGREES = 1.0
 SKEW_MAX_DEGREES = 20.0
 # The page's tilt is read from boxes at least this many times wider than tall (a word's top edge is a short baseline).
 SKEW_MIN_ASPECT = 2.0
-SKEW_MIN_BOXES = 3
+# A tilt needs this many such boxes, agreeing to within SKEW_MAX_SPREAD degrees between their quartiles: a photo taken at
+# an angle tilts every line alike, while math, italics and figure labels on a level page give scattered angles.
+SKEW_MIN_BOXES = 8
+SKEW_MAX_SPREAD = 1.5
 
 
 def _quad_angle(quad):
@@ -449,7 +453,10 @@ def page_skew(items):
     if len(angles) < SKEW_MIN_BOXES:
         return 0.0
     angles.sort()
-    median = angles[len(angles) // 2]
+    count = len(angles)
+    if angles[(3 * count) // 4] - angles[count // 4] > SKEW_MAX_SPREAD:
+        return 0.0
+    median = angles[count // 2]
     return median if abs(median) >= SKEW_MIN_DEGREES else 0.0
 
 

@@ -844,3 +844,13 @@ class AssembleSkewTest(unittest.TestCase):
         # Vertical text (90 degrees) never sets the page's angle.
         self.assertEqual(module.page_skew([_word(f'w{i}', 100, 200, 100 + 30 * i, 15, 90.0) for i in range(5)]), 0.0)
         self.assertAlmostEqual(module.page_skew(self.receipt(-4.0)), -4.0, places=3)
+        # Too few boxes, however well they agree.
+        self.assertEqual(module.page_skew(self.receipt(-4.0)[:6]), 0.0)
+
+    def test_scattered_or_slight_angles_read_level(self):
+        module = _load_module()
+        # A level page of math and italics: box angles scatter, so no tilt is read even when their median is not zero.
+        scattered = [_word(f'w{i}', 100, 220, 100 + 30 * i, 15, angle) for i, angle in enumerate((0.0, 0.2, 5.0, 2.4, 4.8, 0.1, 3.9, 2.6, 0.4, 5.3))]
+        self.assertEqual(module.page_skew(scattered), 0.0)
+        # Under a degree a line drifts less than the grouping tolerance: the page reads as level.
+        self.assertEqual(module.page_skew(self.receipt(-0.7)), 0.0)
