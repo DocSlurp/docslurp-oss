@@ -89,6 +89,11 @@ export const TABLE_LEAK_CAPPED_SIGNAL = "table:leak-capped";
  * (lib/table-page-reader.ts isTablePage). Without it, unknown grids alone say nothing about a table being there.
  */
 export const UNKNOWN_GRID_TABLE_SIGNAL = "grids-unknown:tables";
+/**
+ * Page facts know a ruled grid on the page (lib/page-evidence.ts `ruledGrids`): a drawn table with connected vertical and
+ * horizontal rules. The table page reader takes such table pages (lib/table-page-reader.ts isTableReaderPage).
+ */
+export const RULED_GRID_SIGNAL = "grid:ruled";
 
 export class ClassifyRouteStage implements Stage {
   readonly name = "classify-route";
@@ -1450,6 +1455,7 @@ export function classifyAdaptivePage(
   }
   // Whatever the route (a form, a formula page): unknown grids beside the page's own table evidence.
   if (table.reason === "grids-unknown" && table.tablesBesideGrids === true) signals.push(UNKNOWN_GRID_TABLE_SIGNAL);
+  if ((table.ruledGrids ?? 0) > 0) signals.push(RULED_GRID_SIGNAL);
   if (encodings) {
     // Signals only: the route stays what the page's text and grids made it (an encoding never relabels a page, so it never
     // reaches the complexity or playbook summaries).

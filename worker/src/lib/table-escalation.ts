@@ -21,15 +21,21 @@ import type { VisionTableShape } from "../pipeline/vision-tables-guest.js";
 
 /**
  * DOCSLURP_TABLE_ESCALATION:
- * - `on` (the default): candidates whose read holds a complex table are read again by the table page reader;
- * - `shadow`: the check runs and its decision is logged; no second read is sent;
+ * - `on`: candidates whose read holds a complex table are read again by the table page reader;
+ * - `shadow` (the default): the check runs and its decision is logged; no second read is sent;
  * - `off`: no check.
  * Unknown values read as the default, logged once. DOCSLURP_TABLE_PAGE_READER=off also turns escalation off (there is no
  * table page reader to escalate to).
  */
 export type TableEscalationSetting = "off" | "shadow" | "on";
 export const TABLE_ESCALATION_ENV = "DOCSLURP_TABLE_ESCALATION";
-export const DEFAULT_TABLE_ESCALATION: TableEscalationSetting = "on";
+/**
+ * `shadow` by default (2026-12-06): on scanned pages the trigger cannot tell a ruled grid from a whitespace table, and
+ * measured against the run's own read on a private table corpus, escalating every triggered page gained on ruled forms
+ * and statements and lost more on whitespace financial, scientific and multilingual tables. Until a scan carries a
+ * ruling signal, the check only logs.
+ */
+export const DEFAULT_TABLE_ESCALATION: TableEscalationSetting = "shadow";
 
 const warned = new Set<string>();
 

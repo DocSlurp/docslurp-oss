@@ -375,6 +375,11 @@ export interface VisionPageTask {
    */
   tablePage?: boolean;
   /**
+   * With `tablePage`: whether the table page reader reads it (lib/table-page-reader.ts isTableReaderPage); false keeps the
+   * run's own read. Absent (older payloads): the reader reads every table page.
+   */
+  tableReader?: boolean;
+  /**
    * The page may escalate to the table page reader when its read holds a complex table (lib/table-escalation.ts): `scan`
    * (no text layer to route on) or `neighbour` (next to a table page, with rows of figures). Only which model may read the
    * page again; it never adds a read the page bills. Absent (older payloads): no escalation.
