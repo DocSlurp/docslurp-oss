@@ -241,6 +241,27 @@ export class ArtifactStore {
       assertObjectWithinReadLimit(key, response.ContentLength, options?.maxBytes);
     }
 
+    // No stated length under a read limit: count the body as it arrives and stop past the limit, never buffering more.
+    const streamed = typeof options?.maxBytes === "number" && typeof response.ContentLength !== "number" ? boundedBodyChunks(response.Body) : null;
+    if (streamed && typeof options?.maxBytes === "number") {
+      assertObjectWithinReadLimit(key, 0, options.maxBytes);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        for await (const chunk of streamed.chunks) {
+          total += chunk.byteLength;
+          if (total > options.maxBytes) break;
+          chunks.push(Buffer.from(chunk));
+        }
+      } catch (error) {
+        throw new StorageReadError(error);
+      } finally {
+        if (total > options.maxBytes) streamed.cancel();
+      }
+      if (total > options.maxBytes) throw new StorageObjectTooLargeError(key, total, options.maxBytes);
+      return Buffer.concat(chunks);
+    }
+
     let bytes: Uint8Array | undefined;
     try {
       bytes = await response.Body?.transformToByteArray();
@@ -604,6 +625,29 @@ function safeStoragePathSegment(segment: string): string {
   }
 
   return encodeURIComponent(segment);
+}
+
+/** A response body as chunks that can stop early (a Node stream or a web stream), or null when it offers neither. */
+function boundedBodyChunks(body: unknown): { chunks: AsyncIterable<Uint8Array>; cancel: () => void } | null {
+  if (!body || typeof body !== "object") return null;
+  const candidate = body as { [Symbol.asyncIterator]?: unknown; destroy?: () => void; transformToWebStream?: () => ReadableStream<Uint8Array> };
+  if (typeof candidate[Symbol.asyncIterator] === "function") {
+    return { chunks: body as AsyncIterable<Uint8Array>, cancel: () => candidate.destroy?.() };
+  }
+  if (typeof candidate.transformToWebStream === "function") {
+    const reader = candidate.transformToWebStream().getReader();
+    return {
+      chunks: { async *[Symbol.asyncIterator]() {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          if (value) yield value;
+        }
+      } },
+      cancel: () => { void reader.cancel().catch(() => undefined); candidate.destroy?.(); },
+    };
+  }
+  return null;
 }
 
 function assertObjectWithinReadLimit(key: string, sizeBytes: number, maxBytes?: number): void {
