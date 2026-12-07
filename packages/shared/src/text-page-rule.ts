@@ -152,23 +152,27 @@ export function measuredTextPages(text: string, options: { markup?: boolean } = 
   return Math.max(1, Math.ceil(lines / TEXT_PAGE_LINES), Math.ceil(chars / TEXT_PAGE_CHARS));
 }
 
+/** Characters of white space one counted character stands for, at most, on an extracted page (pagedTextChars). */
+export const PAGED_WHITESPACE_RUN_CHARS = 64;
+
 /**
- * Characters of one extracted page (a PDF page or an image frame) for billing: the trimmed text with every run of white
- * space (spaces, tabs, line breaks, blank lines) counted as one character, East Asian code points weighted
- * TEXT_PAGE_CJK_WEIGHT. Line breaks and spacing on an extracted page are ours, not the customer's: blank lines between
- * Markdown paragraphs, one line per OCR box, table padding. Collapsing them makes the same page count the same whichever
- * extractor or reader wrote it. One scan, constant extra memory.
+ * Characters of one extracted page (a PDF page or an image frame) for billing: the trimmed text with each run of white
+ * space (spaces, tabs, line breaks, blank lines) counted as one character per PAGED_WHITESPACE_RUN_CHARS (so one for any
+ * ordinary gap), East Asian code points weighted TEXT_PAGE_CJK_WEIGHT. Line breaks and spacing on an extracted page are
+ * ours, not the customer's: blank lines between Markdown paragraphs, one line per OCR box, table padding. Collapsing them
+ * makes the same page count the same whichever extractor or reader wrote it, while a page bloated with megabytes of white
+ * space still counts (and meets the page-equivalent limit). One scan, constant extra memory.
  */
 export function pagedTextChars(text: string): number {
-  let chars = 0, pendingSpace = false, seen = false;
+  let chars = 0, run = 0, seen = false;
   for (let at = 0; at < text.length; at++) {
     let code = text.charCodeAt(at);
     if (isTrimSpace(code)) {
-      if (seen) pendingSpace = true;
+      if (seen) run++;
       continue;
     }
-    if (pendingSpace) chars++;
-    pendingSpace = false;
+    if (run > 0) chars += Math.ceil(run / PAGED_WHITESPACE_RUN_CHARS);
+    run = 0;
     seen = true;
     chars++;
     if (code >= 0xd800 && code <= 0xdbff && at + 1 < text.length) {

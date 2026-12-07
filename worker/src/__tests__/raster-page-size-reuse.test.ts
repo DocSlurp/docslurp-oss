@@ -180,8 +180,9 @@ describe("raster page size reuse (render-images then vision-extract)", () => {
     // Giant full-size pages render one per command (the batching size limit); the capped 1,288 px renders batch.
     expect(first.renders).toEqual([[1, 1], [2, 2]]);
     expect(second.renders).toEqual([[17, 18]]);
-    // A 1,288 px vision render reads under one standard page: no area is billed.
-    expect(rows).toEqual([]);
+    // Area is the read measure of the page (300 dpi under the read cap), whatever size this render was: the same as any
+    // other option's render of the page.
+    expect(rows.map((row) => row.area)).toEqual([2, 2]);
     await first.sources.clear();
     await second.sources.clear();
   });

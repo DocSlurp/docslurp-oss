@@ -151,10 +151,12 @@ Page equivalents follow the provider's dense-page allowance (`pageEquivalentAllo
 `DEFAULT_PAGE_EQUIVALENT_ALLOWANCE` is 3). It covers text only, and only PDF pages and image frames: each such page bills
 max(its text equivalents when above the allowance else 1, its area equivalents) (`billedPagePageEquivalents`). On these
 pages text equivalents count characters only (`pagedTextEquivalents`: 3,500 a page, each run of white space one
-character, East Asian characters weighted 3), because their line breaks are the extractor's formatting, not the
-customer's; and area equivalents count only the pixels a reader read, measured as an uploaded image's are
-(`renderedAreaEquivalents` at the OCR read cap), so the page box never bills and a page no reader renders bills no area.
-With the default 2,000 px read cap every page's area is 1; a raised cap (up to 4,000 px) lets a giant page count 2. The
+character per 64, East Asian characters weighted 3), because their line breaks are the extractor's formatting, not the
+customer's; and area equivalents count only pages a reader renders, as the pixels it reads: the page at 300 dpi under the
+OCR read cap, measured as an uploaded image's are (`readAreaEquivalentsPt`), whatever DPI the render used. The page box
+alone never bills, and a page no reader renders bills no area. With the default 2,000 px read cap every page's area is 1;
+a raised cap (`DOCSLURP_OCR_MAX_LONG_EDGE`, up to 4,000 px) lets a giant page count 2, which the offline estimator, fixed
+at the default cap, does not quote. The profiler weights glyphs in East Asian composite fonts 3 as well. The
 same page therefore counts the same on every option. Office, EPUB, HTML and text files keep the whole-document text rule
 (60 lines or 3,500 characters a page) with no allowance. Billing (`recordPageEquivalents`' `allowance`, over the stored whole measurements) and quotes (the profile's
 `pageEquivalentsByAllowance`, exact for an allowance of 1 to 3) apply the same rule. Pages the profiler had to estimate (`textEstimatedPages`), and unsampled pages

@@ -16,7 +16,7 @@ import { logNativePdfFallback, NativePdfError } from "../native-pdf/types.js";
 import { renderClipNative, renderPagesNative } from "../native-pdf/render.js";
 import type { Bbox, NativePdfEngine } from "../native-pdf/types.js";
 import { longEdgeCappedDpi, longEdgeCappedEdge, plannedPdftoppmDimensions } from "../lib/raster-bounds.js";
-import { renderedAreaEquivalents } from "@docslurp/shared";
+import { readAreaEquivalentsPt, renderedAreaEquivalents } from "@docslurp/shared";
 import { ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
 import type { PageEquivalentRow } from "../db/page-equivalents.js";
 import { recordRenderedPageAreas } from "./page-area-sink.js";
@@ -648,10 +648,11 @@ export class PdfRasterCache {
     }));
     const missing = args.cachedOnly ? [] : pageNumbers.filter((pageNumber) => existing.get(pageNumber) === null);
     const generated = new Map<number, { sizeBytes: number; widthPx: number | null; heightPx: number | null }>();
-    // Each rendered page's area bills from the pixels rendered, measured as an uploaded image frame's (renderedAreaEquivalents
-    // at the read cap), never from the page box: with the default cap that is 1 for every page. It is recorded and authorized
-    // (recordRenderedPageAreas) before the page's bytes are cached, so a cache hit was authorized.
-    const renderedArea = (widthPx: number, heightPx: number) => renderedAreaEquivalents(widthPx, heightPx, ocrMaxLongEdge());
+    // A rendered page's area bills as the pixels a reader reads: the page at 300 dpi under the read cap, measured as an
+    // uploaded image frame's (readAreaEquivalentsPt, the estimator's measure), whatever DPI this render used, so every
+    // option bills the same page alike. Only rendered pages record it; with the default cap it is 1 for every page. It is
+    // recorded and authorized (recordRenderedPageAreas) before the page's bytes are cached, so a cache hit was authorized.
+    const readArea = (widthPt: number, heightPt: number) => readAreaEquivalentsPt(widthPt, heightPt, ocrMaxLongEdge());
 
     if (missing.length > 0) {
       const source = await this.sources.acquire(args.document);
@@ -678,9 +679,9 @@ export class PdfRasterCache {
           if (rendered && missing.every((pageNumber) => rendered.has(pageNumber))) {
             const areas: PageEquivalentRow[] = [];
             for (const [pageNumber, page] of rendered) {
-              // Billed from the pixels rendered, as the pdftoppm path plans them.
-              if (page.widthPx && page.heightPx) areas.push({ pageNumber, area: renderedArea(page.widthPx, page.heightPx) });
-              else if (page.widthPt && page.heightPt && page.dpi) areas.push({ pageNumber, area: renderedArea(page.widthPt * page.dpi / 72, page.heightPt * page.dpi / 72) });
+              // From the page's point size, as the pdftoppm path; the rendered pixels only when no size came back.
+              if (page.widthPt && page.heightPt) areas.push({ pageNumber, area: readArea(page.widthPt, page.heightPt) });
+              else if (page.widthPx && page.heightPx) areas.push({ pageNumber, area: renderedAreaEquivalents(page.widthPx, page.heightPx, ocrMaxLongEdge()) });
             }
             // Measured and authorized before any page is cached, outside the engine fallback: a refusal (an unfunded run is
             // paused) or a failed record stops here and leaves nothing a retry would skip.
@@ -711,12 +712,10 @@ export class PdfRasterCache {
           const lanes = this.options.pdftoppmConcurrency ?? defaultPdftoppmConcurrency();
           const { sizes, store: storePageSizes } = await this.measurePageSizes(args.document, args.runId, source, pdftoppmPages, lanes, args.signal);
           if (pdftoppmPages.some((pageNumber) => !sizes.has(pageNumber))) throw new Error("PDF page dimensions unavailable; refusing unbounded rasterization");
-          // Each page's area from the pixels it will render at (its size at the capped DPI), measured and authorized before
-          // anything renders or is cached.
+          // Each rendered page's read area, measured and authorized before anything renders or is cached.
           await recordRenderedPageAreas(args.runId, args.document, pdftoppmPages.map((pageNumber) => {
             const size = sizes.get(pageNumber)!;
-            const renderDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, dpi, maxLongEdgePx);
-            return { pageNumber, area: renderedArea(size.widthPt * renderDpi / 72, size.heightPt * renderDpi / 72) };
+            return { pageNumber, area: readArea(size.widthPt, size.heightPt) };
           }));
           // Each lossless encode pipes one page straight from Poppler to the guest encoder.
           const batchAdjacent = !webpEffort && process.env.DOCSLURP_PDF_RASTER_BATCHING === "on";

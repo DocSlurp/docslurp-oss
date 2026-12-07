@@ -353,3 +353,59 @@ fn the_allowance_applies_to_text_only_and_area_always_counts() {
     assert_eq!((three.sampled_text_equivalents, three.sampled_area_equivalents), (3, 1));
     assert_eq!(three.page_equivalents_by_allowance, [3, 3, 1]);
 }
+
+/// A one-page PDF whose /F1 is a composite font: `font` is the Type0 dictionary, `descendant` its CIDFont (object 7).
+fn one_page_composite_pdf(content: &str, font: &str, descendant: &str) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        font.to_string(),
+        "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+        descendant.to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    pdf
+}
+
+/// `lines` lines of `per_line` two-byte glyphs at 1 pt (the size keeps every line on the page).
+fn cid_block(lines: usize, per_line: usize) -> String {
+    let line = "4E2D".repeat(per_line);
+    let mut content = String::from("BT /F1 1 Tf 0.8 TL 36 780 Td\n");
+    for _ in 0..lines {
+        content.push_str(&format!("<{line}> Tj T*\n"));
+    }
+    content.push_str("ET");
+    content
+}
+
+#[test]
+fn east_asian_glyphs_weigh_three_as_billing_counts_them() {
+    // The audit's Chinese newspaper: about 16,000 glyphs on 960 lines. Billing weighs each East Asian character 3, so the
+    // page holds 15 pages of text; the quote must not come in under that (council finding, 2026-12-07).
+    let descendant = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ABCDEF+Anything /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>";
+    let gb1 = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Anything /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", descendant));
+    assert_eq!(gb1.sampled_chars, 16_320);
+    assert_eq!(gb1.sampled_text_equivalents, 15); // (16,320 x 3 + 959) / 3,500, as billing counts the same text
+    assert_eq!(gb1.page_equivalents_by_allowance, [15, 15, 15]);
+    // A predefined CJK CMap, or an East Asian family name, marks the font too.
+    let cmap = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [7 0 R] >>", "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    assert_eq!(cmap.sampled_text_equivalents, 15);
+    let named = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+SimSun /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+SimSun /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    assert_eq!(named.sampled_text_equivalents, 15);
+    let latin = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Arial /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    // A Latin composite font (Identity ordering, Latin family) is not weighted; its codes count by the general rule.
+    assert_eq!(latin.sampled_chars, 32_640);
+}

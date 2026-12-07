@@ -665,8 +665,14 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
     expect(bill(prose(20_000))).toBe(6);
     // CJK keeps its weight (unchanged): 6,000 East Asian characters count as 18,000.
     expect(bill("漢".repeat(6_000))).toBe(6);
-    // Stuffing with white space buys nothing: it collapses.
+    // Stuffing with white space buys nothing: a page of only white space is blank.
     expect(bill(" \n\n\t ".repeat(100_000))).toBe(1);
+    // An ordinary gap is one character, but a bloated run still counts one per 64 (council finding, 2026-12-07): 1,000
+    // words 5,000 spaces apart is about 79,000 characters, 23 pages, not 1.
+    expect(pagedTextChars("a b\n\nc     d")).toBe(7);
+    expect(pagedTextChars("a" + " ".repeat(64) + "b")).toBe(3);
+    expect(pagedTextChars("a" + " ".repeat(65) + "b")).toBe(4);
+    expect(bill(Array.from({ length: 1_000 }, () => "w").join(" ".repeat(5_000)))).toBe(23);
     // The allowance is unchanged: 3 pages of text bill 1, a little over bills its full volume.
     expect(bill(prose(3 * 3_500))).toBe(1);
     expect(bill(prose(3 * 3_500 + 10))).toBe(4);

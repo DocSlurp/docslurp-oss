@@ -350,7 +350,7 @@ pub fn is_text_file(rules: &Rules, name: &str, mime_type: Option<&str>) -> bool 
 }
 
 /// East Asian characters carry about three times the content of a Latin one: each counts as this many characters toward a page.
-const TEXT_PAGE_CJK_WEIGHT: usize = 3;
+pub(crate) const TEXT_PAGE_CJK_WEIGHT: usize = 3;
 
 fn is_cjk(c: char) -> bool {
     matches!(u32::from(c),
