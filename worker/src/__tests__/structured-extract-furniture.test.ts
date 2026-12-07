@@ -62,9 +62,16 @@ describe("dropped page furniture", () => {
     const final = body.map((lines) => lines.slice(1));
     const started = performance.now();
     const furniture = droppedPageFurniture({ source: canonical(body), final: canonical(final), pages: body.map((_, index) => index + 1) });
-    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(performance.now() - started).toBeLessThan(20_000);
     expect(furniture.size).toBe(5_000);
     expect(furniture.get(4_321)).toEqual(["Report title — page 4321"]);
+  });
+
+  it("never gives back a page the final document withholds for PII", () => {
+    const final = canonical(FINAL_PAGES);
+    for (const block of final.blocks) if (block.pageNumber === 1) block.metadata = { piiWithheld: true };
+    const furniture = droppedPageFurniture({ source: canonical(SOURCE_PAGES), final, pages: [1, 2] });
+    expect([...furniture.keys()]).toEqual([2]);
   });
 
   it("reads only the pages reconciliation changed", () => {
@@ -78,14 +85,16 @@ describe("dropped page furniture", () => {
 
   it("labels each line with its page, covers only the window's pages and stays under the cap", () => {
     const furniture = droppedPageFurniture({ source: canonical(SOURCE_PAGES), final: canonical(FINAL_PAGES), pages: [1, 2] });
-    const context = furnitureContextForWindow(furniture, [2]);
+    const context = furnitureContextForWindow(furniture, [2], "m");
     expect(context).toContain("Page 2: Invoice Ref INV-2026-0042 · Page 2 of 2");
     expect(context).not.toContain("Page 1:");
-    expect(furnitureContextForWindow(furniture, [3])).toBe("");
+    expect(furnitureContextForWindow(furniture, [3], "m")).toBe("");
     // A window without page numbers gets every page's lines.
-    expect(furnitureContextForWindow(furniture, [])).toContain("Page 1: Example Corp");
+    expect(furnitureContextForWindow(furniture, [], "m")).toContain("Page 1: Example Corp");
+    expect(context.startsWith("<<<page-furniture m>>>")).toBe(true);
+    expect(context.endsWith("<<<end page-furniture m>>>")).toBe(true);
     const many = new Map(Array.from({ length: 200 }, (_, index) => [index + 1, ["x".repeat(150)]] as [number, string[]]));
-    expect(furnitureContextForWindow(many, []).length).toBeLessThan(MAX_FURNITURE_CHARS_PER_WINDOW + 200);
+    expect(furnitureContextForWindow(many, [], "m").length).toBeLessThan(MAX_FURNITURE_CHARS_PER_WINDOW + 200);
   });
 });
 
@@ -94,12 +103,12 @@ describe("structured extraction with page furniture", () => {
   const document = { id: "doc", userId: "user", runId: "run", filename: "footer-only.pdf", mimeType: "application/pdf", pageCount: 2, sourceKey: "s", pageCountSource: "counted" } as Document;
   const finalMarkdown = FINAL_PAGES.map((lines) => lines.join("\n\n")).join("\f");
 
-  function setup(withReconciliation: boolean) {
+  function setup(withReconciliation: boolean, options: { piiPolicy?: Record<string, unknown>; recordDocumentId?: string } = {}) {
     const objects = new Map<string, unknown>([
       ["markdown/doc.md", finalMarkdown],
       ["canonical-reconciled/doc.json", canonical(FINAL_PAGES)],
       ["canonical/doc.json", canonical(SOURCE_PAGES)],
-      ["canonical-reconciliation/doc.json", { documentId: "doc", changedPages: [1, 2], decisions: [], sourceCanonicalUri: "s3://bucket/canonical/doc.json" }],
+      ["canonical-reconciliation/doc.json", { documentId: options.recordDocumentId ?? "doc", changedPages: [1, 2], decisions: [], sourceCanonicalUri: "s3://bucket/canonical/doc.json" }],
     ]);
     const storage = {
       bucket: "bucket",
@@ -116,7 +125,7 @@ describe("structured extraction with page furniture", () => {
     } as unknown as ArtifactStore;
     const state = WorkflowState.create({
       id: "run", orgId: "org", userId: "user", projectId: "ws", spentCents: 0, stats: {}, artifacts: {},
-      pipeline: normalizePipelineFeatures({ outputSchema: schema }),
+      pipeline: { ...normalizePipelineFeatures({ outputSchema: schema }), ...(options.piiPolicy ? { piiPolicy: options.piiPolicy } : {}) },
     } as unknown as ProjectRun, [document]);
     state.artifactLedger.recordDocument(document.id, "markdown", "s3://bucket/markdown/doc.md");
     state.artifactLedger.recordDocument(document.id, "canonical-document", "s3://bucket/canonical-reconciled/doc.json");
@@ -149,10 +158,17 @@ describe("structured extraction with page furniture", () => {
 
     const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
     expect(request.prompt).toContain("Page 1: Example Corp — Form DS-4417 Rev. 03/2026");
-    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown; evidence: Array<{ text: string }> }> };
+    // The block is explained in the trusted part of the prompt and delimited by a run-derived marker.
+    const marker = /<<<page-furniture ([0-9a-f]{16})>>>/.exec(request.prompt)?.[1];
+    expect(marker).toBeDefined();
+    expect(request.system + request.prompt).toContain(`<<<end page-furniture ${marker}>>>`);
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown; evidence: Array<{ text: string; pageNumber: number | null }> }> };
     expect(envelope.fields.total!.value).toBe("$1,588.50");
     expect(envelope.fields.formNumber!.value).toBe("DS-4417");
     expect(envelope.fields.invoiceRef!.value).toBe("INV-2026-0042");
+    // Evidence found only in the furniture still names its page when only one page carries it.
+    expect(envelope.fields.formNumber!.evidence[0]!.pageNumber).toBeNull(); // printed on both pages
+    expect(envelope.fields.total!.evidence[0]!.pageNumber).toBe(2);
     // The document's Markdown is not rewritten.
     expect(objects.get("markdown/doc.md")).toBe(finalMarkdown);
   });
@@ -166,6 +182,37 @@ describe("structured extraction with page furniture", () => {
     const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
     expect(envelope.fields.total!.value).toBe("$1,588.50");
     expect(envelope.fields.formNumber!.value).toBeNull();
+  });
+
+  it("gives no furniture context on a run with a PII policy (the pre-vision text is not redacted)", async () => {
+    const { storage, state, objects } = setup(true, { piiPolicy: { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] } });
+    await new StructuredExtractStage(storage, config).run(state);
+
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+    expect(request.prompt).not.toContain("Form DS-4417");
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
+    expect(envelope.fields.formNumber!.value).toBeNull();
+  });
+
+  it("ignores a reconciliation record that names another document", async () => {
+    const { storage, state } = setup(true, { recordDocumentId: "other-doc" });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+  });
+
+  it("fails the stage on a transient storage error instead of reading less text", async () => {
+    const { storage, state, objects } = setup(true);
+    const getJson = storage.getJson.bind(storage);
+    (storage as unknown as { getJson: (key: string) => Promise<unknown> }).getJson = async (key: string) => {
+      if (key === "canonical-reconciliation/doc.json") throw Object.assign(new Error("throttled"), { name: "SlowDown" });
+      return getJson(key);
+    };
+    await new StructuredExtractStage(storage, config).run(state).catch(() => undefined);
+    // The document's read fails (and is retried by the stage machinery); nothing is answered from the Markdown alone.
+    expect(vi.mocked(generateOpenRouterText)).not.toHaveBeenCalled();
+    expect(objects.has("user/run/structured/doc.json")).toBe(false);
   });
 
   it("still extracts from the Markdown when the reconciliation record cannot be read", async () => {

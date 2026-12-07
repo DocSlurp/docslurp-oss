@@ -83,6 +83,11 @@ export function droppedPageFurniture(args: {
   const result = new Map<number, string[]>();
   const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
   if (!pages.size) return result;
+  // A page the final document withholds for PII is never given back as furniture.
+  for (const block of args.final.blocks) {
+    if (block.pageNumber !== null && (block.metadata as { piiWithheld?: unknown } | null)?.piiWithheld === true) pages.delete(block.pageNumber);
+  }
+  if (!pages.size) return result;
   const sourceLines = linesByPage(args.source, pages);
   const finalLines = linesByPage(args.final, pages);
   let wholeFinal: PageText | null = null;
@@ -118,24 +123,29 @@ export function droppedPageFurniture(args: {
 
 /**
  * The context block appended to one model read: the furniture of the pages the read covers (every page when the read
- * has no page numbers), capped at {@link MAX_FURNITURE_CHARS_PER_WINDOW}. Empty when there is none.
+ * has no page numbers), capped at {@link MAX_FURNITURE_CHARS_PER_WINDOW}, between markers that carry `marker`. The
+ * caller explains the block in the trusted part of the prompt. Empty when there is none.
  */
-export function furnitureContextForWindow(furniture: ReadonlyMap<number, readonly string[]>, windowPages: readonly number[]): string {
+export function furnitureContextForWindow(furniture: ReadonlyMap<number, readonly string[]>, windowPages: readonly number[], marker: string): string {
   if (!furniture.size) return "";
   const pages = windowPages.length ? windowPages : [...furniture.keys()].sort((a, b) => a - b);
   const lines: string[] = [];
   let chars = 0;
-  for (const pageNumber of pages) {
+  outer: for (const pageNumber of pages) {
     for (const line of furniture.get(pageNumber) ?? []) {
       const entry = `Page ${pageNumber}: ${line}`;
-      if (chars + entry.length > MAX_FURNITURE_CHARS_PER_WINDOW) break;
+      if (chars + entry.length > MAX_FURNITURE_CHARS_PER_WINDOW) break outer;
       lines.push(entry);
       chars += entry.length + 1;
     }
   }
   if (!lines.length) return "";
-  return [
-    "[Running headers and footers printed on these pages, left out of the text above. Use them when a field's value appears only here.]",
-    ...lines,
-  ].join("\n");
+  return [`<<<page-furniture ${marker}>>>`, ...lines, `<<<end page-furniture ${marker}>>>`].join("\n");
+}
+
+/** The pages whose furniture lines contain `snippet` (letters and digits compared, as in {@link furnitureKey}). */
+export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[]>, snippet: string): number[] {
+  const key = furnitureKey(snippet);
+  if (key.length < 3) return [];
+  return [...furniture].filter(([, lines]) => lines.some((line) => furnitureKey(line).includes(key))).map(([page]) => page).sort((a, b) => a - b);
 }
