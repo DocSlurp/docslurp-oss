@@ -184,8 +184,7 @@ export function readAutoTextTableReads(env: NodeJS.ProcessEnv = process.env): bo
 export const AUTO_TABLE_READ_LONG_EDGE_ENV = "DOCSLURP_AUTO_TABLE_READ_LONG_EDGE";
 /**
  * Longest edge, in pixels, of the page image an Auto whole-page table read (sources `text` and `scan`) sends. A smaller
- * image costs fewer input tokens; table quality holds within about a point from 1,650 px (the 150 dpi page) down to
- * 1,400 px, so Auto's reads stay inside its page price.
+ * image costs fewer input tokens, at a small cost in table fidelity against the 150 dpi page (1,650 px).
  */
 export const AUTO_TABLE_READ_LONG_EDGE = 1_400;
 
