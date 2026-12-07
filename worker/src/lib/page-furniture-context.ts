@@ -114,10 +114,25 @@ export function droppedPageFurniture(args: {
     const exact = fromFallback && args.fallbackExact === true;
     // Without the page's own final lines an OCR misreading of a body line cannot be told from furniture.
     if (fromFallback && !exact && !ownFinal?.length) continue;
-    // Doppler's removals from a page with no text of its own left: nothing on the page carries them, so they are kept
-    // as they are, without a scan of the whole document's text.
-    const final = exact && !ownFinal?.length ? pageText("")
-      : ownFinal?.length
+    // Doppler's removals are compared line by line with the page's own final lines (none on a page with no text left),
+    // so a value split across two final lines never hides a header that holds it whole, and the whole document is not
+    // scanned.
+    if (exact) {
+      const ownKeys = (ownFinal ?? []).map(furnitureKey);
+      const kept: string[] = [];
+      const seen = new Set<string>();
+      for (const line of lines) {
+        if (kept.length >= MAX_LINES_PER_PAGE) break;
+        if (!isCandidateLine(line)) continue;
+        const key = furnitureKey(line);
+        if (seen.has(key) || ownKeys.some((finalKey) => finalKey.includes(key))) continue;
+        seen.add(key);
+        kept.push(line);
+      }
+      if (kept.length) result.set(pageNumber, kept);
+      continue;
+    }
+    const final = ownFinal?.length
       ? pageText(ownFinal.join("\n"))
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
     const finalKey = final.key;
@@ -135,11 +150,6 @@ export function droppedPageFurniture(args: {
       if (!isCandidateLine(line)) continue;
       const key = furnitureKey(line);
       if (seen.has(key) || finalKey.includes(key)) continue;
-      if (exact) {
-        seen.add(key);
-        kept.push(line);
-        continue;
-      }
       const words = furnitureWords(line);
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
       if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;

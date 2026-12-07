@@ -3,7 +3,7 @@ import { normalizePipelineFeatures, type CanonicalDocument } from "@docslurp/sha
 
 import { fromEnv } from "../config.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
-import { StructuredExtractStage } from "../stages/structured-extract.js";
+import { furniturePagesByWindow, StructuredExtractStage } from "../stages/structured-extract.js";
 import { generateOpenRouterText } from "../lib/ai.js";
 import { droppedPageFurniture, furnitureContextForWindow, furnitureShownInWindow, MAX_FURNITURE_CHARS_PER_WINDOW, nearMatch, pageLinesFromMarkdown, stripMarkdownMarkers } from "../lib/page-furniture-context.js";
 import { StorageObjectTooLargeError, type ArtifactStore } from "../tools/storage.js";
@@ -118,6 +118,13 @@ describe("dropped page furniture", () => {
     expect(furniture.get(2)).toEqual(["Form DS-4417 Rev. 03/2026"]);
   });
 
+  it("keeps a removed line whose text the final page has only split across two lines", () => {
+    const final = canonical([["Reference Form DS", "4417 Rev. 03/2026 applies"]]);
+    const furniture = droppedPageFurniture({ source: null, final, pages: [1], fallbackExact: true, fallbackMarkdown: false,
+      fallbackLines: new Map([[1, ["Form DS-4417 Rev. 03/2026"]]]) });
+    expect(furniture.get(1)).toEqual(["Form DS-4417 Rev. 03/2026"]);
+  });
+
   it("names as shown only the furniture lines that fit a window's cap", () => {
     const line = "R".repeat(900);
     const furniture = new Map([[1, [line]], [2, [line]], [3, [line]], [4, [line]], [5, [line]], [6, [line]]]);
@@ -215,6 +222,20 @@ describe("structured extraction with page furniture", () => {
     expect(envelope.fields.invoiceRef!.value).toBe("INV-2026-0042");
     // The document's Markdown is not rewritten.
     expect(objects.get("markdown/doc.md")).toBe(BORN_DIGITAL_FINAL.map((lines) => lines.join("\n\n")).join("\f"));
+  });
+
+  it("carries the removed header of a page with no text left in the window after it", async () => {
+    const { storage, state } = setup(false, { final: [BORN_DIGITAL_FINAL[0]!, []], removed: removedHeaders() });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).toContain("Page 2: Example Corp - Form DS-4417 Rev. 03/2026");
+  });
+
+  it("assigns blank pages to the next window, and later pages to the last one only when nothing was cut off", () => {
+    const windows = [{ text: "a", pages: [1, 3] }, { text: "b", pages: [6] }];
+    expect(furniturePagesByWindow({ windows, truncated: false, pagesTotal: 8 })).toEqual([[1, 2, 3], [4, 5, 6, 7, 8]]);
+    expect(furniturePagesByWindow({ windows, truncated: true, pagesTotal: 8 })).toEqual([[1, 2, 3], [4, 5, 6]]);
+    expect(furniturePagesByWindow({ windows: [{ text: "a", pages: [] }], truncated: false, pagesTotal: 3 })).toEqual([[]]);
   });
 
   it("adds Doppler's removed lines to what vision reconciliation dropped, once each", async () => {
