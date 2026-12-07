@@ -28,6 +28,8 @@ import { DocumentArtifactLedger } from "../pipeline/artifact-ledger.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import type { Document } from "../models.js";
 import type { CommandRunner } from "../tools/runner.js";
+import { imageScanTableRegion } from "../lib/table-region.js";
+import { imageTableRegionLayout } from "../stages/extract-markdown.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import type { Config } from "../config.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
@@ -938,7 +940,7 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "image", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -952,24 +954,28 @@ describe("facts-routed table regions through final page assembly", () => {
     const download = join(dir, "page.png");
     try {
       await sharpForTest({ create: { width: 612, height: 792, channels: 3, background: "white" } }).png().toFile(download);
+      // An uploaded photo of a table: its whole frame is the region (stages/extract-markdown.ts imageTableRegionLayout).
+      const image = kind === "image";
       const document = {
-        id: "doc", userId: "user", filename: "source.pdf", mimeType: "application/pdf", pageCount: 1,
+        id: "doc", userId: "user", filename: image ? "photo.jpg" : "source.pdf", mimeType: image ? "image/jpeg" : "application/pdf", pageCount: 1,
         sourceKey: "source.pdf", sourceSha256: "a".repeat(64), parseSourceDecision: "original",
       } as Document;
       const pipeline = normalizePipelineFeatures(kind === "fast" ? { quality: "fast", visionFallback: true }
         : { visionFallback: true, ladder: { maxRung: kind === "smartest" ? "intelligent" : "ocr" } });
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
-      const markdown = kind === "scan" ? flattened
+      const markdown = kind === "scan" || image ? flattened
         : kind === "existing" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
       const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
-      const region = kind === "scan"
+      const region = image ? imageScanTableRegion(flattened)!
+        : kind === "scan"
         ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "scan" as const }
         : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
       const classification = buildAdaptiveRoutingDecisionSurface({
         documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
         tableRegions: true, evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
-        pageLayout: new Map([[1, { images: [], tables: [], grids: [], words: 15, tableCoverage: 0, mixedRasterRegion: region }]]),
+        pageLayout: image ? imageTableRegionLayout(state, document, flattened)!
+          : new Map([[1, { images: [], tables: [], grids: [], words: 15, tableCoverage: 0, mixedRasterRegion: region }]]),
       });
       expect(classification.pages[0]?.mixedRasterRegion).toEqual(region);
       const stored = new Map<string, unknown>([
@@ -992,7 +998,8 @@ describe("facts-routed table regions through final page assembly", () => {
         await writeFile(plan.args.at(strict ? -2 : -1)!, JSON.stringify(readVisionTablesBatch(pages, strict)));
         return { stdout: "", stderr: "" };
       }) };
-      const renderSelectedPages = vi.fn(async () => [{ artifactKey: "p1", mimeType: "image/png" }]);
+      const renderSelectedPages = vi.fn(async () => [image ? { artifactKey: "p1", mimeType: "image/jpeg", customerOriginal: true } : { artifactKey: "p1", mimeType: "image/png" }]);
+      const images: Array<{ imagePath: string; mimeType: string }> = [];
       const stage = new VisionExtractStage(runner as unknown as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {
         pageSizeForCrop: async () => ({ widthPt: 612, heightPt: 792, rotate: 0 }), renderSelectedPages,
       } as never);
@@ -1001,7 +1008,8 @@ describe("facts-routed table regions through final page assembly", () => {
       const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
         _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>) => {
         prompts.push(String(vision.prompt));
-        const read = output(1, kind === "figure" ? "Empty response." : kind === "scan" ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        images.push(_image as { imagePath: string; mimeType: string });
+        const read = output(1, kind === "figure" ? "Empty response." : kind === "scan" || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
         const kept = accept ? await accept(read.text) : read.text;
         if (kept === null) discarded += 1;
@@ -1023,7 +1031,9 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page.indexOf(native)).toBeLessThan(page.indexOf("<table"));
-      } else if (kind === "scan") {
+      } else if (kind === "scan" || image) {
+        // An image's frame is read as uploaded: never decoded or cropped on the host.
+        if (image) expect(images).toEqual([{ imagePath: download, mimeType: "image/jpeg", pageNumber: 1 }]);
         expect(page).toContain("Station readings");
         expect(page).toContain("All stations reported.");
         expect(page).toContain("<td>West</td>");

@@ -192,6 +192,38 @@ export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: str
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "scan" };
 }
 
+/**
+ * The nominal frame of an uploaded image's whole-frame region (points carry no meaning for an image: its region is never
+ * cropped, the read takes the uploaded frame as it is).
+ */
+const IMAGE_FRAME = { widthPt: 612, heightPt: 792 } as const;
+
+/**
+ * The whole frame of an uploaded single-frame image as a table region, when its OCR text reads like a flattened table and
+ * holds no table already: the image counterpart of scanTableRegion (an image has no page facts to measure).
+ */
+export function imageScanTableRegion(ocrText: string): TableRegion | null {
+  if (pageHoldsAnyTable(ocrText) || !ocrTextHasTableRun(ocrText)) return null;
+  return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
+}
+
+/** Uploaded image types a whole-frame table region reads as they are (the types every vision route accepts). */
+export const WHOLE_FRAME_IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+/**
+ * Whether a document's pages may carry table regions: a PDF (regions from its page facts), or an uploaded single-frame image
+ * of a type the read takes as it is (its whole frame, from its OCR text).
+ */
+export function tableRegionDocument(mimeType: string | null | undefined): boolean {
+  return mimeType === "application/pdf" || (mimeType != null && WHOLE_FRAME_IMAGE_TYPES.has(mimeType));
+}
+
+/** Whether a region covers its whole frame (a scan's region): its read takes the page image uncropped. */
+export function isWholeFrameRegion(region: TableRegion): boolean {
+  const { bbox } = region;
+  return bbox.x <= 0 && bbox.y <= 0 && bbox.width >= region.widthPt && bbox.height >= region.heightPt;
+}
+
 // ── Placing a read table in the page ──
 
 const TOKEN = /[\p{L}\p{N}][\p{L}\p{N}.,%+\-]*/gu;

@@ -2,7 +2,7 @@ import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { isTablePage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
+import { htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionDocument, tableRegionReadsAllowed, tokenF1, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -1020,6 +1020,20 @@ export class VisionExtractStage implements Stage {
       }
       try {
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal });
+        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is, never decoded or
+        // cropped here (the same image a vision page read of it sends).
+        if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
+          const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
+          try {
+            const output = await this.readTableRegion(state, document, selection, region,
+              { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal);
+            if (output) outputs.push(output);
+            else skip("rejected");
+          } finally {
+            await cleanupTempFile(image);
+          }
+          continue;
+        }
         if (!raster || raster.customerOriginal || raster.mimeType !== "image/png") {
           skip("unverified-render");
           continue;
@@ -1041,31 +1055,11 @@ export class VisionExtractStage implements Stage {
           await chartSharp(image).extract(pixels).png().toFile(crop);
           const cropImage = { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
-            pageTexts ??= this.canonicalPageTexts(state, document);
-            // Decided before the read is recorded, so a read the page does not keep charges nothing (callVisionOnImage).
-            const accept = async (text: string): Promise<string | null> => {
-              // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
-              const texts = await pageTexts;
-              // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
-              if (!texts) return null;
-              const existing = texts.get(pageNumber) ?? "";
-              const kept: string[] = [];
-              for (const table of regionReadTables(text)) {
-                // The page already holds this table (its own read found it).
-                if (pageHoldsTable(existing, table)) {
-                  console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
-                  continue;
-                }
-                // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup.
-                const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
-                if (markup) kept.push(markup);
-              }
-              return kept.length ? kept.join("\n\n") : null;
-            };
-            const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, cropImage, signal, undefined, "region", {}, accept);
+            const output = await this.readTableRegion(state, document, selection, region, cropImage,
+              () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal);
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
             // read that keeps no table has no mixed read to fall back to.
-            if (output.text.trim()) outputs.push({ ...output, mixedRasterRegion: region, regionTableRebuilt: true });
+            if (output) outputs.push(output);
             else skip("rejected");
             continue;
           }
@@ -1084,6 +1078,43 @@ export class VisionExtractStage implements Stage {
       }
     }
     return outputs;
+  }
+
+  /**
+   * One table region read (the `table-region` prompt): the output with the tables the page keeps, or null when it keeps none.
+   * What the page keeps is decided before the read is recorded, so a read it does not keep charges nothing (callVisionOnImage).
+   */
+  private async readTableRegion(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    selection: VisionConfig,
+    region: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>,
+    image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
+    pageTexts: () => Promise<Map<number, string> | null>,
+    signal?: AbortSignal,
+  ): Promise<VisionPageOutput | null> {
+    const pageNumber = image.pageNumber;
+    const accept = async (text: string): Promise<string | null> => {
+      // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
+      const texts = await pageTexts();
+      // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
+      if (!texts) return null;
+      const existing = texts.get(pageNumber) ?? "";
+      const kept: string[] = [];
+      for (const table of regionReadTables(text)) {
+        // The page already holds this table (its own read found it).
+        if (pageHoldsTable(existing, table)) {
+          console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
+          continue;
+        }
+        // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup.
+        const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
+        if (markup) kept.push(markup);
+      }
+      return kept.length ? kept.join("\n\n") : null;
+    };
+    const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", {}, accept);
+    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true } : null;
   }
 
   /** Each page's text in the document's canonical document, or null when it is unavailable (placement then decides alone). */
@@ -1250,7 +1281,7 @@ export class VisionExtractStage implements Stage {
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
     // Fastest, where they are the one model read the ladder allows besides OCR escalation: never planned as page reads.
-    const tableRegions = routingV2 && routing !== null && pdf && transcription && tableRegionReadsAllowed(state.run.pipeline);
+    const tableRegions = routingV2 && routing !== null && tableRegionDocument(document.mimeType) && transcription && tableRegionReadsAllowed(state.run.pipeline);
     if (mixedRegions || tableRegions) {
       const wholePages = new Set(selectedPages);
       let mixed = 0;
