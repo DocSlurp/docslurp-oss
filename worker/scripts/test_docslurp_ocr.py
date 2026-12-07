@@ -521,10 +521,45 @@ class MaliciousInputTest(OcrCliCase):
         self.assertLess(elapsed, 15)
 
     def test_png_decompression_bomb_over_pixel_limit(self):
-        for size in ((20000, 20000), (8000, 7000)):  # past 2x MAX_IMAGE_PIXELS, then just past it
+        # Past 2x Pillow's MAX_IMAGE_PIXELS (the JPEG cap), then past the full-size decode cap (64 MP) though under it.
+        for size in ((21000, 20000), (9000, 8000)):
             path = self.write('bomb.png', png_bomb(*size))
             proc, _, _ = self.run_cli(path)
             self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+
+    def test_large_jpeg_page_photo_is_read_at_reduced_scale(self):
+        # Page photos of 88-145 MP are common: JPEG decodes at 1/2..1/8 size, so such a photo is read, not refused.
+        image = Image.new('RGB', (11000, 8000), 'white')
+        ImageDraw.Draw(image).text((400, 400), 'Large page photo 2026', fill='black')
+        buffer = io.BytesIO()
+        image.save(buffer, format='JPEG', quality=70)
+        proc, payload, _ = self.run_cli(self.write('large.jpg', buffer.getvalue()))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(payload['frames']), 1)
+        # Past the JPEG cap it is still refused.
+        proc, _, _ = self.run_cli(self.write('larger.jpg', jpeg_with_dimensions(15000, 15000)))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+
+    def test_jpeg_marker_scan_is_fast_on_crafted_fill(self):
+        # A scan padded with megabytes of 0xFF bytes and stuffed FF 00 pairs must not cost a Python step per byte.
+        spec = importlib.util.spec_from_file_location('docslurp_ocr_under_test', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        data = bytearray(jpeg_with_dimensions(64, 64))
+        del data[-2:]
+        data += b'\xff' * (10 << 20) + b'\xff\x00' * (5 << 20) + b'\xff\xd9'
+        started = time.monotonic()
+        module.jpeg_is_single_scan_sequential(io.BytesIO(bytes(data)))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_progressive_jpeg_keeps_the_full_size_cap(self):
+        # A progressive (or multi-scan) JPEG buffers every full-resolution coefficient whatever the draft scale: a 3 MB
+        # progressive CMYK file declaring 200 MP peaked at 1.6 GB before the models loaded. Over 64 MP it is refused.
+        buffer = io.BytesIO()
+        Image.new('CMYK', (9000, 8000), (0, 0, 0, 0)).save(buffer, format='JPEG', progressive=True, subsampling=0, quality=50)
+        proc, _, elapsed = self.run_cli(self.write('progressive.jpg', buffer.getvalue()))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+        self.assertLess(elapsed, 15)
 
     def test_jpeg_huge_declared_dimensions(self):
         path = self.write('huge.jpg', jpeg_with_dimensions(29000, 29000))

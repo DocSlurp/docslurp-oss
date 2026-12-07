@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, ModelCallRefusedError, normalizePipelineFeatures } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, extractionContractSchema, ModelCallRefusedError, normalizePipelineFeatures } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -891,6 +891,12 @@ describe("mixed raster tables through final page assembly", () => {
       await stage.run(state);
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const [mixed, ordinary] = (stored.get(uri!.replace("s3://b/", "")) as string).split("\f");
+      // The reconciled contract survives a storage round trip (undefined fields dropped): a retried attempt, render-images
+      // and chart export parse it next, so it must stay valid (2026-12-06: every retry after a reconciliation failed).
+      const contractUri = state.artifactLedger.readDocument(document.id, "extraction-contract")!;
+      expect(contractUri).not.toBe(storage.uri("contract"));
+      const reconciledContract = JSON.parse(JSON.stringify(stored.get(contractUri.replace("s3://b/", ""))));
+      expect(extractionContractSchema.parse(reconciledContract).metadata.ocrStats).toMatchObject({ method: "vision" });
       expect(mixed?.match(new RegExp(native, "g"))).toHaveLength(1);
       expect(ordinary).toContain("<table>");
       expect(ordinary).toContain('<td rowspan="2">Station</td></tr>\n<tr></tr>');

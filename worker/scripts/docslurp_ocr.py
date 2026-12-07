@@ -535,7 +535,80 @@ def _exif_method(image):
     return EXIF_TRANSPOSE.get(orientation) if isinstance(orientation, int) else None
 
 
-def open_image(rt, fileobj, max_pixels):
+JPEG_SEQUENTIAL_SOF = (0xC0, 0xC1)
+JPEG_SCAN_CHUNK = 1 << 20
+# The end of entropy-coded data: 0xFF followed by a byte other than a stuffed 0x00, a restart marker or another 0xFF.
+JPEG_SCAN_END = re.compile(rb'\xff[^\x00\xd0-\xd7\xff]')
+
+
+def jpeg_is_single_scan_sequential(fileobj):
+    """True only for a sequential (SOF0/SOF1) JPEG whose one scan interleaves every component. Only such a file decodes
+    at reduced scale in bounded memory: a progressive or multi-scan JPEG keeps every full-resolution DCT coefficient
+    until its last scan (~2 bytes per pixel per component), whatever the draft scale. Reads markers only, in chunks;
+    anything unexpected is False (the full-size cap applies). The file position is restored."""
+    start = fileobj.tell()
+    try:
+        fileobj.seek(0)
+        if fileobj.read(2) != b'\xff\xd8':
+            return False
+        frame_components = None
+        scans = 0
+        while True:
+            marker = fileobj.read(2)
+            if len(marker) != 2 or marker[0] != 0xFF:
+                return False
+            code = marker[1]
+            if code == 0xFF:  # fill byte
+                fileobj.seek(-1, os.SEEK_CUR)
+                continue
+            if code == 0xD9:  # EOI
+                return frame_components is not None and scans == 1
+            if 0xD0 <= code <= 0xD7 or code == 0x01:
+                continue
+            length_bytes = fileobj.read(2)
+            if len(length_bytes) != 2:
+                return False
+            length = struct.unpack('>H', length_bytes)[0]
+            if length < 2:
+                return False
+            body = fileobj.read(length - 2)
+            if len(body) != length - 2:
+                return False
+            if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+                if code not in JPEG_SEQUENTIAL_SOF or frame_components is not None or len(body) < 6:
+                    return False
+                frame_components = body[5]
+            elif code == 0xDA:
+                scans += 1
+                if frame_components is None or scans > 1 or not body or body[0] != frame_components:
+                    return False
+                # Skip the entropy-coded data up to the next marker (0xFF not followed by 0x00 or a restart marker).
+                while True:
+                    chunk_start = fileobj.tell()
+                    chunk = fileobj.read(JPEG_SCAN_CHUNK)
+                    if len(chunk) < 2:
+                        return False
+                    # One C-level search per chunk: crafted 0xFF fill never costs a Python step per byte.
+                    found = JPEG_SCAN_END.search(chunk)
+                    if found is not None:
+                        fileobj.seek(chunk_start + found.start())
+                        break
+                    # Keep a trailing 0xFF for the next chunk.
+                    fileobj.seek(chunk_start + len(chunk) - 1)
+    except (OSError, ValueError):
+        return False
+    finally:
+        fileobj.seek(start)
+
+
+def pixel_limit(image_format, max_pixels, max_jpeg_pixels, single_scan=False):
+    """A single-scan sequential JPEG decodes in the DCT domain at 1/2, 1/4 or 1/8 size (_decode_frame's draft), so its
+    decoded frame stays small whatever its declared size: it may declare more pixels than formats decoded at full size.
+    A progressive or multi-scan JPEG buffers full-resolution coefficients and keeps the full-size cap."""
+    return max(max_pixels, max_jpeg_pixels) if image_format == 'JPEG' and single_scan else max_pixels
+
+
+def open_image(rt, fileobj, max_pixels, max_jpeg_pixels=0):
     Image = rt.Image
     try:
         image = Image.open(fileobj, formats=ALLOWED_IMAGE_FORMATS)
@@ -549,7 +622,11 @@ def open_image(rt, fileobj, max_pixels):
         raise InputRefused('decode-failed') from None
     if image.format not in ALLOWED_IMAGE_FORMATS:
         raise InputRefused('unsupported-format')
-    _check_size(image.size, max_pixels)
+    # Parsed only when the larger JPEG cap could matter: a JPEG within the full-size cap never pays for the scan.
+    width, height = image.size
+    single_scan = image.format == 'JPEG' and width * height > max_pixels and jpeg_is_single_scan_sequential(fileobj)
+    _check_size(image.size, pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan))
+    image.docslurp_pixel_limit = pixel_limit(image.format, max_pixels, max_jpeg_pixels, single_scan)
     return image
 
 
@@ -558,7 +635,8 @@ def iter_image_frames(rt, fileobj, args, pages, state):
     sequentially (never n_frames, which walks a whole TIFF IFD chain) and stops
     at --max-frames processed or MAX_FRAME_INDEX walked; state['truncated'] is set
     when more frames remained."""
-    image = open_image(rt, fileobj, args.max_pixels)
+    image = open_image(rt, fileobj, args.max_pixels, args.max_jpeg_pixels)
+    limit = image.docslurp_pixel_limit
     wanted = set(pages) if pages else None
     last_wanted = max(wanted) if wanted else None
     index = processed = 0
@@ -574,7 +652,7 @@ def iter_image_frames(rt, fileobj, args, pages, state):
                 if processed >= args.max_frames:
                     state['truncated'] = True
                     break
-                _check_size(image.size, args.max_pixels)
+                _check_size(image.size, limit)
                 exif_method = _exif_method(image)
                 source = image.size
                 if exif_method in ('TRANSPOSE', 'TRANSVERSE', 'ROTATE_90', 'ROTATE_270'):
@@ -815,7 +893,12 @@ def parse_args(argv):
     parser.add_argument('--pages', type=_pages, default=None)
     parser.add_argument('--max-frames', type=_bounded(int, 1, MAX_FRAME_INDEX), default=64)
     parser.add_argument('--max-long-edge', type=_bounded(int, 32, 8000), default=2000)
-    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=50_000_000)
+    # Decoded at full size (PNG, TIFF, WebP, BMP, GIF). Measured peak RSS with the pinned models (2026-12-06): 64 MP RGBA
+    # PNG 1.32 GB, 61 MP RGB PNG 0.81 GB, 100 MP RGBA PNG 2.0 GB; the OCR VM has 2 GiB.
+    parser.add_argument('--max-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=64_000_000)
+    # A single-scan sequential JPEG, decoded at reduced scale: a 145 MP photo of a page peaked at 0.61 GB, a 200 MP JPEG
+    # at 0.56 GB. A progressive or multi-scan JPEG keeps --max-pixels (it buffers full-resolution coefficients).
+    parser.add_argument('--max-jpeg-pixels', type=_bounded(int, 1, MAX_SIDE * MAX_SIDE), default=200_000_000)
     parser.add_argument('--max-input-bytes', type=_bounded(int, 1, 1 << 34), default=104_857_600)
     parser.add_argument('--threads', type=_bounded(int, 1, 64), default=1)
     parser.add_argument('--pdftoppm')
@@ -929,7 +1012,8 @@ def run(args):
 
     rt = import_ocr_runtime(args.threads)
     check_engine_version(rt, manifest)
-    rt.Image.MAX_IMAGE_PIXELS = args.max_pixels
+    # Pillow's own bomb check at open() knows no format yet: the larger cap, then open_image applies the format's own.
+    rt.Image.MAX_IMAGE_PIXELS = max(args.max_pixels, args.max_jpeg_pixels)
     rt.ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)
