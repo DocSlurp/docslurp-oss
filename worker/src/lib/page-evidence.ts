@@ -492,6 +492,7 @@ export function pageLayoutFactsFromEvidence(evidence: PageEvidence): PageLayoutF
     tableCoverage: evidence.tableCoverage,
     ...size,
     ...(evidence.text.layer !== null ? { invisibleWords: evidence.text.invisibleWords, textLayer: evidence.text.layer } : {}),
+    ...(evidence.images ? { largestImageCoverage: evidence.images.largestCoverage } : {}),
     ...(evidence.encodings ? { encodings: evidence.encodings } : {}),
   };
 }

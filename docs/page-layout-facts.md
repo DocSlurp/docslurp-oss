@@ -33,6 +33,9 @@ images and 64 tables per page, a caller-given deadline; anything it cannot estab
   with `rows` = horizontals − 1 and `columns` = verticals − 1. `null` without ruling lines.
 - `tableCoverage`: the union of the table boxes and grid boxes as a share of the visible page, measured on a 200 × 200
   grid so overlaps count once. `null` without ruling lines.
+- `invisibleWords`, `textLayer`, `largestImageCoverage` (from page facts, when known): words drawn invisibly, the text
+  layer's kind (`none`, `invisible`, `visible`, `mixed`) and the largest image's share of the page (0..1). Smartest reads
+  an `invisible` layer over an image covering at least 85 % of the page with vision (an OCR-layer scan).
 
 ## Rules that read them
 
