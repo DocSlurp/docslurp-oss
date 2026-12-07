@@ -314,6 +314,17 @@ can. Routing stats count them as `table-page` in `pagesReadByReason`
 and in `docslurp.pages.routed`; vision-extract's density metric records
 `tablePageReads`. A failed read keeps the page's text layer.
 
+Smartest also reads whole every page whose text layer is an invisible OCR layer
+over a page-sized scan (all text drawn invisibly, one image covering at least
+85 % of the page, by the placement list or the page facts' largest-image
+share), as it reads a scan without a layer; a table page among them is left to
+the table page reader's selection and cap. `DOCSLURP_SMARTEST_OCR_LAYER_VISION=off`
+(default `on`; an unknown value reads as `off`) serves the layer instead.
+`DOCSLURP_SMARTEST_OCR_LAYER_VISION_MAX_PAGES` (default 1000, at most 20000, `0`
+adds none) caps the pages one document adds, in page order. Routing stats count
+them as `ocr-layer-page`; vision-extract records `ocrLayerPageReads`. A failed
+read keeps the layer, and each page bills as the option's page.
+
 #### Table escalation
 
 Pages that page routing cannot judge before the read (scans, full-page images,
