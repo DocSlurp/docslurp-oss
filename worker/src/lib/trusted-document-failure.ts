@@ -26,8 +26,11 @@ export function trustedDocumentFailure(error: unknown): DocumentFailure {
   if (error instanceof OcrInfrastructureError) return { code: "infrastructure_unavailable", retryable: true };
   // The sole reader's verdict on the source (an OCR input refusal): the document already failed, so only verdicts that
   // advise no retry are read from it, never retry advice the stage itself did not act on.
-  if (error instanceof ExtractorsFailedError) {
-    const reader = error.soleReaderError;
+  // The stage wraps it (DocumentStageError with it as cause), so it is looked for along the cause chain.
+  let extractors: unknown = error;
+  for (let depth = 0; extractors instanceof Error && !(extractors instanceof ExtractorsFailedError) && depth < 8; depth++) extractors = extractors.cause;
+  if (extractors instanceof ExtractorsFailedError) {
+    const reader = extractors.soleReaderError;
     if (reader instanceof OcrRefusedError) return { code: "capability_unavailable", retryable: false };
     if (reader instanceof OcrDeterministicFailure) return { code: "source_rejected", retryable: false };
   }

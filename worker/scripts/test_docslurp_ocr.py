@@ -540,6 +540,15 @@ class MaliciousInputTest(OcrCliCase):
         proc, _, _ = self.run_cli(self.write('larger.jpg', jpeg_with_dimensions(15000, 15000)))
         self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
 
+    def test_progressive_jpeg_keeps_the_full_size_cap(self):
+        # A progressive (or multi-scan) JPEG buffers every full-resolution coefficient whatever the draft scale: a 3 MB
+        # progressive CMYK file declaring 200 MP peaked at 1.6 GB before the models loaded. Over 64 MP it is refused.
+        buffer = io.BytesIO()
+        Image.new('CMYK', (9000, 8000), (0, 0, 0, 0)).save(buffer, format='JPEG', progressive=True, subsampling=0, quality=50)
+        proc, _, elapsed = self.run_cli(self.write('progressive.jpg', buffer.getvalue()))
+        self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
+        self.assertLess(elapsed, 15)
+
     def test_jpeg_huge_declared_dimensions(self):
         path = self.write('huge.jpg', jpeg_with_dimensions(29000, 29000))
         proc, _, elapsed = self.run_cli(path)

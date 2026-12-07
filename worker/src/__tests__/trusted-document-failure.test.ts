@@ -16,6 +16,9 @@ describe("trusted failure evidence", () => {
       .toEqual({ code: "source_rejected", retryable: false });
     expect(trustedDocumentFailure(new ExtractorsFailedError("no extractor produced output", new OcrRefusedError("private", "off"))))
       .toEqual({ code: "capability_unavailable", retryable: false });
+    // The stage wraps it before it is recorded: still found.
+    expect(trustedDocumentFailure(Object.assign(new Error("extract-markdown failed", { cause: new ExtractorsFailedError("no extractor produced output", refused) }), { name: "DocumentStageError" })))
+      .toEqual({ code: "source_rejected", retryable: false });
     // No retry advice is taken from it, and two failed readers (no sole reader) or prose stay unexplained.
     expect(trustedDocumentFailure(new ExtractorsFailedError("no extractor produced output", new OcrInfrastructureError("private"))))
       .toEqual({ code: "processing_failed", retryable: null });

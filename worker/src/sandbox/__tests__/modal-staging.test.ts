@@ -779,7 +779,7 @@ describe("modal provider session lifecycle", () => {
     await opened.close();
   });
 
-  it("a leftover kill cut short by the session closing is the sandbox's retry (with the document's strike), not a document verdict", async () => {
+  it("a leftover kill cut short by the session closing is the sandbox's plain retry, not a document verdict or strike", async () => {
     // Modal out of sandboxes (2026-12-06): another document's failure closed the shared session, which terminated this
     // busy VM while its leftover kill ran. The kill cannot verify, but nothing points at this document's processes.
     let release!: () => void;
@@ -794,8 +794,10 @@ describe("modal provider session lifecycle", () => {
     const failure = await run;
     await closing;
     expect(failure).toBeInstanceOf(SandboxInfrastructureError);
-    expect((failure as SandboxInfrastructureError).afterCommand).toBe(true);
-    expect(String((failure as Error).message)).toMatch(/stopped while its leftover kill ran/);
+    // Another document's failure closed the session: a plain retry, never this document's strike.
+    expect((failure as SandboxInfrastructureError).afterCommand).toBe(false);
+    expect((failure as SandboxInfrastructureError).sessionLevel).toBe(true);
+    expect(String((failure as Error).message)).toMatch(/session closed while its leftover kill ran/);
   });
 
   it("a VM whose disk or job roots a command left unusable is that command's strike, never the next document's (council U #8)", async () => {
