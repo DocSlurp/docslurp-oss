@@ -6,7 +6,7 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
-  replaceFlattenedRows, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
+  placeFlattenedTables, replaceFlattenedRows, scanTableRegion, tableRegionReadsAllowed, TABLE_REGION_SIGNAL,
   imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
@@ -121,6 +121,8 @@ describe("scanned pages", () => {
     expect(imageScanTableRegion(`${flattened}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |`)).toBeNull();
     expect(tableRegionDocument("image/jpeg")).toBe(true);
     expect(tableRegionDocument("image/png")).toBe(true);
+    // WebP may be animated: its OCR and the read could see different frames.
+    expect(tableRegionDocument("image/webp")).toBe(false);
     expect(tableRegionDocument("application/pdf")).toBe(true);
     // A TIFF can hold several frames; a GIF or HEIC is not read as uploaded.
     expect(tableRegionDocument("image/tiff")).toBe(false);
@@ -159,6 +161,8 @@ describe("scanned pages", () => {
     expect(out.indexOf(table)).toBeLessThan(out.indexOf("Volumes rose"));
     expect(out.indexOf(table)).toBeGreaterThan(out.indexOf("Quarterly"));
     expect(replaceFlattenedRows("Only prose here.", table)).toBe(`Only prose here.\n\n${table}\n`);
+    expect(placeFlattenedTables("Only prose here.", table).placed).toBe(false);
+    expect(placeFlattenedTables(flattened, table).placed).toBe(true);
   });
 
   it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {

@@ -207,8 +207,13 @@ export function imageScanTableRegion(ocrText: string): TableRegion | null {
   return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
 }
 
-/** Uploaded image types a whole-frame table region reads as they are (the types every vision route accepts). */
-export const WHOLE_FRAME_IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/webp"]);
+/**
+ * Uploaded image types a whole-frame table region reads as they are: single-frame types every vision route accepts. WebP
+ * (which may be animated, so the OCR and the read could see different frames) is left out, failing closed.
+ */
+export const WHOLE_FRAME_IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg"]);
+/** A whole-frame region read sends the original file; one larger than this is not sent (providers refuse such images). */
+export const WHOLE_FRAME_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
 
 /**
  * Whether a document's pages may carry table regions: a PDF (regions from its page facts), or an uploaded single-frame image
@@ -346,9 +351,17 @@ const HELD_LINE_MIN_SHARE = 0.9;
  * Each table takes the place of its first removed row; a table with no rows follows the text.
  */
 export function replaceFlattenedRows(pageText: string, tableOrTables: string | readonly string[]): string {
+  return placeFlattenedTables(pageText, tableOrTables).text;
+}
+
+/**
+ * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false when the fail safe
+ * appended them all, or when a table found no rows and follows the text (it then repeats what the lines already say).
+ */
+export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
-  const appended = () => `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`;
-  if (!tables.length) return pageText;
+  const appended = () => ({ text: `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`, placed: false });
+  if (!tables.length) return { text: pageText, placed: true };
   const tableBags = tables.map((table) => bag(tokens(table)));
   const lines = pageText.split("\n");
   const rowOf: number[] = [];
@@ -404,7 +417,7 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
   });
   const unplaced = tables.filter((_table, index) => ![...placeAt.values()].includes(index));
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
-  return unplaced.length ? `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n` : text;
+  return unplaced.length ? { text: `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n`, placed: false } : { text, placed: true };
 }
 
 /** The page text already holds a table (HTML or a pipe table). */

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
@@ -940,7 +940,7 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "image", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -955,7 +955,7 @@ describe("facts-routed table regions through final page assembly", () => {
     try {
       await sharpForTest({ create: { width: 612, height: 792, channels: 3, background: "white" } }).png().toFile(download);
       // An uploaded photo of a table: its whole frame is the region (stages/extract-markdown.ts imageTableRegionLayout).
-      const image = kind === "image";
+      const image = kind.startsWith("image");
       const document = {
         id: "doc", userId: "user", filename: image ? "photo.jpg" : "source.pdf", mimeType: image ? "image/jpeg" : "application/pdf", pageCount: 1,
         sourceKey: "source.pdf", sourceSha256: "a".repeat(64), parseSourceDecision: "original",
@@ -987,7 +987,14 @@ describe("facts-routed table regions through final page assembly", () => {
         bucket: "b", uri: (key: string) => `s3://b/${key}`, getJson: async (key: string) => stored.get(key),
         putJson: async (key: string, value: unknown) => stored.set(key, value),
         putBytes: async (key: string, value: Buffer) => stored.set(key, value.toString("utf8")),
-        downloadToTempFile: async () => download,
+        downloadToTempFile: async () => {
+          if (kind !== "image-large") return download;
+          // An original over the size cap (sparse: no bytes written).
+          const large = join(dir, "large.jpg");
+          await writeFile(large, "");
+          await truncate(large, 16 * 1024 * 1024);
+          return large;
+        },
       };
       state.artifactLedger.recordDocument(document.id, "canonical-document", storage.uri("canonical"));
       state.artifactLedger.recordDocument(document.id, "extraction-contract", storage.uri("contract"));
@@ -1009,7 +1016,9 @@ describe("facts-routed table regions through final page assembly", () => {
         _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>) => {
         prompts.push(String(vision.prompt));
         images.push(_image as { imagePath: string; mimeType: string });
-        const read = output(1, kind === "figure" ? "Empty response." : kind === "scan" || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        // image-unplaced: a misread figure (7.4 for the 7.1 the OCR line holds), so the table cannot take its rows' place.
+        const read = output(1, kind === "figure" ? "Empty response." : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
+          : kind === "scan" || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
         const kept = accept ? await accept(read.text) : read.text;
         if (kept === null) discarded += 1;
@@ -1021,16 +1030,20 @@ describe("facts-routed table regions through final page assembly", () => {
         return [];
       };
       await stage.run(state);
-      const reads = !["off", "fast", "fastest-default"].includes(kind);
+      const reads = !["off", "fast", "fastest-default", "image-large"].includes(kind);
       expect(crop).toHaveBeenCalledTimes(Number(reads));
       if (reads) expect(prompts).toEqual(["table-region"]);
-      expect(discarded).toBe(Number(kind === "figure" || kind === "existing"));
+      // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
+      expect(discarded).toBe(Number(kind === "figure" || kind === "existing" || kind === "image-unplaced"));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (kind === "fastest" || kind === "smartest") {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page.indexOf(native)).toBeLessThan(page.indexOf("<table"));
+      } else if (kind === "image-unplaced" || kind === "image-large") {
+        expect(page).not.toContain("<table");
+        expect(page).toContain("West 7.1 0.9 3");
       } else if (kind === "scan" || image) {
         // An image's frame is read as uploaded: never decoded or cropped on the host.
         if (image) expect(images).toEqual([{ imagePath: download, mimeType: "image/jpeg", pageNumber: 1 }]);

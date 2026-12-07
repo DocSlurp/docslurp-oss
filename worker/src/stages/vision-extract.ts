@@ -2,7 +2,7 @@ import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { isTablePage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionDocument, tableRegionReadsAllowed, tokenF1, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, tableRegionDocument, tableRegionReadsAllowed, tokenF1, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -19,7 +19,7 @@ import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
 import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
   adaptiveRoutingDecisionSurfaceSchema,
@@ -1025,8 +1025,14 @@ export class VisionExtractStage implements Stage {
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
           const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
           try {
+            // Size from the file system only: the bytes are not read here unless they are sent.
+            if ((await stat(image)).size > WHOLE_FRAME_IMAGE_MAX_BYTES) {
+              skip("unverified-render");
+              continue;
+            }
             const output = await this.readTableRegion(state, document, selection, region,
-              { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal);
+              { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
+              { placedOnly: true });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1092,6 +1098,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
+    options: { placedOnly?: boolean } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     const accept = async (text: string): Promise<string | null> => {
@@ -1111,7 +1118,14 @@ export class VisionExtractStage implements Stage {
         const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
         if (markup) kept.push(markup);
       }
-      return kept.length ? kept.join("\n\n") : null;
+      if (!kept.length) return null;
+      // An uploaded image's OCR text already holds every line of the frame: a table that cannot take the place of its own
+      // rows would only repeat them after the text, so the read is discarded (and not charged).
+      if (options.placedOnly && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
+        console.log(`[table-region] document=${document.id} page=${pageNumber} kept=none reason=unplaced`);
+        return null;
+      }
+      return kept.join("\n\n");
     };
     const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", {}, accept);
     return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true } : null;
