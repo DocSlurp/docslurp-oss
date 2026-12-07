@@ -533,11 +533,22 @@ export function pageHoldsAnyTable(pageMarkdown: string): boolean {
 /** A text-layer table is covered by a read when the read's tables hold at least this share of its tokens. */
 export const TEXT_TABLE_COVERED_MIN_SHARE = 0.8;
 
+/** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */
+export const TEXT_TABLE_ADJACENT_LINES = 3;
+
+/** A line next to a removed table goes when at least this share of its tokens are read-table tokens not yet accounted for. */
+export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;
+
 /**
  * A born-digital page's text with the read's tables in place of the text-layer tables they cover.
  * - A text-layer table (HTML or pipe) is covered when the read's tables together hold at least 80% of its tokens, counted
- *   with multiplicity: the read carries the same cells. Covered tables are removed and the read's tables take the place of
- *   the first one. A text-layer table the read does not cover stays.
+ *   with multiplicity: the read carries the same cells. Covered tables are removed; each read table takes the place of the
+ *   covered table it shares the most tokens with (the first covered table when it shares none), so two tables keep the
+ *   prose between them. A text-layer table the read does not cover stays.
+ * - Lines next to a removed table that the text layer left outside it (a wrapped cell's continuation, a split header, a
+ *   totals line) go too: up to TEXT_TABLE_ADJACENT_LINES non-blank lines either side, walking outward and stopping at the
+ *   first line that stays, each removed only when at least TEXT_TABLE_LEFTOVER_MIN_SHARE of its tokens are read-table
+ *   tokens the removed tables did not already account for (so prose that repeats a cell's words stays).
  * - With no covered table (the text layer printed the table as lines), the read's tables take the place of the lines
  *   they flatten (replaceFlattenedRows).
  */
@@ -561,19 +572,67 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
     const start = match.index ?? 0;
     if (!spans.some((span) => start < span.end && span.start < start + match[0].length)) spans.push({ start, end: start + match[0].length });
   }
-  const covered = spans.filter((span) => {
-    const counts = bag(tokens(text.slice(span.start, span.end)));
-    const size = bagSize(counts);
-    return size > 0 && sharedTokens(counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+  const covered = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) })).filter((span) => {
+    const size = bagSize(span.counts);
+    return size > 0 && sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
   }).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
+  // Each read table at the covered table it shares the most tokens with.
+  const placed: string[][] = covered.map(() => []);
+  for (const table of tables) {
+    const counts = bag(tokens(table));
+    let best = 0;
+    let bestShared = 0;
+    covered.forEach((span, index) => {
+      const shared = sharedTokens(counts, span.counts);
+      if (shared > bestShared) { best = index; bestShared = shared; }
+    });
+    placed[best]!.push(table);
+  }
+  // The read's tokens the removed tables did not account for: what a leftover line may hold.
+  const unused = new Map(read);
+  for (const span of covered) {
+    for (const [token, count] of span.counts) {
+      const left = (unused.get(token) ?? 0) - count;
+      if (left > 0) unused.set(token, left);
+      else unused.delete(token);
+    }
+  }
+  const leftover = (line: string): boolean => {
+    if (/<table\b|^\s*\|/i.test(line)) return false;
+    const list = tokens(line);
+    if (list.length < 2) return false;
+    const counts = bag(list);
+    if (sharedTokens(counts, unused) / list.length < TEXT_TABLE_LEFTOVER_MIN_SHARE) return false;
+    for (const [token, count] of counts) {
+      const left = (unused.get(token) ?? 0) - count;
+      if (left > 0) unused.set(token, left);
+      else unused.delete(token);
+    }
+    return true;
+  };
+  // Drop leftover lines from one end of a piece of text between tables, walking outward from the table.
+  const trim = (piece: string, fromEnd: boolean): string => {
+    const lines = piece.split("\n");
+    const order = fromEnd ? lines.map((_line, index) => lines.length - 1 - index) : lines.map((_line, index) => index);
+    const drop = new Set<number>();
+    let seen = 0;
+    for (const index of order) {
+      if (!lines[index]!.trim()) continue;
+      if (seen++ >= TEXT_TABLE_ADJACENT_LINES || !leftover(lines[index]!)) break;
+      drop.add(index);
+    }
+    return drop.size ? lines.filter((_line, index) => !drop.has(index)).join("\n") : piece;
+  };
   let out = "";
   let at = 0;
   covered.forEach((span, index) => {
-    out += text.slice(at, span.start);
-    if (index === 0) out += `\n\n${tables.join("\n\n")}\n\n`;
+    let piece = text.slice(at, span.start);
+    if (index > 0) piece = trim(piece, false);
+    out += trim(piece, true);
+    if (placed[index]!.length) out += `\n\n${placed[index]!.join("\n\n")}\n\n`;
     at = span.end;
   });
-  out += pageText.slice(at);
+  out += trim(text.slice(at), false) + pageText.slice(text.length);
   return out.replace(/\n{3,}/g, "\n\n");
 }

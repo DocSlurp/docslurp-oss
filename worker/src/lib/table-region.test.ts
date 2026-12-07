@@ -400,4 +400,50 @@ describe("born-digital text-layer tables (Auto)", () => {
   it("returns the page unchanged for a read with no table", () => {
     expect(replaceTextLayerTables("Text only.", [])).toBe("Text only.");
   });
+
+  it("drops the text layer's leftovers of a replaced table: split header lines above, a totals line below", () => {
+    const vote = "<table><tr><th>No.</th><th>Political party</th><th>Provisional registration result on 7 March</th>" +
+      "<th>29 April the number</th><th>Change</th></tr><tr><td>1</td><td>Party A</td><td>41,000</td><td>42,000</td><td>+1,000</td></tr>" +
+      "<tr><td>*Total</td><td></td><td>84,208</td><td>86,092</td><td>+1,884*</td></tr></table>";
+    const page = "Table 3. Registered members by party\n\nNo. Political party Provisional registration\nresult on 7 March 29 April the number\n\n" +
+      "<table><tr><td>1</td><td>Party A</td><td>41,000</td><td>42,000</td><td>+1,000</td></tr></table>\n\n*Total 84,208 86,092 +1,884*\n\n" +
+      "Membership rose in every district.";
+    const out = replaceTextLayerTables(page, [vote]);
+    expect(out).toContain(vote);
+    expect(out).toContain("Table 3. Registered members by party");
+    expect(out).not.toContain("No. Political party Provisional registration");
+    expect(out).not.toContain("result on 7 March 29 April");
+    expect(out).not.toContain("*Total 84,208");
+    expect(out).toContain("Membership rose in every district.");
+  });
+
+  it("drops a wrapped cell's continuation left after the table, and keeps prose that repeats a cell's words", () => {
+    const rules = "<table><tr><th>Asset</th><th>Rule</th></tr><tr><td>Land</td><td>Approval needed for property that contains or " +
+      "borders large rivers</td></tr></table>";
+    const page = "<table><tr><td>Asset</td><td>Rule</td></tr><tr><td>Land</td><td>Approval needed for</td></tr></table>\n" +
+      "property that contains or borders large rivers\nLand approval is needed for every purchase.";
+    const out = replaceTextLayerTables(page, [rules]);
+    expect(out).not.toContain("property that contains or borders large rivers\n");
+    expect(out).toContain("Land approval is needed for every purchase.");
+  });
+
+  it("puts each read table where its own text-layer table was, keeping the prose between them in order", () => {
+    const second = "<table><tr><td>Plant</td><td>Tons</td></tr><tr><td>East</td><td>77</td></tr><tr><td>West</td><td>81</td></tr></table>";
+    const page = "<table><tr><td>Customer</td><td>Q1</td><td>Q2</td></tr><tr><td>North</td><td>1,200</td><td>1,340</td></tr>" +
+      "<tr><td>South</td><td>980</td><td>1,010</td></tr></table>\n\nOutput by plant follows.\n\n" +
+      "<table><tr><td>Plant</td><td>Tons</td></tr><tr><td>East</td><td>77</td></tr><tr><td>West</td><td>81</td></tr></table>";
+    const out = replaceTextLayerTables(page, [read, second]);
+    expect(out.indexOf(read)).toBeLessThan(out.indexOf("Output by plant follows."));
+    expect(out.indexOf("Output by plant follows.")).toBeLessThan(out.indexOf(second));
+  });
+
+  it("checks at most three lines either side and stops at the first line that stays", () => {
+    const page = "Customer Q1 Q2\nAn unrelated sentence here.\nNorth 1,200 1,340\n" +
+      "<table><tr><td>South</td><td>980</td><td>1,010</td></tr></table>";
+    const out = replaceTextLayerTables(page, [read]);
+    expect(out).not.toContain("North 1,200 1,340");
+    expect(out).toContain("An unrelated sentence here.");
+    // Past the line that stays, a leftover-looking line is kept.
+    expect(out).toContain("Customer Q1 Q2");
+  });
 });
