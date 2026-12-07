@@ -1,3 +1,7 @@
+## Doppler pinned to release v0.2.0 (2026-12-07)
+
+Doppler v0.2.0 (`afeb22a`) adds opt-in JSON Lines output for Markdown chunks, page boundaries, tables and layout. The worker continues to request its existing Markdown output. The release reproduces all 38 routing Markdown, XHTML and streaming HTML fixtures byte for byte.
+
 ## Doppler pinned to release v0.1.5 (2026-12-07)
 
 The worker images build Doppler v0.1.5 (`e604977`) from its pinned and verified public source, with the verified Linux x86_64 and aarch64 archives and the multi-architecture image by digest. v0.1.5 never treats tall bracket and brace pieces (U+239B–U+23B3, U+2320–U+2321) as superscripts or subscripts or as their bases, attaches a stacked superscript and subscript to the same base, and keeps the space after a script that a word follows. The prose column guard now requires a real column width, so a narrow gap between words no longer splits full-width paragraph lines into columns. It adds `pdftomarkdown --furniture-out FILE`, which writes the lines removed as running headers, footers and repeated watermarks. All routing-eval Markdown, streaming HTML and XHTML fixtures regenerate byte-identically.
