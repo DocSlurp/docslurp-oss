@@ -239,6 +239,12 @@ export interface PdfPageCountLimits {
  * billed page count: without `-l` (or with `-l 0`, which the utilities read as "all pages") an inflated `/Count` makes them
  * process, render or list pages up to the number the file claims. Throws on anything but 1 <= first <= last.
  */
+/**
+ * Doppler converter settings for local mode: the superscript and subscript pass stays off. With it on, Doppler still moves
+ * the reading order of some lines on science pages (DocSlurp/doppler#107); turn it back on only when that issue is closed.
+ */
+export const DOPPLER_MARKDOWN_PARAMS: readonly string[] = ["--params", JSON.stringify({ scripts: false })];
+
 export function pdfPageRangeArgs(first: number, last: number): string[] {
   if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first) {
     throw new Error(`invalid PDF page range ${first}..${last}: a page-range utility needs 1 <= first <= last`);
@@ -897,7 +903,7 @@ export class CommandRunner {
    * (tools/doppler.ts); customer-owned local PDF mode only.
    */
   async dopplerMarkdown(source: string, pages: number): Promise<CommandPlan> {
-    return await this.planDocumentTool({ binary: dopplerConverterPath(), args: [...pdfPageRangeArgs(1, pages), source], fileArgIndexes: [4], supportsDoubleDash: true });
+    return await this.planDocumentTool({ binary: dopplerConverterPath(), args: [...DOPPLER_MARKDOWN_PARAMS, ...pdfPageRangeArgs(1, pages), source], fileArgIndexes: [6], supportsDoubleDash: true });
   }
 
   /** Markdown from a .docx, .pptx or .xlsx file (scripts/office_markdown.py, run in the parser sandbox). */
