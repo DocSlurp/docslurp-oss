@@ -146,6 +146,7 @@ export function furnitureContextForWindow(furniture: ReadonlyMap<number, readonl
 /** The pages whose furniture lines contain `snippet` (letters and digits compared, as in {@link furnitureKey}). */
 export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[]>, snippet: string): number[] {
   const key = furnitureKey(snippet);
-  if (key.length < 3) return [];
+  // Short snippets ("Inc", "2026") match too much to name a page.
+  if (key.length < 6) return [];
   return [...furniture].filter(([, lines]) => lines.some((line) => furnitureKey(line).includes(key))).map(([page]) => page).sort((a, b) => a - b);
 }

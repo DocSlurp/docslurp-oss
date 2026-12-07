@@ -18,7 +18,7 @@ import {
   DocumentStageError,
   emitDocumentPageProgress,
 } from "../pipeline/checkpoints.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import { StorageObjectTooLargeError, type ArtifactStore } from "../tools/storage.js";
 import type { CanonicalDocument } from "@docslurp/shared";
 import {
   structuredResultEnvelopeSchema,
@@ -237,7 +237,10 @@ export class StructuredExtractStage implements Stage {
       record = await this.storage.getJson(artifactKeyOf(this.storage, reconciliationUri));
     } catch (error) {
       const failure = findArtifactReadError(error);
-      if (failure ? !failure.retryable : artifactReadFailureKind(error) === "missing") {
+      // Missing, outside the bucket, not JSON or too large: the record will not become readable, so read the Markdown alone.
+      const permanent = failure ? !failure.retryable
+        : error instanceof SyntaxError || error instanceof StorageObjectTooLargeError || artifactReadFailureKind(error) === "missing";
+      if (permanent) {
         console.warn(`[structured-extract] document=${documentId} furniture-context skipped reason=reconciliation-unreadable`);
         return none;
       }

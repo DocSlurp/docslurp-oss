@@ -215,6 +215,19 @@ describe("structured extraction with page furniture", () => {
     expect(objects.has("user/run/structured/doc.json")).toBe(false);
   });
 
+  it("reads the Markdown alone when the reconciliation record is not JSON", async () => {
+    const { storage, state, objects } = setup(true);
+    const getJson = storage.getJson.bind(storage);
+    (storage as unknown as { getJson: (key: string) => Promise<unknown> }).getJson = async (key: string) => {
+      if (key === "canonical-reconciliation/doc.json") return JSON.parse("{truncated");
+      return getJson(key);
+    };
+    await new StructuredExtractStage(storage, config).run(state);
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
+    expect(envelope.fields.total!.value).toBe("$1,588.50");
+    expect(envelope.fields.formNumber!.value).toBeNull();
+  });
+
   it("still extracts from the Markdown when the reconciliation record cannot be read", async () => {
     const { storage, state, objects } = setup(true);
     objects.delete("canonical/doc.json");
