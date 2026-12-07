@@ -173,6 +173,9 @@ describe("page-range utilities stop at the billed count", () => {
       expect(plan.args.indexOf("/s.pdf")).toBeGreaterThan(plan.args.indexOf("--"));
       expect(plan.args.indexOf("--")).toBeGreaterThan(f);
     }
+    // Local mode keeps Doppler's superscript pass off (DocSlurp/doppler#107), before the range and the file.
+    const doppler = plans[8]!;
+    expect(doppler.args.slice(0, 2)).toEqual(["--params", '{"scripts":false}']);
     for (const call of [() => runner.extractText("/s.pdf", 0), () => runner.renderPageImages("/s.pdf", "/o/p", 0), () => runner.pageText("/s.pdf", 0), () => runner.listImages("/s.pdf", 0)]) {
       await expect(call()).rejects.toThrow(/invalid PDF page range/);
     }
