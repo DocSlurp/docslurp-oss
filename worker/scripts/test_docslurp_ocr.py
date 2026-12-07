@@ -778,3 +778,69 @@ class RenditionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location('docslurp_ocr_module', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _word(text, x0, x1, top, height, degrees, origin=(360.0, 400.0)):
+    """A detected box for `text` on a page tilted by `degrees`: its four corners turned about `origin`, with the upright
+    box the CLI keeps beside them."""
+    import math
+    theta = math.radians(degrees)
+    ox, oy = origin
+    corners = [(x0, top), (x1, top), (x1, top + height), (x0, top + height)]
+    quad = [[ox + (x - ox) * math.cos(theta) - (y - oy) * math.sin(theta), oy + (x - ox) * math.sin(theta) + (y - oy) * math.cos(theta)]
+            for x, y in corners]
+    xs, ys = [p[0] for p in quad], [p[1] for p in quad]
+    return {'text': text, 'confidence': 0.9, 'box': [math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))], 'quad': quad}
+
+
+class AssembleSkewTest(unittest.TestCase):
+    """Line grouping on a photo taken at an angle: a row's amount stays with its item (app #1052)."""
+
+    ROWS = [('Tasting menu x2', '1,200.00'), ('Wine pairing', '600.00'), ('Candles (4)', '48.00'), ('Window table', '100.00'),
+            ('Subtotal', '1,948.00'), ('Service 10%', '194.80')]
+
+    def receipt(self, degrees, with_quads=True):
+        items = []
+        for index, (label, amount) in enumerate(self.ROWS):
+            top = 300 + 21 * index
+            for word in (_word(label, 190, 320, top, 15, degrees), _word(amount, 467, 535, top, 15, degrees)):
+                if not with_quads:
+                    del word['quad']
+                items.append(word)
+        return items
+
+    def lines(self, items):
+        return _load_module().assemble(items, False)[1].split('\n')
+
+    def test_tilted_rows_keep_each_amount_with_its_item(self):
+        expected = [f'{label} {amount}' for label, amount in self.ROWS]
+        for degrees in (-4.0, 4.0, -6.0, 2.5):
+            with self.subTest(degrees=degrees):
+                self.assertEqual(self.lines(self.receipt(degrees)), expected)
+
+    def test_without_the_correction_a_4_degree_tilt_splits_the_rows(self):
+        # Upright boxes alone (the old input): the amounts drift one row up, the failure the correction fixes.
+        self.assertNotEqual(self.lines(self.receipt(-4.0, with_quads=False)), [f'{label} {amount}' for label, amount in self.ROWS])
+
+    def test_level_page_reads_as_before(self):
+        module = _load_module()
+        level = self.receipt(0.0)
+        plain = [dict(item) for item in level]
+        for item in plain:
+            del item['quad']
+        self.assertEqual(module.page_skew(level), 0.0)
+        self.assertEqual(module.assemble(level, False), module.assemble(plain, False))
+
+    def test_skew_ignores_rotated_labels_and_needs_enough_boxes(self):
+        module = _load_module()
+        self.assertEqual(module.page_skew([_word('Total', 100, 200, 100, 15, -4.0)]), 0.0)
+        # Vertical text (90 degrees) never sets the page's angle.
+        self.assertEqual(module.page_skew([_word(f'w{i}', 100, 200, 100 + 30 * i, 15, 90.0) for i in range(5)]), 0.0)
+        self.assertAlmostEqual(module.page_skew(self.receipt(-4.0)), -4.0, places=3)

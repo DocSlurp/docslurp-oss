@@ -413,30 +413,91 @@ def _join(left, right):
     return left + ' ' + right
 
 
+# Text lines tilted less than this are read as level (the boxes group as they are); more than SKEW_MAX_DEGREES is not a
+# tilt but rotated text (a vertical label), which never sets the page's angle.
+SKEW_MIN_DEGREES = 0.5
+SKEW_MAX_DEGREES = 20.0
+# The page's tilt is read from boxes at least this many times wider than tall (a word's top edge is a short baseline).
+SKEW_MIN_ASPECT = 2.0
+SKEW_MIN_BOXES = 3
+
+
+def _quad_angle(quad):
+    """Angle in degrees of a detected box's top edge (its first two corners), with its width and height, or None."""
+    try:
+        (x0, y0), (x1, y1), (x2, y2), (x3, y3) = [(float(p[0]), float(p[1])) for p in quad]
+    except (TypeError, ValueError):
+        return None
+    width = math.hypot(x1 - x0, y1 - y0)
+    height = (math.hypot(x3 - x0, y3 - y0) + math.hypot(x2 - x1, y2 - y1)) / 2
+    if width <= 0 or height <= 0:
+        return None
+    return math.degrees(math.atan2(y1 - y0, x1 - x0)), width, height
+
+
+def page_skew(items):
+    """The page's text tilt in degrees (median top-edge angle of wide detected boxes), or 0.0 when the text reads level,
+    too few boxes say, or the boxes disagree with any tilt (rotated labels)."""
+    angles = []
+    for item in items:
+        measured = _quad_angle(item['quad']) if item.get('quad') is not None else None
+        if measured is None:
+            continue
+        angle, width, height = measured
+        if width >= SKEW_MIN_ASPECT * height and abs(angle) <= SKEW_MAX_DEGREES:
+            angles.append(angle)
+    if len(angles) < SKEW_MIN_BOXES:
+        return 0.0
+    angles.sort()
+    median = angles[len(angles) // 2]
+    return median if abs(median) >= SKEW_MIN_DEGREES else 0.0
+
+
+def _placement(item, cos, sin):
+    """An item's horizontal sort key, vertical centre and height in the level frame (the page turned back by its skew).
+    A level page keeps the upright box: its left edge orders a line, as it always has."""
+    if sin == 0.0 or item.get('quad') is None:
+        x0, y0, x1, y1 = item['box']
+        return x0, (y0 + y1) / 2, max(1.0, y1 - y0)
+    points = [(float(p[0]), float(p[1])) for p in item['quad']]
+    level = [(x * cos + y * sin, -x * sin + y * cos) for x, y in points]
+    cx = sum(p[0] for p in level) / len(level)
+    cy = sum(p[1] for p in level) / len(level)
+    height = max(1.0, max(p[1] for p in level) - min(p[1] for p in level))
+    return cx, cy, height
+
+
 def assemble(items, rtl):
-    """items: [{'text','confidence','box':[x0,y0,x1,y1]}]. Groups boxes into
-    visual lines (top-to-bottom by centre, merged when centres sit within half a
-    line height) and orders each line left-to-right (right-to-left for RTL).
-    Returns (lines, text) where a vertical gap above ~0.8 line heights starts a
-    new paragraph."""
+    """items: [{'text','confidence','box':[x0,y0,x1,y1]}, optionally 'quad': the detected box's four corners]. Groups
+    boxes into visual lines (top-to-bottom by centre, merged when centres sit within half a line height) and orders each
+    line left-to-right (right-to-left for RTL). On a tilted page (a photo taken at an angle) the boxes are placed in the
+    level frame first, turned back by the median tilt of their top edges, so a line's last word is not taken for the line
+    above. Returns (lines, text) where a vertical gap above ~0.8 line heights starts a new paragraph."""
     if not items:
         return [], ''
-    items = sorted(items, key=lambda it: ((it['box'][1] + it['box'][3]) / 2, it['box'][0]))
-    rows = []
+    skew = page_skew(items)
+    cos, sin = (math.cos(math.radians(skew)), math.sin(math.radians(skew))) if skew else (1.0, 0.0)
+    placed = []
     for item in items:
-        x0, y0, x1, y1 = item['box']
-        cy, height = (y0 + y1) / 2, max(1.0, y1 - y0)
+        cx, cy, height = _placement(item, cos, sin)
+        placed.append({'item': item, 'cx': cx, 'cy': cy, 'height': height})
+    placed.sort(key=lambda it: (it['cy'], it['cx']))
+    rows = []
+    for entry in placed:
+        cy, height = entry['cy'], entry['height']
         row = rows[-1] if rows else None
         if row is not None and abs(cy - row['cy']) <= 0.5 * min(height, row['height']):
-            row['items'].append(item)
+            row['items'].append(entry)
             count = len(row['items'])
             row['cy'] += (cy - row['cy']) / count
             row['height'] += (height - row['height']) / count
+            row['top'] = min(row['top'], cy - height / 2)
+            row['bottom'] = max(row['bottom'], cy + height / 2)
         else:
-            rows.append({'cy': cy, 'height': height, 'items': [item]})
+            rows.append({'cy': cy, 'height': height, 'items': [entry], 'top': cy - height / 2, 'bottom': cy + height / 2})
     lines = []
     for row in rows:
-        members = sorted(row['items'], key=lambda it: it['box'][0], reverse=rtl)
+        members = [entry['item'] for entry in sorted(row['items'], key=lambda entry: entry['cx'], reverse=rtl)]
         text = ''
         for member in members:
             text = _join(text, member['text'])
@@ -448,12 +509,14 @@ def assemble(items, rtl):
                 max(m['box'][2] for m in members), max(m['box'][3] for m in members),
             ],
         })
-    heights = sorted(line['box'][3] - line['box'][1] for line in lines)
+    # Paragraph gaps are measured in the level frame (on a tilted page the upright boxes of neighbouring lines overlap).
+    extents = [(row['top'], row['bottom']) for row in rows] if skew else [(line['box'][1], line['box'][3]) for line in lines]
+    heights = sorted(bottom - top for top, bottom in extents)
     median_height = max(1, heights[len(heights) // 2])
     parts = []
     for index, line in enumerate(lines):
         if index:
-            gap = line['box'][1] - lines[index - 1]['box'][3]
+            gap = extents[index][0] - extents[index - 1][1]
             parts.append('\n\n' if gap > 0.8 * median_height else '\n')
         parts.append(line['text'])
     return lines, ''.join(parts)
@@ -663,11 +726,12 @@ def ocr_frame(rt, engines, rgb, families, args):
     if not crops:
         return None, [], [], '', None, False
     crops = crops[:MAX_LINES]
-    rects = []
+    rects, quads = [], []
     for quad in boxes[:len(crops)]:
         xs, ys = quad[:, 0], quad[:, 1]
         rects.append([int(math.floor(xs.min())), int(math.floor(ys.min())),
                                     int(math.ceil(xs.max())), int(math.ceil(ys.max()))])
+        quads.append([[float(x), float(y)] for x, y in quad[:4]])
     attempts, best = [], None
     for family in families[:args.max_attempts]:
         txts, scores = engines.recognise(family, crops)
@@ -676,8 +740,8 @@ def ocr_frame(rt, engines, rgb, families, args):
         # wrong-script recogniser cannot look confident by filtering itself.
         mean = round(sum(scores) / len(scores), 4) if scores else None
         items = [
-            {'text': txt.strip(), 'confidence': round(score, 4), 'box': rect}
-            for txt, score, rect in zip(txts, scores, rects)
+            {'text': txt.strip(), 'confidence': round(score, 4), 'box': rect, 'quad': quad}
+            for txt, score, rect, quad in zip(txts, scores, rects, quads)
             if txt.strip() and score >= TEXT_SCORE
         ]
         # A recogniser for the wrong script can read detected text confidently as punctuation or as nothing at all
