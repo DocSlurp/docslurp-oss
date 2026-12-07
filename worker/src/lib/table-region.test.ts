@@ -165,6 +165,8 @@ describe("scanned pages", () => {
     expect(placeFlattenedTables(flattened, table).placed).toBe(true);
     // A row repeated away from the table's place stays on the page beside the table: not placed.
     expect(placeFlattenedTables(`${flattened}\n\nAppendix\n\nWest 760 820`, table).placed).toBe(false);
+    // A misread copy of a row (one of its two tokens differs) is still a duplicate beside the table.
+    expect(placeFlattenedTables(`${flattened}\n\nWest7 905`, table).placed).toBe(false);
   });
 
   it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {

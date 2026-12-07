@@ -381,6 +381,8 @@ const FLATTENED_ROW_MIN_TOKENS = 2;
 const FLATTENED_ROW_MIN_SHARE = 0.6;
 /** Outside the table's rows, a line is removed only when the table holds it nearly word for word (the read took it in). */
 const HELD_LINE_MIN_TOKENS = 4;
+/** A line left outside a table's place sharing this share of its tokens with a table is a near copy of one of its rows. */
+const LEFTOVER_ROW_MIN_SHARE = 0.5;
 const HELD_LINE_MIN_SHARE = 0.9;
 
 /**
@@ -401,7 +403,8 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
 /**
  * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false when the fail safe
  * appended them all, when a table found no rows and follows the text (it then repeats what the lines already say), or when
- * a line read as one of a table's rows stays outside its place (the row would then be on the page twice).
+ * a line half of whose tokens (a figure among them) a table holds stays outside its place (a row the OCR split or misread would then be on the page
+ * twice).
  */
 export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
@@ -411,6 +414,9 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   const lines = pageText.split("\n");
   const rowOf: number[] = [];
   const held: boolean[] = [];
+  // Lines half of whose tokens, a figure among them, a table holds: a row the OCR split or misread stays a near copy of it
+  // (a title naming a column holds no figure).
+  const nearRow: boolean[] = [];
   for (const line of lines) {
     const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(tokens(line));
     const size = bagSize(lineBag);
@@ -422,6 +428,8 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
     });
     rowOf.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= FLATTENED_ROW_MIN_SHARE ? best : -1);
     held.push(size >= HELD_LINE_MIN_TOKENS && bestShare >= HELD_LINE_MIN_SHARE);
+    nearRow.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= LEFTOVER_ROW_MIN_SHARE
+      && [...lineBag.keys()].some((token) => NUMERIC_TOKEN.test(token) && tableBags[best]!.has(token)));
   }
   // Blocks: runs of one table's rows separated only by blank lines.
   type Block = { table: number; start: number; end: number; rows: number; gapBefore: number };
@@ -463,7 +471,7 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   const unplaced = tables.filter((_table, index) => ![...placeAt.values()].includes(index));
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
   if (unplaced.length) return { text: `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n`, placed: false };
-  const rowsLeft = rowOf.some((table, index) => table >= 0 && !remove.has(index));
+  const rowsLeft = nearRow.some((near, index) => near && !remove.has(index));
   return { text, placed: !rowsLeft };
 }
 
