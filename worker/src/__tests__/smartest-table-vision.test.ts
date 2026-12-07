@@ -11,7 +11,9 @@ import {
   DEFAULT_SMARTEST_TABLE_VISION_MAX_PAGES, readSmartestTableVision, smartestTablePageReads, smartestTableVisionAllowed, smartestTableVisionMaxPages,
 } from "../lib/table-page-reader.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
-import { buildAdaptiveRoutingDecisionSurface, summarizeRoutingDecisions, TEXT_LAYER_TABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, classifyAdaptivePage, readsAsIndex, summarizeRoutingDecisions, TEXT_LAYER_INDEX_SIGNAL, TEXT_LAYER_TABLE_SIGNAL, TEXT_LAYER_TABLES_TRUSTED_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { withTableTrust } from "../lib/page-evidence-doppler.js";
+import { parsePageLayoutFacts, type PageLayoutFacts } from "../lib/page-layout-facts.js";
 import { VisionExtractStage, type LegacyPageHints, type VisionPageOutput } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
@@ -194,6 +196,54 @@ describe("the settings and the pure selection", () => {
     });
     if (surface.status !== "ready") throw new Error("not ready");
     expect(surface.pages.map((p) => p.signals.includes(TEXT_LAYER_TABLE_SIGNAL))).toEqual([false, true, true]);
+  });
+
+  it("keeps the text layer of a table Doppler states it is confident in, and reads an index page", () => {
+    const trusted = { ...page(2, "text"), signals: [TEXT_LAYER_TABLE_SIGNAL, TEXT_LAYER_TABLES_TRUSTED_SIGNAL] };
+    const index = { ...page(3, "text"), signals: [TEXT_LAYER_INDEX_SIGNAL] };
+    const pages = [page(1, "table"), trusted, index, page(4, "text")];
+    expect(smartestTablePageReads(pages, { env: {} })).toEqual([1, 3]);
+    expect(smartestTablePageReads(pages, { env: { DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: "off" } })).toEqual([1]);
+    // A table page by routing is read whatever Doppler says of its text-layer tables.
+    expect(smartestTablePageReads([{ ...page(1, "table"), signals: [...page(1, "table").signals, TEXT_LAYER_TABLES_TRUSTED_SIGNAL] }], { env: {} })).toEqual([1]);
+  });
+
+  it("routing marks a text-layer table trusted only when the page facts state no untrusted table", () => {
+    const text = "Results for the quarter.\n\n| Item | 2025 | 2024 |\n| --- | --- | --- |\n| Revenue | 591 | 540 |\n| Cost | 178 | 160 |\n";
+    const layout = (untrustedTables?: number): PageLayoutFacts => ({ images: null, tables: null, words: null, grids: null, tableCoverage: null,
+      ...(untrustedTables !== undefined ? { untrustedTables } : {}) });
+    const signals = (l: PageLayoutFacts | null) => classifyAdaptivePage(1, text, { routingV2: true, layout: l }).signals;
+    expect(signals(layout(0))).toEqual(expect.arrayContaining([TEXT_LAYER_TABLE_SIGNAL, TEXT_LAYER_TABLES_TRUSTED_SIGNAL]));
+    for (const l of [layout(2), layout(undefined), null]) {
+      expect(signals(l)).toContain(TEXT_LAYER_TABLE_SIGNAL);
+      expect(signals(l)).not.toContain(TEXT_LAYER_TABLES_TRUSTED_SIGNAL);
+    }
+    // Without a text-layer table, a count of 0 says nothing.
+    expect(classifyAdaptivePage(1, "Plain prose only.", { routingV2: true, layout: layout(0) }).signals).not.toContain(TEXT_LAYER_TABLES_TRUSTED_SIGNAL);
+  });
+
+  it("routing marks a table of contents as an index, and prose with years and counts without it", () => {
+    const toc = ["INDEX TO FINANCIAL STATEMENTS", "Report of the Independent Auditors F-2", "Consolidated Balance Sheets F-3",
+      "Consolidated Statements of Operations F-4", "Notes to Consolidated Financial Statements F-8", "Schedule II 41"].join("\n");
+    expect(readsAsIndex(toc.split("\n"))).toBe(true);
+    expect(classifyAdaptivePage(1, toc, { routingV2: true }).signals).toContain(TEXT_LAYER_INDEX_SIGNAL);
+    const prose = ["Revenue grew in fiscal 2025 compared with 2024", "Headcount was flat across the year at about 1200",
+      "The board met in March 2025", "Results improved over 2023", "We opened new offices in 2022"].join("\n");
+    expect(readsAsIndex(prose.split("\n"))).toBe(false);
+    expect(readsAsIndex(["See section 3", "a b 4", "c d 5"])).toBe(false);
+  });
+
+  it("carries Doppler's untrusted table count into the layout facts and back from storage", () => {
+    const base = new Map<number, PageLayoutFacts>([[1, { images: null, tables: null, words: null, grids: null, tableCoverage: null }],
+      [2, { images: null, tables: null, words: null, grids: null, tableCoverage: null, untrustedTables: 5 }]]);
+    const facts = { pages: new Map([[1, { tableLayout: { untrustedTables: 0 } }], [2, { tableLayout: {} }]]) } as unknown as Parameters<typeof withTableTrust>[1];
+    const out = withTableTrust(base, facts);
+    expect(out.get(1)?.untrustedTables).toBe(0);
+    expect(out.get(2)).not.toHaveProperty("untrustedTables");
+    const stored = { version: "pdf-layout-facts@1", pages: [...out].map(([pageNumber, p]) => ({ pageNumber, known: true, ...p })) };
+    expect(parsePageLayoutFacts(JSON.parse(JSON.stringify(stored))).get(1)?.untrustedTables).toBe(0);
+    const bad = { version: "pdf-layout-facts@1", pages: [{ pageNumber: 1, known: true, images: null, tables: null, grids: null, untrustedTables: -1 }] };
+    expect(parsePageLayoutFacts(bad).get(1)).not.toHaveProperty("untrustedTables");
   });
 
   it("routing stats count table-page reads only when there are some", () => {

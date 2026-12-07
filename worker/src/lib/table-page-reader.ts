@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, TEXT_LAYER_TABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, TEXT_LAYER_INDEX_SIGNAL, TEXT_LAYER_TABLE_SIGNAL, TEXT_LAYER_TABLES_TRUSTED_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -182,10 +182,12 @@ export function smartestTableVisionAllowed(
 }
 
 /**
- * DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: whether Smartest also reads, whole, the pages whose extracted text holds a table
- * (TEXT_LAYER_TABLE_SIGNAL) that routing did not mark as table pages (`on`, the default; `off` reads only isTablePage
- * pages). Routing can miss a born-digital table on a prose-led page or a form, and the text layer's table is then served
- * as extracted; a model read of the page restores split columns and multi-level headers. Unknown values read as on.
+ * DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: whether Smartest also reads, whole, the pages routing did not mark as table pages
+ * whose extracted text holds a table (TEXT_LAYER_TABLE_SIGNAL) or reads as an index (TEXT_LAYER_INDEX_SIGNAL) (`on`, the
+ * default; `off` reads only isTablePage pages). Routing can miss a born-digital table on a prose-led page or a form, and the
+ * text layer's table is then served as extracted; a model read of the page restores split columns and multi-level headers.
+ * A text-layer table Doppler states it is confident in (TEXT_LAYER_TABLES_TRUSTED_SIGNAL) keeps the text layer; a page
+ * whose facts do not state it is read. Unknown values read as on.
  */
 export const SMARTEST_TEXT_TABLE_PAGES_ENV = "DOCSLURP_SMARTEST_TEXT_TABLE_PAGES";
 
@@ -200,9 +202,15 @@ export function readSmartestTextTablePages(env: NodeJS.ProcessEnv = process.env)
   return true;
 }
 
-/** A page Smartest reads whole as a table page: isTablePage, or (DOCSLURP_SMARTEST_TEXT_TABLE_PAGES) a table in its text. */
+/**
+ * A page Smartest reads whole as a table page: isTablePage, or (DOCSLURP_SMARTEST_TEXT_TABLE_PAGES) a table in its text that
+ * Doppler is not known to be confident in, or text that reads as an index.
+ */
 export function isSmartestTablePage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
-  return isTablePage(page, env) || (readSmartestTextTablePages(env) && (page.signals ?? []).includes(TEXT_LAYER_TABLE_SIGNAL));
+  if (isTablePage(page, env)) return true;
+  if (!readSmartestTextTablePages(env)) return false;
+  const signals = page.signals ?? [];
+  return (signals.includes(TEXT_LAYER_TABLE_SIGNAL) && !signals.includes(TEXT_LAYER_TABLES_TRUSTED_SIGNAL)) || signals.includes(TEXT_LAYER_INDEX_SIGNAL);
 }
 
 /**
