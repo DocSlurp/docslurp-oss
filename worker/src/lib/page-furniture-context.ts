@@ -1,4 +1,4 @@
-import type { CanonicalDocument } from "@docslurp/shared";
+import { splitTextIntoPagesStrict, type CanonicalDocument } from "@docslurp/shared";
 
 /**
  * Page furniture (running headers, footers, page numbers) that a page's final read left out of the document text.
@@ -79,6 +79,11 @@ export function droppedPageFurniture(args: {
   source: CanonicalDocument;
   final: CanonicalDocument;
   pages: readonly number[];
+  /**
+   * Lines of a page as an earlier read saw it, for pages the source document has no text for: an image-only page read by
+   * vision without a text read before it has an empty source page, while the first pass's OCR still printed its header.
+   */
+  fallbackLines?: ReadonlyMap<number, readonly string[]>;
 }): Map<number, string[]> {
   const result = new Map<number, string[]>();
   const pages = new Set(args.pages.filter((page) => Number.isInteger(page) && page > 0));
@@ -92,14 +97,20 @@ export function droppedPageFurniture(args: {
   const finalLines = linesByPage(args.final, pages);
   let wholeFinal: PageText | null = null;
   for (const pageNumber of [...pages].sort((a, b) => a - b)) {
-    const lines = sourceLines.get(pageNumber) ?? [];
+    const own = sourceLines.get(pageNumber);
+    const fromFallback = !own?.length;
+    const lines = fromFallback ? [...(args.fallbackLines?.get(pageNumber) ?? [])] : own!;
     if (!lines.length) continue;
     const ownFinal = finalLines.get(pageNumber);
+    // Without the page's own final lines an OCR misreading of a body line cannot be told from furniture.
+    if (fromFallback && !ownFinal?.length) continue;
     const final = ownFinal?.length
       ? pageText(ownFinal.join("\n"))
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
     const finalKey = final.key;
     const finalWords = final.words;
+    // OCR misreads a line vision kept ("Exarnple Corp"): its words look missing, but it nearly matches a final line.
+    const finalLineKeys = fromFallback ? (ownFinal ?? []).map(furnitureKey).filter((key) => key.length >= 3) : [];
     const edges = lines.length <= EDGE_LINES * 2
       ? lines.map((line, index) => ({ line, index }))
       : [...lines.slice(0, EDGE_LINES).map((line, index) => ({ line, index })),
@@ -113,8 +124,9 @@ export function droppedPageFurniture(args: {
       if (seen.has(key) || finalKey.includes(key)) continue;
       const words = furnitureWords(line);
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
+      if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;
       seen.add(key);
-      kept.push(line);
+      kept.push(fromFallback ? stripMarkdownMarkers(line) : line);
     }
     if (kept.length) result.set(pageNumber, kept);
   }
@@ -149,4 +161,53 @@ export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[
   // Short snippets ("Inc", "2026") match too much to name a page.
   if (key.length < 6) return [];
   return [...furniture].filter(([, lines]) => lines.some((line) => furnitureKey(line).includes(key))).map(([page]) => page).sort((a, b) => a - b);
+}
+
+/**
+ * The wanted pages' non-empty, trimmed lines from page-separated (form feed) Markdown; empty when the text does not split
+ * into exactly `pageCount` pages.
+ */
+export function pageLinesFromMarkdown(markdown: string, pageCount: number, wanted: ReadonlySet<number>): Map<number, string[]> {
+  const result = new Map<number, string[]>();
+  // An unknown page count would put the whole document on page 1.
+  if (!Number.isInteger(pageCount) || pageCount < 1) return result;
+  const pages = splitTextIntoPagesStrict(markdown, pageCount);
+  pages?.forEach((text, index) => {
+    if (!wanted.has(index + 1)) return;
+    const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (lines.length) result.set(index + 1, lines);
+  });
+  return result;
+}
+
+/**
+ * Leading heading, list and quote markers and whole-word bold markers removed: the line as printed. Underscores and
+ * asterisks inside a word ("ABC_123_X") are kept, since they can be part of a value.
+ */
+export function stripMarkdownMarkers(line: string): string {
+  return line
+    .replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "")
+    .replace(/(^|\s)(\*\*|__)(\S(?:.*?\S)?)\2(?=$|[\s.,;:!?)])/g, "$1$3")
+    .trim() || line;
+}
+
+/** Two keys within one edit per eight characters of each other (and of similar length): the same line read twice. */
+export function nearMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const longer = Math.max(a.length, b.length);
+  const budget = Math.floor(longer / 8);
+  if (budget === 0 || Math.abs(a.length - b.length) > budget || longer > 400) return false;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+      current.push(value);
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > budget) return false;
+    previous = current;
+  }
+  return previous[b.length]! <= budget;
 }

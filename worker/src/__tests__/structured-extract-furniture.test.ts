@@ -5,7 +5,7 @@ import { fromEnv } from "../config.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { StructuredExtractStage } from "../stages/structured-extract.js";
 import { generateOpenRouterText } from "../lib/ai.js";
-import { droppedPageFurniture, furnitureContextForWindow, MAX_FURNITURE_CHARS_PER_WINDOW } from "../lib/page-furniture-context.js";
+import { droppedPageFurniture, furnitureContextForWindow, MAX_FURNITURE_CHARS_PER_WINDOW, nearMatch, pageLinesFromMarkdown, stripMarkdownMarkers } from "../lib/page-furniture-context.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import type { Document, ProjectRun } from "../models.js";
 
@@ -74,6 +74,42 @@ describe("dropped page furniture", () => {
     expect([...furniture.keys()]).toEqual([2]);
   });
 
+  it("does not return an OCR misreading of a line the vision read kept", () => {
+    expect(nearMatch("examplecorpformds4417rev032026", "exarnplecorpformds44i7rev032026")).toBe(true);
+    expect(nearMatch("invoicerefinv20260042page1of2", "shipmentconfirmation")).toBe(false);
+    const final = canonical([["Shipment Confirmation", "Dear Ms. Rivera, thank you for your order"]]);
+    const furniture = droppedPageFurniture({
+      source: canonical([[]]), final, pages: [1],
+      fallbackLines: new Map([[1, ["Shipment Confirrnation", "Dear Ms. Rivera, thank you for your order", "Form DS-4417 Rev. 03/2026"]]]),
+    });
+    expect(furniture.get(1)).toEqual(["Form DS-4417 Rev. 03/2026"]);
+  });
+
+  it("keeps underscores and asterisks inside values", () => {
+    expect(stripMarkdownMarkers("# Acme_Corp_Ltd")).toBe("Acme_Corp_Ltd");
+    expect(stripMarkdownMarkers("**Policy** ABC_123_X 2*3*4")).toBe("Policy ABC_123_X 2*3*4");
+    expect(stripMarkdownMarkers("- __Form__ DS-4417.")).toBe("Form DS-4417.");
+    const source = canonical([["Ref ABC_123_X policy", "Body"]]);
+    const fromSource = droppedPageFurniture({ source, final: canonical([["Body"]]), pages: [1] });
+    expect(fromSource.get(1)).toEqual(["Ref ABC_123_X policy"]);
+    const fromFallback = droppedPageFurniture({ source: canonical([[]]), final: canonical([["Body"]]), pages: [1], fallbackLines: new Map([[1, ["# Acme_Corp_Ltd"]]]) });
+    expect(fromFallback.get(1)).toEqual(["Acme_Corp_Ltd"]);
+  });
+
+  it("uses no first-pass lines for a page whose final read has no page-numbered text", () => {
+    const final = { ...canonical([["Body"]]) };
+    final.blocks = final.blocks.map((block) => ({ ...block, pageNumber: null }));
+    const furniture = droppedPageFurniture({ source: canonical([[]]), final, pages: [1], fallbackLines: new Map([[1, ["Due 08/16/2026"]]]) });
+    expect(furniture.size).toBe(0);
+  });
+
+  it("splits first-pass Markdown only for a known page count", () => {
+    expect(pageLinesFromMarkdown("Header\n\nBody", 0, new Set([1])).size).toBe(0);
+    expect(pageLinesFromMarkdown("Header\n\nBody\n\nFooter", 1, new Set([1])).get(1)).toEqual(["Header", "Body", "Footer"]);
+    expect(pageLinesFromMarkdown("A\fB\fC", 2, new Set([1, 2])).size).toBe(0);
+    expect(pageLinesFromMarkdown("A head\fB head\n![img](x.png)", 2, new Set([2])).get(2)).toEqual(["B head", "![img](x.png)"]);
+  });
+
   it("reads only the pages reconciliation changed", () => {
     const furniture = droppedPageFurniture({ source: canonical(SOURCE_PAGES), final: canonical(FINAL_PAGES), pages: [2] });
     expect([...furniture.keys()]).toEqual([2]);
@@ -103,11 +139,13 @@ describe("structured extraction with page furniture", () => {
   const document = { id: "doc", userId: "user", runId: "run", filename: "footer-only.pdf", mimeType: "application/pdf", pageCount: 2, sourceKey: "s", pageCountSource: "counted" } as Document;
   const finalMarkdown = FINAL_PAGES.map((lines) => lines.join("\n\n")).join("\f");
 
-  function setup(withReconciliation: boolean, options: { piiPolicy?: Record<string, unknown>; recordDocumentId?: string } = {}) {
+  function setup(withReconciliation: boolean, options: { piiPolicy?: Record<string, unknown>; recordDocumentId?: string; imageOnly?: { firstPass: string | null; recordSlot?: boolean; mixed?: boolean } } = {}) {
     const objects = new Map<string, unknown>([
       ["markdown/doc.md", finalMarkdown],
       ["canonical-reconciled/doc.json", canonical(FINAL_PAGES)],
-      ["canonical/doc.json", canonical(SOURCE_PAGES)],
+      // An image-only document read straight by vision: the canonical document before vision has no text.
+      ["canonical/doc.json", options.imageOnly ? canonical(options.imageOnly.mixed ? [SOURCE_PAGES[0]!, []] : [[], []]) : canonical(SOURCE_PAGES)],
+      ...(options.imageOnly?.firstPass != null ? [["doppler/doc/document.md", options.imageOnly.firstPass] as [string, unknown]] : []),
       ["canonical-reconciliation/doc.json", { documentId: options.recordDocumentId ?? "doc", changedPages: [1, 2], decisions: [], sourceCanonicalUri: "s3://bucket/canonical/doc.json" }],
     ]);
     const storage = {
@@ -130,6 +168,7 @@ describe("structured extraction with page furniture", () => {
     state.artifactLedger.recordDocument(document.id, "markdown", "s3://bucket/markdown/doc.md");
     state.artifactLedger.recordDocument(document.id, "canonical-document", "s3://bucket/canonical-reconciled/doc.json");
     if (withReconciliation) state.artifactLedger.recordDocument(document.id, "canonical-reconciliation", "s3://bucket/canonical-reconciliation/doc.json");
+    if (options.imageOnly && (options.imageOnly.firstPass != null || options.imageOnly.recordSlot)) state.artifactLedger.recordDocument(document.id, "doppler-markdown", "s3://bucket/doppler/doc/document.md");
     return { storage, state, objects };
   }
 
@@ -171,6 +210,87 @@ describe("structured extraction with page furniture", () => {
     expect(envelope.fields.total!.evidence[0]!.pageNumber).toBe(2);
     // The document's Markdown is not rewritten.
     expect(objects.get("markdown/doc.md")).toBe(finalMarkdown);
+  });
+
+  it("recovers the header and footer of an image-only document from the first pass's OCR Markdown", async () => {
+    const firstPass = SOURCE_PAGES.map((lines) => lines.join("\n\n")).join("\f");
+    const { storage, state, objects } = setup(true, { imageOnly: { firstPass } });
+    await new StructuredExtractStage(storage, config).run(state);
+
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).toContain("Page 1: Example Corp — Form DS-4417 Rev. 03/2026");
+    expect(request.prompt).toContain("Page 2: Invoice Ref INV-2026-0042 · Page 2 of 2");
+    // Body lines the vision read kept are not repeated as furniture.
+    expect(request.prompt).not.toContain("Page 1: Dear Ms. Rivera,");
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
+    expect(envelope.fields.formNumber!.value).toBe("DS-4417");
+    expect(envelope.fields.invoiceRef!.value).toBe("INV-2026-0042");
+    expect(objects.get("markdown/doc.md")).toBe(finalMarkdown);
+  });
+
+  it("gives no context for an image-only document whose first-pass Markdown does not split into its pages", async () => {
+    const { storage, state, objects } = setup(true, { imageOnly: { firstPass: SOURCE_PAGES.flat().join("\n\n") } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+    const envelope = objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> };
+    expect(envelope.fields.formNumber!.value).toBeNull();
+  });
+
+  it("gives no context for an image-only document with no first-pass Markdown", async () => {
+    const { storage, state } = setup(true, { imageOnly: { firstPass: null } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+  });
+
+  it("reads the Markdown alone when the recorded first-pass Markdown is missing", async () => {
+    const { storage, state, objects } = setup(true, { imageOnly: { firstPass: null, recordSlot: true } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+    expect((objects.get("user/run/structured/doc.json") as { fields: Record<string, { value: unknown }> }).fields.total!.value).toBe("$1,588.50");
+  });
+
+  it("fails the document on a transient error reading the first-pass Markdown", async () => {
+    const firstPass = SOURCE_PAGES.map((lines) => lines.join("\n\n")).join("\f");
+    const { storage, state, objects } = setup(true, { imageOnly: { firstPass } });
+    const getBytes = storage.getBytes.bind(storage);
+    (storage as unknown as { getBytes: (key: string) => Promise<Buffer> }).getBytes = async (key: string) => {
+      if (key === "doppler/doc/document.md") throw Object.assign(new Error("throttled"), { name: "SlowDown" });
+      return getBytes(key);
+    };
+    await new StructuredExtractStage(storage, config).run(state).catch(() => undefined);
+    expect(vi.mocked(generateOpenRouterText)).not.toHaveBeenCalled();
+    expect(objects.has("user/run/structured/doc.json")).toBe(false);
+  });
+
+  it("gives an image-only document no context on a run with a PII policy", async () => {
+    const firstPass = SOURCE_PAGES.map((lines) => lines.join("\n\n")).join("\f");
+    const { storage, state } = setup(true, { imageOnly: { firstPass }, piiPolicy: { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).not.toContain("page-furniture");
+    expect(request.prompt).not.toContain("Form DS-4417");
+  });
+
+  it("uses the first-pass lines only for the pages with no text before vision", async () => {
+    // Page 1 had text before vision (its own header line is changed so a fallback use would show); page 2 had none.
+    const firstPass = [["First pass header that must not be used"], SOURCE_PAGES[1]!].map((lines) => lines.join("\n\n")).join("\f");
+    const { storage, state } = setup(true, { imageOnly: { firstPass, mixed: true } });
+    await new StructuredExtractStage(storage, config).run(state);
+    const [request] = vi.mocked(generateOpenRouterText).mock.calls[0]!;
+    expect(request.prompt).toContain("Page 1: Example Corp — Form DS-4417 Rev. 03/2026");
+    expect(request.prompt).toContain("Page 2: Invoice Ref INV-2026-0042 · Page 2 of 2");
+    expect(request.prompt).not.toContain("First pass header");
+  });
+
+  it("does not read the first-pass Markdown when every changed page had text before vision", async () => {
+    const { storage, state } = setup(true);
+    state.artifactLedger.recordDocument(document.id, "doppler-markdown", "s3://bucket/doppler/doc/document.md");
+    const getBytes = vi.spyOn(storage, "getBytes");
+    await new StructuredExtractStage(storage, config).run(state);
+    expect(getBytes.mock.calls.map(([key]) => key)).not.toContain("doppler/doc/document.md");
   });
 
   it("reads the Markdown alone when vision changed no page", async () => {

@@ -34,7 +34,8 @@ import { runArtifactRoot } from "../lib/artifact-root.js";
 import { buildEvidenceIndex, locateEvidence } from "../lib/evidence-locator.js";
 import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow } from "../lib/structured-windows.js";
 import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
-import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf } from "../lib/page-furniture-context.js";
+import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
+import { DOPPLER_MARKDOWN_SLOT } from "../extractors/doppler-figures.js";
 import { artifactReadFailureKind, findArtifactReadError } from "../lib/artifact-read-error.js";
 
 /** Characters of document text per model read, and the most reads per document (about 800 pages of prose). */
@@ -227,6 +228,7 @@ export class StructuredExtractStage implements Stage {
     finalDoc: CanonicalDocument,
     finalUri: string | null,
     pagesInScope: ReadonlySet<number>,
+    pageCount: number,
   ): Promise<Map<number, string[]>> {
     const none = new Map<number, string[]>();
     if (state.run.pipeline.piiPolicy?.enabled) return none;
@@ -263,7 +265,23 @@ export class StructuredExtractStage implements Stage {
       }
       throw error;
     }
-    return droppedPageFurniture({ source, final: finalDoc, pages });
+    // Pages with no text before vision (an image-only page read straight by vision): the first pass's Markdown (its OCR
+    // text, page-separated) is the only earlier read of them that still has the running header and footer.
+    const sourcePages = new Set(source.blocks.filter((block) => block.text.trim()).map((block) => block.pageNumber));
+    const emptyPages = new Set(pages.filter((page) => !sourcePages.has(page)));
+    let fallbackLines: Map<number, string[]> | undefined;
+    const firstPassUri = emptyPages.size
+      ? state.artifactLedger.readDocument(documentId, DOPPLER_MARKDOWN_SLOT)
+      : undefined;
+    if (firstPassUri) {
+      try {
+        fallbackLines = pageLinesFromMarkdown(await readExtractedText(this.storage, firstPassUri), pageCount, emptyPages);
+      } catch (error) {
+        if (findArtifactReadError(error)?.retryable !== false) throw error;
+        console.warn(`[structured-extract] document=${documentId} furniture-context first-pass-unreadable`);
+      }
+    }
+    return droppedPageFurniture({ source, final: finalDoc, pages, fallbackLines });
   }
 
   async run(state: WorkflowState, signal?: AbortSignal): Promise<void> {
@@ -364,7 +382,7 @@ export class StructuredExtractStage implements Stage {
             // Running headers and footers a vision read left out of the Markdown, given to the model as page context so a
             // field printed only there is still found. The Markdown itself is unchanged.
             const furniture = canonicalDoc
-              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)))
+              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), document.pageCount)
               : new Map<number, string[]>();
             if (furniture.size) {
               console.log(`[structured-extract] document=${document.id} furniturePages=${furniture.size} furnitureLines=${[...furniture.values()].reduce((n, l) => n + l.length, 0)}`);
