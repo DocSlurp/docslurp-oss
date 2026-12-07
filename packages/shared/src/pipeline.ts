@@ -649,7 +649,10 @@ const pipelineFeaturesObjectSchema = z
     pageRouter: pageRouterConfigSchema.default(defaultPageRouterConfig),
     /**
      * Read sampled video frames with a vision model (needs MEDIA_VIDEO_ENABLED on the worker).
-     * Enabled by default; an explicit false also disables silent-video frames.
+     * Enabled by default; an explicit false also disables silent-video frames. The other settings can only reduce
+     * work below the deployment preset: fewer frames, a slower scan, a lower cost cap. Batch settings
+     * (`imagesPerCall`, `maxVisualTokensPerCall`, `maxClipSeconds`) are accepted for compatibility and never split
+     * frames into more calls than the preset.
      */
     mediaVideo: z.object({
       enabled: z.boolean().default(true),
