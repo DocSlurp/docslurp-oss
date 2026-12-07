@@ -22,7 +22,7 @@ pnpm --filter @docslurp/worker build
 
 PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`: stock Poppler
 lacks the fork's layout, table and page-fact output, so its text is not what DocSlurp extracts.
-[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.1.3](https://github.com/DocSlurp/doppler/releases/tag/v0.1.3) in `worker/doppler.json` and always runs as
+[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.1.4](https://github.com/DocSlurp/doppler/releases/tag/v0.1.4) in `worker/doppler.json` and always runs as
 separate executables, off `PATH`. Install it once per pin; every download is checked against the pinned sha256 first.
 
 **Without Docker** (Linux and macOS, no sudo):
