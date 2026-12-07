@@ -164,11 +164,12 @@ export const PAGED_WHITESPACE_RUN_CHARS = 64;
  * space still counts (and meets the page-equivalent limit). One scan, constant extra memory.
  */
 export function pagedTextChars(text: string): number {
-  let chars = 0, run = 0, seen = false;
+  let chars = 0, run = 0, leading = 0, seen = false;
   for (let at = 0; at < text.length; at++) {
     let code = text.charCodeAt(at);
     if (isTrimSpace(code)) {
       if (seen) run++;
+      else leading++;
       continue;
     }
     if (run > 0) chars += Math.ceil(run / PAGED_WHITESPACE_RUN_CHARS);
@@ -185,7 +186,10 @@ export function pagedTextChars(text: string): number {
     }
     if (isCjkCodePoint(code)) chars += TEXT_PAGE_CJK_WEIGHT - 1;
   }
-  return chars;
+  // White space before the first and after the last character: free up to a run's worth, then one per run's worth, so
+  // a page cannot carry megabytes of padding at either end for nothing.
+  if (seen) chars += Math.floor(run / PAGED_WHITESPACE_RUN_CHARS);
+  return chars + Math.floor(leading / PAGED_WHITESPACE_RUN_CHARS);
 }
 
 /**

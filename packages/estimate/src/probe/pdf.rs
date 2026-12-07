@@ -904,13 +904,17 @@ fn page_resources(document: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
 /// CIDSystemInfo orderings of the Adobe East Asian character collections.
 const CJK_ORDERINGS: [&[u8]; 6] = [b"GB1", b"CNS1", b"Japan1", b"Japan2", b"Korea1", b"KR"];
 /// East Asian font family names (lower case, spaces and hyphens removed) as they appear in BaseFont.
-const CJK_FONT_NAMES: [&str; 44] = [
+const CJK_FONT_NAMES: [&str; 60] = [
     "simsun", "simhei", "nsimsun", "kaiti", "fangsong", "stsong", "stheiti", "stkaiti", "stfangsong", "microsoftyahei",
     "yahei", "dengxian", "mingliu", "pmingliu", "dfkai", "heiti", "songti", "msmincho", "msgothic", "mspmincho",
     "mspgothic", "meiryo", "yugothic", "yumincho", "hiragino", "osaka", "batang", "gulim", "dotum", "gungsuh", "malgun",
     "nanum", "notosanscjk", "notoserifcjk", "sourcehansans", "sourcehanserif", "adobesong", "adobeheiti", "adobeming",
-    "kozmin", "kozgo", "hysmyeongjo", "hygothic", "fzshu",
+    "kozmin", "kozgo", "hysmyeongjo", "hygothic", "fzshu", "pingfang", "jhenghei", "applesdgothic", "applegothic",
+    "applemyungjo", "wenquanyi", "wqy", "droidsansfallback", "ukai", "uming", "ipagothic", "ipamincho", "ipaexg",
+    "takao", "hanyi", "fangzheng",
 ];
+/// Family-name endings of East Asian font variants (Noto Sans SC, Source Han Serif TC, Noto Serif JP, ...).
+const CJK_FONT_SUFFIXES: [&str; 6] = ["sc", "tc", "hk", "jp", "kr", "cjk"];
 
 /// Whether a font sets East Asian text, so its glyphs weigh as billing weighs East Asian characters. Only a composite
 /// (Type0) font can: one with a predefined (non-Identity) CMap, which are all East Asian; a descendant whose
@@ -933,7 +937,11 @@ fn cjk_font(document: &Document, font: &Dictionary) -> bool {
             return true;
         }
         let folded: String = family.iter().filter(|byte| **byte != b' ' && **byte != b'-' && **byte != b'_').map(|byte| byte.to_ascii_lowercase() as char).collect();
+        // Drop a style suffix (NotoSansSC-Bold folds to notosanscbold; the part before it is notosanssc).
+        let stem = family.split(|byte| *byte == b'-' || *byte == b',').next().unwrap_or(family);
+        let stem: String = stem.iter().filter(|byte| **byte != b' ' && **byte != b'_').map(|byte| byte.to_ascii_lowercase() as char).collect();
         CJK_FONT_NAMES.iter().any(|known| folded.contains(known))
+            || (stem.len() > 4 && CJK_FONT_SUFFIXES.iter().any(|suffix| stem.ends_with(suffix)))
     });
     if base(font) {
         return true;
@@ -1056,6 +1064,8 @@ fn classify_page_checked(routing: &PageRasterRouting, document: &Document, page_
         let estimated = content.len() as f64 / rules.estimated_content_bytes_per_glyph;
         if estimated > stats.text.chars {
             stats.text.lines = stats.text.lines.max((estimated / 80.0).ceil());
+            // The East Asian share of the glyphs counted holds for the estimate too.
+            stats.text.cjk_extra *= estimated / stats.text.chars;
             stats.text.chars = estimated;
         }
         stats.text.estimated = true;

@@ -406,6 +406,12 @@ fn east_asian_glyphs_weigh_three_as_billing_counts_them() {
     let named = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+SimSun /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+SimSun /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
     assert_eq!(named.sampled_text_equivalents, 15);
     let latin = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Arial /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    // Subset web fonts named only by family: Noto Sans SC, PingFang, Source Han Serif JP.
+    for base in ["ABCDEF+NotoSansSC-Regular", "ABCDEF+PingFangSC-Medium", "ABCDEF+SourceHanSerifJP-Bold"] {
+        let font = format!("<< /Type /Font /Subtype /Type0 /BaseFont /{base} /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>");
+        let descendant = format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>");
+        assert_eq!(profile_of(&one_page_composite_pdf(&cid_block(960, 17), &font, &descendant)).sampled_text_equivalents, 15, "{base}");
+    }
     // A Latin composite font (Identity ordering, Latin family) is not weighted; its codes count by the general rule.
     assert_eq!(latin.sampled_chars, 32_640);
 }

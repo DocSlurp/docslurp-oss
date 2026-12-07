@@ -673,6 +673,10 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
     expect(pagedTextChars("a" + " ".repeat(64) + "b")).toBe(3);
     expect(pagedTextChars("a" + " ".repeat(65) + "b")).toBe(4);
     expect(bill(Array.from({ length: 1_000 }, () => "w").join(" ".repeat(5_000)))).toBe(23);
+    // At either end too: up to 63 spaces are free, a megabyte is not.
+    expect(pagedTextChars("  a  ")).toBe(1);
+    expect(bill("w" + " ".repeat(1_000_000))).toBe(5);
+    expect(bill(" ".repeat(1_000_000) + "w")).toBe(5);
     // The allowance is unchanged: 3 pages of text bill 1, a little over bills its full volume.
     expect(bill(prose(3 * 3_500))).toBe(1);
     expect(bill(prose(3 * 3_500 + 10))).toBe(4);
