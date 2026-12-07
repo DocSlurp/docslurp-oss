@@ -345,6 +345,20 @@ describe("the sandboxed PDF route on the worker host", () => {
       expect(pii.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBeUndefined();
       expect([...pii.bytes.keys()].filter((key) => key.endsWith("furniture.jsonl"))).toEqual([]);
     } finally { await pii.cleanup(); }
+    // A second extraction without lines empties what an earlier one stored for the document, under the PII policy too.
+    for (const policy of [undefined, { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] }]) {
+      const again = await harness({ markdown: "One\fTwo\fThree" });
+      if (policy) (again.state.run.pipeline as { piiPolicy?: unknown }).piiPolicy = policy;
+      const key = "user-1/run-1/doppler/doc-1/furniture.jsonl";
+      again.bytes.set(key, Buffer.from(raw));
+      again.state.artifactLedger.recordDocument("doc-1", DOPPLER_FURNITURE_SLOT, `s3://test/${key}`);
+      try {
+        await again.stage.run(again.state);
+        expect(again.state.artifactLedger.readDocument("doc-1", DOPPLER_FURNITURE_SLOT)).toBe(`s3://test/${key}`);
+        expect(again.bytes.get(key)!.toString("utf8")).not.toContain("DS-4417");
+        expect(again.bytes.get(key)!.toString("utf8")).toContain('"type":"end","lines":0');
+      } finally { await again.cleanup(); }
+    }
     const refused = await harness({ markdown: "One\fTwo\fThree", furniture: "garbage\n" });
     try {
       await refused.stage.run(refused.state);

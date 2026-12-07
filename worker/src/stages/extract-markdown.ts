@@ -1122,6 +1122,12 @@ export class ExtractMarkdownStage implements Stage {
                     : null;
                   if (storedFurniture) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, storedFurniture.uri);
+                  } else if (state.artifactLedger.readDocument(document.id, DOPPLER_FURNITURE_SLOT)) {
+                    // An earlier extraction of this document stored lines this Markdown did not produce: replace them with an
+                    // empty stream (the ledger has no delete), or fail the stage rather than serve them.
+                    const cleared = await this.storeDopplerFurnitureFile(document, state.run.id, { lines: [], truncated: false, linesDropped: 0, complete: true });
+                    if (!cleared) throw new Error("Earlier Doppler furniture could not be cleared");
+                    state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, cleared.uri);
                   }
                   // Doppler figures of the winning VM candidate: validated whole, stored under the document's artifact root, and
                   // recorded as document artifact slots so the artifact and PII guards (and the file proxy) apply to each file.
