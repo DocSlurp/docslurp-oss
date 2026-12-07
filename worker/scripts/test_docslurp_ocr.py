@@ -528,7 +528,7 @@ class MaliciousInputTest(OcrCliCase):
             self.assert_refused(proc, 4, 'input-refused', 'too-many-pixels')
 
     def test_large_jpeg_page_photo_is_read_at_reduced_scale(self):
-        # OmniDocBench ships 88 and 145 MP page photos (2026-12-06): JPEG decodes at 1/2..1/8 size, so it is read, not refused.
+        # Page photos of 88-145 MP are common: JPEG decodes at 1/2..1/8 size, so such a photo is read, not refused.
         image = Image.new('RGB', (11000, 8000), 'white')
         ImageDraw.Draw(image).text((400, 400), 'Large page photo 2026', fill='black')
         buffer = io.BytesIO()
