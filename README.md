@@ -41,7 +41,7 @@ const client = createDocSlurpClient(); // reads DOCSLURP_API_KEY (and DOCSLURP_U
 const { run } = await client.upload(createReadStream("employee-handbook-v47.pdf"));
 await client.waitForRun(run.id);
 
-for await (const hit of client.search({ q: "Does our handbook mention export controls?" })) {
+for await (const hit of client.search({ q: "How serious serious are export controls?" })) {
   console.log(hit.text, hit.citation); // citation names the document and page
 }
 ```

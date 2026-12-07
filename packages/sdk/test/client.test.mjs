@@ -378,7 +378,7 @@ test("the actual homepage example uploads, waits and searches over HTTP", { skip
     } else if (request.url === "/v1/runs/run/progress") {
       body = { run: { id: "run", status: ++polls === 1 ? "processing" : "completed" } };
     } else if (request.url === "/v1/search" && request.method === "POST") {
-      body = { results: [{ text: "Parental leave policy", citation }], availability: { status: "complete" }, sessionId: "session" };
+      body = { results: [{ text: "Export controls: see Sales opportunities.", citation }], availability: { status: "complete" }, sessionId: "session" };
     } else {
       response.writeHead(404).end();
       return;
