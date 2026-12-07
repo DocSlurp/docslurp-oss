@@ -163,6 +163,8 @@ describe("scanned pages", () => {
     expect(replaceFlattenedRows("Only prose here.", table)).toBe(`Only prose here.\n\n${table}\n`);
     expect(placeFlattenedTables("Only prose here.", table).placed).toBe(false);
     expect(placeFlattenedTables(flattened, table).placed).toBe(true);
+    // A row repeated away from the table's place stays on the page beside the table: not placed.
+    expect(placeFlattenedTables(`${flattened}\n\nAppendix\n\nWest 760 820`, table).placed).toBe(false);
   });
 
   it("removes only the one run of flattened rows: matching lines elsewhere on the page stay", () => {

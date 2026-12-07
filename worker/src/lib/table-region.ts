@@ -356,7 +356,8 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
 
 /**
  * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false when the fail safe
- * appended them all, or when a table found no rows and follows the text (it then repeats what the lines already say).
+ * appended them all, when a table found no rows and follows the text (it then repeats what the lines already say), or when
+ * a line read as one of a table's rows stays outside its place (the row would then be on the page twice).
  */
 export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
@@ -417,7 +418,9 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   });
   const unplaced = tables.filter((_table, index) => ![...placeAt.values()].includes(index));
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
-  return unplaced.length ? { text: `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n`, placed: false } : { text, placed: true };
+  if (unplaced.length) return { text: `${text.trimEnd()}\n\n${unplaced.join("\n\n")}\n`, placed: false };
+  const rowsLeft = rowOf.some((table, index) => table >= 0 && !remove.has(index));
+  return { text, placed: !rowsLeft };
 }
 
 /** The page text already holds a table (HTML or a pipe table). */
