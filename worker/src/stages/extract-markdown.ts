@@ -732,7 +732,7 @@ export class ExtractMarkdownStage implements Stage {
                   // off-page text included, which is indexed like any other) bills as that many (lib/page-equivalents.ts).
                   // No area here: a page's area bills only from the pixels a reader renders (pdf-asset-cache.ts), never
                   // from the page box, so a page no reader renders (Text, text-layer pages) bills no area.
-                  const pageEquivalents = await recordExtractedPageEquivalents(state, document, format, winningText, [],
+                  const pageEquivalents = await recordExtractedPageEquivalents(state, document, format, winningText,
                     { extractor: winningCandidate.label });
                   // Office, EPUB and spreadsheet files arrive counted as one page. Count what the extractor read, from its own
                   // output (no other parser runs and the source is not read again), and record it as documents.billing_pages
@@ -2197,8 +2197,8 @@ export class ExtractMarkdownStage implements Stage {
       console.warn(`[ocr] document=${context.documentId} renditions=${renditions}/${result.pages.length}: pages without one get no page-image vectors`);
     }
     const markdown = result.pages.map((page) => withoutPageBreaks(page.text)).join("\f");
-    // An uploaded image's frames also count their decoded area (a giant scan is several standard pages to read).
-    if (owner) await recordExtractedPageEquivalents(state, owner, "image", markdown, result.pages);
+    // An uploaded image bills one page a frame on every option (owner decision 2026-12-07): its OCR text and decoded area
+    // are not measured for billing.
     const scratchDir = await mkdtemp(path.join(tmpdir(), "docslurp-extract-ocr-"));
     const outputPath = path.join(scratchDir, "ocr.md");
     try {

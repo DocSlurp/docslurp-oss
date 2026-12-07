@@ -110,3 +110,25 @@ describe("profile page equivalents match the shared billing functions", () => {
     });
   }
 });
+
+describe("an uploaded image is one page on every option (owner decision 2026-12-07)", () => {
+  it("a giant image quotes 1 page and carries no page equivalents", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const table = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+    const crc = (bytes) => { let x = 0xffffffff; for (const b of bytes) x = table[(x ^ b) & 255] ^ (x >>> 8); return (x ^ 0xffffffff) >>> 0; };
+    const chunk = (type, data) => {
+      const length = Buffer.alloc(4); length.writeUInt32BE(data.length);
+      const body = Buffer.concat([Buffer.from(type), data]);
+      const sum = Buffer.alloc(4); sum.writeUInt32BE(crc(body));
+      return Buffer.concat([length, body, sum]);
+    };
+    const [width, height] = [4_000, 6_000];
+    const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8;
+    const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header),
+      chunk("IDAT", deflateSync(Buffer.alloc((width + 1) * height))), chunk("IEND", Buffer.alloc(0))]);
+    const profile = estimator.profile({ name: "newspaper.png", size: png.length }, new Uint8Array(png));
+    assert.equal(profile.kind, "image");
+    assert.equal(profile.pages, 1);
+    assert.equal(profile.pdf, undefined);
+  });
+});

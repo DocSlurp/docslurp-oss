@@ -1,13 +1,12 @@
-import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, imageAreaEquivalents, pagedTextEquivalents, pageTextEquivalents, pricing } from "@docslurp/shared";
+import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pagedTextEquivalents, pageTextEquivalents, pricing } from "@docslurp/shared";
 
 import type { Document } from "../models.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { formatNeedsMeasuredPages } from "./office-page-count.js";
-import { ocrMaxLongEdge } from "../ocr/engine.js";
 import { MAX_MEASURED_PDF_PAGES, splitProcessedPdfPages } from "./pdf-page-count.js";
 
-/** Formats whose pages are real pages (PDF pages, image frames): the dense-page allowance applies to their text. */
-const PAGED_FORMATS = new Set(["pdf", "image"]);
+/** Formats whose pages are real pages (PDF pages): the dense-page allowance applies to their text. */
+const PAGED_FORMATS = new Set(["pdf"]);
 
 /** Pages a document may measure as, in page equivalents; more is refused rather than capped. */
 export const MAX_PAGE_EQUIVALENTS = MAX_MEASURED_PDF_PAGES;
@@ -29,10 +28,10 @@ export interface ExtractedPageEquivalents {
  * Measures what each extracted page holds and bills it, recorded as page equivalents (db/page-equivalents.ts), which raise
  * billing_pages; the extra pages are then authorized against the balance.
  *
- * - PDF pages and image frames: each form-feed page's characters (pagedTextEquivalents: white space runs as one, line
- *   breaks not counted, since they are our extractor's formatting), and for an uploaded image each frame's area as the OCR
- *   read takes it. billing_pages is page_count plus each page's extra equivalents. A PDF page's area is recorded only where
- *   a reader renders it (pipeline/pdf-asset-cache.ts, from the rendered pixels); the page box never bills area here.
+ * - PDF pages: each form-feed page's characters (pagedTextEquivalents: white space runs as one, line breaks not counted,
+ *   since they are our extractor's formatting). billing_pages is page_count plus each page's extra equivalents. A PDF
+ *   page's area is recorded only where a reader renders it (pipeline/pdf-asset-cache.ts); the page box never bills here.
+ * - Uploaded images: every frame is one page on every option (owner decision 2026-12-07), so nothing is measured here.
  * - Whole-document text formats (HTML, text, CSV, JSON, LaTeX): the text rule over all of their text, reconciled with
  *   page_count, which is that rule over the source.
  *
@@ -45,7 +44,6 @@ export async function recordExtractedPageEquivalents(
   document: Document,
   format: string,
   markdown: string,
-  frames: ReadonlyArray<{ pageNumber: number; sourceWidth?: number; sourceHeight?: number }> = [],
   options: {
     /**
      * The PDF extractor whose output this is: its pages are split by its form-feed convention (splitProcessedPdfPages), so
@@ -55,21 +53,19 @@ export async function recordExtractedPageEquivalents(
     extractor?: string;
   } = {},
 ): Promise<ExtractedPageEquivalents | null> {
-  if (formatNeedsMeasuredPages(format)) return null;
+  // An uploaded image bills one page a frame whatever its text or size (owner decision 2026-12-07): Text never reads it,
+  // and a reader's OCR or model output must not make the same image bill differently by option.
+  if (formatNeedsMeasuredPages(format) || format === "image") return null;
   const paged = PAGED_FORMATS.has(format);
   // The installed pricing provider's dense-page allowance (core's default: DEFAULT_PAGE_EQUIVALENT_ALLOWANCE) for paged documents.
   const allowance = paged ? pricing().pageEquivalentAllowance : 1;
-  // A PDF splits by its extractor's convention; an image's OCR frames are separated; whole-document text is measured joined.
+  // A PDF splits by its extractor's convention; whole-document text is measured joined.
   const pages = format === "pdf" ? splitProcessedPdfPages(markdown, options.extractor ?? "poppler-text")
-    : format === "image" ? markdown.split("\f")
     : stripTrailingPageBreak(markdown).split("\f");
-  const area = new Map(frames.filter((frame) => frame.sourceWidth && frame.sourceHeight)
-    // As the OCR read takes the frame (its long-edge cap): the work a frame costs, not the size it was uploaded at.
-    .map((frame) => [frame.pageNumber, imageAreaEquivalents(frame.sourceWidth!, frame.sourceHeight!, ocrMaxLongEdge())]));
   const rows = pages.map((text, index) => ({
     pageNumber: index + 1,
     text: paged ? pagedTextEquivalents(text) : pageTextEquivalents(text),
-    area: area.get(index + 1) ?? 1,
+    area: 1,
   }));
   // HTML, text, CSV, JSON and LaTeX have no structural pages: the text rule over all of their extracted text is the whole
   // count (the rule their page_count already is), never pages added to page_count.

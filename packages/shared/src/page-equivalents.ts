@@ -2,13 +2,14 @@ import { measuredTextPages, pagedTextPages } from "./media-upload-estimate.js";
 
 /**
  * Page equivalents: what a page costs to process, measured from what was actually extracted or read, never from the
- * document's metadata. A PDF page or image frame counts as the larger of 1, its extracted text by characters
+ * document's metadata. A PDF page counts as the larger of 1, its extracted text by characters
  * (TEXT_PAGE_CHARS a page, white space runs as one: pagedTextEquivalents) and the area of the pixels a reader read, against
  * a standard page (readAreaEquivalents). Line breaks do not count on such a page: they are our extractors' formatting, so
  * the same page counts the same on every option. Text, HTML and Office files keep the whole text rule (TEXT_PAGE_LINES
  * lines or TEXT_PAGE_CHARS characters a page), whose line breaks are the customer's. Packing a book onto one page (tiny or
  * invisible text, text outside the visible box) counts as the pages of text it holds. This is a measurement only; prices
- * are applied elsewhere.
+ * are applied elsewhere. An uploaded image is one page a frame on every option, whatever it holds (owner decision
+ * 2026-12-07): billing measures neither its text nor its size.
  */
 
 /**

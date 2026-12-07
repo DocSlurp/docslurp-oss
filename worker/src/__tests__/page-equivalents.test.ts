@@ -198,23 +198,15 @@ describe("stuffed PDFs bill the text extraction actually produced", () => {
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(PAGE_AREA_EQUIVALENTS_CAP + 1);
   });
 
-  it("an uploaded image's frames count their area as the OCR reads them, and their text", async () => {
+  it("an uploaded image bills one page a frame on every option, whatever its text or size (owner decision 2026-12-07)", async () => {
     const image = { declaredMimeType: "image/tiff", sniffedMimeType: "image/tiff", mimeType: "image/tiff", format: "image", container: null, encoding: null, mismatch: "none" };
-    // At the default read cap (2,000 px long edge) any frame is one page of area: a 20,000 px frame and a blank 1700x2200 scan.
-    const ordinary = await documentRun(2, "image/tiff", image);
-    const measured = (await recordExtractedPageEquivalents(ordinary.state, ordinary.document, "image", "frame one\fframe two",
-      [{ pageNumber: 1, sourceWidth: 20_000, sourceHeight: 20_000 }, { pageNumber: 2, sourceWidth: 1_700, sourceHeight: 2_200 }]))!;
-    expect(measured.equivalents).toBe(2);
-    // Nothing above one page per frame: billing_pages is not raised (the frames bill as their OCR reads, one Rich page each).
-    expect((await loadFixtureDocument(store, ordinary.documentId))!.billingPages).toBeNull();
-    // A raised read cap reads more pixels: the large frame counts 2 there.
+    // A dense OCR read (20,000 characters on frame 1) of a giant frame, even at a raised read cap, measures nothing.
     vi.stubEnv("DOCSLURP_OCR_MAX_LONG_EDGE", "4000");
     try {
-      const raised = await documentRun(2, "image/tiff", image);
-      const big = (await recordExtractedPageEquivalents(raised.state, raised.document, "image", "frame one\fframe two",
-        [{ pageNumber: 1, sourceWidth: 20_000, sourceHeight: 20_000 }]))!;
-      expect(big.equivalents).toBe(3);
-      expect((await loadFixtureDocument(store, raised.documentId))!.billingPages).toBe(3);
+      const { state, document, runId, documentId } = await documentRun(2, "image/tiff", image);
+      expect(await recordExtractedPageEquivalents(state, document, "image", `${"word ".repeat(4_000)}\fframe two`)).toBeNull();
+      expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
+      expect(await billedFastPages(runId, documentId)).toBe(2);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -312,20 +304,6 @@ describe("dense-page allowance (owner decision 2026-11-05): paged pages bill 1 u
     expect(measured).toMatchObject({ equivalents: 7, billed: 5, densePages: [1] });
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(5);
     expect(await billedFastPages(runId, documentId)).toBe(5);
-  });
-
-  it("image frames get the same allowance; area still bills in full", async () => {
-    vi.stubEnv("DOCSLURP_OCR_MAX_LONG_EDGE", "4000");
-    try {
-      const { state, document, documentId } = await documentRun(2, "image/tiff");
-      const measured = (await recordExtractedPageEquivalents(state, document, "image", `${"w".repeat(2 * 3_500)}\fshort`, [
-        { pageNumber: 2, sourceWidth: 8_000, sourceHeight: 8_000 }, // read at 4,000 px: 960 x 960 pt, 2 standard pages of area
-      ]))!;
-      expect(measured.billed).toBe(1 + 2);
-      expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(3);
-    } finally {
-      vi.unstubAllEnvs();
-    }
   });
 
   it("a twice-Letter page read at a raised cap bills 2: the allowance covers text, never area", async () => {
@@ -682,13 +660,19 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
     expect(bill(prose(3 * 3_500 + 10))).toBe(4);
   });
 
-  it("an Auto image upload bills 6 for the Latin newspaper, through the page basis", async () => {
+  it("one dense image bills 1 on Text, Auto and Smartest: before, Auto billed its OCR text (6) and the others 1", async () => {
     const image = { declaredMimeType: "image/jpeg", sniffedMimeType: "image/jpeg", mimeType: "image/jpeg", format: "image", container: null, encoding: null, mismatch: "none" };
-    const { state, document, runId, documentId } = await documentRun(1, "image/jpeg", image);
-    const measured = (await recordExtractedPageEquivalents(state, document, "image", ocrLines(960).join("\n"), [{ pageNumber: 1, sourceWidth: 3_000, sourceHeight: 4_500 }]))!;
-    expect(measured).toMatchObject({ equivalents: 6, billed: 6, densePages: [1] });
-    expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(6);
-    expect(await billedFastPages(runId, documentId)).toBe(6);
+    const newspaper = ocrLines(960).join("\n");
+    expect(bill(newspaper)).toBe(6); // what the OCR text holds; no longer billed for an uploaded image
+    const options = { text: { quality: "fastest", readScans: false }, auto: { quality: "fastest", readScans: true }, smartest: { quality: "smartest" } };
+    for (const [option, settings] of Object.entries(options)) {
+      const { state, document, runId, documentId } = await documentRun(1, "image/jpeg", image);
+      await db.exec(`update project_runs set pipeline = '${JSON.stringify({ ...defaultPipelineFeatures, ...settings })}' where id = '${runId}'`);
+      // Auto's OCR text, Smartest's model read and Text's empty read all measure nothing for an uploaded image.
+      for (const text of [newspaper, "", "漢".repeat(17_000)]) expect(await recordExtractedPageEquivalents(state, document, "image", text)).toBeNull();
+      expect((await loadFixtureDocument(store, documentId))!.billingPages, option).toBeNull();
+      expect(await billedFastPages(runId, documentId), option).toBe(1);
+    }
   });
 
   it("a Chinese newspaper page of about 17,000 characters bills 16 before and after: the CJK weight, not line breaks", () => {
@@ -720,7 +704,7 @@ describe("a page box never bills area at extraction: only read pixels do (audit 
     expect(pageAreaEquivalentsPt(1_224, 1_584)).toBe(4);
     expect(pageAreaEquivalentsPt(14_400, 14_400)).toBe(PAGE_AREA_EQUIVALENTS_CAP);
     const { state, document, runId, documentId } = await documentRun(3);
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", "\f\fA short caption", [], { extractor: "vm-pdf" }))!;
+    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", "\f\fA short caption", { extractor: "vm-pdf" }))!;
     expect(measured).toMatchObject({ pages: 3, equivalents: 3, billed: 3, billingPages: null });
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
     expect(await billedFastPages(runId, documentId)).toBe(3);
@@ -729,7 +713,7 @@ describe("a page box never bills area at extraction: only read pixels do (audit 
   it("an unfunded run is not paused by a giant page box: nothing extra is measured", async () => {
     setSpendCheckConfig({ enabled: true, pages: 25, credits: 10 });
     const { state, document, runId } = await documentRun(1, "application/pdf", pdfFacts, { org: "o3", project: "w3" });
-    await expect(recordExtractedPageEquivalents(state, document, "pdf", "caption", [], { extractor: "vm-pdf" })).resolves.toMatchObject({ billed: 1 });
+    await expect(recordExtractedPageEquivalents(state, document, "pdf", "caption", { extractor: "vm-pdf" })).resolves.toMatchObject({ billed: 1 });
     expect((await db.query<{ control_state: string | null }>(`select control_state from project_runs where id = '${runId}'`)).rows[0]!.control_state).not.toBe("paused");
   });
 
@@ -739,7 +723,7 @@ describe("a page box never bills area at extraction: only read pixels do (audit 
     const { markdown, strippedFrontmatterLines } = sanitizeExtractedMarkdown(raw);
     expect(strippedFrontmatterLines).toBe(0);
     expect(processedPdfPages(markdown, "vm-pdf")).toBe(5);
-    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", markdown, [], { extractor: "vm-pdf" }))!;
+    const measured = (await recordExtractedPageEquivalents(state, document, "pdf", markdown, { extractor: "vm-pdf" }))!;
     expect(measured).toMatchObject({ pages: 5, billed: 5 });
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBeNull();
     const markdown2 = "caption\f\f\f";
