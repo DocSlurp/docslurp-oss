@@ -120,11 +120,17 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
       dropped++;
       continue;
     }
-    // Control, format and direction characters read as spaces; the context block's delimiters (`<<<`, `>>>`) never pass.
-    // eslint-disable-next-line no-control-regex
-    // Invisible tag characters and variation selectors too: a model reads what a person cannot see.
-    const trimmed = lineText.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu, " ")
-      .replace(/<{3,}|>{3,}/g, " ").replace(/\s+/g, " ").trim();
+    // A line that is not well-formed UTF-16 (a lone surrogate) is dropped whole. NFKC folds full-width and other
+    // compatibility look-alikes first, so `＜＜＜` cannot dodge the delimiter strip. Then every control, format,
+    // surrogate, private-use and unassigned character, plus invisible fillers (combining grapheme joiner, Hangul
+    // fillers, braille blank, variation selectors), reads as a space: a model reads what a person cannot see.
+    // The context block's delimiters (`<<<`, `>>>`) never pass.
+    // In a `u` regex, \p{Cs} matches only an unpaired surrogate.
+    const trimmed = !/\p{Cs}/u.test(lineText)
+      ? lineText.normalize("NFKC")
+        .replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uffa0\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, " ")
+        .replace(/<{3,}|>{3,}/g, " ").replace(/\s+/g, " ").trim()
+      : "";
     if (!trimmed || trimmed.length > MAX_FURNITURE_TEXT_CHARS) { dropped++; continue; }
     const count = perPage.get(page as number) ?? 0;
     if (count >= MAX_FURNITURE_LINES_PER_PAGE || lines.length >= MAX_FURNITURE_LINES) {

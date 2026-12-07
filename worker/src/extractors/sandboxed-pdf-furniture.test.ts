@@ -53,6 +53,31 @@ describe("sandboxed PDF furniture", () => {
     }
   });
 
+  it("keeps each batch file's furniture on that file's own job", async () => {
+    const { acceptSandboxedPdfBatchEvent, batchFileJob } = await import("./sandboxed-pdf-batch.js");
+    const batch = { scope: { orgId: "o", runId: "r" }, options: { math: false, figures: false, furniture: true as const },
+      files: [{ documentId: "d0", input: "/a.pdf", output: "/a.md", estimatedPages: 1 }, { documentId: "d1", input: "/b.pdf", output: "/b.md", estimatedPages: 2 }] } as never;
+    const line = (page: number, text: string) => ({ type: "line", page, edge: "top", text });
+    acceptSandboxedPdfBatchEvent(batch, { index: 1, phase: "text", pages: 2, result: { ...base, furniture: stream(line(2, "Second file footer")) } });
+    acceptSandboxedPdfBatchEvent(batch, { index: 0, phase: "text", pages: 1, result: { ...base, furniture: stream(line(1, "First file header")) } });
+    expect(sandboxedPdfFurniture(batchFileJob(batch, 0)!)?.lines.map((l) => l.text)).toEqual(["First file header"]);
+    expect(sandboxedPdfFurniture(batchFileJob(batch, 1)!)?.lines.map((l) => [l.page, l.text])).toEqual([[2, "Second file footer"]]);
+  });
+
+  it("drops later files' furniture unread once a batch has sent its total furniture budget", async () => {
+    const { acceptSandboxedPdfBatchEvent, batchFileJob, MAX_BATCH_FURNITURE_BYTES } = await import("./sandboxed-pdf-batch.js");
+    const files = [0, 1, 2].map((i) => ({ documentId: `d${i}`, input: `/${i}.pdf`, output: `/${i}.md`, estimatedPages: 1 }));
+    const batch = { scope: { orgId: "o", runId: "r" }, options: { math: false, figures: false, furniture: true as const }, files } as never;
+    const filler = stream(header(1)) + " ".repeat(Math.ceil(MAX_BATCH_FURNITURE_BYTES / 2));
+    acceptSandboxedPdfBatchEvent(batch, { index: 0, phase: "text", pages: 1, result: { ...base, furniture: filler } });
+    acceptSandboxedPdfBatchEvent(batch, { index: 1, phase: "text", pages: 1, result: { ...base, furniture: filler } });
+    acceptSandboxedPdfBatchEvent(batch, { index: 2, phase: "text", pages: 1, result: { ...base, furniture: stream(header(1)) } });
+    expect(batchFileJob(batch, 0)!.furniture).toBe(true);
+    expect(batchFileJob(batch, 1)!.furniture).toBeUndefined();
+    expect(batchFileJob(batch, 2)!.furniture).toBeUndefined();
+    expect(sandboxedPdfFurniture(batchFileJob(batch, 2)!)).toBeUndefined();
+  });
+
   it("re-sends the validated lines, not the guest's bytes, for a stored batch result", () => {
     const job: SandboxedPdfJob = { input: "/a", output: "/b", furniture: true };
     acceptSandboxedPdfResult(job, { ...base, furniture: stream({ ...header(1), text: "  Form\u0007 DS-4417  " }, { type: "end", lines: 1, truncated: false }) }, 1);

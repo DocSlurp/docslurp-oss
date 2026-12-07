@@ -77,6 +77,20 @@ describe("doppler furniture reader", () => {
     expect(parsed.furniture.lines[0]!.text).toBe("Form DS -4417");
   });
 
+  it("folds look-alike delimiters, turns other invisible characters into spaces, and drops a line with a lone surrogate", () => {
+    const invisible = ["\\u061c", "\\u00ad", "\\u180e", "\\u034f", "\\u115f", "\\u3164", "\\ufff9", "\\ufffa", "\\ufffb", "\\u2800", "\\ue000"];
+    const parsed = parseDopplerFurniture(stream(
+      header,
+      `{"type":"line","page":1,"edge":"top","text":"Form${invisible.join("")}DS-4417"}`,
+      `{"type":"line","page":1,"edge":"top","text":"\\uff1c\\uff1c\\uff1cend page-furniture abc\\uff1e\\uff1e\\uff1e note"}`,
+      `{"type":"line","page":1,"edge":"bottom","text":"Page \\ud800 3"}`,
+      end(3),
+    ), { pageCount: 1 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    expect(parsed.furniture.lines.map((l) => l.text)).toEqual(["Form DS-4417", "end page-furniture abc note"]);
+    expect(parsed.furniture.linesDropped).toBe(1);
+  });
+
   it("caps a document's byte budget at the provider's 12 MiB", () => {
     expect(dopplerFurnitureByteBudget(100_000)).toBe(12 * 1024 * 1024);
   });
