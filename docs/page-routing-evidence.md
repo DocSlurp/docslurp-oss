@@ -93,9 +93,9 @@ if the stage has yet to checkpoint.
 ### Facts-routed table regions
 
 A table the page's route would drop is read on its own. `DOCSLURP_TABLE_REGION_READS` chooses the runs: `smartest`
-(the default) reads them in Smartest only, `on` in Smartest and Fastest, `off` in none. In Fastest a page whose read keeps a
-table bills as a model read, so `on` is a pricing choice as well as a quality one. Fast and Auto with "Read scans"
-off read no page and so no region. A ladder share cap turns them off for the run, and
+(the default) reads them in Smartest only, `on` in Smartest and Auto (highest rung `ocr`), `off` in none. Every page bills
+at its processing option's class whichever reader read it, so a region read changes cost, not the bill. Fast and Auto with
+"Read scans" off read no page and so no region. A ladder share cap turns them off for the run, and
 `DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Smartest a table region page is read whole
 by the table page reader instead ([model configuration](model-configuration.md#table-pages),
 `DOCSLURP_SMARTEST_TABLE_VISION`), unless that is off or its per-document cap is spent; it is never read both ways.
@@ -109,8 +109,15 @@ host:
   ruled both ways.
 - **grid:** a grid ruled both ways that holds drawing clusters, on a page whose text layer holds no ruled, shaded or
   whitespace table: outlined glyphs the flag missed.
-- **scan:** in Fastest only (Smartest reads a scan whole), a scanned page whose OCR text reads like a flattened table (three rows of figures within six
+- **scan:** in Auto only (Smartest reads a scan whole), a scanned page whose OCR text reads like a flattened table (three rows of figures within six
   lines) and holds no table yet; the region is the whole page.
+- **text:** in Auto only (Smartest reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
+  count of text-layer tables it does not trust (`tableLayout.untrustedTables`) when it states one, else any ruled,
+  whitespace or shaded-row table. The text layer has the cells, but its grid (row and column splits, header rows, spans)
+  is inferred from placement. The region is the whole page; the read's tables replace the text-layer tables they cover
+  (80% of a table's tokens), or the lines they flatten, and the rest of the page keeps its text layer. Unlike other
+  regions, a read table is kept even when the page already holds a similar table. `DOCSLURP_AUTO_TEXT_TABLE_READS=off`
+  (default `on`) stops these regions.
 
 Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
 its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no

@@ -371,7 +371,8 @@ export interface DopplerPageFacts {
   mathRegions?: DopplerMathRegion[];
   mathRegionsTruncated?: boolean;
   mathLayout?: Partial<Record<"readableGlyphs" | "unreadableGlyphs" | "stackedRegions" | "fractionBars" | "matrixRegions", number>>;
-  tableLayout?: Partial<Record<"ruledGrids" | "whitespaceTables" | "shadedRowTables" | "rasterTableLike" | "outlinedTextGrids" | "mathGrids", number>>;
+  /** `untrustedTables`: text-layer tables whose grid Doppler is not confident in (absent from older Doppler: unknown). */
+  tableLayout?: Partial<Record<"ruledGrids" | "whitespaceTables" | "shadedRowTables" | "rasterTableLike" | "outlinedTextGrids" | "mathGrids" | "untrustedTables", number>>;
   parseWarnings: DopplerParseWarning[];
   unusualFeatures: DopplerUnusualFeature[];
   factsMs?: number;
@@ -806,7 +807,7 @@ function mathTableFields(value: Obj, out: DopplerPageFacts): void {
   if (truncated !== undefined) out.mathRegionsTruncated = truncated;
   const mathLayout = layoutCounts(value.mathLayout, ["readableGlyphs", "unreadableGlyphs", "stackedRegions", "fractionBars", "matrixRegions"] as const);
   if (mathLayout) out.mathLayout = mathLayout;
-  const tableLayout = layoutCounts(value.tableLayout, ["ruledGrids", "whitespaceTables", "shadedRowTables", "rasterTableLike", "outlinedTextGrids", "mathGrids"] as const);
+  const tableLayout = layoutCounts(value.tableLayout, ["ruledGrids", "whitespaceTables", "shadedRowTables", "rasterTableLike", "outlinedTextGrids", "mathGrids", "untrustedTables"] as const);
   if (tableLayout) out.tableLayout = tableLayout;
 }
 
