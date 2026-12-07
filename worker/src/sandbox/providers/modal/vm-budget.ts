@@ -1,4 +1,4 @@
-import { SandboxRunError } from "../../types.js";
+import { SandboxInfrastructureError, SandboxRunError } from "../../types.js";
 
 /**
  * The parser VMs one worker process may run at once, across all its activities' sessions (VM pool follow-up). Each VM
@@ -29,13 +29,16 @@ export class VmBudget {
   }
 
   /**
-   * Take a token, waiting while every one is held. `abandoned()` true (the session closed) ends the wait with a throw, and
+   * Take a token, waiting while every one is held. `abandoned()` true (the session closed) ends the wait with a
+   * SandboxInfrastructureError, and
    * an abort of `signal` ends it with SandboxRunError("aborted") (recheck T #2).
    */
   async acquire(abandoned: () => boolean, signal?: AbortSignal, self?: VmBudgetMember): Promise<void> {
     const check = () => {
       if (signal?.aborted) throw new SandboxRunError("modal sandbox command aborted");
-      if (abandoned()) throw new Error("parser VM session closed while waiting for a VM");
+      // The session closed before this command ran (another document's sandbox failure can close it): the sandbox's
+      // failure, a plain retry, never a verdict on the waiting document.
+      if (abandoned()) throw new SandboxInfrastructureError("parser VM session closed while waiting for a VM", undefined, { sessionLevel: true });
     };
     while (this.used >= this.limit) {
       check();

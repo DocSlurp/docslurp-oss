@@ -1845,10 +1845,16 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             if (!isExecTimeout(sdk, error) && !isControlDeadline(error)) transport = error;
           }
           if (code !== 0) {
+            // Our own side already stopping this VM (the session closing, which terminates busy lanes too, or the lane
+            // terminated) is why the kill could not verify, not the document: when Modal runs out of sandboxes, one
+            // document's failed VM closes the shared session under every other document's running command (2026-12-06).
+            const stoppedByUs = closed || lane.dead;
             await terminate().catch(() => {});
             // Only the exec failing to run is the sandbox's. Processes the command left that survive the kill, or that stall
             // it, are its document's doing (recheck S #2b): that document fails, once; the VM is gone either way.
             if (transport !== undefined) throw new SandboxInfrastructureError("parser VM leftover kill could not run; VM terminated", undefined, { cause: transport });
+            // Retried, but still the strike of the document whose command ran, so a stalling document stays bounded.
+            if (stoppedByUs) throw new SandboxInfrastructureError("parser VM stopped while its leftover kill ran; VM terminated", undefined, { afterCommand: true });
             throw new SandboxOutputError("processes this document's parser command left in the VM could not be killed; VM terminated");
           }
         }
@@ -2043,7 +2049,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               await killParserUserProcesses();
               markCleaned();
               // Only what this command created or changed comes back.
-              if (closed || lane.dead) throw new Error("parser VM session closed before download");
+              // The session closing under a finished command is the sandbox's failure, retried (with the document's strike).
+              if (closed || lane.dead) throw new SandboxInfrastructureError("parser VM session closed before download", undefined, { afterCommand: true });
               await staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
               const usage = meterLane(lane);
               // This is an upper bound at the configured limit. The SDK reports no actual CPU time.
