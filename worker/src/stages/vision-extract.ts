@@ -3,7 +3,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
+import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -1069,8 +1069,9 @@ export class VisionExtractStage implements Stage {
               const existing = texts.get(pageNumber) ?? "";
               const kept: string[] = [];
               for (const table of regionReadTables(text)) {
-                // The page already holds this table (its own read found it).
-                if (pageHoldsTable(existing, table)) {
+                // The page already holds this table (its own read found it). A text-layer table region is read because the
+                // page's own tables may be wrong: its read replaces them (replaceTextLayerTables) and is never dropped here.
+                if (region.source !== "text" && pageHoldsTable(existing, table)) {
                   console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
                   continue;
                 }
@@ -3134,6 +3135,11 @@ export class VisionExtractStage implements Stage {
         // A scanned page's OCR flattened the tables into lines: each takes the place of its own rows, the rest stays.
         if (output.mixedRasterRegion.source === "scan" && existing.trim()) {
           markdown = replaceFlattenedRows(existing, tables);
+          append = false;
+        }
+        // A born-digital page's text-layer tables: the read's tables take the place of those they cover, the rest stays.
+        if (output.mixedRasterRegion.source === "text" && existing.trim()) {
+          markdown = replaceTextLayerTables(existing, tables);
           append = false;
         }
       }

@@ -1322,10 +1322,11 @@ export const mixedRasterRegionSchema = z.object({
   heightPt: z.number().positive(),
   /**
    * `table`: a facts-routed table region (worker lib/table-region.ts), read with the table-region prompt and kept only when
-   * the read is a table. Absent: a mixed raster region (any content). `source` says what found it, for the record.
+   * the read is a table. Absent: a mixed raster region (any content). `source` says what found it: `scan` and `text`
+   * (a born-digital page's text-layer tables) also decide how the read's tables are placed in the page.
    */
   kind: z.literal("table").optional(),
-  source: z.enum(["raster", "outlined", "grid", "scan"]).optional(),
+  source: z.enum(["raster", "outlined", "grid", "scan", "text"]).optional(),
 });
 
 export const adaptivePageRoutingEntrySchema = z.object({
