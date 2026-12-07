@@ -212,8 +212,8 @@ describe("a Smartest table page through final page assembly", () => {
   const read = "<table><thead><tr><th>Region</th><th>Units</th><th>Value</th></tr></thead><tbody><tr><td>North</td><td>12</td><td>4.1</td></tr></tbody></table>";
 
   // A slide whose values sit under drawn black boxes: its text layer holds them, the image (so the read) shows empty cells.
-  const coveredLayer = `${native}\n\nUnits shipped 136,000\n\nNote Do not tell compliance.`;
-  const coveredRead = "<table><tbody><tr><td>Units shipped</td><td></td></tr><tr><td>Note</td><td></td></tr></tbody></table>";
+  const coveredLayer = `${native}\n\nPallets received 4,210\n\nRemarks Two crates were damaged in transit.`;
+  const coveredRead = "<table><tbody><tr><td>Pallets received</td><td></td></tr><tr><td>Remarks</td><td></td></tr></tbody></table>";
 
   it.each(["read", "failed", "covered"])("the page's %s read is merged like any vision read (a failed one keeps the text layer)", async (outcome) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
@@ -272,8 +272,8 @@ describe("a Smartest table page through final page assembly", () => {
       const text = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (outcome === "covered") {
         // Content under a cosmetic cover is shown: each empty cell takes the value the text layer holds for its row.
-        expect(text).toContain("<td>Units shipped</td><td>136,000</td>");
-        expect(text).toContain("<td>Note</td><td>Do not tell compliance.</td>");
+        expect(text).toContain("<td>Pallets received</td><td>4,210</td>");
+        expect(text).toContain("<td>Remarks</td><td>Two crates were damaged in transit.</td>");
       } else if (outcome === "read") {
         expect(text).toContain("<td>North</td>");
         expect(text).not.toContain("| North | 12 | 4.1 |");
