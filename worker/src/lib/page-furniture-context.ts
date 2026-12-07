@@ -98,7 +98,8 @@ export function droppedPageFurniture(args: {
   let wholeFinal: PageText | null = null;
   for (const pageNumber of [...pages].sort((a, b) => a - b)) {
     const own = sourceLines.get(pageNumber);
-    const lines = own?.length ? own : [...(args.fallbackLines?.get(pageNumber) ?? [])];
+    const fromFallback = !own?.length;
+    const lines = fromFallback ? [...(args.fallbackLines?.get(pageNumber) ?? [])] : own!;
     if (!lines.length) continue;
     const ownFinal = finalLines.get(pageNumber);
     const final = ownFinal?.length
@@ -106,6 +107,8 @@ export function droppedPageFurniture(args: {
       : (wholeFinal ??= pageText(args.final.blocks.map((block) => block.text).join("\n")));
     const finalKey = final.key;
     const finalWords = final.words;
+    // OCR misreads a line vision kept ("Exarnple Corp"): its words look missing, but it nearly matches a final line.
+    const finalLineKeys = fromFallback ? (ownFinal ?? []).map(furnitureKey).filter((key) => key.length >= 3) : [];
     const edges = lines.length <= EDGE_LINES * 2
       ? lines.map((line, index) => ({ line, index }))
       : [...lines.slice(0, EDGE_LINES).map((line, index) => ({ line, index })),
@@ -119,8 +122,9 @@ export function droppedPageFurniture(args: {
       if (seen.has(key) || finalKey.includes(key)) continue;
       const words = furnitureWords(line);
       if (!words.length || words.filter((word) => finalWords.has(word)).length / words.length >= MAX_WORD_COVERAGE) continue;
+      if (fromFallback && finalLineKeys.some((finalLine) => nearMatch(key, finalLine))) continue;
       seen.add(key);
-      kept.push(line);
+      kept.push(stripMarkdownMarkers(line));
     }
     if (kept.length) result.set(pageNumber, kept);
   }
@@ -157,13 +161,43 @@ export function furniturePagesOf(furniture: ReadonlyMap<number, readonly string[
   return [...furniture].filter(([, lines]) => lines.some((line) => furnitureKey(line).includes(key))).map(([page]) => page).sort((a, b) => a - b);
 }
 
-/** Each page's non-empty, trimmed lines from page-separated (form feed) Markdown; empty when the pages do not split. */
-export function pageLinesFromMarkdown(markdown: string, pageCount: number): Map<number, string[]> {
+/**
+ * The wanted pages' non-empty, trimmed lines from page-separated (form feed) Markdown; empty when the text does not split
+ * into exactly `pageCount` pages.
+ */
+export function pageLinesFromMarkdown(markdown: string, pageCount: number, wanted: ReadonlySet<number>): Map<number, string[]> {
   const pages = splitTextIntoPagesStrict(markdown, pageCount);
   const result = new Map<number, string[]>();
   pages?.forEach((text, index) => {
+    if (!wanted.has(index + 1)) return;
     const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
     if (lines.length) result.set(index + 1, lines);
   });
   return result;
+}
+
+/** Leading heading and list markers and emphasis asterisks or underscores removed: the line as printed. */
+function stripMarkdownMarkers(line: string): string {
+  return line.replace(/^(?:#{1,6}\s+|[-*+]\s+|>\s*)/, "").replace(/(\*\*|__|\*|_)(\S(?:.*?\S)?)\1/g, "$2").trim() || line;
+}
+
+/** Two keys within one edit per eight characters of each other (and of similar length): the same line read twice. */
+export function nearMatch(a: string, b: string): boolean {
+  if (a === b) return true;
+  const longer = Math.max(a.length, b.length);
+  const budget = Math.floor(longer / 8);
+  if (budget === 0 || Math.abs(a.length - b.length) > budget || longer > 400) return false;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    let rowMin = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const value = Math.min(previous[j]! + 1, current[j - 1]! + 1, previous[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+      current.push(value);
+      if (value < rowMin) rowMin = value;
+    }
+    if (rowMin > budget) return false;
+    previous = current;
+  }
+  return previous[b.length]! <= budget;
 }

@@ -268,13 +268,14 @@ export class StructuredExtractStage implements Stage {
     // Pages with no text before vision (an image-only page read straight by vision): the first pass's Markdown (its OCR
     // text, page-separated) is the only earlier read of them that still has the running header and footer.
     const sourcePages = new Set(source.blocks.filter((block) => block.text.trim()).map((block) => block.pageNumber));
+    const emptyPages = new Set(pages.filter((page) => !sourcePages.has(page)));
     let fallbackLines: Map<number, string[]> | undefined;
-    const firstPassUri = pages.some((page) => !sourcePages.has(page))
+    const firstPassUri = emptyPages.size
       ? state.artifactLedger.readDocument(documentId, DOPPLER_MARKDOWN_SLOT)
       : undefined;
     if (firstPassUri) {
       try {
-        fallbackLines = pageLinesFromMarkdown(await readExtractedText(this.storage, firstPassUri), pageCount);
+        fallbackLines = pageLinesFromMarkdown(await readExtractedText(this.storage, firstPassUri), pageCount, emptyPages);
       } catch (error) {
         if (findArtifactReadError(error)?.retryable !== false) throw error;
         console.warn(`[structured-extract] document=${documentId} furniture-context first-pass-unreadable`);
