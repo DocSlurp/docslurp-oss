@@ -627,7 +627,7 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
   const bill = (text: string) => billedPageEquivalents(pagedTextEquivalents(text));
   const billBefore = (text: string) => billedPageEquivalents(pageTextEquivalents(text));
 
-  it("a newspaper image OCR'd on Auto (960 OCR lines, about 20,000 characters): 16 before, 6 after", () => {
+  it("a Latin-script newspaper image OCR'd on Auto (960 OCR lines, about 20,000 characters): 16 before, 6 after", () => {
     const ocr = ocrLines(960).join("\n");
     expect(ocr.length).toBeGreaterThan(19_500);
     expect(ocr.length).toBeLessThan(21_000);
@@ -663,7 +663,7 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
     expect(bill(prose(14_000))).toBe(4);
     expect(bill(prose(17_000))).toBe(5);
     expect(bill(prose(20_000))).toBe(6);
-    // CJK keeps its weight: 6,000 East Asian characters count as 18,000.
+    // CJK keeps its weight (unchanged): 6,000 East Asian characters count as 18,000.
     expect(bill("漢".repeat(6_000))).toBe(6);
     // Stuffing with white space buys nothing: it collapses.
     expect(bill(" \n\n\t ".repeat(100_000))).toBe(1);
@@ -672,13 +672,20 @@ describe("fair page counts: characters only on paged formats (audit 2026-12-07)"
     expect(bill(prose(3 * 3_500 + 10))).toBe(4);
   });
 
-  it("an Auto image upload bills 6 for the newspaper, through the page basis", async () => {
+  it("an Auto image upload bills 6 for the Latin newspaper, through the page basis", async () => {
     const image = { declaredMimeType: "image/jpeg", sniffedMimeType: "image/jpeg", mimeType: "image/jpeg", format: "image", container: null, encoding: null, mismatch: "none" };
     const { state, document, runId, documentId } = await documentRun(1, "image/jpeg", image);
     const measured = (await recordExtractedPageEquivalents(state, document, "image", ocrLines(960).join("\n"), [{ pageNumber: 1, sourceWidth: 3_000, sourceHeight: 4_500 }]))!;
     expect(measured).toMatchObject({ equivalents: 6, billed: 6, densePages: [1] });
     expect((await loadFixtureDocument(store, documentId))!.billingPages).toBe(6);
     expect(await billedFastPages(runId, documentId)).toBe(6);
+  });
+
+  it("a Chinese newspaper page of about 17,000 characters bills 16 before and after: the CJK weight, not line breaks", () => {
+    // The audit's 16-equivalent Auto newspaper was a Chinese page: by weighted characters it holds 16 pages either way.
+    const page = Array.from({ length: 960 }, (_, i) => `${i}${"报".repeat(17)}`).join("\n");
+    expect(billBefore(page)).toBe(16);
+    expect(bill(page)).toBe(16);
   });
 
   it("text and HTML files keep the line rule: their line breaks are the customer's", async () => {
