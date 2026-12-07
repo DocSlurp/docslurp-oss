@@ -47,8 +47,8 @@ async function requestBody(model: string, prompt?: string, extra: { priceCeiling
 
 describe("GLM 5.3 Flash vision profile", () => {
   it("replaces only an unset or <OCR> prompt with the transcription template", () => {
-    expect(visionPromptKeyForModel(undefined, GLM)).toBe("page-table-grid");
-    expect(visionPromptKeyForModel("<OCR>", GLM)).toBe("page-table-grid");
+    expect(visionPromptKeyForModel(undefined, GLM)).toBe("page-table-grid-furniture");
+    expect(visionPromptKeyForModel("<OCR>", GLM)).toBe("page-table-grid-furniture");
     expect(visionPromptKeyForModel("layout", GLM)).toBe("layout");
     expect(visionModelProfile(GLM)!.defaultPrompt! in visionPromptTemplates).toBe(true);
   });

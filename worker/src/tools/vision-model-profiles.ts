@@ -8,6 +8,7 @@ import { openRouterReasoningParams, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type Op
 
 import { unwrapWholeMarkdownFence } from "./vision-markdown-fence.js";
 import { normalizeMarkdownMathDelimiters } from "./vision-math-delimiters.js";
+import { stripPageFurniture } from "./vision-page-furniture.js";
 import { insertMissingTableDelimiters } from "./vision-table-delimiter.js";
 import { normalizeVisionWhitespace } from "./vision-whitespace.js";
 
@@ -91,7 +92,23 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "Output only the transcription, with no code fence.",
 ].join("\n");
 
-export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
+/**
+ * PAGE_TABLE_GRID_VISION_PROMPT with page furniture tagged so the reader's postProcess drops it (vision-page-furniture.ts):
+ * the running header, footer and page number go in <page_header>, <page_footer> and <page_number>; captions and footnotes
+ * stay. The exclusions (letterhead, store or company name, document title, headings) came from a first version that
+ * tagged a receipt's merchant name. Measured 2026-12-06 with GLM 5.3 Flash on the production request shape, 2 repeats
+ * each against a same-run control: QC corpus validation (241 cases) qc 85.4 to 87.9, content 88.6 to 89.9, order 87.0 to
+ * 88.7, tables 91.7 to 92.5, math 81.2 to 81.9, hallucinated tokens 6.5 to 4.9; olmOCR-Bench sample (180 pages) headers
+ * and footers 39.7% to 87.3%, arXiv math 88.8% to 89.1%, old scans 38.5% to 40.2%, multi-column 89.0% to 86.2%, long tiny
+ * text 86.6% to 85.2%; olmOCR table tests (40 pages) 93.1% to 92.3% (repeat spread 3.8).
+ */
+export const PAGE_TABLE_GRID_FURNITURE_VISION_PROMPT = PAGE_TABLE_GRID_VISION_PROMPT.replace(
+  "- Form fields as \"Label: value\" lines. Page headers, footers, captions and footnotes stay where they are printed.",
+  "- Form fields as \"Label: value\" lines. Captions and footnotes stay where they are printed.\n" +
+  "- Page furniture: wrap the running page header in <page_header>...</page_header>, the running page footer in <page_footer>...</page_footer> and a printed page number in <page_number>...</page_number>. Furniture is text repeated in the top or bottom margin of a page, such as a journal or book title, a running chapter title, author names, an issue date, a URL, a copyright line or a page number. Do not wrap a letterhead, a company or store name, the document's title, section headings, footnotes or captions.",
+);
+
+export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid" | "page-table-grid-furniture";
 
 export interface OpenRouterProviderPreferences {
   order: string[];
@@ -246,8 +263,10 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
   // hallucinated tokens 0.035 / 0.046, no component down more than 0.006; pareto-inference 0.892); a combined table-span
   // study (17 layouts as digital, 180 dpi and 120 dpi skewed scans; table-encoding@v2 with exact combined spans) 86.8
   // against 84.8, held-out layouts 89.2 against 88.1, and every table found (63/63 against 60-62/63).
+  // Prompt (2026-12-06): page-table-grid-furniture (PAGE_TABLE_GRID_FURNITURE_VISION_PROMPT, measured there); its tags are
+  // dropped by postProcess. Table pages the table page reader reads keep page-table-grid.
   "z-ai/glm-5.3-flash": {
-    defaultPrompt: "page-table-grid",
+    defaultPrompt: "page-table-grid-furniture",
     maxOutputTokens: 8_192,
     maxOutputTokensMode: "ceiling",
     // 2026-12-06: 6 of 1,651 OmniDocBench pages (dense newspaper and magazine table pages, up to 26 tables) came back
@@ -262,7 +281,7 @@ export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>>
     openRouterProvider: { only: [...VISION_GLM_HOSTS], sort: "price", allow_fallbacks: true },
     // ~3% of its pipe tables (course lists, price lists) arrive without the `| --- |` row and would render
     // as literal text; the repair restored them (tables tolerant +0.32 and +0.51 on the affected pages).
-    postProcess: insertMissingTableDelimiters,
+    postProcess: (text) => insertMissingTableDelimiters(stripPageFurniture(text)),
   },
 };
 
