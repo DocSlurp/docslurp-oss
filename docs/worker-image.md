@@ -61,9 +61,8 @@ provider; production) or, for customer-owned execution only, on the worker host 
 Outside the images (a development machine, or a host that runs the worker without them), `bash scripts/install-doppler.sh`
 installs the same pinned Doppler, verified against the sha256 in `worker/doppler.json`: per user with no sudo by default
 (it prints the `DOCSLURP_DOPPLER_BIN_DIR` line), `--system` for `/usr/lib/doppler`, `--docker` for wrappers that run the tools
-in an offline container, and `--check` to verify an install. On Linux the default is the pin's prebuilt release binaries
-(`binaries`: x86_64 and aarch64) and `--docker` uses the pin's published image (`image`, by digest), so neither compiles
-anything. Since v0.2.0 omits a macOS binary (DocSlurp/doppler#83), the installer builds from pinned source on macOS.
+in an offline container, and `--check` to verify an install. The installer uses pinned prebuilt binaries on Linux (x86_64 and aarch64) and Apple silicon (macOS 26 or newer).
+The `--docker` option uses the published image pinned by digest.
 `--from-source` and `--utilities-only` build from source on any platform. A worker in local PDF mode under the bubblewrap parser sandbox
 needs the `--system` location, which is inside the sandbox's read-only `/usr`. PDF text for development, tests and evals
 comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`; see

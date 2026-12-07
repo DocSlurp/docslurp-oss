@@ -1,3 +1,7 @@
+## Doppler pinned to release v0.2.1 (2026-12-07)
+
+The installer uses a checksum-verified prebuilt Doppler archive on Apple silicon running macOS 26 or newer. The tagged Linux release reproduced all 38 routing Markdown, XHTML and streaming HTML fixtures byte for byte.
+
 ## Doppler pinned to release v0.2.0 (2026-12-07)
 
 Doppler v0.2.0 (`afeb22a`) adds opt-in JSON Lines output for Markdown chunks, page boundaries, tables and layout. The worker continues to request its existing Markdown output. The release reproduces all 38 routing Markdown, XHTML and streaming HTML fixtures byte for byte.

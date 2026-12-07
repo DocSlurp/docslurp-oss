@@ -311,9 +311,9 @@ RUN node scripts/write-component-provenance.mjs \
       --doppler worker/doppler.json --doppler-prefix /usr/lib/doppler --doppler-prebuilt \
       --engine-manifest /app/vendor-artifacts/native-pdf/manifest.json
 LABEL io.docslurp.doppler.source="https://github.com/DocSlurp/doppler" \
-      io.docslurp.doppler.commit="afeb22a7e724d81d4a9dfc0cd0c202e5ba205496" \
+      io.docslurp.doppler.commit="22d0a0bf45eace9668e8041a186d466416729bae" \
       io.docslurp.doppler.license="GPL-2.0-or-later" \
-      io.docslurp.doppler.corresponding-source="https://github.com/DocSlurp/doppler/tree/afeb22a7e724d81d4a9dfc0cd0c202e5ba205496" \
+      io.docslurp.doppler.corresponding-source="https://github.com/DocSlurp/doppler/tree/22d0a0bf45eace9668e8041a186d466416729bae" \
       io.docslurp.sbom.native-components="/usr/share/doc/docslurp/sbom/native-components.spdx.json"
 ENV NATIVE_PDF_OCR_MODEL_DIR=${DOCSLURP_NATIVE_PDF_OCR_MODELS:+/opt/native-pdf/ocr-models}
 ENV NATIVE_PDF_FONTS_DIR=${DOCSLURP_NATIVE_PDF_CJK_FONTS:+/opt/native-pdf/fonts}
