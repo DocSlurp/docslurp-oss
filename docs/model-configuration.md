@@ -164,6 +164,13 @@ settings. Blank IDs and unknown task keys are rejected. An explicit
 `structuredExtraction.model` takes precedence for structured extraction; its
 default is now `null`, so it inherits this same chain.
 
+Vision page reads leave running headers, footers and page numbers out of the
+Markdown. Structured extraction still sees them: for each page vision rewrote, the
+first and last lines of the page as read before vision whose words are mostly
+missing from the final page are appended to that page's read as labelled
+context, so a field printed only in a header or footer (a form number, an
+invoice reference) is still found. The Markdown, chunks and search are unchanged.
+
 API search and helper calls use `DOCSLURP_SEARCH_MODEL`, falling back to the
 project chat catalog's default. The environment override must be one of the
 allowed project chat models (bare id or `llm://openrouter/<id>`). A chat

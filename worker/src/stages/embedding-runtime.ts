@@ -325,7 +325,7 @@ async function extractTextForEmbeddingRaw(
  * with traversal segments, is refused (`outside-bucket`) before any storage call, so a manifest or run record
  * cannot point the worker at objects it does not own.
  */
-function artifactKeyOf(storage: ArtifactStore, artifactUri: string): string {
+export function artifactKeyOf(storage: ArtifactStore, artifactUri: string): string {
   const key = keyFromStorageUri(artifactUri, storage.bucket);
   if (key === null) throw new ArtifactReadError(artifactUri, `it is not in this worker's bucket`, { kind: "outside-bucket" });
   try {
