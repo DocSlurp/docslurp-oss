@@ -81,6 +81,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "ocr-layer-scan",
       "ocr-not-authorized"
      ]
     },
@@ -110,6 +111,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "ocr-layer-scan",
       "ocr-not-authorized"
      ]
     },
