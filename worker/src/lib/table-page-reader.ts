@@ -17,7 +17,7 @@
  */
 import { activeCapabilityPools, effectiveLadder, ladderSkipsOcr, type CapabilityPools, type LlmPoolMember, type OpenRouterReasoning, type VisionConfig } from "@docslurp/shared";
 
-import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
+import { ENCODING_TABLE_READ_SIGNAL, RULED_GRID_SIGNAL, TABLE_UNRELIABLE_SIGNAL, TEXT_LAYER_TABLE_SIGNAL, UNKNOWN_GRID_TABLE_SIGNAL } from "../stages/classify-route.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 
 /**
@@ -182,7 +182,31 @@ export function smartestTableVisionAllowed(
 }
 
 /**
- * The table pages (isTablePage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
+ * DOCSLURP_SMARTEST_TEXT_TABLE_PAGES: whether Smartest also reads, whole, the pages whose extracted text holds a table
+ * (TEXT_LAYER_TABLE_SIGNAL) that routing did not mark as table pages (`on`, the default; `off` reads only isTablePage
+ * pages). Routing can miss a born-digital table on a prose-led page or a form, and the text layer's table is then served
+ * as extracted; a model read of the page restores split columns and multi-level headers. Unknown values read as on.
+ */
+export const SMARTEST_TEXT_TABLE_PAGES_ENV = "DOCSLURP_SMARTEST_TEXT_TABLE_PAGES";
+
+export function readSmartestTextTablePages(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[SMARTEST_TEXT_TABLE_PAGES_ENV]?.trim().toLowerCase();
+  if (!value) return true;
+  if (value === "off" || value === "0" || value === "false") return false;
+  if (value !== "on" && value !== "1" && value !== "true" && !warned.has(`text-table:${value}`)) {
+    warned.add(`text-table:${value}`);
+    console.warn(`[table-page-reader] unknown ${SMARTEST_TEXT_TABLE_PAGES_ENV}=${value.slice(0, 32)}; using on`);
+  }
+  return true;
+}
+
+/** A page Smartest reads whole as a table page: isTablePage, or (DOCSLURP_SMARTEST_TEXT_TABLE_PAGES) a table in its text. */
+export function isSmartestTablePage(page: Parameters<typeof isTablePage>[0], env: NodeJS.ProcessEnv = process.env): boolean {
+  return isTablePage(page, env) || (readSmartestTextTablePages(env) && (page.signals ?? []).includes(TEXT_LAYER_TABLE_SIGNAL));
+}
+
+/**
+ * The table pages (isSmartestTablePage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
  * `exclude` (already selected), within the document's page count, in page order, at most the per-document cap. Pure.
  */
 export function smartestTablePageReads(
@@ -195,7 +219,7 @@ export function smartestTablePageReads(
     if (selected.size >= cap) break;
     if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
     if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
-    if (isTablePage(page, options.env)) selected.add(page.pageNumber);
+    if (isSmartestTablePage(page, options.env)) selected.add(page.pageNumber);
   }
   return [...selected];
 }

@@ -1,6 +1,7 @@
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
+import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { htmlTables, maxTableRegions, pageHoldsTable, regionReadTables, replaceFlattenedRows, tableRegionReadsAllowed, tokenF1 } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
@@ -1270,6 +1271,17 @@ export class VisionExtractStage implements Stage {
         needed = true;
       }
     }
+    // Smartest reads an invisible OCR layer's scan whole as it reads a scan without one (lib/ocr-layer-page-reader.ts): the
+    // run's own vision read, and a failed read keeps the layer. After the table pages, before regions.
+    let ocrLayerPageReads: number[] = [];
+    if (routingV2 && routing !== null && pdf && transcription && smartestOcrLayerVisionAllowed(state.run.pipeline)) {
+      ocrLayerPageReads = smartestOcrLayerPageReads(routing.pages, { exclude: new Set(selectedPages), pageCount });
+      if (ocrLayerPageReads.length) {
+        selectedPages = [...selectedPages, ...ocrLayerPageReads];
+        if (!needed) reason = OCR_LAYER_PAGE_READ_REASON;
+        needed = true;
+      }
+    }
     const mixedRegions = routingV2 && mixedRasterRegionsEnabled() && routing !== null && pdf &&
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
@@ -1359,6 +1371,7 @@ export class VisionExtractStage implements Stage {
         documentComplexity: routing?.documentComplexity ?? null,
         routingVersion: routingVersion(routingV2),
         ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
+        ...(ocrLayerPageReads.length ? { ocrLayerPageReads: countSelected(ocrLayerPageReads, selectedPages) } : {}),
       },
     });
 

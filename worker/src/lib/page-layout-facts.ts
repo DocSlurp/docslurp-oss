@@ -26,6 +26,8 @@ export interface PageLayoutFacts {
   invisibleWords?: number | null;
   /** What the page's text layer is: none, invisible (an OCR layer), visible or mixed; absent when unknown. */
   textLayer?: "none" | "invisible" | "visible" | "mixed" | null;
+  /** The largest placed image's share of the page (0..1), from page-level image facts; absent when unknown. */
+  largestImageCoverage?: number | null;
   /**
    * Set (only with `grids: null`) when neither the walker nor the job's Doppler page facts could say whether the page has a
    * ruled grid (settleUnknownGrids). Routing then takes the table path: an unknown grid is never read as "no table".
@@ -75,6 +77,8 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
     const invisible = num(page.invisibleWords);
     const invisibleWords = invisible !== null && Number.isSafeInteger(invisible) && invisible >= 0 ? invisible : null;
     const textLayer = typeof page.textLayer === "string" && TEXT_LAYERS.has(page.textLayer) ? page.textLayer as NonNullable<PageLayoutFacts["textLayer"]> : null;
+    const largest = num(page.largestImageCoverage);
+    const largestImageCoverage = largest !== null && Number.isFinite(largest) && largest >= 0 && largest <= 1 ? largest : null;
     // Encodings stored with the page: re-derived from their flags (never trusted as a stored route), unknown when malformed.
     const encodings = page.encodings === undefined ? undefined : parsePageEncodingRoute(page.encodings);
     const region = page.mixedRasterRegion === undefined ? null : mixedRasterRegionSchema.safeParse(page.mixedRasterRegion);
@@ -84,6 +88,7 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
       ...(page.rasterCropFrame === true ? { rasterCropFrame: true as const } : {}),
       ...(region?.success ? { mixedRasterRegion: region.data } : {}),
       ...(invisibleWords !== null ? { invisibleWords } : {}), ...(textLayer !== null ? { textLayer } : {}),
+      ...(largestImageCoverage !== null ? { largestImageCoverage } : {}),
       ...(encodings ? { encodings } : {}) });
   }
   return out;
