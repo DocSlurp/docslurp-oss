@@ -16,12 +16,12 @@ import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
-import { isRasterFitRefusal, rasterUploadLongEdge } from "../lib/raster-fit.js";
+import { isRasterFitRefusal, RASTER_FIT_MAX_BYTES, rasterUploadLongEdge } from "../lib/raster-fit.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
-import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, useOrientedImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
@@ -2644,7 +2644,17 @@ export class VisionExtractStage implements Stage {
           }
           return prepared.normalized;
         });
-        return { imagePath: orientation.normalized?.path ?? imagePath, mimeType: orientation.normalized ? "image/png" : page.mimeType };
+        const normalized = orientation.normalized;
+        // For a JPEG, the oriented PNG replaces the image only when it changed the pixels (a rotation or an applied EXIF turn),
+        // and never when it would undo a fitted upload's byte budget: an upright fitted JPEG is sent as fitted, not as a PNG.
+        const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
+        // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
+        // oriented PNG as before (it may be the only form a model accepts).
+        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, RASTER_FIT_MAX_BYTES));
+        if (changed && !useOriented) {
+          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
+        }
+        return { imagePath: useOriented ? normalized!.path : imagePath, mimeType: useOriented ? "image/png" : page.mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },

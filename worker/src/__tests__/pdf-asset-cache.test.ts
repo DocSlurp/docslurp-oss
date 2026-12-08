@@ -238,7 +238,7 @@ describe("PdfRasterCache", () => {
     };
     const runner = { async pdfPageSizes() { throw new Error("no pdfinfo"); }, async renderPdfPageRange() { throw new Error("no render"); }, async run() { throw new Error("no command"); } };
     const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2044, 3)]);
-    const downscale = vi.fn(async (_input: string, output: string) => {
+    const downscale = vi.fn(async (_input: string, output: string, _options: { maxLongEdgePx: number; maxBytes: number }) => {
       await writeFile(output, jpeg);
       return { result: { mimeType: "image/jpeg" as const, width: 2304, height: 3072, sourceWidth: 6000, sourceHeight: 8000, bytes: jpeg.length },
         usage: { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 } as never };
@@ -269,6 +269,11 @@ describe("PdfRasterCache", () => {
       expect(plain).toMatchObject({ mimeType: "image/png", customerOriginal: true });
       expect(plain!.artifactKey).not.toMatch(/-fit\//);
       expect(downscale).toHaveBeenCalledOnce();
+      // An unmeasured size (a legacy row's 0) is never read as small: the staged copy's size decides, so it is fitted too.
+      const legacy = { ...document, id: `${document.id}-legacy`, sourceBytes: 0 };
+      const [legacyPage] = await cache.renderSelectedPages({ document: legacy, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
+      expect(downscale).toHaveBeenCalledTimes(2);
+      expect(legacyPage).toMatchObject({ mimeType: "image/jpeg", customerOriginal: true });
       await sourceCache.clear();
     } finally {
       resetExtractorPluginsForTest();

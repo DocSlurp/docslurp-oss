@@ -597,7 +597,7 @@ export class PdfRasterCache {
 
   /** The stored upload's size: the loader's count, else the staged copy's (never its contents). */
   private async rasterSourceBytes(document: Document): Promise<number> {
-    if (typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes >= 0) return document.sourceBytes;
+    if (typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes > 0) return document.sourceBytes;
     const source = await this.sources.acquire(document);
     try {
       return (await stat(source.path)).size;

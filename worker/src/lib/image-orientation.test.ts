@@ -2,7 +2,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {mkdtemp,writeFile,access,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {imageOrientationEnabled,normalizeImageOrientation,normalizeImageOrientationOrKeep,withOrientationAdmission,reserveOrientationAttempt} from './image-orientation.js';
+import {imageOrientationEnabled,normalizeImageOrientation,normalizeImageOrientationOrKeep,withOrientationAdmission,reserveOrientationAttempt,useOrientedImage} from './image-orientation.js';
 import {registerExtractorPlugin,resetExtractorPluginsForTest,type OrientationResult} from '../extractors/plugins.js';
 import {SandboxRunError} from '../sandbox/types.js';
 
@@ -97,4 +97,24 @@ it('hung work in the orientation VM still throws, so the page retries on another
  const {HungWorkError}=await import('./hung-work.js');
  orient.mockRejectedValue(new HungWorkError('command-timeout','orientation command timed out'));
  await expect(normalizeImageOrientationOrKeep('/unused/source',vi.fn())).rejects.toThrow(/orientation command timed out/);
+});
+
+it('sends the oriented PNG only when it changed the pixels and stays within the byte budget', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'orient-choice-'));
+  try {
+    const fitted = path.join(dir, 'page-1.jpg'); const oriented = path.join(dir, 'page-1.upright.png');
+    await writeFile(fitted, Buffer.alloc(1000)); await writeFile(oriented, Buffer.alloc(5000));
+    const budget = 4000;
+    // Upright, no EXIF turn: the fitted JPEG is sent as fitted.
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'upright', exifApplied: false } }, fitted, budget)).toBe(false);
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'uncertain', exifApplied: false } }, fitted, budget)).toBe(false);
+    // Corrected but over the budget: never re-inflated past what the fit bounded.
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(false);
+    // Corrected (or EXIF-turned) within the budget, or no larger than the original: the oriented image is sent.
+    await writeFile(oriented, Buffer.alloc(3000));
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(true);
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'upright', exifApplied: true } }, fitted, budget)).toBe(true);
+    await writeFile(fitted, Buffer.alloc(9000)); await writeFile(oriented, Buffer.alloc(8000));
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

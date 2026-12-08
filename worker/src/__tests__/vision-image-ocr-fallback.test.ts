@@ -73,7 +73,7 @@ describe("an uploaded image's vision read degrades to OCR", () => {
 
   it.each([
     ["an empty answer", async () => ({ pageNumber: 1, inputTokens: 1, outputTokens: 0, latencyMs: 1, text: "  " })],
-    ["a rejected read", async () => { throw new VisionOutputRejectedError("empty output", [], 1, 0); }],
+    ["a rejected read", async () => { throw new VisionOutputRejectedError("empty output", [], 1, 0, undefined); }],
   ])("reads the image with OCR after %s and records it as a failed vision read", async (_label, answer) => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
