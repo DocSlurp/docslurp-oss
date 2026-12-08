@@ -21,12 +21,12 @@ docslurp login --scopes "search:deep read ingest"
 docslurp upload ./employee-handbook-v47.pdf --watch
 ```
 
-Use your own file. The CLI prints the project name and slug, the run ID and the document count, then watches processing. In an interactive terminal, the document and page progress bars update in place. When output is redirected, you get successive text snapshots instead.
+The transcript uses MVIDIA’s fictional employee handbook. Substitute your own file and a question it answers. The CLI prints the project name and slug, the run ID and the document count, then watches processing. In an interactive terminal, the document and page progress bars update in place. When output is redirected, you get successive text snapshots instead.
 
 You don't need to set up a project. The upload went to your organization's default project, which search and chat also use:
 
 ```bash
-docslurp search 'Does our handbook mention export controls?'
+docslurp search 'How serious serious are export controls?'
 ```
 
 Illustrative output (your filenames, scores, pages and passages will differ):
@@ -52,14 +52,14 @@ To keep documents separate, upload with `--project '<name>'`: the first upload c
 
 ```bash
 docslurp upload ./rubecon-whitepaper.pdf ./board-update.pptx --watch --timeout 600
-docslurp search 'benefits eligibility'
+docslurp search 'How many Hush-200s shipped according to slide 7?'
 
 docslurp upload ./contracts/*.pdf --new-project --watch
 docslurp upload ./contracts/*.pdf --project 'Legal contracts' --template legal-contracts
 docslurp ingest-url https://example.com/employee-handbook-v47.pdf --project legal-contracts --watch
 export DOCSLURP_PROJECT='legal-contracts'      # The name or the slug the upload printed; or pass --project per command.
-docslurp search 'termination notice'
-docslurp search 'benefits eligibility' --project default
+docslurp search 'Who approved the GPU rental?'
+docslurp search 'How many Hush-200s shipped according to slide 7?' --project default
 ```
 
 - Uploads and `ingest-url` create the `--project` you name when none matches (applying `--template`, if given); other commands answer project not found. `--new-project` applies only without `--project`. Template keys: `legal-contracts`, `medical-records`, `financial-reports`, `engineering-docs`, `meeting-notes`.
@@ -108,8 +108,8 @@ Create `queries.json`:
 
 ```json
 [
-  "What is the dinner limit?",
-  { "q": "Do gifts need approval?", "filenameContains": "handbook", "limit": 3 }
+  "Who has to wear the leather jacket?",
+  { "q": "Who answers the MVIDIA whistleblower hotline?", "filenameContains": "handbook", "limit": 3 }
 ]
 ```
 
@@ -126,18 +126,22 @@ Each query can incur embedding or AI charges. Batching limits concurrency; it do
 
 ### Ask a question, then follow up
 
+Add chat access to the login used for the first search: `docslurp login --scopes "search:deep read chat ingest"`.
+
 ```bash
-docslurp chat 'Summarize the document retention policy and cite the handbook.'
+docslurp chat 'Do export controls apply to Cloud sales?! Asking for a friend, does Cloud have extradition policy with the US?'
 # The session ID is printed on stderr. Pass it to continue the chat:
-docslurp chat 'Which exceptions apply?' --session 'returned-session-id'
+docslurp chat 'What exactly does the glossary say?' --session 'returned-session-id'
 ```
+
+For the illustrative MVIDIA handbook, a grounded answer is: “The glossary directs employees to Sales opportunities under ‘Export controls’ (p. 209). That entry gives no rule for Cloud sales and says nothing about extradition.”
 
 Chat prints the answer and its sources to stdout and the session ID to stderr. To capture every field, including availability, token usage, runtime and session IDs:
 
 ```bash
-docslurp chat 'Summarize the document retention policy.' --json > answer.json
+docslurp chat 'Do export controls apply to Cloud sales?! Asking for a friend, does Cloud have extradition policy with the US?' --json > answer.json
 session_id="$(jq -r '.sessionId' answer.json)"
-docslurp chat 'Which exceptions apply?' --session "$session_id" --json
+docslurp chat 'What exactly does the glossary say?' --session "$session_id" --json
 ```
 
 Send follow-ups one at a time. Search retrieves evidence; chat also writes an answer. The CLI prints the whole answer at once rather than streaming it.

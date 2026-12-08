@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { createDocSlurpClient } from "@docslurp/sdk";
 
-// Usage: node quickstart.mjs ./employee-handbook-v47.pdf "Does our handbook mention export controls?"
+// Usage: node quickstart.mjs ./employee-handbook-v47.pdf "How serious serious are export controls?"
 const [filename, q = "What are the key points in this document?"] = process.argv.slice(2);
 if (!filename) throw new Error("Pass a document path: node quickstart.mjs ./employee-handbook-v47.pdf");
 if (!process.env.DOCSLURP_API_KEY) throw new Error("Set DOCSLURP_API_KEY first.");
