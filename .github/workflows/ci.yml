@@ -115,6 +115,10 @@ jobs:
       - name: PDF layout facts walker tests
         if: matrix.suite == 'worker 1/2'
         run: '"${PYTHON_VENV}/bin/python" -I worker/scripts/test_pdf_layout_facts.py'
+      # The isolation-only fitter that downscales large image uploads for vision reads (decode caps, refusals, byte budget).
+      - name: Image fit tests
+        if: matrix.suite == 'worker 1/2'
+        run: '"${PYTHON_VENV}/bin/python" -I worker/scripts/test_image_fit.py'
       # Deterministic, local-only routing regression gate: no hosted AI calls, no spend.
       - name: Document routing regression eval
         if: matrix.suite == 'worker 1/2'

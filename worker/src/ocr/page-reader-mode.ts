@@ -4,7 +4,7 @@
  */
 import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
-import { pageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
+import { pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
 import { pageReaderWarmMinPages } from "./page-reader-warm.js";
 
@@ -156,7 +156,8 @@ export function visionPageReaderMode(env: NodeJS.ProcessEnv = process.env): Visi
 
 /** The vision transcription route a tier word selects for this deployment's registered reader. */
 export function visionPageReaderRoute(tier: RouteTier) {
-  const provider = pageImageReaderProvider();
+  // Keep the deployment's measured tier decision when evaluating a vision override.
+  const provider = pageImageReaderProvider() ?? visionPageImageReaderProvider();
   return selectVisionTranscriptionRoute(tier, { pageReader: provider ? { evalScore: provider.evalScore ?? null } : null });
 }
 
@@ -173,7 +174,7 @@ export function assertVisionPageReaderConfiguration(env: NodeJS.ProcessEnv): Vis
     if (tier) console.log(`[vision-extract] page-reader mode=off${tier}`);
     return mode;
   }
-  const provider = pageImageReaderProvider();
+  const provider = visionPageImageReaderProvider() ?? pageImageReaderProvider();
   if (!provider) {
     throw new Error(`DOCSLURP_VISION_PAGE_READER=${raw} needs a page image reader plugin (pageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else`);
   }

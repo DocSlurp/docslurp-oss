@@ -24,7 +24,7 @@
  */
 import { PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveVisionRoute, type VisionConfig } from "@docslurp/shared";
 
-import { pageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
+import { pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { visionPageReaderMode } from "../ocr/page-reader-mode.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { currentProviderPolicy } from "../lib/provider-rate-limit.js";
@@ -74,7 +74,7 @@ export function visionPageReaderDecision(
     return { refused: "off" };
   }
   if (mode === "off") return { refused: "off" };
-  const provider = pageImageReaderProvider();
+  const provider = visionPageImageReaderProvider() ?? pageImageReaderProvider();
   if (!provider) return { refused: "no-provider" };
   // Only a project that allows hosted vision may have its pages read by the reader: local-only and strict-privacy keep
   // the route their own policy admits.

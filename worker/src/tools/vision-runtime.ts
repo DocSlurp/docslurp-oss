@@ -423,6 +423,11 @@ export async function executeVisionRuntime(args: {
    */
   singleAttempt?: boolean;
   /**
+   * An answer with no text is a failed read: retried on another route, then rejected (the fallback model, then the caller's
+   * OCR fallback). For uploaded images, whose empty read would otherwise complete the document empty.
+   */
+  rejectEmptyOutput?: boolean;
+  /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their backoff. A page read with a fallback ladder sends its
    * primary with none, so a failing host costs one request and the ladder takes over.
@@ -797,7 +802,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 /** What one route's request needs from `executeVisionRuntime`'s call, plus whether it is plain page transcription. */
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
-  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
+  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
 > & { transcription: boolean };
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
@@ -925,6 +930,7 @@ async function sendRouteVisionRequest(
     ...(requestProfile ? { requestProfile } : {}),
     outputCap,
     ...(args.singleAttempt ? { singleAttempt: true } : {}),
+    ...(args.rejectEmptyOutput ? { rejectEmptyOutput: true } : {}),
     ...(args.billedRetries !== undefined ? { billedRetries: args.billedRetries } : {}),
   };
   // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
@@ -1210,6 +1216,8 @@ export async function runVisionRequest(args: {
   outputCap?: VisionOutputCap;
   /** One billed request: no stream retry, no streaming fallback, a cut-off returned (`executeVisionRuntime`). */
   singleAttempt?: boolean;
+  /** An empty answer is a failed attempt (`executeVisionRuntime`). */
+  rejectEmptyOutput?: boolean;
   /** Retries after a possibly billed failure inside one attempt (`executeVisionRuntime`). */
   billedRetries?: number;
   /** The larger cap and its admission for the retry after a cut-off answer (GuardedCompletionArgs.lengthRetry). */
@@ -1389,6 +1397,7 @@ export async function runVisionRequest(args: {
         preferredRetryRoute: contentFilterRetryProvider(args.model),
         // OpenAI's own API has one route: a refusal or content filter resent unchanged would only be billed again.
         ...(directOpenAi ? { retryRefusals: false } : {}),
+        ...(args.rejectEmptyOutput ? { rejectEmptyOutput: true } : {}),
         // DeepInfra reports its charge as `usage.estimated_cost`; every other route reads `usage.cost`.
         ...(isDeepInfraVisionBaseUrl(args.baseUrl) ? { providerCharge: (usage: unknown) => readDeepInfraVisionCharge(args.model, usage) } : {}),
         gate: args.gate,

@@ -271,6 +271,36 @@ export interface ImageOrientationProvider {
   orient(input: string, output: string, signal?: AbortSignal): Promise<{ result: OrientationResult; usage?: UsageEvent }>;
 }
 
+/** What a downscale provider reports about the JPEG it wrote; the host validates it and the file's magic bytes and size only. */
+export interface ImageDownscaleResult {
+  mimeType: "image/jpeg";
+  /** The output's pixel size, long edge at most the requested `maxLongEdgePx`. */
+  width: number;
+  height: number;
+  /** The upload's displayed pixel size (EXIF orientation applied). */
+  sourceWidth: number;
+  sourceHeight: number;
+  /** The output file's size in bytes. */
+  bytes: number;
+}
+
+/**
+ * Downscale and re-encode one uploaded raster in isolation (a VM or microVM: the worker never decodes customer pixels). The
+ * provider stages `input` (the stored upload, never decoded on the host), decodes it under its own pixel, byte and memory
+ * caps, and writes a baseline JPEG to `output` whose long edge is at most `maxLongEdgePx` and whose size is at most
+ * `maxBytes`. An input the provider refuses (malformed, too many pixels, a decompression bomb, an unsupported format) throws
+ * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Errors
+ * carry `usage` when compute was spent.
+ */
+export interface ImageDownscaleProvider {
+  id: string;
+  /** Conservative cost of one call in cents. */
+  maxCostCents: number;
+  /** Largest upload the provider accepts; larger files are refused before any VM work. */
+  maxSourceBytes: number;
+  downscale(input: string, output: string, options: { maxLongEdgePx: number; maxBytes: number }, signal?: AbortSignal): Promise<{ result: ImageDownscaleResult; usage?: UsageEvent }>;
+}
+
 /**
  * One OCR job in an isolated VM. The provider stages `input` (the stored customer file, never decoded on the host) into a
  * fresh VM, runs the fixed `docslurp_ocr.py` CLI there with exactly these settings, and copies back `output` (the CLI's
@@ -588,8 +618,11 @@ export interface ExtractorPlugin {
   costEvidence?: (facts: unknown, text: ReadonlyMap<number, string>, tools: { nominate: typeof candidatesFromPageFacts; rules: typeof FACTS_CANDIDATE_RULES; classify: typeof classifyAdaptivePage }) => ReadonlyMap<number, unknown>;
   sandboxedPdf?: SandboxedPdfExtractorProvider;
   imageOrientation?: ImageOrientationProvider;
+  imageDownscale?: ImageDownscaleProvider;
   sandboxedOcr?: SandboxedOcrProvider;
   pageImageReader?: PageImageReaderProvider;
+  /** Optional reader for the existing plain vision transcription route. */
+  visionPageImageReader?: PageImageReaderProvider;
   /**
    * The capability pool members this plugin's services serve (@docslurp/shared capability-pools.ts): one per service that
    * reads customer pages, its `backend` the service's provider `id`, with where it processes pages (US, EU or an unpinned `global` region,
@@ -619,6 +652,7 @@ export interface ExtractorPluginHost {
   apiVersion: typeof EXTRACTOR_PLUGIN_API_VERSION;
   SandboxRunError: typeof SandboxRunError;
   loadModalSdk(): Promise<ModalSdk>;
+  supportsVisionPageImageReader: true;
   resolveModalImage(ref: string): string;
   planPageShards: typeof planPageShards;
   currentPerfContext: typeof currentPerfContext;
@@ -700,6 +734,7 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
     apiVersion: EXTRACTOR_PLUGIN_API_VERSION,
     SandboxRunError,
     loadModalSdk: () => import("modal"),
+    supportsVisionPageImageReader: true,
     resolveModalImage: (ref) => resolveModalImage(ref, undefined),
     planPageShards,
     currentPerfContext,
@@ -773,6 +808,13 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
     if (!PROVIDER_ID.test(orientation.id ?? "")) throw new Error("Image orientation provider needs a lowercase id");
     if (typeof orientation.orient !== "function" || !(orientation.maxCostCents >= 0)) throw new Error("Image orientation provider needs orient() and maxCostCents");
   }
+  const downscale = plugin.imageDownscale;
+  if (downscale) {
+    if (imageDownscaleProvider()) throw new Error("Only one image downscale provider may be registered");
+    if (!PROVIDER_ID.test(downscale.id ?? "")) throw new Error("Image downscale provider needs a lowercase id");
+    if (typeof downscale.downscale !== "function" || !(downscale.maxCostCents >= 0)) throw new Error("Image downscale provider needs downscale() and maxCostCents");
+    if (!Number.isSafeInteger(downscale.maxSourceBytes) || downscale.maxSourceBytes < 1) throw new Error("Image downscale provider needs maxSourceBytes");
+  }
   const ocr = plugin.sandboxedOcr;
   if (ocr) {
     if (sandboxedOcrProvider()) throw new Error("Only one sandboxed OCR provider may be registered");
@@ -782,9 +824,10 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
       if (typeof ocr[name] !== "function") throw new Error(`Sandboxed OCR provider lacks ${name}()`);
     }
   }
-  const reader = plugin.pageImageReader;
-  if (reader) {
-    if (pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
+  if (plugin.pageImageReader && pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
+  if (plugin.visionPageImageReader && visionPageImageReaderProvider()) throw new Error("Only one vision page image reader provider may be registered");
+  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader]) {
+    if (!reader) continue;
     if (!PROVIDER_ID.test(reader.id ?? "")) throw new Error("Page image reader provider needs a lowercase id");
     if (typeof reader.model !== "string" || !PAGE_READER_MODEL_ID.test(reader.model)) throw new Error("Page image reader provider needs a model id");
     for (const name of ["maxPagesPerJob", "maxImageBytes", "maxMarkdownBytes"] as const) {
@@ -829,7 +872,7 @@ function validatePoolMembers(plugin: ExtractorPlugin): ServicePoolMember[] {
   const own: Record<string, string | undefined> = {
     text: plugin.sandboxedPdf?.id,
   };
-  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id].filter((id): id is string => !!id);
+  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id].filter((id): id is string => !!id);
   return plugin.poolMembers.map((registration) => {
     const member = registerServicePoolMember(registration);
     const ok = member.capability === "ocr" ? ocrBackends.includes(member.backend) : own[member.capability] === member.backend;
@@ -1156,6 +1199,10 @@ export function imageOrientationProvider(): ImageOrientationProvider | null {
   return plugins.find((plugin) => plugin.imageOrientation)?.imageOrientation ?? null;
 }
 
+export function imageDownscaleProvider(): ImageDownscaleProvider | null {
+  return plugins.find((plugin) => plugin.imageDownscale)?.imageDownscale ?? null;
+}
+
 export function sandboxedOcrProvider(): SandboxedOcrProvider | null {
   return plugins.find((plugin) => plugin.sandboxedOcr)?.sandboxedOcr ?? null;
 }
@@ -1171,13 +1218,18 @@ export function pageImageReaderProvider(): PageImageReaderProvider | null {
   return plugins.find((plugin) => plugin.pageImageReader)?.pageImageReader ?? null;
 }
 
-/** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `vm-ocr`, `page-reader`). */
+export function visionPageImageReaderProvider(): PageImageReaderProvider | null {
+  return plugins.find((plugin) => plugin.visionPageImageReader)?.visionPageImageReader ?? null;
+}
+
+/** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `image-downscale`, `vm-ocr`, `page-reader`). */
 export function loadedPluginCapabilities(): string[] {
   return [
     ...(sandboxedPdfProvider() ? [VM_PDF_EXTRACTOR_ID] : []),
     ...(imageOrientationProvider() ? ["image-orientation"] : []),
+    ...(imageDownscaleProvider() ? ["image-downscale"] : []),
     ...(sandboxedOcrProvider() ? ["vm-ocr"] : []),
-    ...(pageImageReaderProvider() ? ["page-reader"] : []),
+    ...(pageImageReaderProvider() || visionPageImageReaderProvider() ? ["page-reader"] : []),
   ];
 }
 

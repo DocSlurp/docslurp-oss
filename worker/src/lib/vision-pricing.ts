@@ -216,7 +216,11 @@ export function isBilledVisionRoute(billing: VisionRouteBilling): boolean {
  */
 const IMAGE_TOKENS_PER_PIXEL = 1 / 700;
 const MIN_IMAGE_TOKENS = 2_200;
-/** Rasters are bounded to 16 MP (lib/raster-bounds.ts): the bound when the size is unknown. */
+/**
+ * Rendered rasters are bounded to 16 MP (lib/raster-bounds.ts): the bound when the size is unknown. A known size is priced
+ * as it is, never clamped down to this: an image sent larger (an upload fitted to its edge reports its own size) costs its
+ * pixels.
+ */
 const MAX_RASTER_PIXELS = 16_000_000;
 /** Chat template plus the fixed system message (under 200 UTF-8 bytes). */
 const PROMPT_OVERHEAD_TOKENS = 200;
@@ -242,7 +246,7 @@ type ImageSize = { widthPx: number | null; heightPx: number | null } | null;
 export function visionImageTokenBound(image: ImageSize, model?: string): number {
   const cataloged = model ? visionImageTokens(model, image) : null;
   if (cataloged !== null) return cataloged;
-  const pixels = image?.widthPx && image.heightPx ? Math.min(image.widthPx * image.heightPx, MAX_RASTER_PIXELS) : MAX_RASTER_PIXELS;
+  const pixels = image?.widthPx && image.heightPx ? image.widthPx * image.heightPx : MAX_RASTER_PIXELS;
   return Math.max(MIN_IMAGE_TOKENS, Math.ceil(pixels * IMAGE_TOKENS_PER_PIXEL));
 }
 

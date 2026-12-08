@@ -218,6 +218,93 @@ describe("PdfRasterCache", () => {
     await sourceCache.clear();
   });
 
+  it("fits a large raster upload in the downscale provider's VM and caches the JPEG under its own key", async () => {
+    const { registerExtractorPlugin, resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
+    const big = Buffer.alloc(5 * 1024 * 1024, 1);
+    const sourceStorage = {
+      async downloadToTempFile(_key: string, pattern: string) {
+        const root = await mkdtemp(path.join(tmpdir(), "raster-fit-cache-"));
+        tempRoots.push(root);
+        const filePath = path.join(root, pattern.replace("*", "fixture"));
+        await writeFile(filePath, big);
+        return filePath;
+      },
+    };
+    const artifacts = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+    const storage = {
+      async objectSize(key: string) { return artifacts.get(key)?.bytes.byteLength ?? null; },
+      async putBytes(key: string, bytes: Uint8Array, mimeType: string) { artifacts.set(key, { bytes, mimeType }); },
+      uri(key: string) { return `s3://test/${key}`; },
+    };
+    const runner = { async pdfPageSizes() { throw new Error("no pdfinfo"); }, async renderPdfPageRange() { throw new Error("no render"); }, async run() { throw new Error("no command"); } };
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2044, 3)]);
+    const downscale = vi.fn(async (_input: string, output: string, _options: { maxLongEdgePx: number; maxBytes: number }) => {
+      await writeFile(output, jpeg);
+      return { result: { mimeType: "image/jpeg" as const, width: 2304, height: 3072, sourceWidth: 6000, sourceHeight: 8000, bytes: jpeg.length },
+        usage: { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 } as never };
+    });
+    resetExtractorPluginsForTest();
+    registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: 100 * 1024 * 1024, downscale } } as never);
+    try {
+      const sourceCache = new PdfSourceCache(sourceStorage as any);
+      const cache = new PdfRasterCache(runner as any, storage as any, sourceCache);
+      const document = { ...makeDocument(), filename: "photo.png", mimeType: "image/png", sourceKey: "sources/photo.png", pageCount: 1, sourceBytes: big.length };
+      const recordUsage = vi.fn();
+      const [page] = await cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
+      expect(downscale).toHaveBeenCalledOnce();
+      expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 3072 });
+      expect(page).toMatchObject({ mimeType: "image/jpeg", widthPx: 2304, heightPx: 3072, sizeBytes: jpeg.length, customerOriginal: true });
+      expect(page!.artifactKey).toMatch(/-edge3072-fit\/page-1\.jpg$/);
+      expect(artifacts.get(page!.artifactKey)).toEqual({ bytes: jpeg, mimeType: "image/jpeg" });
+      expect(recordUsage).toHaveBeenCalledOnce();
+
+      // Cached: a second read reuses the JPEG without another VM job.
+      const [again] = await cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
+      expect(again).toMatchObject({ artifactKey: page!.artifactKey, cacheHit: true, mimeType: "image/jpeg" });
+      expect(downscale).toHaveBeenCalledOnce();
+
+      // A small upload is sent as uploaded, under the plain key, with no VM job.
+      const small = { ...document, id: "doc-small", sourceBytes: 1024 };
+      const [plain] = await cache.renderSelectedPages({ document: small, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
+      expect(plain).toMatchObject({ mimeType: "image/png", customerOriginal: true });
+      expect(plain!.artifactKey).not.toMatch(/-fit\//);
+      expect(downscale).toHaveBeenCalledOnce();
+      // An unmeasured size (a legacy row's 0) is never read as small: the staged copy's size decides, so it is fitted too.
+      const legacy = { ...document, id: `${document.id}-legacy`, sourceBytes: 0 };
+      const [legacyPage] = await cache.renderSelectedPages({ document: legacy, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
+      expect(downscale).toHaveBeenCalledTimes(2);
+      expect(legacyPage).toMatchObject({ mimeType: "image/jpeg", customerOriginal: true });
+      await sourceCache.clear();
+    } finally {
+      resetExtractorPluginsForTest();
+    }
+  });
+
+  it("refuses a large raster upload without a downscale provider outside development instead of decoding it", async () => {
+    const { resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
+    resetExtractorPluginsForTest();
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DOCSLURP_PROFILE", "service");
+    const big = Buffer.alloc(5 * 1024 * 1024, 1);
+    const sourceStorage = {
+      async downloadToTempFile(_key: string, pattern: string) {
+        const root = await mkdtemp(path.join(tmpdir(), "raster-fit-cache-"));
+        tempRoots.push(root);
+        const filePath = path.join(root, pattern.replace("*", "fixture"));
+        await writeFile(filePath, big);
+        return filePath;
+      },
+    };
+    const puts: string[] = [];
+    const storage = { async objectSize() { return null; }, async putBytes(key: string) { puts.push(key); }, uri: (key: string) => key };
+    const cache = new PdfRasterCache({} as any, storage as any, new PdfSourceCache(sourceStorage as any));
+    // The upload's size from the loader: the refusal comes before the source is even staged.
+    const document = { ...makeDocument(), filename: "photo.png", mimeType: "image/png", sourceKey: "sources/photo.png", pageCount: 1, sourceBytes: big.length };
+    await expect(cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage: vi.fn() } }))
+      .rejects.toThrow(/downscale provider/);
+    expect(puts).toEqual([]);
+  });
+
   it.each([
     { digits: 1, failure: null },
     { digits: 2, failure: null },
