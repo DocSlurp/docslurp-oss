@@ -533,6 +533,13 @@ export function pageHoldsAnyTable(pageMarkdown: string): boolean {
 /** A text-layer table is covered by a read when the read's tables hold at least this share of its tokens. */
 export const TEXT_TABLE_COVERED_MIN_SHARE = 0.8;
 
+/** Check the table against its OCR evidence without penalizing unrelated prose on the same page. */
+export function ocrSupportsTable(pageText: string, table: string): boolean {
+  const cells = bag(tokens(table));
+  const size = bagSize(cells);
+  return size > 0 && sharedTokens(cells, bag(tokens(pageText))) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+}
+
 /** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */
 export const TEXT_TABLE_ADJACENT_LINES = 3;
 

@@ -152,7 +152,8 @@ describe("Smartest automatic Auto recovery", () => {
   });
 });
 
-it.each([false, true])("publishes recovery after an exhausted provider outage and resumes from the completed checkpoint (table=%s)", async (table) => {
+it.each(["text", "table", "ocr-figure", "unrelated"] as const)("publishes recovery after an exhausted provider outage and resumes from the completed checkpoint (table=%s)", async (scenario) => {
+  const table = scenario !== "text";
   vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
   const { stage, state, stored, vision } = harness(1);
   Object.assign(state.run.pipeline, { quality: "auto", visionFallback: true, ladder: { maxRung: "intelligent" } });
@@ -167,15 +168,16 @@ it.each([false, true])("publishes recovery after an exhausted provider outage an
   }
   const failure = new ProviderRetryableError("provider unavailable", "vision", 503, null, 3);
   vision.mockRejectedValue(failure);
-  const expectedReason = table ? "smartest-provider-exhausted-auto-table" : "smartest-provider-exhausted-auto-ocr";
+  const expectedReason = table && scenario !== "unrelated" ? "smartest-provider-exhausted-auto-table" : "smartest-provider-exhausted-auto-ocr";
   if (table) {
     vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
     ocr.text = "MVIDIA shipments\nNorth 10 20\nSouth 30 40\nWest 50 60";
-    const markup = "<table><tr><td>North</td><td>10</td><td>20</td></tr><tr><td>South</td><td>30</td><td>40</td></tr><tr><td>West</td><td>50</td><td>60</td></tr></table>";
+    if (scenario === "ocr-figure") ocr.text += "\nNorth 99999 20\n" + "The unrelated annual report continues here. ".repeat(20);
+    const markup = scenario === "unrelated" ? "<table><tr><td>Dogs</td><td>Cats</td></tr><tr><td>Birds</td><td>Fish</td></tr></table>" : "<table><tr><td>North</td><td>10</td><td>20</td></tr><tr><td>South</td><td>30</td><td>40</td></tr><tr><td>West</td><td>50</td><td>60</td></tr></table>";
     vision.mockRejectedValueOnce(failure).mockImplementationOnce(async (...args) => {
       expect(args[7]).toEqual({ documentAttemptLimit: 1 });
       const accept = args[8];
-      return { text: await accept(markup), costCents: 0.01, latencyMs: 5, inputTokens: 10, outputTokens: 10,
+      return { text: (await accept(markup)) ?? "", costCents: 0.01, latencyMs: 5, inputTokens: 10, outputTokens: 10,
         model: "fixture", runtime: "fixture", usageSource: "provider", prompt: "table-region", baseUrl: null };
     });
   }
@@ -183,7 +185,9 @@ it.each([false, true])("publishes recovery after an exhausted provider outage an
   expect(state.documentStage(id, "vision-extract")?.status).toBe("completed");
   const markdown = state.artifactLedger.readDocument(id, "markdown");
   const text = stored.get(markdown!.replace("s3://b/", ""));
-  expect(text).toContain(table ? "<td>North</td>" : "OCR page 1");
+  if (scenario === "unrelated") expect(text).not.toContain("<table>");
+  else expect(text).toContain(table ? "<td>North</td>" : "OCR page 1");
+  if (scenario === "ocr-figure") expect(text).toContain("99999");
   if (table) expect(text).toContain("MVIDIA shipments");
   expect([...stored.values()]).toContainEqual(expect.objectContaining({ pagesDetail: [
     expect.objectContaining({ fallbackUsed: true, fallbackReason: expectedReason })] }));

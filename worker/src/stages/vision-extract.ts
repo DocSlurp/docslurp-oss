@@ -3,7 +3,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -1055,7 +1055,7 @@ export class VisionExtractStage implements Stage {
             }
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placedOnly: true });
+              { placement: "required" });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1121,7 +1121,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placedOnly?: boolean; documentAttemptLimit?: number } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     const accept = async (text: string): Promise<string | null> => {
@@ -1145,7 +1145,12 @@ export class VisionExtractStage implements Stage {
       if (!kept.length) return null;
       // An uploaded image's OCR text already holds every line of the frame: a table that cannot take the place of its own
       // rows would only repeat them after the text, so the read is discarded (and not charged).
-      if (options.placedOnly && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
+      if (options.placement && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
+        // OCR can split or misread a number. Keep its text alongside a corroborated PDF table using Auto's normal
+        // placement fallback. Unrelated tables and unplaceable regions of an uploaded image are still discarded.
+        if (options.placement === "ocr-supported" && kept.every(table => ocrSupportsTable(existing, table))) {
+          return kept.join("\n\n");
+        }
         console.log(`[table-region] document=${document.id} page=${pageNumber} kept=none reason=unplaced`);
         return null;
       }
@@ -1970,7 +1975,7 @@ export class VisionExtractStage implements Stage {
         regionPath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
       }
       const table = await this.readTableRegion(state, document, vision, region, { imagePath: regionPath ?? imagePath, mimeType: regionPath ? "image/png" : page.mimeType, pageNumber: 1 },
-        async () => new Map([[1, ocr.text]]), signal, { placedOnly: true, documentAttemptLimit: 1 });
+        async () => new Map([[1, ocr.text]]), signal, { placement: "ocr-supported", documentAttemptLimit: 1 });
       if (table) {
         return { ...output, model: table.model, runtime: table.runtime, usageSource: table.usageSource,
           prompt: table.prompt, baseUrl: table.baseUrl, provider: table.provider, text: replaceFlattenedRows(ocr.text, htmlTables(table.text)),
