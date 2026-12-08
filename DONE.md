@@ -1,3 +1,7 @@
+## Doppler pinned to release v0.2.2 (2026-12-08)
+
+With a marker option Doppler keeps the links it makes from link annotations and its `<sup>`/`<sub>` tags, and breaks every image opener the document's text spells (DocSlurp/doppler#116). Output without a marker option is byte-identical to v0.2.1.
+
 ## Doppler pinned to release v0.2.1 (2026-12-07)
 
 The installer uses a checksum-verified prebuilt Doppler archive on Apple silicon running macOS 26 or newer. The tagged Linux release reproduced all 38 routing Markdown, XHTML and streaming HTML fixtures byte for byte.
