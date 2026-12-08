@@ -100,7 +100,9 @@ export class QuarantineStage implements Stage {
             throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
           }
 
+          const stageStarted = performance.now();
           return await perDocument(async () => {
+            const sessionEntered = performance.now();
             // Quarantine alone reads the upload itself (a retried run may already point the document at its scanned copy).
             const original = originalSourceForQuarantine(document);
             const tempFile = await this.storage.downloadSourceToTempFile(
@@ -115,6 +117,7 @@ export class QuarantineStage implements Stage {
               }
             );
 
+            const downloaded = performance.now();
             const copyDir = await mkdtemp(path.join(tmpdir(), "docslurp-quarantine-copy-"));
             try {
               const provisional = detectDocumentFormat(document).format;
@@ -140,8 +143,11 @@ export class QuarantineStage implements Stage {
               // text it counts from its own byte facts) and has those facts to check the answer against.
               const textRequest = evidence && (evidence.text === null || hostCountsTextPages(evidence.text, provisional))
                 ? null : textPagesRequestFor(document, provisional);
+              const inspectionStarted = performance.now();
               const inspection = await inspectQuarantine({ bytes, filename: document.filename, tempFile, runner: this.runner, policy: this.config, ...(charts ? { charts } : {}), ...(signal ? { signal } : {}), ...(textRequest ? { text: textRequest, ...(evidence?.text ? { textEvidence: evidence.text } : {}) } : {}) });
+              const inspectionFinished = performance.now();
               const verified = verifyIntakeFileFacts(document, inspection);
+              const scanStarted = performance.now();
               const artifact = await scanDocumentForQuarantine({
                 inspection,
                 documentId: document.id,
@@ -155,6 +161,8 @@ export class QuarantineStage implements Stage {
                 signal,
                 scannedCopyDir: copyDir
               });
+
+              const scanFinished = performance.now();
 
               // Scan what we parse (council round 6, R6-H1): an accepted encrypted PDF is parsed from the copy its scan read,
               // never the original, so no reader can resolve the file into content the scan did not see (lib/parse-source.ts).
@@ -239,7 +247,13 @@ export class QuarantineStage implements Stage {
 
               return {
                 artifactUri,
-                stats: { ...buildQuarantineStats(artifact), ...(textPages ? { textPages: textPages.pages, textPagesEstimate: textPages.estimate } : {}) }
+                stats: { ...buildQuarantineStats(artifact),
+                  quarantineSessionEntryMs: Math.round(sessionEntered - stageStarted),
+                  quarantineDownloadMs: Math.round(downloaded - sessionEntered),
+                  quarantinePreparationMs: Math.round(inspectionStarted - downloaded),
+                  quarantineInspectionMs: Math.round(inspectionFinished - inspectionStarted),
+                  quarantineScanChecksMs: Math.round(scanFinished - scanStarted),
+                  quarantinePersistMs: Math.round(performance.now() - scanFinished), ...(textPages ? { textPages: textPages.pages, textPagesEstimate: textPages.estimate } : {}) }
               };
             } finally {
               await cleanupTempFile(tempFile);
