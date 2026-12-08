@@ -7,7 +7,7 @@ import {
 } from "@docslurp/shared";
 
 import {
-  EXTRACTOR_PLUGIN_API_VERSION, PAGE_IMAGE_READ_FAILURES, registerExtractorPlugin, resetExtractorPluginsForTest,
+  EXTRACTOR_PLUGIN_API_VERSION, PAGE_IMAGE_READ_FAILURES, registerExtractorPlugin, resetExtractorPluginsForTest, pageImageReaderProvider,
   type PageImageReadJob, type PageImageReaderProvider,
 } from "../extractors/plugins.js";
 import type { Document } from "../models.js";
@@ -160,6 +160,36 @@ describe("tier vocabulary", () => {
     expect(visionPageReaderMode({ DOCSLURP_VISION_PAGE_READER: "balanced" })).toBe("all");
     expect(visionPageReaderMode({ DOCSLURP_VISION_PAGE_READER: "smart" })).toBe("off");
     expect(() => visionPageReaderMode({ DOCSLURP_VISION_PAGE_READER: "escalation" })).toThrow(/DOCSLURP_VISION_PAGE_READER/);
+  });
+
+  it("uses a vision-only provider on the existing eligible tier without replacing the OCR reader", async () => {
+    const standard = reader(echo).provider;
+    const dedicated = reader(echo, { id: "test-vision-reader", evalScore: undefined, evalRef: undefined }).provider;
+    register(standard);
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "vision-only", visionPageImageReader: dedicated });
+    vi.stubEnv("DOCSLURP_VISION_PAGE_READER", "balanced");
+    expect(assertVisionPageReaderConfiguration(process.env)).toBe("all");
+    expect(dedicated.assertConfigured).toHaveBeenCalled();
+    expect(pageImageReaderProvider()).toBe(standard);
+    const document = pdf();
+    const state = runState(document);
+    const h = harness();
+    const outputs = await extract(h, state, document, [1, 2]);
+    expect(readerOutputs(outputs)).toEqual([1, 2]);
+    expect(dedicated.read).toHaveBeenCalledTimes(1);
+    expect(standard.read).not.toHaveBeenCalled();
+
+    const privateState = runState(document, {}, { privacyMode: "strict-privacy" });
+    expect(visionPageReaderDecision(privateState, privateState.run.pipeline.vision, process.env)).toEqual({ refused: "privacy-mode" });
+    expect(visionPageReaderMode({ DOCSLURP_VISION_PAGE_READER: "smart" })).toBe("off");
+  });
+
+  it("refuses duplicate or invalid vision-only readers", () => {
+    const make = (provider: PageImageReaderProvider, name: string) =>
+      registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name, visionPageImageReader: provider });
+    expect(() => make(reader(echo, { maxLongEdgePx: 100 }).provider, "invalid-vision")).toThrow(/maxLongEdgePx/);
+    make(reader(echo).provider, "first-vision");
+    expect(() => make(reader(echo, { id: "second-vision" }).provider, "second-vision")).toThrow(/Only one vision page image reader/);
   });
 
   it("refuses to start when on without a registered, ready reader", () => {

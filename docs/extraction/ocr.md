@@ -212,8 +212,12 @@ every eligible run, whatever vision model a project configured.
 - `all` sends them to the reader. A tier word (`fastest`, `balanced`, `smart`) is resolved by `selectVisionTranscriptionRoute`
   (`packages/shared/src/tier-options.ts`) against the reader's `evalScore` and the best measured hosted page-ocr option:
   `fastest` picks a measured reader, `balanced` one within 0.02 of the best hosted composite, `smart` only one at or above
-  it. An unmeasured reader, or one scoring at or under the OCR recogniser alone, is never picked. With the flag on, the
+  it. A tier excludes an unmeasured reader and one scoring at or under the OCR recogniser alone. With the flag on, the
   worker refuses to start without a ready provider that implements `estimateJobCostCents`.
+- An extractor plugin may register a separate `visionPageImageReader` for an operator canary. When both reader slots
+  are populated, the standard reader's measured score determines tier eligibility. Eligible vision pages use the
+  canary reader and all OCR stages continue to use the standard reader. A vision-only registration without a standard
+  reader uses its own score for tier eligibility. Both slots require the same provider validation and pool registration.
 - Only plain transcription is sent: a transcription prompt template, no output schema, no task prompt, on a PDF page the
   renderer wrote as PNG, in a `standard` privacy project whose configured vision route is hosted (not a local model such
   as `local-cli` or a loopback vLLM or Ollama server, and not an operator-private model), in the legacy whole-document read
