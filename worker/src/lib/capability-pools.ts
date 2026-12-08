@@ -12,7 +12,7 @@ import {
 } from "@docslurp/shared";
 import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 
-import { pageImageReaderProvider, poolServiceMembers, sandboxedOcrProvider, sandboxedPdfProviders } from "../extractors/plugins.js";
+import { pageImageReaderProvider, poolServiceMembers, sandboxedOcrProvider, sandboxedPdfProviders, visionPageImageReaderProvider } from "../extractors/plugins.js";
 import { setTextPoolTelemetry } from "../extractors/text-pool.js";
 import { VISION_MODEL_PROFILES, visionModelProfile } from "../tools/vision-model-profiles.js";
 import { decisionModelRegionProblem } from "../routing/decision-client.js";
@@ -25,7 +25,7 @@ function pluginServices(): Array<{ capability: PoolCapability; backend: string }
   return [
     ...sandboxedPdfProviders().map((provider) => ({ capability: "text" as const, backend: provider.id })),
     ...(sandboxedOcrProvider() ? [{ capability: "ocr" as const, backend: sandboxedOcrProvider()!.id }] : []),
-    ...(pageImageReaderProvider() ? [{ capability: "ocr" as const, backend: pageImageReaderProvider()!.id }] : []),
+    ...[pageImageReaderProvider(), visionPageImageReaderProvider()].flatMap((reader) => reader ? [{ capability: "ocr" as const, backend: reader.id }] : []),
   ];
 }
 
