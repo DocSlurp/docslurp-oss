@@ -63,9 +63,13 @@ export function rasterFitMinBytes(env: NodeJS.ProcessEnv = process.env): number 
   return readIntEnv(env, "DOCSLURP_VISION_RASTER_FIT_MIN_BYTES", DEFAULT_RASTER_FIT_MIN_BYTES, 256 * 1024, 64 * 1024 * 1024);
 }
 
-/** The long edge an upload is fitted to: the model profile's, else `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (256 to 4000). */
+/**
+ * The long edge an upload is fitted to: the model profile's, else `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE`, always within 256 to
+ * 4000 (the provider contract's bounds), so a profile outside them can never make every fit a refused request.
+ */
 export function rasterUploadLongEdge(profileLongEdge: number | undefined, env: NodeJS.ProcessEnv = process.env): number {
-  return profileLongEdge ?? readIntEnv(env, "DOCSLURP_VISION_RASTER_MAX_LONG_EDGE", DEFAULT_RASTER_LONG_EDGE_PX, 256, 4_000);
+  if (profileLongEdge !== undefined && Number.isFinite(profileLongEdge)) return Math.min(4_000, Math.max(256, Math.floor(profileLongEdge)));
+  return readIntEnv(env, "DOCSLURP_VISION_RASTER_MAX_LONG_EDGE", DEFAULT_RASTER_LONG_EDGE_PX, 256, 4_000);
 }
 
 const RESULT_KEYS = ["mimeType", "width", "height", "sourceWidth", "sourceHeight", "bytes"] as const;

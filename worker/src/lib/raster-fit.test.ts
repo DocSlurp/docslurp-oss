@@ -43,6 +43,10 @@ afterEach(async () => {
 describe("target sizing", () => {
   it("fits to the model profile's edge, else the default raster edge, else the operator's", () => {
     expect(rasterUploadLongEdge(1_540, {})).toBe(1_540);
+    // A profile outside the provider contract's bounds is clamped, never passed through.
+    expect(rasterUploadLongEdge(8_192, {})).toBe(4_000);
+    expect(rasterUploadLongEdge(100, {})).toBe(256);
+    expect(rasterUploadLongEdge(1_540.7, {})).toBe(1_540);
     expect(rasterUploadLongEdge(undefined, {})).toBe(DEFAULT_RASTER_LONG_EDGE_PX);
     expect(rasterUploadLongEdge(undefined, { DOCSLURP_VISION_RASTER_MAX_LONG_EDGE: "2048" })).toBe(2_048);
     for (const bad of ["100", "5000", "2.5", "big"]) {
