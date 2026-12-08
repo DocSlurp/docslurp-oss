@@ -72,6 +72,16 @@ describe("vision HTML tables: rebuilt from the VM guest's typed reading", () => 
     expect(await clean("<table><tr><td>a<xmp></td></tr></table>tail")).toMatch(/<\/table>\n\ntail$/);
   });
 
+  it("preserves paragraphs within an explicitly closed cell and retains subsequent rows", async () => {
+    const input = "<table><tr><th>Item\n\nDetails</th></tr><tr><td>First\n\nSecond\n\nThird</td></tr><tr><td>Last</td></tr></table>\n\nAfter";
+    const out = await clean(input);
+    expect(out).toContain("<th>Item Details</th>");
+    expect(out).toContain("<td>First Second Third</td>");
+    expect(out).toContain("<tr><td>Last</td></tr>");
+    expect(out).toMatch(/<\/table>\n\nAfter$/);
+    expect(out).not.toContain("&lt;");
+  });
+
   it("an unclosed table ends at a blank line before non-HTML text; the rest keeps its newlines", async () => {
     const rest = "## Results\n\n- Revenue rose 12%\n- Expansion to London\n\n```\ncode\n```\n\n$$x^2$$";
     expect(await clean(`<table><tr><td>a</td></tr>\n\n${rest}`)).toBe(`<table>\n<tbody>\n<tr><td>a</td></tr>\n</tbody>\n</table>\n\n${rest}`);
