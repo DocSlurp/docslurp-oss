@@ -26,6 +26,9 @@ import { registerReadOnlySource, unregisterReadOnlySource } from "../sandbox/pat
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { readGuestResultFile } from "../lib/guest-result.js";
+import { fitRasterUpload, rasterFitMinBytes, RasterFitUnavailableError } from "../lib/raster-fit.js";
+import { imageDownscaleProvider } from "../extractors/plugins.js";
+import type { UsageEvent } from "../models.js";
 
 import {
   pageSizeBinding,
@@ -349,7 +352,8 @@ export interface RasterPageArtifact {
   dpi?: number;
   /**
    * The customer's own uploaded bytes passed through as the page image (an image document), not a render this service produced
-   * in its parser sandbox or VM. Never decode it in-process (sharp/libvips in the worker): only renders we produced may be.
+   * in its parser sandbox or VM. Never decode it in-process (sharp/libvips in the worker): only renders we produced may be. A
+   * fitted upload (the VM's JPEG of it, rasterFit) is marked too: it is only ever passed on, never decoded here.
    */
   customerOriginal?: boolean;
 }
@@ -591,6 +595,50 @@ export class PdfRasterCache {
     }
   }
 
+  /** The stored upload's size: the loader's count, else the staged copy's (never its contents). */
+  private async rasterSourceBytes(document: Document): Promise<number> {
+    if (typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes > 0) return document.sourceBytes;
+    const source = await this.sources.acquire(document);
+    try {
+      return (await stat(source.path)).size;
+    } finally {
+      await source.release();
+    }
+  }
+
+  /**
+   * Fit one raster upload in the downscale provider's VM and cache the JPEG under `key`. The output was checked by magic bytes,
+   * size and the provider's bounded record (lib/raster-fit.ts); its dimensions are the record's, metadata only.
+   */
+  private async fitRasterUpload(
+    document: Document,
+    sourcePath: string,
+    key: string,
+    maxLongEdgePx: number,
+    recordUsage: (event: UsageEvent) => void,
+    generated: Map<number, { sizeBytes: number; widthPx: number | null; heightPx: number | null }>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const scratch = await mkdtemp(path.join(tmpdir(), "docslurp-raster-fit-"));
+    try {
+      const output = path.join(scratch, "fit.jpg");
+      const sourceBytes = (await stat(sourcePath)).size;
+      const fitted = await fitRasterUpload({ input: sourcePath, output, sourceBytes, maxLongEdgePx, recordUsage, ...(signal ? { signal } : {}) });
+      if (!fitted) throw new Error("Raster fit unavailable for a fitted key");
+      const bytes = await readFile(output);
+      signal?.throwIfAborted();
+      await this.storage.putBytes(key, bytes, "image/jpeg");
+      generated.set(1, { sizeBytes: bytes.byteLength, widthPx: fitted.result.width, heightPx: fitted.result.height });
+      const { result } = fitted;
+      console.log(`[raster-fit] document=${document.id} source_bytes=${sourceBytes} source=${result.sourceWidth}x${result.sourceHeight} ` +
+        `output=${result.width}x${result.height} output_bytes=${bytes.byteLength} edge=${maxLongEdgePx} elapsed_ms=${fitted.elapsedMs}`);
+      pushPerfMetric({ metric: "raster-fit-ms", value: fitted.elapsedMs, unit: "ms", tags: ["raster", "fit"],
+        metadata: { sourceBytes, outputBytes: bytes.byteLength, sourcePixels: result.sourceWidth * result.sourceHeight, outputPixels: result.width * result.height } });
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }
+
   async renderSelectedPages(args: {
     document: Document;
     runId: string;
@@ -598,9 +646,15 @@ export class PdfRasterCache {
     dpi?: number;
     /**
      * Longest rendered edge in pixels, for a vision model trained on that size (vision-request-profile.ts). Lowers each
-     * PDF page's DPI from its measured point size; raster uploads are stored as uploaded. Renders get their own keys.
+     * PDF page's DPI from its measured point size. Raster uploads are stored as uploaded unless `rasterFit` is set. Renders
+     * get their own keys.
      */
     maxLongEdgePx?: number;
+    /**
+     * Fit a raster upload larger than rasterFitMinBytes() to `maxLongEdgePx` in the image downscale provider's VM (a JPEG under
+     * its own key; lib/raster-fit.ts). The worker never decodes the upload. `recordUsage` receives the VM's spend.
+     */
+    rasterFit?: { recordUsage: (event: UsageEvent) => void };
     /** Only for published PDF page images. Internal rasters use their existing PNG cache. */
     webpEffort?: 1 | 6;
     /** Look up existing rasters without rendering a cache miss. */
@@ -621,12 +675,20 @@ export class PdfRasterCache {
       throw new Error(`Native image documents only support page 1, received ${pageNumbers.join(",")}`);
     }
     const webpEffort = isPdf ? args.webpEffort : undefined;
-    const outputMimeType = isPdf ? (webpEffort ? "image/webp" : "image/png") : args.document.mimeType;
+    // A large raster upload is fitted in a VM (or refused without a provider where only VMs parse); local development with no
+    // provider keeps sending it as uploaded.
+    const fit = !isPdf && maxLongEdgePx !== undefined && args.rasterFit !== undefined &&
+      (imageDownscaleProvider() !== null || vmOnlyParsing()) && await this.rasterSourceBytes(args.document) > rasterFitMinBytes();
+    if (fit && !imageDownscaleProvider()) {
+      console.error(`[raster-fit] ALERT document=${args.document.id} no image downscale provider: refusing the large upload instead of decoding it on the host`);
+      throw new RasterFitUnavailableError();
+    }
+    const outputMimeType = isPdf ? (webpEffort ? "image/webp" : "image/png") : fit ? "image/jpeg" : args.document.mimeType;
     const extension = extensionForImageMimeType(outputMimeType);
 
     // Engines get separate key spaces so an A/B run never mixes their pixels.
     const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
-    const dpiDir = resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : `v2-${dpi}dpi${edgeSuffix}`;
+    const dpiDir = resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : fit ? `v2-${dpi}dpi${edgeSuffix}-fit` : `v2-${dpi}dpi${edgeSuffix}`;
     const keys = new Map(pageNumbers.map((pageNumber) => [
       pageNumber,
       `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${dpiDir}/page-${pageNumber}.${extension}`,
@@ -653,7 +715,9 @@ export class PdfRasterCache {
     if (missing.length > 0) {
       const source = await this.sources.acquire(args.document);
       try {
-        if (!isPdf) {
+        if (!isPdf && fit) {
+          await this.fitRasterUpload(args.document, source.path, keys.get(1)!, maxLongEdgePx!, args.rasterFit!.recordUsage, generated, args.signal);
+        } else if (!isPdf) {
           const bytes = await readFile(source.path);
           await this.storage.putBytes(keys.get(1)!, bytes, outputMimeType);
           generated.set(1, { sizeBytes: bytes.byteLength, widthPx: null, heightPx: null });

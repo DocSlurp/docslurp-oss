@@ -155,7 +155,7 @@ export interface VisionAttempt {
 
 export type RetryableOutcome = "degenerate" | "refusal" | "length" | "provider-error";
 
-export function classifyAttempt(attempt: VisionAttempt): { kind: RetryableOutcome; detail: string } | null {
+export function classifyAttempt(attempt: VisionAttempt, options: { rejectEmpty?: boolean } = {}): { kind: RetryableOutcome; detail: string } | null {
   if (attempt.degenerate) return { kind: "degenerate", detail: `${attempt.degenerate.reason} after ${attempt.degenerate.atChars} chars` };
   const message = attempt.error?.message ?? "";
   const refusal = attempt.finishReason === "content_filter"
@@ -166,6 +166,9 @@ export function classifyAttempt(attempt: VisionAttempt): { kind: RetryableOutcom
     return { kind: "provider-error", detail: "provider returned an error body" };
   }
   if (attempt.finishReason === "length") return { kind: "length", detail: "finish_reason=length" };
+  // An image read that came back with no text is a failed read (another host, then the fallback model, then OCR), never an
+  // empty page billed as a success.
+  if (options.rejectEmpty && !attempt.text.trim()) return { kind: "provider-error", detail: "empty output" };
   return null;
 }
 
@@ -554,6 +557,8 @@ export interface GuardedCompletionArgs {
    * request would be resent unchanged and billed again). Unset: retried once like any rejected outcome.
    */
   retryRefusals?: boolean;
+  /** Treat an attempt with no text as a failed one (retried on another route, then rejected): uploaded image reads. */
+  rejectEmptyOutput?: boolean;
   /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their usual backoff.
@@ -842,7 +847,7 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
     }
     last = attempt;
     degenerate ??= attempt.degenerate;
-    const verdict = classifyAttempt(attempt);
+    const verdict = classifyAttempt(attempt, { rejectEmpty: args.rejectEmptyOutput === true });
     const summary = summarize(args, attempt, index, verdict?.kind ?? null);
     log.push(summary);
     logAttempt(summary, args.model);

@@ -278,19 +278,22 @@ export function buildVisionPageFacts(args: {
   runId: string;
   pageCount: number;
   selected: number[];
-  processed: Array<{ pageNumber: number; text?: string | null }>;
+  /** `degradedFrom`: the vision read failed and another reader's text was kept (recorded as that vision outcome, not `extracted`). */
+  processed: Array<{ pageNumber: number; text?: string | null; degradedFrom?: VisionPageOutcome["outcome"] }>;
   costCapped?: boolean;
   /** Why attempted pages without output have none; absent pages read as `failed`. */
   outcomes?: ReadonlyMap<number, VisionPageOutcome>;
 }): PageFactUpsert[] {
   const pageCount = Math.min(Math.max(0, Math.trunc(args.pageCount)), PAGE_FACTS_MAX_PAGES);
   const processed = new Map(args.processed.map((page) => [page.pageNumber, page.text ?? ""]));
+  const degraded = new Map(args.processed.flatMap((page) => page.degradedFrom ? [[page.pageNumber, page.degradedFrom] as const] : []));
   const selectedSet = new Set(args.selected.filter((page) => page >= 1 && page <= pageCount));
   return Array.from({ length: pageCount }, (_, index) => {
     const pageNumber = index + 1;
     const text = processed.get(pageNumber);
+    const degradedFrom = degraded.get(pageNumber);
     const visionStatus: PageVisionStatus = text !== undefined
-      ? "extracted"
+      ? degradedFrom ? visionStatusForOutcome({ outcome: degradedFrom, fallbackText: true }) : "extracted"
       : args.costCapped && (selectedSet.has(pageNumber) || args.selected.length === 0)
         ? "cost-cap"
         : !selectedSet.has(pageNumber)

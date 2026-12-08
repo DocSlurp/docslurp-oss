@@ -96,6 +96,7 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
       shardProfile: { key: "extract-markdown:example-vm", prior },
     },
     imageOrientation: { id: "example-orientation", maxCostCents: 1, orient: async (input, output) => ({ result, usage }) },
+    imageDownscale: { id: "example-fit", maxCostCents: 1, maxSourceBytes: 100 * 1024 * 1024, downscale: async (input, output, options) => ({ result, usage }) },
   };
 }
 ```
@@ -112,6 +113,16 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
 - `imageOrientation.orient` returns a record the host validates against `orientationResultSchema`
   (`@docslurp/shared`): strict fields, bounded numbers, a status enum, a 64-hex `modelSha256`, and `model` equal to
   the provider's `id` (it becomes the derived artifact's producer id). A failing record refuses the image.
+- `imageDownscale.downscale(input, output, { maxLongEdgePx, maxBytes })` fits one uploaded raster for a vision read: it
+  decodes the upload in isolation under its own pixel, byte and memory caps (core's `worker/scripts/image_fit.py` is the
+  reference fitter) and writes a baseline JPEG whose long edge is at most `maxLongEdgePx` and whose size is at most
+  `maxBytes`. The host checks only the output's JPEG magic bytes, its size and a strict result record (`mimeType`,
+  `width`, `height`, `sourceWidth`, `sourceHeight`, `bytes` equal to the file's size). Throw an error with
+  `rasterFitRefused: true` (and `usage`) when the input is refused (malformed, too many pixels, a decompression bomb):
+  the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Uploads
+  above `DOCSLURP_VISION_RASTER_FIT_MIN_BYTES` (default 4 MiB) are fitted to the vision model's profile edge, else
+  `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (default 3072). Without a provider a deployment that parses only in VMs refuses
+  such uploads; local development sends them as uploaded.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

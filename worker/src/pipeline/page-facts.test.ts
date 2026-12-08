@@ -80,6 +80,16 @@ describe("page facts", () => {
       .map((row) => row.visionStatus)).toEqual(["cost-cap", "cost-cap"]);
   });
 
+  it("records a page another reader filled after its vision read failed as that failed read, not extracted", () => {
+    const rows = buildVisionPageFacts({
+      documentId: "doc", runId: "run", pageCount: 2, selected: [1, 2],
+      processed: [{ pageNumber: 1, text: "ocr words", degradedFrom: "rejected" }, { pageNumber: 2, text: "ocr", degradedFrom: "failed" }],
+    });
+    // Searchable text with a failed-read status: the ingest report warns (`vision-text-fallback`) instead of a silent success.
+    expect(rows.map((row) => row.visionStatus)).toEqual(["rejected", "failed"]);
+    expect(rows[0]!.visionTextBytes).toBe(9);
+  });
+
   it("never marks a selected page over-cap: there is no per-document vision page cap", () => {
     const selected = Array.from({ length: 40 }, (_, index) => index + 1);
     const rows = buildVisionPageFacts({
