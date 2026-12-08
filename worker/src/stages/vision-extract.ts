@@ -2628,6 +2628,7 @@ export class VisionExtractStage implements Stage {
     // run's attempt guard through this gate before it is sent.
     return await withVisionCall(state, { ...pageRef, purpose, ...limits }, async (gate) => {
       let skippedLimit = false;
+      let skippedBudget = false;
       const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null } = { normalized: null };
       const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
         orientation.normalized = await withOrientationAdmission(gate, async () => {
@@ -2653,13 +2654,20 @@ export class VisionExtractStage implements Stage {
         const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, RASTER_FIT_MAX_BYTES));
         if (changed && !useOriented) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
+          // Record what the model was sent: the correction it never received is not reported as applied.
+          skippedBudget = true;
+        }
+        if (!useOriented && normalized) {
+          orientation.normalized = null;
+          await normalized.release();
         }
         return { imagePath: useOriented ? normalized!.path : imagePath, mimeType: useOriented ? "image/png" : page.mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
           page, gate, signal, usageSink, prepareImage, accept, reader);
-        return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
+        return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata }
+          : skippedLimit || skippedBudget ? { ...result, orientation: { status: "skipped-limit" } } : result;
       } finally { await orientation.normalized?.release(); }
     });
   }
