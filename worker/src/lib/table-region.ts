@@ -296,8 +296,8 @@ const IMAGE_FRAME = { widthPt: 612, heightPt: 792 } as const;
  * The whole frame of an uploaded single-frame image as a table region, when its OCR text reads like a flattened table and
  * holds no table already: the image counterpart of scanTableRegion (an image has no page facts to measure).
  */
-export function imageScanTableRegion(ocrText: string): TableRegion | null {
-  if (pageHoldsAnyTable(ocrText) || !ocrTextHasTableRun(ocrText)) return null;
+export function imageScanTableRegion(ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
+  if (pageHoldsAnyTable(ocrText) || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
 }
 
