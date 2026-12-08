@@ -81,37 +81,101 @@ END $$;
 -- (pg_trigger.tginitdeferred): a second run changes nothing. A disabled or replica-only trigger keeps its mode.
 DO $$
 DECLARE
-  spec record;
-  current_trigger record;
+  mode "char";
 BEGIN
-  FOR spec IN
-    SELECT * FROM (VALUES
-      ('documents', 'documents_corpus_stats',
-       'AFTER INSERT OR DELETE OR UPDATE OF status, superseded_at, page_count, file_size, project_id ON public.documents',
-       '', 'apply_project_corpus_stats'),
-      ('project_runs', 'project_runs_corpus_stats_insert_delete',
-       'AFTER INSERT OR DELETE ON public.project_runs',
-       '', 'apply_project_run_stats'),
-      ('project_runs', 'project_runs_corpus_stats_update',
-       'AFTER UPDATE OF status, pages_processed, created_at, updated_at, project_id ON public.project_runs',
-       'WHEN (OLD.status = ''completed'' OR NEW.status = ''completed'')', 'apply_project_run_stats'),
-      ('document_summaries', 'project_auto_title_evidence_changed',
-       'AFTER INSERT OR UPDATE OF summary ON public.document_summaries',
-       '', 'project_auto_title_evidence_changed')
-    ) AS t(source, name, events, condition, fn)
-  LOOP
-    SELECT t.tginitdeferred, t.tgenabled INTO current_trigger FROM pg_catalog.pg_trigger t
-    WHERE t.tgrelid = format('public.%I', spec.source)::regclass AND t.tgname = spec.name AND NOT t.tgisinternal;
-    IF FOUND AND current_trigger.tginitdeferred THEN CONTINUE; END IF;
-    EXECUTE format('DROP TRIGGER IF EXISTS %I ON public.%I', spec.name, spec.source);
-    EXECUTE format('CREATE CONSTRAINT TRIGGER %I %s DEFERRABLE INITIALLY DEFERRED FOR EACH ROW %s EXECUTE FUNCTION public.%I()',
-      spec.name, spec.events, spec.condition, spec.fn);
-    IF FOUND AND current_trigger.tgenabled = 'D' THEN
-      EXECUTE format('ALTER TABLE public.%I DISABLE TRIGGER %I', spec.source, spec.name);
-    ELSIF FOUND AND current_trigger.tgenabled = 'R' THEN
-      EXECUTE format('ALTER TABLE public.%I ENABLE REPLICA TRIGGER %I', spec.source, spec.name);
-    ELSIF FOUND AND current_trigger.tgenabled = 'A' THEN
-      EXECUTE format('ALTER TABLE public.%I ENABLE ALWAYS TRIGGER %I', spec.source, spec.name);
-    END IF;
-  END LOOP;
+  SELECT t.tgenabled INTO mode FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid = 'public.documents'::regclass AND t.tgname = 'documents_corpus_stats' AND NOT t.tgisinternal;
+  IF FOUND AND (SELECT t.tginitdeferred FROM pg_catalog.pg_trigger t
+      WHERE t.tgrelid = 'public.documents'::regclass AND t.tgname = 'documents_corpus_stats' AND NOT t.tgisinternal) THEN
+    RETURN;
+  END IF;
+  -- contract: recreated on the next line under the same name, deferred; no code names this trigger
+  DROP TRIGGER IF EXISTS documents_corpus_stats ON public.documents;
+  CREATE CONSTRAINT TRIGGER documents_corpus_stats
+    AFTER INSERT OR DELETE OR UPDATE OF status, superseded_at, page_count, file_size, project_id ON public.documents
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    EXECUTE FUNCTION public.apply_project_corpus_stats();
+  IF mode = 'D' THEN
+    ALTER TABLE public.documents DISABLE TRIGGER documents_corpus_stats;
+  ELSIF mode = 'R' THEN
+    ALTER TABLE public.documents ENABLE REPLICA TRIGGER documents_corpus_stats;
+  ELSIF mode = 'A' THEN
+    ALTER TABLE public.documents ENABLE ALWAYS TRIGGER documents_corpus_stats;
+  END IF;
+END $$;
+--> statement-breakpoint
+DO $$
+DECLARE
+  mode "char";
+BEGIN
+  SELECT t.tgenabled INTO mode FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid = 'public.project_runs'::regclass AND t.tgname = 'project_runs_corpus_stats_insert_delete' AND NOT t.tgisinternal;
+  IF FOUND AND (SELECT t.tginitdeferred FROM pg_catalog.pg_trigger t
+      WHERE t.tgrelid = 'public.project_runs'::regclass AND t.tgname = 'project_runs_corpus_stats_insert_delete' AND NOT t.tgisinternal) THEN
+    RETURN;
+  END IF;
+  -- contract: recreated on the next line under the same name, deferred; no code names this trigger
+  DROP TRIGGER IF EXISTS project_runs_corpus_stats_insert_delete ON public.project_runs;
+  CREATE CONSTRAINT TRIGGER project_runs_corpus_stats_insert_delete
+    AFTER INSERT OR DELETE ON public.project_runs
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    EXECUTE FUNCTION public.apply_project_run_stats();
+  IF mode = 'D' THEN
+    ALTER TABLE public.project_runs DISABLE TRIGGER project_runs_corpus_stats_insert_delete;
+  ELSIF mode = 'R' THEN
+    ALTER TABLE public.project_runs ENABLE REPLICA TRIGGER project_runs_corpus_stats_insert_delete;
+  ELSIF mode = 'A' THEN
+    ALTER TABLE public.project_runs ENABLE ALWAYS TRIGGER project_runs_corpus_stats_insert_delete;
+  END IF;
+END $$;
+--> statement-breakpoint
+DO $$
+DECLARE
+  mode "char";
+BEGIN
+  SELECT t.tgenabled INTO mode FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid = 'public.project_runs'::regclass AND t.tgname = 'project_runs_corpus_stats_update' AND NOT t.tgisinternal;
+  IF FOUND AND (SELECT t.tginitdeferred FROM pg_catalog.pg_trigger t
+      WHERE t.tgrelid = 'public.project_runs'::regclass AND t.tgname = 'project_runs_corpus_stats_update' AND NOT t.tgisinternal) THEN
+    RETURN;
+  END IF;
+  -- contract: recreated on the next line under the same name, deferred; no code names this trigger
+  DROP TRIGGER IF EXISTS project_runs_corpus_stats_update ON public.project_runs;
+  CREATE CONSTRAINT TRIGGER project_runs_corpus_stats_update
+    AFTER UPDATE OF status, pages_processed, created_at, updated_at, project_id ON public.project_runs
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+      WHEN (OLD.status = 'completed' OR NEW.status = 'completed')
+    EXECUTE FUNCTION public.apply_project_run_stats();
+  IF mode = 'D' THEN
+    ALTER TABLE public.project_runs DISABLE TRIGGER project_runs_corpus_stats_update;
+  ELSIF mode = 'R' THEN
+    ALTER TABLE public.project_runs ENABLE REPLICA TRIGGER project_runs_corpus_stats_update;
+  ELSIF mode = 'A' THEN
+    ALTER TABLE public.project_runs ENABLE ALWAYS TRIGGER project_runs_corpus_stats_update;
+  END IF;
+END $$;
+--> statement-breakpoint
+DO $$
+DECLARE
+  mode "char";
+BEGIN
+  SELECT t.tgenabled INTO mode FROM pg_catalog.pg_trigger t
+  WHERE t.tgrelid = 'public.document_summaries'::regclass AND t.tgname = 'project_auto_title_evidence_changed' AND NOT t.tgisinternal;
+  IF FOUND AND (SELECT t.tginitdeferred FROM pg_catalog.pg_trigger t
+      WHERE t.tgrelid = 'public.document_summaries'::regclass AND t.tgname = 'project_auto_title_evidence_changed' AND NOT t.tgisinternal) THEN
+    RETURN;
+  END IF;
+  -- contract: recreated on the next line under the same name, deferred; no code names this trigger
+  DROP TRIGGER IF EXISTS project_auto_title_evidence_changed ON public.document_summaries;
+  CREATE CONSTRAINT TRIGGER project_auto_title_evidence_changed
+    AFTER INSERT OR UPDATE OF summary ON public.document_summaries
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    EXECUTE FUNCTION public.project_auto_title_evidence_changed();
+  IF mode = 'D' THEN
+    ALTER TABLE public.document_summaries DISABLE TRIGGER project_auto_title_evidence_changed;
+  ELSIF mode = 'R' THEN
+    ALTER TABLE public.document_summaries ENABLE REPLICA TRIGGER project_auto_title_evidence_changed;
+  ELSIF mode = 'A' THEN
+    ALTER TABLE public.document_summaries ENABLE ALWAYS TRIGGER project_auto_title_evidence_changed;
+  END IF;
 END $$;
