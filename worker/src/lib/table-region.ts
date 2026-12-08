@@ -296,8 +296,8 @@ const IMAGE_FRAME = { widthPt: 612, heightPt: 792 } as const;
  * The whole frame of an uploaded single-frame image as a table region, when its OCR text reads like a flattened table and
  * holds no table already: the image counterpart of scanTableRegion (an image has no page facts to measure).
  */
-export function imageScanTableRegion(ocrText: string): TableRegion | null {
-  if (pageHoldsAnyTable(ocrText) || !ocrTextHasTableRun(ocrText)) return null;
+export function imageScanTableRegion(ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
+  if (pageHoldsAnyTable(ocrText) || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
 }
 
@@ -532,6 +532,13 @@ export function pageHoldsAnyTable(pageMarkdown: string): boolean {
 
 /** A text-layer table is covered by a read when the read's tables hold at least this share of its tokens. */
 export const TEXT_TABLE_COVERED_MIN_SHARE = 0.8;
+
+/** Check the table against its OCR evidence without penalizing unrelated prose on the same page. */
+export function ocrSupportsTable(pageText: string, table: string): boolean {
+  const cells = bag(tokens(table));
+  const size = bagSize(cells);
+  return size > 0 && sharedTokens(cells, bag(tokens(pageText))) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+}
 
 /** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */
 export const TEXT_TABLE_ADJACENT_LINES = 3;

@@ -144,6 +144,16 @@ describe("VisionRunGuard", () => {
     }
   }
 
+  it("keeps a recovery region reservation across retries and a worker restart before publication", async () => {
+    const backend = new MemoryVisionAttemptBackend();
+    const region = { ...target(1, "region"), documentAttemptLimit: 1 };
+    const first = guardOf(backend).call(region);
+    await first.admit({ weightCents: 1 });
+    await expect(first.admit({ weightCents: 1 })).rejects.toHaveProperty("stop");
+    const resumed = guardOf(backend).call(region);
+    await expect(resumed.admit({ weightCents: 1 })).rejects.toHaveProperty("stop");
+  });
+
   it("bounds requests per page and purpose, refusing only that page", async () => {
     const backend = new MemoryVisionAttemptBackend();
     const guard = guardOf(backend);
