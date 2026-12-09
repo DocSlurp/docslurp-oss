@@ -39,7 +39,7 @@ describe("vision host sets", () => {
   });
 
   it("routes only measured hosts; a candidate is listed but never sent a page", () => {
-    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["wafer/us", "pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"]);
+    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"]);
     const candidates = GLM_53_FLASH_HOST_SET.hosts.filter((entry) => entry.quality === null).map((entry) => entry.host);
     for (const host of candidates) expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).not.toContain(host);
     for (const set of VISION_HOST_SETS) {
@@ -75,7 +75,7 @@ describe("vision host sets", () => {
       }
       const inBest = endpoints.filter((endpoint) => routedVisionHosts(set).some((host) => hostMatchesEndpoint(host, endpoint.tag))
         && perM(endpoint.pricing.prompt) <= set.best.inputUsdPerMTok && perM(endpoint.pricing.completion) <= set.best.outputUsdPerMTok);
-      expect(inBest.map((endpoint) => endpoint.tag)).toContain("wafer/us");
+      expect(inBest.map((endpoint) => endpoint.tag)).toContain("pareto-inference/nvfp4");
     }
   });
 
@@ -125,7 +125,8 @@ describe("vision host sets", () => {
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
     const uri = `llm://openrouter/${glm.model}`;
     const best = automaticCallMarginDecision("page-transcription", cappedVisionAutomaticRoute(uri, visionPrimaryCeiling(uri)), { env: {} });
-    expect(best).toMatchObject({ allowed: true, priceSource: "listing", price: { inputUsdPerMTok: 0.042, outputUsdPerMTok: 0.184 } });
+    // Wafer us is listed but excluded, so the dearest routed host under the best band is Pareto Inference.
+    expect(best).toMatchObject({ allowed: true, priceSource: "listing", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
     const whole = automaticCallMarginDecision("page-transcription", visionAutomaticRoute(uri), { env: {} });
     expect(whole).toMatchObject({ allowed: false, price: { inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 } });
     // Without a fresh listing the best band is priced at its ceiling, still with no per-image fee.

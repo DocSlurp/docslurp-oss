@@ -54,7 +54,6 @@ export interface VisionHostSet {
 }
 
 const CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261117-pool-candidates";
-const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
 const GLM_CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261203-glm-candidates";
 const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
 
@@ -66,18 +65,23 @@ const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-202612
  * DeepInfra $0.15/$0.50 (fp4), Venice $0.15/$0.50, Friendli $0.15/$0.50 (its one endpoint is tagged `friendli/zdr`; the
  * `friendli` slug matches it). Endpoints with a stated region above the list price (Sail Research us, Together us,
  * Fireworks us) are not best priced and are not listed; a provider slug's dearer endpoints are excluded by the ceiling.
- * The best band is unchanged: Pareto Inference and Wafer us are the hosts under it.
+ * The best band is unchanged; Pareto Inference is the routed host under it (Wafer us, the other, is excluded below).
  *
  * Measured with two repeats against a same-run Wafer us control (gate: composite within 0.01, each tolerant component
  * within 0.03, 67/67 pages): CoreWeave, Inceptron, DeepInfra and Venice (2026-12-03), Pareto Inference and Particle AI
  * (2026-12-04). Fireworks is not a host: only its separate US-only product states a US region (its `us` endpoint failed,
  * 66/67, and is above the wide band); its standard and flex serverless endpoints state none. Morph no longer lists the
  * model.
+ *
+ * Wafer us is no longer routed (2026-12-09). It undercut Pareto Inference's listed price, so `sort: "price"` moved most
+ * reads to it, and release regression checks of whole-page and table reads dropped with that move (same model and
+ * prompt). Re-measured against a same-run Pareto Inference control, production page prompt, two repeats on 40
+ * hash-sampled OmniDocBench pages: composite 0.763 against 0.790 (paired -2.7 points, 95% CI -4.4 to -1.2; 15 pages
+ * worse, 3 better), and it refused 2 of the 40 images with HTTP 400 on every attempt.
  */
 export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   model: "z-ai/glm-5.3-flash",
   hosts: Object.freeze([
-    { host: "wafer/us", quality: { value: 0.932, evalRef: GLM_WAFER_RUN } },
     { host: "pareto-inference", quality: { value: 0.932, evalRef: US_HOSTS_RUN } },
     { host: "friendli", quality: { value: 0.932, evalRef: CANDIDATES_RUN } },
     { host: "inference-net/us", quality: { value: 0.927, evalRef: CANDIDATES_RUN } },
@@ -92,6 +96,7 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   checked: "2026-12-04",
   excluded: Object.freeze({
     fireworks: "its region-tagged `us` endpoint failed the page-OCR gate (66/67) and is priced above the wide band; its untagged endpoints were not measured",
+    "wafer/us": "measured 0.932 on 2026-11-16, but on 2026-12-09 it fell 2.7 points below a same-run Pareto Inference control and refused 2 of 40 page images (HTTP 400); re-measure before routing it again",
   }),
 });
 

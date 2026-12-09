@@ -9,8 +9,8 @@
  *   under the ceiling serve the read, and the gate prices the call at the dearest of them. Wafer's US endpoint was
  *   measured on the tier benchmark's page-OCR development split on 2026-11-16 (composite 0.932, against 0.934 for the
  *   pooled production route); OpenRouter endpoint listing, 2026-12-03: $0.042 / $0.184 per 1M prompt / completion
- *   tokens, no per-image fee. When no host is under the ceiling, OpenRouter refuses the request (nothing billed) and the
- *   next reader is tried.
+ *   tokens, no per-image fee. It is no longer routed (2026-12-09, vision-host-sets.ts). When no host is under the
+ *   ceiling, OpenRouter refuses the request (nothing billed) and the next reader is tried.
  * - (Morph's US endpoint was the second GLM host until it stopped listing GLM 5.3 Flash, 2026-12-03/04; the GLM route
  *   above now spans every measured GLM host under the best band.)
  * - Qwen3-VL 30B A3B on DeepInfra's own API, at its list price.
