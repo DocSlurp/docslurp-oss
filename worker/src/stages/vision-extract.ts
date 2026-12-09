@@ -3,7 +3,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoTableReadLongEdge, htmlTables, isWholeFrameRegion, maxTableRegions, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -14,12 +14,14 @@ import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
-import { OcrInfrastructureError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
-import { authorizeOcrRead } from "../ocr/image-frames.js";
+import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
+import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
+import { isRasterFitRefusal, RASTER_FIT_MAX_BYTES, rasterUploadLongEdge } from "../lib/raster-fit.js";
+import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
-import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, useOrientedImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
@@ -137,6 +139,7 @@ import {
 
 export interface VisionPageOutput {
   pageNumber: number;
+  ocrRulings?: import("../lib/table-region.js").OcrPageRulings;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
   regionTableRebuilt?: true;
@@ -169,6 +172,11 @@ export interface VisionPageOutput {
   modelSwap?: { requested: string; served: string; provider: string | null };
   /** A table page's reader (lib/table-page-reader.ts): `luna-low`, or `fallback:<reason>` for the run's own read after it. */
   tablePageReader?: string;
+  /**
+   * Set when an uploaded image's vision read failed, was refused or came back empty and the OCR engine read the page instead:
+   * the vision outcome it degraded from. The page is searchable but recorded as a failed read (ingest report warning).
+   */
+  degradedFrom?: VisionPageSkip["outcome"];
 }
 
 /**
@@ -511,7 +519,7 @@ export class VisionExtractStage implements Stage {
     return tasks;
   }
 
-  async runPageTask(state: WorkflowState, task: import("../temporal/shared.js").VisionPageTask, signal?: AbortSignal) {
+  async runPageTask(state: WorkflowState, task: import("../temporal/shared.js").VisionPageTask & { finalProviderAttempt?: boolean }, signal?: AbortSignal) {
     const document = state.documents.find((doc) => doc.id === task.documentId);
     if (!document) throw new Error("Page task document is not part of run");
     const skips = new Map<number, VisionPageSkip>();
@@ -531,7 +539,7 @@ export class VisionExtractStage implements Stage {
       return { pageNumber: task.pageNumber, outcome: "ladder-capped", fallbackText: task.fallbackText === true } satisfies VisionPageSkip;
     }
     const outputs = await this.extractVisionPagesFromCache(state, document, task.vision, [task.pageNumber], signal,
-      undefined, undefined, false, { hints, skips });
+      undefined, undefined, false, { hints, skips, finalAttempt: task.finalProviderAttempt === true });
     // An optional fail-open result is also a checkpoint; do not repeatedly call the provider. A
     // skipped page stores why, never model text.
     return outputs[0] ?? skips.get(task.pageNumber) ?? null;
@@ -768,7 +776,7 @@ export class VisionExtractStage implements Stage {
                   false,
                   // Only this legacy, whole-document read may use the vision page reader: routed groups, cascade legs and
                   // page tasks always keep the hosted route they were planned on.
-                  { hints: needsVision.hints, skips, pageReader: true },
+                  { hints: needsVision.hints, skips, pageReader: true, finalAttempt: true },
                 );
                 if (needsVision.regions?.size) {
                   outputs.push(...await this.readMixedRasterRegions(state, document, selection, needsVision.regions, skips, signal));
@@ -1054,7 +1062,7 @@ export class VisionExtractStage implements Stage {
             }
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placedOnly: true });
+              { placement: "required" });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1120,7 +1128,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placedOnly?: boolean } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     const accept = async (text: string): Promise<string | null> => {
@@ -1144,13 +1152,18 @@ export class VisionExtractStage implements Stage {
       if (!kept.length) return null;
       // An uploaded image's OCR text already holds every line of the frame: a table that cannot take the place of its own
       // rows would only repeat them after the text, so the read is discarded (and not charged).
-      if (options.placedOnly && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
+      if (options.placement && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
+        // OCR can split or misread a number. Keep its text alongside a corroborated PDF table using Auto's normal
+        // placement fallback. Unrelated tables and unplaceable regions of an uploaded image are still discarded.
+        if (options.placement === "ocr-supported" && kept.every(table => ocrSupportsTable(existing, table))) {
+          return kept.join("\n\n");
+        }
         console.log(`[table-region] document=${document.id} page=${pageNumber} kept=none reason=unplaced`);
         return null;
       }
       return kept.join("\n\n");
     };
-    const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", {}, accept);
+    const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit }, accept);
     return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true } : null;
   }
 
@@ -1890,9 +1903,10 @@ export class VisionExtractStage implements Stage {
     pages: number[],
     skip: (pageNumber: number, outcome: VisionPageSkip["outcome"]) => VisionPageSkip,
     signal?: AbortSignal,
+    recogniserOnly = false,
   ): Promise<VisionPageOutput[]> {
     const source = await this.rasters.sourcePath(document);
-    const hostedReader = createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
+    const hostedReader = recogniserOnly ? null : createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
     const outputs: VisionPageOutput[] = [];
     for (let start = 0; start < pages.length; start += OCR_PDF_BATCH_PAGES) {
       const batch = pages.slice(start, start + OCR_PDF_BATCH_PAGES);
@@ -1900,10 +1914,11 @@ export class VisionExtractStage implements Stage {
       const started = Date.now();
       let result: Awaited<ReturnType<typeof ocrDocument>>;
       try {
-        result = await ocrDocument({ checkpointStorage: this.storage, runner: this.runner, state, documentId: document.id, source, kind: "pdf", pages: batch, pdfShape: "mixed", hostedReader,
+        result = await ocrDocument({ checkpointStorage: this.storage, runner: this.runner, state, documentId: document.id, source, kind: "pdf", pages: batch, pdfShape: "mixed", hostedReader, recogniserOnly,
           stage: this.name, ...(signal ? { signal } : {}) });
       } catch (error) {
-        if (signal?.aborted || error instanceof OcrInfrastructureError) throw error;
+        if (recogniserOnly) rethrowIfTeardown(error);
+        if (signal?.aborted || error instanceof OcrInfrastructureError || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
         console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} reason=${toError(error).message.slice(0, 300)}`);
         for (const page of batch) skip(page, "failed");
         continue;
@@ -1917,6 +1932,7 @@ export class VisionExtractStage implements Stage {
           pageNumber: page.pageNumber, runtime: "ocr-vm", model: "page-ocr", prompt: "", baseUrl: null,
           ...(typeof (page as { reader?: unknown }).reader === "string" ? { reader: (page as { reader: string }).reader } : {}),
           latencyMs: Math.round(latencyMs / batch.length), inputTokens: 0, outputTokens: 0, usageSource: "ocr-ledger",
+          ...(recogniserOnly && page.rulings ? { ocrRulings: page.rulings } : {}),
           fallbackUsed: false, fallbackReason: null, text: page.text, costCents: 0,
         });
       }
@@ -1924,6 +1940,112 @@ export class VisionExtractStage implements Stage {
     }
     console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=vm`);
     return outputs;
+  }
+
+  /** One Auto read for a terminal Smartest transcription failure. Auto never calls this recovery recursively. */
+  private async recoverFailedScan(
+    state: WorkflowState, document: import("../models.js").Document, vision: VisionConfig, hints: LegacyPageHints,
+    page: { pageNumber: number; mimeType: string }, imagePath: string, error: unknown, finalAttempt: boolean,
+    skip: (pageNumber: number, outcome: VisionPageSkip["outcome"]) => VisionPageSkip, signal?: AbortSignal,
+  ): Promise<VisionPageOutput | null> {
+    const attempts = findVisionOutputRejected(error)?.attempts;
+    const rejected = attempts?.length && attempts.every(({ outcome }) => outcome === "length" || outcome === "degenerate");
+    const outage = findProviderRetryableError(error);
+    const terminalOutage = finalAttempt && outage && ["network-error", "server-error", "timeout", "overloaded", "rate-limited"].includes(outage.code);
+    if (!rejected && !terminalOutage) return null;
+    const reason = rejected ? "smartest-rejected" : "smartest-provider-exhausted";
+    if (page.pageNumber !== 1 || document.pageCount !== 1 || document.mimeType !== "application/pdf"
+        || !ladderSkipsOcr(state.run.pipeline) || effectiveLadder(state.run.pipeline).active
+        || !isPageTranscription({ vision, outputSchema: state.run.pipeline.outputSchema ?? null })
+        || hints.fallbackTextPages.has(1) || hints.encodingReadPages?.has(1) || hints.tableRescuePages?.has(1)
+        || ocrFailedPages(state.artifactLedger, document.id).has(1) || resolveOcrMode() !== "vm"
+        || signal?.aborted || isVisionModelRefusal(error, { includePolicyDenials: true })) return null;
+    const atLimit = () => {
+      const cap = state.run.pipeline.maxCostCents;
+      return Boolean(visionGuardFor(state).stop || (cap && cap > 0 && runSpentCents(state) >= cap));
+    };
+    if (atLimit()) return null;
+    const routing = await this.loadAdaptiveRouting(state, document.id, { strict: true });
+    const decision = routing?.pages.find((entry) => entry.pageNumber === 1)?.ocrDecision;
+    if (!decision?.authorized || !decision.signals.includes("ocr-authorized:no-native-text")) return null;
+    const [ocr] = await this.readPagesWithVmOcr(state, document, [1], skip, signal, true);
+    if (!ocr?.text.trim()) return null;
+    const output = { ...ocr, fallbackUsed: true, fallbackReason: reason + "-auto-ocr" };
+    const region = imageScanTableRegion(ocr.text, ocr.ocrRulings);
+    if (!region || !tableRegionReadsAllowed({ quality: "auto", ladder: { maxRung: "ocr" } }) || atLimit()) return output;
+    let regionPath: string | undefined;
+    try {
+      const edge = autoTableReadLongEdge();
+      if (edge !== undefined) {
+        const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [1], maxLongEdgePx: edge, signal });
+        if (!raster || raster.customerOriginal || raster.mimeType !== "image/png") return output;
+        regionPath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
+      }
+      const table = await this.readTableRegion(state, document, vision, region, { imagePath: regionPath ?? imagePath, mimeType: regionPath ? "image/png" : page.mimeType, pageNumber: 1 },
+        async () => new Map([[1, ocr.text]]), signal, { placement: "ocr-supported", documentAttemptLimit: 1 });
+      if (table) {
+        return { ...output, model: table.model, runtime: table.runtime, usageSource: table.usageSource,
+          prompt: table.prompt, baseUrl: table.baseUrl, provider: table.provider, text: replaceFlattenedRows(ocr.text, htmlTables(table.text)),
+          costCents: table.costCents, latencyMs: ocr.latencyMs + table.latencyMs, inputTokens: table.inputTokens,
+          outputTokens: table.outputTokens, fallbackReason: reason + "-auto-table" };
+      }
+    } catch (regionError) {
+      rethrowIfTeardown(regionError);
+      if (signal?.aborted || (!shouldFailOpenVisionError(regionError) && !findProviderRetryableError(regionError))) throw regionError;
+    } finally {
+      if (regionPath) await cleanupTempFile(regionPath);
+    }
+    return output;
+  }
+
+  /**
+   * The OCR engine's read of an uploaded image whose vision read failed, was refused or came back empty, in its configured
+   * boundary (the VM in production; it decodes and bounds the image itself). Charged by the OCR ledger as the page's one read.
+   * Returns the pages it read with text; an OCR refusal or failure leaves the page failed (logged), an OCR infrastructure
+   * error is retried. OCR off or hosted (the hosted reader would get the same oversized upload) reads nothing.
+   */
+  private async readRasterWithOcrFallback(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    pages: number[],
+    signal?: AbortSignal,
+  ): Promise<Map<number, VisionPageOutput>> {
+    const read = new Map<number, VisionPageOutput>();
+    const mode = resolveOcrMode();
+    if (mode !== "vm" && mode !== "local") {
+      console.error(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} unavailable mode=${mode}: the image page stays a failed read`);
+      return read;
+    }
+    const started = Date.now();
+    try {
+      const source = await this.rasters.sourcePath(document);
+      await authorizeImageRead(state, document.id);
+      const result = await ocrDocument({ checkpointStorage: this.storage, runner: this.runner, state, documentId: document.id, source,
+        kind: "image", mimeType: document.mimeType, pages, hostedReader: createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner }),
+        stage: this.name,
+        beforeCharging: (frames) => authorizeImageFrames(state, document.id, this.name, frames),
+        frameBudget: (max) => affordableImageFrames(state, document.id, max),
+        refuseUnfundedFrames: (budget) => refuseUnfundedImageFrames(state, document.id, this.name, budget),
+        ...(signal ? { signal } : {}) });
+      const latencyMs = Date.now() - started;
+      for (const page of result.pages) {
+        if (!pages.includes(page.pageNumber) || !page.text.trim()) continue;
+        read.set(page.pageNumber, {
+          pageNumber: page.pageNumber, runtime: "ocr-vm", model: "page-ocr", prompt: "", baseUrl: null, reader: page.reader,
+          latencyMs, inputTokens: 0, outputTokens: 0, usageSource: "ocr-ledger",
+          fallbackUsed: true, fallbackReason: "ocr-fallback", text: page.text, costCents: 0,
+        });
+      }
+    } catch (error) {
+      // Only the input's own refusal leaves the page failed; infrastructure (retried), spend and policy stops go on as themselves.
+      const refused = error instanceof OcrDeterministicFailure || error instanceof OcrBoundaryFailure ||
+        (error instanceof OcrRefusedError && error.reason !== "spend-paused" && error.reason !== "spend-blocked");
+      if (signal?.aborted || !refused) throw error;
+      console.error(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} failed reason=${toError(error).message.slice(0, 300)}`);
+    }
+    console.warn(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} read=${read.size}/${pages.length} mode=${mode} ` +
+      `ms=${Date.now() - started}`);
+    return read;
   }
 
   private async extractVisionPagesFromCache(
@@ -1935,7 +2057,7 @@ export class VisionExtractStage implements Stage {
     storageKey?: string,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     bypassCache = false,
-    pageOptions: { hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
+    pageOptions: { finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
     const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"]): VisionPageSkip => {
@@ -2032,19 +2154,30 @@ export class VisionExtractStage implements Stage {
       }
     }
     // A vision model trained on a set page size gets PDF pages rendered no larger (the renderer lowers each page's DPI
-    // from its point size). Raster uploads go as uploaded: resizing one would decode it, which only an isolated
-    // provider may do.
-    const maxLongEdgePx = visionRenderLongEdge(vision);
-    if (maxLongEdgePx !== undefined && document.mimeType !== "application/pdf") {
-      console.log(`[vision-profile] document=${document.id} long-edge cap ${maxLongEdgePx}px not applied: raster uploads are sent as uploaded`);
+    // from its point size). A large raster upload is fitted to the model's edge (or the default raster edge) in the image
+    // downscale provider's VM: the worker never decodes it (lib/raster-fit.ts).
+    const rasterUpload = !sniffedPdf(document);
+    const maxLongEdgePx = rasterUpload ? rasterUploadLongEdge(visionRenderLongEdge(vision)) : visionRenderLongEdge(vision);
+    let rasterPages: RasterPageArtifact[];
+    try {
+      rasterPages = await this.rasters.renderSelectedPages({
+        document,
+        runId: state.run.id,
+        pageNumbers: missing,
+        ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
+        ...(rasterUpload ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
+          ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-downscale", pageNumber: 1 } }) } } : {}),
+        signal,
+      });
+    } catch (error) {
+      // The VM refused the upload (malformed, too many pixels, a decompression bomb): the page degrades to the OCR engine below
+      // with a warning. Infrastructure (no VM, a deadline) and a missing provider stay errors: never a host decode.
+      if (!rasterUpload || signal?.aborted || !isRasterFitRefusal(error)) throw error;
+      console.warn(`[raster-fit] document=${document.id} refused reason=${(error as { reason?: string }).reason ?? "refused"}: ` +
+        `${toError(error).message.slice(0, 200)}; reading with OCR`);
+      for (const page of missing) skip(page, "failed");
+      rasterPages = [];
     }
-    const rasterPages = await this.rasters.renderSelectedPages({
-      document,
-      runId: state.run.id,
-      pageNumbers: missing,
-      ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
-      signal,
-    });
     for (const page of rasterPages) {
       state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
     }
@@ -2053,14 +2186,16 @@ export class VisionExtractStage implements Stage {
         page.artifactKey,
         trustedTempDownloadPattern("docslurp-vision-raster-", document),
       );
+      let readingPage = false;
       try {
         // The render as vision would receive it: a cached render carries no dimensions, so read
         // them (and its size) from the file itself.
         const facts = page.mimeType === "image/png" ? await readPngFileFacts(imagePath).catch(() => null) : null;
         const image = {
           sizeBytes: facts?.sizeBytes ?? page.sizeBytes,
-          widthPx: facts?.widthPx ?? null,
-          heightPx: facts?.heightPx ?? null,
+          // A fitted upload's size is the downscale provider's validated record (the JPEG itself is never parsed here).
+          widthPx: facts?.widthPx ?? page.widthPx ?? null,
+          heightPx: facts?.heightPx ?? page.heightPx ?? null,
           mimeType: page.mimeType,
         };
         // Nominated only by byte counts (drawn content): a blank render has nothing to read, and
@@ -2088,12 +2223,14 @@ export class VisionExtractStage implements Stage {
         const tableRead = tableReaderOf(hints, page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
         const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, page.pageNumber) : null;
         const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+        readingPage = true;
         const output = tableRead
           ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
           : escalation
             ? await this.readCascadePage(state, document, vision, escalation, cascade!, pageImage, signal, usageSink, limits,
               tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)))
             : await this.callVisionOnImage(state, document, vision, pageImage, signal, usageSink, purpose, limits);
+        readingPage = false;
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
           state,
@@ -2123,6 +2260,8 @@ export class VisionExtractStage implements Stage {
         if (!(error instanceof Object && recordedVisionErrors.has(error))) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error);
         }
+        const recovered = readingPage && await this.recoverFailedScan(state, document, vision, hints, page, imagePath, error, pageOptions.finalAttempt === true, skip, signal);
+        if (recovered) return { output: recovered, error: null, skip: null };
         if (!shouldFailOpenVisionError(error)) return { output: null, error, skip: null };
         // Fail open: the page keeps its native or OCR text, never the rejected model text.
         return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed") };
@@ -2139,6 +2278,34 @@ export class VisionExtractStage implements Stage {
     const fatal = attempts.find(
       (attempt) => attempt.error && !shouldFailOpenVisionError(attempt.error),
     );
+    if (rasterUpload && !fatal) {
+      // An uploaded image never completes silently empty: a read every vision route failed, refused or answered with nothing
+      // degrades to the OCR engine (vision degrades gradually: other hosts and the fallback model were tried first).
+      const degraded = missing.filter((page) => {
+        const output = outputs.find((candidate) => candidate.pageNumber === page);
+        if (output) return !output.text.trim();
+        const outcome = pageOptions.skips?.get(page)?.outcome;
+        return outcome === "failed" || outcome === "rejected";
+      });
+      if (degraded.length > 0) {
+        const ocr = await this.readRasterWithOcrFallback(state, document, degraded, signal);
+        for (const page of degraded) {
+          const read = ocr.get(page);
+          const index = outputs.findIndex((candidate) => candidate.pageNumber === page);
+          if (!read) {
+            // Nothing readable: the page is a failed read (the ingest report says so), never an empty success.
+            if (index >= 0) outputs.splice(index, 1);
+            if (!pageOptions.skips?.has(page)) skip(page, "rejected");
+            continue;
+          }
+          const degradedFrom = pageOptions.skips?.get(page)?.outcome ?? "rejected";
+          pageOptions.skips?.delete(page);
+          if (index >= 0) outputs.splice(index, 1);
+          outputs.push({ ...read, degradedFrom });
+        }
+        outputs.sort((left, right) => left.pageNumber - right.pageNumber);
+      }
+    }
     if (!fatal?.error) {
       return outputs;
     }
@@ -2531,6 +2698,7 @@ export class VisionExtractStage implements Stage {
     // run's attempt guard through this gate before it is sent.
     return await withVisionCall(state, { ...pageRef, purpose, ...limits }, async (gate) => {
       let skippedLimit = false;
+      let skippedBudget = false;
       const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null } = { normalized: null };
       const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
         orientation.normalized = await withOrientationAdmission(gate, async () => {
@@ -2547,12 +2715,29 @@ export class VisionExtractStage implements Stage {
           }
           return prepared.normalized;
         });
-        return { imagePath: orientation.normalized?.path ?? imagePath, mimeType: orientation.normalized ? "image/png" : page.mimeType };
+        const normalized = orientation.normalized;
+        // For a JPEG, the oriented PNG replaces the image only when it changed the pixels (a rotation or an applied EXIF turn),
+        // and never when it would undo a fitted upload's byte budget: an upright fitted JPEG is sent as fitted, not as a PNG.
+        const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
+        // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
+        // oriented PNG as before (it may be the only form a model accepts).
+        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, RASTER_FIT_MAX_BYTES));
+        if (changed && !useOriented) {
+          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
+          // Record what the model was sent: the correction it never received is not reported as applied.
+          skippedBudget = true;
+        }
+        if (!useOriented && normalized) {
+          orientation.normalized = null;
+          await normalized.release();
+        }
+        return { imagePath: useOriented ? normalized!.path : imagePath, mimeType: useOriented ? "image/png" : page.mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
           page, gate, signal, usageSink, prepareImage, accept, reader);
-        return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata } : skippedLimit ? { ...result, orientation: { status: "skipped-limit" } } : result;
+        return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata }
+          : skippedLimit || skippedBudget ? { ...result, orientation: { status: "skipped-limit" } } : result;
       } finally { await orientation.normalized?.release(); }
     });
   }
@@ -2590,6 +2775,9 @@ export class VisionExtractStage implements Stage {
           gate,
           // A page read of the vision capability: region-checked routes, pool serves and the pool default fallback.
           pageRead: true,
+          // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
+          // model, then OCR in extractVisionPagesFromCache), never an empty page.
+          ...(!sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
         });
@@ -3212,7 +3400,7 @@ export class VisionExtractStage implements Stage {
             ? Math.max(pageEvidence?.confidence ?? 0, pageEvidence?.ocrDecision?.confidence ?? 0)
             : pageEvidence?.confidence ?? 0,
           confidenceBasis: "page-triage",
-          reason: pageEvidence
+          reason: output.fallbackReason?.startsWith("smartest-") ? output.fallbackReason : pageEvidence
             ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
             : "missing-page-triage-evidence",
           artifactUri: visionArtifactUri,

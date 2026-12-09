@@ -213,11 +213,25 @@ describe("ArtifactStore object inspection", () => {
     });
     (store as unknown as { client: { send: typeof send } }).client = { send };
 
-    await expect(store.getBytes("demo/run-1/raw/sample.pdf", { maxBytes: 10 })).rejects.toMatchObject({
-      key: "demo/run-1/raw/sample.pdf",
-      sizeBytes: 11,
-      maxBytes: 10,
-    });
+    // A body that cannot be streamed is refused before it is buffered.
+    await expect(store.getBytes("demo/run-1/raw/sample.pdf", { maxBytes: 10 })).rejects.toBeInstanceOf(StorageReadError);
+  });
+
+  it("stops reading a body without a stated length once it passes maxBytes", async () => {
+    const store = createStore();
+    let pulled = 0;
+    async function* chunks() { for (let i = 0; i < 1000; i++) { pulled++; yield Buffer.alloc(4, 1); } }
+    const collect = vi.fn(() => { throw new Error("must not buffer"); });
+    const destroy = vi.fn();
+    const send = vi.fn()
+      .mockResolvedValueOnce({ Body: { transformToWebStream: () => Readable.toWeb(Readable.from(chunks())), transformToByteArray: collect, destroy } })
+      .mockResolvedValueOnce({ Body: { transformToWebStream: () => Readable.toWeb(Readable.from([Buffer.from("small")])), transformToByteArray: collect } });
+    (store as unknown as { client: { send: typeof send } }).client = { send };
+    await expect(store.getBytes("demo/run-1/doppler/doc/furniture.jsonl", { maxBytes: 10 })).rejects.toMatchObject({ sizeBytes: 12, maxBytes: 10 });
+    expect(pulled).toBeLessThan(1000);
+    expect(destroy).toHaveBeenCalled();
+    expect((await store.getBytes("demo/run-1/doppler/doc/furniture.jsonl", { maxBytes: 10 })).toString()).toBe("small");
+    expect(collect).not.toHaveBeenCalled();
   });
 
   it("streams source bytes to disk without collecting the response in memory", async () => {

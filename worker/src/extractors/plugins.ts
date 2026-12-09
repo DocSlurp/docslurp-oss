@@ -34,6 +34,7 @@ import { SandboxRunError, type SandboxResult } from "../sandbox/types.js";
 import type { UsageEvent } from "../models.js";
 import { currentPerfContext } from "../lib/perf-context.js";
 import { pageLayoutWalkerUnknown, parsePageLayoutFacts, type LayoutWalkerUnknown, type PageLayoutFacts } from "../lib/page-layout-facts.js";
+import { acceptSandboxedPdfFurniture, clearSandboxedPdfFurniture } from "./sandboxed-pdf-furniture.js";
 import { acceptSandboxedPdfPageFacts, clearSandboxedPdfPageFacts, sandboxedPdfPageFacts, sandboxedPdfPageFactsLayout, sandboxedPdfPageFactsMathRead } from "./sandboxed-pdf-page-facts.js";
 import { settleUnknownGrids, withEncodingRoutes } from "../lib/page-evidence-doppler.js";
 import { dopplerPageFactsMode, type DopplerPageFactsFamily } from "../lib/doppler-page-facts.js";
@@ -59,6 +60,12 @@ export interface SandboxedPdfJob {
    * facts at all ignores this.
    */
   pageFacts?: { include: DopplerPageFactsFamily[] };
+  /**
+   * Return the running headers and footers Doppler removed from the Markdown (`pdftomarkdown --furniture-out`,
+   * doppler-furniture/1) as `furniture`. Set by the host unless DOCSLURP_DOPPLER_FURNITURE is off; a provider that cannot
+   * write them ignores it.
+   */
+  furniture?: true;
   /** Return embedded images beside the Markdown, from the same VM job. Bounds in pixels, 1..4096. */
   embeddedImages?: { minWidth: number; minHeight: number };
   /**
@@ -173,6 +180,13 @@ export interface SandboxedPdfResult extends SandboxResult {
    */
   pageFacts?: unknown;
   /**
+   * The running headers and footers Doppler removed (doppler-furniture/1 JSON lines, as a string or the raw bytes; page numbers
+   * of the whole document), when the job asked for `furniture`. Untrusted document text: parsed by the host's strict bounded
+   * reader (extractors/sandboxed-pdf-furniture.ts), bounded by the host's own page count, and used only as hint context for
+   * structured extraction. Omit when unknown.
+   */
+  furniture?: unknown;
+  /**
    * Required when the job asked for `figures`: `extracted` when the provider wrote the folder (the host still validates
    * all of it), `failed` when Doppler kept the Markdown but could not extract images (its exit status 5). `reason` is raw
    * diagnostic text for telemetry only; it never reaches a user or an API response.
@@ -255,6 +269,36 @@ export interface ImageOrientationProvider {
   maxCostCents: number;
   /** Turn one image upright in isolation and write the PNG to `output`. Errors carry usage when compute was spent. */
   orient(input: string, output: string, signal?: AbortSignal): Promise<{ result: OrientationResult; usage?: UsageEvent }>;
+}
+
+/** What a downscale provider reports about the JPEG it wrote; the host validates it and the file's magic bytes and size only. */
+export interface ImageDownscaleResult {
+  mimeType: "image/jpeg";
+  /** The output's pixel size, long edge at most the requested `maxLongEdgePx`. */
+  width: number;
+  height: number;
+  /** The upload's displayed pixel size (EXIF orientation applied). */
+  sourceWidth: number;
+  sourceHeight: number;
+  /** The output file's size in bytes. */
+  bytes: number;
+}
+
+/**
+ * Downscale and re-encode one uploaded raster in isolation (a VM or microVM: the worker never decodes customer pixels). The
+ * provider stages `input` (the stored upload, never decoded on the host), decodes it under its own pixel, byte and memory
+ * caps, and writes a baseline JPEG to `output` whose long edge is at most `maxLongEdgePx` and whose size is at most
+ * `maxBytes`. An input the provider refuses (malformed, too many pixels, a decompression bomb, an unsupported format) throws
+ * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Errors
+ * carry `usage` when compute was spent.
+ */
+export interface ImageDownscaleProvider {
+  id: string;
+  /** Conservative cost of one call in cents. */
+  maxCostCents: number;
+  /** Largest upload the provider accepts; larger files are refused before any VM work. */
+  maxSourceBytes: number;
+  downscale(input: string, output: string, options: { maxLongEdgePx: number; maxBytes: number }, signal?: AbortSignal): Promise<{ result: ImageDownscaleResult; usage?: UsageEvent }>;
 }
 
 /**
@@ -574,8 +618,11 @@ export interface ExtractorPlugin {
   costEvidence?: (facts: unknown, text: ReadonlyMap<number, string>, tools: { nominate: typeof candidatesFromPageFacts; rules: typeof FACTS_CANDIDATE_RULES; classify: typeof classifyAdaptivePage }) => ReadonlyMap<number, unknown>;
   sandboxedPdf?: SandboxedPdfExtractorProvider;
   imageOrientation?: ImageOrientationProvider;
+  imageDownscale?: ImageDownscaleProvider;
   sandboxedOcr?: SandboxedOcrProvider;
   pageImageReader?: PageImageReaderProvider;
+  /** Optional reader for the existing plain vision transcription route. */
+  visionPageImageReader?: PageImageReaderProvider;
   /**
    * The capability pool members this plugin's services serve (@docslurp/shared capability-pools.ts): one per service that
    * reads customer pages, its `backend` the service's provider `id`, with where it processes pages (US, EU or an unpinned `global` region,
@@ -605,6 +652,7 @@ export interface ExtractorPluginHost {
   apiVersion: typeof EXTRACTOR_PLUGIN_API_VERSION;
   SandboxRunError: typeof SandboxRunError;
   loadModalSdk(): Promise<ModalSdk>;
+  supportsVisionPageImageReader: true;
   resolveModalImage(ref: string): string;
   planPageShards: typeof planPageShards;
   currentPerfContext: typeof currentPerfContext;
@@ -686,6 +734,7 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
     apiVersion: EXTRACTOR_PLUGIN_API_VERSION,
     SandboxRunError,
     loadModalSdk: () => import("modal"),
+    supportsVisionPageImageReader: true,
     resolveModalImage: (ref) => resolveModalImage(ref, undefined),
     planPageShards,
     currentPerfContext,
@@ -759,6 +808,13 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
     if (!PROVIDER_ID.test(orientation.id ?? "")) throw new Error("Image orientation provider needs a lowercase id");
     if (typeof orientation.orient !== "function" || !(orientation.maxCostCents >= 0)) throw new Error("Image orientation provider needs orient() and maxCostCents");
   }
+  const downscale = plugin.imageDownscale;
+  if (downscale) {
+    if (imageDownscaleProvider()) throw new Error("Only one image downscale provider may be registered");
+    if (!PROVIDER_ID.test(downscale.id ?? "")) throw new Error("Image downscale provider needs a lowercase id");
+    if (typeof downscale.downscale !== "function" || !(downscale.maxCostCents >= 0)) throw new Error("Image downscale provider needs downscale() and maxCostCents");
+    if (!Number.isSafeInteger(downscale.maxSourceBytes) || downscale.maxSourceBytes < 1) throw new Error("Image downscale provider needs maxSourceBytes");
+  }
   const ocr = plugin.sandboxedOcr;
   if (ocr) {
     if (sandboxedOcrProvider()) throw new Error("Only one sandboxed OCR provider may be registered");
@@ -768,9 +824,10 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
       if (typeof ocr[name] !== "function") throw new Error(`Sandboxed OCR provider lacks ${name}()`);
     }
   }
-  const reader = plugin.pageImageReader;
-  if (reader) {
-    if (pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
+  if (plugin.pageImageReader && pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
+  if (plugin.visionPageImageReader && visionPageImageReaderProvider()) throw new Error("Only one vision page image reader provider may be registered");
+  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader]) {
+    if (!reader) continue;
     if (!PROVIDER_ID.test(reader.id ?? "")) throw new Error("Page image reader provider needs a lowercase id");
     if (typeof reader.model !== "string" || !PAGE_READER_MODEL_ID.test(reader.model)) throw new Error("Page image reader provider needs a model id");
     for (const name of ["maxPagesPerJob", "maxImageBytes", "maxMarkdownBytes"] as const) {
@@ -815,7 +872,7 @@ function validatePoolMembers(plugin: ExtractorPlugin): ServicePoolMember[] {
   const own: Record<string, string | undefined> = {
     text: plugin.sandboxedPdf?.id,
   };
-  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id].filter((id): id is string => !!id);
+  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id].filter((id): id is string => !!id);
   return plugin.poolMembers.map((registration) => {
     const member = registerServicePoolMember(registration);
     const ok = member.capability === "ocr" ? ocrBackends.includes(member.backend) : own[member.capability] === member.backend;
@@ -973,6 +1030,9 @@ export function acceptSandboxedPdfResult(job: SandboxedPdfJob, result: Sandboxed
   if (result.figures !== undefined) result = { ...result, figures: undefined };
   const pageFacts = result.pageFacts;
   if (pageFacts !== undefined) result = { ...result, pageFacts: undefined };
+  clearSandboxedPdfFurniture(job);
+  const furniture = result.furniture;
+  if (furniture !== undefined) result = { ...result, furniture: undefined };
   if (Number.isSafeInteger(pages) && pages > 0) reportedPageCount.set(job, Math.min(pages, MAX_REPORTED_PAGES));
   if (result.layoutFacts !== undefined) {
     // Routing evidence, not billing evidence: a malformed payload is dropped (routing then has no layout facts), never repaired.
@@ -1001,6 +1061,7 @@ export function acceptSandboxedPdfResult(job: SandboxedPdfJob, result: Sandboxed
   // Last, once nothing else can refuse the result: page facts bounded by the host's own count only (without one, dropped).
   // `glyphs`: the run read math, so its facts are not walker-parity facts (acceptSandboxedPdfPageFacts).
   acceptSandboxedPdfPageFacts(job, pageFacts, pages, process.env, { glyphs: options.glyphs === true });
+  acceptSandboxedPdfFurniture(job, furniture, pages);
   return ocrPages ? { ...result, ocrPages } : result;
 }
 
@@ -1138,6 +1199,10 @@ export function imageOrientationProvider(): ImageOrientationProvider | null {
   return plugins.find((plugin) => plugin.imageOrientation)?.imageOrientation ?? null;
 }
 
+export function imageDownscaleProvider(): ImageDownscaleProvider | null {
+  return plugins.find((plugin) => plugin.imageDownscale)?.imageDownscale ?? null;
+}
+
 export function sandboxedOcrProvider(): SandboxedOcrProvider | null {
   return plugins.find((plugin) => plugin.sandboxedOcr)?.sandboxedOcr ?? null;
 }
@@ -1153,13 +1218,18 @@ export function pageImageReaderProvider(): PageImageReaderProvider | null {
   return plugins.find((plugin) => plugin.pageImageReader)?.pageImageReader ?? null;
 }
 
-/** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `vm-ocr`, `page-reader`). */
+export function visionPageImageReaderProvider(): PageImageReaderProvider | null {
+  return plugins.find((plugin) => plugin.visionPageImageReader)?.visionPageImageReader ?? null;
+}
+
+/** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `image-downscale`, `vm-ocr`, `page-reader`). */
 export function loadedPluginCapabilities(): string[] {
   return [
     ...(sandboxedPdfProvider() ? [VM_PDF_EXTRACTOR_ID] : []),
     ...(imageOrientationProvider() ? ["image-orientation"] : []),
+    ...(imageDownscaleProvider() ? ["image-downscale"] : []),
     ...(sandboxedOcrProvider() ? ["vm-ocr"] : []),
-    ...(pageImageReaderProvider() ? ["page-reader"] : []),
+    ...(pageImageReaderProvider() || visionPageImageReaderProvider() ? ["page-reader"] : []),
   ];
 }
 

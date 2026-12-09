@@ -21,13 +21,13 @@ afterEach(() => {
 
 const cfg = { openRouterApiKey: "or-key", openAiApiKey: "", openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03 } as Config;
 
-async function run(config: Config = cfg, singleAttempt = false) {
+async function run(config: Config = cfg, singleAttempt = false, rejectEmptyOutput = false) {
   const dir = await mkdtemp(join(tmpdir(), "vision-guard-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   return inAllowingRun(() => executeVisionRuntime({
     imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ modelUri: "llm://openrouter/google/gemini-3.1-flash-lite" }), gate: null,
-    cfg: config, runner: new CommandRunner(), privacyMode: "standard", singleAttempt,
+    cfg: config, runner: new CommandRunner(), privacyMode: "standard", singleAttempt, ...(rejectEmptyOutput ? { rejectEmptyOutput } : {}),
   }));
 }
 
@@ -148,6 +148,24 @@ describe("guarded hosted vision request", () => {
     expect(lines.filter((l) => l.startsWith("[vision-attempt]"))).toHaveLength(1);
     // The guard never emits `[ai-usage]`: the caller logs the single billed total so log sums stay exact.
     expect(lines.filter((l) => l.startsWith("[ai-usage]"))).toHaveLength(0);
+  });
+
+  it("takes an empty answer as it is unless the caller rejects empty output", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    stubFetch([okStream("")]);
+    expect((await run()).text).toBe("");
+  });
+
+  it("retries an empty image read on another provider, then rejects it rather than returning an empty page", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { bodies } = stubFetch([okStream("  \n", "ProvA"), okStream("# Read", "ProvB")]);
+    const result = await run(cfg, false, true);
+    expect(result).toMatchObject({ text: "# Read", attempts: 2 });
+    expect(bodies[1]!.provider).toMatchObject({ ignore: ["ProvA"] });
+
+    stubFetch([okStream("", "ProvA"), okStream("", "ProvB")]);
+    await expect(run(cfg, false, true)).rejects.toBeInstanceOf(VisionOutputRejectedError);
   });
 
   it("aborts a repetition loop mid-stream, estimates usage, and retries on another provider", async () => {

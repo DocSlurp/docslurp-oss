@@ -32,10 +32,11 @@ import {
 import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { buildEvidenceIndex, locateEvidence } from "../lib/evidence-locator.js";
-import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow } from "../lib/structured-windows.js";
+import { mergeFieldAnswers, pickField, planStructuredWindows, type RawField, type ReadWindow, type WindowPlan } from "../lib/structured-windows.js";
 import { artifactKeyOf, readCanonicalDocumentArtifact, readExtractedText } from "./embedding-runtime.js";
-import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
-import { DOPPLER_MARKDOWN_SLOT } from "../extractors/doppler-figures.js";
+import { droppedPageFurniture, furnitureContextForWindow, furniturePagesOf, furnitureShownInWindow, mergePageFurniture, pageLinesFromMarkdown } from "../lib/page-furniture-context.js";
+import { DOPPLER_FURNITURE_SLOT, DOPPLER_MARKDOWN_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
+import { dopplerFurnitureByPage, dopplerFurnitureByteBudget, dopplerFurnitureRequested, parseDopplerFurniture } from "../lib/doppler-furniture.js";
 import { artifactReadFailureKind, findArtifactReadError } from "../lib/artifact-read-error.js";
 
 /** Characters of document text per model read, and the most reads per document (about 800 pages of prose). */
@@ -214,10 +215,11 @@ export class StructuredExtractStage implements Stage {
   ) {}
 
   /**
-   * Edge lines of the pages vision reconciliation changed that the final canonical document no longer has, for the pages
-   * in `pagesInScope` (the pages the windows read; empty means every page).
+   * Running headers and footers the final canonical document no longer has, for the pages in `pagesInScope` (the pages the
+   * windows read; empty means every page): edge lines of the pages vision reconciliation changed, and the lines Doppler
+   * removed from the Markdown as page furniture.
    *
-   * The pre-reconciliation canonical document is never redacted by pii-detect, so a run with a PII policy gets no
+   * Neither source is redacted by pii-detect, so a run with a PII policy gets no
    * furniture context at all (it reads the Markdown alone, as before), and a page the final document withholds is
    * skipped. A record or source that is missing, invalid or belongs to another document gives no context; a transient
    * storage failure fails the stage so it retries instead of answering from less text.
@@ -229,9 +231,76 @@ export class StructuredExtractStage implements Stage {
     finalUri: string | null,
     pagesInScope: ReadonlySet<number>,
     pageCount: number,
+    document: import("../models.js").Document,
+  ): Promise<Map<number, string[]>> {
+    if (state.run.pipeline.piiPolicy?.enabled) return new Map();
+    const reconciled = await this.reconciledFurniture(state, documentId, finalDoc, finalUri, pagesInScope, pageCount);
+    const removed = await this.dopplerRemovedFurniture(state, document, finalDoc, pagesInScope, pageCount);
+    return removed.size ? mergePageFurniture(reconciled, removed) : reconciled;
+  }
+
+  /**
+   * The running headers and footers Doppler removed from the Markdown (`furniture.jsonl`, DOPPLER_FURNITURE_SLOT), for the
+   * pages in scope, less any line the final page still has or nearly has. Born-digital pages read from their text layer
+   * lose a repeated header this way without any vision read. A missing slot or a file that is unreadable for good gives
+   * none; a transient storage failure fails the stage so it retries.
+   */
+  private async dopplerRemovedFurniture(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    finalDoc: CanonicalDocument,
+    pagesInScope: ReadonlySet<number>,
+    pageCount: number,
   ): Promise<Map<number, string[]>> {
     const none = new Map<number, string[]>();
-    if (state.run.pipeline.piiPolicy?.enabled) return none;
+    const documentId = document.id;
+    // The switch stops the read too, so a retry after an operator turns it off sends no stored lines.
+    if (!dopplerFurnitureRequested()) return none;
+    const uri = state.artifactLedger.readDocument(documentId, DOPPLER_FURNITURE_SLOT);
+    if (!uri || !Number.isSafeInteger(pageCount) || pageCount < 1) return none;
+    // Only this document's own file: the key extract-markdown writes for it, never another object a slot names.
+    let key: string;
+    try {
+      key = artifactKeyOf(this.storage, uri);
+    } catch {
+      key = "";
+    }
+    if (key !== dopplerFolderKey(document, state.run.id, "furniture")) {
+      console.warn(`[structured-extract] document=${documentId} furniture-context removed-foreign-key`);
+      return none;
+    }
+    let raw: Buffer;
+    try {
+      // Bounded by the reader's own budget: a larger object is refused before it is buffered.
+      raw = await this.storage.getBytes(key, { maxBytes: dopplerFurnitureByteBudget(pageCount) });
+    } catch (error) {
+      if (error instanceof StorageObjectTooLargeError || artifactReadFailureKind(error) === "missing") {
+        console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`);
+        return none;
+      }
+      throw error;
+    }
+    const parsed = parseDopplerFurniture(raw, { pageCount });
+    if (!parsed.ok) {
+      console.warn(`[structured-extract] document=${documentId} furniture-context removed-refused reason=${parsed.reason}`);
+      return none;
+    }
+    const byPage = dopplerFurnitureByPage(parsed.furniture);
+    const pages = [...byPage.keys()].filter((page) => !pagesInScope.size || pagesInScope.has(page));
+    if (!pages.length) return none;
+    return droppedPageFurniture({ source: null, final: finalDoc, pages, fallbackLines: byPage, fallbackMarkdown: false, fallbackExact: true });
+  }
+
+  /** Edge lines the vision read dropped: the pre-vision canonical (or the first pass's Markdown) against the final page. */
+  private async reconciledFurniture(
+    state: WorkflowState,
+    documentId: string,
+    finalDoc: CanonicalDocument,
+    finalUri: string | null,
+    pagesInScope: ReadonlySet<number>,
+    pageCount: number,
+  ): Promise<Map<number, string[]>> {
+    const none = new Map<number, string[]>();
     const reconciliationUri = state.artifactLedger.readDocument(documentId, "canonical-reconciliation");
     if (!reconciliationUri) return none;
     let record: { documentId?: unknown; changedPages?: unknown; sourceCanonicalUri?: unknown } | null;
@@ -381,8 +450,12 @@ export class StructuredExtractStage implements Stage {
             }
             // Running headers and footers a vision read left out of the Markdown, given to the model as page context so a
             // field printed only there is still found. The Markdown itself is unchanged.
+            // The pages whose furniture each window carries: its own pages plus the blank pages before them (a page with only
+            // a running header has no text, so no window holds it), and after the last window every page left when nothing
+            // was cut off.
+            const furniturePages = furniturePagesByWindow(plan);
             const furniture = canonicalDoc
-              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(plan.windows.flatMap((window) => window.pages)), document.pageCount)
+              ? await this.droppedFurniture(state, document.id, canonicalDoc, canonicalUri, new Set(furniturePages.flat()), document.pageCount, document)
               : new Map<number, string[]>();
             if (furniture.size) {
               console.log(`[structured-extract] document=${document.id} furniturePages=${furniture.size} furnitureLines=${[...furniture.values()].reduce((n, l) => n + l.length, 0)}`);
@@ -414,9 +487,12 @@ export class StructuredExtractStage implements Stage {
             // that cannot be read back is asked again, and billing is unchanged either way (its charge is idempotent per run).
             // A document without page breaks gives every window the same pages; its furniture goes with the first window only.
             // The furniture is not billed: the price follows the Markdown read (a few lines a page at most).
+            // The furniture lines the reads actually carried (each window's share under its cap): the only ones evidence may cite.
+            // Filled once the reads finish, from the windows that were read or served from cache (not those the cost cap skipped).
+            const shownFurniture = new Map<number, string[]>();
             const windowContent = (window: ReadWindow, windowIndex: number) => {
               if (!window.pages.length && windowIndex > 0) return window.text;
-              const context = furnitureContextForWindow(furniture, window.pages, furnitureMarker);
+              const context = furnitureContextForWindow(furniture, furniturePages[windowIndex]!, furnitureMarker);
               return context ? `${window.text}\n\n${context}` : window.text;
             };
             const windowCacheKey = (windowIndex: number) => {
@@ -580,6 +656,14 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
               console.warn(`[structured-extract] document=${document.id} cost cap reached; skipped ${skippedForCap} of ${plan.windows.length} windows`);
             }
             const capTruncated = skippedForCap > 0;
+            plan.windows.forEach((window, windowIndex) => {
+              if ((!window.pages.length && windowIndex > 0) || windowFields[windowIndex] === undefined) return;
+              for (const [page, lines] of furnitureShownInWindow(furniture, furniturePages[windowIndex]!)) {
+                const list = shownFurniture.get(page) ?? [];
+                for (const line of lines) if (!list.includes(line)) list.push(line);
+                shownFurniture.set(page, list);
+              }
+            });
 
             const fields: Record<string, RawStructuredField> = {};
             for (const k of fieldKeys) {
@@ -623,7 +707,7 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
               }
               // A quotation from a running header or footer is not in the final blocks: its page is the furniture line's page.
               if (!provenance.pageNumbers.length && snippet) {
-                const furniturePages = furniturePagesOf(furniture, snippet);
+                const furniturePages = furniturePagesOf(shownFurniture, snippet);
                 if (furniturePages.length) provenance.pageNumbers.push(...furniturePages);
               }
               // One page only when every block is on it; a quotation across pages has no single page.
@@ -842,4 +926,22 @@ export function buildStructuredFieldsEnvelopeSchema(outputSchema: Record<string,
 
 function recordOf(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/**
+ * The pages whose dropped furniture each window carries: its own pages plus the blank pages since the previous window's
+ * last page, and for the last window every later page when the plan was not cut off. A window without pages carries its
+ * own (none). Blank pages are in no window (the planner skips pages without text), yet may hold a running header.
+ */
+export function furniturePagesByWindow(plan: Pick<WindowPlan, "windows" | "truncated" | "pagesTotal">): number[][] {
+  let next = 1;
+  return plan.windows.map((window, index) => {
+    const last = window.pages.at(-1);
+    if (last === undefined) return [];
+    const end = index === plan.windows.length - 1 && !plan.truncated ? Math.max(last, plan.pagesTotal) : last;
+    const pages: number[] = [];
+    for (let page = Math.max(next, 1); page <= end; page++) pages.push(page);
+    next = end + 1;
+    return pages;
+  });
 }

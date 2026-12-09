@@ -27,6 +27,8 @@ export interface OcrDocumentInput {
   /** The run state: its usage ledger, and its run (tenant scope and cost cap) for the page reader, which never reads without it. */
   state: Pick<WorkflowState, "usageLedger"> & { run?: WorkflowState["run"] };
   checkpointStorage?: OcrCheckpointStorage;
+  /** Recovery gets one VM recogniser pass, without escalating back to a page model. */
+  recogniserOnly?: boolean;
   documentId: string;
   /** Stored file (private temp copy); never decoded on the host. */
   source: string;
@@ -104,7 +106,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   let outcome: OcrReadOutcome | null = null;
   // Fastest (a ladder capped below the intelligent rung) never upgrades an OCR read to a model read: no hosted escalation
   // and no page reader (both bill Vision), whatever the deployment's OCR env says. The recogniser's read stands.
-  const modelReadsForbidden = runForbidsModelReads(input.state.run);
+  const modelReadsForbidden = input.recogniserOnly === true || runForbidsModelReads(input.state.run);
   const pageReaderMode = modelReadsForbidden ? "off" : ocrPageReaderMode(env);
   const hostedEscalation = !modelReadsForbidden && Boolean(input.hostedReader) && ocrEscalationEnabled(env);
   const keepFrames = ocrPageReaderKeepFrames(pageReaderMode);

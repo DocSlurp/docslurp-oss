@@ -22,7 +22,7 @@ pnpm --filter @docslurp/worker build
 
 PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`: stock Poppler
 lacks the fork's layout, table and page-fact output, so its text is not what DocSlurp extracts.
-[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.1.5](https://github.com/DocSlurp/doppler/releases/tag/v0.1.5) in `worker/doppler.json` and always runs as
+[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.2.2](https://github.com/DocSlurp/doppler/releases/tag/v0.2.2) in `worker/doppler.json` and always runs as
 separate executables, off `PATH`. Install it once per pin; every download is checked against the pinned sha256 first.
 
 **Without Docker** (Linux and macOS, no sudo):
@@ -40,10 +40,9 @@ library and the `doppler-md` / `pdftomarkdown` converter into `~/.local/share/do
 DOCSLURP_DOPPLER_BIN_DIR=/home/you/.local/share/docslurp/doppler/current/bin
 ```
 
-On Linux (x86_64 and aarch64) the pin lists release binaries (`binaries` in `worker/doppler.json`), so this downloads and
-verifies them: no compiler, a few seconds. This release omits a macOS binary (DocSlurp/doppler#83), so on macOS the script builds
-from the pinned source, a few minutes: a C++ toolchain, CMake, Ninja and Rust 1.88 or newer (`rustup` works;
-`DOCSLURP_DOPPLER_CARGO` names a specific cargo). `--from-source` forces that build on Linux too, and `--utilities-only`
+On Linux (x86_64 and aarch64) and Apple silicon (macOS 26 or newer), the installer downloads the release archive for the platform
+and verifies its SHA-256 against `worker/doppler.json`. Use `--from-source` to build with a C++ toolchain, CMake, Ninja and Rust
+1.88 or newer (`DOCSLURP_DOPPLER_CARGO` names a specific cargo). `--utilities-only`
 (the C++ utilities, what the worker test job needs) always builds from source. The utilities load the fork's library through a path relative to themselves, so a distro Poppler
 with the same library name is never used and nothing needs `LD_LIBRARY_PATH`. `--prefix DIR` installs elsewhere.
 

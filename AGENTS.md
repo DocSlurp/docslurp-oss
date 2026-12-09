@@ -2,6 +2,10 @@
 
 DocSlurp is a document and media ingestion service: files go through a configurable pipeline that produces page-by-page Markdown, chunks, embeddings and structured fields, served through search, RAG context and a cited chat endpoint. DocSlurp is live: production holds customer data, so ship schema changes as migrations and keep API and data-model changes compatible unless the owner approves a break.
 
+## Project examples
+
+Use MVIDIA, the fictional chip company, in docs, CLI help, quickstarts and sample data. Use its bulk GPU orders, leather jackets, import/export paperwork and handbook. The question can sound anxious. The answer reads the fictional source literally, cites the passage and identifies anything the source leaves unanswered. Keep generic HR and benefits examples out of project copy.
+
 ## Source of truth
 
 This repository (`DocSlurp/docslurp-oss`) is the open-source core. The hosted API server, web application and production operations live in the private `DocSlurp/app`, which pins this repository at `core/`; merge core changes to `main` here before that pin moves. `DocSlurp/docslurp` is a read-only archive.

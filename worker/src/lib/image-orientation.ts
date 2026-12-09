@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import { defaultVisionRequestWeightCents, type VisionRequestGate } from './vision-attempt-guard.js';
 import { imageOrientationProvider, type ImageOrientationProvider, type OrientationResult } from '../extractors/plugins.js';
 import { SandboxRunError } from '../sandbox/types.js';
@@ -94,4 +94,16 @@ export function reserveOrientationAttempt(state: { run: { stats: Record<string, 
   if (count >= 64) return false;
   state.run.stats.imageOrientationAttempts = count + 1;
   return true;
+}
+
+/**
+ * Whether a vision read sends the oriented PNG instead of the image it was given: only when orientation changed the pixels
+ * (a rotation or an applied EXIF turn), and only within the byte budget, so an upright fitted upload is sent as fitted and a
+ * corrected one is never re-inflated past what the fit bounded. Sizes come from stat; nothing is decoded.
+ */
+export async function useOrientedImage(oriented: { path: string; metadata: Pick<OrientationResult, "status" | "exifApplied"> }, original: string,
+  budgetBytes: number): Promise<boolean> {
+  if (oriented.metadata.status !== "corrected" && !oriented.metadata.exifApplied) return false;
+  const [orientedSize, originalSize] = await Promise.all([stat(oriented.path), stat(original)]).then((s) => s.map((x) => x.size));
+  return orientedSize! <= Math.max(budgetBytes, originalSize!);
 }

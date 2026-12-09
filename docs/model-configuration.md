@@ -169,7 +169,13 @@ Markdown. Structured extraction still sees them: for each page vision rewrote, t
 first and last lines of the page as read before vision whose words are mostly
 missing from the final page are appended to that page's read as labelled
 context, so a field printed only in a header or footer (a form number, an
-invoice reference) is still found. The Markdown, chunks and search are unchanged.
+invoice reference) is still found. An image-only page with no text before vision
+uses the first pass's OCR text instead. Text-layer reads lose a header repeated on
+every page the same way, without any vision read: when the VM PDF provider returns
+the lines Doppler removed (`DOCSLURP_DOPPLER_FURNITURE`, on by default), those that
+the final page does not still carry are added as the same context. The Markdown,
+chunks and search are unchanged, and a run with a PII policy gets none of this
+context.
 
 API search and helper calls use `DOCSLURP_SEARCH_MODEL`, falling back to the
 project chat catalog's default. The environment override must be one of the
