@@ -184,7 +184,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const values: Array<{ role: string; primaryBilled?: boolean }> = [];
     installTestPricing({ automaticCallValueUsd: (call) => {
       values.push(call);
-      return call.role === "fallback" ? 0.0009 : Number.NaN;
+      return call.role === "fallback" ? 0.0012 : Number.NaN;
     } });
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.eu+us" } });

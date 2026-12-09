@@ -59,45 +59,64 @@ const GLM_CANDIDATES_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-
 const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
 
 /**
+ * The 2026-12-09 GLM host sweep: every endpoint of the model in that day's listing that is not China-owned and is priced
+ * at or under the wide band, each pinned alone (`provider.only` = its tag, no fallbacks), production page prompt and
+ * request shape, two repeats on 40 hash-sampled OmniDocBench pages against a same-run Pareto Inference control. Values
+ * from this run are the fidelity v5 page composite on that set (the control read 0.790; a second control lane 0.791),
+ * not the tier benchmark's scale. Gate: paired composite within 1 point of the control, each component within 3, every
+ * page served.
+ */
+const HOST_SWEEP_RUN = "host-ab-v1/glm-5.3-flash/omnidocbench-40/2026-12-09-sweep";
+
+/**
  * GLM 5.3 Flash. Low-precision hosts were measured equal to fp8 ones (fp4 and nvfp4 matched fp8 across 15 endpoints,
- * 2026-10-21; Wafer's nvfp4 US endpoint is the best measured second reader), so any precision is accepted, host by host.
- * Listing 2026-12-04: Pareto Inference $0.0375/$0.125 (nvfp4), Wafer us $0.042/$0.184 (nvfp4), InferenceNet us
- * $0.108/$0.35 (fp4), CoreWeave $0.12/$0.38 (nvfp4), Particle AI $0.12/$0.40 (nvfp4), Inceptron $0.14/$0.50 (fp8, EU),
- * DeepInfra $0.15/$0.50 (fp4), Venice $0.15/$0.50, Friendli $0.15/$0.50 (its one endpoint is tagged `friendli/zdr`; the
- * `friendli` slug matches it). Endpoints with a stated region above the list price (Sail Research us, Together us,
- * Fireworks us) are not best priced and are not listed; a provider slug's dearer endpoints are excluded by the ceiling.
- * The best band is unchanged; Pareto Inference is the routed host under it (Wafer us, the other, is excluded below).
+ * 2026-10-21), so any precision is accepted, host by host.
+ * Listing 2026-12-09 (40 endpoints): Pareto Inference $0.0585/$0.235 (nvfp4), Fireworks flex $0.075/$0.25 (a `flex`
+ * service-tier endpoint: only a request naming its tier slug reaches it), CoreWeave $0.12/$0.38 (nvfp4), Inceptron
+ * $0.15/$0.50 (fp8, EU), DeepInfra $0.15/$0.50 (fp4), Friendli $0.15/$0.50 (its one endpoint is tagged `friendli/zdr`;
+ * the `friendli` slug matches it), Fireworks $0.15/$0.50. Particle AI now lists $0.11/$0.60, above the wide band's
+ * completion price, so it is no longer a host. Endpoints with a stated region above the wide band (Sail Research us,
+ * Together us, Fireworks us) are not listed; a provider slug's dearer endpoints are excluded by the ceiling.
  *
- * Measured with two repeats against a same-run Wafer us control (gate: composite within 0.01, each tolerant component
- * within 0.03, 67/67 pages): CoreWeave, Inceptron, DeepInfra and Venice (2026-12-03), Pareto Inference and Particle AI
- * (2026-12-04). Fireworks is not a host: only its separate US-only product states a US region (its `us` endpoint failed,
- * 66/67, and is above the wide band); its standard and flex serverless endpoints state none. Morph no longer lists the
- * model.
+ * Earlier measurements (tier benchmark, two repeats against a same-run control, composite within 0.01, each tolerant
+ * component within 0.03, 67/67 pages): Friendli (2026-11-17), CoreWeave, Inceptron and DeepInfra (2026-12-03), Pareto
+ * Inference (2026-12-04). All four re-measured hosts passed the 2026-12-09 sweep (paired composite CoreWeave -0.8,
+ * Inceptron +0.4, DeepInfra -0.3, Friendli -0.8). Fireworks standard and flex passed it too (-0.8 and -1.0, every page
+ * served). A pool holds one entry per provider, so Fireworks is routed through its cheaper flex tier. Its region is
+ * Fireworks' own statement for the service (capability-pools.ts POOL_PROVIDER_REGIONS).
  *
  * Wafer us is no longer routed (2026-12-09). It undercut Pareto Inference's listed price, so `sort: "price"` moved most
  * reads to it, and release regression checks of whole-page and table reads dropped with that move (same model and
  * prompt). Re-measured against a same-run Pareto Inference control, production page prompt, two repeats on 40
  * hash-sampled OmniDocBench pages: composite 0.763 against 0.790 (paired -2.7 points, 95% CI -4.4 to -1.2; 15 pages
  * worse, 3 better), and it refused 2 of the 40 images with HTTP 400 on every attempt.
+ *
+ * Measured and passing but not hosts, for lack of a stated US or EU processing region: KT (Korea), River (Finland and
+ * Iceland), Doubleword (worldwide), Together (US-only processing is its separate `us` endpoint, above the wide band),
+ * Modal and NEAR AI (no statement). Measured and failing, besides `excluded`: Crusoe -1.7, DigitalOcean -2.1, Makora
+ * -1.1, ModelRun -1.4, Nebius -1.2, InferenceNet fp4 -1.9, Cohere -2.8 with length failures, Mistral -2.3 with failed
+ * reads, Parasail (table reads -5.0), Wafer nvfp4 -6.4 with HTTP 400s, Baseten (HTTP 400 above about 4 megapixels),
+ * Darkbloom (slow, failed reads). Relace serves the model text-only.
  */
 export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   model: "z-ai/glm-5.3-flash",
   hosts: Object.freeze([
     { host: "pareto-inference", quality: { value: 0.932, evalRef: US_HOSTS_RUN } },
-    { host: "friendli", quality: { value: 0.932, evalRef: CANDIDATES_RUN } },
-    { host: "inference-net/us", quality: { value: 0.927, evalRef: CANDIDATES_RUN } },
+    { host: "fireworks/flex", quality: { value: 0.781, evalRef: HOST_SWEEP_RUN } },
     { host: "coreweave", quality: { value: 0.931, evalRef: GLM_CANDIDATES_RUN } },
-    { host: "particle-ai", quality: { value: 0.932, evalRef: US_HOSTS_RUN } },
+    { host: "friendli", quality: { value: 0.932, evalRef: CANDIDATES_RUN } },
     { host: "inceptron", quality: { value: 0.932, evalRef: GLM_CANDIDATES_RUN } },
     { host: "deepinfra", quality: { value: 0.935, evalRef: GLM_CANDIDATES_RUN } },
-    { host: "venice", quality: { value: 0.934, evalRef: GLM_CANDIDATES_RUN } },
   ].map((entry) => Object.freeze(entry))),
-  best: Object.freeze({ inputUsdPerMTok: 0.075, outputUsdPerMTok: 0.25 }),
+  // The dearest host whose page (about 5,700 tokens in, 1,250 out) costs at most twice Pareto Inference's: CoreWeave.
+  best: Object.freeze({ inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.38 }),
   wide: Object.freeze({ inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 }),
-  checked: "2026-12-04",
+  checked: "2026-12-09",
   excluded: Object.freeze({
-    fireworks: "its region-tagged `us` endpoint failed the page-OCR gate (66/67) and is priced above the wide band; its untagged endpoints were not measured",
+    fireworks: "its standard endpoint ($0.15/$0.50) passed the 2026-12-09 sweep (-0.8), but a pool holds one entry per provider and its flex tier, which is listed, is cheaper; its `us` endpoint is above the wide band",
     "wafer/us": "measured 0.932 on 2026-11-16, but on 2026-12-09 it fell 2.7 points below a same-run Pareto Inference control and refused 2 of 40 page images (HTTP 400); re-measure before routing it again",
+    "inference-net/us": "2026-12-09 sweep: paired composite -1.2 (95% CI -2.5 to -0.1) against the same-run Pareto Inference control, outside the 1-point gate",
+    venice: "2026-12-09 sweep: HTTP 400 on every page image above about 4 megapixels (10 of 40 pages); -0.9 on the pages it served",
   }),
 });
 
