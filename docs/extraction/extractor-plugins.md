@@ -128,8 +128,9 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   image again before each hosted request (a model profile's `imageLimits` can lower both bounds), fits one that is over
   them, and after a 413 or a 400 that names the image's size, fits it smaller and retries once. The fitted output must be
   within the exact byte budget and its JPEG frame header must match the provider's result. Every VM run returns or throws
-  its usage receipt; a run without one is logged as unrecorded spend. Without a provider a deployment that parses only in
-  VMs refuses such images (the page degrades); local development sends them as they are.
+  its usage receipt; a run without one is logged and written to the run's usage ledger as one estimated, unreceipted event at
+  `maxCostCents`. Without a provider a deployment that parses only in VMs refuses such images (the page degrades to OCR);
+  local development sends them as they are.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

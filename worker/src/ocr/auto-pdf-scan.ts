@@ -21,6 +21,7 @@ import {
   autoScanReaderAllows, checkedPng, ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents,
   OCR_PAGE_READER_METRIC, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
   type PageImageInput,
+  pageReaderImageBounds,
 } from "./page-reader.js";
 import { pageReaderWarmGate, pageReaderWarmPolicy, releasePageReaderWarmReservation } from "./page-reader-warm.js";
 
@@ -56,16 +57,17 @@ export async function readAutoPdfScanBatch(args: {
 
   const downloaded = new Map<number, PageImageInput>();
   try {
-    const rasterArgs = { document, runId, signal,
-      ...(provider.maxLongEdgePx !== undefined ? { maxLongEdgePx: provider.maxLongEdgePx } : {}),
-    };
+    // Rendered within the reader's caps clamped to the global model image caps (pageReaderImageBounds): the VM writes a
+    // bounded PNG, and one still over the byte cap is not sent (its pages keep their fallback).
+    const bounds = pageReaderImageBounds(provider);
+    const rasterArgs = { document, runId, signal, maxLongEdgePx: bounds.maxLongEdgePx };
     const artifacts = readerReady ? await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: readerPages }) : [];
     const replayOnlyPages = durable ? pages.slice(readerReady ? readerPages.length : 0) : [];
     if (replayOnlyPages.length) {
       artifacts.push(...await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: replayOnlyPages, cachedOnly: true }));
     }
     const wanted = new Set(readerReady ? readerPages : []);
-    const maxBytes = provider.maxImageBytes;
+    const maxBytes = bounds.maxBytes;
     for (const raster of artifacts) {
       if (!pages.includes(raster.pageNumber) || downloaded.has(raster.pageNumber) || raster.customerOriginal || raster.mimeType !== "image/png") continue;
       if (durable && raster.cacheHit) {
@@ -101,7 +103,7 @@ export async function readAutoPdfScanBatch(args: {
         state, documentId: document.id, mode: "first", maxPages, orgDailyMaxCostCents, signal,
       }, {
         metric: OCR_PAGE_READER_METRIC, logTag, requireCostEstimate: true, requireReady: Boolean(warm), retryUnsentOnAnotherHost: true,
-        maxLongEdgePx: provider.maxLongEdgePx, acceptsText: ocrPageHasWords,
+        maxLongEdgePx: bounds.maxLongEdgePx, acceptsText: ocrPageHasWords,
         onRead: ({ pageNumber }, { text }) => result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` }),
       });
       if (warm && summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation({ orgId, runId });

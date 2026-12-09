@@ -30,6 +30,7 @@ import {
   type PageImageReaderProvider,
 } from "../extractors/plugins.js";
 import type { UsageEvent } from "../models.js";
+import { modelImageTarget } from "../lib/raster-fit.js";
 import { isCostCapExceeded } from "../pipeline/checkpoints.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
@@ -85,6 +86,16 @@ export const MAX_PAGE_READER_TOKENS_PER_PAGE = 100_000;
 /** Longest edge and pixel count a page PNG may report when the host has no exact size to expect (a rendered page). */
 export const PAGE_READER_MAX_EDGE_PX = 10_000;
 export const PAGE_READER_MAX_PIXELS = 40_000_000;
+
+/**
+ * The bounds a reader's PNG must meet: the provider's own byte cap and edge, each clamped to the global model image caps
+ * (modelImageTarget: DOCSLURP_VISION_IMAGE_MAX_BYTES and DOCSLURP_VISION_RASTER_MAX_LONG_EDGE). Renders for a reader are
+ * requested at this edge, so the VM writes a bounded PNG; a PNG still over either bound is refused and keeps its fallback.
+ */
+export function pageReaderImageBounds(provider: Pick<PageImageReaderProvider, "maxImageBytes" | "maxLongEdgePx">, env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxLongEdgePx: number } {
+  const target = modelImageTarget(provider.maxLongEdgePx, env);
+  return { maxBytes: Math.min(provider.maxImageBytes, target.maxBytes), maxLongEdgePx: target.targetLongEdgePx };
+}
 
 /** Markdown from the boundary without NUL and other C0 control characters (tab, newline and carriage return stay). */
 export function stripControlCharacters(text: string): string {
@@ -347,17 +358,18 @@ export async function readPageImagesWithProvider(
   let sent = pagesSent.get(ctx.state.usageLedger);
   if (!sent) pagesSent.set(ctx.state.usageLedger, (sent = new Map()));
 
-  const maxEdge = use.maxLongEdgePx ?? PAGE_READER_MAX_EDGE_PX;
+  // The provider's caps clamped to the global model image caps (pageReaderImageBounds): no PNG over either is ever sent.
+  const bounds = pageReaderImageBounds(provider);
+  const maxEdge = Math.min(use.maxLongEdgePx ?? PAGE_READER_MAX_EDGE_PX, bounds.maxLongEdgePx);
   const ready: PageImageInput[] = [];
   for (const page of pages) {
-    // Re-checked here against the provider's own cap: still a PNG, of the size the host expects, never decoded.
-    const png = await checkedPng(page.imagePath, provider.maxImageBytes);
-    const fits = png && (page.expect
-      ? png.width === page.expect.width && png.height === page.expect.height
-      : png.width >= 1 && png.height >= 1 && Math.max(png.width, png.height) <= maxEdge && png.width * png.height <= PAGE_READER_MAX_PIXELS);
+    // Re-checked here against those caps: still a PNG, of the size the host expects, within the edge, never decoded.
+    const png = await checkedPng(page.imagePath, bounds.maxBytes);
+    const fits = png && png.width >= 1 && png.height >= 1 && Math.max(png.width, png.height) <= maxEdge && png.width * png.height <= PAGE_READER_MAX_PIXELS
+      && (!page.expect || (png.width === page.expect.width && png.height === page.expect.height));
     if (!fits) {
       bump(summary.skipped, "image-refused");
-      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber}: not the expected PNG, over ${provider.maxImageBytes} bytes or over its size bound`);
+      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber}: not the expected PNG, over ${bounds.maxBytes} bytes or over ${maxEdge} px on its long edge`);
       continue;
     }
     ready.push(page);

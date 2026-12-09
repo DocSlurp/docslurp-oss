@@ -9,11 +9,12 @@
  * cannot size is fitted. Without a provider a deployment that parses only in VMs refuses the read (fail closed); local
  * development sends the image as it is, as before.
  */
+import { randomUUID } from "node:crypto";
 import { lstat, open, rm } from "node:fs/promises";
 
 import { recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
 
-import { imageDownscaleProvider, type ImageDownscaleResult } from "../extractors/plugins.js";
+import { imageDownscaleProvider, type ImageDownscaleProvider, type ImageDownscaleResult } from "../extractors/plugins.js";
 import type { UsageEvent } from "../models.js";
 import { currentPerfContext } from "./perf-context.js";
 import { recordRemoteUsage } from "../tools/runner.js";
@@ -243,34 +244,78 @@ function usageOnError(error: unknown): UsageEvent | undefined {
   return undefined;
 }
 
-/** Fits in flight in this process, at most `DOCSLURP_IMAGE_FIT_CONCURRENCY` (1 to 64, default 4); the rest wait in order. */
+/**
+ * Fits in flight in this process, at most `DOCSLURP_IMAGE_FIT_CONCURRENCY` (1 to 64, default 4); the rest wait in order. A
+ * released permit is handed straight to the oldest waiter (the count never drops in between, so a new arrival cannot take it),
+ * and a waiter cancelled after the handoff passes the permit on before it can dispatch.
+ */
 let fitsRunning = 0;
-const fitQueue: Array<() => void> = [];
+const fitQueue: Array<{ grant: () => void }> = [];
 function imageFitConcurrency(env: NodeJS.ProcessEnv): number {
   return readIntEnv(env, "DOCSLURP_IMAGE_FIT_CONCURRENCY", 4, 1, 64);
 }
+const abortReason = (signal: AbortSignal) => signal.reason instanceof Error ? signal.reason : new Error("aborted");
 async function acquireFitSlot(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<() => void> {
   signal?.throwIfAborted();
-  if (fitsRunning >= imageFitConcurrency(env)) {
+  if (fitQueue.length === 0 && fitsRunning < imageFitConcurrency(env)) {
+    fitsRunning += 1;
+  } else {
+    // Resolves holding a permit the releaser handed over (fitsRunning already counts it).
     await new Promise<void>((resolve, reject) => {
-      const wake = () => { signal?.removeEventListener("abort", onAbort); resolve(); };
+      const waiter = { grant: () => { signal?.removeEventListener("abort", onAbort); resolve(); } };
       const onAbort = () => {
-        const index = fitQueue.indexOf(wake);
-        if (index >= 0) fitQueue.splice(index, 1);
-        reject(signal!.reason instanceof Error ? signal!.reason : new Error("aborted"));
+        const index = fitQueue.indexOf(waiter);
+        if (index < 0) return;
+        fitQueue.splice(index, 1);
+        reject(abortReason(signal!));
       };
-      fitQueue.push(wake);
+      fitQueue.push(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
-  fitsRunning += 1;
   let released = false;
-  return () => {
+  const release = () => {
     if (released) return;
     released = true;
-    fitsRunning -= 1;
-    fitQueue.shift()?.();
+    const next = fitQueue.shift();
+    if (next) next.grant();
+    else fitsRunning -= 1;
   };
+  // Cancelled between the handoff and this continuation: the permit moves on, and nothing is dispatched.
+  if (signal?.aborted) {
+    release();
+    throw abortReason(signal);
+  }
+  return release;
+}
+
+/** Test hook: take a permit from the fit gate directly. */
+export const acquireRasterFitSlotForTest = acquireFitSlot;
+
+/** Test hook: the fit gate's permits in use and waiters. */
+export function rasterFitGateForTest(): { running: number; waiting: number } {
+  return { running: fitsRunning, waiting: fitQueue.length };
+}
+
+/**
+ * The downscale provider a fit would use, checked before any work on the source (hashing, a cache, a VM): null in local
+ * development with no provider (the caller sends the image as it is); RasterFitUnavailableError without one where only VMs
+ * parse; a RasterFitRefusedError for a source over the provider's byte limit.
+ */
+export function rasterFitPreflight(sourceBytes: number, env: NodeJS.ProcessEnv = process.env): ImageDownscaleProvider | null {
+  const provider = imageDownscaleProvider();
+  if (!provider) {
+    if (vmOnlyParsing(env)) {
+      console.error("[raster-fit] ALERT no image downscale provider: refusing the large upload instead of decoding it on the host");
+      throw new RasterFitUnavailableError();
+    }
+    console.warn(`[raster-fit] no image downscale provider (development): sending the ${sourceBytes}-byte upload as it is`);
+    return null;
+  }
+  if (sourceBytes > provider.maxSourceBytes) {
+    throw new RasterFitRefusedError(`Image upload of ${sourceBytes} bytes exceeds the downscale limit of ${provider.maxSourceBytes}`, "too-large");
+  }
+  return provider;
 }
 
 export interface RasterFit {
@@ -297,15 +342,6 @@ export async function fitRasterUpload(args: {
   env?: NodeJS.ProcessEnv;
 }): Promise<RasterFit | null> {
   const recordUsage = args.recordUsage ?? ((event: UsageEvent) => recordRasterFitUsage(args.documentId, event));
-  const provider = imageDownscaleProvider();
-  if (!provider) {
-    if (vmOnlyParsing(args.env ?? process.env)) {
-      console.error("[raster-fit] ALERT no image downscale provider: refusing the large upload instead of decoding it on the host");
-      throw new RasterFitUnavailableError();
-    }
-    console.warn(`[raster-fit] no image downscale provider (development): sending the ${args.sourceBytes}-byte upload as it is`);
-    return null;
-  }
   if (!(Number.isInteger(args.maxLongEdgePx) && args.maxLongEdgePx >= 256 && args.maxLongEdgePx <= 4_000)) {
     throw new Error("maxLongEdgePx must be an integer from 256 to 4000");
   }
@@ -313,21 +349,18 @@ export async function fitRasterUpload(args: {
   if (!(Number.isInteger(maxBytes) && maxBytes >= RASTER_FIT_MIN_BYTES && maxBytes <= RASTER_FIT_MAX_BYTES)) {
     throw new Error(`maxBytes must be an integer from ${RASTER_FIT_MIN_BYTES} to ${RASTER_FIT_MAX_BYTES}`);
   }
-  if (args.sourceBytes > provider.maxSourceBytes) {
-    throw new RasterFitRefusedError(`Image upload of ${args.sourceBytes} bytes exceeds the downscale limit of ${provider.maxSourceBytes}`, "too-large");
-  }
+  const provider = rasterFitPreflight(args.sourceBytes, args.env ?? process.env);
+  if (!provider) return null;
   const release = await acquireFitSlot(args.env ?? process.env, args.signal);
   const started = performance.now();
+  // Exactly one ledger event per dispatch: the provider's receipt, else a conservative estimate (unreceiptedFitUsage).
   let recorded = false;
+  const attemptId = randomUUID();
   try {
     const { result, usage } = await provider.downscale(args.input, args.output, { maxLongEdgePx: args.maxLongEdgePx, maxBytes }, args.signal);
-    if (usage) {
-      recorded = true;
-      recordUsage(usage);
-    } else {
-      // The VM ran but its provider sent no receipt: its spend is unknown, so it is logged loudly and counted.
-      reportMissingFitReceipt(provider.id, provider.maxCostCents, "missing-receipt");
-    }
+    recorded = true;
+    if (usage) recordUsage(usage);
+    else recordUsage(unreceiptedFitUsage(provider, "missing-receipt", attemptId));
     const output = await checkOutputFile(args.output, maxBytes);
     const fitted = validateRasterFitResult(result, args.maxLongEdgePx, output.bytes, maxBytes);
     if (fitted.width !== output.widthPx || fitted.height !== output.heightPx) {
@@ -339,8 +372,7 @@ export async function fitRasterUpload(args: {
     // its causes); without one, the unknown spend is logged and counted at the provider's conservative cost.
     if (!recorded) {
       const usage = usageOnError(error);
-      if (usage) recordUsage(usage);
-      else reportMissingFitReceipt(provider.id, provider.maxCostCents, args.signal?.aborted ? "cancelled" : "error-without-receipt");
+      recordUsage(usage ?? unreceiptedFitUsage(provider, args.signal?.aborted ? "cancelled" : "error-without-receipt", attemptId));
     }
     await rm(args.output, { force: true });
     throw error;
@@ -349,7 +381,18 @@ export async function fitRasterUpload(args: {
   }
 }
 
-function reportMissingFitReceipt(provider: string, maxCostCents: number, reason: string): void {
-  console.error(`[usage-unrecorded] provider=${provider} metric=image-downscale reason=${reason} bound_cents=${maxCostCents}: the downscale VM's spend has no receipt`);
-  recordUnrecordedUsageTelemetry({ provider, model: "image-downscale", metric: "image-downscale", costCents: Number(maxCostCents) || 0, reason });
+/**
+ * A dispatch whose provider sent no receipt: its spend is unknown, so it is logged loudly, counted in telemetry, and written to
+ * the caller's scoped usage ledger as one conservative event at the provider's cost bound, marked estimated and unreceipted
+ * (with the attempt's id, so a late receipt can be reconciled to it instead of charged again).
+ */
+function unreceiptedFitUsage(provider: Pick<ImageDownscaleProvider, "id" | "maxCostCents">, reason: string, attemptId: string): UsageEvent {
+  const costCents = Number(provider.maxCostCents) || 0;
+  console.error(`[usage-unrecorded] provider=${provider.id} metric=image-downscale reason=${reason} bound_cents=${costCents} attempt=${attemptId}: ` +
+    "the downscale VM's spend has no receipt; ledgered as an estimate");
+  recordUnrecordedUsageTelemetry({ provider: provider.id, model: "image-downscale", metric: "image-downscale", costCents, reason });
+  return {
+    provider: provider.id, model: "image-downscale", metric: "image-downscale", amount: 1, unit: "job", costCents,
+    metadata: { estimated: true, unreceipted: true, reason, attemptId },
+  };
 }

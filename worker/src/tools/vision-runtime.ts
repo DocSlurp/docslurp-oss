@@ -26,7 +26,7 @@ import {
   visionModelProfile,
 } from "./vision-model-profiles.js";
 import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
-import { findVisionGuardStop, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
+import { findVisionGuardStop, VisionGuardStopError, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import {
   attachVisionServedRoute,
   configuredOpenAiBaseUrl,
@@ -789,6 +789,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
     admit: () => gate.admit({ weightCents, route: key }),
     failed: () => gate.failed(),
     unbilled: (kind, detail) => gate.unbilled(kind, detail),
+    knownDenial: () => gate.knownDenial?.() ?? null,
     observed: async (usage) => {
       if (!key) return;
       const tokenCents = visionListPriceCents(route.model, usage) ?? 0;
@@ -810,6 +811,12 @@ type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
   "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
 > & { transcription: boolean; imageFits?: VisionImageFits };
+
+/** Throws the gate's refusal when its cached state already decides it (VisionRequestGate.knownDenial). */
+function assertNoKnownDenial(gate: VisionRequestGate | null | undefined): void {
+  const stop = gate?.knownDenial?.();
+  if (stop) throw new VisionGuardStopError(stop);
+}
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
 export interface VisionPriceCeiling {
@@ -861,6 +868,8 @@ async function runRouteVisionRequest(
     const bounds = modelImageBounds({ maxLongEdgePx: target.triggerLongEdgePx, maxBytes: target.maxBytes },
       visionModelProfile(model)?.imageLimits, visionRequestProfileForRoute(route)?.maxLongEdgePx);
     const original = { imagePath: args.imagePath, ...(args.mimeType ? { mimeType: args.mimeType } : {}) };
+    // A request the gate would already refuse (cached state, no round trip) buys no fit: the same refusal, before any spend.
+    assertNoKnownDenial(args.gate);
     const image = await args.imageFits.bound(original, bounds, args.signal);
     let result: VisionRequestResult;
     try {
@@ -870,7 +879,9 @@ async function runRouteVisionRequest(
       // original) and sent once more. A billed refusal, a generic 400 and a single-attempt call keep their own error, so its
       // billed usage reaches the caller; an image already within the smaller bounds is not resent.
       if (args.signal?.aborted || args.singleAttempt || !isImageSizeRejection(error)) throw error;
-      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing.
+      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing, and a
+      // request the gate now refuses (the size refusal used its last ticket) buys no second fit.
+      if (args.gate?.knownDenial?.()) throw error;
       const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal).catch(() => null);
       if (!smaller) throw error;
       if (smaller.imagePath === image.imagePath || smaller.imagePath === original.imagePath) throw error;
