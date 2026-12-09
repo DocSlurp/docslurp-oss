@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,25 +10,18 @@ import { runWithPerfContext } from "../lib/perf-context.js";
 import { budgetedLongEdge, modelImageTarget, visionPageRenderTarget, type PageRenderTarget } from "../lib/raster-fit.js";
 import { pageReaderImageBounds } from "../ocr/page-reader.js";
 import { targetEdgeDpi } from "../lib/raster-bounds.js";
-import { CommandRunner } from "../tools/runner.js";
+import { CommandDeadlineError, CommandRunner } from "../tools/runner.js";
 import { modelPageRenderArgs } from "../tools/vision-runtime.js";
+import { headerOnlyImage, renderedPageImage, truncatedImage } from "../test/rendered-images.js";
 
 /**
  * A model's page read renders each PDF page in the VM straight at the target long edge and format: Poppler writes the JPEG (or
  * PNG) the model reads, the host checks only its magic bytes, and an in-bounds render costs no image downscale job.
  */
-/** A complete JPEG of `bytes` bytes whose frame header says `width` x `height`: SOI, SOF0, filler, EOI. */
-const jpeg = (bytes = 4096, width = 1583, height = 2048) => {
-  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
-  return Buffer.concat([Buffer.from([0xff, 0xd8]), sof, Buffer.alloc(Math.max(0, bytes - sof.length - 4), 7), Buffer.from([0xff, 0xd9])]);
-};
-/** A complete PNG of `bytes` bytes whose IHDR says `width` x `height`: signature, IHDR, filler, IEND. */
-const pngBytes = (bytes = 4096, width = 1583, height = 2048) => {
-  const ihdr = Buffer.alloc(25);
-  ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1"); ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
-  const iend = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ihdr, Buffer.alloc(Math.max(0, bytes - 45), 7), iend]);
-};
+/** A real JPEG page render of `bytes` bytes and `width` x `height` (test/rendered-images.ts). */
+const jpeg = (bytes = 4096, width = 1583, height = 2048) => renderedPageImage("jpg", width, height, bytes);
+/** A real PNG page render of `bytes` bytes and `width` x `height`. */
+const pngBytes = (bytes = 4096, width = 1583, height = 2048) => renderedPageImage("png", width, height, bytes);
 
 const roots: string[] = [];
 const artifacts = new Map<string, { bytes: Uint8Array; mimeType: string }>();
@@ -57,12 +50,14 @@ interface RunnerOutput {
   /** File size of page `page` rendered at long edge `edge`. */
   bytes: number | ((edge: number, page: number) => number);
   /** Replaces the image the fake VM writes (a malformed output). */
-  raw?: (edge: number, page: number, retry: boolean) => Buffer | undefined;
+  raw?: (edge: number, page: number, retry: boolean) => Buffer | undefined | Promise<Buffer | undefined>;
   pageCount?: number;
   /** Page box in points (default Letter). */
   box?: [number, number];
   /** Called before a smaller re-render runs. */
-  onRetry?: (plan: { args: string[]; usageMetadata?: Record<string, unknown> }, signal?: AbortSignal) => Promise<void> | void;
+  onRetry?: (plan: { args: string[]; usageMetadata?: Record<string, unknown>; deadlineAt?: number; timeoutMs?: number }, signal?: AbortSignal) => Promise<void> | void;
+  /** Smaller re-renders plan as unavailable (no capacity for the tool). */
+  retryUnavailable?: boolean;
 }
 
 /**
@@ -79,10 +74,11 @@ function pdfRunner(output: RunnerOutput) {
     written,
     async pdfPageSizes(_source: string, first: number, last: number) { return { binary: "pdfinfo", args: [String(first), String(last)], available: true }; },
     async renderPdfPageRange(...args: unknown[]) {
-      renders.push(args);
-      return { binary: "pdftoppm", args: [args[1] as string, String(args[5]), String(args[2]), String(args[3])], available: true };
+      const retry = String(args[1]).includes("docslurp-page-budget-");
+      if (!(retry && output.retryUnavailable)) renders.push(args);
+      return { binary: "pdftoppm", args: [args[1] as string, String(args[5]), String(args[2]), String(args[3])], available: !(retry && output.retryUnavailable) };
     },
-    async run(plan: { binary?: string; args: string[]; usageMetadata?: Record<string, unknown> }, signal?: AbortSignal) {
+    async run(plan: { binary?: string; args: string[]; usageMetadata?: Record<string, unknown>; deadlineAt?: number; timeoutMs?: number }, signal?: AbortSignal) {
       if (plan.binary === "pdfinfo") {
         const [first, last] = plan.args.map(Number) as [number, number];
         const lines = Array.from({ length: last - first + 1 }, (_, i) => `Page ${String(first + i).padStart(4)} size: ${widthPt} x ${heightPt} pts\nPage ${String(first + i).padStart(4)} rot:  0`);
@@ -98,7 +94,7 @@ function pdfRunner(output: RunnerOutput) {
       const height = heightPt > widthPt ? edge : Math.ceil(heightPt * edge / long);
       for (let page = Number(firstArg); page <= Number(lastArg); page += 1) {
         const size = typeof output.bytes === "function" ? output.bytes(edge, page) : output.bytes;
-        const image = output.raw?.(edge, page, retry) ?? (output.ext === "jpg" ? jpeg(size, width, height) : pngBytes(size, width, height));
+        const image = (await output.raw?.(edge, page, retry)) ?? await (output.ext === "jpg" ? jpeg(size, width, height) : pngBytes(size, width, height));
         const file = `${prefix}-${String(page).padStart(String(pageCount).length, "0")}.${output.ext}`;
         written.push(file);
         await writeFile(file, image);
@@ -171,15 +167,24 @@ describe("targetEdgeDpi", () => {
 });
 
 describe("pdftoppm JPEG plan", () => {
-  it("asks Poppler for the JPEG directly and keeps the source and prefix as checked file arguments", async () => {
+  it("asks Poppler for the JPEG directly, then checks the output in the same command, with source and prefix as checked file arguments", async () => {
     const runner = new CommandRunner();
     const jpegPlan = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 1, 186, 2048, { format: "jpeg", quality: 85 });
-    expect(jpegPlan.args.slice(0, 4)).toEqual(["-jpeg", "-jpegopt", "quality=85", "-cropbox"]);
-    expect(jpegPlan.args).toContain("2048");
+    // One VM command: pdftoppm, then the render check (scripts/render_check.py, as text) on what it wrote.
+    expect(jpegPlan.binary).toBe("bash");
+    const script = jpegPlan.args[jpegPlan.args.indexOf("-c") + 1]!;
+    expect(script).toMatch(/pdftoppm "\$@" \|\| exit/);
+    expect(script).toMatch(/python3 -I -c "\$check"/);
+    expect(jpegPlan.args).toContain(await readFile(path.join(__dirname, "../../scripts/render_check.py"), "utf8"));
+    const poppler = (plan: { args: string[] }) => plan.args.slice(plan.args.findIndex((arg) => arg === "-jpeg" || arg === "-png"));
+    expect(jpegPlan.args.slice(jpegPlan.args.indexOf("render-pdf-pages") + 1, jpegPlan.args.indexOf("render-pdf-pages") + 3)).toEqual(["jpg", "2048"]);
+    expect(poppler(jpegPlan).slice(0, 4)).toEqual(["-jpeg", "-jpegopt", "quality=85", "-cropbox"]);
+    expect(poppler(jpegPlan)).toContain("2048");
     const pngPlan = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 1, 186, 2048);
-    expect(pngPlan.args[0]).toBe("-png");
-    // The two file operands follow the same flags either way.
-    expect(jpegPlan.args.slice(-2)).toEqual(pngPlan.args.slice(-2));
+    expect(poppler(pngPlan)[0]).toBe("-png");
+    // The two file operands follow the same flags either way, after `--`.
+    expect(jpegPlan.args.slice(-3)).toEqual(["--", "/in/a.pdf", "/out/p"]);
+    expect(jpegPlan.args.slice(-3)).toEqual(pngPlan.args.slice(-3));
     await expect(runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 1, 186, 2048, { format: "jpeg", quality: 0 })).rejects.toThrow(/quality/);
   });
 });
@@ -342,6 +347,74 @@ describe("smaller re-renders across documents, batches and failures", () => {
     const edges = runner.renders.map((r) => r[5] as number);
     expect(edges.at(-1)).toBeGreaterThan(256);
     expect(warn.mock.calls.map((call) => String(call[0])).join("\n")).toMatch(new RegExp(`at edge=${edges.at(-1)} after 3 smaller render`));
+    // The attempt cap is a settled outcome, not a transient miss: cached under the budgeted key.
+    expect(page!.artifactKey).toMatch(/-max3145728-min256\/page-1\.jpg$/);
+  });
+
+  it("carries one absolute 120 s deadline into every retry's command", async () => {
+    const plans: Array<{ deadlineAt?: number; timeoutMs?: number }> = [];
+    const started = Date.now();
+    const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: (plan) => { plans.push(plan); } });
+    await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+    expect(plans).toHaveLength(1);
+    expect(plans[0]!.deadlineAt).toBeGreaterThanOrEqual(started + 120_000);
+    expect(plans[0]!.deadlineAt).toBeLessThanOrEqual(Date.now() + 120_000);
+    expect(plans[0]!.timeoutMs).toBeLessThanOrEqual(120_000);
+  });
+
+  describe("a retry cut short is never cached as the budgeted render", () => {
+    const budgeted = /\/v3-target2048-jpeg85-max3145728-min1024\/page-7\.jpg$/;
+    const overBudget = /\/v3-target2048-jpeg85-max3145728-min1024\/over-budget\/page-7\.jpg$/;
+
+    async function expectRetriedNextTime() {
+      vi.restoreAllMocks();
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12 });
+      const [page] = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+      // No budgeted object existed, so the page rendered again and its smaller render is the budgeted one now.
+      expect(runner.renders).toHaveLength(2);
+      expect(page!.artifactKey).toMatch(budgeted);
+      expect(page!.sizeBytes).toBeLessThanOrEqual(3 * MiB);
+    }
+
+    it("rejects output that arrives after the deadline (the command exited in time)", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      // The render runs and writes its smaller image, but the transfer lands 1 s past the deadline.
+      const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: () => { clock.mockReturnValue(now + 121_000); } });
+      const [page] = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+      expect(runner.renders).toHaveLength(2);
+      expect(page!.sizeBytes).toBeGreaterThan(3 * MiB);
+      expect(page!.artifactKey).toMatch(overBudget);
+      expect([...artifacts.keys()].some((key) => budgeted.test(key))).toBe(false);
+      expect(warn.mock.calls.map((call) => String(call[0])).join("\n")).toMatch(/arrived after the 120000 ms retry deadline/);
+      await expectRetriedNextTime();
+    });
+
+    it("keeps the last render when the retry is still queued at the deadline", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: () => { throw new CommandDeadlineError("pdftoppm", "start"); } });
+      const [page] = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+      expect(page!.artifactKey).toMatch(overBudget);
+      expect([...artifacts.keys()].some((key) => budgeted.test(key))).toBe(false);
+      await expectRetriedNextTime();
+    });
+
+    it("keeps the last render when no smaller render can be planned", async () => {
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, retryUnavailable: true });
+      const [page] = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+      expect(runner.renders).toHaveLength(1);
+      expect(page!.artifactKey).toMatch(overBudget);
+      await expectRetriedNextTime();
+    });
+
+    it("still fails the render on a caller's abort or another error", async () => {
+      const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: () => { throw new Error("VM refused"); } });
+      await expect(renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 })).rejects.toThrow(/VM refused/);
+      expect(artifacts.size).toBe(0);
+    });
   });
 
   it("an abort during a retry fails the render and stores nothing for that page", async () => {
@@ -352,23 +425,29 @@ describe("smaller re-renders across documents, batches and failures", () => {
   });
 
   it.each([
-    ["a truncated JPEG with no end marker", (b: Buffer) => b.subarray(0, b.length - 2), /incomplete JPEG/],
+    ["a truncated JPEG with no end marker", async (b: Buffer) => b.subarray(0, b.length - 2), /incomplete JPEG/],
+    ["a header-only JPEG (no scan data)", async (b: Buffer) => headerOnlyImage("jpg", b), /incomplete JPEG/],
+    ["a JPEG with data after its end marker", async (b: Buffer) => Buffer.concat([b, Buffer.from("trailing"), Buffer.from([0xff, 0xd9])]), /incomplete JPEG/],
     ["a JPEG whose frame header is past the edge", () => jpeg(4096, 5000, 6000), /size out of range/],
-    ["a JPEG with no frame header", () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0]), Buffer.alloc(4096, 7), Buffer.from([0xff, 0xd9])]), /size out of range/],
+    ["a JPEG with no frame header", async () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0]), Buffer.alloc(4096, 7), Buffer.from([0xff, 0xd9])]), /incomplete JPEG/],
   ])("refuses %s on the first render and on a retry", async (_name, corrupt, message) => {
     for (const onRetry of [false, true]) {
       artifacts.clear();
       const runner = pdfRunner({
         ext: "jpg", bytes: denseSeven, pageCount: 12,
-        raw: (edge, page, retry) => retry === onRetry ? corrupt(jpeg(onRetry ? 1_000_000 : 8 * MiB, Math.ceil(612 * edge / 792), edge)) : undefined,
+        raw: async (edge, page, retry) => retry === onRetry ? corrupt(await jpeg(onRetry ? 1_000_000 : 8 * MiB, Math.ceil(612 * edge / 792), edge)) : undefined,
       });
       await expect(renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 })).rejects.toThrow(message);
       expect(artifacts.size).toBe(0);
     }
   });
 
-  it("refuses a PNG with no IEND", async () => {
-    const runner = pdfRunner({ ext: "png", bytes: 4096, raw: () => pngBytes(4096).subarray(0, 4000) });
+  it.each([
+    ["with no IEND", async () => (await pngBytes(4096)).subarray(0, 4000)],
+    ["with no IDAT (header only)", async () => headerOnlyImage("png", await pngBytes())],
+    ["with data after IEND", async () => { const b = await pngBytes(); return Buffer.concat([b, b.subarray(b.length - 12)]); }],
+  ])("refuses a PNG %s", async (_name, raw) => {
+    const runner = pdfRunner({ ext: "png", bytes: 4096, raw });
     await expect(renderPdf(runner)).rejects.toThrow(/incomplete PNG/);
   });
 

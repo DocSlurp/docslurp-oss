@@ -123,6 +123,38 @@ export interface CommandPlan {
   maxOutputBytes?: number;
   /** Fields added to the metadata of the remote usage events this command records (a smaller page re-render's attempt). */
   usageMetadata?: Record<string, string | number | boolean>;
+  /**
+   * An absolute deadline (epoch ms, SandboxLimits.deadlineAt) for the whole command, queueing and transfer included: it is
+   * refused once past, its timeout is clamped to what is left, and a result that arrives after it is rejected
+   * (CommandDeadlineError), never accepted late.
+   */
+  deadlineAt?: number;
+}
+
+let renderCheckText: Promise<string> | undefined;
+/** scripts/render_check.py's text, read once per process. */
+function renderCheckScript(scriptsDir: string): Promise<string> {
+  renderCheckText ??= readFile(path.join(scriptsDir, "render_check.py"), "utf8").catch((error: unknown) => {
+    renderCheckText = undefined;
+    throw error;
+  });
+  return renderCheckText;
+}
+
+/** A command's absolute deadline (CommandPlan.deadlineAt) passed before it started or before its result was accepted. */
+export class CommandDeadlineError extends Error {
+  constructor(binary: string, phase: "start" | "result") {
+    super(`${path.basename(binary)} ${phase === "start" ? "reached its deadline before it started" : "finished after its deadline; its output is discarded"}`);
+    this.name = "CommandDeadlineError";
+  }
+}
+
+/** The plan with its timeout clamped to what is left of its deadline; throws once the deadline has passed. */
+function withinDeadline(plan: CommandPlan): CommandPlan {
+  if (plan.deadlineAt === undefined) return plan;
+  const remainingMs = Math.floor(plan.deadlineAt - Date.now());
+  if (remainingMs < 1) throw new CommandDeadlineError(plan.binary, "start");
+  return { ...plan, timeoutMs: Math.min(plan.timeoutMs ?? remainingMs, remainingMs) };
 }
 
 /**
@@ -423,6 +455,14 @@ export class CommandRunner {
   }
 
   private async runOnce(plan: CommandPlan, signal?: AbortSignal): Promise<CommandResult> {
+    plan = withinDeadline(plan);
+    const result = await this.runObserved(plan, signal);
+    // Late output is never accepted: a command whose result arrived after its deadline failed, whatever it wrote.
+    if (plan.deadlineAt !== undefined && Date.now() > plan.deadlineAt) throw new CommandDeadlineError(plan.binary, "result");
+    return result;
+  }
+
+  private async runObserved(plan: CommandPlan, signal?: AbortSignal): Promise<CommandResult> {
     return withObservation(
       {
         name: "worker.command",
@@ -833,7 +873,7 @@ export class CommandRunner {
     }
     // A JPEG page is written by Poppler itself (libjpeg, 4:2:0), so the VM returns the model's image with no second encode.
     const format = encoding.format === "jpeg" ? ["-jpeg", "-jpegopt", `quality=${encoding.quality}`] : ["-png"];
-    return await this.planDocumentTool({
+    const poppler = planDocumentToolInvocation({
       binary: "pdftoppm",
       args: [
         ...format,
@@ -849,6 +889,23 @@ export class CommandRunner {
       fileArgIndexes: [format.length + 9, format.length + 10],
       supportsDoubleDash: true,
     });
+    // The same command then checks what Poppler wrote (scripts/render_check.py, passed as text so the VM image needs no new
+    // file): each page image decoded in full, its structure ending at the end of the file, its size within the edge. A
+    // render succeeds only after that check; the host then screens structure and header without decoding a pixel.
+    const ext = encoding.format === "jpeg" ? "jpg" : "png";
+    const script = [
+      'ext=$1 edge=$2 check=$3',
+      'shift 3',
+      'pdftoppm "$@" || exit $?',
+      'exec prlimit --as=1073741824 --cpu=30 -- python3 -I -c "$check" "${@: -1}" "$ext" "$edge"',
+    ].join("\n");
+    const tools = ["pdftoppm", "python3", ...(ext === "jpg" ? ["ffmpeg"] : [])];
+    const available = (await Promise.all(tools.map((tool) => this.isAvailable(tool)))).every(Boolean);
+    return {
+      binary: "bash",
+      args: ["-o", "pipefail", "-c", script, "render-pdf-pages", ext, String(maxEdgePx), await renderCheckScript(this.scriptsDir), ...poppler.args],
+      available,
+    };
   }
 
   async renderPdfPageWebp(source: string, output: string, page: number, dpi: number, maxEdgePx: number, effort: 1 | 6): Promise<CommandPlan> {
@@ -2110,6 +2167,7 @@ export class CommandRunner {
         timeoutMs: plan.timeoutMs ?? resolveCommandTimeoutMs(pages),
         ...(this.commandRssBudgetKb ? { rssBudgetMb: Math.round(this.commandRssBudgetKb / 1024) } : {}),
         ...(plan.maxOutputBytes !== undefined ? { maxOutputBytes: plan.maxOutputBytes } : {}),
+        ...(plan.deadlineAt !== undefined ? { deadlineAt: plan.deadlineAt } : {}),
       },
     });
     const { session, release } = await this.acquireSession();

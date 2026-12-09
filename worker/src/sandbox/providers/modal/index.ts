@@ -467,6 +467,14 @@ async function withDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> 
   } finally { if (timer) clearTimeout(timer); }
 }
 
+/** Teardown time past a command's absolute deadline (SandboxLimits.deadlineAt) before its VM is terminated. */
+const DEADLINE_TEARDOWN_GRACE_MS = 15_000;
+
+/** Milliseconds left before the command's absolute deadline; undefined when it has none. */
+function remainingBeforeDeadline(command: SandboxCommand): number | undefined {
+  return command.limits.deadlineAt === undefined ? undefined : Math.floor(command.limits.deadlineAt - Date.now());
+}
+
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new CommandAborted();
 }
@@ -1937,8 +1945,12 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 throw new SandboxInfrastructureError(`modal sandbox read-only asset staging failed: ${safeMessage(config, error)}`, meterLane(lane), { cause: error });
               }
             }
+            // A command with an absolute deadline (SandboxLimits.deadlineAt) gets only what is left of it, plus a short grace for
+            // the VM to be torn down: past that the VM is terminated, and the runner rejects any result after the deadline.
+            const controlMs = command.limits.deadlineAt === undefined ? command.limits.timeoutMs + 60_000
+              : Math.min(command.limits.timeoutMs + 60_000, Math.max(1, command.limits.deadlineAt - Date.now()) + DEADLINE_TEARDOWN_GRACE_MS);
             try {
-              return await withDeadline(executeCommand(command, started, signal, () => { cleaned = true; }), command.limits.timeoutMs + 60_000);
+              return await withDeadline(executeCommand(command, started, signal, () => { cleaned = true; }), controlMs);
             } catch (error) {
               if (error instanceof Error && error.message === "parser VM control deadline exceeded") {
                 await terminate().catch(() => {});
@@ -2015,6 +2027,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           try {
             await ensureSandbox();
             throwIfAborted(signal);
+            // Queued past its absolute deadline: nothing is staged.
+            if ((remainingBeforeDeadline(command) ?? 1) < 1) throw new CommandAborted();
             const ready = performance.now();
             command = await withAssets(command);
             // On a VM another document used last, check its job roots first (council X #1): missing-and-uncreatable,
@@ -2035,6 +2049,15 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             throwIfAborted(signal);
             const snapshot = await staging!.snapshot(command.writablePaths);
             throwIfAborted(signal);
+            // Staging (and the queue before it) counts against an absolute deadline: the command runs only in what is left.
+            const runMs = remainingBeforeDeadline(command);
+            if (runMs !== undefined) {
+              if (runMs < 1) {
+                pendingDiscards.push(snapshot);
+                throw new CommandAborted();
+              }
+              command = { ...command, limits: { ...command.limits, timeoutMs: Math.min(command.limits.timeoutMs, runMs) } };
+            }
             const staged = performance.now();
             let outcome: RemoteOutcome;
             try {
@@ -2063,7 +2086,14 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               // failure closed it); a lane terminated on its own is this document's strike.
               if (closed) throw new SandboxInfrastructureError("parser VM session closed before download", undefined, { sessionLevel: true });
               if (lane.dead) throw new SandboxInfrastructureError("parser VM stopped before download", undefined, { afterCommand: true });
-              await staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
+              // Output that would arrive after the deadline is not fetched; the transfer itself is bounded by what is left.
+              const downloadMs = remainingBeforeDeadline(command);
+              if (downloadMs !== undefined && downloadMs < 1) {
+                pendingDiscards.push(snapshot);
+                throw new CommandAborted();
+              }
+              const download = staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
+              await (downloadMs === undefined ? download : withDeadline(download, downloadMs));
               const usage = meterLane(lane);
               // This is an upper bound at the configured limit. The SDK reports no actual CPU time.
               return { ...outcome.output, cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), cpuSecondsMeasurement: "provider-estimate", usage };

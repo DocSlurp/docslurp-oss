@@ -20,6 +20,7 @@ import {
 import { isReadOnlySource } from "../sandbox/paths.js";
 import { probePidNamespace, spawnContained } from "../sandbox/teardown.js";
 import { CommandRunner } from "../tools/runner.js";
+import { forgedHeaderPng, whitePng } from "../test/rendered-images.js";
 import { selectRasterPagesFromClassification } from "../stages/render-images.js";
 
 /** pdfinfo -f/-l output: the "Pages:" line, then a numbered size and rotation line per page. */
@@ -32,11 +33,9 @@ function pdfinfoSizes(first: number, last: number): string {
 
 const tempRoots: string[] = [];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-/** A complete PNG as the VM writes it (signature, IHDR of `width` x `height`, `tag` as its body, IEND): 45 bytes plus the tag. */
+/** A real PNG as the VM writes it (test/rendered-images.ts whitePng), `width` x `height`, `tag` in a tEXt chunk. */
 function fakePng(tag = "x", width = 100, height = 100): Buffer {
-  const ihdr = Buffer.alloc(25);
-  ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1"); ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
-  return Buffer.concat([PNG_SIGNATURE, ihdr, Buffer.from(tag), Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])]);
+  return whitePng(width, height, tag);
 }
 
 function makeDocument(): Document {
@@ -383,8 +382,9 @@ describe("PdfRasterCache", () => {
     expect(first.every((page) => !page.cacheHit)).toBe(true);
     expect(second.every((page) => page.cacheHit)).toBe(true);
     expect(artifacts.size).toBe(3);
-    expect(first.map((page) => page.sizeBytes)).toEqual([45, 45, 45]);
-    expect(second.map((page) => page.sizeBytes)).toEqual([45, 45, 45]);
+    const size = fakePng("", 1200, 1600).length;
+    expect(first.map((page) => page.sizeBytes)).toEqual([size, size, size]);
+    expect(second.map((page) => page.sizeBytes)).toEqual([size, size, size]);
     // The PNGs claim 1200 x 1600; the reported size is the render plan's (a letter page at 150 dpi: 1275 x 1650).
     expect(first.map((page) => [page.widthPx, page.heightPx])).toEqual([[1275, 1650], [1275, 1650], [1275, 1650]]);
     await sourceCache.clear();
@@ -421,7 +421,7 @@ describe("PdfRasterCache", () => {
         const [prefix, firstText, lastText] = plan.args;
         for (let page = Number(firstText); page <= Number(lastText); page += 1) {
           // What a compromised renderer could write: any header at all.
-          const header = fakePng("", width, height);
+          const header = forgedHeaderPng(width, height);
           if (!signature) header.fill(0, 0, 8);
           await writeFile(`${prefix}-${page}.png`, header);
         }
@@ -440,7 +440,7 @@ describe("PdfRasterCache", () => {
       expect(artifacts.size).toBe(0);
     } else {
       const pages = await cache.renderSelectedPages({ document: makeDocument(), runId: "run-1", pageNumbers: [2, 3, 5] });
-      expect(pages.map((page) => [page.pageNumber, page.widthPx, page.heightPx, page.sizeBytes])).toEqual([[2, 1275, 1650, 45], [3, 1275, 1650, 45], [5, 1275, 1650, 45]]);
+      expect(pages.map((page) => [page.pageNumber, page.widthPx, page.heightPx, page.sizeBytes])).toEqual([2, 3, 5].map((page) => [page, 1275, 1650, forgedHeaderPng(1, 1).length]));
     }
     await sourceCache.clear();
   });
@@ -492,8 +492,8 @@ describe("PdfRasterCache", () => {
     );
     expect(peak).toBe(3);
     expect(pages.map((page) => page.pageNumber)).toEqual([2, 4, 5, 7, 9, 11]);
-    // "page N" in a 45-byte PNG frame.
-    expect(pages.map((page) => page.sizeBytes)).toEqual([51, 51, 51, 51, 51, 52]);
+    // Each page's own image ("page N" in its tEXt chunk).
+    expect(pages.map((page) => page.sizeBytes)).toEqual([2, 4, 5, 7, 9, 11].map((page) => fakePng(`page ${page}`).length));
     await sourceCache.clear();
   });
 

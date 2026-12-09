@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { Document } from "../models.js";
-import { CommandExitError, type CommandRunner } from "../tools/runner.js";
+import { CommandDeadlineError, CommandExitError, type CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { cleanupTempFile } from "../tools/storage.js";
 import { documentArtifactRoot } from "../lib/artifact-root.js";
@@ -944,8 +944,9 @@ export class PdfRasterCache {
               if (remainingMs !== undefined && remainingMs < 1) throw new Error("PDF raster budget expired before PNG fallback");
               return this.runner.run({
                 ...rendered, readOnlyInputs: true,
-                ...(remainingMs !== undefined ? { requiresVm: true, timeoutMs: remainingMs, maxOutputBytes: 64 * 1024 * 1024 } : {}),
-                ...(paired ? { maxOutputBytes: pairOutputLimit } : {}),
+                ...(remainingMs !== undefined ? { requiresVm: true, timeoutMs: remainingMs } : {}),
+                // Every first render's transfer is capped, a single page as a retry is.
+                maxOutputBytes: paired ? pairOutputLimit : PAGE_RENDER_OUTPUT_MAX_BYTES,
               }, rasterSignal);
             });
 
@@ -974,17 +975,28 @@ export class PdfRasterCache {
               await rm(firstFile, { force: true });
               signal.throwIfAborted();
               // Over a model's byte budget: rendered again in the VM at a smaller edge in the same format (a PNG-only reader keeps
-              // its PNG), at most three times, never below the floor, and within one deadline for all of them. Only the file
-              // size is compared; nothing is decoded.
+              // its PNG), at most three times, never below the floor. One absolute deadline covers every attempt end to end:
+              // slot admission, staging, the render and the output transfer (CommandPlan.deadlineAt), and output that arrives
+              // after it is rejected. Only the file size is compared; nothing is decoded on the host.
               let attempts = 0;
+              // Retries stopped by the deadline or an unavailable plan, not by the attempt cap or the floor: a transient miss.
+              let retryCutShort = false;
               if (budget && image.bytes.byteLength > budget.maxBytes) {
-                const deadline = performance.now() + PAGE_RENDER_RETRY_BUDGET_MS;
+                const deadlineAt = Date.now() + PAGE_RENDER_RETRY_BUDGET_MS;
+                const retrySignal = AbortSignal.any([signal, AbortSignal.timeout(PAGE_RENDER_RETRY_BUDGET_MS)]);
+                const expired = (attempt: number, what: string) => {
+                  retryCutShort = true;
+                  console.warn(`[raster] document=${args.document.id} page=${pageNumber} render retry ${attempt} ${what} the ` +
+                    `${PAGE_RENDER_RETRY_BUDGET_MS} ms retry deadline`);
+                };
                 const size = sizes.get(pageNumber)!;
                 while (attempts < PAGE_RENDER_RETRY_ATTEMPTS && image.bytes.byteLength > budget.maxBytes) {
                   const smaller = budgetedLongEdge(edge, image.bytes.byteLength, budget.maxBytes, budget.minLongEdgePx);
                   if (smaller === null) break;
-                  const remainingMs = Math.floor(deadline - performance.now());
-                  if (remainingMs < 1) break;
+                  if (Date.now() >= deadlineAt) {
+                    expired(attempts + 1, "was not started before");
+                    break;
+                  }
                   const smallerDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, batch.dpi, smaller);
                   const smallerEdge = longEdgeCappedEdge(size.widthPt, size.heightPt, smallerDpi, smaller);
                   const retryDir = await mkdtemp(path.join(scratch, "docslurp-page-budget-"));
@@ -992,26 +1004,33 @@ export class PdfRasterCache {
                     const retryStem = `page-${pageNumber}-${pageNumber}`;
                     const plan = await this.runner.renderPdfPageRange(source.path, path.join(retryDir, retryStem), pageNumber, pageNumber, smallerDpi, smallerEdge,
                       ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []));
-                    if (!plan.available) break;
+                    if (!plan.available) {
+                      retryCutShort = true;
+                      break;
+                    }
                     attempts += 1;
-                    const retrySignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
                     try {
                       await this.rasterSlots.run(retrySignal, () => this.runner.run({
-                        ...plan, readOnlyInputs: true, timeoutMs: remainingMs, maxOutputBytes: PAGE_RENDER_OUTPUT_MAX_BYTES,
-                        usageMetadata: { renderRetry: attempts, renderEdge: smallerEdge },
+                        ...plan, readOnlyInputs: true, deadlineAt, timeoutMs: Math.max(1, Math.floor(deadlineAt - Date.now())),
+                        maxOutputBytes: PAGE_RENDER_OUTPUT_MAX_BYTES, usageMetadata: { renderRetry: attempts, renderEdge: smallerEdge },
                       }, retrySignal));
                     } catch (error) {
-                      // Out of retry time: the page keeps its last render (the reader's byte check refuses it). A caller's abort or
-                      // any other failure still fails the render.
-                      if (signal.aborted || !retrySignal.aborted) throw error;
-                      console.warn(`[raster] document=${args.document.id} page=${pageNumber} render retry ${attempts} stopped at the ` +
-                        `${PAGE_RENDER_RETRY_BUDGET_MS} ms retry deadline`);
+                      // Out of retry time (queued, running or transferring): the page keeps its last render, which is never cached
+                      // as the budgeted render. A caller's abort or any other failure still fails the render.
+                      if (signal.aborted) throw error;
+                      if (!retrySignal.aborted && !(error instanceof CommandDeadlineError) && Date.now() < deadlineAt) throw error;
+                      expired(attempts, "stopped at");
                       break;
                     }
                     // Poppler zero-pads the page number to the document's page count: found the way the first render is.
                     const retryFile = (await renderedPageFiles(retryDir, retryStem, ext)).get(pageNumber);
                     if (!retryFile) throw new Error(`pdftoppm did not produce page ${pageNumber}`);
                     const retried = await readRenderedImage(path.join(retryDir, retryFile), ext, smallerEdge, pageNumber);
+                    // Checked again before the output is accepted: a render that finished in time but arrived late is refused.
+                    if (Date.now() > deadlineAt) {
+                      expired(attempts, "arrived after");
+                      break;
+                    }
                     console.log(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${image.bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
                       `at edge=${edge}: rendered again at edge=${smallerEdge} bytes=${retried.bytes.byteLength} attempt=${attempts}`);
                     image = retried;
@@ -1023,8 +1042,12 @@ export class PdfRasterCache {
                 }
               }
               if (budget && image.bytes.byteLength > budget.maxBytes) {
+                // A transient miss (deadline, capacity) is never cached under the budgeted key: a later call would take it as the
+                // fitted render and skip the smaller renders. It is stored apart, for this call only; the next call retries.
+                if (retryCutShort) keys.set(pageNumber, overBudgetRenderKey(keys.get(pageNumber)!));
                 console.warn(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${image.bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
-                  `at edge=${edge} after ${attempts} smaller render(s) (floor ${budget.minLongEdgePx} px): stored as rendered; the model reader refuses it`);
+                  `at edge=${edge} after ${attempts} smaller render(s) (floor ${budget.minLongEdgePx} px): stored as rendered` +
+                  `${retryCutShort ? " outside the budgeted cache (retries cut short)" : ""}; the model reader refuses it`);
               }
               signal.throwIfAborted();
               // Dimensions from the render plan (pdfinfo's size and rotation, the edge chosen here), accurate to one pixel
@@ -1168,13 +1191,20 @@ async function readLosslessWebpPage(file: string, maxEdge: number): Promise<{ by
   return { bytes, widthPx, heightPx };
 }
 
+/**
+ * Where an over-budget render whose smaller renders were cut short (deadline, capacity) is stored: beside, never at, the
+ * budgeted key, so no later budgeted lookup is satisfied by it.
+ */
+export function overBudgetRenderKey(budgetedKey: string): string {
+  const slash = budgetedKey.lastIndexOf("/");
+  return `${budgetedKey.slice(0, slash)}/over-budget${budgetedKey.slice(slash)}`;
+}
+
 /** The most bytes one page render the VM wrote may hold; a larger file is refused before it is read. */
 const PAGE_RENDER_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
 /** Smaller re-renders of a page over a model's byte budget: at most this many, all within one deadline. */
 const PAGE_RENDER_RETRY_ATTEMPTS = 3;
 const PAGE_RENDER_RETRY_BUDGET_MS = 120_000;
-const JPEG_EOI = Buffer.from([0xff, 0xd9]);
-const PNG_IEND = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
 
 /**
  * The pdftoppm outputs `<stem>-<page>.<ext>` in `dir`, by page number. Poppler zero-pads the page number to the width of the
@@ -1195,18 +1225,79 @@ async function renderedPageFiles(dir: string, stem: string, ext: "jpg" | "png"):
 }
 
 /**
+ * Whether `bytes` is one PNG whose chunks run from IHDR through at least one IDAT to an IEND that ends the file. Chunk
+ * lengths and types only: nothing is inflated or decoded (the VM's render check decoded it).
+ */
+export function pngStructureComplete(bytes: Buffer): boolean {
+  if (bytes.length < PNG_SIGNATURE.length || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return false;
+  let pos = PNG_SIGNATURE.length;
+  let idat = false;
+  let first = true;
+  while (pos + 12 <= bytes.length) {
+    const length = bytes.readUInt32BE(pos);
+    const type = bytes.toString("latin1", pos + 4, pos + 8);
+    const end = pos + 12 + length;
+    if (end > bytes.length || (first && type !== "IHDR")) return false;
+    first = false;
+    if (type === "IDAT") idat = true;
+    if (type === "IEND") return idat && end === bytes.length;
+    pos = end;
+  }
+  return false;
+}
+
+/**
+ * Whether `bytes` is one JPEG whose segments run from SOI through a frame header and at least one scan to an EOI that ends
+ * the file. Segment lengths and markers only; the entropy-coded data is skipped by its 0xFF stuffing, never decoded.
+ */
+export function jpegStructureComplete(bytes: Buffer): boolean {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
+  let pos = 2;
+  let scans = 0;
+  let frame = false;
+  while (pos + 2 <= bytes.length) {
+    if (bytes[pos] !== 0xff) return false;
+    const marker = bytes[pos + 1]!;
+    if (marker === 0xff) { pos += 1; continue; }
+    if (marker === 0xd9) return frame && scans > 0 && pos + 2 === bytes.length;
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) { pos += 2; continue; }
+    if (pos + 4 > bytes.length) return false;
+    const length = bytes.readUInt16BE(pos + 2);
+    if (length < 2 || pos + 2 + length > bytes.length) return false;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) frame = true;
+    pos += 2 + length;
+    if (marker !== 0xda) continue;
+    if (!frame) return false;
+    scans += 1;
+    const scanStart = pos;
+    for (;;) {
+      pos = bytes.indexOf(0xff, pos);
+      if (pos < 0 || pos + 1 >= bytes.length) return false;
+      const next = bytes[pos + 1]!;
+      if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) pos += 2;
+      else if (next === 0xff) pos += 1;
+      else break;
+    }
+    // A scan header followed straight by a marker carries no image data.
+    if (pos === scanStart) return false;
+  }
+  return false;
+}
+
+/**
  * A page render the VM wrote, read with a byte bound from a regular file reached without following a link, and accepted only
- * as a complete image of the planned format within the planned edge: the PNG signature with IEND last or the JPEG SOI with EOI
- * last, and a header (PNG IHDR, JPEG frame) whose sides are at most `maxEdge + 1` (Poppler can ceil one side a pixel over).
- * Only fixed markers and the header are compared; no pixel data is decoded on the host.
+ * as one complete image of the planned format within the planned edge. The VM command already decoded every pixel and
+ * checked the decoded size (scripts/render_check.py, CommandRunner.renderPdfPageRange); here the host screens structure
+ * only: the PNG chunks or JPEG segments end exactly at the end of the file (pngStructureComplete, jpegStructureComplete),
+ * and the header's sides are at most `maxEdge + 1` (Poppler can ceil one side a pixel over). No pixel data is decoded.
  */
 export async function readRenderedImage(file: string, ext: "jpg" | "png", maxEdge: number, pageNumber: number): Promise<{ bytes: Buffer; widthPx: number; heightPx: number }> {
   const kind = ext === "jpg" ? "JPEG" : "PNG";
   const invalid = (reason: string) => new Error(`Invalid raster output for page ${pageNumber}: ${reason}`);
   const bytes = await readGuestResultFile(file, PAGE_RENDER_OUTPUT_MAX_BYTES, invalid);
-  const [magic, end] = ext === "jpg" ? [JPEG_SOI, JPEG_EOI] : [PNG_SIGNATURE, PNG_IEND];
-  if (bytes.length < magic.length + end.length || !bytes.subarray(0, magic.length).equals(magic)) throw invalid(`not a ${kind}`);
-  if (!bytes.subarray(bytes.length - end.length).equals(end)) throw invalid(`incomplete ${kind}`);
+  const magic = ext === "jpg" ? JPEG_SOI : PNG_SIGNATURE;
+  if (bytes.length < magic.length || !bytes.subarray(0, magic.length).equals(magic)) throw invalid(`not a ${kind}`);
+  if (!(ext === "jpg" ? jpegStructureComplete(bytes) : pngStructureComplete(bytes))) throw invalid(`incomplete ${kind}`);
   const { widthPx, heightPx } = strictImageHeaderSize(bytes.subarray(0, 65_536));
   if (!widthPx || !heightPx || Math.max(widthPx, heightPx) > maxEdge + 1) throw invalid(`${kind} size out of range`);
   return { bytes, widthPx, heightPx };
