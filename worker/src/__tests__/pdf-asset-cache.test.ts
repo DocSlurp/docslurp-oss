@@ -32,6 +32,12 @@ function pdfinfoSizes(first: number, last: number): string {
 
 const tempRoots: string[] = [];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** A complete PNG as the VM writes it (signature, IHDR of `width` x `height`, `tag` as its body, IEND): 45 bytes plus the tag. */
+function fakePng(tag = "x", width = 100, height = 100): Buffer {
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1"); ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
+  return Buffer.concat([PNG_SIGNATURE, ihdr, Buffer.from(tag), Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])]);
+}
 
 function makeDocument(): Document {
   return {
@@ -342,12 +348,7 @@ describe("PdfRasterCache", () => {
         const [prefix, firstText, lastText] = plan.args;
         for (let page = Number(firstText); page <= Number(lastText); page += 1) {
           if (page === 3 && failure === "missing") continue;
-          const header = Buffer.alloc(24);
-          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header);
-          header.write("IHDR", 12);
-          header.writeUInt32BE(1200, 16);
-          header.writeUInt32BE(1600, 20);
-          await writeFile(`${prefix}-${String(page).padStart(digits, "0")}.png`, header);
+          await writeFile(`${prefix}-${String(page).padStart(digits, "0")}.png`, fakePng("", 1200, 1600));
         }
         if (failure === "cancelled") controller.abort(new Error("test cancelled"));
         return { stdout: "", stderr: "" };
@@ -382,8 +383,8 @@ describe("PdfRasterCache", () => {
     expect(first.every((page) => !page.cacheHit)).toBe(true);
     expect(second.every((page) => page.cacheHit)).toBe(true);
     expect(artifacts.size).toBe(3);
-    expect(first.map((page) => page.sizeBytes)).toEqual([24, 24, 24]);
-    expect(second.map((page) => page.sizeBytes)).toEqual([24, 24, 24]);
+    expect(first.map((page) => page.sizeBytes)).toEqual([45, 45, 45]);
+    expect(second.map((page) => page.sizeBytes)).toEqual([45, 45, 45]);
     // The PNGs claim 1200 x 1600; the reported size is the render plan's (a letter page at 150 dpi: 1275 x 1650).
     expect(first.map((page) => [page.widthPx, page.heightPx])).toEqual([[1275, 1650], [1275, 1650], [1275, 1650]]);
     await sourceCache.clear();
@@ -393,7 +394,7 @@ describe("PdfRasterCache", () => {
     { name: "oversized dimensions", width: 0xffffffff, height: 0xffffffff, signature: true },
     { name: "tiny dimensions", width: 1, height: 1, signature: true },
     { name: "no PNG signature", width: 0, height: 0, signature: false },
-  ])("a forged PNG header ($name) changes nothing the host reports or decides", async ({ width, height, signature }) => {
+  ])("a forged PNG header ($name) is refused or changes nothing the host reports", async ({ width, height, signature }) => {
     const sourceStorage = {
       async downloadToTempFile(_key: string, pattern: string) {
         const root = await mkdtemp(path.join(tmpdir(), "raster-source-test-"));
@@ -420,11 +421,8 @@ describe("PdfRasterCache", () => {
         const [prefix, firstText, lastText] = plan.args;
         for (let page = Number(firstText); page <= Number(lastText); page += 1) {
           // What a compromised renderer could write: any header at all.
-          const header = Buffer.alloc(32);
-          if (signature) Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header);
-          header.write("IHDR", 12);
-          header.writeUInt32BE(width, 16);
-          header.writeUInt32BE(height, 20);
+          const header = fakePng("", width, height);
+          if (!signature) header.fill(0, 0, 8);
           await writeFile(`${prefix}-${page}.png`, header);
         }
         return { stdout: "", stderr: "" };
@@ -432,14 +430,17 @@ describe("PdfRasterCache", () => {
     };
     const cache = new PdfRasterCache(runner as any, storage as any, sourceCache);
     vi.stubEnv("DOCSLURP_PDF_RASTER_BATCHING", "on");
-    // Output without the 8-byte PNG signature fails the render (never stored or cached as image/png); a forged IHDR under a
-    // real signature changes nothing: dimensions come from the plan.
+    // Output without the 8-byte PNG signature, or whose IHDR is past the planned edge or unsized, fails the render (never
+    // stored or cached as image/png); a smaller forged IHDR changes nothing the host reports: dimensions come from the plan.
     if (!signature) {
       await expect(cache.renderSelectedPages({ document: makeDocument(), runId: "run-1", pageNumbers: [2, 3, 5] })).rejects.toThrow(/not a PNG/);
       expect(artifacts.size).toBe(0);
+    } else if (width > 1651) {
+      await expect(cache.renderSelectedPages({ document: makeDocument(), runId: "run-1", pageNumbers: [2, 3, 5] })).rejects.toThrow(/size out of range/);
+      expect(artifacts.size).toBe(0);
     } else {
       const pages = await cache.renderSelectedPages({ document: makeDocument(), runId: "run-1", pageNumbers: [2, 3, 5] });
-      expect(pages.map((page) => [page.pageNumber, page.widthPx, page.heightPx, page.sizeBytes])).toEqual([[2, 1275, 1650, 32], [3, 1275, 1650, 32], [5, 1275, 1650, 32]]);
+      expect(pages.map((page) => [page.pageNumber, page.widthPx, page.heightPx, page.sizeBytes])).toEqual([[2, 1275, 1650, 45], [3, 1275, 1650, 45], [5, 1275, 1650, 45]]);
     }
     await sourceCache.clear();
   });
@@ -476,7 +477,7 @@ describe("PdfRasterCache", () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
         active -= 1;
         const [prefix, firstText] = plan.args;
-        await writeFile(`${prefix}-${firstText}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from(`page ${firstText}`)]));
+        await writeFile(`${prefix}-${firstText}.png`, fakePng(`page ${firstText}`));
         return { stdout: "", stderr: "" };
       },
     };
@@ -491,8 +492,8 @@ describe("PdfRasterCache", () => {
     );
     expect(peak).toBe(3);
     expect(pages.map((page) => page.pageNumber)).toEqual([2, 4, 5, 7, 9, 11]);
-    // "page N" behind the 8-byte PNG signature.
-    expect(pages.map((page) => page.sizeBytes)).toEqual([14, 14, 14, 14, 14, 15]);
+    // "page N" in a 45-byte PNG frame.
+    expect(pages.map((page) => page.sizeBytes)).toEqual([51, 51, 51, 51, 51, 52]);
     await sourceCache.clear();
   });
 
@@ -526,7 +527,7 @@ describe("PdfRasterCache", () => {
           await bothStarted;
           if (page !== 1) await new Promise((resolve) => setTimeout(resolve, 20));
           if (page === 1) throw new Error("pdftoppm crashed");
-          await writeFile(`${plan.args[0]}-${page}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from("x")]));
+          await writeFile(`${plan.args[0]}-${page}.png`, fakePng());
           return { stdout: "", stderr: "" };
         } finally {
           running -= 1;
@@ -716,7 +717,7 @@ describe("PdfRasterCache", () => {
           throw new Error("pdftoppm crashed");
         }
         // This command completes successfully with its page written, but only after the sibling failed.
-        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from("x")]));
+        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, fakePng());
         releaseSibling();
         await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
         finishedAfterAbort = true;
@@ -754,7 +755,7 @@ describe("PdfRasterCache", () => {
       async renderPdfPageRange(_source: string, prefix: string, first: number) { return { binary: "pdftoppm", args: [prefix, String(first)], available: true }; },
       async run(plan: { binary?: string; args: string[] }) {
         if (plan.binary === "pdfinfo") return { stdout: pdfinfoSizes(Number(plan.args[0]), Number(plan.args[1])), stderr: "" };
-        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from("x")]));
+        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, fakePng());
         return { stdout: "", stderr: "" };
       },
     };
@@ -788,7 +789,7 @@ describe("PdfRasterCache", () => {
         try {
           await new Promise((resolve) => setTimeout(resolve, 5));
           if (plan.binary === "pdfinfo") return { stdout: pdfinfoSizes(Number(plan.args[0]), Number(plan.args[1])), stderr: "" };
-          await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from("x")]));
+          await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, fakePng());
           return { stdout: "", stderr: "" };
         } finally {
           active -= 1;
@@ -825,7 +826,7 @@ describe("PdfRasterCache", () => {
       async renderPdfPageRange(_source: string, prefix: string, first: number) { return { binary: "pdftoppm", args: [prefix, String(first)], available: true }; },
       async run(plan: { binary?: string; args: string[] }) {
         if (plan.binary === "pdfinfo") return { stdout: pdfinfoSizes(Number(plan.args[0]), Number(plan.args[1])), stderr: "" };
-        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, Buffer.concat([PNG_SIGNATURE, Buffer.from("x")]));
+        await writeFile(`${plan.args[0]}-${plan.args[1]}.png`, fakePng());
         return { stdout: "", stderr: "" };
       },
     };

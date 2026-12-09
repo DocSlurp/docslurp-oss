@@ -2168,8 +2168,9 @@ export class VisionExtractStage implements Stage {
     // encode, no refit job (modelPageRenderArgs; legacy keeps the 150 dpi PNG).
     const pdfRender = rasterUpload ? undefined : modelPageRenderArgs(vision);
     // A page nominated only by drawn content is ink-checked from its render's PNG bytes per megapixel (inkCheckVerdict), a
-    // rule measured on PNG only: those pages render as PNG at the same target edge, never as a JPEG the check cannot judge.
-    const inkPngPages = pdfRender?.target && pdfRender.target.format !== "png" ? missing.filter((page) => hints.inkCheckPages.has(page)) : [];
+    // rule measured on the 150 dpi PNG only (a white page at a 2048 px PNG target already reads as ink): those pages keep
+    // that render (capped by the profile's edge), never a target render the check cannot judge.
+    const inkPngPages = pdfRender?.target ? missing.filter((page) => hints.inkCheckPages.has(page)) : [];
     let rasterPages: RasterPageArtifact[];
     try {
       const renderArgs = {
@@ -2182,7 +2183,8 @@ export class VisionExtractStage implements Stage {
       };
       rasterPages = await this.rasters.renderSelectedPages({ ...renderArgs, pageNumbers: missing.filter((page) => !inkPngPages.includes(page)) });
       if (inkPngPages.length > 0) {
-        rasterPages.push(...await this.rasters.renderSelectedPages({ ...renderArgs, ...modelPageRenderArgs(vision, { format: "png" }), pageNumbers: inkPngPages }));
+        const { target: _target, byteBudget: _budget, ...inkArgs } = renderArgs as typeof renderArgs & { target?: unknown; byteBudget?: unknown };
+        rasterPages.push(...await this.rasters.renderSelectedPages({ ...inkArgs, pageNumbers: inkPngPages }));
       }
     } catch (error) {
       // The VM refused the upload (malformed, too many pixels, a decompression bomb), or no downscale provider is registered
@@ -2756,10 +2758,8 @@ export class VisionExtractStage implements Stage {
         const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
         // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
         // oriented PNG as before (it may be the only form a model accepts).
-        // A PDF page render is our own render, not a fitted upload: a corrected one is always sent, and the send guard fits it
-        // if the PNG is over the byte budget (one JPEG re-encode) rather than the model reading the page sideways.
-        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || (sniffedPdf(document) ? changed
-          : await useOrientedImage(normalized, imagePath, visionImageMaxBytes())));
+        // A corrected PDF page render (a JPEG target) is always sent; the send guard fits it if it is over the budget.
+        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes(), sniffedPdf(document)));
         if (changed && !useOriented) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
           // Record what the model was sent: the correction it never received is not reported as applied.

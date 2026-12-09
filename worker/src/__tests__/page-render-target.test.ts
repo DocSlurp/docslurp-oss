@@ -384,11 +384,10 @@ describe("modelPageRenderArgs", () => {
   const vision = { provider: "openrouter", model: "test/model" } as never;
 
   it("gives every whole-page model read the same target and byte budget; legacy keeps the old key", () => {
-    const args = modelPageRenderArgs(vision, {}, {});
+    const args = modelPageRenderArgs(vision, {});
     expect(args.target).toEqual({ longEdgePx: 2048, format: "jpeg", jpegQuality: 85 });
     expect(args.byteBudget).toEqual({ maxBytes: 3 * 1024 * 1024, minLongEdgePx: 1024 });
-    expect(modelPageRenderArgs(vision, { format: "png" }, {}).target?.format).toBe("png");
-    expect(modelPageRenderArgs(vision, {}, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("target");
-    expect(modelPageRenderArgs(vision, {}, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("byteBudget");
+    expect(modelPageRenderArgs(vision, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("target");
+    expect(modelPageRenderArgs(vision, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("byteBudget");
   });
 });

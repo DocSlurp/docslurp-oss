@@ -130,10 +130,16 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   within the exact byte budget and its JPEG frame header must match the provider's result. Every VM run returns or throws
   its usage receipt; a run without one is logged and written to the run's usage ledger as one estimated, unreceipted event at
   `maxCostCents`. Without a provider a deployment that parses only in VMs refuses such images (the page degrades to OCR);
-  local development sends them as they are. A PDF page a model reads is rendered in the parser
-  VM straight at its target size and format (`DOCSLURP_VISION_PAGE_LONG_EDGE`, default 2048, lowered to the model profile's
-  edge; `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85, or `png`), so it needs
-  no second encode and no fit job; `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG.
+  local development sends them as they are. A PDF page a hosted vision model reads (the page read, document map, deferred
+  page reads, the routing verifier and self-critique, all from one render per page) is rendered in the parser VM straight at
+  its target size and format (`DOCSLURP_VISION_PAGE_LONG_EDGE`, default 2048, lowered to the model profile's edge;
+  `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85, or `png`), so it needs no second
+  encode. A render over the model byte budget is rendered again smaller in the VM, at most three times within one deadline
+  and never below 1024 px; the send guard stays the final check. The host accepts a render only as a complete image (PNG IEND
+  or JPEG EOI last) whose header is within the planned edge, and decodes no pixels. Page-reader providers, ink-checked
+  drawn-content pages and region or chart crops keep the 150 dpi PNG (a reader's with the same smaller-render retry);
+  `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG everywhere. The model's render is recorded under its own
+  `vision-page-N` slot, never the published `page-N` image. The settings are checked by the worker preflight.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

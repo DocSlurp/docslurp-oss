@@ -147,11 +147,10 @@ export function visionRenderLongEdge(vision: VisionConfig): number | undefined {
  * The renderSelectedPages arguments for a whole PDF page a hosted vision model reads (the page read, document map, deferred
  * page reads, the decision verifier and self-critique), so they share one render per page: the profile's edge, the page
  * render target (visionPageRenderTarget) and the model byte budget (modelImageTarget), so a dense page is rendered again
- * smaller in the VM. `format` overrides the target's encoding (an ink-checked page renders as PNG). With
- * DOCSLURP_VISION_PAGE_RENDER=legacy only the profile's edge is set: the 150 dpi PNG, under its old key. Throws on an invalid
+ * smaller in the VM. With DOCSLURP_VISION_PAGE_RENDER=legacy only the profile's edge is set: the 150 dpi PNG, under its old key. Throws on an invalid
  * setting.
  */
-export function modelPageRenderArgs(vision: VisionConfig, options: { format?: PageRenderTarget["format"] } = {}, env: NodeJS.ProcessEnv = process.env): {
+export function modelPageRenderArgs(vision: VisionConfig, env: NodeJS.ProcessEnv = process.env): {
   maxLongEdgePx?: number;
   target?: PageRenderTarget;
   byteBudget?: { maxBytes: number; minLongEdgePx: number };
@@ -163,7 +162,7 @@ export function modelPageRenderArgs(vision: VisionConfig, options: { format?: Pa
   const bounds = modelImageTarget(maxLongEdgePx, env);
   return {
     ...edge,
-    target: options.format ? { ...target, format: options.format } : target,
+    target,
     byteBudget: { maxBytes: bounds.maxBytes, minLongEdgePx: Math.min(bounds.minLongEdgePx, target.longEdgePx) },
   };
 }
