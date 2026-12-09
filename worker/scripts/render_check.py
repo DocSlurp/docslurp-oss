@@ -1,10 +1,12 @@
-"""Checks the page images pdftoppm just wrote, inside the same VM command (CommandRunner.renderPdfPageRange).
+"""Decodes the page images pdftoppm just wrote, inside the same VM command (CommandRunner.renderPdfPageRange).
 
-Each `<prefix>-<page>.<ext>` must be one complete image of the planned format: its chunk or segment structure ends exactly
-at the end of the file (PNG: IHDR .. IDAT .. IEND; JPEG: SOI .. frame, scan data .. EOI), Pillow decodes every pixel of
-it without a truncation error, and its decoded size is within the planned long edge. Any failure exits 1, so the command
-fails and the host never receives a partial image as a success. Run with `python3 -I -c "$(cat render_check.py)"` style
-inline text (the VM image needs no new file): argv is prefix, ext (png | jpg), max edge.
+The command runs this only when its cheap screen finds the render suspect, or when a full check is asked for (a smaller
+render retried for a byte budget, or DOCSLURP_PAGE_RENDER_FULL_CHECK): see PageRenderCheck. Each `<prefix>-<page>.<ext>` must
+be one complete image of the planned format: its chunk or segment structure ends exactly at the end of the file (PNG: IHDR ..
+IDAT .. IEND; JPEG: SOI .. frame, scan data .. EOI), it decodes in full (Pillow for PNG, ffmpeg's strict decoder for JPEG,
+since libjpeg only warns on an early end), and its decoded size is within the planned long edge. Any failure exits 1, so
+the command fails and the host never receives a partial image as a success. Run with `python3 -I -c "$(cat
+render_check.py)"` style inline text (the VM image needs no new file): argv is prefix, ext (png | jpg), max edge.
 """
 import glob
 import io

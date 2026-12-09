@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import type { Document } from "../models.js";
-import { CommandDeadlineError, CommandExitError, type CommandRunner } from "../tools/runner.js";
+import { CommandDeadlineError, CommandExitError, pageRenderFullCheckForced, type CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { cleanupTempFile } from "../tools/storage.js";
 import { documentArtifactRoot } from "../lib/artifact-root.js";
@@ -748,6 +748,7 @@ export class PdfRasterCache {
     if (webpEffort && args.target) throw new Error("A published WebP page and a model render target are separate renders");
     const renderTarget = isPdf ? args.target : undefined;
     const jpegRender = renderTarget?.format === "jpeg";
+    const fullRenderCheck = pageRenderFullCheckForced();
     // A model caller's raster upload (rasterFit) over the byte budget or the long edge, or whose header cannot be sized, is
     // fitted in a VM (refused without a provider where only VMs parse); local development with no provider keeps sending it as
     // uploaded. A small, in-bounds upload is stored as uploaded with no VM job. Other callers (the viewer, publishing) get the
@@ -932,9 +933,17 @@ export class PdfRasterCache {
               }
             }
             const stem = `page-${batch.first}-${batch.last}`;
+            // The command decodes a page in full only when its cheap screen finds it suspect (PageRenderCheck), so it gets each
+            // page's planned pixel count; DOCSLURP_PAGE_RENDER_FULL_CHECK decodes every render.
+            const plannedPixels: number[] = [];
+            for (let pageNumber = batch.first; pageNumber <= batch.last; pageNumber += 1) {
+              const planned = plannedPdftoppmDimensions(sizes.get(pageNumber)!, batch.edge);
+              if (planned) plannedPixels.push(planned.widthPx * planned.heightPx);
+            }
             const rendered = await this.runner.renderPdfPageRange(
               source.path, path.join(laneDir, stem), batch.first, batch.last, batch.dpi, batch.edge,
-              ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []),
+              jpegRender ? { format: "jpeg", quality: renderTarget!.jpegQuality } : { format: "png" },
+              { full: fullRenderCheck, pixels: plannedPixels },
             );
             if (!rendered.available) throw new Error("pdftoppm unavailable for selected-page rasterization");
             const paired = batch.first !== batch.last;
@@ -1002,8 +1011,9 @@ export class PdfRasterCache {
                   const retryDir = await mkdtemp(path.join(scratch, "docslurp-page-budget-"));
                   try {
                     const retryStem = `page-${pageNumber}-${pageNumber}`;
+                    // A smaller render retried for the byte budget is always decoded in full in its own command.
                     const plan = await this.runner.renderPdfPageRange(source.path, path.join(retryDir, retryStem), pageNumber, pageNumber, smallerDpi, smallerEdge,
-                      ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []));
+                      jpegRender ? { format: "jpeg", quality: renderTarget!.jpegQuality } : { format: "png" }, { full: true });
                     if (!plan.available) {
                       retryCutShort = true;
                       break;

@@ -131,6 +131,35 @@ export interface CommandPlan {
   deadlineAt?: number;
 }
 
+/**
+ * Output sizes a pdftoppm page render must fall between, in bytes per megapixel of its planned size, before the render command
+ * accepts it without the full in-VM decode (CommandRunner.renderPdfPageRange). The floors sit above a blank page (Poppler's
+ * JPEG with libjpeg's standard tables codes a white 4:2:0 page in about 16 KB per megapixel, its PNG in about 4) and below
+ * real pages with ink, so a render that is nearly empty for its pixel count (a scan or zlib stream that ended early and got
+ * its end marker back) is decoded; the ceilings sit above pure noise (a quality-95 JPEG, an incompressible PNG), which no page
+ * render reaches. Only the file size is read: no pixel is decoded to apply them.
+ */
+export const PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL = Object.freeze({
+  jpg: Object.freeze({ floor: 20_000, ceiling: 1_500_000 }),
+  png: Object.freeze({ floor: 6_000, ceiling: 3_200_000 }),
+});
+
+/**
+ * How a page render's own command checks what pdftoppm wrote (CommandRunner.renderPdfPageRange). `full` decodes every page
+ * image in the VM whatever the screen finds (a smaller render retried for a byte budget, or every render with
+ * DOCSLURP_PAGE_RENDER_FULL_CHECK). `pixels` is each page's planned pixel count, first to last page (plannedPdftoppmDimensions);
+ * without one per page the screen cannot run and the pages are decoded.
+ */
+export interface PageRenderCheck {
+  full?: boolean;
+  pixels?: readonly number[];
+}
+
+/** DOCSLURP_PAGE_RENDER_FULL_CHECK=1 (or true, on): decode every page render in its VM command, not only suspect ones. */
+export function pageRenderFullCheckForced(env: NodeJS.ProcessEnv = process.env): boolean {
+  return readBooleanFlag(env.DOCSLURP_PAGE_RENDER_FULL_CHECK, false);
+}
+
 let renderCheckText: Promise<string> | undefined;
 /** scripts/render_check.py's text, read once per process. */
 function renderCheckScript(scriptsDir: string): Promise<string> {
@@ -862,6 +891,7 @@ export class CommandRunner {
     dpi = 150,
     maxEdgePx = 4000,
     encoding: { format: "png" } | { format: "jpeg"; quality: number } = { format: "png" },
+    check: PageRenderCheck = {},
   ): Promise<CommandPlan> {
     // pdfinfo reports CropBox size. Select that same box, and scale before
     // Splash allocates pixels rather than trusting DPI/metadata alone.
@@ -889,21 +919,53 @@ export class CommandRunner {
       fileArgIndexes: [format.length + 9, format.length + 10],
       supportsDoubleDash: true,
     });
-    // The same command then checks what Poppler wrote (scripts/render_check.py, passed as text so the VM image needs no new
-    // file): each page image decoded in full, its structure ending at the end of the file, its size within the edge. A
-    // render succeeds only after that check; the host then screens structure and header without decoding a pixel.
+    // The same command then screens what Poppler wrote and decodes it in full only when the screen finds it suspect
+    // (scripts/render_check.py, passed as text so the VM image needs no new file). The screen reads no pixels and starts no
+    // interpreter: pdftoppm's exit status and stderr, then each page file's size against its planned pixel count
+    // (PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL). The full decode runs, still in this command, when `check.full` is set, when
+    // pdftoppm printed anything but a syntax warning, when a page's planned size is unknown or the files do not match the
+    // pages, or when a page's bytes per megapixel fall outside the floor and ceiling. The host then screens the structure
+    // and header of every page (readRenderedImage) without decoding a pixel.
     const ext = encoding.format === "jpeg" ? "jpg" : "png";
+    const pages = lastPage - firstPage + 1;
+    const pixels = check.pixels ?? [];
+    const screenable = !check.full && pixels.length === pages && pixels.every((count) => Number.isSafeInteger(count) && count > 0);
+    const { floor, ceiling } = PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL[ext];
     const script = [
-      'ext=$1 edge=$2 check=$3',
-      'shift 3',
-      'pdftoppm "$@" || exit $?',
-      'exec prlimit --as=1073741824 --cpu=30 -- python3 -I -c "$check" "${@: -1}" "$ext" "$edge"',
+      'ext=$1 edge=$2 mode=$3 pixels=$4 floor=$5 ceiling=$6 check=$7',
+      'shift 7',
+      'prefix=${@: -1}',
+      // pdftoppm's stderr is relayed as it was; any line but a syntax warning (or a nonzero exit) is suspect.
+      'err=$(pdftoppm "$@" 2>&1 >/dev/null)',
+      'status=$?',
+      '[[ -z $err ]] || printf "%s\\n" "$err" >&2',
+      '(( status == 0 )) || exit "$status"',
+      'while IFS= read -r line; do [[ -z $line || $line == "Syntax Warning: "* ]] || mode=full; done <<<"$err"',
+      'if [[ $mode != full ]]; then',
+      '  shopt -s nullglob',
+      '  files=("$prefix"-*."$ext")',
+      '  IFS=, read -ra counts <<<"$pixels"',
+      '  if (( ${#files[@]} != ${#counts[@]} )); then',
+      '    mode=full',
+      '  else',
+      '    mapfile -t sizes < <(stat -c %s -- "${files[@]}")',
+      '    (( ${#sizes[@]} == ${#files[@]} )) || mode=full',
+      '    for i in "${!sizes[@]}"; do',
+      '      (( sizes[i] * 1000000 < floor * counts[i] || sizes[i] * 1000000 > ceiling * counts[i] )) && mode=full',
+      '    done',
+      '  fi',
+      'fi',
+      '[[ $mode == full ]] || exit 0',
+      'exec prlimit --as=1073741824 --cpu=30 -- python3 -I -c "$check" "$prefix" "$ext" "$edge"',
     ].join("\n");
     const tools = ["pdftoppm", "python3", ...(ext === "jpg" ? ["ffmpeg"] : [])];
     const available = (await Promise.all(tools.map((tool) => this.isAvailable(tool)))).every(Boolean);
     return {
       binary: "bash",
-      args: ["-o", "pipefail", "-c", script, "render-pdf-pages", ext, String(maxEdgePx), await renderCheckScript(this.scriptsDir), ...poppler.args],
+      args: [
+        "-o", "pipefail", "-c", script, "render-pdf-pages", ext, String(maxEdgePx), screenable ? "screen" : "full",
+        screenable ? pixels.join(",") : "", String(floor), String(ceiling), await renderCheckScript(this.scriptsDir), ...poppler.args,
+      ],
       available,
     };
   }

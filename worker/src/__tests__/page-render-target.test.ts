@@ -173,11 +173,19 @@ describe("pdftoppm JPEG plan", () => {
     // One VM command: pdftoppm, then the render check (scripts/render_check.py, as text) on what it wrote.
     expect(jpegPlan.binary).toBe("bash");
     const script = jpegPlan.args[jpegPlan.args.indexOf("-c") + 1]!;
-    expect(script).toMatch(/pdftoppm "\$@" \|\| exit/);
-    expect(script).toMatch(/python3 -I -c "\$check"/);
+    expect(script).toMatch(/err=\$\(pdftoppm "\$@" 2>&1 >\/dev\/null\)/);
+    expect(script).toMatch(/\[\[ \$mode == full \]\] \|\| exit 0\nexec prlimit .* python3 -I -c "\$check"/);
     expect(jpegPlan.args).toContain(await readFile(path.join(__dirname, "../../scripts/render_check.py"), "utf8"));
     const poppler = (plan: { args: string[] }) => plan.args.slice(plan.args.findIndex((arg) => arg === "-jpeg" || arg === "-png"));
-    expect(jpegPlan.args.slice(jpegPlan.args.indexOf("render-pdf-pages") + 1, jpegPlan.args.indexOf("render-pdf-pages") + 3)).toEqual(["jpg", "2048"]);
+    // No planned pixel counts: nothing to screen against, so the command decodes in full.
+    const operands = (plan: { args: string[] }) => plan.args.slice(plan.args.indexOf("render-pdf-pages") + 1, plan.args.indexOf("render-pdf-pages") + 7);
+    expect(operands(jpegPlan)).toEqual(["jpg", "2048", "full", "", "20000", "1500000"]);
+    const screened = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 2, 186, 2048, { format: "jpeg", quality: 85 }, { pixels: [100, 200] });
+    expect(operands(screened)).toEqual(["jpg", "2048", "screen", "100,200", "20000", "1500000"]);
+    const forced = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 2, 186, 2048, { format: "png" }, { full: true, pixels: [100, 200] });
+    expect(operands(forced)).toEqual(["png", "2048", "full", "", "6000", "3200000"]);
+    const short = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 2, 186, 2048, { format: "png" }, { pixels: [100] });
+    expect(operands(short)[2]).toBe("full");
     expect(poppler(jpegPlan).slice(0, 4)).toEqual(["-jpeg", "-jpegopt", "quality=85", "-cropbox"]);
     expect(poppler(jpegPlan)).toContain("2048");
     const pngPlan = await runner.renderPdfPageRange("/in/a.pdf", "/out/p", 1, 1, 186, 2048);
@@ -227,7 +235,9 @@ describe("PDF page renders at a model target", () => {
   it("keeps a PNG target, and the legacy render, under their own keys", async () => {
     const png = pdfRunner({ ext: "png", bytes: 4096 });
     const [pngPage] = await renderPdf(png, { target: { ...target, format: "png" } });
-    expect(png.renders[0]![6]).toBeUndefined();
+    expect(png.renders[0]![6]).toEqual({ format: "png" });
+    // A first render gets the cheap screen with each page's planned pixel count; the full decode only when it is suspect.
+    expect(png.renders[0]![7]).toEqual({ full: false, pixels: [expect.any(Number)] });
     expect(pngPage).toMatchObject({ mimeType: "image/png" });
     expect(pngPage!.artifactKey).toMatch(/\/v3-target2048-png\/page-1\.png$/);
 
@@ -272,7 +282,9 @@ describe("model-bound renders over the byte budget", () => {
     const runner = pdfRunner({ ext: "png", bytes: denseScan });
     const [page] = await renderPdf(runner, scan);
     expect(runner.renders.map((r) => r[5])).toEqual([3072, Math.floor(3072 * Math.sqrt(3 / 5) * 0.9)]);
-    expect(runner.renders[1]![6]).toBeUndefined();
+    expect(runner.renders[1]![6]).toEqual({ format: "png" });
+    // A smaller render retried for the byte budget is always decoded in full in its command.
+    expect(runner.renders.map((r) => (r[7] as { full?: boolean }).full)).toEqual([false, true]);
     expect(page).toMatchObject({ mimeType: "image/png", heightPx: runner.renders[1]![5] });
     expect(page!.sizeBytes).toBeLessThanOrEqual(3 * MiB);
     expect(downscale).not.toHaveBeenCalled();

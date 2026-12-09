@@ -74,17 +74,25 @@ export function headerOnlyImage(ext: "jpg" | "png", image: Buffer): Buffer {
 
 /** The image cut short in its pixel data, with its end marker put back: structure intact, pixels missing. */
 export function truncatedImage(ext: "jpg" | "png", image: Buffer): Buffer {
+  return earlyEndedImage(ext, image, 0.5);
+}
+
+/**
+ * `truncatedImage` keeping only `fraction` of the scan (JPEG) or of the first IDAT's deflate data (PNG), the rest dropped and
+ * the end marker put back: what an encoder that stopped early, with its file closed properly, would leave.
+ */
+export function earlyEndedImage(ext: "jpg" | "png", image: Buffer, fraction: number): Buffer {
   if (ext === "jpg") {
     const sos = image.indexOf(Buffer.from([0xff, 0xda]));
     const scan = sos + 2 + image.readUInt16BE(sos + 2);
-    let cut = scan + Math.floor((image.length - 2 - scan) / 2);
+    let cut = scan + Math.max(1, Math.floor((image.length - 2 - scan) * fraction));
     while (image[cut - 1] === 0xff) cut -= 1;
     return Buffer.concat([image.subarray(0, cut), Buffer.from([0xff, 0xd9])]);
   }
   // The last IDAT keeps its declared length but its deflate data is cut and re-chunked: the zlib stream ends early.
   const idat = image.indexOf(Buffer.from("IDAT", "latin1")) - 4;
   const length = image.readUInt32BE(idat);
-  const kept = Math.max(1, Math.floor(length / 2));
+  const kept = Math.max(1, Math.floor(length * fraction));
   const chunk = Buffer.alloc(12 + kept);
   chunk.writeUInt32BE(kept, 0);
   chunk.write("IDAT", 4, "latin1");
