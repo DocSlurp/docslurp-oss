@@ -10,7 +10,7 @@
  */
 import { applyOpenRouterProviderPolicy, CHINA_PROVIDER_SLUGS, currentOpenRouterProviderPolicy, readPromptCacheTokens, readProviderCharge, resolveOpenRouterUsage } from "@docslurp/shared";
 
-import { fetchWithProviderRetry, isRoutingExclusion, ProviderRoutingExclusionError } from "../lib/provider-retry.js";
+import { fetchWithProviderRetry, isRoutingExclusion, ProviderRoutingExclusionError, readBoundedResponseBody } from "../lib/provider-retry.js";
 import type { ProviderRateLease } from "../lib/provider-rate-limit.js";
 import type { VisionRequestGate } from "../lib/vision-attempt-guard.js";
 
@@ -281,32 +281,7 @@ export function isImageSizeRefusalBody(body: string): boolean {
  * cut to the bytes still wanted before it is kept, so a single large chunk is never retained whole.
  */
 export async function readBoundedBody(response: Response, limit: number = VISION_ERROR_BODY_CLASSIFY_BYTES): Promise<{ text: string; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) return { text: "", truncated: false };
-  const chunks: Uint8Array[] = [];
-  let kept = 0;
-  let truncated = false;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done || !value) break;
-      const room = limit - kept;
-      if (value.byteLength > room) {
-        if (room > 0) chunks.push(value.subarray(0, room));
-        kept += Math.max(0, room);
-        truncated = true;
-        break;
-      }
-      chunks.push(value);
-      kept += value.byteLength;
-    }
-  } catch {
-    // An unreadable body: its accounting is uncertain.
-    truncated = true;
-  } finally {
-    void reader.cancel().catch(() => {});
-  }
-  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+  return readBoundedResponseBody(response, limit);
 }
 
 export class VisionOutputRejectedError extends Error {
@@ -700,7 +675,8 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
         errorBilled = false;
         if (errorBody.truncated) {
           console.warn(`[usage-uncertain] label="vision response" model=${args.model} status=${response.status}: error body over ${VISION_ERROR_BODY_MAX_BYTES} bytes or unreadable; its receipt is unread and the request stays counted`);
-          return false;
+          // Uncertain accounting counts as billed: never handed back as an unbilled throttle.
+          return true;
         }
         let failed: VisionAttempt;
         try { failed = parseJsonAttempt(errorBody.text, response.status); } catch { return false; }

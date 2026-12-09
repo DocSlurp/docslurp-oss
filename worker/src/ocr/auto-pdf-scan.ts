@@ -82,7 +82,11 @@ export async function readAutoPdfScanBatch(args: {
       if (!wanted.has(raster.pageNumber)) continue;
       const ink = inkCheckVerdict(raster);
       if (ink === "blank") continue;
-      if (raster.sizeBytes > maxBytes) continue;
+      if (raster.sizeBytes > maxBytes) {
+        // Over the reader's byte budget: the page keeps its OCR-engine text. Logged so the refusal is visible.
+        console.warn(`[auto-scan-raster-over-budget] page=${raster.pageNumber} bytes=${raster.sizeBytes} maxBytes=${maxBytes}`);
+        continue;
+      }
       const imagePath = await storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-auto-scan-", document),
         { maxBytes });
       downloaded.set(raster.pageNumber, { pageNumber: raster.pageNumber, imagePath });
