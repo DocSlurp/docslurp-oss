@@ -10,13 +10,14 @@
  *   the page-OCR development split (`quality`). A host with no measurement is a candidate: listed here for review,
  *   never sent a page, promoted by adding its measurement. Quality is judged per host, never from the weight precision
  *   alone: one host's serving stack can drop the image or invent text where another serving the same weights does not.
- * - `best`: the best-priced band, the `max_price` of the default read and of the OCR second read: set at the price of
+ * - `best`: the best-priced band, a narrower retry ceiling for a pool step the gate refuses at the wide band: set at the price of
  *   the dearest listed host whose page costs at most twice the cheapest stated-region host's (a page image plus prompt
  *   in, a page of Markdown out), re-checked with the listing. OpenRouter routes only to hosts at or under it, so a
  *   host that lowers its price joins the band and one that raises it leaves without a code change; when none is under
  *   it, the request is refused unbilled and the next step is tried.
- * - `wide`: the model's list price (the dearest host allowed), the `max_price` of the same-model fallback step, so a
- *   read the best band cannot serve moves to the model's other hosts before another model.
+ * - `wide`: the model's list price (the dearest host allowed), the `max_price` of the default read, the OCR second read
+ *   and the same-model fallback step: every measured host is reachable, OpenRouter serves the cheapest and fails over
+ *   to the others (owner 2026-12-09), and the gate prices the call at the cheapest (automatic-call-margin.ts `failover`).
  *
  * Neither ceiling allows a per-image fee: these models bill the image as prompt tokens. Prices are OpenRouter's public
  * endpoint listing (`checked`), USD per million tokens. Some regional endpoints are served but missing from the public and
@@ -140,8 +141,12 @@ export function visionBandCeiling(set: VisionHostSet, band: "best" | "wide"): Oc
   return Object.freeze({ ...set[band], imageUsd: 0, hosts: Object.freeze(routedVisionHosts(set)) });
 }
 
-/** The ceiling the default read of `model` is sent under (its best band), or null for a model with no host set. */
+/**
+ * The ceiling the default read of `model` is sent under, or null for a model with no host set: its wide band, every
+ * measured host, so OpenRouter can fail over from the cheapest host to the others (owner 2026-12-09: many hosts, never
+ * one). The gate prices it at the first-choice host (automatic-call-margin.ts `failover`).
+ */
 export function visionPrimaryCeiling(model: string): OcrEscalationPriceCeiling | null {
   const set = visionHostSet(model);
-  return set ? visionBandCeiling(set, "best") : null;
+  return set ? visionBandCeiling(set, "wide") : null;
 }

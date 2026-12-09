@@ -4,9 +4,9 @@
  * (automatic-call-margin.ts) at the price its request can reach, and the next is tried when one is refused or no host
  * can serve it. Both are measured on the page-OCR tier benchmark (OCR_ROUTE_OPTIONS, tier-options.ts).
  *
- * - GLM 5.3 Flash on OpenRouter, under its best-priced band (vision-host-sets.ts): the request sends `max_price` at the
- *   band's ceiling and is restricted to GLM's measured hosts with a stated US or EU region, so only those listed at or
- *   under the ceiling serve the read, and the gate prices the call at the dearest of them. Wafer's US endpoint was
+ * - GLM 5.3 Flash on OpenRouter over every measured host (vision-host-sets.ts), with `max_price` at the model's list
+ *   price (its wide band): OpenRouter serves the cheapest host and fails over to the next on an error or throttle, and
+ *   the gate prices the call at that first-choice host (automatic-call-margin.ts `failover`). Wafer's US endpoint was
  *   measured on the tier benchmark's page-OCR development split on 2026-11-16 (composite 0.932, against 0.934 for the
  *   pooled production route); OpenRouter endpoint listing, 2026-12-03: $0.042 / $0.184 per 1M prompt / completion
  *   tokens, no per-image fee. It is no longer routed (2026-12-09, vision-host-sets.ts). When no host is under the
@@ -18,7 +18,7 @@
  * Each route is one member of the `ocr` capability pool's second-read stage (capability-pools.ts), in this order.
  */
 import { visionAutomaticRoute, type AutomaticCallRoute } from "./automatic-call-margin.js";
-import { GLM_53_FLASH_HOST_SET, visionBandCeiling } from "./vision-host-sets.js";
+import { GLM_53_FLASH_HOST_SET, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
 
 export const OCR_ESCALATION_GLM_MODEL = "llm://openrouter/z-ai/glm-5.3-flash";
 export const OCR_ESCALATION_QWEN_MODEL = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
@@ -44,7 +44,7 @@ export const OCR_ESCALATION_ROUTES: readonly OcrEscalationRoute[] = Object.freez
   {
     optionId: "scan-ocr/hosted-escalation-glm",
     model: OCR_ESCALATION_GLM_MODEL,
-    priceCeiling: visionBandCeiling(GLM_53_FLASH_HOST_SET, "best"),
+    priceCeiling: visionBandCeiling(GLM_53_FLASH_HOST_SET, "wide"),
   },
   { optionId: "scan-ocr/hosted-escalation", model: OCR_ESCALATION_QWEN_MODEL, priceCeiling: null },
 ]);
@@ -74,6 +74,8 @@ export function cappedVisionAutomaticRoute(model: string, ceiling: OcrEscalation
     capUsdPerMTok: lower(base.capUsdPerMTok),
     maxPriceSent: lower(base.maxPriceSent),
     capImageUsd: Math.min(base.capImageUsd ?? ceiling.imageUsd, ceiling.imageUsd),
+    // A model with a host set is sent `only` its hosts, sorted by price, with fallbacks (vision-model-profiles.ts).
+    ...(visionHostSet(model) ? { failover: "price-sorted" as const } : {}),
   };
 }
 
