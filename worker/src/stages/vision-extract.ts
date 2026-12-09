@@ -16,7 +16,7 @@ import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
-import { isRasterFitRefusal, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
+import { isRasterFitRefusal, rasterUploadLongEdge, visionImageMaxBytes, visionPageRenderTarget } from "../lib/raster-fit.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
@@ -2158,6 +2158,8 @@ export class VisionExtractStage implements Stage {
     // downscale provider's VM: the worker never decodes it (lib/raster-fit.ts).
     const rasterUpload = !sniffedPdf(document);
     const maxLongEdgePx = rasterUpload ? rasterUploadLongEdge(visionRenderLongEdge(vision)) : visionRenderLongEdge(vision);
+    // A PDF page renders in the VM straight at the model's read size and format: no second encode, no refit job.
+    const target = rasterUpload ? undefined : visionPageRenderTarget(visionRenderLongEdge(vision));
     let rasterPages: RasterPageArtifact[];
     try {
       rasterPages = await this.rasters.renderSelectedPages({
@@ -2165,6 +2167,7 @@ export class VisionExtractStage implements Stage {
         runId: state.run.id,
         pageNumbers: missing,
         ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
+        ...(target ? { target } : {}),
         ...(rasterUpload ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
           ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,

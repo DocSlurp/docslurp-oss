@@ -124,6 +124,40 @@ export function rasterUploadLongEdge(profileLongEdge: number | undefined, env: N
   return readIntEnv(env, "DOCSLURP_VISION_RASTER_MAX_LONG_EDGE", DEFAULT_RASTER_LONG_EDGE_PX, 256, 4_000);
 }
 
+/** How a PDF page is rendered for a vision or OCR model: its long edge in pixels and the file format the renderer writes. */
+export interface PageRenderTarget {
+  longEdgePx: number;
+  format: "png" | "jpeg";
+  /** libjpeg quality for `format: "jpeg"` (Poppler writes 4:2:0 chroma). */
+  jpegQuality: number;
+}
+
+const DEFAULT_PAGE_LONG_EDGE_PX = 2048;
+const DEFAULT_PAGE_FORMAT: PageRenderTarget["format"] = "jpeg";
+const DEFAULT_PAGE_JPEG_QUALITY = 85;
+
+/**
+ * The image a vision or OCR model reads for a PDF page, rendered directly in the parser VM at this size and format, so no
+ * render is re-encoded or refitted afterwards. `DOCSLURP_VISION_PAGE_LONG_EDGE` (default 2048, 256 to 4000) is lowered to the
+ * model profile's edge and to `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE`; `DOCSLURP_VISION_PAGE_FORMAT` is `jpeg` (default) or
+ * `png`; `DOCSLURP_VISION_PAGE_JPEG_QUALITY` defaults to 85 (50 to 95). `DOCSLURP_VISION_PAGE_RENDER=legacy` returns
+ * undefined: pages render as before (150 dpi PNG, capped by the profile edge). An invalid value throws instead of rendering
+ * something else.
+ */
+export function visionPageRenderTarget(profileLongEdge: number | undefined, env: NodeJS.ProcessEnv = process.env): PageRenderTarget | undefined {
+  const mode = env.DOCSLURP_VISION_PAGE_RENDER?.trim() || "target";
+  if (mode !== "target" && mode !== "legacy") throw new Error("DOCSLURP_VISION_PAGE_RENDER must be target or legacy");
+  if (mode === "legacy") return undefined;
+  const format = env.DOCSLURP_VISION_PAGE_FORMAT?.trim() || DEFAULT_PAGE_FORMAT;
+  if (format !== "jpeg" && format !== "png") throw new Error("DOCSLURP_VISION_PAGE_FORMAT must be jpeg or png");
+  const edge = Math.min(
+    readIntEnv(env, "DOCSLURP_VISION_PAGE_LONG_EDGE", DEFAULT_PAGE_LONG_EDGE_PX, 256, 4_000),
+    rasterUploadLongEdge(undefined, env),
+    profileLongEdge !== undefined && Number.isFinite(profileLongEdge) ? Math.max(256, Math.floor(profileLongEdge)) : 4_000,
+  );
+  return { longEdgePx: edge, format, jpegQuality: readIntEnv(env, "DOCSLURP_VISION_PAGE_JPEG_QUALITY", DEFAULT_PAGE_JPEG_QUALITY, 50, 95) };
+}
+
 const RESULT_KEYS = ["mimeType", "width", "height", "sourceWidth", "sourceHeight", "bytes"] as const;
 const intIn = (value: unknown, min: number, max: number): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;

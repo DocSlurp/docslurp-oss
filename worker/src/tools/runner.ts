@@ -819,16 +819,22 @@ export class CommandRunner {
     lastPage: number,
     dpi = 150,
     maxEdgePx = 4000,
+    encoding: { format: "png" } | { format: "jpeg"; quality: number } = { format: "png" },
   ): Promise<CommandPlan> {
     // pdfinfo reports CropBox size. Select that same box, and scale before
     // Splash allocates pixels rather than trusting DPI/metadata alone.
     if (!Number.isInteger(maxEdgePx) || maxEdgePx < 1 || maxEdgePx > 4000) {
       throw new Error("Invalid bounded PDF raster edge");
     }
+    if (encoding.format === "jpeg" && !(Number.isInteger(encoding.quality) && encoding.quality >= 1 && encoding.quality <= 100)) {
+      throw new Error("Invalid PDF raster JPEG quality");
+    }
+    // A JPEG page is written by Poppler itself (libjpeg, 4:2:0), so the VM returns the model's image with no second encode.
+    const format = encoding.format === "jpeg" ? ["-jpeg", "-jpegopt", `quality=${encoding.quality}`] : ["-png"];
     return await this.planDocumentTool({
       binary: "pdftoppm",
       args: [
-        "-png",
+        ...format,
         "-cropbox",
         "-scale-to",
         String(maxEdgePx),
@@ -838,7 +844,7 @@ export class CommandRunner {
         source,
         prefix,
       ],
-      fileArgIndexes: [10, 11],
+      fileArgIndexes: [format.length + 9, format.length + 10],
       supportsDoubleDash: true,
     });
   }

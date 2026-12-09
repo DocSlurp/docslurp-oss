@@ -56,6 +56,7 @@ import type { ArtifactStore } from "../tools/storage.js";
 import { readWithOcr } from "../ocr/engine.js";
 import { recordOcrReads } from "../ocr/ledger.js";
 import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
+import { visionPageRenderTarget } from "../lib/raster-fit.js";
 import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
@@ -166,13 +167,16 @@ function defaultOps(deps: PageMaterializerDeps): PageMaterializerOps {
     async ocrPage(document, page, ctx) {
       // Fail closed: Fastest (and Read scans off) never sends a page to a vision model.
       if (!qualityAllowsPageReading(ctx.pipeline.quality) || ladderForbidsVision(ctx.pipeline)) throw new Error(`quality fastest does not read page ${page} with a vision model`);
+      // PDF pages render in the VM straight at the model's read size and format (an image upload ignores it).
+      const pageTarget = visionPageRenderTarget(visionRenderLongEdge(ctx.pipeline.vision));
       const [artifact] = await raster().renderSelectedPages({
         document, runId: ctx.runId, pageNumbers: [page], dpi: OCR_DPI,
         ...(visionRenderLongEdge(ctx.pipeline.vision) !== undefined ? { maxLongEdgePx: visionRenderLongEdge(ctx.pipeline.vision)! } : {}),
+        ...(pageTarget ? { target: pageTarget } : {}),
         signal: ctx.signal,
       });
       if (!artifact) throw new Error(`could not render page ${page}`);
-      const imagePath = await deps.storage.downloadToTempFile(artifact.artifactKey, `page-${page}-*.png`);
+      const imagePath = await deps.storage.downloadToTempFile(artifact.artifactKey, `page-${page}-*.${artifact.mimeType === "image/jpeg" ? "jpg" : "png"}`);
       try {
         const result = await executeVisionRuntime({
           imagePath,
