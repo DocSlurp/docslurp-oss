@@ -254,7 +254,7 @@ describe("PdfRasterCache", () => {
       expect(downscale).toHaveBeenCalledOnce();
       expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 3072 });
       expect(page).toMatchObject({ mimeType: "image/jpeg", widthPx: 2304, heightPx: 3072, sizeBytes: jpeg.length, customerOriginal: true });
-      expect(page!.artifactKey).toMatch(/-edge3072-fit\/page-1\.jpg$/);
+      expect(page!.artifactKey).toMatch(/\/fit-edge3072-max3145728\/page-1\.jpg$/);
       expect(artifacts.get(page!.artifactKey)).toEqual({ bytes: jpeg, mimeType: "image/jpeg" });
       expect(recordUsage).toHaveBeenCalledOnce();
 
@@ -263,12 +263,6 @@ describe("PdfRasterCache", () => {
       expect(again).toMatchObject({ artifactKey: page!.artifactKey, cacheHit: true, mimeType: "image/jpeg" });
       expect(downscale).toHaveBeenCalledOnce();
 
-      // A small upload is sent as uploaded, under the plain key, with no VM job.
-      const small = { ...document, id: "doc-small", sourceBytes: 1024 };
-      const [plain] = await cache.renderSelectedPages({ document: small, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
-      expect(plain).toMatchObject({ mimeType: "image/png", customerOriginal: true });
-      expect(plain!.artifactKey).not.toMatch(/-fit\//);
-      expect(downscale).toHaveBeenCalledOnce();
       // An unmeasured size (a legacy row's 0) is never read as small: the staged copy's size decides, so it is fitted too.
       const legacy = { ...document, id: `${document.id}-legacy`, sourceBytes: 0 };
       const [legacyPage] = await cache.renderSelectedPages({ document: legacy, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });

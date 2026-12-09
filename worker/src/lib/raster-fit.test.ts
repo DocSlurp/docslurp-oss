@@ -4,17 +4,19 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import {
-  DEFAULT_RASTER_FIT_MIN_BYTES,
   DEFAULT_RASTER_LONG_EDGE_PX,
+  DEFAULT_VISION_IMAGE_MAX_BYTES,
   RASTER_FIT_MAX_BYTES,
   RasterFitRefusedError,
   RasterFitUnavailableError,
   fitRasterUpload,
   isRasterFitRefusal,
-  rasterFitMinBytes,
+  rasterFitReason,
   rasterUploadLongEdge,
   validateRasterFitResult,
+  visionImageMaxBytes,
 } from "./raster-fit.js";
+import { runWithPerfContext } from "./perf-context.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest, type ImageDownscaleResult } from "../extractors/plugins.js";
 import { SandboxRunError } from "../sandbox/types.js";
 
@@ -54,10 +56,30 @@ describe("target sizing", () => {
     }
   });
 
-  it("fits uploads above 4 MiB by default, with a bounded override", () => {
-    expect(rasterFitMinBytes({})).toBe(DEFAULT_RASTER_FIT_MIN_BYTES);
-    expect(rasterFitMinBytes({ DOCSLURP_VISION_RASTER_FIT_MIN_BYTES: String(1024 * 1024) })).toBe(1024 * 1024);
-    expect(() => rasterFitMinBytes({ DOCSLURP_VISION_RASTER_FIT_MIN_BYTES: "10" })).toThrow();
+  it("budgets images at 3 MiB by default, settable from 1 to 4 MiB", () => {
+    expect(visionImageMaxBytes({})).toBe(DEFAULT_VISION_IMAGE_MAX_BYTES);
+    expect(DEFAULT_VISION_IMAGE_MAX_BYTES).toBe(3 * 1024 * 1024);
+    expect(visionImageMaxBytes({ DOCSLURP_VISION_IMAGE_MAX_BYTES: String(2 * 1024 * 1024) })).toBe(2 * 1024 * 1024);
+    for (const bad of [String(512 * 1024), String(5 * 1024 * 1024), "2.5", "big"]) {
+      expect(() => visionImageMaxBytes({ DOCSLURP_VISION_IMAGE_MAX_BYTES: bad })).toThrow(/DOCSLURP_VISION_IMAGE_MAX_BYTES/);
+    }
+  });
+});
+
+describe("fit trigger", () => {
+  const bounds = { maxBytes: 3 * 1024 * 1024, maxLongEdgePx: 3072 };
+  it("fits over the byte budget, over the long edge, or with a header it cannot size", () => {
+    expect(rasterFitReason({ ...bounds, bytes: 30 * 1024 * 1024, size: { widthPx: 1000, heightPx: 1000 } })).toBe("bytes");
+    // A small file with huge dimensions (a long receipt or a tall scan) is fitted too.
+    expect(rasterFitReason({ ...bounds, bytes: 1_200_000, size: { widthPx: 2481, heightPx: 8053 } })).toBe("edge");
+    expect(rasterFitReason({ ...bounds, bytes: 200_000, size: { widthPx: null, heightPx: null } })).toBe("unknown-size");
+    expect(rasterFitReason({ ...bounds, bytes: 200_000, size: null })).toBe("unknown-size");
+    // An unmeasured byte count is never read as small.
+    expect(rasterFitReason({ ...bounds, bytes: 0, size: { widthPx: 100, heightPx: 100 } })).toBe("bytes");
+  });
+
+  it("leaves a small, in-bounds image as it is", () => {
+    expect(rasterFitReason({ ...bounds, bytes: 800_000, size: { widthPx: 2550, heightPx: 3072 } })).toBeNull();
   });
 });
 
@@ -99,7 +121,7 @@ describe("fitRasterUpload", () => {
   it("returns the provider's validated JPEG and records its spend once", async () => {
     register();
     downscale.mockImplementation(async (_input, out, options) => {
-      expect(options).toEqual({ maxLongEdgePx: 3072, maxBytes: RASTER_FIT_MAX_BYTES });
+      expect(options).toEqual({ maxLongEdgePx: 3072, maxBytes: DEFAULT_VISION_IMAGE_MAX_BYTES });
       await writeFile(out, JPEG);
       return { result: result(), usage: usage as never };
     });
@@ -107,6 +129,30 @@ describe("fitRasterUpload", () => {
     const fitted = await run({ recordUsage });
     expect(fitted?.result).toEqual(result());
     expect(recordUsage).toHaveBeenCalledExactlyOnceWith(usage);
+  });
+
+  it("records spend in the enclosing stage's usage ledger when the caller passes no recorder", async () => {
+    register();
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, JPEG);
+      return { result: result(), usage: usage as never };
+    });
+    const pushUsage = vi.fn();
+    await runWithPerfContext({ runId: "run-1", scope: "document", stageName: "render-images", pushPerformance: () => {}, pushUsage },
+      () => run({ recordUsage: undefined, documentId: "doc-1" }));
+    expect(pushUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      ...usage, metadata: expect.objectContaining({ documentId: "doc-1", operation: "image-downscale", stage: "render-images" }),
+    }));
+  });
+
+  it("refuses an output over a smaller configured budget", async () => {
+    register();
+    const over = Buffer.concat([JPEG, Buffer.alloc(1024 * 1024 + 128 * 1024)]);
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, over);
+      return { result: result({ bytes: over.length }) };
+    });
+    await expect(run({ maxBytes: 1024 * 1024 })).rejects.toBeInstanceOf(RasterFitRefusedError);
   });
 
   it("refuses an output that is not a JPEG, whatever the provider claims", async () => {

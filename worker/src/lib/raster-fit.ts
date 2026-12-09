@@ -1,20 +1,30 @@
 /**
- * Fitting an uploaded raster (a phone photo, a scan saved as PNG or JPEG) for a vision read: a VM downscales and re-encodes it
- * to a JPEG no larger than the vision long edge and byte budget. The worker never decodes the upload's pixels: it sends the
- * stored file to the image downscale provider (extractors/plugins.ts ImageDownscaleProvider), then checks only the output's
- * JPEG magic bytes, its size and the provider's bounded result record. Without a provider a deployment that parses only in
- * VMs refuses the read (fail closed); local development sends the upload as it is, as before.
+ * Fitting an image (an uploaded raster such as a phone photo or a scan saved as PNG or JPEG, or a page render over the byte
+ * budget) for a model read: a VM downscales and re-encodes it to a JPEG no larger than the vision long edge and byte budget,
+ * so no image a vision, OCR or embedding model receives can be refused for its size. The worker never decodes the pixels: it
+ * sends the file to the image downscale provider (extractors/plugins.ts ImageDownscaleProvider), then checks only the
+ * output's JPEG magic bytes, its size and the provider's bounded result record. Whether an image needs fitting is decided
+ * from its byte size and the bounded header read (`readImageHeaderSize`, PNG IHDR or JPEG SOF) the vision runtime already
+ * runs on every image it sends; an image whose header that reader cannot size is fitted. Without a provider a deployment
+ * that parses only in VMs refuses the read (fail closed); local development sends the image as it is, as before.
  */
 import { lstat, open, rm } from "node:fs/promises";
 
 import { imageDownscaleProvider, type ImageDownscaleResult } from "../extractors/plugins.js";
+import { imageDimensions } from "../native-pdf/render.js";
 import { SandboxRunError } from "../sandbox/types.js";
 import type { UsageEvent } from "../models.js";
+import { recordRemoteUsage } from "../tools/runner.js";
 import { vmOnlyParsing } from "./vm-only-parsing.js";
 
-/** Uploads larger than this are fitted before a vision read; smaller ones are sent as uploaded. */
-export const DEFAULT_RASTER_FIT_MIN_BYTES = 4 * 1024 * 1024;
-/** The fitted JPEG's byte budget (the provider lowers quality, then the edge, to meet it). */
+/**
+ * Default byte budget for any image sent to a model (`DOCSLURP_VISION_IMAGE_MAX_BYTES`): under every hosted model's
+ * per-image limit (the tightest seen is about 3.75 MB), with room for base64 and request overhead.
+ */
+export const DEFAULT_VISION_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
+/** Smallest and largest byte budget an operator may set. */
+export const VISION_IMAGE_MIN_BYTES = 1024 * 1024;
+/** The largest byte budget a fitted JPEG may have (and the host's output check's ceiling). */
 export const RASTER_FIT_MAX_BYTES = 4 * 1024 * 1024;
 /**
  * Long edge for a fitted upload when the vision model's request profile sets none: enough for small print on a phone photo
@@ -58,9 +68,51 @@ function readIntEnv(env: NodeJS.ProcessEnv, name: string, fallback: number, min:
   return value;
 }
 
-/** Bytes above which an upload is fitted (`DOCSLURP_VISION_RASTER_FIT_MIN_BYTES`, 256 KiB to 64 MiB). */
-export function rasterFitMinBytes(env: NodeJS.ProcessEnv = process.env): number {
-  return readIntEnv(env, "DOCSLURP_VISION_RASTER_FIT_MIN_BYTES", DEFAULT_RASTER_FIT_MIN_BYTES, 256 * 1024, 64 * 1024 * 1024);
+/**
+ * The byte budget for an image sent to a model (`DOCSLURP_VISION_IMAGE_MAX_BYTES`, 1 to 4 MiB, default 3 MiB): an image above
+ * it is fitted, and a fitted JPEG comes in under it.
+ */
+export function visionImageMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return readIntEnv(env, "DOCSLURP_VISION_IMAGE_MAX_BYTES", DEFAULT_VISION_IMAGE_MAX_BYTES, VISION_IMAGE_MIN_BYTES, RASTER_FIT_MAX_BYTES);
+}
+
+/** Pixel size from an image's first 64 KiB (PNG IHDR, JPEG SOF); null sides when the header is anything else. */
+export async function readImageHeaderSize(imagePath: string): Promise<{ widthPx: number | null; heightPx: number | null } | null> {
+  const file = await open(imagePath, "r").catch(() => null);
+  if (!file) return null;
+  try {
+    const header = Buffer.alloc(65_536);
+    const { bytesRead } = await file.read(header, 0, header.length, 0);
+    return imageDimensions(header.subarray(0, bytesRead));
+  } finally {
+    await file.close().catch(() => undefined);
+  }
+}
+
+export type RasterFitReason = "bytes" | "edge" | "unknown-size";
+
+/**
+ * Why an image must be fitted before a model reads it, or null when it is within bounds: its bytes are over `maxBytes`, its
+ * header's long edge is over `maxLongEdgePx`, or its header cannot be sized (an unknown size is never assumed small).
+ */
+export function rasterFitReason(args: {
+  bytes: number;
+  size: { widthPx: number | null; heightPx: number | null } | null;
+  maxBytes: number;
+  maxLongEdgePx: number;
+}): RasterFitReason | null {
+  if (!(Number.isSafeInteger(args.bytes) && args.bytes > 0) || args.bytes > args.maxBytes) return "bytes";
+  const width = args.size?.widthPx, height = args.size?.heightPx;
+  if (!width || !height || width < 1 || height < 1) return "unknown-size";
+  return Math.max(width, height) > args.maxLongEdgePx ? "edge" : null;
+}
+
+/**
+ * A fit's VM spend when the caller has no ledger of its own: the enclosing stage's usage ledger (tools/runner.ts
+ * recordRemoteUsage), which logs and counts any event outside a stage context instead of dropping it silently.
+ */
+export function recordRasterFitUsage(documentId: string | undefined, event: UsageEvent): void {
+  recordRemoteUsage({ ...event, metadata: { ...event.metadata, ...(documentId ? { documentId } : {}), operation: "image-downscale" } });
 }
 
 /**
@@ -80,12 +132,12 @@ const intIn = (value: unknown, min: number, max: number): value is number =>
  * The provider's result is untrusted: a strict, bounded record whose edge is within the request and whose byte count is the
  * output file's own. Anything else refuses the image.
  */
-export function validateRasterFitResult(result: unknown, maxLongEdgePx: number, fileBytes: number): ImageDownscaleResult {
+export function validateRasterFitResult(result: unknown, maxLongEdgePx: number, fileBytes: number, maxBytes: number = RASTER_FIT_MAX_BYTES): ImageDownscaleResult {
   const record = result as Record<string, unknown> | null;
   const valid = !!record && typeof record === "object" && !Array.isArray(record) &&
     Object.keys(record).length === RESULT_KEYS.length && RESULT_KEYS.every((key) => Object.hasOwn(record, key)) &&
     record.mimeType === "image/jpeg" && intIn(record.width, 1, 4_000) && intIn(record.height, 1, 4_000) &&
-    intIn(record.sourceWidth, 1, 65_535) && intIn(record.sourceHeight, 1, 65_535) && intIn(record.bytes, 1, RASTER_FIT_MAX_BYTES + OUTPUT_SLACK_BYTES);
+    intIn(record.sourceWidth, 1, 65_535) && intIn(record.sourceHeight, 1, 65_535) && intIn(record.bytes, 1, Math.min(maxBytes, RASTER_FIT_MAX_BYTES) + OUTPUT_SLACK_BYTES);
   if (!valid) throw new RasterFitRefusedError("Image downscale provider returned an invalid result", "invalid-result");
   const value = record as unknown as ImageDownscaleResult;
   if (Math.max(value.width, value.height) > maxLongEdgePx) throw new RasterFitRefusedError("Image downscale output exceeds the requested edge", "invalid-result");
@@ -116,19 +168,24 @@ export interface RasterFit {
 }
 
 /**
- * Fit `input` (the stored upload) into `output` in the provider's VM. Returns null only in local development with no provider
- * (the caller sends the upload as it is). Throws RasterFitUnavailableError without a provider elsewhere, a RasterFitRefusedError
- * for a refused input or output, and anything else (VM capacity, a deadline) as infrastructure. Spend is recorded either way.
+ * Fit `input` (the stored upload, or a render) into `output` in the provider's VM, under `maxBytes` (default
+ * `visionImageMaxBytes()`). Returns null only in local development with no provider (the caller sends the image as it is).
+ * Throws RasterFitUnavailableError without a provider elsewhere, a RasterFitRefusedError for a refused input or output, and
+ * anything else (VM capacity, a deadline) as infrastructure. Spend is recorded either way: through `recordUsage`, else the
+ * enclosing stage's usage ledger (recordRasterFitUsage).
  */
 export async function fitRasterUpload(args: {
   input: string;
   output: string;
   sourceBytes: number;
   maxLongEdgePx: number;
-  recordUsage: (event: UsageEvent) => void;
+  maxBytes?: number;
+  recordUsage?: (event: UsageEvent) => void;
+  documentId?: string;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
 }): Promise<RasterFit | null> {
+  const recordUsage = args.recordUsage ?? ((event: UsageEvent) => recordRasterFitUsage(args.documentId, event));
   const provider = imageDownscaleProvider();
   if (!provider) {
     if (vmOnlyParsing(args.env ?? process.env)) {
@@ -141,23 +198,27 @@ export async function fitRasterUpload(args: {
   if (!(Number.isInteger(args.maxLongEdgePx) && args.maxLongEdgePx >= 256 && args.maxLongEdgePx <= 4_000)) {
     throw new Error("maxLongEdgePx must be an integer from 256 to 4000");
   }
+  const maxBytes = args.maxBytes ?? visionImageMaxBytes(args.env ?? process.env);
+  if (!(Number.isInteger(maxBytes) && maxBytes >= 64 * 1024 && maxBytes <= RASTER_FIT_MAX_BYTES)) {
+    throw new Error(`maxBytes must be an integer from 65536 to ${RASTER_FIT_MAX_BYTES}`);
+  }
   if (args.sourceBytes > provider.maxSourceBytes) {
     throw new RasterFitRefusedError(`Image upload of ${args.sourceBytes} bytes exceeds the downscale limit of ${provider.maxSourceBytes}`, "too-large");
   }
   const started = performance.now();
   let recorded = false;
   try {
-    const { result, usage } = await provider.downscale(args.input, args.output, { maxLongEdgePx: args.maxLongEdgePx, maxBytes: RASTER_FIT_MAX_BYTES }, args.signal);
+    const { result, usage } = await provider.downscale(args.input, args.output, { maxLongEdgePx: args.maxLongEdgePx, maxBytes }, args.signal);
     if (usage) {
       recorded = true;
-      args.recordUsage(usage);
+      recordUsage(usage);
     }
-    const fileBytes = await checkOutputFile(args.output, RASTER_FIT_MAX_BYTES);
-    return { result: validateRasterFitResult(result, args.maxLongEdgePx, fileBytes), elapsedMs: Math.round(performance.now() - started) };
+    const fileBytes = await checkOutputFile(args.output, maxBytes);
+    return { result: validateRasterFitResult(result, args.maxLongEdgePx, fileBytes, maxBytes), elapsedMs: Math.round(performance.now() - started) };
   } catch (error) {
     // A failed or refused VM run still spent compute: recorded once, from the error the provider threw.
     const usage = error instanceof SandboxRunError || isRasterFitRefusal(error) ? (error as { usage?: UsageEvent }).usage : undefined;
-    if (!recorded && usage && typeof usage.metric === "string") args.recordUsage(usage);
+    if (!recorded && usage && typeof usage.metric === "string") recordUsage(usage);
     await rm(args.output, { force: true });
     throw error;
   }
