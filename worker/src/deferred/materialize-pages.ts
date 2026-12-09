@@ -55,8 +55,7 @@ import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { readWithOcr } from "../ocr/engine.js";
 import { recordOcrReads } from "../ocr/ledger.js";
-import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
-import { visionPageRenderTarget } from "../lib/raster-fit.js";
+import { executeVisionRuntime, isVisionModelRefusal, modelPageRenderArgs, type VisionPrimaryFailure } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
@@ -167,12 +166,11 @@ function defaultOps(deps: PageMaterializerDeps): PageMaterializerOps {
     async ocrPage(document, page, ctx) {
       // Fail closed: Fastest (and Read scans off) never sends a page to a vision model.
       if (!qualityAllowsPageReading(ctx.pipeline.quality) || ladderForbidsVision(ctx.pipeline)) throw new Error(`quality fastest does not read page ${page} with a vision model`);
-      // PDF pages render in the VM straight at the model's read size and format (an image upload ignores it).
-      const pageTarget = visionPageRenderTarget(visionRenderLongEdge(ctx.pipeline.vision));
+      // PDF pages render in the VM straight at the model's read size and format, within the model byte budget, under the
+      // vision page read's key (modelPageRenderArgs; an image upload ignores the target).
       const [artifact] = await raster().renderSelectedPages({
         document, runId: ctx.runId, pageNumbers: [page], dpi: OCR_DPI,
-        ...(visionRenderLongEdge(ctx.pipeline.vision) !== undefined ? { maxLongEdgePx: visionRenderLongEdge(ctx.pipeline.vision)! } : {}),
-        ...(pageTarget ? { target: pageTarget } : {}),
+        ...modelPageRenderArgs(ctx.pipeline.vision),
         signal: ctx.signal,
       });
       if (!artifact) throw new Error(`could not render page ${page}`);

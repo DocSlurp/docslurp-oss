@@ -121,6 +121,8 @@ export interface CommandPlan {
   readOnlyInputs?: boolean;
   /** The most output bytes the command may hand back, per file and in total (SandboxLimits.maxOutputBytes). */
   maxOutputBytes?: number;
+  /** Fields added to the metadata of the remote usage events this command records (a smaller page re-render's attempt). */
+  usageMetadata?: Record<string, string | number | boolean>;
 }
 
 /**
@@ -2183,13 +2185,13 @@ export class CommandRunner {
     try {
       result = await launched.remote;
     } catch (error) {
-      if (error instanceof SandboxRunError && error.usage) recordRemoteUsage(error.usage);
+      if (error instanceof SandboxRunError && error.usage) recordRemoteUsage(withPlanUsageMetadata(plan, error.usage));
       noteSandboxInfrastructureError(error);
       throw error;
     } finally {
       clearInterval(progress);
     }
-    if (result.usage) recordRemoteUsage(result.usage);
+    if (result.usage) recordRemoteUsage(withPlanUsageMetadata(plan, result.usage));
     noteWorkProgress(`command-exit:${path.basename(plan.binary)}`);
     const context = currentPerfContext();
     if (context) {
@@ -3032,6 +3034,10 @@ export function buildSandboxCommand(args: {
  * there is no ledger to hold it: the cost would vanish from `usage_events`, so it is logged loudly and counted
  * (`docslurp.usage.unrecorded`) for the provider-cost loss alert.
  */
+function withPlanUsageMetadata(plan: CommandPlan, usage: UsageEvent): UsageEvent {
+  return plan.usageMetadata ? { ...usage, metadata: { ...usage.metadata, ...plan.usageMetadata } } : usage;
+}
+
 export function recordRemoteUsage(usage: UsageEvent): void {
   const context = currentPerfContext();
   // A context without a usage ledger (an isolation-only context of a deferred activity) is as unrecorded as none.

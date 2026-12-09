@@ -48,7 +48,7 @@ import {
   type VisionRouteBilling,
   type VisionServedRoute,
 } from "../lib/vision-pricing.js";
-import { modelImageTarget, readImageHeaderSize } from "../lib/raster-fit.js";
+import { modelImageTarget, readImageHeaderSize, visionPageRenderTarget, type PageRenderTarget } from "../lib/raster-fit.js";
 import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits } from "../lib/vision-image-guard.js";
 
 /** Image plus transcription tokens for a typical page (observed ~1,850 in / ~510 out on Gemini Flash Lite). */
@@ -141,6 +141,31 @@ export function visionRenderLongEdge(vision: VisionConfig): number | undefined {
     return undefined; // an unresolvable route fails later, at the request, with its own error
   }
   return route.runtime === "local-cli" ? undefined : visionRequestProfileForRoute(route)?.maxLongEdgePx;
+}
+
+/**
+ * The renderSelectedPages arguments for a whole PDF page a hosted vision model reads (the page read, document map, deferred
+ * page reads, the decision verifier and self-critique), so they share one render per page: the profile's edge, the page
+ * render target (visionPageRenderTarget) and the model byte budget (modelImageTarget), so a dense page is rendered again
+ * smaller in the VM. `format` overrides the target's encoding (an ink-checked page renders as PNG). With
+ * DOCSLURP_VISION_PAGE_RENDER=legacy only the profile's edge is set: the 150 dpi PNG, under its old key. Throws on an invalid
+ * setting.
+ */
+export function modelPageRenderArgs(vision: VisionConfig, options: { format?: PageRenderTarget["format"] } = {}, env: NodeJS.ProcessEnv = process.env): {
+  maxLongEdgePx?: number;
+  target?: PageRenderTarget;
+  byteBudget?: { maxBytes: number; minLongEdgePx: number };
+} {
+  const maxLongEdgePx = visionRenderLongEdge(vision);
+  const edge = maxLongEdgePx !== undefined ? { maxLongEdgePx } : {};
+  const target = visionPageRenderTarget(maxLongEdgePx, env);
+  if (!target) return edge;
+  const bounds = modelImageTarget(maxLongEdgePx, env);
+  return {
+    ...edge,
+    target: options.format ? { ...target, format: options.format } : target,
+    byteBudget: { maxBytes: bounds.maxBytes, minLongEdgePx: Math.min(bounds.minLongEdgePx, target.longEdgePx) },
+  };
 }
 
 import { readFile } from "node:fs/promises";

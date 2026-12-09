@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { assertParseSourceDecided } from "../lib/parse-source.js";
-import { constants, createReadStream } from "node:fs";
-import { lstat, mkdtemp, open, readFile, readdir, rm, stat } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { lstat, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -34,6 +34,7 @@ import {
   modelImageTarget,
   RasterFitUnavailableError,
   readImageHeaderSize,
+  strictImageHeaderSize,
   type RasterFitReason,
   type PageRenderTarget,
 } from "../lib/raster-fit.js";
@@ -777,10 +778,11 @@ export class PdfRasterCache {
     const outputMimeType = isPdf ? (webpEffort ? "image/webp" : jpegRender ? "image/jpeg" : "image/png") : fit ? "image/jpeg" : args.document.mimeType;
     const extension = extensionForImageMimeType(outputMimeType);
 
-    // Engines get separate key spaces so an A/B run never mixes their pixels.
-    const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
     // A target render is keyed by its edge and encoding; the dpi it replaces is not part of it.
     const budget = isPdf && !webpEffort ? args.byteBudget : undefined;
+    // Engines get separate key spaces so an A/B run never mixes their pixels. A model target or a byte budget always renders
+    // with pdftoppm in the VM: the in-process engine (development only) has no JPEG quality or smaller-render retry.
+    const resolved = isPdf && !webpEffort && !renderTarget && !budget ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
     const budgetSuffix = budget ? `-max${budget.maxBytes}-min${budget.minLongEdgePx}` : "";
     const renderDir = (renderTarget ? `v3-target${renderTarget.longEdgePx}-${renderTarget.format === "jpeg" ? `jpeg${renderTarget.jpegQuality}` : "png"}${edgeSuffix}` : `v2-${dpi}dpi${edgeSuffix}`) + budgetSuffix;
     const dpiDir = resolved.name === "native-pdf" ? `${renderDir}-native-pdf` : renderDir;
@@ -827,11 +829,9 @@ export class PdfRasterCache {
         if (isPdf && resolved.engine) {
           let rendered: Awaited<ReturnType<typeof renderPagesNative>> | null = null;
           try {
-            const nativeEdge = renderTarget ? Math.min(renderTarget.longEdgePx, maxLongEdgePx ?? 4_000) : maxLongEdgePx;
             rendered = await renderPagesNative(resolved.engine, source.path, missing, {
-              dpi: renderTarget ? 300 : dpi,
-              ...(nativeEdge !== undefined ? { maxLongEdgePx: nativeEdge } : {}),
-              ...(jpegRender ? { format: "jpeg" as const } : {}),
+              dpi,
+              ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
               concurrency: this.options.concurrency,
               signal: args.signal,
             });
@@ -888,7 +888,9 @@ export class PdfRasterCache {
             const renderDpi = renderTarget
               ? longEdgeCappedDpi(size.widthPt, size.heightPt, targetEdgeDpi(size.widthPt, size.heightPt, renderTarget.longEdgePx), maxLongEdgePx)
               : longEdgeCappedDpi(size.widthPt, size.heightPt, dpi, maxLongEdgePx);
-            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, maxLongEdgePx);
+            // A target render never comes out past its target edge (the DPI's rounding up could add a pixel).
+            const edgeCap = renderTarget ? Math.min(renderTarget.longEdgePx, maxLongEdgePx ?? renderTarget.longEdgePx) : maxLongEdgePx;
+            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, edgeCap);
             const previous = batches.at(-1);
             // At most two ordinary pages per command. Keep large renders single, with the existing edge and slot limits.
             if (batchAdjacent && previous && previous.first === previous.last && previous.last + 1 === pageNumber &&
@@ -947,15 +949,8 @@ export class PdfRasterCache {
               }, rasterSignal);
             });
 
-            const files = new Map<number, string>();
-            for (const filename of await readdir(laneDir)) {
-              if (!filename.startsWith(`${stem}-`)) continue;
-              const suffix = filename.slice(stem.length + 1).match(jpegRender ? /^(\d+)\.jpg$/ : /^(\d+)\.png$/);
-              if (!suffix) continue;
-              const pageNumber = Number(suffix[1]);
-              if (files.has(pageNumber)) throw new Error(`pdftoppm produced duplicate output for page ${pageNumber}`);
-              files.set(pageNumber, filename);
-            }
+            const ext = jpegRender ? "jpg" : "png";
+            const files = await renderedPageFiles(laneDir, stem, ext);
             if (paired && files.size !== 2) throw new Error("pdftoppm did not produce exactly two pages");
             let pairBytes = 0;
             for (let pageNumber = batch.first; pageNumber <= batch.last; pageNumber += 1) {
@@ -966,53 +961,77 @@ export class PdfRasterCache {
               const file = path.join(laneDir, filename);
               const info = await lstat(file);
               if (!info.isFile()) throw new Error("Invalid raster output file");
-              // Sizes from the file system only: the PNG the VM wrote is never read here (its header could claim anything).
+              // Sizes from the file system only: the image the VM wrote is not read until each page is checked below.
               pairBytes += info.size;
               if (pairBytes > pairOutputLimit) throw new Error(`Invalid raster output for page ${pageNumber}`);
             }
             for (let pageNumber = batch.first; pageNumber <= batch.last; pageNumber += 1) {
-              let bytes = await readRasterOutput(path.join(laneDir, files.get(pageNumber)!));
+              const firstFile = path.join(laneDir, files.get(pageNumber)!);
               let edge = batch.edge;
-              // The PNG signature or the JPEG SOI marker, a fixed comparison (no header is parsed): anything else fails the render
-              // instead of being stored and cached under the planned type.
-              const magic = jpegRender ? JPEG_SOI : PNG_SIGNATURE;
-              if (bytes.length < magic.length || !bytes.subarray(0, magic.length).equals(magic)) {
-                throw new Error(`Invalid raster output for page ${pageNumber}: not a ${jpegRender ? "JPEG" : "PNG"}`);
-              }
+              // A complete image of the planned format and size (readRenderedImage: magic, end marker, header size), read with a
+              // byte bound; anything else fails the render instead of being stored and cached under the planned type.
+              let image = await readRenderedImage(firstFile, ext, edge, pageNumber);
+              await rm(firstFile, { force: true });
               signal.throwIfAborted();
               // Over a model's byte budget: rendered again in the VM at a smaller edge in the same format (a PNG-only reader keeps
-              // its PNG), at most three times and never below the floor. Only the file size is compared; nothing is decoded.
-              for (let attempt = 0; budget && bytes.byteLength > budget.maxBytes && attempt < 3; attempt += 1) {
-                const smaller = budgetedLongEdge(edge, bytes.byteLength, budget.maxBytes, budget.minLongEdgePx);
-                if (smaller === null) break;
+              // its PNG), at most three times, never below the floor, and within one deadline for all of them. Only the file
+              // size is compared; nothing is decoded.
+              let attempts = 0;
+              if (budget && image.bytes.byteLength > budget.maxBytes) {
+                const deadline = performance.now() + PAGE_RENDER_RETRY_BUDGET_MS;
                 const size = sizes.get(pageNumber)!;
-                const smallerDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, batch.dpi, smaller);
-                const smallerEdge = longEdgeCappedEdge(size.widthPt, size.heightPt, smallerDpi, smaller);
-                const retryDir = await mkdtemp(path.join(scratch, "docslurp-page-budget-"));
-                const retryStem = path.join(retryDir, `page-${pageNumber}-${pageNumber}`);
-                const plan = await this.runner.renderPdfPageRange(source.path, retryStem, pageNumber, pageNumber, smallerDpi, smallerEdge,
-                  ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []));
-                if (!plan.available) break;
-                await this.rasterSlots.run(signal, () => this.runner.run({ ...plan, readOnlyInputs: true }, signal));
-                const retried = await readRasterOutput(`${retryStem}-${pageNumber}.${jpegRender ? "jpg" : "png"}`);
-                if (retried.length < magic.length || !retried.subarray(0, magic.length).equals(magic)) {
-                  throw new Error(`Invalid raster output for page ${pageNumber}: not a ${jpegRender ? "JPEG" : "PNG"}`);
+                while (attempts < PAGE_RENDER_RETRY_ATTEMPTS && image.bytes.byteLength > budget.maxBytes) {
+                  const smaller = budgetedLongEdge(edge, image.bytes.byteLength, budget.maxBytes, budget.minLongEdgePx);
+                  if (smaller === null) break;
+                  const remainingMs = Math.floor(deadline - performance.now());
+                  if (remainingMs < 1) break;
+                  const smallerDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, batch.dpi, smaller);
+                  const smallerEdge = longEdgeCappedEdge(size.widthPt, size.heightPt, smallerDpi, smaller);
+                  const retryDir = await mkdtemp(path.join(scratch, "docslurp-page-budget-"));
+                  try {
+                    const retryStem = `page-${pageNumber}-${pageNumber}`;
+                    const plan = await this.runner.renderPdfPageRange(source.path, path.join(retryDir, retryStem), pageNumber, pageNumber, smallerDpi, smallerEdge,
+                      ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []));
+                    if (!plan.available) break;
+                    attempts += 1;
+                    const retrySignal = AbortSignal.any([signal, AbortSignal.timeout(remainingMs)]);
+                    try {
+                      await this.rasterSlots.run(retrySignal, () => this.runner.run({
+                        ...plan, readOnlyInputs: true, timeoutMs: remainingMs, maxOutputBytes: PAGE_RENDER_OUTPUT_MAX_BYTES,
+                        usageMetadata: { renderRetry: attempts, renderEdge: smallerEdge },
+                      }, retrySignal));
+                    } catch (error) {
+                      // Out of retry time: the page keeps its last render (the reader's byte check refuses it). A caller's abort or
+                      // any other failure still fails the render.
+                      if (signal.aborted || !retrySignal.aborted) throw error;
+                      console.warn(`[raster] document=${args.document.id} page=${pageNumber} render retry ${attempts} stopped at the ` +
+                        `${PAGE_RENDER_RETRY_BUDGET_MS} ms retry deadline`);
+                      break;
+                    }
+                    // Poppler zero-pads the page number to the document's page count: found the way the first render is.
+                    const retryFile = (await renderedPageFiles(retryDir, retryStem, ext)).get(pageNumber);
+                    if (!retryFile) throw new Error(`pdftoppm did not produce page ${pageNumber}`);
+                    const retried = await readRenderedImage(path.join(retryDir, retryFile), ext, smallerEdge, pageNumber);
+                    console.log(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${image.bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
+                      `at edge=${edge}: rendered again at edge=${smallerEdge} bytes=${retried.bytes.byteLength} attempt=${attempts}`);
+                    image = retried;
+                    edge = smallerEdge;
+                  } finally {
+                    await rm(retryDir, { recursive: true, force: true });
+                  }
+                  signal.throwIfAborted();
                 }
-                console.log(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
-                  `at edge=${edge}: rendered again at edge=${smallerEdge} bytes=${retried.byteLength}`);
-                bytes = retried;
-                edge = smallerEdge;
               }
-              if (budget && bytes.byteLength > budget.maxBytes) {
-                console.warn(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
-                  `at the ${budget.minLongEdgePx} px floor: stored as rendered; the model reader refuses it`);
+              if (budget && image.bytes.byteLength > budget.maxBytes) {
+                console.warn(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${image.bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
+                  `at edge=${edge} after ${attempts} smaller render(s) (floor ${budget.minLongEdgePx} px): stored as rendered; the model reader refuses it`);
               }
               signal.throwIfAborted();
-              // Dimensions from the render plan (pdfinfo's size and rotation, the edge chosen here), never from the PNG's header:
-              // accurate to one pixel (plannedPdftoppmDimensions), metadata only.
+              // Dimensions from the render plan (pdfinfo's size and rotation, the edge chosen here), accurate to one pixel
+              // (plannedPdftoppmDimensions); the header's, already bounded to the edge, only when no plan size exists.
               const planned = plannedPdftoppmDimensions(sizes.get(pageNumber)!, edge);
-              await this.storage.putBytes(keys.get(pageNumber)!, bytes, jpegRender ? "image/jpeg" : "image/png");
-              generated.set(pageNumber, { sizeBytes: bytes.byteLength, widthPx: planned?.widthPx ?? null, heightPx: planned?.heightPx ?? null });
+              await this.storage.putBytes(keys.get(pageNumber)!, image.bytes, jpegRender ? "image/jpeg" : "image/png");
+              generated.set(pageNumber, { sizeBytes: image.bytes.byteLength, widthPx: planned?.widthPx ?? image.widthPx, heightPx: planned?.heightPx ?? image.heightPx });
             }
           });
           const unrendered = pdftoppmPages.filter((pageNumber) => !generated.has(pageNumber));
@@ -1149,15 +1168,48 @@ async function readLosslessWebpPage(file: string, maxEdge: number): Promise<{ by
   return { bytes, widthPx, heightPx };
 }
 
-/** A raster the VM wrote, read only when it is a regular file reached without following a link (local sandbox job dirs). */
-async function readRasterOutput(file: string): Promise<Buffer> {
-  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    if (!(await handle.stat()).isFile()) throw new Error("Invalid raster output file");
-    return await handle.readFile();
-  } finally {
-    await handle.close();
+/** The most bytes one page render the VM wrote may hold; a larger file is refused before it is read. */
+const PAGE_RENDER_OUTPUT_MAX_BYTES = 64 * 1024 * 1024;
+/** Smaller re-renders of a page over a model's byte budget: at most this many, all within one deadline. */
+const PAGE_RENDER_RETRY_ATTEMPTS = 3;
+const PAGE_RENDER_RETRY_BUDGET_MS = 120_000;
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const PNG_IEND = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+
+/**
+ * The pdftoppm outputs `<stem>-<page>.<ext>` in `dir`, by page number. Poppler zero-pads the page number to the width of the
+ * document's page count (page 5 of a 12-page PDF is `-05`), so the suffix is parsed, never synthesized.
+ */
+async function renderedPageFiles(dir: string, stem: string, ext: "jpg" | "png"): Promise<Map<number, string>> {
+  const files = new Map<number, string>();
+  const pattern = ext === "jpg" ? /^(\d+)\.jpg$/ : /^(\d+)\.png$/;
+  for (const filename of await readdir(dir)) {
+    if (!filename.startsWith(`${stem}-`)) continue;
+    const suffix = filename.slice(stem.length + 1).match(pattern);
+    if (!suffix) continue;
+    const pageNumber = Number(suffix[1]);
+    if (files.has(pageNumber)) throw new Error(`pdftoppm produced duplicate output for page ${pageNumber}`);
+    files.set(pageNumber, filename);
   }
+  return files;
+}
+
+/**
+ * A page render the VM wrote, read with a byte bound from a regular file reached without following a link, and accepted only
+ * as a complete image of the planned format within the planned edge: the PNG signature with IEND last or the JPEG SOI with EOI
+ * last, and a header (PNG IHDR, JPEG frame) whose sides are at most `maxEdge + 1` (Poppler can ceil one side a pixel over).
+ * Only fixed markers and the header are compared; no pixel data is decoded on the host.
+ */
+export async function readRenderedImage(file: string, ext: "jpg" | "png", maxEdge: number, pageNumber: number): Promise<{ bytes: Buffer; widthPx: number; heightPx: number }> {
+  const kind = ext === "jpg" ? "JPEG" : "PNG";
+  const invalid = (reason: string) => new Error(`Invalid raster output for page ${pageNumber}: ${reason}`);
+  const bytes = await readGuestResultFile(file, PAGE_RENDER_OUTPUT_MAX_BYTES, invalid);
+  const [magic, end] = ext === "jpg" ? [JPEG_SOI, JPEG_EOI] : [PNG_SIGNATURE, PNG_IEND];
+  if (bytes.length < magic.length + end.length || !bytes.subarray(0, magic.length).equals(magic)) throw invalid(`not a ${kind}`);
+  if (!bytes.subarray(bytes.length - end.length).equals(end)) throw invalid(`incomplete ${kind}`);
+  const { widthPx, heightPx } = strictImageHeaderSize(bytes.subarray(0, 65_536));
+  if (!widthPx || !heightPx || Math.max(widthPx, heightPx) > maxEdge + 1) throw invalid(`${kind} size out of range`);
+  return { bytes, widthPx, heightPx };
 }
 
 export function parsePdfPageSizes(stdout: string, first: number, last: number): Map<number, PdfPageSize> {

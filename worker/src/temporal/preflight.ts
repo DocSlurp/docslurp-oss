@@ -20,6 +20,7 @@ import { configureWorkerExtractorIdAliases } from "../extractors/registry.js";
 import { assertNativePdfEngineAtStartup } from "../native-pdf/loader.js";
 import { ocrLanguageSettingFromEnv } from "../ocr/languages.js";
 import { assertOcrConfiguration } from "../ocr/mode.js";
+import { rasterUploadLongEdge, visionImageMaxBytes, visionPageRenderTarget } from "../lib/raster-fit.js";
 import { pinnedOcrModels } from "../ocr/models.js";
 import { initializeParserSandbox } from "../sandbox/startup.js";
 import { assertServiceProfileRuntime, vmOnlyParsing } from "../lib/vm-only-parsing.js";
@@ -107,6 +108,15 @@ export async function runWorkerPreflight(env: NodeJS.ProcessEnv = process.env, d
   await step("ocr configuration", () => {
     mode = d.assertOcrConfiguration(env);
     return `mode=${mode} language=${ocrLanguageSettingFromEnv(env)}`;
+  });
+  // The model image bounds and the PDF page render target every vision stage reads per document: a typo fails here, not
+  // inside each document's stage.
+  await step("vision page render", () => {
+    const maxBytes = visionImageMaxBytes(env);
+    const hardEdge = rasterUploadLongEdge(undefined, env);
+    const target = visionPageRenderTarget(undefined, env);
+    const render = target ? `target edge=${target.longEdgePx} format=${target.format}${target.format === "jpeg" ? ` quality=${target.jpegQuality}` : ""}` : "legacy";
+    return `${render} maxBytes=${maxBytes} maxEdge=${hardEdge}`;
   });
   if (mode === "vm" || mode === "local") {
     await step("ocr model pins", () => {

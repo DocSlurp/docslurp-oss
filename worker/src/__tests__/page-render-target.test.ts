@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,13 +11,24 @@ import { budgetedLongEdge, modelImageTarget, visionPageRenderTarget, type PageRe
 import { pageReaderImageBounds } from "../ocr/page-reader.js";
 import { targetEdgeDpi } from "../lib/raster-bounds.js";
 import { CommandRunner } from "../tools/runner.js";
+import { modelPageRenderArgs } from "../tools/vision-runtime.js";
 
 /**
  * A model's page read renders each PDF page in the VM straight at the target long edge and format: Poppler writes the JPEG (or
  * PNG) the model reads, the host checks only its magic bytes, and an in-bounds render costs no image downscale job.
  */
-const jpeg = (bytes = 4096) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(bytes - 4, 7)]);
-const pngBytes = (bytes = 4096) => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(bytes - 8, 7)]);
+/** A complete JPEG of `bytes` bytes whose frame header says `width` x `height`: SOI, SOF0, filler, EOI. */
+const jpeg = (bytes = 4096, width = 1583, height = 2048) => {
+  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), sof, Buffer.alloc(Math.max(0, bytes - sof.length - 4), 7), Buffer.from([0xff, 0xd9])]);
+};
+/** A complete PNG of `bytes` bytes whose IHDR says `width` x `height`: signature, IHDR, filler, IEND. */
+const pngBytes = (bytes = 4096, width = 1583, height = 2048) => {
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0); ihdr.write("IHDR", 4, "latin1"); ihdr.writeUInt32BE(width, 8); ihdr.writeUInt32BE(height, 12);
+  const iend = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ihdr, Buffer.alloc(Math.max(0, bytes - 45), 7), iend]);
+};
 
 const roots: string[] = [];
 const artifacts = new Map<string, { bytes: Uint8Array; mimeType: string }>();
@@ -36,34 +47,77 @@ const storage = {
   async putBytes(key: string, bytes: Uint8Array, mimeType: string) { artifacts.set(key, { bytes, mimeType }); },
   uri(key: string) { return `s3://test/${key}`; },
 };
-const pdf = (): Document => ({
+const pdf = (pageCount = 1): Document => ({
   parseSourceDecision: "unscanned-allowed", id: "pdf-1", userId: "user-1", runId: "run-1", filename: "a.pdf", mimeType: "application/pdf",
-  sourceKey: "sources/a.pdf", status: "processing", extractionMode: "auto", pageCount: 1, createdAt: new Date(), updatedAt: new Date(),
+  sourceKey: "sources/a.pdf", status: "processing", extractionMode: "auto", pageCount, createdAt: new Date(), updatedAt: new Date(),
 } as Document);
 
-function pdfRunner(output: { ext: "jpg" | "png"; bytes: Buffer | ((edge: number) => Buffer) }) {
+interface RunnerOutput {
+  ext: "jpg" | "png";
+  /** File size of page `page` rendered at long edge `edge`. */
+  bytes: number | ((edge: number, page: number) => number);
+  /** Replaces the image the fake VM writes (a malformed output). */
+  raw?: (edge: number, page: number, retry: boolean) => Buffer | undefined;
+  pageCount?: number;
+  /** Page box in points (default Letter). */
+  box?: [number, number];
+  /** Called before a smaller re-render runs. */
+  onRetry?: (plan: { args: string[]; usageMetadata?: Record<string, unknown> }, signal?: AbortSignal) => Promise<void> | void;
+}
+
+/**
+ * A fake VM that writes Poppler's file names: `<prefix>-<page>.<ext>`, the page number zero-padded to the width of the
+ * document's page count (page 7 of 12 is `-07`), and a complete image whose header is the planned size.
+ */
+function pdfRunner(output: RunnerOutput) {
   const renders: unknown[][] = [];
+  const pageCount = output.pageCount ?? 1;
+  const [widthPt, heightPt] = output.box ?? [612, 792];
+  const written: string[] = [];
   return {
     renders,
+    written,
     async pdfPageSizes(_source: string, first: number, last: number) { return { binary: "pdfinfo", args: [String(first), String(last)], available: true }; },
     async renderPdfPageRange(...args: unknown[]) {
       renders.push(args);
-      return { binary: "pdftoppm", args: [args[1] as string, String(args[5])], available: true };
+      return { binary: "pdftoppm", args: [args[1] as string, String(args[5]), String(args[2]), String(args[3])], available: true };
     },
-    async run(plan: { binary?: string; args: string[] }) {
-      if (plan.binary === "pdfinfo") return { stdout: "Pages:           1\nPage    1 size: 612 x 792 pts (letter)\nPage    1 rot:  0\n", stderr: "" };
-      await writeFile(`${plan.args[0]}-1.${output.ext}`, typeof output.bytes === "function" ? output.bytes(Number(plan.args[1])) : output.bytes);
+    async run(plan: { binary?: string; args: string[]; usageMetadata?: Record<string, unknown> }, signal?: AbortSignal) {
+      if (plan.binary === "pdfinfo") {
+        const [first, last] = plan.args.map(Number) as [number, number];
+        const lines = Array.from({ length: last - first + 1 }, (_, i) => `Page ${String(first + i).padStart(4)} size: ${widthPt} x ${heightPt} pts\nPage ${String(first + i).padStart(4)} rot:  0`);
+        return { stdout: `Pages:           ${pageCount}\n${lines.join("\n")}\n`, stderr: "" };
+      }
+      const [prefix, edgeArg, firstArg, lastArg] = plan.args as [string, string, string, string];
+      const edge = Number(edgeArg);
+      const retry = plan.usageMetadata?.renderRetry !== undefined;
+      if (retry) await output.onRetry?.(plan, signal);
+      signal?.throwIfAborted();
+      const long = Math.max(widthPt, heightPt);
+      const width = widthPt >= heightPt ? edge : Math.ceil(widthPt * edge / long);
+      const height = heightPt > widthPt ? edge : Math.ceil(heightPt * edge / long);
+      for (let page = Number(firstArg); page <= Number(lastArg); page += 1) {
+        const size = typeof output.bytes === "function" ? output.bytes(edge, page) : output.bytes;
+        const image = output.raw?.(edge, page, retry) ?? (output.ext === "jpg" ? jpeg(size, width, height) : pngBytes(size, width, height));
+        const file = `${prefix}-${String(page).padStart(String(pageCount).length, "0")}.${output.ext}`;
+        written.push(file);
+        await writeFile(file, image);
+      }
       return { stdout: "", stderr: "" };
     },
   };
 }
 
-async function renderPdf(runner: ReturnType<typeof pdfRunner>, args: { target?: PageRenderTarget; maxLongEdgePx?: number; dpi?: number; byteBudget?: { maxBytes: number; minLongEdgePx: number } } = {}) {
+async function renderPdf(runner: ReturnType<typeof pdfRunner>, args: {
+  target?: PageRenderTarget; maxLongEdgePx?: number; dpi?: number; byteBudget?: { maxBytes: number; minLongEdgePx: number };
+  pageNumbers?: number[]; pageCount?: number; signal?: AbortSignal;
+} = {}) {
   const sourceCache = new PdfSourceCache(sourceStorage as never);
   const cache = new PdfRasterCache(runner as never, storage as never, sourceCache);
+  const { pageNumbers = [1], pageCount = 1, ...rest } = args;
   try {
     return await runWithPerfContext({ runId: "run-1", scope: "document", stageName: "vision-extract", pushPerformance: () => {}, pushUsage: () => {} },
-      () => cache.renderSelectedPages({ document: pdf(), runId: "run-1", pageNumbers: [1], ...args }));
+      () => cache.renderSelectedPages({ document: pdf(pageCount), runId: "run-1", pageNumbers, ...rest }));
   } finally {
     await sourceCache.clear();
   }
@@ -134,7 +188,7 @@ describe("PDF page renders at a model target", () => {
   const target: PageRenderTarget = { longEdgePx: 2048, format: "jpeg", jpegQuality: 85 };
 
   it("renders the JPEG at the target edge and DPI from the page size, stored with no VM fit job", async () => {
-    const runner = pdfRunner({ ext: "jpg", bytes: jpeg(600_000) });
+    const runner = pdfRunner({ ext: "jpg", bytes: 600_000 });
     const [page] = await renderPdf(runner, { target });
     expect(runner.renders).toHaveLength(1);
     const [, , first, last, dpi, edge, encoding] = runner.renders[0]!;
@@ -152,7 +206,7 @@ describe("PDF page renders at a model target", () => {
   });
 
   it("never renders above the model profile's edge", async () => {
-    const runner = pdfRunner({ ext: "jpg", bytes: jpeg() });
+    const runner = pdfRunner({ ext: "jpg", bytes: 4096 });
     await renderPdf(runner, { target, maxLongEdgePx: 1540 });
     const [, , , , dpi, edge] = runner.renders[0]!;
     expect(edge).toBe(1540);
@@ -160,19 +214,19 @@ describe("PDF page renders at a model target", () => {
   });
 
   it("refuses VM output that is not the planned JPEG", async () => {
-    const runner = pdfRunner({ ext: "jpg", bytes: pngBytes() });
+    const runner = pdfRunner({ ext: "jpg", bytes: 4096, raw: () => pngBytes() });
     await expect(renderPdf(runner, { target })).rejects.toThrow(/not a JPEG/);
     expect(artifacts.size).toBe(0);
   });
 
   it("keeps a PNG target, and the legacy render, under their own keys", async () => {
-    const png = pdfRunner({ ext: "png", bytes: pngBytes() });
+    const png = pdfRunner({ ext: "png", bytes: 4096 });
     const [pngPage] = await renderPdf(png, { target: { ...target, format: "png" } });
     expect(png.renders[0]![6]).toBeUndefined();
     expect(pngPage).toMatchObject({ mimeType: "image/png" });
     expect(pngPage!.artifactKey).toMatch(/\/v3-target2048-png\/page-1\.png$/);
 
-    const legacy = pdfRunner({ ext: "png", bytes: pngBytes() });
+    const legacy = pdfRunner({ ext: "png", bytes: 4096 });
     const [legacyPage] = await renderPdf(legacy);
     expect(legacy.renders[0]![4]).toBe(150);
     expect(legacyPage).toMatchObject({ mimeType: "image/png", dpi: 150 });
@@ -180,7 +234,7 @@ describe("PDF page renders at a model target", () => {
   });
 
   it("never refits a render here: one over the byte budget is stored as rendered for the vision guard to bound", async () => {
-    const runner = pdfRunner({ ext: "jpg", bytes: jpeg(5 * 1024 * 1024) });
+    const runner = pdfRunner({ ext: "jpg", bytes: 5 * 1024 * 1024 });
     const [page] = await renderPdf(runner, { target });
     expect(downscale).not.toHaveBeenCalled();
     expect(page!.artifactKey).toMatch(/\/v3-target2048-jpeg85\/page-1\.jpg$/);
@@ -191,7 +245,7 @@ describe("PDF page renders at a model target", () => {
 describe("model-bound renders over the byte budget", () => {
   const MiB = 1024 * 1024;
   // A dense scan: PNG bytes grow with the pixel area, 5 MiB at 3072 px on the long edge.
-  const denseScan = (edge: number) => pngBytes(Math.round(5 * MiB * (edge / 3072) ** 2));
+  const denseScan = (edge: number) => Math.round(5 * MiB * (edge / 3072) ** 2);
   const budget = { maxBytes: 3 * MiB, minLongEdgePx: 1024 };
   // A scan whose page box renders past 3072 px (Letter at 300 dpi), capped at the reader's 3072.
   const scan = { maxLongEdgePx: 3072, dpi: 300, byteBudget: budget };
@@ -222,15 +276,119 @@ describe("model-bound renders over the byte budget", () => {
 
   it("stores a page that cannot fit even at the minimum edge over the budget, for the reader to refuse", async () => {
     // 40 MiB at 3072 px is still 4.4 MiB at the 1024 px floor.
-    const runner = pdfRunner({ ext: "png", bytes: (edge) => pngBytes(Math.round(40 * MiB * (edge / 3072) ** 2)) });
+    const runner = pdfRunner({ ext: "png", bytes: (edge) => Math.round(40 * MiB * (edge / 3072) ** 2) });
     const [page] = await renderPdf(runner, scan);
     expect(runner.renders.map((r) => r[5])).toEqual([3072, 1024]);
     expect(page!.sizeBytes).toBeGreaterThan(3 * MiB);
   });
 
   it("starts no second render for a page within the budget", async () => {
-    const runner = pdfRunner({ ext: "png", bytes: pngBytes(900_000) });
+    const runner = pdfRunner({ ext: "png", bytes: 900_000 });
     await renderPdf(runner, scan);
     expect(runner.renders).toHaveLength(1);
+  });
+});
+
+describe("smaller re-renders across documents, batches and failures", () => {
+  const MiB = 1024 * 1024;
+  const budget = { maxBytes: 3 * MiB, minLongEdgePx: 1024 };
+  const target: PageRenderTarget = { longEdgePx: 2048, format: "jpeg", jpegQuality: 85 };
+  // Page 7 is dense (8 MiB at 2048 px, by pixel area); every other page is small.
+  const denseSeven = (edge: number, page: number) => page === 7 ? Math.round(8 * MiB * (edge / 2048) ** 2) : 200_000;
+
+  it("finds the retry's zero-padded output in a 12-page document and stores every page", async () => {
+    const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12 });
+    const pages = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [6, 7, 8], pageCount: 12 });
+    expect(runner.written.some((file) => file.endsWith("page-7-7-07.jpg"))).toBe(true);
+    expect(pages.map((page) => page.pageNumber)).toEqual([6, 7, 8]);
+    const seven = pages.find((page) => page.pageNumber === 7)!;
+    expect(seven.sizeBytes).toBeLessThanOrEqual(3 * MiB);
+    expect(seven.mimeType).toBe("image/jpeg");
+    expect(seven.artifactKey).toMatch(/\/v3-target2048-jpeg85-max3145728-min1024\/page-7\.jpg$/);
+    // One first render per page plus one smaller render of page 7, in the same JPEG encoding.
+    expect(runner.renders).toHaveLength(4);
+    expect(runner.renders[3]![6]).toEqual({ format: "jpeg", quality: 85 });
+  });
+
+  it("re-renders one dense page of a paired batch on its own", async () => {
+    vi.stubEnv("DOCSLURP_PDF_RASTER_BATCHING", "on");
+    const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12 });
+    const pages = await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [6, 7], pageCount: 12 });
+    expect(runner.renders.map((r) => [r[2], r[3]])).toEqual([[6, 7], [7, 7]]);
+    expect(pages.find((page) => page.pageNumber === 7)!.sizeBytes).toBeLessThanOrEqual(3 * MiB);
+    expect(pages.find((page) => page.pageNumber === 6)!.sizeBytes).toBe(200_000);
+  });
+
+  it("tags each retry's VM usage with its attempt and edge", async () => {
+    const seen: Array<Record<string, unknown> | undefined> = [];
+    const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: (plan) => { seen.push(plan.usageMetadata); } });
+    await renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 });
+    expect(seen).toEqual([{ renderRetry: 1, renderEdge: runner.renders[1]![5] }]);
+  });
+
+  it("stops after three smaller renders, deleting each one's files, and stores the page over budget for the reader to refuse", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // Bytes that barely shrink with the edge: three attempts stay over budget and above the floor.
+    const runner = pdfRunner({
+      ext: "jpg", bytes: (edge) => Math.round(10 * MiB * (edge / 2048) ** 0.1), pageCount: 1,
+      onRetry: async () => {
+        // The previous attempt's output is gone before the next one renders.
+        for (const file of runner.written) await expect(access(file)).rejects.toThrow();
+      },
+    });
+    const [page] = await renderPdf(runner, { target, byteBudget: { maxBytes: 3 * MiB, minLongEdgePx: 256 } });
+    expect(runner.renders).toHaveLength(4);
+    expect(page!.sizeBytes).toBeGreaterThan(3 * MiB);
+    const edges = runner.renders.map((r) => r[5] as number);
+    expect(edges.at(-1)).toBeGreaterThan(256);
+    expect(warn.mock.calls.map((call) => String(call[0])).join("\n")).toMatch(new RegExp(`at edge=${edges.at(-1)} after 3 smaller render`));
+  });
+
+  it("an abort during a retry fails the render and stores nothing for that page", async () => {
+    const controller = new AbortController();
+    const runner = pdfRunner({ ext: "jpg", bytes: denseSeven, pageCount: 12, onRetry: () => controller.abort(new Error("cancelled")) });
+    await expect(renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12, signal: controller.signal })).rejects.toThrow();
+    expect([...artifacts.keys()].some((key) => key.endsWith("/page-7.jpg"))).toBe(false);
+  });
+
+  it.each([
+    ["a truncated JPEG with no end marker", (b: Buffer) => b.subarray(0, b.length - 2), /incomplete JPEG/],
+    ["a JPEG whose frame header is past the edge", () => jpeg(4096, 5000, 6000), /size out of range/],
+    ["a JPEG with no frame header", () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0, 0]), Buffer.alloc(4096, 7), Buffer.from([0xff, 0xd9])]), /size out of range/],
+  ])("refuses %s on the first render and on a retry", async (_name, corrupt, message) => {
+    for (const onRetry of [false, true]) {
+      artifacts.clear();
+      const runner = pdfRunner({
+        ext: "jpg", bytes: denseSeven, pageCount: 12,
+        raw: (edge, page, retry) => retry === onRetry ? corrupt(jpeg(onRetry ? 1_000_000 : 8 * MiB, Math.ceil(612 * edge / 792), edge)) : undefined,
+      });
+      await expect(renderPdf(runner, { target, byteBudget: budget, pageNumbers: [7], pageCount: 12 })).rejects.toThrow(message);
+      expect(artifacts.size).toBe(0);
+    }
+  });
+
+  it("refuses a PNG with no IEND", async () => {
+    const runner = pdfRunner({ ext: "png", bytes: 4096, raw: () => pngBytes(4096).subarray(0, 4000) });
+    await expect(renderPdf(runner)).rejects.toThrow(/incomplete PNG/);
+  });
+
+  it("never plans a target render a pixel past the target edge", async () => {
+    // A4 at a 3072 target: the DPI's rounding up would plan 3073.
+    const runner = pdfRunner({ ext: "jpg", bytes: 4096, box: [595, 842] });
+    await renderPdf(runner, { target: { ...target, longEdgePx: 3072 } });
+    expect(runner.renders[0]![5]).toBeLessThanOrEqual(3072);
+  });
+});
+
+describe("modelPageRenderArgs", () => {
+  const vision = { provider: "openrouter", model: "test/model" } as never;
+
+  it("gives every whole-page model read the same target and byte budget; legacy keeps the old key", () => {
+    const args = modelPageRenderArgs(vision, {}, {});
+    expect(args.target).toEqual({ longEdgePx: 2048, format: "jpeg", jpegQuality: 85 });
+    expect(args.byteBudget).toEqual({ maxBytes: 3 * 1024 * 1024, minLongEdgePx: 1024 });
+    expect(modelPageRenderArgs(vision, { format: "png" }, {}).target?.format).toBe("png");
+    expect(modelPageRenderArgs(vision, {}, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("target");
+    expect(modelPageRenderArgs(vision, {}, { DOCSLURP_VISION_PAGE_RENDER: "legacy" })).not.toHaveProperty("byteBudget");
   });
 });

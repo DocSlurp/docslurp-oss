@@ -33,8 +33,7 @@ import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { embedPageImages, withinCostCap, type PageEmbedDeps } from "./page-embed.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
-import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge } from "../tools/vision-runtime.js";
-import { visionPageRenderTarget } from "../lib/raster-fit.js";
+import { executeVisionRuntime, isVisionModelRefusal, modelPageRenderArgs } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, visionGuardFor } from "../lib/vision-attempt-guard.js";
 
@@ -437,10 +436,9 @@ export class DocumentMapStage implements Stage {
     // Fail closed: Fast never sends a page to a vision model, whoever asks.
     if (!qualityAllowsPageReading(state.run.pipeline.quality) || !ladderAllowsOffPlanReads(state.run.pipeline).pageReads || switchDisabled(process.env, "ai")) return { pageTexts: pageNumbers.map(() => ""), costCents: 0 };
 
-    const maxLongEdgePx = visionRenderLongEdge(state.run.pipeline.vision);
-    const target = visionPageRenderTarget(maxLongEdgePx);
+    // The same render key as the vision page read (modelPageRenderArgs): target edge and format, within the model byte budget.
     const artifacts = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers, dpi: OCR_DPI,
-      ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}), ...(target ? { target } : {}), signal: args.signal });
+      ...modelPageRenderArgs(state.run.pipeline.vision), signal: args.signal });
     const byPage = new Map(artifacts.map((a) => [a.pageNumber, a]));
     let costCents = 0;
     const pageTexts: string[] = [];

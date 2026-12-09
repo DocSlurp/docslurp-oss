@@ -114,7 +114,7 @@ import { type ArtifactStore } from "../tools/storage.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
 import { repairDocumentTables } from "../pipeline/table-routing-vm.js";
 import { buildRoutingPageFacts, pageFactsEnabled, probePdfPageFacts, recordPageFacts, splitFormFeedPages } from "../pipeline/page-facts.js";
-import { configuredVisionServedRoute, executeVisionRuntime, visionCall } from "../tools/vision-runtime.js";
+import { configuredVisionServedRoute, executeVisionRuntime, modelPageRenderArgs, visionCall } from "../tools/vision-runtime.js";
 import { guardedVisionCall, priceVisionResult } from "../lib/guarded-vision-call.js";
 import type { VisionServedRoute } from "../lib/vision-pricing.js";
 import { visionGuardFor } from "../lib/vision-attempt-guard.js";
@@ -2682,20 +2682,23 @@ export class ExtractMarkdownStage implements Stage {
       args.state.artifactLedger.readDocument(args.document.id, "images") ?? null;
 
     try {
+      // The render the vision page read uses (modelPageRenderArgs), so critique adds no render of its own.
       const rasterPages = await this.rasters.renderSelectedPages({
         document: args.document,
         runId: args.state.run.id,
         pageNumbers: critiquePages,
         dpi: 150,
+        ...modelPageRenderArgs(args.state.run.pipeline.vision),
         signal: args.signal,
       });
+      const critiqueImages = new Map<number, { imagePath: string; mimeType: string }>();
       await Promise.all(
         rasterPages.map(async (raster) => {
           const bytes = await this.storage.getBytes(raster.artifactKey);
-          await writeFile(
-            path.join(scratchDir, `critique-page-${raster.pageNumber}.png`),
-            bytes,
-          );
+          const mimeType = raster.mimeType ?? "image/png";
+          const imagePath = path.join(scratchDir, `critique-page-${raster.pageNumber}.${mimeType === "image/jpeg" ? "jpg" : "png"}`);
+          await writeFile(imagePath, bytes);
+          critiqueImages.set(raster.pageNumber, { imagePath, mimeType });
         }),
       );
 
@@ -2703,10 +2706,7 @@ export class ExtractMarkdownStage implements Stage {
       const critiqueRoutes = new Map<number, VisionServedRoute>();
       const corrections = await Promise.all(
         critiquePages.map(async (pageNumber): Promise<SelfCritiqueCorrection> => {
-        const imagePath = path.join(
-          scratchDir,
-          `critique-page-${pageNumber}.png`,
-        );
+        const { imagePath, mimeType } = critiqueImages.get(pageNumber) ?? { imagePath: path.join(scratchDir, `critique-page-${pageNumber}.png`), mimeType: "image/png" };
         try {
           const originalText = pageTexts[pageNumber - 1] ?? "";
           const critiqueRequest = selfCritiqueVisionRequest(
@@ -2727,6 +2727,7 @@ export class ExtractMarkdownStage implements Stage {
             metadata: { critique: true },
             call: (gate) => executeVisionRuntime({
               imagePath,
+              mimeType,
               outputPath: `${imagePath}.json`,
               privacyMode: args.state.run.pipeline.privacyMode,
               ...critiqueRequest,
