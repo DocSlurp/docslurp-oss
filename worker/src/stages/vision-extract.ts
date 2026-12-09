@@ -2401,8 +2401,10 @@ export class VisionExtractStage implements Stage {
     const outputs: VisionPageOutput[] = [];
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
     const handled = new Set<number>();
-    // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds).
-    const maxLongEdgePx = pageReaderImageBounds(provider).maxLongEdgePx;
+    // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds); a
+    // dense page over the byte cap is rendered again smaller in the VM, and one still over it at the floor is not sent.
+    const readerBounds = pageReaderImageBounds(provider);
+    const maxLongEdgePx = readerBounds.maxLongEdgePx;
     let maxPages: number;
     let orgDailyMaxCostCents: number;
     try {
@@ -2472,11 +2474,17 @@ export class VisionExtractStage implements Stage {
       try {
         const rasters = await this.rasters.renderSelectedPages({
           document, runId: state.run.id, pageNumbers: batch, ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}), signal: batchSignal,
+          byteBudget: { maxBytes: readerBounds.maxBytes, minLongEdgePx: readerBounds.minLongEdgePx },
         });
         const inputs: Array<PageImageInput & { artifactUri: string }> = [];
         for (const raster of rasters) {
           if (raster.mimeType !== "image/png" || !batch.includes(raster.pageNumber)) continue;
-          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document));
+          if (raster.sizeBytes > readerBounds.maxBytes) {
+            console.warn(`[vision-extract] page-reader raster over budget document=${document.id} page=${raster.pageNumber} bytes=${raster.sizeBytes} maxBytes=${readerBounds.maxBytes}`);
+            continue;
+          }
+          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document),
+            { maxBytes: readerBounds.maxBytes });
           temps.push(imagePath);
           inputs.push({ pageNumber: raster.pageNumber, imagePath, artifactUri: raster.artifactUri });
         }
