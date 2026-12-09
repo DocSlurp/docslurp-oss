@@ -1,6 +1,6 @@
 -- Every migration must be safe to run twice and must keep the previous release working
 -- (AGENTS.md, docs/releases.md#schema-changes-expand-and-contract).
--- Shared warm OCR hosts for an optional OCR host adapter (off by default; nothing in this repository reads them):
+-- Shared warm OCR hosts for an optional OCR host adapter (off by default; nothing in the open-source core reads them):
 -- hosts any worker may lease a slot on, the slot leases, recent fleet-wide OCR demand and the fleet's held target.
 -- Platform bookkeeping only: no organization, document, content or credential is stored here. A host's claim token is
 -- never stored (each worker derives it); the TLS pin and address are what the launching worker read before any job.
