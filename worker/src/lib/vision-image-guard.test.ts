@@ -11,14 +11,23 @@ import type { Config } from "../config.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest, type ImageDownscaleResult } from "../extractors/plugins.js";
 import { guardedVisionCall } from "./guarded-vision-call.js";
 import { MemoryVisionAttemptBackend } from "./vision-attempt-guard.js";
-import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits, VisionImageTooLargeError } from "./vision-image-guard.js";
+import {
+  isImageSizeRejection,
+  modelImageBounds,
+  resetSharedVisionImageFitsForTest,
+  smallerImageBounds,
+  UnsupportedModelImageLimitsError,
+  VisionImageFits,
+  VisionImageTooLargeError,
+} from "./vision-image-guard.js";
+import { runWithPerfContext } from "./perf-context.js";
+import { jpegWithSize } from "../test/jpeg-header.js";
 import { CommandRunner } from "../tools/runner.js";
 import { executeVisionRuntime, isVisionModelRefusal } from "../tools/vision-runtime.js";
-import { resetStreamingSupportForTest, VisionRequestStatusError } from "../tools/vision-stream.js";
+import { attachVisionBilledUsage, findVisionBilledUsage, resetStreamingSupportForTest, VisionRequestStatusError } from "../tools/vision-stream.js";
 
 const MiB = 1024 * 1024;
 const bounds = { maxLongEdgePx: 3072, maxBytes: 3 * MiB };
-const fittedJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(4092, 3)]);
 
 function png(width: number, height: number, bytes = 4096): Buffer {
   const out = Buffer.alloc(Math.max(bytes, 33));
@@ -31,6 +40,7 @@ function png(width: number, height: number, bytes = 4096): Buffer {
 }
 
 const downscale = vi.fn(async (_input: string, output: string, options: { maxLongEdgePx: number; maxBytes: number }) => {
+  const fittedJpeg = jpegWithSize(options.maxLongEdgePx, options.maxLongEdgePx, 4096);
   await writeFile(output, fittedJpeg);
   const result: ImageDownscaleResult = { mimeType: "image/jpeg", width: options.maxLongEdgePx, height: options.maxLongEdgePx,
     sourceWidth: 4000, sourceHeight: 4000, bytes: fittedJpeg.length };
@@ -42,6 +52,7 @@ const registerProvider = () => registerExtractorPlugin({ apiVersion: 1, name: "f
 let dir: string;
 beforeEach(async () => {
   resetExtractorPluginsForTest();
+  await resetSharedVisionImageFitsForTest();
   dir = await mkdtemp(path.join(tmpdir(), "vision-image-guard-"));
   vi.spyOn(console, "log").mockImplementation(() => undefined);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -108,6 +119,30 @@ describe("VisionImageFits", () => {
     expect(isVisionModelRefusal(error)).toBe(true);
   });
 
+  it("reuses a fit across calls for the same organization and content, and shares one VM job between concurrent calls", async () => {
+    registerProvider();
+    const bytes = png(4284, 5712, 1_200_000);
+    const inOrg = (orgId: string, fn: () => Promise<unknown>) =>
+      runWithPerfContext({ runId: "run-1", orgId, scope: "document", stageName: "vision-extract", pushPerformance: () => {}, pushUsage: () => {} }, fn as never);
+    const first = new VisionImageFits();
+    const second = new VisionImageFits();
+    // The same content under two paths (two calls each download the page to their own temp file).
+    await image("a.png", bytes);
+    await image("b.png", bytes);
+    const fitted = await inOrg("org-1", () => Promise.all([
+      first.bound({ imagePath: path.join(dir, "a.png") }, bounds),
+      second.bound({ imagePath: path.join(dir, "b.png") }, bounds),
+    ])) as Array<{ imagePath: string }>;
+    expect(downscale).toHaveBeenCalledOnce();
+    expect(fitted[0]!.imagePath).not.toBe(fitted[1]!.imagePath);
+    // A later call in the same organization reuses it; another organization never does.
+    await inOrg("org-1", () => new VisionImageFits().bound({ imagePath: path.join(dir, "a.png") }, bounds));
+    expect(downscale).toHaveBeenCalledOnce();
+    await inOrg("org-2", () => new VisionImageFits().bound({ imagePath: path.join(dir, "a.png") }, bounds));
+    expect(downscale).toHaveBeenCalledTimes(2);
+    await Promise.all([first.dispose(), second.dispose()]);
+  });
+
   it("keeps a VM infrastructure failure as itself (retried), never a refusal", async () => {
     registerProvider();
     downscale.mockRejectedValueOnce(new Error("VM capacity"));
@@ -132,23 +167,35 @@ describe("per-model image bounds", () => {
       .toEqual({ maxBytes: 3 * MiB, maxLongEdgePx: 3072, targetLongEdgePx: 3072 });
     // A request profile's smaller training edge wins as the fit target.
     expect(modelImageBounds(global, { recommendedLongEdgePx: 2048 }, 1540)).toMatchObject({ targetLongEdgePx: 1540 });
-    // Out-of-range values are clamped to what the provider contract accepts.
-    expect(modelImageBounds(global, { maxBytes: 10, maxLongEdgePx: 10 })).toEqual({ maxBytes: MiB, maxLongEdgePx: 256 });
+    // A limit below 1 MiB is honored down to what a fit can produce, never raised.
+    expect(modelImageBounds(global, { maxBytes: 512 * 1024 })).toEqual({ ...global, maxBytes: 512 * 1024 });
+  });
+
+  it("refuses limits below what a fit can produce, instead of raising them", () => {
+    expect(() => modelImageBounds(global, { maxBytes: 10 })).toThrow(UnsupportedModelImageLimitsError);
+    expect(() => modelImageBounds(global, { maxLongEdgePx: 10 })).toThrow(UnsupportedModelImageLimitsError);
   });
 });
 
 describe("size refusals", () => {
-  it("recognizes a 413, a 400 and an image-too-large message", () => {
+  it("recognizes a 413, a 400 whose body names the image's size, and an image-too-large message", () => {
     expect(isImageSizeRejection(new VisionRequestStatusError(413))).toBe(true);
-    expect(isImageSizeRejection(new Error("wrapped", { cause: new VisionRequestStatusError(400) }))).toBe(true);
+    expect(isImageSizeRejection(new Error("wrapped", { cause: new VisionRequestStatusError(400, { imageSizeRefusal: true }) }))).toBe(true);
     expect(isImageSizeRejection(new Error("image exceeds 5 MB maximum"))).toBe(true);
     expect(isImageSizeRejection(new VisionRequestStatusError(500))).toBe(false);
   });
 
-  it("retries at two thirds of the edge (at most 2048) and half the budget (at least 1 MiB)", () => {
+  it("does not treat a generic 400, or a billed size refusal, as one", () => {
+    expect(isImageSizeRejection(new VisionRequestStatusError(400))).toBe(false);
+    const billed = new VisionRequestStatusError(413);
+    attachVisionBilledUsage(billed, { inputTokens: 10, outputTokens: 0 });
+    expect(isImageSizeRejection(billed)).toBe(false);
+  });
+
+  it("retries at two thirds of the edge (at most 2048) and half the budget (at least 64 KiB)", () => {
     expect(smallerImageBounds(bounds)).toEqual({ maxLongEdgePx: 2048, maxBytes: 1.5 * MiB });
     expect(smallerImageBounds({ maxLongEdgePx: 3072, maxBytes: 3 * MiB, targetLongEdgePx: 1540 })).toEqual({ maxLongEdgePx: 1026, maxBytes: 1.5 * MiB });
-    expect(smallerImageBounds({ maxLongEdgePx: 300, maxBytes: MiB })).toEqual({ maxLongEdgePx: 256, maxBytes: MiB });
+    expect(smallerImageBounds({ maxLongEdgePx: 300, maxBytes: 100 * 1024 })).toEqual({ maxLongEdgePx: 256, maxBytes: 64 * 1024 });
   });
 });
 
@@ -157,7 +204,7 @@ describe("executeVisionRuntime", () => {
   const cfg = { openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03, visionStreaming: false } as Config;
   let server: Server;
   let port: number;
-  let replies: number[];
+  let replies: Array<number | { status: number; body: unknown }>;
   let sentImages: string[];
 
   beforeAll(async () => {
@@ -166,9 +213,10 @@ describe("executeVisionRuntime", () => {
       request.on("data", (chunk) => { body += chunk; });
       request.on("end", () => {
         sentImages.push(/data:([^;]+);base64/.exec(body)?.[1] ?? "none");
-        const status = replies.shift() ?? 200;
+        const reply = replies.shift() ?? 200;
+        const status = typeof reply === "number" ? reply : reply.status;
         response.writeHead(status, { "content-type": "application/json" });
-        response.end(JSON.stringify(status === 200 ? COMPLETION : { error: { message: "Request Entity Too Large" } }));
+        response.end(JSON.stringify(typeof reply !== "number" ? reply.body : status === 200 ? COMPLETION : { error: { message: "Request Entity Too Large" } }));
       });
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -186,12 +234,12 @@ describe("executeVisionRuntime", () => {
     vi.stubEnv("DOCSLURP_ALLOW_TENANT_LOCAL_MODEL_ENDPOINTS", "true");
   });
 
-  async function read(imagePath: string) {
+  async function read(imagePath: string, options: { singleAttempt?: boolean } = {}) {
     const vision = visionConfigSchema.parse({ modelUri: `llm://vllm/acme/plain-vl?baseUrl=${encodeURIComponent(`http://127.0.0.1:${port}/v1`)}` });
     const host = { run: { id: "run-1", orgId: "org-1" }, visionAttempts: new MemoryVisionAttemptBackend() };
     return guardedVisionCall({
       host, vision, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "region" }, record: () => null,
-      call: (gate) => executeVisionRuntime({ imagePath, mimeType: "image/png", outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate }),
+      call: (gate) => executeVisionRuntime({ imagePath, mimeType: "image/png", outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...options }),
     });
   }
 
@@ -230,5 +278,48 @@ describe("executeVisionRuntime", () => {
     expect(isVisionModelRefusal(error)).toBe(true);
     expect(downscale).toHaveBeenCalledOnce();
     expect(sentImages).toEqual([]);
+  });
+
+  it("retries a 400 whose body says the image is too large", async () => {
+    registerProvider();
+    replies = [{ status: 400, body: { error: { message: "Image exceeds the maximum allowed size of 5 MB" } } }, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)))).resolves.toMatchObject({ result: { text: "Page text" } });
+    expect(sentImages).toHaveLength(2);
+  });
+
+  it("does not retry a generic 400 (the refusal was not about the image)", async () => {
+    registerProvider();
+    replies = [{ status: 400, body: { error: { message: "Unsupported parameter: temperature" } } }, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)))).rejects.toThrow(/400/);
+    expect(sentImages).toHaveLength(1);
+    expect(downscale).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry a single-attempt call", async () => {
+    registerProvider();
+    replies = [413, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)), { singleAttempt: true })).rejects.toThrow(/413/);
+    expect(sentImages).toHaveLength(1);
+  });
+
+  it("keeps a billed size refusal's own error, with its billed usage, instead of retrying", async () => {
+    registerProvider();
+    replies = [{ status: 413, body: { id: "gen-413", error: { message: "Request Entity Too Large" }, usage: { prompt_tokens: 900, completion_tokens: 0 } } }, 200];
+    const error = await read(await image("page.png", png(4284, 5712, 2 * MiB))).catch((caught: unknown) => caught);
+    expect(sentImages).toHaveLength(1);
+    expect(findVisionBilledUsage(error)).toMatchObject({ inputTokens: 900 });
+  });
+
+  it("keeps the provider's refusal when the smaller fit fails", async () => {
+    registerProvider();
+    replies = [413, 200];
+    downscale.mockImplementationOnce(async (_input, output, options) => {
+      const jpeg = jpegWithSize(options.maxLongEdgePx, options.maxLongEdgePx, 4096);
+      await writeFile(output, jpeg);
+      return { result: { mimeType: "image/jpeg", width: options.maxLongEdgePx, height: options.maxLongEdgePx, sourceWidth: 4000, sourceHeight: 4000, bytes: jpeg.length } };
+    }).mockRejectedValueOnce(Object.assign(new Error("too-many-pixels"), { rasterFitRefused: true }));
+    const error = await read(await image("page.png", png(4284, 5712, 2 * MiB))).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(VisionRequestStatusError);
+    expect(sentImages).toHaveLength(1);
   });
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { assertParseSourceDecided } from "../lib/parse-source.js";
 import { constants, createReadStream } from "node:fs";
-import { lstat, mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, open, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -29,12 +29,10 @@ import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { readGuestResultFile } from "../lib/guest-result.js";
 import {
   fitRasterUpload,
-  isRasterFitRefusal,
   rasterFitReason,
-  rasterUploadLongEdge,
+  modelImageTarget,
   RasterFitUnavailableError,
   readImageHeaderSize,
-  visionImageMaxBytes,
   type RasterFitReason,
 } from "../lib/raster-fit.js";
 import { imageDownscaleProvider } from "../extractors/plugins.js";
@@ -62,6 +60,8 @@ export type RasterEngineName = "pdftoppm" | "native-pdf";
 /** Per-process memo of raster uploads' fit decisions (by document, source, edge and budget), so repeated stages skip the header read. */
 const RASTER_FIT_REASON_MEMO_MAX = 4_096;
 const rasterFitReasonMemo = new Map<string, RasterFitReason | null>();
+/** Raster-upload fits in flight in this process, by their document-scoped artifact key: concurrent misses share one VM job. */
+const rasterFitsInFlight = new Map<string, Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null>>();
 
 /**
  * PDF_RASTER_ENGINE=pdftoppm|native-pdf (default pdftoppm). Native renders run inside the worker process,
@@ -609,6 +609,18 @@ export class PdfRasterCache {
     }
   }
 
+  private static fitMemoKey(document: Document, maxLongEdgePx: number, maxBytes: number): string {
+    const known = typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes > 0 ? document.sourceBytes : null;
+    return `${document.id}:${document.sourceKey}:${known ?? "?"}:${maxLongEdgePx}:${maxBytes}`;
+  }
+
+  /** A fit decision known without any I/O (an over-budget byte count, or this process's memo); undefined when unknown. */
+  private memoizedFitReason(document: Document, maxLongEdgePx: number, maxBytes: number): RasterFitReason | null | undefined {
+    const known = typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes > 0 ? document.sourceBytes : null;
+    if (known !== null && known > maxBytes) return "bytes";
+    return rasterFitReasonMemo.get(PdfRasterCache.fitMemoKey(document, maxLongEdgePx, maxBytes));
+  }
+
   /**
    * Whether a raster upload needs fitting before any model reads it (lib/raster-fit.ts rasterFitReason): its byte size (the
    * loader's count, else the staged copy's), then, only when that is within budget, the bounded header read the vision runtime
@@ -617,9 +629,7 @@ export class PdfRasterCache {
   private async rasterUploadFitReason(document: Document, maxLongEdgePx: number, maxBytes: number): Promise<RasterFitReason | null> {
     const known = typeof document.sourceBytes === "number" && Number.isSafeInteger(document.sourceBytes) && document.sourceBytes > 0 ? document.sourceBytes : null;
     if (known !== null && known > maxBytes) return "bytes";
-    const memoKey = `${document.id}:${document.sourceKey}:${known ?? "?"}:${maxLongEdgePx}:${maxBytes}`;
-    const memo = rasterFitReasonMemo.get(memoKey);
-    if (memo !== undefined) return memo;
+    const memoKey = PdfRasterCache.fitMemoKey(document, maxLongEdgePx, maxBytes);
     const source = await this.sources.acquire(document);
     let reason: RasterFitReason | null;
     try {
@@ -634,11 +644,20 @@ export class PdfRasterCache {
   }
 
   /**
-   * Fit one image (a raster upload, or a page render over the byte budget) in the downscale provider's VM and cache the JPEG
-   * under `key`. The output was checked by magic bytes, size and the provider's bounded record (lib/raster-fit.ts); its
-   * dimensions are the record's, metadata only. Returns false only in local development with no provider (nothing stored).
+   * Fit one raster upload in the downscale provider's VM and cache the JPEG under `key` (document-scoped). The output was
+   * checked by magic bytes, exact size, its bounded frame header and the provider's bounded record (lib/raster-fit.ts).
+   * Returns null only in local development with no provider (nothing stored). Concurrent calls for one key share one fit.
    */
-  private async fitImageToKey(args: {
+  private fitImageToKey(args: Parameters<PdfRasterCache["runImageFit"]>[0]): Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null> {
+    let inFlight = rasterFitsInFlight.get(args.key);
+    if (!inFlight) {
+      inFlight = this.runImageFit(args).finally(() => rasterFitsInFlight.delete(args.key));
+      rasterFitsInFlight.set(args.key, inFlight);
+    }
+    return inFlight;
+  }
+
+  private async runImageFit(args: {
     document: Document;
     input: string;
     key: string;
@@ -647,9 +666,8 @@ export class PdfRasterCache {
     maxBytes: number;
     reason: RasterFitReason;
     recordUsage?: (event: UsageEvent) => void;
-    generated: Map<number, { sizeBytes: number; widthPx: number | null; heightPx: number | null }>;
     signal?: AbortSignal;
-  }): Promise<boolean> {
+  }): Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null> {
     const scratch = await mkdtemp(path.join(tmpdir(), "docslurp-raster-fit-"));
     try {
       const output = path.join(scratch, "fit.jpg");
@@ -658,18 +676,17 @@ export class PdfRasterCache {
         input: args.input, output, sourceBytes, maxLongEdgePx: args.maxLongEdgePx, maxBytes: args.maxBytes, documentId: args.document.id,
         ...(args.recordUsage ? { recordUsage: args.recordUsage } : {}), ...(args.signal ? { signal: args.signal } : {}),
       });
-      if (!fitted) return false;
+      if (!fitted) return null;
       const bytes = await readFile(output);
       args.signal?.throwIfAborted();
       await this.storage.putBytes(args.key, bytes, "image/jpeg");
-      args.generated.set(args.pageNumber, { sizeBytes: bytes.byteLength, widthPx: fitted.result.width, heightPx: fitted.result.height });
       const { result } = fitted;
       console.log(`[raster-fit] document=${args.document.id} page=${args.pageNumber} reason=${args.reason} source_bytes=${sourceBytes} ` +
         `source=${result.sourceWidth}x${result.sourceHeight} output=${result.width}x${result.height} output_bytes=${bytes.byteLength} ` +
         `edge=${args.maxLongEdgePx} max_bytes=${args.maxBytes} elapsed_ms=${fitted.elapsedMs}`);
       pushPerfMetric({ metric: "raster-fit-ms", value: fitted.elapsedMs, unit: "ms", tags: ["raster", "fit", args.reason],
         metadata: { sourceBytes, outputBytes: bytes.byteLength, sourcePixels: result.sourceWidth * result.sourceHeight, outputPixels: result.width * result.height } });
-      return true;
+      return { sizeBytes: bytes.byteLength, widthPx: fitted.result.width, heightPx: fitted.result.height };
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
@@ -686,11 +703,11 @@ export class PdfRasterCache {
      */
     maxLongEdgePx?: number;
     /**
-     * Every caller gets bounded images: a raster upload over the byte budget (visionImageMaxBytes), over the long edge
-     * (`maxLongEdgePx`, else rasterUploadLongEdge) or with a header that cannot be sized, and a page render over the byte
-     * budget, is fitted in the image downscale provider's VM to a JPEG under its own key (lib/raster-fit.ts), cached once per
-     * document and edge. The worker never decodes it. `recordUsage` receives the VM's spend; without it the spend goes to
-     * the enclosing stage's usage ledger (recordRasterFitUsage).
+     * Set by a caller that sends a raster upload to a model: an upload over the byte budget (visionImageMaxBytes), over the
+     * long edge (`maxLongEdgePx`, else rasterUploadLongEdge) or with a header that cannot be sized is fitted in the image
+     * downscale provider's VM to a JPEG under its own key (lib/raster-fit.ts), cached once per document, edge and budget.
+     * The worker never decodes it. `recordUsage` receives the VM's spend; without it the spend goes to the enclosing stage's
+     * usage ledger (recordRasterFitUsage). PDF renders are never fitted here.
      */
     rasterFit?: { recordUsage?: (event: UsageEvent) => void };
     /** Only for published PDF page images. Internal rasters use their existing PNG cache. */
@@ -713,17 +730,28 @@ export class PdfRasterCache {
       throw new Error(`Native image documents only support page 1, received ${pageNumbers.join(",")}`);
     }
     const webpEffort = isPdf ? args.webpEffort : undefined;
-    // Every image a model may read is bounded (lib/raster-fit.ts): a raster upload over the byte budget or the long edge, or
-    // one whose header cannot be sized, is fitted in a VM (refused without a provider where only VMs parse); local development
-    // with no provider keeps sending it as uploaded. A small, in-bounds upload is stored as uploaded with no VM job.
-    const maxBytes = visionImageMaxBytes();
-    const fitAvailable = imageDownscaleProvider() !== null || vmOnlyParsing();
-    const fitEdge = maxLongEdgePx ?? rasterUploadLongEdge(undefined);
-    const fitDir = `fit-edge${fitEdge}-max${maxBytes}`;
+    // A model caller's raster upload (rasterFit) over the byte budget or the long edge, or whose header cannot be sized, is
+    // fitted in a VM (refused without a provider where only VMs parse); local development with no provider keeps sending it as
+    // uploaded. A small, in-bounds upload is stored as uploaded with no VM job. Other callers (the viewer, publishing) get the
+    // upload as it is, and the vision runtime bounds whatever it sends (lib/vision-image-guard.ts). PDF renders are never
+    // re-encoded here: every reader keeps the PNG or WebP it expects, and the model boundary fits an oversize one.
+    const target = modelImageTarget(maxLongEdgePx);
+    const maxBytes = target.maxBytes;
+    const fitAvailable = args.rasterFit !== undefined && (imageDownscaleProvider() !== null || vmOnlyParsing());
+    const fitEdge = target.targetLongEdgePx;
+    // Keyed by encoding, target edge and byte budget: a derivative made for other bounds is never served in their place.
+    const fitDir = `fit-${target.encoding}-edge${fitEdge}-max${maxBytes}`;
     const fitKey = `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${fitDir}/page-1.jpg`;
-    // A fitted JPEG already cached for this document and edge is reused (no header read); otherwise the trigger decides.
-    const cachedFit = !isPdf && fitAvailable ? await this.storage.objectSize(fitKey) : null;
-    const fitReason = isPdf || !fitAvailable ? null : cachedFit !== null ? "bytes" as const : await this.rasterUploadFitReason(args.document, fitEdge, maxBytes);
+    // Triggered only by the hard cap (never by a caller's smaller edge alone). A decision memoized in this process costs no
+    // storage call; a fitted JPEG already cached is reused with no source read; otherwise the bounded header read decides.
+    let fitReason: RasterFitReason | null = null;
+    let cachedFit: number | null = null;
+    if (!isPdf && fitAvailable) {
+      const memo = this.memoizedFitReason(args.document, target.triggerLongEdgePx, maxBytes);
+      if (memo !== null) cachedFit = await this.storage.objectSize(fitKey);
+      fitReason = memo !== undefined ? memo
+        : cachedFit !== null ? "cached" : await this.rasterUploadFitReason(args.document, target.triggerLongEdgePx, maxBytes);
+    }
     const fit = fitReason !== null;
     if (fit && !imageDownscaleProvider()) {
       console.error(`[raster-fit] ALERT document=${args.document.id} reason=${fitReason} no image downscale provider: refusing the image instead of decoding it on the host`);
@@ -744,15 +772,13 @@ export class PdfRasterCache {
     await Promise.all(pageNumbers.map(async (pageNumber) => {
       existing.set(pageNumber, fit && cachedFit !== null ? cachedFit : await this.storage.objectSize(keys.get(pageNumber)!));
     }));
-    // A prior VM capacity fallback may have published the PNG under its own extension; a page render over the byte budget was
-    // stored as its fitted JPEG under the `.jpg` sibling key.
-    if (isPdf) await Promise.all(pageNumbers.filter(page => existing.get(page) === null).map(async page => {
-      for (const sibling of [...(webpEffort ? [keys.get(page)!.replace(/\.webp$/, ".png")] : []), keys.get(page)!.replace(/\.(png|webp)$/, ".jpg")]) {
-        const size = await this.storage.objectSize(sibling);
-        if (size === null) continue;
-        keys.set(page, sibling);
+    // A prior VM capacity fallback may have published the PNG under its own extension.
+    if (webpEffort) await Promise.all(pageNumbers.filter(page => existing.get(page) === null).map(async page => {
+      const pngKey = keys.get(page)!.replace(/\.webp$/, ".png");
+      const size = await this.storage.objectSize(pngKey);
+      if (size !== null) {
+        keys.set(page, pngKey);
         existing.set(page, size);
-        return;
       }
     }));
     const missing = args.cachedOnly ? [] : pageNumbers.filter((pageNumber) => existing.get(pageNumber) === null);
@@ -762,49 +788,15 @@ export class PdfRasterCache {
     // option bills the same page alike. Only rendered pages record it; with the default cap it is 1 for every page. It is
     // recorded and authorized (recordRenderedPageAreas) before the page's bytes are cached, so a cache hit was authorized.
     const readArea = (widthPt: number, heightPt: number) => readAreaEquivalentsPt(widthPt, heightPt, ocrMaxLongEdge());
-    // A page render over the byte budget is stored as its fitted JPEG under the `.jpg` sibling key (re-encoded in the VM at
-    // the render's own edge; the provider lowers the edge only if quality alone cannot meet the budget). Without a provider,
-    // or for a render the provider refuses, the render is stored as it is, loudly: the vision runtime's guard
-    // (tools/vision-runtime.ts) still refuses to send it over budget.
-    const storeRender = async (pageNumber: number, bytes: Buffer, mimeType: string, file: string | null,
-      dims: { widthPx: number | null; heightPx: number | null }, signal: AbortSignal | undefined): Promise<void> => {
-      if (bytes.byteLength > maxBytes && fitAvailable) {
-        let scratchDir: string | null = null;
-        try {
-          let input = file;
-          if (!input) {
-            scratchDir = await mkdtemp(path.join(tmpdir(), "docslurp-render-fit-"));
-            input = path.join(scratchDir, "render");
-            await writeFile(input, bytes);
-          }
-          const renderEdge = Math.max(dims.widthPx ?? 0, dims.heightPx ?? 0);
-          const edge = Math.max(256, Math.min(4_000, renderEdge > 0 ? renderEdge : fitEdge));
-          const jpgKey = keys.get(pageNumber)!.replace(/\.(png|webp)$/, ".jpg");
-          const stored = await this.fitImageToKey({ document: args.document, input, key: jpgKey, pageNumber, maxLongEdgePx: edge, maxBytes, reason: "bytes",
-            ...(args.rasterFit?.recordUsage ? { recordUsage: args.rasterFit.recordUsage } : {}), generated, ...(signal ? { signal } : {}) });
-          if (stored) {
-            keys.set(pageNumber, jpgKey);
-            return;
-          }
-        } catch (error) {
-          if (!(error instanceof RasterFitUnavailableError) && !isRasterFitRefusal(error)) throw error;
-          console.error(`[raster-fit] ALERT document=${args.document.id} page=${pageNumber} render_bytes=${bytes.byteLength} over max_bytes=${maxBytes}: ` +
-            `stored as rendered (${error instanceof Error ? error.name : "error"}); the vision guard refuses to send it`);
-        } finally {
-          if (scratchDir) await rm(scratchDir, { recursive: true, force: true });
-        }
-      }
-      await this.storage.putBytes(keys.get(pageNumber)!, bytes, mimeType);
-      generated.set(pageNumber, { sizeBytes: bytes.byteLength, ...dims });
-    };
 
     if (missing.length > 0) {
       const source = await this.sources.acquire(args.document);
       try {
         if (!isPdf && fit) {
           const stored = await this.fitImageToKey({ document: args.document, input: source.path, key: keys.get(1)!, pageNumber: 1, maxLongEdgePx: fitEdge,
-            maxBytes, reason: fitReason!, ...(args.rasterFit?.recordUsage ? { recordUsage: args.rasterFit.recordUsage } : {}), generated, signal: args.signal });
+            maxBytes, reason: fitReason!, ...(args.rasterFit?.recordUsage ? { recordUsage: args.rasterFit.recordUsage } : {}), ...(args.signal ? { signal: args.signal } : {}) });
           if (!stored) throw new Error("Raster fit unavailable for a fitted key");
+          generated.set(1, stored);
         } else if (!isPdf) {
           const bytes = await readFile(source.path);
           await this.storage.putBytes(keys.get(1)!, bytes, outputMimeType);
@@ -835,7 +827,8 @@ export class PdfRasterCache {
             // paused) or a failed record stops here and leaves nothing a retry would skip.
             await recordRenderedPageAreas(args.runId, args.document, areas);
             for (const [pageNumber, page] of rendered) {
-              await storeRender(pageNumber, page.bytes, "image/png", null, { widthPx: page.widthPx, heightPx: page.heightPx }, args.signal);
+              await this.storage.putBytes(keys.get(pageNumber)!, page.bytes, "image/png");
+              generated.set(pageNumber, { sizeBytes: page.bytes.byteLength, widthPx: page.widthPx, heightPx: page.heightPx });
             }
             nativeDone = true;
           }
@@ -906,7 +899,8 @@ export class PdfRasterCache {
               if (encoded) {
                 const { bytes, widthPx, heightPx } = await readLosslessWebpPage(output, batch.edge);
                 signal.throwIfAborted();
-                await storeRender(pageNumber, bytes, outputMimeType, output, { widthPx, heightPx }, signal);
+                await this.storage.putBytes(keys.get(pageNumber)!, bytes, outputMimeType);
+                generated.set(pageNumber, { sizeBytes: bytes.byteLength, widthPx, heightPx });
                 return;
               }
             }
@@ -961,8 +955,8 @@ export class PdfRasterCache {
               // Dimensions from the render plan (pdfinfo's size and rotation, the edge chosen here), never from the PNG's header:
               // accurate to one pixel (plannedPdftoppmDimensions), metadata only.
               const planned = plannedPdftoppmDimensions(sizes.get(pageNumber)!, batch.edge);
-              await storeRender(pageNumber, bytes, "image/png", path.join(laneDir, files.get(pageNumber)!),
-                { widthPx: planned?.widthPx ?? null, heightPx: planned?.heightPx ?? null }, signal);
+              await this.storage.putBytes(keys.get(pageNumber)!, bytes, "image/png");
+              generated.set(pageNumber, { sizeBytes: bytes.byteLength, widthPx: planned?.widthPx ?? null, heightPx: planned?.heightPx ?? null });
             }
           });
           const unrendered = pdftoppmPages.filter((pageNumber) => !generated.has(pageNumber));
@@ -990,11 +984,11 @@ export class PdfRasterCache {
         sizeBytes: generatedPage?.sizeBytes ?? existing.get(pageNumber) ?? 0,
         cacheHit: existing.get(pageNumber) !== null,
         ...(isPdf ? {} : { customerOriginal: true }),
-        mimeType: isPdf ? (key.endsWith(".jpg") ? "image/jpeg" : key.endsWith(".png") ? "image/png" : outputMimeType) : outputMimeType,
+        mimeType: webpEffort && key.endsWith(".png") ? "image/png" : outputMimeType,
         engine: isPdf ? engineName : undefined,
         // A long-edge cap lowers each page's DPI from its own size: the requested DPI would mis-scale coordinates, so a
-        // capped render reports none, nor does a render refitted to the byte budget (the VM may have lowered its edge).
-        dpi: isPdf && maxLongEdgePx === undefined && !key.endsWith(".jpg") ? dpi : undefined,
+        // capped render reports none.
+        dpi: isPdf && maxLongEdgePx === undefined ? dpi : undefined,
       };
     }));
   }

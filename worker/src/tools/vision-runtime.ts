@@ -48,7 +48,7 @@ import {
   type VisionRouteBilling,
   type VisionServedRoute,
 } from "../lib/vision-pricing.js";
-import { rasterUploadLongEdge, readImageHeaderSize, visionImageMaxBytes } from "../lib/raster-fit.js";
+import { modelImageTarget, readImageHeaderSize } from "../lib/raster-fit.js";
 import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits } from "../lib/vision-image-guard.js";
 
 /** Image plus transcription tokens for a typical page (observed ~1,850 in / ~510 out on Gemini Flash Lite). */
@@ -857,7 +857,8 @@ async function runRouteVisionRequest(
     // VM (to the model profile's own edge when smaller), or refused so the page degrades (lib/vision-image-guard.ts). An image
     // over a profile's smaller edge alone is sent as it is: the model downscales it, and no VM job is added per page.
     // A model's own image limits (VisionModelProfile.imageLimits) can only lower these.
-    const bounds = modelImageBounds({ maxLongEdgePx: rasterUploadLongEdge(undefined), maxBytes: visionImageMaxBytes() },
+    const target = modelImageTarget();
+    const bounds = modelImageBounds({ maxLongEdgePx: target.triggerLongEdgePx, maxBytes: target.maxBytes },
       visionModelProfile(model)?.imageLimits, visionRequestProfileForRoute(route)?.maxLongEdgePx);
     const original = { imagePath: args.imagePath, ...(args.mimeType ? { mimeType: args.mimeType } : {}) };
     const image = await args.imageFits.bound(original, bounds, args.signal);
@@ -865,10 +866,13 @@ async function runRouteVisionRequest(
     try {
       result = await send(image);
     } catch (error) {
-      // A provider refused the image for its size: fitted smaller (from the original) and sent once more. An image already
-      // within the smaller bounds is not resent: the refusal was not about its size.
-      if (args.signal?.aborted || !isImageSizeRejection(error)) throw error;
-      const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal);
+      // A provider refused the image for its size, unbilled (a 413, or a 400 whose body says so): fitted smaller (from the
+      // original) and sent once more. A billed refusal, a generic 400 and a single-attempt call keep their own error, so its
+      // billed usage reaches the caller; an image already within the smaller bounds is not resent.
+      if (args.signal?.aborted || args.singleAttempt || !isImageSizeRejection(error)) throw error;
+      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing.
+      const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal).catch(() => null);
+      if (!smaller) throw error;
       if (smaller.imagePath === image.imagePath || smaller.imagePath === original.imagePath) throw error;
       console.warn(`[vision-image-guard] model=${model} refused the image for its size (${error instanceof Error ? error.message.slice(0, 120) : "error"}); retrying once smaller`);
       result = await send(smaller);

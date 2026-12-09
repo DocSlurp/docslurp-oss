@@ -11,16 +11,19 @@ import {
   RasterFitUnavailableError,
   fitRasterUpload,
   isRasterFitRefusal,
+  modelImageTarget,
   rasterFitReason,
   rasterUploadLongEdge,
+  strictImageHeaderSize,
   validateRasterFitResult,
   visionImageMaxBytes,
 } from "./raster-fit.js";
+import { jpegWithSize } from "../test/jpeg-header.js";
 import { runWithPerfContext } from "./perf-context.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest, type ImageDownscaleResult } from "../extractors/plugins.js";
 import { SandboxRunError } from "../sandbox/types.js";
 
-const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1020, 7)]);
+const JPEG = jpegWithSize(2304, 3072, 1024);
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Array(1016).fill(0)]);
 const usage = { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 };
 const downscale = vi.fn<(input: string, output: string, options: { maxLongEdgePx: number; maxBytes: number }, signal?: AbortSignal) =>
@@ -147,7 +150,7 @@ describe("fitRasterUpload", () => {
 
   it("refuses an output over a smaller configured budget", async () => {
     register();
-    const over = Buffer.concat([JPEG, Buffer.alloc(1024 * 1024 + 128 * 1024)]);
+    const over = jpegWithSize(2304, 3072, 1024 * 1024 + 1);
     downscale.mockImplementation(async (_input, out) => {
       await writeFile(out, over);
       return { result: result({ bytes: over.length }) };
@@ -168,7 +171,7 @@ describe("fitRasterUpload", () => {
 
   it("refuses an output over the byte budget", async () => {
     register();
-    const big = Buffer.concat([JPEG, Buffer.alloc(RASTER_FIT_MAX_BYTES + 128 * 1024)]);
+    const big = jpegWithSize(2304, 3072, RASTER_FIT_MAX_BYTES + 1);
     downscale.mockImplementation(async (_input, out) => {
       await writeFile(out, big);
       return { result: result({ bytes: big.length }) };
@@ -200,5 +203,130 @@ describe("fitRasterUpload", () => {
     expect(error).toBeInstanceOf(SandboxRunError);
     expect(isRasterFitRefusal(error)).toBe(false);
     expect(recordUsage).toHaveBeenCalledExactlyOnceWith(usage);
+  });
+
+  it("accepts a genuine JPEG exactly at the byte budget and refuses one byte over it", async () => {
+    register();
+    const budget = 1024 * 1024;
+    let body = jpegWithSize(2304, 3072, budget);
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, body);
+      return { result: result({ bytes: body.length }), usage: usage as never };
+    });
+    await expect(run({ maxBytes: budget })).resolves.toMatchObject({ result: { bytes: budget } });
+    body = jpegWithSize(2304, 3072, budget + 1);
+    await expect(run({ maxBytes: budget })).rejects.toBeInstanceOf(RasterFitRefusedError);
+  });
+
+  it("refuses an output whose frame header disagrees with the provider's record", async () => {
+    register();
+    const wider = jpegWithSize(4000, 3072, 1024);
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, wider);
+      return { result: result({ bytes: wider.length }), usage: usage as never };
+    });
+    const error = await run().catch((caught: unknown) => caught);
+    expect(isRasterFitRefusal(error)).toBe(true);
+    await expect(access(output())).rejects.toThrow();
+  });
+
+  it("refuses a JPEG-magic output with no readable frame header", async () => {
+    register();
+    const magicOnly = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(1020, 7)]);
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, magicOnly);
+      return { result: result({ bytes: magicOnly.length }) };
+    });
+    expect(isRasterFitRefusal(await run().catch((caught: unknown) => caught))).toBe(true);
+  });
+
+  it("records a receipt wrapped as an error's cause, once", async () => {
+    register();
+    downscale.mockRejectedValue(new Error("provider failed", { cause: new SandboxRunError("VM capacity", usage as never) }));
+    const recordUsage = vi.fn();
+    await expect(run({ recordUsage })).rejects.toThrow("provider failed");
+    expect(recordUsage).toHaveBeenCalledExactlyOnceWith(usage);
+  });
+
+  it("logs unknown spend loudly when a run returns or throws no receipt (a success, or a cancellation after dispatch)", async () => {
+    register();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    downscale.mockImplementation(async (_input, out) => {
+      await writeFile(out, JPEG);
+      return { result: result() };
+    });
+    await run();
+    const controller = new AbortController();
+    downscale.mockImplementation(async () => {
+      controller.abort(new Error("cancelled"));
+      throw new Error("aborted");
+    });
+    await expect(run({ signal: controller.signal })).rejects.toThrow("aborted");
+    const lines = errors.mock.calls.map((call) => String(call[0]));
+    expect(lines.filter((line) => line.startsWith("[usage-unrecorded]"))).toEqual([
+      expect.stringContaining("reason=missing-receipt"), expect.stringContaining("reason=cancelled"),
+    ]);
+  });
+
+  it("runs at most DOCSLURP_IMAGE_FIT_CONCURRENCY fits at once in this process", async () => {
+    register();
+    let running = 0;
+    let peak = 0;
+    downscale.mockImplementation(async (_input, out) => {
+      running += 1;
+      peak = Math.max(peak, running);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await writeFile(out, JPEG);
+      running -= 1;
+      return { result: result(), usage: usage as never };
+    });
+    const env = { DOCSLURP_IMAGE_FIT_CONCURRENCY: "1" };
+    await Promise.all([1, 2, 3].map((n) => run({ output: path.join(dir, `fit-${n}.jpg`), env })));
+    expect(downscale).toHaveBeenCalledTimes(3);
+    expect(peak).toBe(1);
+  });
+});
+
+describe("model image target", () => {
+  it("triggers on the hard cap only; a caller's smaller edge is the fit target", () => {
+    expect(modelImageTarget(undefined, {})).toEqual({ triggerLongEdgePx: 3072, targetLongEdgePx: 3072, maxBytes: DEFAULT_VISION_IMAGE_MAX_BYTES, encoding: "jpeg" });
+    expect(modelImageTarget(1400, {})).toMatchObject({ triggerLongEdgePx: 3072, targetLongEdgePx: 1400 });
+    expect(modelImageTarget(3800, {})).toMatchObject({ triggerLongEdgePx: 3072, targetLongEdgePx: 3072 });
+  });
+});
+
+describe("strict header sizing", () => {
+  const png = (width: number, height: number, chunk = "IHDR", length = 13) => {
+    const out = Buffer.alloc(64);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(out);
+    out.writeUInt32BE(length, 8);
+    out.write(chunk, 12, "latin1");
+    out.writeUInt32BE(width, 16);
+    out.writeUInt32BE(height, 20);
+    return out;
+  };
+  const unsized = { widthPx: null, heightPx: null };
+
+  it("sizes a complete PNG IHDR and a JPEG SOF", () => {
+    expect(strictImageHeaderSize(png(1700, 2200))).toEqual({ widthPx: 1700, heightPx: 2200 });
+    expect(strictImageHeaderSize(jpegWithSize(2304, 3072))).toEqual({ widthPx: 2304, heightPx: 3072 });
+    // Huge but well-formed dimensions are sized (and then fitted for their edge, never assumed small).
+    expect(strictImageHeaderSize(png(60_000, 60_000))).toEqual({ widthPx: 60_000, heightPx: 60_000 });
+  });
+
+  it.each([
+    ["a PNG with only 'PNG' at bytes 1-3", (() => { const b = png(10, 10); b[0] = 0x00; return b; })()],
+    ["a PNG whose first chunk is not IHDR", png(10, 10, "IDAT")],
+    ["a PNG IHDR with the wrong length", png(10, 10, "IHDR", 12)],
+    ["a PNG with a zero dimension", png(0, 10)],
+    ["a truncated PNG", png(10, 10).subarray(0, 20)],
+    ["a JPEG with a zero dimension", jpegWithSize(0, 10)],
+    ["a JPEG whose segment length runs past the read bound", Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff, 0x00])],
+    ["a JPEG whose SOF lies beyond the read bound", Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10]), Buffer.alloc(14)])],
+    ["a JPEG with scan data before any frame header", Buffer.from([0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0xff, 0xc0, 0x00, 0x11, 0x08, 0, 10, 0, 10])],
+    ["a JPEG with junk between segments", Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0, 10, 0, 10, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+    ["a WebP", Buffer.from("RIFF\u0000\u0000\u0000\u0000WEBPVP8 ", "latin1")],
+  ])("leaves %s unsized", (_label, bytes) => {
+    expect(strictImageHeaderSize(bytes)).toEqual(unsized);
   });
 });

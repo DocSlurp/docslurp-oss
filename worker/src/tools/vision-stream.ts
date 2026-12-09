@@ -236,9 +236,45 @@ export function alternateRouteBody(
 /** A vision request the endpoint answered with an error status, before serving it (the message names only the status). */
 export class VisionRequestStatusError extends Error {
   override readonly name = "VisionRequestStatusError";
-  constructor(readonly status: number) {
+  /**
+   * The provider said the image was too large: a 413, or a 400 whose bounded body (the first 4 KiB, classified before it is
+   * discarded) names the image's size (isImageSizeRefusalBody). Any other 400 is not a size refusal.
+   */
+  readonly imageSizeRefusal: boolean;
+  constructor(readonly status: number, options: { imageSizeRefusal?: boolean } = {}) {
     super(`vision request failed: ${status}`);
+    this.imageSizeRefusal = status === 413 || options.imageSizeRefusal === true;
   }
+}
+
+/** The part of an error body that is read to classify a 400 (the rest is never read). */
+export const VISION_ERROR_BODY_CLASSIFY_BYTES = 4_096;
+
+/** True when a provider's error body says the request's image was too large (its size, bytes or dimensions). */
+export function isImageSizeRefusalBody(body: string): boolean {
+  const text = body.slice(0, VISION_ERROR_BODY_CLASSIFY_BYTES);
+  return /(image|payload|request entity|file|attachment)[^.]{0,40}too (large|big)|image[^.]{0,60}(exceeds|exceeded|larger than|over the)|(max(imum)?|limit)[^.]{0,30}image[^.]{0,20}(size|bytes|dimension|pixels)/i.test(text);
+}
+
+/** The first VISION_ERROR_BODY_CLASSIFY_BYTES of a response body, as text; the rest is cancelled unread. */
+async function readBoundedBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < VISION_ERROR_BODY_CLASSIFY_BYTES) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    // An unreadable body is not a size refusal.
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).subarray(0, VISION_ERROR_BODY_CLASSIFY_BYTES).toString("utf8");
 }
 
 export class VisionOutputRejectedError extends Error {
@@ -640,6 +676,8 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
     });
     if (!response.ok) {
       const routingBody = response.status === 503 || response.status === 404 ? await response.clone().text().catch(() => "") : "";
+      // A 400's first 4 KiB, classified before the body is discarded: only a body naming the image's size is a size refusal.
+      const sizeBody = response.status === 400 ? await readBoundedBody(response.clone()) : "";
       void response.body?.cancel().catch(() => {});
       if (routingBody && isRoutingExclusion(response.status, routingBody)) {
         // Refused before acceptance, nothing billed: handed back, never a failed request (a no-op when the retry layer
@@ -653,7 +691,7 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
         throw new StreamUnsupportedError(`vision stream unsupported: ${response.status}`, response.status);
       }
       args.gate?.failed();
-      throw new VisionRequestStatusError(response.status);
+      throw new VisionRequestStatusError(response.status, { imageSizeRefusal: isImageSizeRefusalBody(sizeBody) });
     }
     const isSse = streaming && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     try {
