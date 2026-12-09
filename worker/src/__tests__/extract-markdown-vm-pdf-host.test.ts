@@ -340,13 +340,14 @@ describe("the sandboxed PDF route on the worker host", () => {
     } finally { await h.cleanup(); }
   });
 
-  it("never sizes a charge from page facts in use mode; the walker's own page sizes still do (council #358 M1)", async () => {
+  it("never sizes a charge from page facts in use mode, nor from the walker's page sizes (council #358 M1; page box never bills area since 2026-12-07)", async () => {
     vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
     vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");
     const huge = { widthPt: 14_000, heightPt: 14_000, rotation: 0, userUnit: 1 };
     const pageFacts = jsonl([docLine(), textPage(1, { geometry: huge }), textPage(2, { geometry: huge }), textPage(3, { geometry: huge }), runLine()]);
     const walker = { version: "pdf-layout-facts@1", pages: [1, 2, 3].map((pageNumber) => ({ pageNumber, known: true, words: 1, widthPt: 14_000, heightPt: 14_000 })) };
-    for (const [provider, billed] of [[{ pageFacts }, false], [{ pageFacts, layoutFacts: walker }, true]] as const) {
+    // Before 2026-12-07 the walker's 14,000 pt page boxes billed area here; area now bills only from pixels a reader renders.
+    for (const [provider, billed] of [[{ pageFacts }, false], [{ pageFacts, layoutFacts: walker }, false]] as const) {
       const h = await harness({ markdown: "OneTwoThree", ...provider });
       h.state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
       const recordPageEquivalents = vi.spyOn(h.ledger, "recordPageEquivalents");
