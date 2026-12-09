@@ -126,7 +126,10 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   cached once per document and edge. Small, in-bounds uploads start no VM job. The vision runtime checks again before
   every hosted request (a model profile's `imageLimits` can lower both bounds) and, after a 413 or a size refusal, fits the
   image smaller and retries once. Without a provider a deployment that parses only in VMs refuses such images (the page
-  degrades); local development sends them as they are.
+  degrades); local development sends them as they are. PDF pages are not fitted afterwards: a page a model reads is
+  rendered in the parser VM straight at its target size and format (`DOCSLURP_VISION_PAGE_LONG_EDGE`, default 2048, lowered
+  to the model profile's edge; `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85,
+  or `png`), so it needs no second encode and no fit job. `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries
