@@ -152,6 +152,64 @@ export function measuredTextPages(text: string, options: { markup?: boolean } = 
   return Math.max(1, Math.ceil(lines / TEXT_PAGE_LINES), Math.ceil(chars / TEXT_PAGE_CHARS));
 }
 
+/** Contiguous pages of `text` (already unified to "\n") packed greedily to at most `lineBudget` lines and `charBudget` characters. */
+function packTextPages(text: string, lineBudget: number, charBudget: number): string[] {
+  const pages: string[] = [];
+  let pageStart = 0, pageLines = 0, at = 0;
+  while (at < text.length) {
+    const newline = text.indexOf("\n", at);
+    const lineEnd = newline < 0 ? text.length : newline;
+    if (pageLines > 0 && (pageLines >= lineBudget || lineEnd - pageStart > charBudget)) {
+      pages.push(text.slice(pageStart, at));
+      pageStart = at;
+      pageLines = 0;
+    }
+    // A line longer than a page wraps at the last space in the page's second half, else at the budget.
+    while (lineEnd - pageStart > charBudget) {
+      let cut = text.lastIndexOf(" ", pageStart + charBudget);
+      if (cut <= pageStart + charBudget / 2) cut = pageStart + charBudget;
+      const code = text.charCodeAt(cut);
+      if (code >= 0xdc00 && code <= 0xdfff) cut--;
+      pages.push(text.slice(pageStart, cut));
+      pageStart = cut;
+    }
+    pageLines++;
+    at = newline < 0 ? text.length : newline + 1;
+  }
+  if (pageStart < text.length) pages.push(text.slice(pageStart));
+  return pages;
+}
+
+/**
+ * A text-rule file's extracted text cut into exactly `pageCount` pages, the virtual pages its page count names: contiguous
+ * stretches of about TEXT_PAGE_LINES lines or TEXT_PAGE_CHARS characters, cut at line breaks (a longer line at a space),
+ * budgets widened when the extracted text is longer than the count, and trailing pages left empty when it is shorter. Every
+ * character of the text lands on exactly one page. Form feeds are line breaks here: a text file has no structural pages.
+ * Empty text has no pages.
+ */
+export function splitTextIntoRulePages(text: string, pageCount: number): string[] {
+  const count = Number.isFinite(pageCount) && pageCount >= 1 ? Math.trunc(pageCount) : 1;
+  const unified = text.replace(/\r\n?/g, "\n").replace(/\f/g, "\n");
+  if (!unified.trim()) return [];
+  if (count === 1) return [unified.trim()];
+  let lines = 1;
+  for (let at = unified.indexOf("\n"); at >= 0; at = unified.indexOf("\n", at + 1)) lines++;
+  let lineBudget = Math.max(TEXT_PAGE_LINES, Math.ceil(lines / count));
+  let charBudget = Math.max(TEXT_PAGE_CHARS, Math.ceil(unified.length / count));
+  let pages = packTextPages(unified, lineBudget, charBudget);
+  // Cutting at line breaks leaves slack on each page; widen the budgets until the text fits the count.
+  for (let attempt = 0; attempt < 8 && pages.length > count; attempt++) {
+    const grow = pages.length / count;
+    lineBudget = Math.ceil(lineBudget * grow) + 1;
+    charBudget = Math.ceil(charBudget * grow) + 1;
+    pages = packTextPages(unified, lineBudget, charBudget);
+  }
+  if (pages.length > count) pages = [...pages.slice(0, count - 1), pages.slice(count - 1).join("")];
+  const trimmed = pages.map((page) => page.trim());
+  while (trimmed.length < count) trimmed.push("");
+  return trimmed;
+}
+
 /** Characters of white space one counted character stands for, at most, on an extracted page (pagedTextChars). */
 export const PAGED_WHITESPACE_RUN_CHARS = 64;
 
