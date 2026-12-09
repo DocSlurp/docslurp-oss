@@ -136,7 +136,10 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85, or `png`), so it needs no second
   encode. A render over the model byte budget is rendered again smaller in the VM, at most three times within one deadline
   and never below 1024 px; the send guard stays the final check. The host accepts a render only as a complete image (PNG IEND
-  or JPEG EOI last) whose header is within the planned edge, and decodes no pixels. Page-reader providers, ink-checked
+  or JPEG EOI last) whose header is within the planned edge, and decodes no pixels. The render command itself screens each
+  page without decoding it (pdftoppm's exit status and stderr, the file's bytes per planned megapixel) and decodes it in
+  full in the same VM command only when the screen finds it suspect, on every smaller-render retry, or on every render with
+  `DOCSLURP_PAGE_RENDER_FULL_CHECK=1`. Page-reader providers, ink-checked
   drawn-content pages and region or chart crops keep the 150 dpi PNG (a reader's with the same smaller-render retry);
   `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG everywhere. The model's render is recorded under its own
   `vision-page-N` slot, never the published `page-N` image. The settings are checked by the worker preflight.
