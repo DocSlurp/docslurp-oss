@@ -289,8 +289,9 @@ export interface ImageDownscaleResult {
  * provider stages `input` (the stored upload, never decoded on the host), decodes it under its own pixel, byte and memory
  * caps, and writes a baseline JPEG to `output` whose long edge is at most `maxLongEdgePx` and whose size is at most
  * `maxBytes`. An input the provider refuses (malformed, too many pixels, a decompression bomb, an unsupported format) throws
- * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Errors
- * carry `usage` when compute was spent.
+ * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Every VM
+ * run returns or throws its `usage` receipt (on the error or its `cause`); a run without one is logged and counted as
+ * unrecorded spend at `maxCostCents` (lib/raster-fit.ts).
  */
 export interface ImageDownscaleProvider {
   id: string;

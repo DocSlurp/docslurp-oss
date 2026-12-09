@@ -4,9 +4,13 @@
  * (lib/raster-fit.ts; the worker never decodes it), or, when that is impossible (no provider where only VMs parse, or the VM
  * refuses the input), refused with `VisionImageTooLargeError`, a model refusal (isVisionModelRefusal) that degrades the page:
  * it keeps its own text instead of a provider's 413 or 400. Images the pipeline already bounded (renderSelectedPages) pass
- * with a stat and the bounded header read the runtime already runs on every image it sends.
+ * with a stat and the bounded header read the runtime already runs on every image it sends. A fit is reused by later calls in
+ * this process for the same organization, content and bounds (a page's read, region and table calls, a task retry), and
+ * concurrent calls share one VM job.
  */
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { copyFile, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -14,11 +18,12 @@ import {
   fitRasterUpload,
   isRasterFitRefusal,
   rasterFitReason,
+  RASTER_FIT_MIN_BYTES,
   RasterFitUnavailableError,
   readImageHeaderSize,
-  VISION_IMAGE_MIN_BYTES,
 } from "./raster-fit.js";
-import { VisionRequestStatusError } from "../tools/vision-stream.js";
+import { currentPerfContext } from "./perf-context.js";
+import { findVisionBilledUsage, VisionRequestStatusError } from "../tools/vision-stream.js";
 
 /** Long edge of the one smaller retry after a provider refuses an image for its size. */
 export const VISION_IMAGE_RETRY_MAX_EDGE_PX = 2_048;
@@ -44,6 +49,60 @@ export interface VisionImageBounds {
 export interface VisionImage {
   imagePath: string;
   mimeType?: string;
+}
+
+/** Fitted images kept in this process for reuse across vision calls (each up to the byte budget, so at most ~200 MB). */
+const SHARED_FITS_MAX = 64;
+let sharedFitDir: Promise<string> | null = null;
+const sharedFits = new Map<string, Promise<string>>();
+
+async function sha256File(file: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+/**
+ * One fit per organization, content and bounds in this process: concurrent and later calls share its output (copied into
+ * each call's own directory, so an eviction never removes a file a call is sending). The organization (else the document)
+ * is part of the key, so one organization's fit is never served to another.
+ */
+function sharedFit(key: string, run: (output: string) => Promise<boolean>): Promise<string | null> {
+  const existing = sharedFits.get(key);
+  if (existing) {
+    // Most recently used last.
+    sharedFits.delete(key);
+    sharedFits.set(key, existing);
+    return existing;
+  }
+  const fit = (async () => {
+    sharedFitDir ??= mkdtemp(path.join(tmpdir(), "docslurp-vision-fits-"));
+    const output = path.join(await sharedFitDir, `${key}.jpg`);
+    if (!(await run(output))) throw new LocalPassThrough();
+    return output;
+  })();
+  sharedFits.set(key, fit);
+  fit.catch(() => { if (sharedFits.get(key) === fit) sharedFits.delete(key); });
+  while (sharedFits.size > SHARED_FITS_MAX) {
+    const [oldestKey, oldest] = sharedFits.entries().next().value!;
+    sharedFits.delete(oldestKey);
+    oldest.then((file) => rm(file, { force: true }), () => undefined).catch(() => undefined);
+  }
+  return fit.catch((error) => {
+    if (error instanceof LocalPassThrough) return null;
+    throw error;
+  });
+}
+
+/** Local development with no provider: the image is sent as it is (fitRasterUpload logged it); never cached. */
+class LocalPassThrough extends Error {}
+
+/** Test hook: forget this process's shared fits. */
+export async function resetSharedVisionImageFitsForTest(): Promise<void> {
+  sharedFits.clear();
+  const dir = sharedFitDir;
+  sharedFitDir = null;
+  if (dir) await rm(await dir.catch(() => ""), { recursive: true, force: true }).catch(() => undefined);
 }
 
 /**
@@ -78,18 +137,37 @@ export class VisionImageFits {
     this.dir ??= mkdtemp(path.join(tmpdir(), "docslurp-vision-fit-"));
     const output = path.join(await this.dir, `fit-${++this.count}.jpg`);
     const edge = Math.min(bounds.maxLongEdgePx, bounds.targetLongEdgePx ?? bounds.maxLongEdgePx);
+    const context = currentPerfContext();
+    const scope = context?.orgId ?? context?.documentId ?? "unscoped";
+    const key = createHash("sha256").update(`${scope}\u0000${await sha256File(image.imagePath)}\u0000${edge}\u0000${bounds.maxBytes}`).digest("hex");
+    let elapsedMs = 0;
+    let fittedSize = "";
     try {
-      const fitted = await fitRasterUpload({
-        input: image.imagePath, output, sourceBytes: info.size, maxLongEdgePx: edge, maxBytes: bounds.maxBytes,
-        ...(signal ? { signal } : {}),
+      const shared = await sharedFit(key, async (sharedOutput) => {
+        const fitted = await fitRasterUpload({
+          input: image.imagePath, output: sharedOutput, sourceBytes: info.size, maxLongEdgePx: edge, maxBytes: bounds.maxBytes,
+          ...(signal ? { signal } : {}),
+        });
+        if (!fitted) return false;
+        elapsedMs = fitted.elapsedMs;
+        fittedSize = `${fitted.result.width}x${fitted.result.height} output_bytes=${fitted.result.bytes}`;
+        return true;
       });
       // Local development with no provider: sent as it is (fitRasterUpload logged it).
-      if (!fitted) return image;
+      if (!shared) return image;
+      await copyFile(shared, output);
+      // Re-checked as sent: within the exact byte budget and the edge, by its own bounded header.
+      const sent = await stat(output);
+      const header = await readImageHeaderSize(output);
+      if (rasterFitReason({ bytes: sent.size, size: header, maxBytes: bounds.maxBytes, maxLongEdgePx: edge }) !== null) {
+        throw new VisionImageTooLargeError("fitted output outside its bounds");
+      }
       console.warn(`[vision-image-guard] fitted reason=${reason} source_bytes=${info.size} ` +
-        `source=${size?.widthPx ?? "?"}x${size?.heightPx ?? "?"} output=${fitted.result.width}x${fitted.result.height} ` +
-        `output_bytes=${fitted.result.bytes} edge=${edge} max_bytes=${bounds.maxBytes} elapsed_ms=${fitted.elapsedMs}`);
+        `source=${size?.widthPx ?? "?"}x${size?.heightPx ?? "?"} output=${fittedSize || "reused"} ` +
+        `edge=${edge} max_bytes=${bounds.maxBytes} elapsed_ms=${elapsedMs}`);
       return { imagePath: output, mimeType: "image/jpeg" };
     } catch (error) {
+      if (error instanceof VisionImageTooLargeError) throw error;
       if (error instanceof RasterFitUnavailableError || isRasterFitRefusal(error)) {
         console.error(`[vision-image-guard] refused reason=${reason} source_bytes=${info.size}: ${error instanceof Error ? error.name : "error"}; nothing sent`);
         throw new VisionImageTooLargeError(reason, { cause: error });
@@ -106,42 +184,60 @@ export class VisionImageFits {
   }
 }
 
+/** A model's image limit below what a fit can produce (lib/raster-fit.ts): refused loudly, never sent over it. */
+export class UnsupportedModelImageLimitsError extends Error {
+  constructor(detail: string) {
+    super(`model image limits are below what a fit can produce (${detail})`);
+    this.name = "UnsupportedModelImageLimitsError";
+  }
+}
+
 /**
  * One model's image bounds: the global bounds (`DOCSLURP_VISION_IMAGE_MAX_BYTES`, the hard long edge), lowered by the model's
  * own limits (VisionModelProfile.imageLimits), never raised; fitted to the smaller of the model's recommended edge and its
- * request profile's edge, when either is set.
+ * request profile's edge, when either is set. A model limit below what a fit can meet (64 KiB, a 256 px edge) throws
+ * UnsupportedModelImageLimitsError rather than being raised to it.
  */
 export function modelImageBounds(
   global: { maxBytes: number; maxLongEdgePx: number },
   limits: { maxBytes?: number; maxLongEdgePx?: number; recommendedLongEdgePx?: number } | undefined,
   requestProfileEdgePx?: number,
 ): VisionImageBounds {
-  const bounded = (value: number | undefined, min: number, max: number) =>
-    value !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : max;
-  const maxLongEdgePx = bounded(limits?.maxLongEdgePx, 256, global.maxLongEdgePx);
+  const hard = (value: number | undefined, min: number, max: number, name: string) => {
+    if (value === undefined || !Number.isFinite(value)) return max;
+    const floored = Math.floor(value);
+    if (floored < min) throw new UnsupportedModelImageLimitsError(`${name}=${value}, at least ${min}`);
+    return Math.min(max, floored);
+  };
+  const maxLongEdgePx = hard(limits?.maxLongEdgePx, 256, global.maxLongEdgePx, "maxLongEdgePx");
   const targets = [limits?.recommendedLongEdgePx, requestProfileEdgePx].filter((edge): edge is number => edge !== undefined && Number.isFinite(edge));
   return {
     maxLongEdgePx,
-    maxBytes: bounded(limits?.maxBytes, VISION_IMAGE_MIN_BYTES, global.maxBytes),
-    ...(targets.length > 0 ? { targetLongEdgePx: bounded(Math.min(...targets), 256, maxLongEdgePx) } : {}),
+    maxBytes: hard(limits?.maxBytes, RASTER_FIT_MIN_BYTES, global.maxBytes, "maxBytes"),
+    ...(targets.length > 0 ? { targetLongEdgePx: Math.min(maxLongEdgePx, Math.max(256, Math.floor(Math.min(...targets)))) } : {}),
   };
 }
 
-/** A provider refused the request for the image's size: a 413, a 400 (retried only when a smaller image differs), or the text. */
+/**
+ * A provider refused the request for the image's size, and was not billed for it: a 413, a 400 whose body names the image's
+ * size (VisionRequestStatusError.imageSizeRefusal), or an error whose message says so. A generic 400, or any refusal that
+ * carries billed usage, is not one: retrying it would resend for nothing or lose the billed error.
+ */
 export function isImageSizeRejection(error: unknown): boolean {
+  if (findVisionBilledUsage(error)) return false;
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
-    if (current instanceof VisionRequestStatusError && (current.status === 413 || current.status === 400)) return true;
+    if (current instanceof VisionRequestStatusError) return current.imageSizeRefusal;
     const message = (current as { message?: unknown }).message;
     if (typeof message === "string" && /(image|payload|request entity|file)[^.]{0,40}too large|image[^.]{0,60}exceeds/i.test(message)) return true;
   }
   return false;
 }
 
-/** The bounds of the one retry after a size refusal: two thirds of the edge (at most 2048) and half the budget (at least 1 MiB). */
+/** The bounds of the one retry after a size refusal: two thirds of the edge (at most 2048) and half the budget (at least 64 KiB). */
 export function smallerImageBounds(bounds: VisionImageBounds): VisionImageBounds {
   const edge = Math.min(bounds.maxLongEdgePx, bounds.targetLongEdgePx ?? bounds.maxLongEdgePx);
   return {
     maxLongEdgePx: Math.max(256, Math.min(VISION_IMAGE_RETRY_MAX_EDGE_PX, Math.floor((edge * 2) / 3))),
-    maxBytes: Math.max(VISION_IMAGE_MIN_BYTES, Math.floor(bounds.maxBytes / 2)),
+    maxBytes: Math.max(RASTER_FIT_MIN_BYTES, Math.floor(bounds.maxBytes / 2)),
   };
 }

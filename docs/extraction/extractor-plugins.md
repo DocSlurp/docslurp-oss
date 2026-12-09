@@ -120,16 +120,19 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   `width`, `height`, `sourceWidth`, `sourceHeight`, `bytes` equal to the file's size). Throw an error with
   `rasterFitRefused: true` (and `usage`) when the input is refused (malformed, too many pixels, a decompression bomb):
   the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Every image
-  a model reads is bounded, whatever stage reads it: an upload over `DOCSLURP_VISION_IMAGE_MAX_BYTES` (default 3 MiB, 1 to
-  4 MiB), over the long edge (the vision model's profile edge, else `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE`, default 3072)
-  or whose PNG/JPEG header cannot be sized is fitted, and so is a page render over the byte budget; the fitted JPEG is
-  cached once per document and edge. Small, in-bounds uploads start no VM job. The vision runtime checks again before
-  every hosted request (a model profile's `imageLimits` can lower both bounds) and, after a 413 or a size refusal, fits the
-  image smaller and retries once. Without a provider a deployment that parses only in VMs refuses such images (the page
-  degrades); local development sends them as they are. PDF pages are not fitted afterwards: a page a model reads is
-  rendered in the parser VM straight at its target size and format (`DOCSLURP_VISION_PAGE_LONG_EDGE`, default 2048, lowered
-  to the model profile's edge; `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85,
-  or `png`), so it needs no second encode and no fit job. `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG.
+  a model reads is bounded: an upload a stage sends to a model that is over `DOCSLURP_VISION_IMAGE_MAX_BYTES` (default
+  3 MiB, 1 to 4 MiB), over `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (default 3072) or whose PNG/JPEG header cannot be sized
+  is fitted to the model profile's edge (else that long edge), and the JPEG is cached once per document, edge and byte
+  budget. A smaller profile edge alone never starts a fit, and small, in-bounds uploads start no VM job. Stages that only
+  store or show an image keep it as uploaded, and PDF page renders are never refitted. The vision runtime checks every
+  image again before each hosted request (a model profile's `imageLimits` can lower both bounds), fits one that is over
+  them, and after a 413 or a 400 that names the image's size, fits it smaller and retries once. The fitted output must be
+  within the exact byte budget and its JPEG frame header must match the provider's result. Every VM run returns or throws
+  its usage receipt; a run without one is logged as unrecorded spend. Without a provider a deployment that parses only in
+  VMs refuses such images (the page degrades); local development sends them as they are. A PDF page a model reads is rendered
+  in the parser VM straight at its target size and format (`DOCSLURP_VISION_PAGE_LONG_EDGE`, default 2048, lowered to the
+  model profile's edge; `DOCSLURP_VISION_PAGE_FORMAT`, `jpeg` by default at `DOCSLURP_VISION_PAGE_JPEG_QUALITY` 85, or `png`),
+  so it needs no second encode and no fit job; `DOCSLURP_VISION_PAGE_RENDER=legacy` restores the 150 dpi PNG.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

@@ -1976,7 +1976,8 @@ export class VisionExtractStage implements Stage {
     let regionPath: string | undefined;
     try {
       const edge = autoTableReadLongEdge();
-      if (edge !== undefined) {
+      // An image upload has no render: its page image is the upload itself (read below, bounded at the send).
+      if (edge !== undefined && sniffedPdf(document)) {
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [1], maxLongEdgePx: edge, signal });
         if (!raster || raster.customerOriginal || raster.mimeType !== "image/png") return output;
         regionPath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
@@ -2169,7 +2170,7 @@ export class VisionExtractStage implements Stage {
         ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
         ...(target ? { target } : {}),
         ...(rasterUpload ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
-          ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-downscale", pageNumber: 1 } }) } } : {}),
+          ...event, metadata: { ...event.metadata, documentId: document.id, stage: this.name, operation: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,
       });
     } catch (error) {

@@ -237,7 +237,8 @@ describe("PdfRasterCache", () => {
       uri(key: string) { return `s3://test/${key}`; },
     };
     const runner = { async pdfPageSizes() { throw new Error("no pdfinfo"); }, async renderPdfPageRange() { throw new Error("no render"); }, async run() { throw new Error("no command"); } };
-    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2044, 3)]);
+    const { jpegWithSize } = await import("../test/jpeg-header.js");
+    const jpeg = jpegWithSize(2304, 3072, 2048);
     const downscale = vi.fn(async (_input: string, output: string, _options: { maxLongEdgePx: number; maxBytes: number }) => {
       await writeFile(output, jpeg);
       return { result: { mimeType: "image/jpeg" as const, width: 2304, height: 3072, sourceWidth: 6000, sourceHeight: 8000, bytes: jpeg.length },
@@ -254,7 +255,7 @@ describe("PdfRasterCache", () => {
       expect(downscale).toHaveBeenCalledOnce();
       expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 3072 });
       expect(page).toMatchObject({ mimeType: "image/jpeg", widthPx: 2304, heightPx: 3072, sizeBytes: jpeg.length, customerOriginal: true });
-      expect(page!.artifactKey).toMatch(/\/fit-edge3072-max3145728\/page-1\.jpg$/);
+      expect(page!.artifactKey).toMatch(/\/fit-jpeg-edge3072-max3145728\/page-1\.jpg$/);
       expect(artifacts.get(page!.artifactKey)).toEqual({ bytes: jpeg, mimeType: "image/jpeg" });
       expect(recordUsage).toHaveBeenCalledOnce();
 

@@ -178,16 +178,11 @@ describe("PDF page renders at a model target", () => {
     expect(legacyPage!.artifactKey).toMatch(/\/v2-150dpi\/page-1\.png$/);
   });
 
-  it("fits a JPEG render over the byte budget in the VM under its own sibling key", async () => {
-    downscale.mockImplementation(async (_input: string, output: string) => {
-      const fitted = jpeg(8192);
-      await writeFile(output, fitted);
-      return { result: { mimeType: "image/jpeg", width: 1500, height: 1940, sourceWidth: 1583, sourceHeight: 2048, bytes: fitted.length }, usage: { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 } };
-    });
+  it("never refits a render here: one over the byte budget is stored as rendered for the vision guard to bound", async () => {
     const runner = pdfRunner({ ext: "jpg", bytes: jpeg(5 * 1024 * 1024) });
     const [page] = await renderPdf(runner, { target });
-    expect(downscale).toHaveBeenCalledOnce();
-    expect(page!.artifactKey).toMatch(/\/v3-target2048-jpeg85\/page-1\.fit\.jpg$/);
-    expect(page).toMatchObject({ mimeType: "image/jpeg", sizeBytes: 8192 });
+    expect(downscale).not.toHaveBeenCalled();
+    expect(page!.artifactKey).toMatch(/\/v3-target2048-jpeg85\/page-1\.jpg$/);
+    expect(page).toMatchObject({ mimeType: "image/jpeg", sizeBytes: 5 * 1024 * 1024 });
   });
 });
