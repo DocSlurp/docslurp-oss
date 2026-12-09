@@ -214,6 +214,14 @@ export interface AutomaticCallRoute {
   readonly minInputTokens?: number;
   /** Images one call sends: each may be billed a listed per-image fee. */
   readonly images?: number;
+  /**
+   * `price-sorted`: the request sends its hosts as `provider.only` with `sort: "price"` and `allow_fallbacks`, so
+   * OpenRouter serves it on the cheapest reachable host and moves to the next host only when that one fails or is
+   * throttled. The gate then prices the call at that first-choice host, not the dearest one: a failover read on a
+   * dearer host is still bounded by `max_price`, and availability is worth that occasional lower margin. Absent: the
+   * dearest reachable host.
+   */
+  readonly failover?: "price-sorted";
 }
 
 /** Why the system makes the call: what the provider's billed value may depend on (a retry may bill nothing new). */
@@ -253,6 +261,9 @@ function routeBilling(route: AutomaticCallRoute): "openrouter" | "direct" | "pri
 const validPrice = (price: TokenPrice | null | undefined): price is TokenPrice => !!price
   && Number.isFinite(price.inputUsdPerMTok) && price.inputUsdPerMTok >= 0
   && Number.isFinite(price.outputUsdPerMTok) && price.outputUsdPerMTok >= 0;
+
+/** Tokens of a typical page read, used only to rank hosts the way OpenRouter's price sort does. */
+const PAGE_SHAPE = Object.freeze({ input: 2_500, output: 1_000 });
 
 /**
  * The highest price the route can be billed at `at`, or the reason it is unknown. Each component (input, output) is
@@ -296,6 +307,7 @@ export function automaticRouteWorstPrice(
   if (reachable.length === 0) return cap ? fromCap("cap") : { unknown: "no listed endpoint the route allows" };
   if (reachable.some((endpoint) => !endpoint.priced)) return cap ? fromCap("cap") : { unknown: "an allowed endpoint has an unreadable price" };
   let input = 0, output = 0, requestUsd = 0, imageUsd = 0;
+  let firstChoice: { weight: number; input: number; output: number; requestUsd: number; imageUsd: number } | null = null;
   for (const endpoint of reachable) {
     const floored = withPriceScheduleFloor(model, endpoint.endpoint, options.at, endpointPriceAt(endpoint, options.at, options.promptTokens));
     const timeVarying = endpoint.overrides.length > 0 || MODEL_PRICE_SCHEDULES.some((schedule) =>
@@ -310,6 +322,17 @@ export function automaticRouteWorstPrice(
     output = Math.max(output, floored.outputUsdPerMTok);
     requestUsd = Math.max(requestUsd, endpoint.requestUsd ?? 0);
     imageUsd = Math.max(imageUsd, endpoint.imageUsd ?? 0);
+    // OpenRouter's price sort, approximated on a page-shaped call (a page image and prompt in, a page of Markdown out).
+    const weight = floored.inputUsdPerMTok * PAGE_SHAPE.input + floored.outputUsdPerMTok * PAGE_SHAPE.output
+      + (endpoint.requestUsd ?? 0) * 1e6 + (endpoint.imageUsd ?? 0) * 1e6;
+    if (!firstChoice || weight < firstChoice.weight) {
+      firstChoice = { weight, input: floored.inputUsdPerMTok, output: floored.outputUsdPerMTok,
+        requestUsd: endpoint.requestUsd ?? 0, imageUsd: endpoint.imageUsd ?? 0 };
+    }
+  }
+  if (route.failover === "price-sorted" && firstChoice && (firstChoice.input > 0 || firstChoice.output > 0)) {
+    return { price: { inputUsdPerMTok: firstChoice.input, outputUsdPerMTok: firstChoice.output }, source: "listing-first-choice",
+      requestUsd: firstChoice.requestUsd, imageUsd: firstChoice.imageUsd };
   }
   if (input === 0 && output === 0 && cap) {
     // Every allowed host is above the cap (the call cannot route) or free: the cap still bounds it.

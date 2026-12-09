@@ -9,7 +9,9 @@ import {
   RASTER_FIT_MAX_BYTES,
   RasterFitRefusedError,
   RasterFitUnavailableError,
+  acquireRasterFitSlotForTest,
   fitRasterUpload,
+  rasterFitGateForTest,
   isRasterFitRefusal,
   modelImageTarget,
   rasterFitReason,
@@ -284,6 +286,96 @@ describe("fitRasterUpload", () => {
     await Promise.all([1, 2, 3].map((n) => run({ output: path.join(dir, `fit-${n}.jpg`), env })));
     expect(downscale).toHaveBeenCalledTimes(3);
     expect(peak).toBe(1);
+  });
+});
+
+describe("fit gate handoff", () => {
+  const env = { DOCSLURP_IMAGE_FIT_CONCURRENCY: "1" };
+
+  it("hands a released permit to the oldest waiter: a new arrival during the handoff waits (never two at a limit of one)", async () => {
+    const releaseA = await acquireRasterFitSlotForTest(env);
+    const waitingB = acquireRasterFitSlotForTest(env);
+    expect(rasterFitGateForTest()).toEqual({ running: 1, waiting: 1 });
+    releaseA();
+    // B holds the permit before its continuation runs; C, arriving now, must queue.
+    const waitingC = acquireRasterFitSlotForTest(env);
+    expect(rasterFitGateForTest()).toEqual({ running: 1, waiting: 1 });
+    const releaseB = await waitingB;
+    expect(rasterFitGateForTest()).toEqual({ running: 1, waiting: 1 });
+    releaseB();
+    const releaseC = await waitingC;
+    expect(rasterFitGateForTest()).toEqual({ running: 1, waiting: 0 });
+    releaseC();
+    expect(rasterFitGateForTest()).toEqual({ running: 0, waiting: 0 });
+  });
+
+  it("a waiter cancelled after the handoff passes its permit on and never dispatches", async () => {
+    register();
+    const releaseA = await acquireRasterFitSlotForTest(env);
+    const controller = new AbortController();
+    const cancelled = fitRasterUpload({ input: path.join(dir, "u.png"), output: path.join(dir, "b.jpg"), sourceBytes: 1024, maxLongEdgePx: 3072,
+      recordUsage: vi.fn(), signal: controller.signal, env });
+    const queued = acquireRasterFitSlotForTest(env);
+    await Promise.resolve();
+    expect(rasterFitGateForTest().waiting).toBe(2);
+    // Granted and cancelled in the same tick, before its continuation runs.
+    releaseA();
+    controller.abort(new Error("caller cancelled"));
+    await expect(cancelled).rejects.toThrow("caller cancelled");
+    expect(downscale).not.toHaveBeenCalled();
+    const releaseNext = await queued;
+    expect(rasterFitGateForTest()).toEqual({ running: 1, waiting: 0 });
+    releaseNext();
+    expect(rasterFitGateForTest()).toEqual({ running: 0, waiting: 0 });
+  });
+});
+
+describe("unreceipted fits", () => {
+  const run = (over: Partial<Parameters<typeof fitRasterUpload>[0]> = {}) => fitRasterUpload({
+    input: path.join(dir, "upload.png"), output: path.join(dir, "fit.jpg"), sourceBytes: 60 * 1024 * 1024, maxLongEdgePx: 3072, recordUsage: vi.fn(), ...over,
+  });
+  beforeEach(() => { vi.spyOn(console, "error").mockImplementation(() => undefined); });
+
+  it("writes one conservative, estimated ledger event for a dispatch without a receipt", async () => {
+    register();
+    downscale.mockImplementation(async (_input, out) => { await writeFile(out, JPEG); return { result: result() }; });
+    const recordUsage = vi.fn();
+    await run({ recordUsage });
+    expect(recordUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      provider: "test-downscale", metric: "image-downscale", costCents: 1,
+      metadata: expect.objectContaining({ estimated: true, unreceipted: true, reason: "missing-receipt", attemptId: expect.any(String) }),
+    }));
+  });
+
+  it("records a receipt-less success that then fails output validation once, not twice", async () => {
+    register();
+    downscale.mockImplementation(async (_input, out) => { await writeFile(out, PNG); return { result: result() }; });
+    const recordUsage = vi.fn();
+    await expect(run({ recordUsage })).rejects.toBeInstanceOf(RasterFitRefusedError);
+    expect(recordUsage).toHaveBeenCalledOnce();
+    expect(recordUsage.mock.calls[0]![0].metadata).toMatchObject({ unreceipted: true, reason: "missing-receipt" });
+  });
+
+  it("ledgers a cancellation after dispatch without a receipt as estimated spend, in the stage's scoped ledger", async () => {
+    register();
+    const controller = new AbortController();
+    downscale.mockImplementation(async () => { controller.abort(new Error("cancelled")); throw new Error("aborted"); });
+    const pushUsage = vi.fn();
+    await expect(runWithPerfContext({ runId: "run-1", orgId: "org-1", documentId: "doc-1", scope: "document", stageName: "vision-extract", pushPerformance: () => {}, pushUsage },
+      () => fitRasterUpload({ input: path.join(dir, "upload.png"), output: path.join(dir, "fit.jpg"), sourceBytes: 1024, maxLongEdgePx: 3072, signal: controller.signal }))).rejects.toThrow("aborted");
+    expect(pushUsage).toHaveBeenCalledOnce();
+    expect(pushUsage.mock.calls[0]![0]).toMatchObject({ metric: "image-downscale", costCents: 1,
+      metadata: expect.objectContaining({ unreceipted: true, estimated: true, reason: "cancelled", documentId: "doc-1" }) });
+  });
+
+  it("records nothing for a fit cancelled before dispatch", async () => {
+    register();
+    const controller = new AbortController();
+    controller.abort(new Error("cancelled early"));
+    const recordUsage = vi.fn();
+    await expect(run({ recordUsage, signal: controller.signal })).rejects.toThrow("cancelled early");
+    expect(downscale).not.toHaveBeenCalled();
+    expect(recordUsage).not.toHaveBeenCalled();
   });
 });
 

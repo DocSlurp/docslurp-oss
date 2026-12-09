@@ -108,7 +108,7 @@ describe("vision host sets", () => {
     }
   });
 
-  it("prices the default read at the dearest host its best band reaches, not the dearest host of its profile", () => {
+  it("sends the default read over every measured host and prices it at the first-choice host", () => {
     const glm = GLM_53_FLASH_HOST_SET;
     // The 2026-12-04 listing of the routed hosts.
     setEndpointPricesForTests({ [glm.model]: { endpoints: [
@@ -124,15 +124,23 @@ describe("vision host sets", () => {
     ] } });
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
     const uri = `llm://openrouter/${glm.model}`;
-    const best = automaticCallMarginDecision("page-transcription", cappedVisionAutomaticRoute(uri, visionPrimaryCeiling(uri)), { env: {} });
-    // Wafer us is listed but excluded, so the dearest routed host under the best band is Pareto Inference.
-    expect(best).toMatchObject({ allowed: true, priceSource: "listing", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
+    const ceiling = visionPrimaryCeiling(uri)!;
+    // Every measured host is reachable: max_price is the model's list price, so OpenRouter can fail over.
+    expect(ceiling).toMatchObject(glm.wide);
+    expect([...ceiling.hosts]).toEqual(routedVisionHosts(glm));
+    expect(ceiling.hosts.length).toBeGreaterThan(1);
+    const route = cappedVisionAutomaticRoute(uri, ceiling);
+    expect(route.failover).toBe("price-sorted");
+    // Priced at the host OpenRouter's price sort serves first (Pareto Inference; Wafer us is listed but not routed).
+    const first = automaticCallMarginDecision("page-transcription", route, { env: {} });
+    expect(first).toMatchObject({ allowed: true, priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
+    // A route without failover is still priced at its dearest reachable host.
     const whole = automaticCallMarginDecision("page-transcription", visionAutomaticRoute(uri), { env: {} });
     expect(whole).toMatchObject({ allowed: false, price: { inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 } });
-    // Without a fresh listing the best band is priced at its ceiling, still with no per-image fee.
+    // Without a fresh listing it is priced at its cap (the list price), with no per-image fee: never under-priced.
     setEndpointPricesForTests(null);
-    const capped = automaticCallMarginDecision("page-transcription", cappedVisionAutomaticRoute(uri, visionPrimaryCeiling(uri)), { env: {} });
-    expect(capped).toMatchObject({ allowed: true, priceSource: "cap", price: glm.best });
+    const capped = automaticCallMarginDecision("page-transcription", route, { env: {} });
+    expect(capped).toMatchObject({ priceSource: "cap", price: glm.wide });
   });
 
   it("keeps an unlisted host only with a served probe at or under the wide band, and never routes an excluded one", () => {

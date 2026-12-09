@@ -26,7 +26,7 @@ import {
   visionModelProfile,
 } from "./vision-model-profiles.js";
 import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
-import { findVisionGuardStop, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
+import { findVisionGuardStop, VisionGuardStopError, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import {
   attachVisionServedRoute,
   configuredOpenAiBaseUrl,
@@ -512,9 +512,9 @@ export async function executeVisionRuntime(args: {
   let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
   const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
   let preparingPrimary = false;
-  // The built-in page reader is an automatic pick, sent under its model's best-priced band (vision-host-sets.ts:
-  // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
-  // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
+  // The built-in page reader is an automatic pick, sent over every measured host of its model (vision-host-sets.ts:
+  // `max_price` at the model's list price) so OpenRouter fails over from the cheapest host to the others, and priced at
+  // that first-choice host (automatic-call-margin.ts `failover`). A model with no host set keeps its catalog route.
   // A table page read goes under its member's own ceiling (the model's wide band: all its measured hosts).
   const tableCeiling = args.tablePage ? poolMemberCeilings(args.tablePage.member)[0] ?? null : null;
   const primaryCeiling = args.tablePage ? tableCeiling
@@ -636,8 +636,11 @@ export async function executeVisionRuntime(args: {
       // route's ceiling). A member may name a narrower ceiling (its model's best band, poolMemberCeilings): sent under
       // the widest one the gate admits. The request the primary just failed with (same model, same ceiling) is not
       // sent again.
+      // After an outage, a same-model step whose hosts the primary already reached (OpenRouter failed over among them)
+      // and whose ceiling is no wider is not sent again.
       const sameAsPrimary = (candidate: OcrEscalationPriceCeiling | null) => step.uri === selected.modelUri && primaryCeiling !== null
-        && candidate !== null && candidate.inputUsdPerMTok === primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok === primaryCeiling.outputUsdPerMTok;
+        && candidate !== null && candidate.inputUsdPerMTok <= primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok <= primaryCeiling.outputUsdPerMTok
+        && candidate.hosts.every((host) => primaryCeiling.hosts.includes(host));
       const named: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
       const ceilings = named.length === 0 ? [null] : named.filter((candidate) => !(outage && sameAsPrimary(candidate)));
       if (ceilings.length === 0) { skip(outage ?? "routing"); continue; }
@@ -789,6 +792,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
     admit: () => gate.admit({ weightCents, route: key }),
     failed: () => gate.failed(),
     unbilled: (kind, detail) => gate.unbilled(kind, detail),
+    knownDenial: () => gate.knownDenial?.() ?? null,
     observed: async (usage) => {
       if (!key) return;
       const tokenCents = visionListPriceCents(route.model, usage) ?? 0;
@@ -810,6 +814,12 @@ type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
   "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
 > & { transcription: boolean; imageFits?: VisionImageFits };
+
+/** Throws the gate's refusal when its cached state already decides it (VisionRequestGate.knownDenial). */
+function assertNoKnownDenial(gate: VisionRequestGate | null | undefined): void {
+  const stop = gate?.knownDenial?.();
+  if (stop) throw new VisionGuardStopError(stop);
+}
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
 export interface VisionPriceCeiling {
@@ -861,6 +871,8 @@ async function runRouteVisionRequest(
     const bounds = modelImageBounds({ maxLongEdgePx: target.triggerLongEdgePx, maxBytes: target.maxBytes },
       visionModelProfile(model)?.imageLimits, visionRequestProfileForRoute(route)?.maxLongEdgePx);
     const original = { imagePath: args.imagePath, ...(args.mimeType ? { mimeType: args.mimeType } : {}) };
+    // A request the gate would already refuse (cached state, no round trip) buys no fit: the same refusal, before any spend.
+    assertNoKnownDenial(args.gate);
     const image = await args.imageFits.bound(original, bounds, args.signal);
     let result: VisionRequestResult;
     try {
@@ -870,7 +882,9 @@ async function runRouteVisionRequest(
       // original) and sent once more. A billed refusal, a generic 400 and a single-attempt call keep their own error, so its
       // billed usage reaches the caller; an image already within the smaller bounds is not resent.
       if (args.signal?.aborted || args.singleAttempt || !isImageSizeRejection(error)) throw error;
-      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing.
+      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing, and a
+      // request the gate now refuses (the size refusal used its last ticket) buys no second fit.
+      if (args.gate?.knownDenial?.()) throw error;
       const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal).catch(() => null);
       if (!smaller) throw error;
       if (smaller.imagePath === image.imagePath || smaller.imagePath === original.imagePath) throw error;

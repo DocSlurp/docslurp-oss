@@ -17,13 +17,14 @@ import path from "node:path";
 import {
   fitRasterUpload,
   isRasterFitRefusal,
+  rasterFitPreflight,
   rasterFitReason,
   RASTER_FIT_MIN_BYTES,
   RasterFitUnavailableError,
   readImageHeaderSize,
 } from "./raster-fit.js";
 import { currentPerfContext } from "./perf-context.js";
-import { findVisionBilledUsage, VisionRequestStatusError } from "../tools/vision-stream.js";
+import { findVisionBilledUsage, isImageSizeRefusalBody, VisionRequestStatusError } from "../tools/vision-stream.js";
 
 /** Long edge of the one smaller retry after a provider refuses an image for its size. */
 export const VISION_IMAGE_RETRY_MAX_EDGE_PX = 2_048;
@@ -54,7 +55,20 @@ export interface VisionImage {
 /** Fitted images kept in this process for reuse across vision calls (each up to the byte budget, so at most ~200 MB). */
 const SHARED_FITS_MAX = 64;
 let sharedFitDir: Promise<string> | null = null;
-const sharedFits = new Map<string, Promise<string>>();
+let sharedFitGeneration = 0;
+
+/** A settled fit: removed only once it is evicted and no borrower still holds it. */
+interface SettledFit { file: string; pins: number; evicted: boolean }
+/** A borrower of an in-flight fit; pinned (holding `entry`) from the moment the fit settles. */
+interface FitBorrower { entry?: SettledFit }
+/**
+ * One VM job shared by every borrower waiting for it. It runs under its own signal: one borrower's cancellation detaches
+ * only that borrower, and the job is cancelled when the last one leaves.
+ */
+interface InflightFit { promise: Promise<SettledFit | null>; borrowers: Set<FitBorrower>; controller: AbortController }
+
+const settledFits = new Map<string, SettledFit>();
+const inflightFits = new Map<string, InflightFit>();
 
 async function sha256File(file: string): Promise<string> {
   const hash = createHash("sha256");
@@ -62,47 +76,131 @@ async function sha256File(file: string): Promise<string> {
   return hash.digest("hex");
 }
 
+function unpin(entry: SettledFit): void {
+  entry.pins -= 1;
+  if (entry.evicted && entry.pins <= 0) void rm(entry.file, { force: true }).catch(() => undefined);
+}
+
+function settle(key: string, file: string, borrowers: Set<FitBorrower>): SettledFit {
+  // Pinned for every borrower still waiting, before any of them resumes: an eviction in between cannot remove it.
+  const entry: SettledFit = { file, pins: borrowers.size, evicted: false };
+  for (const borrower of borrowers) borrower.entry = entry;
+  const previous = settledFits.get(key);
+  if (previous) evict(key, previous);
+  settledFits.set(key, entry);
+  while (settledFits.size > SHARED_FITS_MAX) {
+    const [oldestKey, oldest] = settledFits.entries().next().value!;
+    evict(oldestKey, oldest);
+  }
+  return entry;
+}
+
+function evict(key: string, entry: SettledFit): void {
+  if (settledFits.get(key) === entry) settledFits.delete(key);
+  entry.evicted = true;
+  if (entry.pins <= 0) void rm(entry.file, { force: true }).catch(() => undefined);
+}
+
+/** A file borrowed from the shared fits: copy it, then `release` it (once). */
+interface BorrowedFit { file: string; release: () => void }
+
 /**
- * One fit per organization, content and bounds in this process: concurrent and later calls share its output (copied into
- * each call's own directory, so an eviction never removes a file a call is sending). The organization (else the document)
- * is part of the key, so one organization's fit is never served to another.
+ * One fit per organization, content and bounds in this process: concurrent and later calls share its output, each copying
+ * it into its own directory while it is pinned (an eviction never removes a file a borrower still holds). Every fit writes
+ * its own file (a generation number in the name), so an old entry's removal never touches a newer one. The organization
+ * (else the document) is part of the key, so one organization's fit is never served to another.
  */
-function sharedFit(key: string, run: (output: string) => Promise<boolean>): Promise<string | null> {
-  const existing = sharedFits.get(key);
-  if (existing) {
+async function borrowSharedFit(
+  key: string,
+  run: (output: string, signal: AbortSignal) => Promise<boolean>,
+  signal?: AbortSignal,
+): Promise<BorrowedFit | null> {
+  signal?.throwIfAborted();
+  const hit = settledFits.get(key);
+  if (hit) {
     // Most recently used last.
-    sharedFits.delete(key);
-    sharedFits.set(key, existing);
-    return existing;
+    settledFits.delete(key);
+    settledFits.set(key, hit);
+    hit.pins += 1;
+    return { file: hit.file, release: once(() => unpin(hit)) };
   }
-  const fit = (async () => {
-    sharedFitDir ??= mkdtemp(path.join(tmpdir(), "docslurp-vision-fits-"));
-    const output = path.join(await sharedFitDir, `${key}.jpg`);
-    if (!(await run(output))) throw new LocalPassThrough();
-    return output;
-  })();
-  sharedFits.set(key, fit);
-  fit.catch(() => { if (sharedFits.get(key) === fit) sharedFits.delete(key); });
-  while (sharedFits.size > SHARED_FITS_MAX) {
-    const [oldestKey, oldest] = sharedFits.entries().next().value!;
-    sharedFits.delete(oldestKey);
-    oldest.then((file) => rm(file, { force: true }), () => undefined).catch(() => undefined);
+  let job = inflightFits.get(key);
+  if (!job) {
+    const controller = new AbortController();
+    const borrowers = new Set<FitBorrower>();
+    const created: InflightFit = {
+      borrowers,
+      controller,
+      promise: (async () => {
+        sharedFitDir ??= mkdtemp(path.join(tmpdir(), "docslurp-vision-fits-"));
+        const output = path.join(await sharedFitDir, `${key}-${++sharedFitGeneration}.jpg`);
+        if (!(await run(output, controller.signal))) return null;
+        // Every borrower left while the VM ran: nothing to keep it for.
+        if (controller.signal.aborted) {
+          await rm(output, { force: true }).catch(() => undefined);
+          throw controller.signal.reason instanceof Error ? controller.signal.reason : new Error("aborted");
+        }
+        return settle(key, output, borrowers);
+      })(),
+    };
+    created.promise.then(() => undefined, () => undefined).finally(() => { if (inflightFits.get(key) === created) inflightFits.delete(key); });
+    inflightFits.set(key, created);
+    job = created;
   }
-  return fit.catch((error) => {
-    if (error instanceof LocalPassThrough) return null;
+  const borrower: FitBorrower = {};
+  const current = job;
+  current.borrowers.add(borrower);
+  const leave = () => {
+    current.borrowers.delete(borrower);
+    if (current.borrowers.size === 0 && !borrower.entry) {
+      // The last borrower left before the fit settled: a newcomer starts its own job, and this one is cancelled.
+      if (inflightFits.get(key) === current) inflightFits.delete(key);
+      current.controller.abort(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+    }
+  };
+  let entry: SettledFit | null;
+  try {
+    entry = await raceAbort(current.promise, signal);
+  } catch (error) {
+    leave();
+    if (borrower.entry) unpin(borrower.entry);
     throw error;
+  }
+  if (!entry) return null;
+  return { file: entry.file, release: once(() => unpin(entry)) };
+}
+
+function once(fn: () => void): () => void {
+  let done = false;
+  return () => { if (!done) { done = true; fn(); } };
+}
+
+/** `promise`, or the signal's abort reason as soon as it aborts (the promise itself runs on). */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
   });
 }
 
-/** Local development with no provider: the image is sent as it is (fitRasterUpload logged it); never cached. */
-class LocalPassThrough extends Error {}
-
 /** Test hook: forget this process's shared fits. */
 export async function resetSharedVisionImageFitsForTest(): Promise<void> {
-  sharedFits.clear();
+  settledFits.clear();
+  inflightFits.clear();
   const dir = sharedFitDir;
   sharedFitDir = null;
   if (dir) await rm(await dir.catch(() => ""), { recursive: true, force: true }).catch(() => undefined);
+}
+
+/** Test hook: the shared fit cache's settled files and in-flight jobs. */
+export function sharedVisionImageFitsForTest(): { settled: Array<{ file: string; pins: number }>; inflight: number } {
+  return { settled: [...settledFits.values()].map(({ file, pins }) => ({ file, pins })), inflight: inflightFits.size };
 }
 
 /**
@@ -137,25 +235,37 @@ export class VisionImageFits {
     this.dir ??= mkdtemp(path.join(tmpdir(), "docslurp-vision-fit-"));
     const output = path.join(await this.dir, `fit-${++this.count}.jpg`);
     const edge = Math.min(bounds.maxLongEdgePx, bounds.targetLongEdgePx ?? bounds.maxLongEdgePx);
-    const context = currentPerfContext();
-    const scope = context?.orgId ?? context?.documentId ?? "unscoped";
-    const key = createHash("sha256").update(`${scope}\u0000${await sha256File(image.imagePath)}\u0000${edge}\u0000${bounds.maxBytes}`).digest("hex");
     let elapsedMs = 0;
     let fittedSize = "";
     try {
-      const shared = await sharedFit(key, async (sharedOutput) => {
+      // Provider and source size first: no hashing, cache entry or VM job for an image no fit can take.
+      if (!rasterFitPreflight(info.size)) return image;
+      const runFit = async (target: string, fitSignal?: AbortSignal) => {
         const fitted = await fitRasterUpload({
-          input: image.imagePath, output: sharedOutput, sourceBytes: info.size, maxLongEdgePx: edge, maxBytes: bounds.maxBytes,
-          ...(signal ? { signal } : {}),
+          input: image.imagePath, output: target, sourceBytes: info.size, maxLongEdgePx: edge, maxBytes: bounds.maxBytes,
+          ...(fitSignal ? { signal: fitSignal } : {}),
         });
         if (!fitted) return false;
         elapsedMs = fitted.elapsedMs;
         fittedSize = `${fitted.result.width}x${fitted.result.height} output_bytes=${fitted.result.bytes}`;
         return true;
-      });
-      // Local development with no provider: sent as it is (fitRasterUpload logged it).
-      if (!shared) return image;
-      await copyFile(shared, output);
+      };
+      const context = currentPerfContext();
+      const scope = context?.orgId ?? context?.documentId;
+      if (!scope) {
+        // No organization or document to scope a shared entry by: this call's own fit, never a content-keyed shared one.
+        if (!(await runFit(output, signal))) return image;
+      } else {
+        const key = createHash("sha256").update(`${scope}\u0000${await sha256File(image.imagePath)}\u0000${edge}\u0000${bounds.maxBytes}`).digest("hex");
+        const shared = await borrowSharedFit(key, runFit, signal);
+        // Local development with no provider: sent as it is (fitRasterUpload logged it).
+        if (!shared) return image;
+        try {
+          await copyFile(shared.file, output);
+        } finally {
+          shared.release();
+        }
+      }
       // Re-checked as sent: within the exact byte budget and the edge, by its own bounded header.
       const sent = await stat(output);
       const header = await readImageHeaderSize(output);
@@ -220,7 +330,7 @@ export function modelImageBounds(
 
 /**
  * A provider refused the request for the image's size, and was not billed for it: a 413, a 400 whose body names the image's
- * size (VisionRequestStatusError.imageSizeRefusal), or an error whose message says so. A generic 400, or any refusal that
+ * size (VisionRequestStatusError.imageSizeRefusal), or an error whose message names the image's size (isImageSizeRefusalBody). A generic 400, or any refusal that
  * carries billed usage, is not one: retrying it would resend for nothing or lose the billed error.
  */
 export function isImageSizeRejection(error: unknown): boolean {
@@ -228,7 +338,8 @@ export function isImageSizeRejection(error: unknown): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     if (current instanceof VisionRequestStatusError) return current.imageSizeRefusal;
     const message = (current as { message?: unknown }).message;
-    if (typeof message === "string" && /(image|payload|request entity|file)[^.]{0,40}too large|image[^.]{0,60}exceeds/i.test(message)) return true;
+    // The same narrow image-size phrases as an error body: generic "too large" or other image errors are not size refusals.
+    if (typeof message === "string" && isImageSizeRefusalBody(message)) return true;
   }
   return false;
 }

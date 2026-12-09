@@ -15,6 +15,7 @@ import {
   isImageSizeRejection,
   modelImageBounds,
   resetSharedVisionImageFitsForTest,
+  sharedVisionImageFitsForTest,
   smallerImageBounds,
   UnsupportedModelImageLimitsError,
   VisionImageFits,
@@ -24,7 +25,8 @@ import { runWithPerfContext } from "./perf-context.js";
 import { jpegWithSize } from "../test/jpeg-header.js";
 import { CommandRunner } from "../tools/runner.js";
 import { executeVisionRuntime, isVisionModelRefusal } from "../tools/vision-runtime.js";
-import { attachVisionBilledUsage, findVisionBilledUsage, resetStreamingSupportForTest, VisionRequestStatusError } from "../tools/vision-stream.js";
+import { attachVisionBilledUsage, findVisionBilledUsage, isImageSizeRefusalBody, readBoundedBody, resetStreamingSupportForTest, VisionRequestStatusError } from "../tools/vision-stream.js";
+import { VisionGuardStopError, type VisionGuardStop, type VisionRequestGate } from "./vision-attempt-guard.js";
 
 const MiB = 1024 * 1024;
 const bounds = { maxLongEdgePx: 3072, maxBytes: 3 * MiB };
@@ -321,5 +323,228 @@ describe("executeVisionRuntime", () => {
     const error = await read(await image("page.png", png(4284, 5712, 2 * MiB))).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(VisionRequestStatusError);
     expect(sentImages).toHaveLength(1);
+  });
+});
+
+describe("shared fit cache (round two)", () => {
+  const inOrg = <T>(orgId: string, fn: () => Promise<T>) =>
+    runWithPerfContext({ runId: "run-1", orgId, scope: "document", stageName: "vision-extract", pushPerformance: () => {}, pushUsage: () => {} }, fn as never) as Promise<T>;
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const fitWritten = async (output: string, options: { maxLongEdgePx: number }) => {
+    const jpeg = jpegWithSize(options.maxLongEdgePx, options.maxLongEdgePx, 4096);
+    await writeFile(output, jpeg);
+    return { result: { mimeType: "image/jpeg" as const, width: options.maxLongEdgePx, height: options.maxLongEdgePx, sourceWidth: 4000, sourceHeight: 4000, bytes: jpeg.length } };
+  };
+
+  it("never evicts an in-flight fit: its borrowers still copy it after 64 other fits settle", async () => {
+    registerProvider();
+    const gate = deferred();
+    const slow = await image("slow.png", png(4284, 5712, 1_200_000));
+    downscale.mockImplementation(async (input, output, options) => {
+      if (input === slow) await gate.promise;
+      return fitWritten(output, options);
+    });
+    const leader = inOrg("org-1", () => new VisionImageFits().bound({ imagePath: slow }, bounds));
+    const follower = inOrg("org-1", () => new VisionImageFits().bound({ imagePath: slow }, bounds));
+    for (let n = 0; n < 64; n += 1) {
+      const other = await image(`other-${n}.png`, png(4284, 5712 + n, 8192));
+      await inOrg("org-1", () => new VisionImageFits().bound({ imagePath: other }, bounds));
+    }
+    gate.resolve();
+    const [a, b] = await Promise.all([leader, follower]);
+    expect(a.mimeType).toBe("image/jpeg");
+    expect(b.mimeType).toBe("image/jpeg");
+    expect(downscale.mock.calls.filter((call) => call[0] === slow)).toHaveLength(1);
+    // Settled entries are capped and nothing is left pinned.
+    expect(sharedVisionImageFitsForTest().settled.length).toBeLessThanOrEqual(64);
+    expect(sharedVisionImageFitsForTest().settled.every((entry) => entry.pins === 0)).toBe(true);
+  });
+
+  it("a leader's cancellation never fails a live follower; the VM job runs on its own signal", async () => {
+    registerProvider();
+    const gate = deferred();
+    let jobSignal: AbortSignal | undefined;
+    downscale.mockImplementation(async (_input, output, options, signal?: AbortSignal) => {
+      jobSignal = signal;
+      await gate.promise;
+      return fitWritten(output, options);
+    });
+    const imagePath = await image("page.png", png(4284, 5712, 1_200_000));
+    const controller = new AbortController();
+    const leader = inOrg("org-1", () => new VisionImageFits().bound({ imagePath }, bounds, controller.signal));
+    const follower = inOrg("org-1", () => new VisionImageFits().bound({ imagePath }, bounds));
+    await vi.waitFor(() => expect(downscale).toHaveBeenCalledOnce());
+    controller.abort(new Error("leader cancelled"));
+    await expect(leader).rejects.toThrow("leader cancelled");
+    expect(jobSignal?.aborted).toBe(false);
+    gate.resolve();
+    await expect(follower).resolves.toMatchObject({ mimeType: "image/jpeg" });
+    expect(downscale).toHaveBeenCalledOnce();
+  });
+
+  it("cancels the shared VM job when its last borrower leaves, and a newcomer starts its own", async () => {
+    registerProvider();
+    let jobSignal: AbortSignal | undefined;
+    downscale.mockImplementationOnce(async (_input, _output, _options, signal?: AbortSignal) => {
+      jobSignal = signal;
+      await new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+      throw new Error("unreachable");
+    }).mockImplementation(async (_input, output, options) => fitWritten(output, options));
+    const imagePath = await image("page.png", png(4284, 5712, 1_200_000));
+    const controller = new AbortController();
+    const only = inOrg("org-1", () => new VisionImageFits().bound({ imagePath }, bounds, controller.signal));
+    await vi.waitFor(() => expect(downscale).toHaveBeenCalledOnce());
+    controller.abort(new Error("cancelled"));
+    await expect(only).rejects.toThrow("cancelled");
+    expect(jobSignal?.aborted).toBe(true);
+    await expect(inOrg("org-1", () => new VisionImageFits().bound({ imagePath }, bounds))).resolves.toMatchObject({ mimeType: "image/jpeg" });
+    expect(downscale).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a call with no organization or document context out of the shared cache (its own fit, per call)", async () => {
+    registerProvider();
+    const imagePath = await image("page.png", png(4284, 5712, 1_200_000));
+    await new VisionImageFits().bound({ imagePath }, bounds);
+    await new VisionImageFits().bound({ imagePath }, bounds);
+    expect(downscale).toHaveBeenCalledTimes(2);
+    expect(sharedVisionImageFitsForTest()).toEqual({ settled: [], inflight: 0 });
+  });
+
+  it("refuses a source over the provider's byte limit before any VM job", async () => {
+    registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: 1 * MiB, downscale } } as never);
+    const imagePath = await image("big.png", png(4284, 5712, 2 * MiB));
+    await expect(inOrg("org-1", () => new VisionImageFits().bound({ imagePath }, bounds))).rejects.toBeInstanceOf(VisionImageTooLargeError);
+    expect(downscale).not.toHaveBeenCalled();
+    expect(sharedVisionImageFitsForTest()).toEqual({ settled: [], inflight: 0 });
+  });
+});
+
+describe("size refusal classification (round two)", () => {
+  it("matches image-size phrases and codes only", () => {
+    for (const body of ["image_too_large", "Image size exceeds the limit of 5 MB", "The image is too large", "image dimensions exceed the maximum",
+      "Request exceeds the maximum image size", "Image exceeds the maximum allowed size of 5 MB"]) expect(isImageSizeRefusalBody(body), body).toBe(true);
+    for (const body of ["image URL exceeds the maximum redirect count", "Request payload too large", "file too large", "Request Entity Too Large",
+      "image format not supported", "prompt exceeds the context window", "Unsupported parameter: temperature"]) expect(isImageSizeRefusalBody(body), body).toBe(false);
+    expect(isImageSizeRejection(new Error("image URL exceeds the maximum redirect count"))).toBe(false);
+  });
+
+  it("reads at most its bound of a body, even from one large chunk", async () => {
+    const big = new Uint8Array(1024 * 1024).fill(0x61);
+    const read = await readBoundedBody(new Response(new ReadableStream({ start(c) { c.enqueue(big); c.close(); } })), 4096);
+    expect(read).toEqual({ text: "a".repeat(4096), truncated: true });
+    await expect(readBoundedBody(new Response("small"), 4096)).resolves.toEqual({ text: "small", truncated: false });
+  });
+});
+
+describe("executeVisionRuntime (round two)", () => {
+  const COMPLETION = { id: "gen-1", model: "m", choices: [{ message: { content: "Page text" }, finish_reason: "stop" }], usage: { prompt_tokens: 1_000, completion_tokens: 100 } };
+  let server: Server;
+  let port: number;
+  let replies: Array<number | { status: number; body: unknown }>;
+  let sentImages: string[];
+  let streamed: boolean[];
+
+  beforeAll(async () => {
+    server = createServer((request, response) => {
+      let body = "";
+      request.on("data", (chunk) => { body += chunk; });
+      request.on("end", () => {
+        sentImages.push(/data:([^;]+);base64/.exec(body)?.[1] ?? "none");
+        streamed.push(/"stream":true/.test(body));
+        const reply = replies.shift() ?? 200;
+        const status = typeof reply === "number" ? reply : reply.status;
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(JSON.stringify(typeof reply !== "number" ? reply.body : status === 200 ? COMPLETION : { error: { message: "Request Entity Too Large" } }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    port = (server.address() as AddressInfo).port;
+  });
+  afterAll(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  beforeEach(() => {
+    replies = [];
+    sentImages = [];
+    streamed = [];
+    resetStreamingSupportForTest();
+    vi.stubEnv("AI_PROVIDER_MAX_RETRIES", "0");
+    vi.stubEnv("DOCSLURP_TENANT_LOCAL_MODEL_PORTS", String(port));
+    vi.stubEnv("DOCSLURP_ALLOW_TENANT_LOCAL_MODEL_ENDPOINTS", "true");
+  });
+
+  const vision = () => visionConfigSchema.parse({ modelUri: `llm://vllm/acme/plain-vl?baseUrl=${encodeURIComponent(`http://127.0.0.1:${port}/v1`)}` });
+  const cfgFor = (visionStreaming: boolean) => ({ openAiBaseUrl: "https://api.openai.com/v1", costPer1kInputTokens: 0.01, costPer1kOutputTokens: 0.03, visionStreaming } as Config);
+
+  async function read(imagePath: string, visionStreaming = false) {
+    const v = vision();
+    const cfg = cfgFor(visionStreaming);
+    const host = { run: { id: "run-1", orgId: "org-1" }, visionAttempts: new MemoryVisionAttemptBackend() };
+    return guardedVisionCall({
+      host, vision: v, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "region" }, record: () => null,
+      call: (gate) => executeVisionRuntime({ imagePath, mimeType: "image/png", outputPath: `${imagePath}.json`, vision: v, cfg, runner: new CommandRunner(), privacyMode: "standard", gate }),
+    });
+  }
+
+  const STOP: VisionGuardStop = { reason: "rejection-breaker", sticky: true, pageAttempts: 0, pageLimit: 1, runAttempts: 0, runFailures: 9, orgCents: 0,
+    orgSettledCents: 0, orgLimitCents: 1, requestCents: 0, routeOverruns: 0, routeCorrection: 1 };
+  const fakeGate = (denial: () => VisionGuardStop | null): VisionRequestGate => ({
+    admit: async () => { if (denial()) throw new VisionGuardStopError(denial()!); }, failed: () => undefined, unbilled: async () => true, knownDenial: denial,
+  });
+
+  it("buys no fit for a request the gate already refuses from cached state", async () => {
+    registerProvider();
+    const imagePath = await image("page.png", png(4284, 5712, 2 * MiB));
+    const v = vision();
+    const error = await executeVisionRuntime({ imagePath, mimeType: "image/png", outputPath: `${imagePath}.json`, vision: v, cfg: cfgFor(false),
+      runner: new CommandRunner(), privacyMode: "standard", gate: fakeGate(() => STOP) }).catch((caught: unknown) => caught);
+    expect(error).toBeDefined();
+    expect(downscale).not.toHaveBeenCalled();
+    expect(sentImages).toEqual([]);
+  });
+
+  it("buys no smaller fit once a size refusal left the gate refusing", async () => {
+    registerProvider();
+    replies = [413, 200];
+    let denied: VisionGuardStop | null = null;
+    const imagePath = await image("page.png", png(4284, 5712, 2 * MiB));
+    const v = vision();
+    const gate = fakeGate(() => denied);
+    gate.failed = () => { denied = STOP; };
+    await expect(executeVisionRuntime({ imagePath, mimeType: "image/png", outputPath: `${imagePath}.json`, vision: v, cfg: cfgFor(false),
+      runner: new CommandRunner(), privacyMode: "standard", gate })).rejects.toBeDefined();
+    expect(downscale).toHaveBeenCalledOnce();
+    expect(sentImages).toHaveLength(1);
+  });
+
+  it("on a streaming request, a 400 size refusal goes to the smaller fit, never resending the same image", async () => {
+    registerProvider();
+    replies = [{ status: 400, body: { error: { message: "Image exceeds the maximum allowed size of 5 MB" } } }, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)), true)).resolves.toMatchObject({ result: { text: "Page text" } });
+    expect(downscale.mock.calls.map((call) => call[2])).toEqual([
+      { maxLongEdgePx: 3072, maxBytes: 3 * MiB },
+      { maxLongEdgePx: 2048, maxBytes: 1.5 * MiB },
+    ]);
+    expect(sentImages).toHaveLength(2);
+  });
+
+  it("does not retry a 400 about something else that mentions the image", async () => {
+    registerProvider();
+    replies = [{ status: 400, body: { error: { message: "image URL exceeds the maximum redirect count" } } }, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)))).rejects.toThrow(/400/);
+    expect(sentImages).toHaveLength(1);
+    expect(downscale).toHaveBeenCalledOnce();
+  });
+
+  it("treats an error body too long to read as uncertain: not a size refusal, not resent", async () => {
+    registerProvider();
+    replies = [{ status: 400, body: { error: { message: "Image exceeds the maximum allowed size of 5 MB" }, pad: "x".repeat(100_000) } }, 200];
+    await expect(read(await image("page.png", png(4284, 5712, 2 * MiB)))).rejects.toThrow(/400/);
+    expect(sentImages).toHaveLength(1);
+    expect(downscale).toHaveBeenCalledOnce();
   });
 });
