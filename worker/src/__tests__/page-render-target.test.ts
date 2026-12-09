@@ -7,7 +7,8 @@ import type { Document } from "../models.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest } from "../extractors/plugins.js";
 import { runWithPerfContext } from "../lib/perf-context.js";
-import { visionPageRenderTarget, type PageRenderTarget } from "../lib/raster-fit.js";
+import { budgetedLongEdge, modelImageTarget, visionPageRenderTarget, type PageRenderTarget } from "../lib/raster-fit.js";
+import { pageReaderImageBounds } from "../ocr/page-reader.js";
 import { targetEdgeDpi } from "../lib/raster-bounds.js";
 import { CommandRunner } from "../tools/runner.js";
 
@@ -40,24 +41,24 @@ const pdf = (): Document => ({
   sourceKey: "sources/a.pdf", status: "processing", extractionMode: "auto", pageCount: 1, createdAt: new Date(), updatedAt: new Date(),
 } as Document);
 
-function pdfRunner(output: { ext: "jpg" | "png"; bytes: Buffer }) {
+function pdfRunner(output: { ext: "jpg" | "png"; bytes: Buffer | ((edge: number) => Buffer) }) {
   const renders: unknown[][] = [];
   return {
     renders,
     async pdfPageSizes(_source: string, first: number, last: number) { return { binary: "pdfinfo", args: [String(first), String(last)], available: true }; },
     async renderPdfPageRange(...args: unknown[]) {
       renders.push(args);
-      return { binary: "pdftoppm", args: [args[1] as string], available: true };
+      return { binary: "pdftoppm", args: [args[1] as string, String(args[5])], available: true };
     },
     async run(plan: { binary?: string; args: string[] }) {
       if (plan.binary === "pdfinfo") return { stdout: "Pages:           1\nPage    1 size: 612 x 792 pts (letter)\nPage    1 rot:  0\n", stderr: "" };
-      await writeFile(`${plan.args[0]}-1.${output.ext}`, output.bytes);
+      await writeFile(`${plan.args[0]}-1.${output.ext}`, typeof output.bytes === "function" ? output.bytes(Number(plan.args[1])) : output.bytes);
       return { stdout: "", stderr: "" };
     },
   };
 }
 
-async function renderPdf(runner: ReturnType<typeof pdfRunner>, args: { target?: PageRenderTarget; maxLongEdgePx?: number } = {}) {
+async function renderPdf(runner: ReturnType<typeof pdfRunner>, args: { target?: PageRenderTarget; maxLongEdgePx?: number; dpi?: number; byteBudget?: { maxBytes: number; minLongEdgePx: number } } = {}) {
   const sourceCache = new PdfSourceCache(sourceStorage as never);
   const cache = new PdfRasterCache(runner as never, storage as never, sourceCache);
   try {
@@ -184,5 +185,52 @@ describe("PDF page renders at a model target", () => {
     expect(downscale).not.toHaveBeenCalled();
     expect(page!.artifactKey).toMatch(/\/v3-target2048-jpeg85\/page-1\.jpg$/);
     expect(page).toMatchObject({ mimeType: "image/jpeg", sizeBytes: 5 * 1024 * 1024 });
+  });
+});
+
+describe("model-bound renders over the byte budget", () => {
+  const MiB = 1024 * 1024;
+  // A dense scan: PNG bytes grow with the pixel area, 5 MiB at 3072 px on the long edge.
+  const denseScan = (edge: number) => pngBytes(Math.round(5 * MiB * (edge / 3072) ** 2));
+  const budget = { maxBytes: 3 * MiB, minLongEdgePx: 1024 };
+  // A scan whose page box renders past 3072 px (Letter at 300 dpi), capped at the reader's 3072.
+  const scan = { maxLongEdgePx: 3072, dpi: 300, byteBudget: budget };
+
+  it("one place decides the budget and the floor", () => {
+    expect(modelImageTarget(undefined, {})).toMatchObject({ targetLongEdgePx: 3072, maxBytes: 3 * MiB, minLongEdgePx: 1024 });
+    expect(pageReaderImageBounds({ maxImageBytes: 8 * MiB, maxLongEdgePx: 3072 }, {})).toEqual({ maxBytes: 3 * MiB, maxLongEdgePx: 3072, minLongEdgePx: 1024 });
+  });
+
+  it("scales the edge by the square root of the byte overshoot, with a margin, down to the floor", () => {
+    const next = budgetedLongEdge(3072, 5 * MiB, 3 * MiB)!;
+    expect(next).toBe(Math.floor(3072 * Math.sqrt(3 / 5) * 0.9));
+    expect(budgetedLongEdge(1200, 40 * MiB, 3 * MiB)).toBe(1024);
+    expect(budgetedLongEdge(1024, 40 * MiB, 3 * MiB)).toBeNull();
+    expect(budgetedLongEdge(3072, 2 * MiB, 3 * MiB)).toBeNull();
+  });
+
+  it("renders a dense scan over the budget at 3072 again, smaller, as a PNG the reader accepts", async () => {
+    const runner = pdfRunner({ ext: "png", bytes: denseScan });
+    const [page] = await renderPdf(runner, scan);
+    expect(runner.renders.map((r) => r[5])).toEqual([3072, Math.floor(3072 * Math.sqrt(3 / 5) * 0.9)]);
+    expect(runner.renders[1]![6]).toBeUndefined();
+    expect(page).toMatchObject({ mimeType: "image/png", heightPx: runner.renders[1]![5] });
+    expect(page!.sizeBytes).toBeLessThanOrEqual(3 * MiB);
+    expect(downscale).not.toHaveBeenCalled();
+    expect(page!.artifactKey).toMatch(/-max3145728-min1024\/page-1\.png$/);
+  });
+
+  it("stores a page that cannot fit even at the minimum edge over the budget, for the reader to refuse", async () => {
+    // 40 MiB at 3072 px is still 4.4 MiB at the 1024 px floor.
+    const runner = pdfRunner({ ext: "png", bytes: (edge) => pngBytes(Math.round(40 * MiB * (edge / 3072) ** 2)) });
+    const [page] = await renderPdf(runner, scan);
+    expect(runner.renders.map((r) => r[5])).toEqual([3072, 1024]);
+    expect(page!.sizeBytes).toBeGreaterThan(3 * MiB);
+  });
+
+  it("starts no second render for a page within the budget", async () => {
+    const runner = pdfRunner({ ext: "png", bytes: pngBytes(900_000) });
+    await renderPdf(runner, scan);
+    expect(runner.renders).toHaveLength(1);
   });
 });

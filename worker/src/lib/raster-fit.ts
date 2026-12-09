@@ -166,12 +166,31 @@ export interface ModelImageTarget {
   targetLongEdgePx: number;
   maxBytes: number;
   encoding: "jpeg";
+  /**
+   * The smallest long edge a model-bound page render is lowered to when it comes out over `maxBytes` (renderSelectedPages
+   * `byteBudget`): below it the page is refused rather than read at a size too small for its text.
+   */
+  minLongEdgePx: number;
+}
+
+/** The floor a model-bound render over the byte budget is re-rendered down to (ModelImageTarget.minLongEdgePx). */
+export const MODEL_IMAGE_MIN_LONG_EDGE_PX = 1024;
+
+/**
+ * The long edge to re-render a page at after a render at `edge` came out at `bytes`, over `maxBytes`: the edge scaled by
+ * sqrt(maxBytes / bytes) (bytes grow with the pixel area) with a 10% margin, so one more render usually fits. Null when that
+ * edge would fall below `minLongEdgePx`: the page cannot fit at a size worth reading.
+ */
+export function budgetedLongEdge(edge: number, bytes: number, maxBytes: number, minLongEdgePx: number = MODEL_IMAGE_MIN_LONG_EDGE_PX): number | null {
+  if (!(Number.isInteger(edge) && edge >= 1 && bytes > maxBytes && maxBytes > 0)) return null;
+  const next = Math.min(edge - 1, Math.floor(edge * Math.sqrt(maxBytes / bytes) * 0.9));
+  return next >= minLongEdgePx ? next : edge > minLongEdgePx ? minLongEdgePx : null;
 }
 
 export function modelImageTarget(callerLongEdgePx?: number, env: NodeJS.ProcessEnv = process.env): ModelImageTarget {
   const triggerLongEdgePx = rasterUploadLongEdge(undefined, env);
   const targetLongEdgePx = callerLongEdgePx === undefined ? triggerLongEdgePx : Math.min(triggerLongEdgePx, rasterUploadLongEdge(callerLongEdgePx, env));
-  return { triggerLongEdgePx, targetLongEdgePx, maxBytes: visionImageMaxBytes(env), encoding: "jpeg" };
+  return { triggerLongEdgePx, targetLongEdgePx, maxBytes: visionImageMaxBytes(env), encoding: "jpeg", minLongEdgePx: Math.min(MODEL_IMAGE_MIN_LONG_EDGE_PX, targetLongEdgePx) };
 }
 
 /**

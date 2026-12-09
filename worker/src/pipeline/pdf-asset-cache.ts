@@ -28,6 +28,7 @@ import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { readGuestResultFile } from "../lib/guest-result.js";
 import {
+  budgetedLongEdge,
   fitRasterUpload,
   rasterFitReason,
   modelImageTarget,
@@ -719,6 +720,12 @@ export class PdfRasterCache {
      * re-encode or refit. Replaces `dpi`. Not combined with `webpEffort`; ignored for image uploads.
      */
     target?: PageRenderTarget;
+    /**
+     * For a model-bound render (modelImageTarget): a PDF page whose render comes out over `maxBytes` is rendered again in the
+     * VM at a smaller edge (budgetedLongEdge, never below `minLongEdgePx`), in the same format, instead of being refused. A
+     * page still over the budget at the floor is stored as rendered and the caller's byte check refuses it.
+     */
+    byteBudget?: { maxBytes: number; minLongEdgePx: number };
     /** Look up existing rasters without rendering a cache miss. */
     cachedOnly?: boolean;
     signal?: AbortSignal;
@@ -773,7 +780,9 @@ export class PdfRasterCache {
     // Engines get separate key spaces so an A/B run never mixes their pixels.
     const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
     // A target render is keyed by its edge and encoding; the dpi it replaces is not part of it.
-    const renderDir = renderTarget ? `v3-target${renderTarget.longEdgePx}-${renderTarget.format === "jpeg" ? `jpeg${renderTarget.jpegQuality}` : "png"}${edgeSuffix}` : `v2-${dpi}dpi${edgeSuffix}`;
+    const budget = isPdf && !webpEffort ? args.byteBudget : undefined;
+    const budgetSuffix = budget ? `-max${budget.maxBytes}-min${budget.minLongEdgePx}` : "";
+    const renderDir = (renderTarget ? `v3-target${renderTarget.longEdgePx}-${renderTarget.format === "jpeg" ? `jpeg${renderTarget.jpegQuality}` : "png"}${edgeSuffix}` : `v2-${dpi}dpi${edgeSuffix}`) + budgetSuffix;
     const dpiDir = resolved.name === "native-pdf" ? `${renderDir}-native-pdf` : renderDir;
     const keys = new Map(pageNumbers.map((pageNumber) => [
       pageNumber,
@@ -962,7 +971,8 @@ export class PdfRasterCache {
               if (pairBytes > pairOutputLimit) throw new Error(`Invalid raster output for page ${pageNumber}`);
             }
             for (let pageNumber = batch.first; pageNumber <= batch.last; pageNumber += 1) {
-              const bytes = await readRasterOutput(path.join(laneDir, files.get(pageNumber)!));
+              let bytes = await readRasterOutput(path.join(laneDir, files.get(pageNumber)!));
+              let edge = batch.edge;
               // The PNG signature or the JPEG SOI marker, a fixed comparison (no header is parsed): anything else fails the render
               // instead of being stored and cached under the planned type.
               const magic = jpegRender ? JPEG_SOI : PNG_SIGNATURE;
@@ -970,9 +980,37 @@ export class PdfRasterCache {
                 throw new Error(`Invalid raster output for page ${pageNumber}: not a ${jpegRender ? "JPEG" : "PNG"}`);
               }
               signal.throwIfAborted();
+              // Over a model's byte budget: rendered again in the VM at a smaller edge in the same format (a PNG-only reader keeps
+              // its PNG), at most three times and never below the floor. Only the file size is compared; nothing is decoded.
+              for (let attempt = 0; budget && bytes.byteLength > budget.maxBytes && attempt < 3; attempt += 1) {
+                const smaller = budgetedLongEdge(edge, bytes.byteLength, budget.maxBytes, budget.minLongEdgePx);
+                if (smaller === null) break;
+                const size = sizes.get(pageNumber)!;
+                const smallerDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, batch.dpi, smaller);
+                const smallerEdge = longEdgeCappedEdge(size.widthPt, size.heightPt, smallerDpi, smaller);
+                const retryDir = await mkdtemp(path.join(scratch, "docslurp-page-budget-"));
+                const retryStem = path.join(retryDir, `page-${pageNumber}-${pageNumber}`);
+                const plan = await this.runner.renderPdfPageRange(source.path, retryStem, pageNumber, pageNumber, smallerDpi, smallerEdge,
+                  ...(jpegRender ? [{ format: "jpeg" as const, quality: renderTarget!.jpegQuality }] : []));
+                if (!plan.available) break;
+                await this.rasterSlots.run(signal, () => this.runner.run({ ...plan, readOnlyInputs: true }, signal));
+                const retried = await readRasterOutput(`${retryStem}-${pageNumber}.${jpegRender ? "jpg" : "png"}`);
+                if (retried.length < magic.length || !retried.subarray(0, magic.length).equals(magic)) {
+                  throw new Error(`Invalid raster output for page ${pageNumber}: not a ${jpegRender ? "JPEG" : "PNG"}`);
+                }
+                console.log(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
+                  `at edge=${edge}: rendered again at edge=${smallerEdge} bytes=${retried.byteLength}`);
+                bytes = retried;
+                edge = smallerEdge;
+              }
+              if (budget && bytes.byteLength > budget.maxBytes) {
+                console.warn(`[raster] document=${args.document.id} page=${pageNumber} render_bytes=${bytes.byteLength} over max_bytes=${budget.maxBytes} ` +
+                  `at the ${budget.minLongEdgePx} px floor: stored as rendered; the model reader refuses it`);
+              }
+              signal.throwIfAborted();
               // Dimensions from the render plan (pdfinfo's size and rotation, the edge chosen here), never from the PNG's header:
               // accurate to one pixel (plannedPdftoppmDimensions), metadata only.
-              const planned = plannedPdftoppmDimensions(sizes.get(pageNumber)!, batch.edge);
+              const planned = plannedPdftoppmDimensions(sizes.get(pageNumber)!, edge);
               await this.storage.putBytes(keys.get(pageNumber)!, bytes, jpegRender ? "image/jpeg" : "image/png");
               generated.set(pageNumber, { sizeBytes: bytes.byteLength, widthPx: planned?.widthPx ?? null, heightPx: planned?.heightPx ?? null });
             }

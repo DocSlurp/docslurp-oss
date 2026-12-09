@@ -92,9 +92,9 @@ export const PAGE_READER_MAX_PIXELS = 40_000_000;
  * (modelImageTarget: DOCSLURP_VISION_IMAGE_MAX_BYTES and DOCSLURP_VISION_RASTER_MAX_LONG_EDGE). Renders for a reader are
  * requested at this edge, so the VM writes a bounded PNG; a PNG still over either bound is refused and keeps its fallback.
  */
-export function pageReaderImageBounds(provider: Pick<PageImageReaderProvider, "maxImageBytes" | "maxLongEdgePx">, env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxLongEdgePx: number } {
+export function pageReaderImageBounds(provider: Pick<PageImageReaderProvider, "maxImageBytes" | "maxLongEdgePx">, env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxLongEdgePx: number; minLongEdgePx: number } {
   const target = modelImageTarget(provider.maxLongEdgePx, env);
-  return { maxBytes: Math.min(provider.maxImageBytes, target.maxBytes), maxLongEdgePx: target.targetLongEdgePx };
+  return { maxBytes: Math.min(provider.maxImageBytes, target.maxBytes), maxLongEdgePx: target.targetLongEdgePx, minLongEdgePx: target.minLongEdgePx };
 }
 
 /** Markdown from the boundary without NUL and other C0 control characters (tab, newline and carriage return stay). */
