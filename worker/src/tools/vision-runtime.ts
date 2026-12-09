@@ -512,9 +512,9 @@ export async function executeVisionRuntime(args: {
   let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
   const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
   let preparingPrimary = false;
-  // The built-in page reader is an automatic pick, sent under its model's best-priced band (vision-host-sets.ts:
-  // `max_price` at the band's ceiling over the model's measured hosts) and priced at the dearest host that band reaches,
-  // never at the dearest host of the whole profile. A model with no host set keeps its catalog route.
+  // The built-in page reader is an automatic pick, sent over every measured host of its model (vision-host-sets.ts:
+  // `max_price` at the model's list price) so OpenRouter fails over from the cheapest host to the others, and priced at
+  // that first-choice host (automatic-call-margin.ts `failover`). A model with no host set keeps its catalog route.
   // A table page read goes under its member's own ceiling (the model's wide band: all its measured hosts).
   const tableCeiling = args.tablePage ? poolMemberCeilings(args.tablePage.member)[0] ?? null : null;
   const primaryCeiling = args.tablePage ? tableCeiling
@@ -636,8 +636,11 @@ export async function executeVisionRuntime(args: {
       // route's ceiling). A member may name a narrower ceiling (its model's best band, poolMemberCeilings): sent under
       // the widest one the gate admits. The request the primary just failed with (same model, same ceiling) is not
       // sent again.
+      // After an outage, a same-model step whose hosts the primary already reached (OpenRouter failed over among them)
+      // and whose ceiling is no wider is not sent again.
       const sameAsPrimary = (candidate: OcrEscalationPriceCeiling | null) => step.uri === selected.modelUri && primaryCeiling !== null
-        && candidate !== null && candidate.inputUsdPerMTok === primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok === primaryCeiling.outputUsdPerMTok;
+        && candidate !== null && candidate.inputUsdPerMTok <= primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok <= primaryCeiling.outputUsdPerMTok
+        && candidate.hosts.every((host) => primaryCeiling.hosts.includes(host));
       const named: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
       const ceilings = named.length === 0 ? [null] : named.filter((candidate) => !(outage && sameAsPrimary(candidate)));
       if (ceilings.length === 0) { skip(outage ?? "routing"); continue; }
