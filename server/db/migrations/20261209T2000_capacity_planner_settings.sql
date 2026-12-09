@@ -18,25 +18,18 @@ CREATE INDEX IF NOT EXISTS compute_allocation_released_recent_idx
   ON public.compute_allocation_reservations (fleet_id, released_at) WHERE released_at IS NOT NULL;
 
 REVOKE ALL ON public.compute_capacity_planner_settings FROM PUBLIC;
--- As 0181 and 0186: close grants a custom role inherited from owner default privileges before reconciliation can run.
+-- The table is new here, so only owner default privileges can have granted on it, and those are table-level: revoke
+-- every runtime role by name (static DDL, guarded on the role existing), then grant the worker its read.
 DO $$
-DECLARE recipient record; columns text;
 BEGIN
-  FOR recipient IN
-    SELECT DISTINCT c.relname,r.rolname FROM pg_catalog.pg_class c
-    CROSS JOIN LATERAL (
-      SELECT a.grantee FROM pg_catalog.aclexplode(c.relacl) a
-      UNION SELECT a.grantee FROM pg_catalog.pg_attribute att CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a WHERE att.attrelid=c.oid
-    ) grants JOIN pg_catalog.pg_roles r ON r.oid=grants.grantee
-    WHERE c.oid IN ('public.compute_capacity_planner_settings'::regclass) AND grants.grantee<>c.relowner
-  LOOP
-    SELECT string_agg(quote_ident(attname),',') INTO columns FROM pg_catalog.pg_attribute
-      WHERE attrelid=('public.' || recipient.relname)::regclass AND attnum>0 AND NOT attisdropped;
-    EXECUTE format('REVOKE ALL ON TABLE public.%I FROM %I',recipient.relname,recipient.rolname);
-    EXECUTE format('REVOKE ALL (%s) ON TABLE public.%I FROM %I',columns,recipient.relname,recipient.rolname);
-  END LOOP;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_app') THEN
     REVOKE ALL ON public.compute_capacity_planner_settings FROM docslurp_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_backup') THEN
+    REVOKE ALL ON public.compute_capacity_planner_settings FROM docslurp_backup;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_release_deploy') THEN
+    REVOKE ALL ON public.compute_capacity_planner_settings FROM docslurp_release_deploy;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_worker') THEN
     REVOKE ALL ON public.compute_capacity_planner_settings FROM docslurp_worker;
