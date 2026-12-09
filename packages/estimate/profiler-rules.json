@@ -107,7 +107,9 @@
  "pageEquivalents": {
   "standardPageAreaPt2": 516190,
   "areaEquivalentsCap": 8,
-  "densePageEquivalents": 3
+  "densePageEquivalents": 3,
+  "imageAreaDpi": 300,
+  "readLongEdgePx": 2000
  },
  "layout": {
   "ruleThicknessPt": 3,
@@ -178,5 +180,5 @@
   "structMaxElements": 50000,
   "structMaxDepth": 64
  },
- "revision": "5440a116703f3e4dce3fa10db99fe7dec0b089a6ec5c9f54e9234365973455db"
+ "revision": "81865aff77673f1cd8bd24327cb8ef93ba5227693cee8cbd2277c11bc7444f0f"
 }

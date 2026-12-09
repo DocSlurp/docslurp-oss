@@ -1,13 +1,12 @@
-import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, imageAreaEquivalents, pageAreaEquivalentsPt, pageTextEquivalents, pricing } from "@docslurp/shared";
+import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pagedTextEquivalents, pageTextEquivalents, pricing } from "@docslurp/shared";
 
 import type { Document } from "../models.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { formatNeedsMeasuredPages } from "./office-page-count.js";
-import { ocrMaxLongEdge } from "../ocr/engine.js";
 import { MAX_MEASURED_PDF_PAGES, splitProcessedPdfPages } from "./pdf-page-count.js";
 
-/** Formats whose pages are real pages (PDF pages, image frames): the dense-page allowance applies to their text. */
-const PAGED_FORMATS = new Set(["pdf", "image"]);
+/** Formats whose pages are real pages (PDF pages): the dense-page allowance applies to their text. */
+const PAGED_FORMATS = new Set(["pdf"]);
 
 /** Pages a document may measure as, in page equivalents; more is refused rather than capped. */
 export const MAX_PAGE_EQUIVALENTS = MAX_MEASURED_PDF_PAGES;
@@ -26,53 +25,48 @@ export interface ExtractedPageEquivalents {
 }
 
 /**
- * Measures what each extracted page holds and bills it: the text rule over each form-feed page of the extractor's output
- * (and, for an uploaded image, each frame's decoded area), recorded as page equivalents (db/page-equivalents.ts), which
- * raise billing_pages (PDF pages and image frames: page_count plus each page's extra equivalents; whole-document text formats:
- * the text rule over all of their text, reconciled with page_count, which is that rule over the source); the extra pages are
- * then authorized against the balance. Office, slide, sheet and EPUB formats are
- * measured from their extractor output already (office-page-count.ts) and are left to that. Text that is tiny, invisible or
- * outside the visible box is extracted and indexed like any other, so it is counted here like any other: never dropped.
- * A document that measures above MAX_PAGE_EQUIVALENTS is refused.
+ * Measures what each extracted page holds and bills it, recorded as page equivalents (db/page-equivalents.ts), which raise
+ * billing_pages; the extra pages are then authorized against the balance.
+ *
+ * - PDF pages: each form-feed page's characters (pagedTextEquivalents: white space runs as one, line breaks not counted,
+ *   since they are our extractor's formatting). billing_pages is page_count plus each page's extra equivalents. A PDF
+ *   page's area is recorded only where a reader renders it (pipeline/pdf-asset-cache.ts); the page box never bills here.
+ * - Uploaded images: every frame is one page on every option (owner decision 2026-12-07), so nothing is measured here.
+ * - Whole-document text formats (HTML, text, CSV, JSON, LaTeX): the text rule over all of their text, reconciled with
+ *   page_count, which is that rule over the source.
+ *
+ * Office, slide, sheet and EPUB formats are measured from their extractor output already (office-page-count.ts) and are
+ * left to that. Text that is tiny, invisible or outside the visible box is extracted and indexed like any other, so it is
+ * counted here like any other: never dropped. A document that measures above MAX_PAGE_EQUIVALENTS is refused.
  */
 export async function recordExtractedPageEquivalents(
   state: WorkflowState,
   document: Document,
   format: string,
   markdown: string,
-  frames: ReadonlyArray<{ pageNumber: number; sourceWidth?: number; sourceHeight?: number }> = [],
   options: {
     /**
-     * PDF page sizes in points, measured from the page structure where the pages were extracted (the VM's layout facts, real-
-     * Modal finding F4): each page's area counts against the standard page (capped), as a host render's would. Pages without a
-     * size bill no area here; a later host render may still record it (the larger is kept).
-     */
-    pageSizesPt?: ReadonlyMap<number, { widthPt?: number | null; heightPt?: number | null }>;
-    /**
      * The PDF extractor whose output this is: its pages are split by its form-feed convention (splitProcessedPdfPages), so
-     * the measured rows match the processed page count and a blank final page keeps its slot (and its area). Without it a
-     * PDF's output is read as pdftotext's (each page terminated).
+     * the measured rows match the processed page count and a blank final page keeps its slot. Without it a PDF's output is
+     * read as pdftotext's (each page terminated).
      */
     extractor?: string;
   } = {},
 ): Promise<ExtractedPageEquivalents | null> {
-  if (formatNeedsMeasuredPages(format)) return null;
+  // An uploaded image bills one page a frame whatever its text or size (owner decision 2026-12-07): Text never reads it,
+  // and a reader's OCR or model output must not make the same image bill differently by option.
+  if (formatNeedsMeasuredPages(format) || format === "image") return null;
   const paged = PAGED_FORMATS.has(format);
   // The installed pricing provider's dense-page allowance (core's default: DEFAULT_PAGE_EQUIVALENT_ALLOWANCE) for paged documents.
   const allowance = paged ? pricing().pageEquivalentAllowance : 1;
-  // A PDF splits by its extractor's convention; an image's OCR frames are separated; whole-document text is measured joined.
+  // A PDF splits by its extractor's convention; whole-document text is measured joined.
   const pages = format === "pdf" ? splitProcessedPdfPages(markdown, options.extractor ?? "poppler-text")
-    : format === "image" ? markdown.split("\f")
     : stripTrailingPageBreak(markdown).split("\f");
-  const area = new Map(frames.filter((frame) => frame.sourceWidth && frame.sourceHeight)
-    // As the OCR read takes the frame (its long-edge cap): the work a frame costs, not the size it was uploaded at.
-    .map((frame) => [frame.pageNumber, imageAreaEquivalents(frame.sourceWidth!, frame.sourceHeight!, ocrMaxLongEdge())]));
-  if (format === "pdf") {
-    for (const [pageNumber, size] of options.pageSizesPt ?? []) {
-      if (size.widthPt && size.heightPt && !area.has(pageNumber)) area.set(pageNumber, pageAreaEquivalentsPt(size.widthPt, size.heightPt));
-    }
-  }
-  const rows = pages.map((text, index) => ({ pageNumber: index + 1, text: pageTextEquivalents(text), area: area.get(index + 1) ?? 1 }));
+  const rows = pages.map((text, index) => ({
+    pageNumber: index + 1,
+    text: paged ? pagedTextEquivalents(text) : pageTextEquivalents(text),
+    area: 1,
+  }));
   // HTML, text, CSV, JSON and LaTeX have no structural pages: the text rule over all of their extracted text is the whole
   // count (the rule their page_count already is), never pages added to page_count.
   const equivalents = paged ? rows.reduce((sum, row) => sum + Math.max(row.text, row.area), 0) : pageTextEquivalents(pages.join("\n"));

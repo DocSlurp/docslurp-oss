@@ -148,10 +148,18 @@ Limits: anonymous; a 1 MiB body; at most 200 files; per client IP `ESTIMATE_RATE
 read, nothing stored.
 
 Page equivalents follow the provider's dense-page allowance (`pageEquivalentAllowance`; core's default
-`DEFAULT_PAGE_EQUIVALENT_ALLOWANCE` is 3). It covers text only, and only PDF pages and image frames: each such page bills
-max(its text equivalents when above the allowance else 1, its area equivalents up to 8) (`billedPagePageEquivalents`), so
-a twice-Letter page with little text bills 2. Office, EPUB, HTML and text files keep the whole-document text rule with no
-allowance. Billing (`recordPageEquivalents`' `allowance`, over the stored whole measurements) and quotes (the profile's
+`DEFAULT_PAGE_EQUIVALENT_ALLOWANCE` is 3). It covers text only, and only PDF pages: each such page bills
+max(its text equivalents when above the allowance else 1, its area equivalents) (`billedPagePageEquivalents`). On these
+pages text equivalents count characters only (`pagedTextEquivalents`: 3,500 a page, each run of white space one
+character per 64, East Asian characters weighted 3), because their line breaks are the extractor's formatting, not the
+customer's; and area equivalents count only pages a reader renders, as the pixels it reads: the page at 300 dpi under the
+OCR read cap, measured as an uploaded image's are (`readAreaEquivalentsPt`), whatever DPI the render used. The page box
+alone never bills, and a page no reader renders bills no area. With the default 2,000 px read cap every page's area is 1;
+a raised cap (`DOCSLURP_OCR_MAX_LONG_EDGE`, up to 4,000 px) lets a giant page count 2, which the offline estimator, fixed
+at the default cap, does not quote. The profiler weights glyphs in East Asian composite fonts 3 as well. The
+same page therefore counts the same on every option. Office, EPUB, HTML and text files keep the whole-document text rule
+(60 lines or 3,500 characters a page) with no allowance. An uploaded image bills one page a frame on every option,
+whatever its text or size: neither OCR nor a model read of it is measured for billing. Billing (`recordPageEquivalents`' `allowance`, over the stored whole measurements) and quotes (the profile's
 `pageEquivalentsByAllowance`, exact for an allowance of 1 to 3) apply the same rule. Pages the profiler had to estimate (`textEstimatedPages`), and unsampled pages
 of a file whose sampled pages were dense, widen only a quote's high end. Signed-in callers and API keys quote
 against a project's settings with `POST /v1/uploads/estimate` (`settings` overrides, answer in `quote`), which uses

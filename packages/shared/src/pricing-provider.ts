@@ -186,7 +186,7 @@ export interface PricingProvider {
   version: string;
   plans: PricingPlans;
   /**
-   * The dense-page allowance (an integer, 1 or more) for PDF pages and image frames: a page whose text counts as this many
+   * The dense-page allowance (an integer, 1 or more) for PDF pages (an uploaded image bills one page a frame): a page whose text counts as this many
    * pages or fewer bills its text as 1, above it its full text volume; its area always bills in full
    * (billedPagePageEquivalents: max(text above the allowance else 1, area)). Office, EPUB, HTML and text files have none.
    * Billing (recordPageEquivalents' `allowance`) and quotes both apply it. Core's default is

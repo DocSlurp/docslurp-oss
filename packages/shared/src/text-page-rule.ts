@@ -152,6 +152,55 @@ export function measuredTextPages(text: string, options: { markup?: boolean } = 
   return Math.max(1, Math.ceil(lines / TEXT_PAGE_LINES), Math.ceil(chars / TEXT_PAGE_CHARS));
 }
 
+/** Characters of white space one counted character stands for, at most, on an extracted page (pagedTextChars). */
+export const PAGED_WHITESPACE_RUN_CHARS = 64;
+
+/**
+ * Characters of one extracted page (a PDF page) for billing: the trimmed text with each run of white
+ * space (spaces, tabs, line breaks, blank lines) counted as one character per PAGED_WHITESPACE_RUN_CHARS (so one for any
+ * ordinary gap), East Asian code points weighted TEXT_PAGE_CJK_WEIGHT. Line breaks and spacing on an extracted page are
+ * ours, not the customer's: blank lines between Markdown paragraphs, one line per OCR box, table padding. Collapsing them
+ * makes the same page count the same whichever extractor or reader wrote it, while a page bloated with megabytes of white
+ * space still counts (and meets the page-equivalent limit). One scan, constant extra memory.
+ */
+export function pagedTextChars(text: string): number {
+  let chars = 0, run = 0, leading = 0, seen = false;
+  for (let at = 0; at < text.length; at++) {
+    let code = text.charCodeAt(at);
+    if (isTrimSpace(code)) {
+      if (seen) run++;
+      else leading++;
+      continue;
+    }
+    if (run > 0) chars += Math.ceil(run / PAGED_WHITESPACE_RUN_CHARS);
+    run = 0;
+    seen = true;
+    chars++;
+    if (code >= 0xd800 && code <= 0xdbff && at + 1 < text.length) {
+      const low = text.charCodeAt(at + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = (code - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+        chars++;
+        at++;
+      }
+    }
+    if (isCjkCodePoint(code)) chars += TEXT_PAGE_CJK_WEIGHT - 1;
+  }
+  // White space before the first and after the last character: free up to a run's worth, then one per run's worth, so
+  // a page cannot carry megabytes of padding at either end for nothing.
+  if (seen) chars += Math.floor(run / PAGED_WHITESPACE_RUN_CHARS);
+  return chars + Math.floor(leading / PAGED_WHITESPACE_RUN_CHARS);
+}
+
+/**
+ * Pages of text on one extracted page (PDF page): one per TEXT_PAGE_CHARS characters (pagedTextChars), at
+ * least 1. Characters only: the TEXT_PAGE_LINES rule is for text, HTML and Office files, whose line breaks are the
+ * customer's own.
+ */
+export function pagedTextPages(text: string): number {
+  return Math.max(1, Math.ceil(pagedTextChars(text) / TEXT_PAGE_CHARS));
+}
+
 /**
  * measuredTextPages with markup, counted while walking the visible text (visitHtmlVisible) instead of building it: only
  * lines holding a character `trim` keeps, and the characters of the trimmed visible text, East Asian code points weighted.

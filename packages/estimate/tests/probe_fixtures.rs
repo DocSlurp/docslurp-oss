@@ -244,24 +244,24 @@ fn text_outside_the_crop_box_is_counted_and_flagged() {
 }
 
 #[test]
-fn a_giant_page_counts_its_area_up_to_the_cap() {
+fn a_giant_page_counts_the_area_read_not_its_page_box() {
+    // Billing measures area from the pixels read (the page at 300 dpi, long edge capped at 2,000 px): 1 for every size.
     let inches = 200.0 * 72.0;
     let pdf = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, inches, inches], None));
-    assert_eq!((pdf.sampled_area_equivalents, pdf.sampled_page_equivalents, pdf.max_page_equivalents), (8, 8, 8));
+    assert_eq!((pdf.sampled_area_equivalents, pdf.sampled_page_equivalents, pdf.max_page_equivalents), (1, 1, 1));
     let tabloid = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 792.0, 1_224.0], None));
-    assert_eq!(tabloid.sampled_area_equivalents, 2);
+    assert_eq!(tabloid.sampled_area_equivalents, 1);
 }
 
 #[test]
-fn an_a4_page_is_one_page_and_a_legal_page_is_two() {
+fn a4_legal_and_oversized_pages_are_one_page_each() {
     let a4 = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 595.276, 841.89], None));
     assert_eq!((a4.sampled_area_equivalents, a4.sampled_page_equivalents, a4.max_page_equivalents), (1, 1, 1));
     assert_eq!(a4.area_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0, 0]);
     let legal = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 612.0, 1_008.0], None));
-    assert_eq!(legal.sampled_area_equivalents, 2);
-    // 600 x 866 pt is 519,600 pt2, just past the one-page ceiling.
+    assert_eq!(legal.sampled_area_equivalents, 1);
     let over = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 600.0, 866.0], None));
-    assert_eq!(over.sampled_area_equivalents, 2);
+    assert_eq!(over.sampled_area_equivalents, 1);
 }
 
 #[test]
@@ -290,10 +290,10 @@ fn text_outside_the_media_box_is_dropped_and_reported() {
 fn reports_page_dimensions_and_area_distribution() {
     let pdf = profile_of(&one_page_pdf(&text_block(2, 20, 11.0, 0, 72.0, 720.0), [0.0, 0.0, 792.0, 1_224.0], None));
     assert_eq!((pdf.median_page_width_pt, pdf.median_page_height_pt, pdf.max_page_width_pt, pdf.max_page_height_pt), (792, 1_224, 792, 1_224));
-    assert_eq!(pdf.area_equivalents_per_page, [0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(pdf.area_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(pdf.text_equivalents_per_page, [1, 0, 0, 0, 0, 0, 0]);
-    // Tabloid (twice Letter) with little text: its area counts in full under every allowance.
-    assert_eq!((pdf.page_equivalents_by_allowance, pdf.max_page_equivalents_by_allowance), ([2, 2, 2], [2, 2, 2]));
+    // Tabloid (twice Letter) with little text: one page; the page box bills no area.
+    assert_eq!((pdf.page_equivalents_by_allowance, pdf.max_page_equivalents_by_allowance), ([1, 1, 1], [1, 1, 1]));
 }
 
 #[test]
@@ -348,8 +348,70 @@ fn the_allowance_applies_to_text_only_and_area_always_counts() {
     let two = profile_of(&one_page_pdf(&text_block(68, 100, 5.0, 0, 72.0, 720.0), LETTER, None));
     assert_eq!(two.sampled_text_equivalents, 2);
     assert_eq!(two.page_equivalents_by_allowance, [2, 1, 1]);
-    // A twice-Letter page with three pages of text: text 3 is within allowance 3, but the area's 2 still counts.
+    // A twice-Letter page with three pages of text: text 3 is within allowance 3; the page box adds no area.
     let three = profile_of(&one_page_pdf(&text_block(102, 100, 5.0, 0, 72.0, 1_100.0), [0.0, 0.0, 792.0, 1_224.0], None));
-    assert_eq!((three.sampled_text_equivalents, three.sampled_area_equivalents), (3, 2));
-    assert_eq!(three.page_equivalents_by_allowance, [3, 3, 2]);
+    assert_eq!((three.sampled_text_equivalents, three.sampled_area_equivalents), (3, 1));
+    assert_eq!(three.page_equivalents_by_allowance, [3, 3, 1]);
+}
+
+/// A one-page PDF whose /F1 is a composite font: `font` is the Type0 dictionary, `descendant` its CIDFont (object 7).
+fn one_page_composite_pdf(content: &str, font: &str, descendant: &str) -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        font.to_string(),
+        "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+        descendant.to_string(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    pdf
+}
+
+/// `lines` lines of `per_line` two-byte glyphs at 1 pt (the size keeps every line on the page).
+fn cid_block(lines: usize, per_line: usize) -> String {
+    let line = "4E2D".repeat(per_line);
+    let mut content = String::from("BT /F1 1 Tf 0.8 TL 36 780 Td\n");
+    for _ in 0..lines {
+        content.push_str(&format!("<{line}> Tj T*\n"));
+    }
+    content.push_str("ET");
+    content
+}
+
+#[test]
+fn east_asian_glyphs_weigh_three_as_billing_counts_them() {
+    // The audit's Chinese newspaper: about 16,000 glyphs on 960 lines. Billing weighs each East Asian character 3, so the
+    // page holds 15 pages of text; the quote must not come in under that (council finding, 2026-12-07).
+    let descendant = "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /ABCDEF+Anything /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> >>";
+    let gb1 = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Anything /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", descendant));
+    assert_eq!(gb1.sampled_chars, 16_320);
+    assert_eq!(gb1.sampled_text_equivalents, 15); // (16,320 x 3 + 959) / 3,500, as billing counts the same text
+    assert_eq!(gb1.page_equivalents_by_allowance, [15, 15, 15]);
+    // A predefined CJK CMap, or an East Asian family name, marks the font too.
+    let cmap = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [7 0 R] >>", "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /X /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    assert_eq!(cmap.sampled_text_equivalents, 15);
+    let named = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+SimSun /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+SimSun /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    assert_eq!(named.sampled_text_equivalents, 15);
+    let latin = profile_of(&one_page_composite_pdf(&cid_block(960, 17), "<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Arial /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>", "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Arial /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"));
+    // Subset web fonts named only by family: Noto Sans SC, PingFang, Source Han Serif JP.
+    for base in ["ABCDEF+NotoSansSC-Regular", "ABCDEF+PingFangSC-Medium", "ABCDEF+SourceHanSerifJP-Bold"] {
+        let font = format!("<< /Type /Font /Subtype /Type0 /BaseFont /{base} /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>");
+        let descendant = format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>");
+        assert_eq!(profile_of(&one_page_composite_pdf(&cid_block(960, 17), &font, &descendant)).sampled_text_equivalents, 15, "{base}");
+    }
+    // A Latin composite font (Identity ordering, Latin family) is not weighted; its codes count by the general rule.
+    assert_eq!(latin.sampled_chars, 32_640);
 }

@@ -197,8 +197,9 @@ fn probe_document(rules: &Rules, document: &Document, file_bytes: usize, mut res
         }
         profile.invisible_chars = profile.invisible_chars.saturating_add(count(volume.invisible));
         profile.off_crop_chars = profile.off_crop_chars.saturating_add(count(volume.off_crop));
-        let text = rules.text_equivalents(volume.chars, volume.lines);
-        let area = rules.area_equivalents(reading.area);
+        // East Asian glyphs weigh TEXT_PAGE_CJK_WEIGHT, as billing counts them (cjk_extra holds the extra weight).
+        let text = rules.text_equivalents(volume.chars + volume.cjk_extra, volume.lines);
+        let area = rules.read_area_equivalents(reading.width, reading.height);
         profile.sampled_text_equivalents = profile.sampled_text_equivalents.saturating_add(count(text));
         profile.sampled_area_equivalents = profile.sampled_area_equivalents.saturating_add(count(area));
         let page = text.max(area);
@@ -453,6 +454,8 @@ struct FormCache {
     /// are cached too), at most `MAX_CACHED_FONTS`; past that fonts are not classified and their glyphs make the page
     /// partial.
     fonts: HashMap<usize, usize>,
+    /// East Asian font decisions per font dictionary (`cjk_font`).
+    cjk_fonts: HashMap<usize, bool>,
     /// Bytes the encoding facts may read (font program and glyph procedure heads, associated files, text prefixes),
     /// apart from the content budget so they never cut the pages sampled; set on first use.
     encoding_left: Option<usize>,
@@ -898,6 +901,62 @@ fn page_resources(document: &Document, page_id: ObjectId) -> Vec<&Dictionary> {
     resources
 }
 
+/// CIDSystemInfo orderings of the Adobe East Asian character collections.
+const CJK_ORDERINGS: [&[u8]; 6] = [b"GB1", b"CNS1", b"Japan1", b"Japan2", b"Korea1", b"KR"];
+/// East Asian font family names (lower case, spaces and hyphens removed) as they appear in BaseFont.
+const CJK_FONT_NAMES: [&str; 60] = [
+    "simsun", "simhei", "nsimsun", "kaiti", "fangsong", "stsong", "stheiti", "stkaiti", "stfangsong", "microsoftyahei",
+    "yahei", "dengxian", "mingliu", "pmingliu", "dfkai", "heiti", "songti", "msmincho", "msgothic", "mspmincho",
+    "mspgothic", "meiryo", "yugothic", "yumincho", "hiragino", "osaka", "batang", "gulim", "dotum", "gungsuh", "malgun",
+    "nanum", "notosanscjk", "notoserifcjk", "sourcehansans", "sourcehanserif", "adobesong", "adobeheiti", "adobeming",
+    "kozmin", "kozgo", "hysmyeongjo", "hygothic", "fzshu", "pingfang", "jhenghei", "applesdgothic", "applegothic",
+    "applemyungjo", "wenquanyi", "wqy", "droidsansfallback", "ukai", "uming", "ipagothic", "ipamincho", "ipaexg",
+    "takao", "hanyi", "fangzheng",
+];
+/// Family-name endings of East Asian font variants (Noto Sans SC, Source Han Serif TC, Noto Serif JP, ...).
+const CJK_FONT_SUFFIXES: [&str; 6] = ["sc", "tc", "hk", "jp", "kr", "cjk"];
+
+/// Whether a font sets East Asian text, so its glyphs weigh as billing weighs East Asian characters. Only a composite
+/// (Type0) font can: one with a predefined (non-Identity) CMap, which are all East Asian; a descendant whose
+/// CIDSystemInfo names an East Asian collection; or a BaseFont naming an East Asian family (or holding non-ASCII bytes, a
+/// family name in a native encoding). Latin text set in such a font is weighted too, so a quote errs high, never low.
+fn cjk_font(document: &Document, font: &Dictionary) -> bool {
+    let name_of = |dict: &Dictionary, key: &[u8]| match dict.get(key).ok().and_then(|object| deref(document, object)).map(|(_, value)| value) {
+        Some(Object::Name(value)) => Some(value.clone()),
+        _ => None,
+    };
+    if name_of(font, b"Subtype").as_deref() != Some(b"Type0".as_slice()) {
+        return false;
+    }
+    if name_of(font, b"Encoding").is_some_and(|encoding| !encoding.starts_with(b"Identity")) {
+        return true;
+    }
+    let base = |dict: &Dictionary| name_of(dict, b"BaseFont").is_some_and(|name| {
+        let family = name.iter().position(|byte| *byte == b'+').map_or(&name[..], |at| &name[at + 1..]);
+        if family.iter().any(|byte| *byte >= 0x80) {
+            return true;
+        }
+        let folded: String = family.iter().filter(|byte| **byte != b' ' && **byte != b'-' && **byte != b'_').map(|byte| byte.to_ascii_lowercase() as char).collect();
+        // Drop a style suffix (NotoSansSC-Bold folds to notosanscbold; the part before it is notosanssc).
+        let stem = family.split(|byte| *byte == b'-' || *byte == b',').next().unwrap_or(family);
+        let stem: String = stem.iter().filter(|byte| **byte != b' ' && **byte != b'_').map(|byte| byte.to_ascii_lowercase() as char).collect();
+        CJK_FONT_NAMES.iter().any(|known| folded.contains(known))
+            || (stem.len() > 4 && CJK_FONT_SUFFIXES.iter().any(|suffix| stem.ends_with(suffix)))
+    });
+    if base(font) {
+        return true;
+    }
+    let descendant = match font.get(b"DescendantFonts").ok().and_then(|object| deref(document, object)).map(|(_, value)| value) {
+        Some(Object::Array(fonts)) => fonts.first().and_then(|object| dictionary(document, object)),
+        _ => None,
+    };
+    let Some(descendant) = descendant else { return false };
+    let ordering = descendant.get(b"CIDSystemInfo").ok().and_then(|object| dictionary(document, object))
+        .and_then(|info| info.get(b"Ordering").ok().and_then(|object| deref(document, object)).map(|(_, value)| value))
+        .and_then(|value| match value { Object::String(bytes, _) => Some(bytes.clone()), Object::Name(bytes) => Some(bytes.clone()), _ => None });
+    ordering.is_some_and(|ordering| CJK_ORDERINGS.iter().any(|known| ordering == *known)) || base(descendant)
+}
+
 /// A composite (Type0) font, or a simple font with an Identity encoding, that has no ToUnicode map: its shown bytes are
 /// glyph ids, so the page's extracted text is likely unreadable.
 fn unmapped_font(document: &Document, font: &Dictionary) -> bool {
@@ -1005,6 +1064,8 @@ fn classify_page_checked(routing: &PageRasterRouting, document: &Document, page_
         let estimated = content.len() as f64 / rules.estimated_content_bytes_per_glyph;
         if estimated > stats.text.chars {
             stats.text.lines = stats.text.lines.max((estimated / 80.0).ceil());
+            // The East Asian share of the glyphs counted holds for the estimate too.
+            stats.text.cjk_extra *= estimated / stats.text.chars;
             stats.text.chars = estimated;
         }
         stats.text.estimated = true;
@@ -1207,6 +1268,9 @@ struct TextVolume {
     tiny_kept: f64,
     /// The page's text could not be read to the end; `chars` is estimated from its content size.
     estimated: bool,
+    /// Extra weight of glyphs shown in an East Asian font (`cjk_font`): (TEXT_PAGE_CJK_WEIGHT - 1) a glyph, as billing
+    /// weighs East Asian characters. Not part of `chars`, which stays the glyph count.
+    cjk_extra: f64,
 }
 
 /// The text state the volume needs: text matrices, leading, rendering mode, and whether a new line awaits its first glyph.
@@ -1240,8 +1304,9 @@ impl<'a> Context<'a, '_> {
     /// Count a shown string into the page's text volume: its glyphs, the line it starts, their effective size, whether
     /// they are invisible or placed outside the visible box. The text position then advances by an estimate of the run's
     /// width (half an em a glyph), so a long run off the page edge is found.
-    fn text_shown(&self, stats: &mut PageStats, text: &mut TextState, bytes: &[u8], font_size: f64, ctm: &Matrix) {
-        let all = glyph_count(bytes);
+    fn text_shown(&self, stats: &mut PageStats, text: &mut TextState, bytes: &[u8], font_size: f64, ctm: &Matrix, cjk: bool) {
+        // An East Asian composite font shows two-byte codes, whatever their high bytes: a glyph a pair.
+        let all = if cjk { (bytes.len() / 2) as f64 } else { glyph_count(bytes) };
         if all <= 0.0 {
             return;
         }
@@ -1271,6 +1336,9 @@ impl<'a> Context<'a, '_> {
             return;
         }
         volume.chars += glyphs;
+        if cjk {
+            volume.cjk_extra += glyphs * (crate::rules::TEXT_PAGE_CJK_WEIGHT as f64 - 1.0);
+        }
         // Words at their box centres: half an em a glyph along the baseline, a third of an em above it.
         let continues = text.word_open && bytes.first().is_some_and(|byte| !byte.is_ascii_whitespace());
         text.word_open = bytes.last().is_some_and(|byte| !byte.is_ascii_whitespace());
@@ -1369,6 +1437,24 @@ impl<'a> Context<'a, '_> {
         }
     }
 
+    /// Whether font resource `name` sets East Asian text (`cjk_font`), cached per font dictionary.
+    fn cjk_font(&mut self, resources: &[&Dictionary], name: &[u8]) -> bool {
+        let found = resources.iter().find_map(|resource| {
+            let fonts = resource.get(b"Font").ok().and_then(|object| dictionary(self.document, object))?;
+            fonts.get(name).ok().and_then(|object| dictionary(self.document, object))
+        });
+        let Some(font) = found else { return false };
+        let key = font as *const Dictionary as usize;
+        if let Some(cjk) = self.forms.cjk_fonts.get(&key) {
+            return *cjk;
+        }
+        let cjk = cjk_font(self.document, font);
+        if self.forms.cjk_fonts.len() < MAX_CACHED_FONTS {
+            self.forms.cjk_fonts.insert(key, cjk);
+        }
+        cjk
+    }
+
     /// The class of font resource `name` (`encoding::font_class`, with `FONT_UNMAPPED` from `unmapped_font`), cached per
     /// font dictionary so a page switching fonts reads each once. Its stream reads come out of the encoding facts' own
     /// budget; once that or the cache is spent, a font is still classified by name, and one that would need a read is
@@ -1426,6 +1512,7 @@ impl<'a> Context<'a, '_> {
         if self.strict_validation { path.detailed_min_length = Some(self.layout.rule_min_length_pt); }
         let mut font_size = 12.0;
         let mut font_unmapped = false;
+        let mut font_cjk = false;
         // The path under construction for the encoding facts: its curves and displayed box.
         let mut path_curves = 0u32;
         let mut path_box: Option<[f64; 4]> = None;
@@ -1485,6 +1572,7 @@ impl<'a> Context<'a, '_> {
                     if let Some(Object::Name(name)) = operands.first() {
                         let class = self.font_class(resources, name);
                         font_unmapped = class & encoding::FONT_UNMAPPED != 0;
+                        font_cjk = self.cjk_font(resources, name);
                         stats.encoding.font = class;
                     }
                 }
@@ -1507,7 +1595,7 @@ impl<'a> Context<'a, '_> {
                     if let Some(Object::String(bytes, _)) = operands.last() {
                         stats.words.show(bytes);
                         stats.unmapped_text |= font_unmapped && !bytes.is_empty();
-                        self.text_shown(stats, &mut text, bytes, font_size, &ctm);
+                        self.text_shown(stats, &mut text, bytes, font_size, &ctm, font_cjk);
                     }
                 }
                 "'" | "\"" => {
@@ -1520,7 +1608,7 @@ impl<'a> Context<'a, '_> {
                     if let Some(Object::String(bytes, _)) = operands.last() {
                         stats.words.show(bytes);
                         stats.unmapped_text |= font_unmapped && !bytes.is_empty();
-                        self.text_shown(stats, &mut text, bytes, font_size, &ctm);
+                        self.text_shown(stats, &mut text, bytes, font_size, &ctm, font_cjk);
                     }
                 }
                 "TJ" => {
@@ -1530,7 +1618,7 @@ impl<'a> Context<'a, '_> {
                                 Object::String(bytes, _) => {
                                     stats.words.show(bytes);
                                     stats.unmapped_text |= font_unmapped && !bytes.is_empty();
-                                    self.text_shown(stats, &mut text, bytes, font_size, &ctm);
+                                    self.text_shown(stats, &mut text, bytes, font_size, &ctm, font_cjk);
                                 }
                                 // A large negative adjustment is a word gap in kerned text.
                                 other if number(other).is_some_and(|gap| gap <= -200.0) => {
