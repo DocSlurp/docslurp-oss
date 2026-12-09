@@ -306,6 +306,12 @@ export interface VisionRequestGate {
   /** The latest admitted request failed or its output was rejected (it may have been billed). */
   failed(): void;
   /**
+   * A refusal `admit` would already make, from this process's cached state only (the run's sticky stop): no database round
+   * trip, lock or reservation. Checked before paid work that precedes a send (an image fit),
+   * so nothing is spent for a request that would be denied. Null when unknown: `admit` still decides.
+   */
+  knownDenial?(): VisionGuardStop | null;
+  /**
    * The provider refused the latest admitted request before accepting it: a throttle (429, 503/529)
    * or, on a streaming request, a capability error. It leaves the page bound, breaker and org count.
    * `cancelled` hands back a request the caller aborted after admission and before sending it; `routing` one no host
@@ -736,6 +742,14 @@ export class VisionRunGuard {
     return this.stopped;
   }
 
+  /**
+   * The refusal admitRequest would make before any round trip, from cached state (VisionRequestGate.knownDenial): the sticky
+   * stop. A pending org overrun is not one: admitRequest retries persisting it first and may then admit.
+   */
+  knownDenial(): VisionGuardStop | null {
+    return this.stopped;
+  }
+
   /** A gate for one vision call on `target`; `finish` it exactly once, in a `finally`. */
   call(target: VisionAttemptTarget): VisionCallGate {
     return new VisionCallGate(this, target);
@@ -880,6 +894,10 @@ export class VisionCallGate implements VisionRequestGate {
 
   async overrun(overrun: { route: VisionRouteKey; billedCents: number; boundCents: number }): Promise<void> {
     await this.guard.recordOverrun(this.tickets.at(-1)?.id ?? null, overrun);
+  }
+
+  knownDenial(): VisionGuardStop | null {
+    return this.guard.knownDenial();
   }
 
   failed(): void {

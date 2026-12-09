@@ -288,6 +288,37 @@ describe("runMaterializeRange activity", () => {
     await db.exec(`update project_runs set status = 'processing', stage = 'materialize' where id = 'm1'`);
   });
 
+  it("records remote compute (an image fit's VM before a vision read) in the run's ledger, on success and on failure", async () => {
+    const { recordRemoteUsage } = await import("../tools/runner.js");
+    const fitUsage = (id: string) => ({ id, provider: "image-vm", model: "image-downscale", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1,
+      metadata: { operation: "image-downscale" } });
+    const fitRows = async (id: string) => (await db.query<{ n: number }>(`select count(*)::int as n from usage_events where run_id = 'm1' and id = '${id}'`)).rows[0]!.n;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await ensurePageRows(sql, "d1", 12);
+      await db.exec(`update project_runs set status = 'processing' where id = 'm1'`);
+      const fitting = (id: string, fail: boolean): Partial<PageMaterializerOps> => ({
+        ...ops,
+        async extractText(d, range) {
+          recordRemoteUsage(fitUsage(id) as never);
+          if (fail) throw Object.assign(new Error("too-many-pixels"), { rasterFitRefused: true });
+          return ops.extractText!(d, range);
+        },
+      });
+      const base = deps() as { materializer: Record<string, unknown> };
+      const ok = "00000000-0000-4000-8000-0000000000f1";
+      await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: fitting(ok, false) } } as never, input("m1", [3]));
+      expect(await fitRows(ok)).toBe(1);
+      const refused = "00000000-0000-4000-8000-0000000000f2";
+      await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: fitting(refused, true) } } as never, input("m1", [4])).catch(() => undefined);
+      expect(await fitRows(refused)).toBe(1);
+      expect(errors.mock.calls.some((call) => String(call[0]).startsWith("[usage-unrecorded]"))).toBe(false);
+    } finally {
+      errors.mockRestore();
+      await db.exec(`update project_runs set status = 'processing', stage = 'materialize', lease_expires_at = null where id = 'm1'`);
+    }
+  });
+
   it("never shortens a longer lease when renewing", async () => {
     await ensurePageRows(sql, "d1", 12);
     await db.exec(`update project_runs set status = 'processing', lease_expires_at = now() + interval '2 hours' where id = 'm1'`);

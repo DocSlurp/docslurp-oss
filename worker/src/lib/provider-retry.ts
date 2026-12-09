@@ -20,6 +20,38 @@
 import { noteWorkProgress, withRequestTimeout } from "./work-progress.js";
 import { providerRateLimiter, type ProviderRateLease, type ProviderRateLimiter } from "./provider-rate-limit.js";
 
+/** Most of a retryable error body read for routing classification and logs; the rest is cancelled unread. */
+export const RETRYABLE_ERROR_BODY_MAX_BYTES = 64 * 1024;
+
+/** Reads at most `limit` bytes of a response body and cancels the rest. An unreadable body reports `truncated`. */
+export async function readBoundedResponseBody(response: Response, limit: number): Promise<{ text: string; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { text: "", truncated: false };
+  const chunks: Uint8Array[] = [];
+  let kept = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const room = limit - kept;
+      if (value.byteLength > room) {
+        if (room > 0) chunks.push(value.subarray(0, room));
+        kept += Math.max(0, room);
+        truncated = true;
+        break;
+      }
+      chunks.push(value);
+      kept += value.byteLength;
+    }
+  } catch {
+    truncated = true;
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+}
+
 /**
  * Stable codes for a failed provider request. Error messages built here carry the code and the HTTP status only: a
  * provider's (or a tenant-run model server's) response text can quote anything, so it goes to the worker log
@@ -431,7 +463,8 @@ export async function fetchWithProviderRetry(url: string, init: RequestInit, opt
         return response;
       }
       status = response.status;
-      const body = await response.text().catch(() => "");
+      // Bounded: a retried status's body (429, 5xx) is never buffered whole, once per retry.
+      const body = (await readBoundedResponseBody(response, RETRYABLE_ERROR_BODY_MAX_BYTES)).text;
       if (isRoutingExclusion(status, body)) {
         // No provider meets the request's routing constraints (max_price included): retrying cannot help, and
         // handing it back as a throttle would loop in Temporal. Counted as a failure and returned to the caller.

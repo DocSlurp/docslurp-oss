@@ -17,7 +17,7 @@ import { assertOcrConfiguration } from "../mode.js";
 import {
   assertOcrPageReaderConfiguration, DEFAULT_OCR_PAGE_READER_MAX_PAGES, ocrPageReaderMaxPages, ocrPageReaderMode, readPagesWithProvider, validatePageReadResults,
   readOcrPagesWithConfiguredReader, MAX_PAGE_READER_TOKENS_PER_PAGE, PAGE_READER_MAX_RELEASES_PER_ORG_DAY, pageReaderPagesRemaining, readPageImagesWithProvider,
-  resetPageReaderReleasesForTest, type PageReaderContext,
+  resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
 } from "../page-reader.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
 import { ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy } from "../page-reader-mode.js";
@@ -353,6 +353,31 @@ describe("readPagesWithProvider", () => {
     expect(summary.skipped).toEqual({ "image-refused": 3 });
     const sent = (provider.read.mock.calls[0]![0] as PageImageReadJob).pages.map((page) => path.basename(page.imagePath));
     expect(sent).toEqual(["frame-0004.png"]);
+  });
+
+  it("clamps the provider's own caps to the global model image caps: never a PNG over the byte ceiling or the hard edge", async () => {
+    vi.stubEnv("DOCSLURP_VISION_IMAGE_MAX_BYTES", String(1024 * 1024));
+    try {
+      expect(pageReaderImageBounds({ maxImageBytes: 20 << 20 })).toEqual({ maxBytes: 1024 * 1024, maxLongEdgePx: 3072 });
+      expect(pageReaderImageBounds({ maxImageBytes: 512 * 1024, maxLongEdgePx: 2000 })).toEqual({ maxBytes: 512 * 1024, maxLongEdgePx: 2000 });
+      const state = runState();
+      const overBytes = path.join(scratch, "over-bytes.png");
+      await writeFile(overBytes, Buffer.concat([pngHeader(1000, 1000), Buffer.alloc(1024 * 1024)]));
+      // The size the host expects, but over the hard 3072 px edge: the expected-size path is bounded too.
+      const overEdge = await png("over-edge.png", 5000, 50);
+      const fine = await png("fine.png", 1000, 1000);
+      const provider = reader(echo, { maxImageBytes: 20 << 20 });
+      const summary = await readPageImagesWithProvider([
+        { pageNumber: 1, imagePath: overBytes, expect: { width: 1000, height: 1000 } },
+        { pageNumber: 2, imagePath: overEdge, expect: { width: 5000, height: 50 } },
+        { pageNumber: 3, imagePath: fine, expect: { width: 1000, height: 1000 } },
+      ], provider, ctx(state), { metric: "ocr-page-reader", logTag: "[test]", onRead: () => undefined });
+      expect(summary.skipped).toEqual({ "image-refused": 2 });
+      const sent = (provider.read.mock.calls[0]![0] as PageImageReadJob).pages.map((page) => path.basename(page.imagePath));
+      expect(sent).toEqual(["fine.png"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("honours the per-document budget across calls and chunks jobs by maxPagesPerJob", async () => {

@@ -119,10 +119,18 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   `maxBytes`. The host checks only the output's JPEG magic bytes, its size and a strict result record (`mimeType`,
   `width`, `height`, `sourceWidth`, `sourceHeight`, `bytes` equal to the file's size). Throw an error with
   `rasterFitRefused: true` (and `usage`) when the input is refused (malformed, too many pixels, a decompression bomb):
-  the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Uploads
-  above `DOCSLURP_VISION_RASTER_FIT_MIN_BYTES` (default 4 MiB) are fitted to the vision model's profile edge, else
-  `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (default 3072). Without a provider a deployment that parses only in VMs refuses
-  such uploads; local development sends them as uploaded.
+  the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Every image
+  a model reads is bounded: an upload a stage sends to a model that is over `DOCSLURP_VISION_IMAGE_MAX_BYTES` (default
+  3 MiB, 1 to 4 MiB), over `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (default 3072) or whose PNG/JPEG header cannot be sized
+  is fitted to the model profile's edge (else that long edge), and the JPEG is cached once per document, edge and byte
+  budget. A smaller profile edge alone never starts a fit, and small, in-bounds uploads start no VM job. Stages that only
+  store or show an image keep it as uploaded, and PDF page renders keep their PNG or WebP. The vision runtime checks every
+  image again before each hosted request (a model profile's `imageLimits` can lower both bounds), fits one that is over
+  them, and after a 413 or a 400 that names the image's size, fits it smaller and retries once. The fitted output must be
+  within the exact byte budget and its JPEG frame header must match the provider's result. Every VM run returns or throws
+  its usage receipt; a run without one is logged and written to the run's usage ledger as one estimated, unreceipted event at
+  `maxCostCents`. Without a provider a deployment that parses only in VMs refuses such images (the page degrades to OCR);
+  local development sends them as they are.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

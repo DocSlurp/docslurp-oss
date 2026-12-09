@@ -26,7 +26,7 @@ import {
   visionModelProfile,
 } from "./vision-model-profiles.js";
 import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
-import { findVisionGuardStop, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
+import { findVisionGuardStop, VisionGuardStopError, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import {
   attachVisionServedRoute,
   configuredOpenAiBaseUrl,
@@ -48,7 +48,8 @@ import {
   type VisionRouteBilling,
   type VisionServedRoute,
 } from "../lib/vision-pricing.js";
-import { imageDimensions } from "../native-pdf/render.js";
+import { modelImageTarget, readImageHeaderSize } from "../lib/raster-fit.js";
+import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits } from "../lib/vision-image-guard.js";
 
 /** Image plus transcription tokens for a typical page (observed ~1,850 in / ~510 out on Gemini Flash Lite). */
 const VISION_IMAGE_TOKEN_ESTIMATE = 2_200;
@@ -142,7 +143,7 @@ export function visionRenderLongEdge(vision: VisionConfig): number | undefined {
   return route.runtime === "local-cli" ? undefined : visionRequestProfileForRoute(route)?.maxLongEdgePx;
 }
 
-import { open, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 
 import {
   assertProviderAllowed,
@@ -364,7 +365,7 @@ export function isVisionModelRefusal(error: unknown, { includePolicyDenials = fa
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
     if (name === "VisionRouteRegionError" || name === "UnpricedVisionRouteError" || name === "TenantModelEndpointRefusedError"
-      || name === "AutomaticCallRefusedError" || name === "VisionLadderExhaustedError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
+      || name === "AutomaticCallRefusedError" || name === "VisionLadderExhaustedError" || name === "VisionImageTooLargeError" || (includePolicyDenials && name === "ModelCallRefusedError")) return true;
   }
   return false;
 }
@@ -467,7 +468,10 @@ export async function executeVisionRuntime(args: {
   // repeated held-out charts with the spec prompt moved into the system message (2026-11-13, 3-4 repeats per chart).
   args = { ...args, requestText: schemaLabelsRequestText(selected.prompt), cacheOrderedPrompt: args.promptText === undefined };
   // Request profiles describe plain page transcription only; the fallback route is judged the same way.
-  const routeArgs: RouteRequestArgs = { ...args, transcription: isPageTranscription(args) };
+  // Every route's image is bounded before it is sent (lib/vision-image-guard.ts); fitted copies are shared by the ladder's
+  // routes and removed when this call ends.
+  const imageFits = new VisionImageFits();
+  const routeArgs: RouteRequestArgs = { ...args, transcription: isPageTranscription(args), imageFits };
   const inheritedDefault = args.visionModelFromProfile === true && selected.modelUri === defaultVisionConfig.modelUri;
   const pageRead = args.pageRead === true || inheritedDefault;
   // Customer content goes only to hosts with a stated US or EU region: inside a run (every call has a gate), a route that
@@ -730,6 +734,8 @@ export async function executeVisionRuntime(args: {
     }
     // Every step was skipped before sending (region, privacy, margin) or failed unbilled.
     return exhausted(lastError, lastSkip ?? reason);
+  } finally {
+    await imageFits.dispose();
   }
 }
 
@@ -786,6 +792,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
     admit: () => gate.admit({ weightCents, route: key }),
     failed: () => gate.failed(),
     unbilled: (kind, detail) => gate.unbilled(kind, detail),
+    knownDenial: () => gate.knownDenial?.() ?? null,
     observed: async (usage) => {
       if (!key) return;
       const tokenCents = visionListPriceCents(route.model, usage) ?? 0;
@@ -806,7 +813,13 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
   "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
-> & { transcription: boolean };
+> & { transcription: boolean; imageFits?: VisionImageFits };
+
+/** Throws the gate's refusal when its cached state already decides it (VisionRequestGate.knownDenial). */
+function assertNoKnownDenial(gate: VisionRequestGate | null | undefined): void {
+  const stop = gate?.knownDenial?.();
+  if (stop) throw new VisionGuardStopError(stop);
+}
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
 export interface VisionPriceCeiling {
@@ -845,10 +858,39 @@ async function runRouteVisionRequest(
   const model = isPrivate ? route.modelUri : route.model;
   const routedModel = !isPrivate && isOpenRouterBaseUrl(route.baseUrl) ? speedBoostModel(model, currentProviderPolicy().speedBoost === true) : model;
   let served = servedRoute(route, args.cfg, routedModel);
+  const send = (image: { imagePath: string; mimeType?: string }) => sendRouteVisionRequest(route, prompt, { ...args, ...image }, billing, model, (usageModel) => {
+    served = { ...served, model: usageModel };
+  });
   try {
-    const result = await sendRouteVisionRequest(route, prompt, args, billing, model, (usageModel) => {
-      served = { ...served, model: usageModel };
-    });
+    if (route.runtime === "local-cli" || !args.imageFits) return { ...await send({ imagePath: args.imagePath, mimeType: args.mimeType }), route: served };
+    // Never sent over the byte budget or the hard long edge (DOCSLURP_VISION_RASTER_MAX_LONG_EDGE, default 3072): fitted in a
+    // VM (to the model profile's own edge when smaller), or refused so the page degrades (lib/vision-image-guard.ts). An image
+    // over a profile's smaller edge alone is sent as it is: the model downscales it, and no VM job is added per page.
+    // A model's own image limits (VisionModelProfile.imageLimits) can only lower these.
+    const target = modelImageTarget();
+    const bounds = modelImageBounds({ maxLongEdgePx: target.triggerLongEdgePx, maxBytes: target.maxBytes },
+      visionModelProfile(model)?.imageLimits, visionRequestProfileForRoute(route)?.maxLongEdgePx);
+    const original = { imagePath: args.imagePath, ...(args.mimeType ? { mimeType: args.mimeType } : {}) };
+    // A request the gate would already refuse (cached state, no round trip) buys no fit: the same refusal, before any spend.
+    assertNoKnownDenial(args.gate);
+    const image = await args.imageFits.bound(original, bounds, args.signal);
+    let result: VisionRequestResult;
+    try {
+      result = await send(image);
+    } catch (error) {
+      // A provider refused the image for its size, unbilled (a 413, or a 400 whose body says so): fitted smaller (from the
+      // original) and sent once more. A billed refusal, a generic 400 and a single-attempt call keep their own error, so its
+      // billed usage reaches the caller; an image already within the smaller bounds is not resent.
+      if (args.signal?.aborted || args.singleAttempt || !isImageSizeRejection(error)) throw error;
+      // A smaller fit that fails (refused, no provider, infrastructure) leaves the provider's own refusal standing, and a
+      // request the gate now refuses (the size refusal used its last ticket) buys no second fit.
+      if (args.gate?.knownDenial?.()) throw error;
+      const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal).catch(() => null);
+      if (!smaller) throw error;
+      if (smaller.imagePath === image.imagePath || smaller.imagePath === original.imagePath) throw error;
+      console.warn(`[vision-image-guard] model=${model} refused the image for its size (${error instanceof Error ? error.message.slice(0, 120) : "error"}); retrying once smaller`);
+      result = await send(smaller);
+    }
     return { ...result, route: served };
   } catch (error) {
     // Whatever was billed before the failure is priced and labelled on this route, not the configured primary.
@@ -869,7 +911,7 @@ async function sendRouteVisionRequest(
   // Each request weighs what it can cost at most against the org bound: this prompt, this image's size on
   // this model, the route's enforced output cap and its model's price. A billed route outside the priced
   // catalog, or an unknown hosted destination, is refused here: nothing is admitted or sent.
-  const imageSize = route.runtime === "local-cli" ? null : await readImageSize(args.imagePath);
+  const imageSize = route.runtime === "local-cli" ? null : await readImageHeaderSize(args.imagePath);
   if (args.maxImageTokens !== undefined) {
     // Unknown size counts as the largest raster (visionImageTokenBound), so it is refused: fail closed. The limit
     // measures the image as sent, before a provider's documented downscale (`maxPatches`), which only bounds price.
@@ -984,19 +1026,6 @@ export function assertVisionPromptSize(prompt: string): void {
   const promptBytes = Buffer.byteLength(prompt, "utf8");
   if (promptBytes > VISION_MAX_PROMPT_BYTES) {
     throw new Error(`vision prompt is ${promptBytes} bytes, over the ${VISION_MAX_PROMPT_BYTES}-byte limit; refusing to send`);
-  }
-}
-
-/** Pixel size from the image header (PNG IHDR, JPEG SOF); unknown sizes are priced at the largest raster. */
-async function readImageSize(imagePath: string): Promise<{ widthPx: number | null; heightPx: number | null } | null> {
-  const file = await open(imagePath, "r").catch(() => null);
-  if (!file) return null;
-  try {
-    const header = Buffer.alloc(65_536);
-    const { bytesRead } = await file.read(header, 0, header.length, 0);
-    return imageDimensions(header.subarray(0, bytesRead));
-  } finally {
-    await file.close().catch(() => undefined);
   }
 }
 

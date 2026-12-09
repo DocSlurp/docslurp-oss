@@ -237,7 +237,8 @@ describe("PdfRasterCache", () => {
       uri(key: string) { return `s3://test/${key}`; },
     };
     const runner = { async pdfPageSizes() { throw new Error("no pdfinfo"); }, async renderPdfPageRange() { throw new Error("no render"); }, async run() { throw new Error("no command"); } };
-    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2044, 3)]);
+    const { jpegWithSize } = await import("../test/jpeg-header.js");
+    const jpeg = jpegWithSize(2304, 3072, 2048);
     const downscale = vi.fn(async (_input: string, output: string, _options: { maxLongEdgePx: number; maxBytes: number }) => {
       await writeFile(output, jpeg);
       return { result: { mimeType: "image/jpeg" as const, width: 2304, height: 3072, sourceWidth: 6000, sourceHeight: 8000, bytes: jpeg.length },
@@ -254,7 +255,7 @@ describe("PdfRasterCache", () => {
       expect(downscale).toHaveBeenCalledOnce();
       expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 3072 });
       expect(page).toMatchObject({ mimeType: "image/jpeg", widthPx: 2304, heightPx: 3072, sizeBytes: jpeg.length, customerOriginal: true });
-      expect(page!.artifactKey).toMatch(/-edge3072-fit\/page-1\.jpg$/);
+      expect(page!.artifactKey).toMatch(/\/fit-jpeg-edge3072-max3145728\/page-1\.jpg$/);
       expect(artifacts.get(page!.artifactKey)).toEqual({ bytes: jpeg, mimeType: "image/jpeg" });
       expect(recordUsage).toHaveBeenCalledOnce();
 
@@ -263,12 +264,6 @@ describe("PdfRasterCache", () => {
       expect(again).toMatchObject({ artifactKey: page!.artifactKey, cacheHit: true, mimeType: "image/jpeg" });
       expect(downscale).toHaveBeenCalledOnce();
 
-      // A small upload is sent as uploaded, under the plain key, with no VM job.
-      const small = { ...document, id: "doc-small", sourceBytes: 1024 };
-      const [plain] = await cache.renderSelectedPages({ document: small, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });
-      expect(plain).toMatchObject({ mimeType: "image/png", customerOriginal: true });
-      expect(plain!.artifactKey).not.toMatch(/-fit\//);
-      expect(downscale).toHaveBeenCalledOnce();
       // An unmeasured size (a legacy row's 0) is never read as small: the staged copy's size decides, so it is fitted too.
       const legacy = { ...document, id: `${document.id}-legacy`, sourceBytes: 0 };
       const [legacyPage] = await cache.renderSelectedPages({ document: legacy, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 3072, rasterFit: { recordUsage } });

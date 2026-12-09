@@ -16,7 +16,7 @@ import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
-import { isRasterFitRefusal, RASTER_FIT_MAX_BYTES, rasterUploadLongEdge } from "../lib/raster-fit.js";
+import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
@@ -130,7 +130,7 @@ import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
 import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import type { PageImageReaderProvider } from "../extractors/plugins.js";
-import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
+import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
 import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
@@ -1976,7 +1976,8 @@ export class VisionExtractStage implements Stage {
     let regionPath: string | undefined;
     try {
       const edge = autoTableReadLongEdge();
-      if (edge !== undefined) {
+      // An image upload has no render: its page image is the upload itself (read below, bounded at the send).
+      if (edge !== undefined && sniffedPdf(document)) {
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [1], maxLongEdgePx: edge, signal });
         if (!raster || raster.customerOriginal || raster.mimeType !== "image/png") return output;
         regionPath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
@@ -2158,6 +2159,9 @@ export class VisionExtractStage implements Stage {
     // downscale provider's VM: the worker never decodes it (lib/raster-fit.ts).
     const rasterUpload = !sniffedPdf(document);
     const maxLongEdgePx = rasterUpload ? rasterUploadLongEdge(visionRenderLongEdge(vision)) : visionRenderLongEdge(vision);
+    // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
+    // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
+    const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
     let rasterPages: RasterPageArtifact[];
     try {
       rasterPages = await this.rasters.renderSelectedPages({
@@ -2165,16 +2169,22 @@ export class VisionExtractStage implements Stage {
         runId: state.run.id,
         pageNumbers: missing,
         ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
-        ...(rasterUpload ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
-          ...event, metadata: { ...event.metadata, documentId: document.id, stage: "image-downscale", pageNumber: 1 } }) } } : {}),
+        ...(fitAllowed ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
+          ...event, metadata: { ...event.metadata, documentId: document.id, stage: this.name, operation: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,
       });
     } catch (error) {
-      // The VM refused the upload (malformed, too many pixels, a decompression bomb): the page degrades to the OCR engine below
-      // with a warning. Infrastructure (no VM, a deadline) and a missing provider stay errors: never a host decode.
-      if (!rasterUpload || signal?.aborted || !isRasterFitRefusal(error)) throw error;
-      console.warn(`[raster-fit] document=${document.id} refused reason=${(error as { reason?: string }).reason ?? "refused"}: ` +
-        `${toError(error).message.slice(0, 200)}; reading with OCR`);
+      // The VM refused the upload (malformed, too many pixels, a decompression bomb), or no downscale provider is registered
+      // where only VMs parse: the page degrades to the OCR engine below, logged (the missing provider as an alert). Other
+      // infrastructure (a VM deadline, capacity) stays an error and is retried: never a host decode.
+      const unavailable = error instanceof RasterFitUnavailableError;
+      if (!rasterUpload || signal?.aborted || !(unavailable || isRasterFitRefusal(error))) throw error;
+      if (unavailable) {
+        console.error(`[raster-fit] ALERT document=${document.id} refused reason=no-provider: no image downscale provider; reading with OCR`);
+      } else {
+        console.warn(`[raster-fit] document=${document.id} refused reason=${(error as { reason?: string }).reason ?? "refused"}: ` +
+          `${toError(error).message.slice(0, 200)}; reading with OCR`);
+      }
       for (const page of missing) skip(page, "failed");
       rasterPages = [];
     }
@@ -2388,7 +2398,8 @@ export class VisionExtractStage implements Stage {
     const outputs: VisionPageOutput[] = [];
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
     const handled = new Set<number>();
-    const maxLongEdgePx = provider.maxLongEdgePx;
+    // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds).
+    const maxLongEdgePx = pageReaderImageBounds(provider).maxLongEdgePx;
     let maxPages: number;
     let orgDailyMaxCostCents: number;
     try {
@@ -2721,7 +2732,7 @@ export class VisionExtractStage implements Stage {
         const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
         // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
         // oriented PNG as before (it may be the only form a model accepts).
-        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, RASTER_FIT_MAX_BYTES));
+        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes()));
         if (changed && !useOriented) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
           // Record what the model was sent: the correction it never received is not reported as applied.
