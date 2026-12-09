@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 /** OpenRouter's endpoint listing retained when the host sets were last widened (Pareto Inference and Particle AI promoted). */
-const listing = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-04.json", import.meta.url), "utf8")) as {
+const listing = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-09.json", import.meta.url), "utf8")) as {
   endpoints: Record<string, { tag: string; quantization: string; pricing: { prompt: string; completion: string; image?: string } }[]>;
   providers: Record<string, { headquarters: string | null; datacenters: string[] | null }>;
 };
@@ -39,11 +39,11 @@ describe("vision host sets", () => {
   });
 
   it("routes only measured hosts; a candidate is listed but never sent a page", () => {
-    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"]);
+    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toEqual(["pareto-inference", "fireworks/flex", "coreweave", "friendli", "inceptron", "deepinfra"]);
     const candidates = GLM_53_FLASH_HOST_SET.hosts.filter((entry) => entry.quality === null).map((entry) => entry.host);
     for (const host of candidates) expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).not.toContain(host);
     for (const set of VISION_HOST_SETS) {
-      for (const entry of set.hosts) if (entry.quality) expect(entry.quality.evalRef).toMatch(/^tier-benchmark-v1\//);
+      for (const entry of set.hosts) if (entry.quality) expect(entry.quality.evalRef).toMatch(/^(tier-benchmark-v1|host-ab-v1)\//);
     }
   });
 
@@ -110,17 +110,17 @@ describe("vision host sets", () => {
 
   it("sends the default read over every measured host and prices it at the first-choice host", () => {
     const glm = GLM_53_FLASH_HOST_SET;
-    // The 2026-12-04 listing of the routed hosts.
+    // The 2026-12-09 listing of the routed hosts, plus listed endpoints that are not routed.
     setEndpointPricesForTests({ [glm.model]: { endpoints: [
       { endpoint: "wafer/us", inputUsdPerMTok: 0.042, outputUsdPerMTok: 0.184 },
-      { endpoint: "pareto-inference/nvfp4", inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 },
-      { endpoint: "particle-ai/nvfp4", inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.4 },
+      { endpoint: "pareto-inference/nvfp4", inputUsdPerMTok: 0.0585, outputUsdPerMTok: 0.235 },
+      { endpoint: "fireworks/flex", inputUsdPerMTok: 0.075, outputUsdPerMTok: 0.25 },
+      { endpoint: "fireworks", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
       { endpoint: "friendli/zdr", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
       { endpoint: "inference-net/us", inputUsdPerMTok: 0.108, outputUsdPerMTok: 0.35 },
       { endpoint: "coreweave/nvfp4", inputUsdPerMTok: 0.12, outputUsdPerMTok: 0.38 },
-      { endpoint: "inceptron/fp8", inputUsdPerMTok: 0.14, outputUsdPerMTok: 0.5 },
+      { endpoint: "inceptron/fp8", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
       { endpoint: "deepinfra/fp4", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
-      { endpoint: "venice", inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 },
     ] } });
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
     const uri = `llm://openrouter/${glm.model}`;
@@ -133,7 +133,7 @@ describe("vision host sets", () => {
     expect(route.failover).toBe("price-sorted");
     // Priced at the host OpenRouter's price sort serves first (Pareto Inference; Wafer us is listed but not routed).
     const first = automaticCallMarginDecision("page-transcription", route, { env: {} });
-    expect(first).toMatchObject({ allowed: true, priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
+    expect(first).toMatchObject({ allowed: true, priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0585, outputUsdPerMTok: 0.235 } });
     // A route without failover is still priced at its dearest reachable host.
     const whole = automaticCallMarginDecision("page-transcription", visionAutomaticRoute(uri), { env: {} });
     expect(whole).toMatchObject({ allowed: false, price: { inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 } });
@@ -154,8 +154,11 @@ describe("vision host sets", () => {
         expect(probe!.inputUsdPerMTok! * 1.25, host).toBeLessThanOrEqual(set.wide.inputUsdPerMTok + 1e-9);
         expect(probe!.outputUsdPerMTok!, host).toBeLessThanOrEqual(set.wide.outputUsdPerMTok + 1e-9);
       }
+      // A service-tier host (`fireworks/flex`) is its own endpoint, so it may be routed while its provider's standard
+      // endpoint is excluded.
       for (const excluded of Object.keys(set.excluded ?? {})) {
-        expect(routedVisionHosts(set).some((host) => hostMatchesEndpoint(excluded, host) || hostMatchesEndpoint(host, excluded)), excluded).toBe(false);
+        expect(routedVisionHosts(set).some((host) => host === excluded
+          || (!/\/(flex|spot|priority|fast)$/.test(host) && (hostMatchesEndpoint(excluded, host) || hostMatchesEndpoint(host, excluded)))), excluded).toBe(false);
       }
     }
   });
@@ -165,7 +168,7 @@ describe("vision host sets", () => {
     const [wide, best] = poolMemberCeilings(glm);
     expect(wide).toMatchObject(GLM_53_FLASH_HOST_SET.wide);
     expect(best).toMatchObject(GLM_53_FLASH_HOST_SET.best);
-    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.0009 });
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.0012 });
     const decide = (ceiling: typeof wide) => automaticCallMarginDecision("page-transcription", poolMemberAutomaticRoute(glm, ceiling!), { role: "fallback", env: {} });
     expect(decide(wide).allowed).toBe(false);
     expect(decide(best).allowed).toBe(true);

@@ -1,0 +1,1480 @@
+{
+ "source": "https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints and https://openrouter.ai/api/v1/providers (public, unauthenticated); probes: authenticated two-token chat completions with provider.only=[tag], allow_fallbacks=false",
+ "fetchedAt": "2026-12-09T18:45:00.000Z",
+ "note": "Endpoints of the vision models sent pages automatically (GLM 5.3 Flash, GPT-6 Luna) and of Qwen3-VL 30B A3B, fetched for the 2026-12-09 GLM host sweep (every non-China endpoint under the wide band measured against a same-run Pareto Inference control). Service-tier endpoints carry `service_tier` and a tier-suffixed tag. GPT-6 Luna probes are retained from 2026-12-04.",
+ "endpoints": {
+  "z-ai/glm-5.3-flash": [
+   {
+    "tag": "relace/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.0000000399",
+     "completion": "0.0000000784",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Relace",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "wafer/us",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.000000042",
+     "completion": "0.000000184",
+     "input_cache_read": "0.000000041",
+     "discount": 0
+    },
+    "provider_name": "Wafer",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "pareto-inference/nvfp4",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.0000000585",
+     "completion": "0.000000235",
+     "input_cache_read": "0.0000000156",
+     "discount": 0
+    },
+    "provider_name": "Pareto Inference",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "darkbloom/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.000000065",
+     "completion": "0.00000018",
+     "input_cache_read": "0.000000012",
+     "discount": 0
+    },
+    "provider_name": "Darkbloom",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 32768
+   },
+   {
+    "tag": "wafer/nvfp4",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.000000065",
+     "completion": "0.00000024",
+     "input_cache_read": "0.000000064",
+     "discount": 0
+    },
+    "provider_name": "Wafer",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "fireworks/flex",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.000000075",
+     "completion": "0.00000025",
+     "input_cache_read": "0.000000015",
+     "discount": 0
+    },
+    "provider_name": "Fireworks",
+    "status": 0,
+    "service_tier": "flex",
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "near-ai/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000008",
+     "completion": "0.0000005",
+     "input_cache_read": "0.000000012",
+     "discount": 0
+    },
+    "provider_name": "Near AI",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "siliconflow/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000004",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "SiliconFlow",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "cohere/nvfp4",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.000000105",
+     "completion": "0.00000034",
+     "input_cache_read": "0.00000002",
+     "discount": 0
+    },
+    "provider_name": "Cohere",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "particle-ai/nvfp4",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.00000011",
+     "completion": "0.0000006",
+     "input_cache_read": "0.00000002",
+     "discount": 0
+    },
+    "provider_name": "Particle AI",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "digitalocean",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001125",
+     "completion": "0.000000375",
+     "input_cache_read": "0.0000000225",
+     "discount": 0
+    },
+    "provider_name": "DigitalOcean",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "kt",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000012",
+     "completion": "0.00000038",
+     "input_cache_read": "0.00000002",
+     "discount": 0
+    },
+    "provider_name": "KT",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "coreweave/nvfp4",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.00000012",
+     "completion": "0.00000038",
+     "input_cache_read": "0.00000002",
+     "discount": 0
+    },
+    "provider_name": "CoreWeave",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "river",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000012",
+     "completion": "0.0000004",
+     "input_cache_read": "0.000000024",
+     "discount": 0
+    },
+    "provider_name": "River",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "crusoe/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000012",
+     "completion": "0.0000004",
+     "input_cache_read": "0.000000024",
+     "discount": 0.2
+    },
+    "provider_name": "Crusoe",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "makora/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000014",
+     "completion": "0.00000029",
+     "input_cache_read": "0.000000024",
+     "discount": 0
+    },
+    "provider_name": "Makora",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "inference-net/us",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.000000145",
+     "completion": "0.00000035",
+     "input_cache_read": "0.000000029",
+     "discount": 0
+    },
+    "provider_name": "InferenceNet",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "inference-net/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.000000145",
+     "completion": "0.00000035",
+     "input_cache_read": "0.000000029",
+     "discount": 0
+    },
+    "provider_name": "InferenceNet",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "modelrun/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "ModelRun",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 393216
+   },
+   {
+    "tag": "baidu/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Baidu",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "doubleword/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Doubleword",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "mistral/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Mistral",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "nebius/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Nebius",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "modal/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Modal",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "inceptron/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.000000045",
+     "discount": 0
+    },
+    "provider_name": "Inceptron",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "fireworks",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Fireworks",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "friendli/zdr",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Friendli",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "together",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Together",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048575
+   },
+   {
+    "tag": "parasail/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Parasail",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "baseten/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "BaseTen",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "venice",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Venice",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "deepinfra/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "DeepInfra",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "z-ai/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000003",
+     "discount": 0
+    },
+    "provider_name": "Z.AI",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "sail-research/us",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.000000175",
+     "completion": "0.000000625",
+     "input_cache_read": "0.0000000225",
+     "discount": 0
+    },
+    "provider_name": "Sail Research",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "sail-research/fp4",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.000000175",
+     "completion": "0.000000625",
+     "input_cache_read": "0.0000000225",
+     "discount": 0
+    },
+    "provider_name": "Sail Research",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "together/us",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001875",
+     "completion": "0.000000625",
+     "input_cache_read": "0.0000000375",
+     "discount": 0
+    },
+    "provider_name": "Together",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048575
+   },
+   {
+    "tag": "parasail/fast",
+    "quantization": "fp4",
+    "pricing": {
+     "prompt": "0.0000001875",
+     "completion": "0.000000625",
+     "input_cache_read": "0.0000000375",
+     "discount": 0
+    },
+    "provider_name": "Parasail",
+    "status": 0,
+    "service_tier": "priority",
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "fireworks/us",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.000000225",
+     "completion": "0.00000075",
+     "input_cache_read": "0.000000045",
+     "discount": 0
+    },
+    "provider_name": "Fireworks",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "reka",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.000000225",
+     "completion": "0.00000075",
+     "input_cache_read": "0.000000045",
+     "discount": 0
+    },
+    "provider_name": "Reka",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   },
+   {
+    "tag": "particle-ai/nvfp4/fast",
+    "quantization": "nvfp4",
+    "pricing": {
+     "prompt": "0.0000004",
+     "completion": "0.0000013",
+     "input_cache_read": "0.00000008",
+     "discount": 0
+    },
+    "provider_name": "Particle AI",
+    "status": 0,
+    "service_tier": "priority",
+    "uptime_last_30m": 100,
+    "context_length": 1048576
+   }
+  ],
+  "openai/gpt-6-luna": [
+   {
+    "tag": "openai/flex",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.00000005",
+     "completion": "0.00000025",
+     "web_search": "0.01",
+     "input_cache_read": "0.000000005",
+     "input_cache_write": "0.0000000625",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000001",
+       "completion": "0.000000375",
+       "input_cache_read": "0.00000001",
+       "input_cache_write": "0.000000125"
+      }
+     ]
+    },
+    "provider_name": "OpenAI",
+    "status": 0,
+    "service_tier": "flex",
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   },
+   {
+    "tag": "google-vertex/global",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000001",
+     "input_cache_write": "0.000000125",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000002",
+       "completion": "0.00000075",
+       "input_cache_read": "0.00000002",
+       "input_cache_write": "0.00000025"
+      }
+     ]
+    },
+    "provider_name": "Google",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   },
+   {
+    "tag": "amazon-bedrock/global",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000005",
+     "input_cache_read": "0.00000001",
+     "input_cache_write": "0.000000125",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000002",
+       "completion": "0.00000075",
+       "input_cache_read": "0.00000002",
+       "input_cache_write": "0.00000025"
+      }
+     ]
+    },
+    "provider_name": "Amazon Bedrock",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   },
+   {
+    "tag": "openai",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000005",
+     "web_search": "0.01",
+     "input_cache_read": "0.00000001",
+     "input_cache_write": "0.000000125",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000002",
+       "completion": "0.00000075",
+       "input_cache_read": "0.00000002",
+       "input_cache_write": "0.00000025"
+      }
+     ]
+    },
+    "provider_name": "OpenAI",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   },
+   {
+    "tag": "azure",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000001",
+     "completion": "0.0000005",
+     "web_search": "0.01",
+     "input_cache_read": "0.00000001",
+     "input_cache_write": "0.000000125",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000002",
+       "completion": "0.00000075",
+       "input_cache_read": "0.00000002",
+       "input_cache_write": "0.00000025"
+      }
+     ]
+    },
+    "provider_name": "Azure",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   },
+   {
+    "tag": "openai/fast",
+    "quantization": "unknown",
+    "pricing": {
+     "prompt": "0.0000002",
+     "completion": "0.000001",
+     "web_search": "0.01",
+     "input_cache_read": "0.00000002",
+     "input_cache_write": "0.00000025",
+     "discount": 0,
+     "overrides": [
+      {
+       "min_prompt_tokens": 272000,
+       "prompt": "0.0000004",
+       "completion": "0.0000015",
+       "input_cache_read": "0.00000004",
+       "input_cache_write": "0.0000005"
+      }
+     ]
+    },
+    "provider_name": "OpenAI",
+    "status": 0,
+    "service_tier": "priority",
+    "uptime_last_30m": 100,
+    "context_length": 1050000
+   }
+  ],
+  "qwen/qwen3-vl-30b-a3b-instruct": [
+   {
+    "tag": "deepinfra/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000015",
+     "completion": "0.0000006",
+     "discount": 0
+    },
+    "provider_name": "DeepInfra",
+    "status": 0,
+    "service_tier": null,
+    "uptime_last_30m": 100,
+    "context_length": 262144
+   },
+   {
+    "tag": "siliconflow/fp8",
+    "quantization": "fp8",
+    "pricing": {
+     "prompt": "0.00000029",
+     "completion": "0.000001",
+     "discount": 0
+    },
+    "provider_name": "SiliconFlow",
+    "status": -2,
+    "service_tier": null,
+    "uptime_last_30m": 63.63636363636363,
+    "context_length": 262144
+   }
+  ]
+ },
+ "providers": {
+  "ionstream": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "pareto-alpha": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "reka": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "relace": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "moonshotai": {
+   "headquarters": "SG",
+   "datacenters": [
+    "SG"
+   ]
+  },
+  "hyperbolic": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "novita": {
+   "headquarters": "CN",
+   "datacenters": null
+  },
+  "recursive": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "claude-on-aws": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "particle-ai": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "arcee-ai": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "darkbloom": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "modal": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "pareto-inference": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "stealth": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "perplexity": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "sail-research": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "switchpoint": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "pearl-research": {
+   "headquarters": "IL",
+   "datacenters": [
+    "US",
+    "DE",
+    "CZ",
+    "ES",
+    "SE",
+    "AU",
+    "IL"
+   ]
+  },
+  "ollama": {
+   "headquarters": null,
+   "datacenters": []
+  },
+  "kt": {
+   "headquarters": "KR",
+   "datacenters": [
+    "KR"
+   ]
+  },
+  "sourceful": {
+   "headquarters": "GB",
+   "datacenters": []
+  },
+  "mara": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "amazon-nova": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "groq": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "ai21": {
+   "headquarters": "IL",
+   "datacenters": null
+  },
+  "mancer": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "primalabs": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "decart": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "recraft": {
+   "headquarters": "GB",
+   "datacenters": []
+  },
+  "crucible": {
+   "headquarters": null,
+   "datacenters": []
+  },
+  "venice": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "river": {
+   "headquarters": "US",
+   "datacenters": [
+    "FI",
+    "IS"
+   ]
+  },
+  "inferact-vllm": {
+   "headquarters": "US",
+   "datacenters": [
+    "US",
+    "FI"
+   ]
+  },
+  "modelrun": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "coreweave": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "minimax": {
+   "headquarters": "SG",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "dekallm": {
+   "headquarters": "ID",
+   "datacenters": [
+    "ID"
+   ]
+  },
+  "gmicloud": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "modular": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "ambient": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "baidu": {
+   "headquarters": "CN",
+   "datacenters": []
+  },
+  "cirrascale": {
+   "headquarters": null,
+   "datacenters": []
+  },
+  "inceptron": {
+   "headquarters": "SE",
+   "datacenters": [
+    "FI"
+   ]
+  },
+  "alibaba": {
+   "headquarters": "SG",
+   "datacenters": [
+    "SG",
+    "CN"
+   ]
+  },
+  "deepseek": {
+   "headquarters": "CN",
+   "datacenters": null
+  },
+  "nex-agi": {
+   "headquarters": "CN",
+   "datacenters": [
+    "SG"
+   ]
+  },
+  "nextbit": {
+   "headquarters": "ES",
+   "datacenters": [
+    "ES"
+   ]
+  },
+  "parallel": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "tencent": {
+   "headquarters": "SG",
+   "datacenters": [
+    "SG"
+   ]
+  },
+  "langchain": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "xiaomi": {
+   "headquarters": "CN",
+   "datacenters": [
+    "SG",
+    "NL"
+   ]
+  },
+  "speechify": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "infermatic": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "databricks": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "featherless": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "makora": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "nvidia": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "avian": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "clarifai": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "z-ai": {
+   "headquarters": "SG",
+   "datacenters": [
+    "SG"
+   ]
+  },
+  "quiver": {
+   "headquarters": null,
+   "datacenters": []
+  },
+  "streamlake": {
+   "headquarters": "CN",
+   "datacenters": []
+  },
+  "typesafe": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "near-ai": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "aion-labs": {
+   "headquarters": "IL",
+   "datacenters": []
+  },
+  "unbiased": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "tenstorrent": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "google-vertex": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "akashml": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "upstage": {
+   "headquarters": "KR",
+   "datacenters": []
+  },
+  "sakana": {
+   "headquarters": "JP",
+   "datacenters": []
+  },
+  "scaledown": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "wafer": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "fish-audio": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "respan": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "open-inference": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "xai": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "amazon-bedrock": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "mistral": {
+   "headquarters": "FR",
+   "datacenters": null
+  },
+  "heygen": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "elevenlabs": {
+   "headquarters": "GB",
+   "datacenters": null
+  },
+  "fireworks": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "baseten": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "seed": {
+   "headquarters": "SG",
+   "datacenters": []
+  },
+  "liquid": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "celeris": {
+   "headquarters": "AU",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "fake-provider": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "phala": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "atlas-cloud": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "anthropic": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "openai": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "google-ai-studio": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "inception": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "friendli": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "digitalocean": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "antdigital": {
+   "headquarters": "SG",
+   "datacenters": [
+    "SG",
+    "MY"
+   ]
+  },
+  "crusoe": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "krea": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "poolside": {
+   "headquarters": null,
+   "datacenters": []
+  },
+  "meta": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "azure": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "voyageai": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "black-forest-labs": {
+   "headquarters": "DE",
+   "datacenters": []
+  },
+  "cohere": {
+   "headquarters": "CA",
+   "datacenters": null
+  },
+  "runway": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "stepfun": {
+   "headquarters": "CN",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "thinkingmachines": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "perceptron": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "inflection": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "morph": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "deepgram": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "assemblyai": {
+   "headquarters": "US",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "cosine": {
+   "headquarters": null,
+   "datacenters": null
+  },
+  "cerebras": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "together": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "deepinfra": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "primeintellect": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "parasail": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "sambanova": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "nebius": {
+   "headquarters": "NL",
+   "datacenters": null
+  },
+  "chutes": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "siliconflow": {
+   "headquarters": "SG",
+   "datacenters": [
+    "US"
+   ]
+  },
+  "io-net": {
+   "headquarters": "US",
+   "datacenters": []
+  },
+  "inference-net": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "cloudflare": {
+   "headquarters": "US",
+   "datacenters": null
+  },
+  "doubleword": {
+   "headquarters": "GB",
+   "datacenters": [
+    "US",
+    "AU",
+    "JP",
+    "IN",
+    "DE",
+    "IL",
+    "GB",
+    "FR",
+    "FI",
+    "ES",
+    "IS",
+    "CA",
+    "IE",
+    "NL",
+    "SE",
+    "BE",
+    "IT",
+    "PL",
+    "SG",
+    "KR"
+   ]
+  }
+ },
+ "probes": {
+  "openai/gpt-6-luna": [
+   {
+    "tag": "azure/us",
+    "served": "Azure",
+    "endpointId": "fdb6363d-2987-47f3-a06b-d2d25a29c94d",
+    "promptTokens": 8,
+    "completionTokens": 5,
+    "inputUsdPerMTok": 0.11,
+    "outputUsdPerMTok": 0.55,
+    "zeroDataRetention": true,
+    "probedAt": "2026-12-04"
+   },
+   {
+    "tag": "amazon-bedrock/us-east-1",
+    "served": "Amazon Bedrock",
+    "endpointId": "0bdc5375-9362-4fcb-9460-157e7f364a71",
+    "promptTokens": 8,
+    "completionTokens": 5,
+    "inputUsdPerMTok": 0.11,
+    "outputUsdPerMTok": 0.55,
+    "zeroDataRetention": true,
+    "probedAt": "2026-12-04"
+   },
+   {
+    "tag": "azure/eu",
+    "served": "Azure",
+    "endpointId": "8478f084-c643-4a9a-bf17-d00c08ae376a",
+    "promptTokens": 8,
+    "completionTokens": 5,
+    "inputUsdPerMTok": 0.12,
+    "outputUsdPerMTok": 0.6,
+    "zeroDataRetention": true,
+    "probedAt": "2026-12-04",
+    "routed": false
+   },
+   {
+    "tag": "google-vertex/us",
+    "served": "Google",
+    "promptTokens": 8,
+    "completionTokens": 5,
+    "inputUsdPerMTok": 0.11,
+    "outputUsdPerMTok": 0.55,
+    "zeroDataRetention": false,
+    "probedAt": "2026-12-04",
+    "routed": false
+   },
+   {
+    "tag": "openai/us",
+    "served": null,
+    "error": "404 no allowed providers",
+    "probedAt": "2026-12-04",
+    "routed": false
+   },
+   {
+    "tag": "openai/eu",
+    "served": null,
+    "error": "404 no allowed providers",
+    "probedAt": "2026-12-04",
+    "routed": false
+   }
+  ]
+ }
+}

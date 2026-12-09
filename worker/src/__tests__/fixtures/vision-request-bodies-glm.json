@@ -38,13 +38,11 @@
       },
       "only": [
         "pareto-inference",
-        "friendli",
-        "inference-net/us",
+        "fireworks/flex",
         "coreweave",
-        "particle-ai",
+        "friendli",
         "inceptron",
-        "deepinfra",
-        "venice"
+        "deepinfra"
       ],
       "sort": "price"
     },

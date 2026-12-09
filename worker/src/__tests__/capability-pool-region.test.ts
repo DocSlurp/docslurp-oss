@@ -105,7 +105,7 @@ describe("speed boost keeps the evidenced allowlist", () => {
     // The nitro route is sent as the base model with the speed-boost preferences (throughput ranking, price sort)...
     expect(bodies[0]!.provider).toHaveProperty("preferred_min_throughput");
     // ...but only among the evidenced hosts.
-    expect(bodies[0]!.provider.only).toEqual(["pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"]);
+    expect(bodies[0]!.provider.only).toEqual(["pareto-inference", "fireworks/flex", "coreweave", "friendli", "inceptron", "deepinfra"]);
   });
 });
 
