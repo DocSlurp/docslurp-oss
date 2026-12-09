@@ -13,11 +13,8 @@ import struct
 import subprocess
 import sys
 
-from PIL import Image, ImageFile
-
-ImageFile.LOAD_TRUNCATED_IMAGES = False
-Image.MAX_IMAGE_PIXELS = 16_000_000
 MAX_BYTES = 64 * 1024 * 1024
+MAX_PIXELS = 16_000_000
 
 
 def png_complete(b):
@@ -38,37 +35,40 @@ def png_complete(b):
 
 
 def jpeg_complete(b):
+    """The frame's (width, height) when the segments run SOI .. frame .. non-empty scan(s) .. EOI at the end, else None."""
     if b[:2] != b'\xff\xd8':
-        return False
-    pos, scans, frame = 2, 0, False
+        return None
+    pos, scans, frame = 2, 0, None
     while pos + 2 <= len(b):
         if b[pos] != 0xFF:
-            return False
+            return None
         marker = b[pos + 1]
         if marker == 0xFF:
             pos += 1
             continue
         if marker == 0xD9:
-            return frame and scans > 0 and pos + 2 == len(b)
+            return frame if frame and scans > 0 and pos + 2 == len(b) else None
         if 0xD0 <= marker <= 0xD7 or marker == 0x01:
             pos += 2
             continue
         if pos + 4 > len(b):
-            return False
+            return None
         n = struct.unpack('>H', b[pos + 2:pos + 4])[0]
         if n < 2 or pos + 2 + n > len(b):
-            return False
-        frame = frame or (0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC))
+            return None
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and n >= 7 and frame is None:
+            height, width = struct.unpack('>HH', b[pos + 5:pos + 9])  # SOFn: length, precision, height, width
+            frame = (width, height)
         pos += 2 + n
         if marker == 0xDA:
             if not frame:
-                return False
+                return None
             scans += 1
             scan_start = pos
             while True:
                 pos = b.find(b'\xff', pos)
                 if pos < 0 or pos + 1 >= len(b):
-                    return False
+                    return None
                 following = b[pos + 1]
                 if following == 0x00 or 0xD0 <= following <= 0xD7:
                     pos += 2
@@ -77,8 +77,12 @@ def jpeg_complete(b):
                 else:
                     break
             if pos == scan_start:  # a scan header followed straight by a marker carries no image data
-                return False
-    return False
+                return None
+    return None
+
+
+def in_range(width, height, edge):
+    return 1 <= width and 1 <= height and max(width, height) <= edge + 1 and min(width, height) <= edge and width * height <= MAX_PIXELS
 
 
 def check(path, ext, edge):
@@ -86,17 +90,24 @@ def check(path, ext, edge):
         return 'not a bounded regular file'
     with open(path, 'rb') as handle:
         data = handle.read(MAX_BYTES + 1)
-    if not (png_complete(data) if ext == 'png' else jpeg_complete(data)):
-        return 'incomplete image structure'
-    with Image.open(io.BytesIO(data)) as image:
-        if image.format != ('PNG' if ext == 'png' else 'JPEG'):
-            return f'decoded as {image.format}'
-        width, height = image.size
-        if width < 1 or height < 1 or max(width, height) > edge + 1 or min(width, height) > edge:
-            return f'decoded size {width}x{height} out of range'
-        if ext == 'png':
+    if ext == 'png':
+        if not png_complete(data):
+            return 'incomplete image structure'
+        from PIL import Image, ImageFile  # only PNG decodes in Python; a JPEG check never pays for the import
+        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != 'PNG':
+                return f'decoded as {image.format}'
+            if not in_range(*image.size, edge):
+                return f'decoded size {image.size[0]}x{image.size[1]} out of range'
             image.load()
-            return None
+        return None
+    frame = jpeg_complete(data)
+    if frame is None:
+        return 'incomplete image structure'
+    if not in_range(*frame, edge):
+        return f'decoded size {frame[0]}x{frame[1]} out of range'
     # Every macroblock decoded, any corruption or early end an error: the JPEG demuxer only, read from the file itself.
     result = subprocess.run(
         ['ffmpeg', '-nostdin', '-hide_banner', '-v', 'error', '-err_detect', 'explode', '-xerror',

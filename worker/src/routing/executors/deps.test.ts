@@ -211,3 +211,17 @@ describe("production executor deps", () => {
     vi.unstubAllEnvs();
   });
 });
+
+describe("the raster an executor read is offered to the routed verifier", () => {
+  it("reports each page raster withRaster served (key and MIME type), once per read", async () => {
+    const onRaster = vi.fn();
+    const page = { pageNumber: 4, artifactKey: "run/images/d/v2-150dpi/page-4.png", mimeType: "image/png", heightPx: 1650 };
+    const { deps } = make({
+      onRaster,
+      rasters: { renderSelectedPages: vi.fn(async () => [page]), sourcePath: vi.fn(async () => "/tmp/x.pdf") },
+      storage: { bucket: "b", getJson: vi.fn(), downloadToTempFile: vi.fn(async () => path.join(await mkdtemp(path.join(tmpdir(), "deps-raster-")), "p.png")) } as never,
+    });
+    await deps.withRaster(4, async () => "read");
+    expect(onRaster).toHaveBeenCalledWith({ pageNumber: 4, artifactKey: page.artifactKey, mimeType: "image/png" });
+  });
+});

@@ -41,6 +41,8 @@ import type { ExecutorDeps, NativePdfOcrResult, RasterRef } from "./types.js";
 import { sniffedPdf } from "../../lib/sniffed-pdf.js";
 
 export interface ProductionExecutorDepsInput {
+  /** Told each page raster an executor read, so the routed verifier judges that raster instead of rendering another. */
+  onRaster?: (raster: { pageNumber: number; artifactKey: string; mimeType: string }) => void;
   runId: string;
   document: Document;
   storage: Pick<ArtifactStore, "bucket" | "getJson" | "downloadToTempFile">;
@@ -240,6 +242,7 @@ export function createProductionExecutorDeps(input: ProductionExecutorDepsInput)
       const [page] = await input.rasters.renderSelectedPages({ document: input.document, runId: input.runId, pageNumbers: [pageNumber] });
       if (!page) return null;
       if (page.heightPx) heights.set(pageNumber, page.heightPx / RASTER_PX_PER_POINT);
+      input.onRaster?.({ pageNumber, artifactKey: page.artifactKey, mimeType: page.mimeType });
       const imagePath = await input.storage.downloadToTempFile(
         page.artifactKey,
         trustedTempDownloadPattern("docslurp-router-raster-", input.document),
