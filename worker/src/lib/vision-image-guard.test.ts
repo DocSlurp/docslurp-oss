@@ -11,7 +11,7 @@ import type { Config } from "../config.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest, type ImageDownscaleResult } from "../extractors/plugins.js";
 import { guardedVisionCall } from "./guarded-vision-call.js";
 import { MemoryVisionAttemptBackend } from "./vision-attempt-guard.js";
-import { isImageSizeRejection, smallerImageBounds, VisionImageFits, VisionImageTooLargeError } from "./vision-image-guard.js";
+import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits, VisionImageTooLargeError } from "./vision-image-guard.js";
 import { CommandRunner } from "../tools/runner.js";
 import { executeVisionRuntime, isVisionModelRefusal } from "../tools/vision-runtime.js";
 import { resetStreamingSupportForTest, VisionRequestStatusError } from "../tools/vision-stream.js";
@@ -115,6 +115,25 @@ describe("VisionImageFits", () => {
     const error = await new VisionImageFits().bound({ imagePath }, bounds).catch((caught: unknown) => caught);
     expect(error).not.toBeInstanceOf(VisionImageTooLargeError);
     expect(isVisionModelRefusal(error)).toBe(false);
+  });
+});
+
+describe("per-model image bounds", () => {
+  const global = { maxBytes: 3 * MiB, maxLongEdgePx: 3072 };
+  it("uses the global bounds for a model without limits", () => {
+    expect(modelImageBounds(global, undefined)).toEqual(global);
+    expect(modelImageBounds(global, undefined, 1540)).toEqual({ ...global, targetLongEdgePx: 1540 });
+  });
+
+  it("lets a model lower its byte budget and edges, never raise them", () => {
+    expect(modelImageBounds(global, { maxBytes: 2 * MiB, maxLongEdgePx: 2000, recommendedLongEdgePx: 1568 }))
+      .toEqual({ maxBytes: 2 * MiB, maxLongEdgePx: 2000, targetLongEdgePx: 1568 });
+    expect(modelImageBounds(global, { maxBytes: 20 * MiB, maxLongEdgePx: 8000, recommendedLongEdgePx: 6000 }))
+      .toEqual({ maxBytes: 3 * MiB, maxLongEdgePx: 3072, targetLongEdgePx: 3072 });
+    // A request profile's smaller training edge wins as the fit target.
+    expect(modelImageBounds(global, { recommendedLongEdgePx: 2048 }, 1540)).toMatchObject({ targetLongEdgePx: 1540 });
+    // Out-of-range values are clamped to what the provider contract accepts.
+    expect(modelImageBounds(global, { maxBytes: 10, maxLongEdgePx: 10 })).toEqual({ maxBytes: MiB, maxLongEdgePx: 256 });
   });
 });
 

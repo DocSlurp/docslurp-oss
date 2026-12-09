@@ -154,6 +154,20 @@ export interface VisionModelProfile {
    * With this set, a request whose effort is not `none` sends no `temperature`; at `none` it keeps temperature 0.
    */
   temperatureOnlyWithoutReasoning?: boolean;
+  /**
+   * The host's own image guidance for this model, applied before any image is sent (lib/vision-image-guard.ts
+   * modelImageBounds). `maxBytes` and `maxLongEdgePx` are hard limits: an image over either is fitted in a VM first. Each
+   * can only lower the global default and ceiling (DOCSLURP_VISION_IMAGE_MAX_BYTES, DOCSLURP_VISION_RASTER_MAX_LONG_EDGE).
+   * `recommendedLongEdgePx` is the edge the host recommends (it downscales larger images itself): an image that must be
+   * fitted anyway is fitted to it, but it never adds a fit on its own. Unset: the global bounds.
+   */
+  imageLimits?: VisionModelImageLimits;
+}
+
+export interface VisionModelImageLimits {
+  maxBytes?: number;
+  maxLongEdgePx?: number;
+  recommendedLongEdgePx?: number;
 }
 
 /** Add a model with one entry; add a template to `visionPromptTemplates` only if it needs a new prompt. */

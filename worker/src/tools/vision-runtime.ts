@@ -49,7 +49,7 @@ import {
   type VisionServedRoute,
 } from "../lib/vision-pricing.js";
 import { rasterUploadLongEdge, readImageHeaderSize, visionImageMaxBytes } from "../lib/raster-fit.js";
-import { isImageSizeRejection, smallerImageBounds, VisionImageFits } from "../lib/vision-image-guard.js";
+import { isImageSizeRejection, modelImageBounds, smallerImageBounds, VisionImageFits } from "../lib/vision-image-guard.js";
 
 /** Image plus transcription tokens for a typical page (observed ~1,850 in / ~510 out on Gemini Flash Lite). */
 const VISION_IMAGE_TOKEN_ESTIMATE = 2_200;
@@ -856,9 +856,9 @@ async function runRouteVisionRequest(
     // Never sent over the byte budget or the hard long edge (DOCSLURP_VISION_RASTER_MAX_LONG_EDGE, default 3072): fitted in a
     // VM (to the model profile's own edge when smaller), or refused so the page degrades (lib/vision-image-guard.ts). An image
     // over a profile's smaller edge alone is sent as it is: the model downscales it, and no VM job is added per page.
-    const hardEdge = rasterUploadLongEdge(undefined);
-    const profileEdge = visionRequestProfileForRoute(route)?.maxLongEdgePx;
-    const bounds = { maxLongEdgePx: hardEdge, maxBytes: visionImageMaxBytes(), ...(profileEdge !== undefined ? { targetLongEdgePx: rasterUploadLongEdge(profileEdge) } : {}) };
+    // A model's own image limits (VisionModelProfile.imageLimits) can only lower these.
+    const bounds = modelImageBounds({ maxLongEdgePx: rasterUploadLongEdge(undefined), maxBytes: visionImageMaxBytes() },
+      visionModelProfile(model)?.imageLimits, visionRequestProfileForRoute(route)?.maxLongEdgePx);
     const original = { imagePath: args.imagePath, ...(args.mimeType ? { mimeType: args.mimeType } : {}) };
     const image = await args.imageFits.bound(original, bounds, args.signal);
     let result: VisionRequestResult;

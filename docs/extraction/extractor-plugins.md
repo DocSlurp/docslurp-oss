@@ -119,10 +119,14 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   `maxBytes`. The host checks only the output's JPEG magic bytes, its size and a strict result record (`mimeType`,
   `width`, `height`, `sourceWidth`, `sourceHeight`, `bytes` equal to the file's size). Throw an error with
   `rasterFitRefused: true` (and `usage`) when the input is refused (malformed, too many pixels, a decompression bomb):
-  the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Uploads
-  above `DOCSLURP_VISION_RASTER_FIT_MIN_BYTES` (default 4 MiB) are fitted to the vision model's profile edge, else
-  `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE` (default 3072). Without a provider a deployment that parses only in VMs refuses
-  such uploads; local development sends them as uploaded.
+  the page then degrades to the OCR engine with a warning. Any other throw is infrastructure and is retried. Every image
+  a model reads is bounded, whatever stage reads it: an upload over `DOCSLURP_VISION_IMAGE_MAX_BYTES` (default 3 MiB, 1 to
+  4 MiB), over the long edge (the vision model's profile edge, else `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE`, default 3072)
+  or whose PNG/JPEG header cannot be sized is fitted, and so is a page render over the byte budget; the fitted JPEG is
+  cached once per document and edge. Small, in-bounds uploads start no VM job. The vision runtime checks again before
+  every hosted request (a model profile's `imageLimits` can lower both bounds) and, after a 413 or a size refusal, fits the
+  image smaller and retries once. Without a provider a deployment that parses only in VMs refuses such images (the page
+  degrades); local development sends them as they are.
 - `embeddedImages.read(output)` returns an `EmbeddedImageSet`. Core validates it again
   (`validateEmbeddedImageSet`): strict facts, hashes that match bytes, size limits and page range.
 - `figures` (with `DOCSLURP_DOPPLER_IMAGE_EXTRACT=1`, see [Doppler figures](doppler-figures.md)): the job carries

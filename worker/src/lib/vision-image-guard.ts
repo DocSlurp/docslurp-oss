@@ -106,6 +106,27 @@ export class VisionImageFits {
   }
 }
 
+/**
+ * One model's image bounds: the global bounds (`DOCSLURP_VISION_IMAGE_MAX_BYTES`, the hard long edge), lowered by the model's
+ * own limits (VisionModelProfile.imageLimits), never raised; fitted to the smaller of the model's recommended edge and its
+ * request profile's edge, when either is set.
+ */
+export function modelImageBounds(
+  global: { maxBytes: number; maxLongEdgePx: number },
+  limits: { maxBytes?: number; maxLongEdgePx?: number; recommendedLongEdgePx?: number } | undefined,
+  requestProfileEdgePx?: number,
+): VisionImageBounds {
+  const bounded = (value: number | undefined, min: number, max: number) =>
+    value !== undefined && Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : max;
+  const maxLongEdgePx = bounded(limits?.maxLongEdgePx, 256, global.maxLongEdgePx);
+  const targets = [limits?.recommendedLongEdgePx, requestProfileEdgePx].filter((edge): edge is number => edge !== undefined && Number.isFinite(edge));
+  return {
+    maxLongEdgePx,
+    maxBytes: bounded(limits?.maxBytes, VISION_IMAGE_MIN_BYTES, global.maxBytes),
+    ...(targets.length > 0 ? { targetLongEdgePx: bounded(Math.min(...targets), 256, maxLongEdgePx) } : {}),
+  };
+}
+
 /** A provider refused the request for the image's size: a 413, a 400 (retried only when a smaller image differs), or the text. */
 export function isImageSizeRejection(error: unknown): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
