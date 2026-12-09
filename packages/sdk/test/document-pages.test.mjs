@@ -35,3 +35,27 @@ test('keeps quality cache identities out of page enumeration', () => {
   assert.equal(pages[0].pageNumber, 3);
   assert.equal(pages[0].imageUrl, '/reader.png');
 });
+
+test('shows one image per page: the published page image before the model render, in either order', () => {
+  const published = { slot: 'doc:page-7', uri: 's3://bucket/v2-150dpi/page-7.png', url: '/page-7.png' };
+  const model = { slot: 'doc:vision-page-7', uri: 's3://bucket/v3-target2048-jpeg85/page-7.jpg', url: '/vision-7.jpg' };
+  const manifest = { render: { dpi: 150, pages: [{ pageNumber: 7, widthPx: 1275, heightPx: 1650 }] } };
+  for (const artifacts of [[published, model], [model, published]]) {
+    const pages = buildDocumentPreviewPages({ documentId: 'doc', artifacts, manifest });
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].imageUrl, '/page-7.png');
+    assert.equal(pages[0].widthPx, 1275);
+  }
+});
+
+test('falls back to the model render alone, without the published manifest dimensions', () => {
+  const pages = buildDocumentPreviewPages({ documentId: 'doc', artifacts: [
+    { slot: 'doc:vision-page-4', uri: 's3://bucket/v3-target2048-jpeg85/page-4.jpg', url: '/vision-4.jpg' },
+    { slot: 'doc:page-5', uri: 's3://bucket/v2-150dpi/page-5.png', url: '/page-5.png' },
+  ], manifest: { render: { dpi: 150, pages: [{ pageNumber: 4, widthPx: 1275, heightPx: 1650 }, { pageNumber: 5, widthPx: 1275, heightPx: 1650 }] } } });
+  assert.deepEqual(pages.map(page => [page.pageNumber, page.imageUrl]), [[4, '/vision-4.jpg'], [5, '/page-5.png']]);
+  assert.equal(pages[0].widthPx, null);
+  assert.equal(pages[0].heightPx, null);
+  assert.equal(pages[0].detail, 'Rendered page image');
+  assert.equal(pages[1].widthPx, 1275);
+});

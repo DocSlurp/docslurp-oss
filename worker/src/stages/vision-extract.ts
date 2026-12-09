@@ -2202,7 +2202,8 @@ export class VisionExtractStage implements Stage {
       rasterPages = [];
     }
     // A model's render (a lossy JPEG, or a reader-sized PNG) is recorded under its own slot: `page-N` stays the lossless page
-    // image render-images and the deferred page render publish for the viewer and exports.
+    // image render-images and the deferred page render publish for the viewer and exports. Readers pick a page image in
+    // pageImageSlotsInPrecedence order (@docslurp/shared), so this render shows only where no published image exists.
     for (const page of rasterPages) {
       state.artifactLedger.recordDocument(document.id, `vision-page-${page.pageNumber}`, page.artifactUri);
     }

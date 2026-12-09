@@ -38,6 +38,20 @@ function isImageArtifact(artifact: DocumentArtifactEntry) {
   );
 }
 
+/** The model's lossy page render (`<doc>:vision-page-N`): a reader-only fallback, never preferred over a published image. */
+function isModelRenderSlot(slot: string) {
+  return /(?:^|:)vision-page-\d{1,9}$/i.test(slot);
+}
+
+/**
+ * Lower is preferred: the published lossless page image (`<doc>:page-N`), then any other page image, then the model's
+ * render. Mirrors `pageImageSlotRank` in @docslurp/shared (the SDK has no dependencies).
+ */
+function previewSlotRank(slot: string) {
+  if (/(?:^|:)page-\d{1,9}$/i.test(slot)) return 0;
+  return isModelRenderSlot(slot) ? 2 : 1;
+}
+
 function inferArtifactPageNumber(artifact: DocumentArtifactEntry) {
   const candidates = [artifact.slot, artifact.uri, artifact.url].join(' ');
   const match =
@@ -84,34 +98,47 @@ export function buildDocumentPreviewPages(args: {
   }
 
   const manifestPages = manifest?.render?.pages ?? [];
-  const pagesByNumber = new Map(
-    imageArtifacts
-      .filter((entry) => entry.pageNumber !== null)
-      .map((entry) => [entry.pageNumber as number, entry])
-  );
+  // One image per page, by the shared slot precedence (@docslurp/shared pageImageSlotRank): the published lossless page
+  // image first, the model's lossy render (`vision-page-N`) only when no other image of that page exists.
+  const pagesByNumber = new Map<number, (typeof imageArtifacts)[number]>();
+  for (const entry of imageArtifacts) {
+    if (entry.pageNumber === null) continue;
+    const current = pagesByNumber.get(entry.pageNumber);
+    if (!current || previewSlotRank(entry.artifact.slot) < previewSlotRank(current.artifact.slot)) pagesByNumber.set(entry.pageNumber, entry);
+  }
   const usedUris = new Set<string>();
+  const usedPages = new Set<number>();
   const previewPages: DocumentPreviewPage[] = [];
+  // The manifest describes the published render: its dimensions never label the model's render.
+  const describe = (artifact: DocumentArtifactEntry, manifestPage: ImageManifestPage | null) => {
+    const model = isModelRenderSlot(artifact.slot);
+    const sized = model ? null : manifestPage;
+    return {
+      detail:
+        sized?.widthPx && sized.heightPx
+          ? `${sized.widthPx}x${sized.heightPx}px`
+          : !model && manifest?.render?.dpi
+            ? `${manifest.render.dpi} DPI render`
+            : 'Rendered page image',
+      widthPx: sized?.widthPx ?? null,
+      heightPx: sized?.heightPx ?? null
+    };
+  };
 
   for (const manifestPage of manifestPages) {
     const match = pagesByNumber.get(manifestPage.pageNumber);
-    if (!match || usedUris.has(match.artifact.uri)) {
+    if (!match || usedUris.has(match.artifact.uri) || usedPages.has(manifestPage.pageNumber)) {
       continue;
     }
 
     usedUris.add(match.artifact.uri);
+    usedPages.add(manifestPage.pageNumber);
     previewPages.push({
       id: `${match.artifact.uri}:${manifestPage.pageNumber}`,
       imageUrl: match.artifact.url,
       pageNumber: manifestPage.pageNumber,
       label: `Page ${manifestPage.pageNumber}`,
-      detail:
-        manifestPage.widthPx && manifestPage.heightPx
-          ? `${manifestPage.widthPx}x${manifestPage.heightPx}px`
-          : manifest?.render?.dpi
-            ? `${manifest.render.dpi} DPI render`
-            : 'Rendered page image',
-      widthPx: manifestPage.widthPx,
-      heightPx: manifestPage.heightPx
+      ...describe(match.artifact, manifestPage)
     });
   }
 
@@ -119,22 +146,20 @@ export function buildDocumentPreviewPages(args: {
     if (usedUris.has(artifact.uri)) {
       return;
     }
+    // A numbered page shows only its chosen image, once.
+    if (pageNumber !== null && (usedPages.has(pageNumber) || pagesByNumber.get(pageNumber)?.artifact !== artifact)) {
+      return;
+    }
 
     const manifestPage = manifestPages.find((page) => page.pageNumber === pageNumber) ?? null;
     usedUris.add(artifact.uri);
+    if (pageNumber !== null) usedPages.add(pageNumber);
     previewPages.push({
       id: artifact.uri,
       imageUrl: artifact.url,
       pageNumber,
       label: pageNumber ? `Page ${pageNumber}` : `Rendered page ${index + 1}`,
-      detail:
-        manifestPage?.widthPx && manifestPage.heightPx
-          ? `${manifestPage.widthPx}x${manifestPage.heightPx}px`
-          : manifest?.render?.dpi
-            ? `${manifest.render.dpi} DPI render`
-            : 'Rendered page image',
-      widthPx: manifestPage?.widthPx ?? null,
-      heightPx: manifestPage?.heightPx ?? null
+      ...describe(artifact, manifestPage)
     });
   });
 
