@@ -130,6 +130,13 @@ describe("the standalone PDF recipe", () => {
     expect(vm.close).toHaveBeenCalledOnce();
   });
 
+  it("includes the provider's probe detail when the VM probe fails", async () => {
+    vm.probe.mockResolvedValue({ ok: false, isolation: remote, detail: "image pull failed:\n  unauthorized" });
+    const { prepare } = await configure(env);
+    await expect(prepare(source, ["page/markdown"], signal)).rejects.toThrow(/failed its probe: image pull failed: unauthorized/);
+    expect(vm.openSession).not.toHaveBeenCalled();
+  });
+
   it("refuses local parsing and oversized inputs before opening a session", async () => {
     await expect(configure({ ...env, DOCSLURP_PARSER_SANDBOX: "none" })).rejects.toThrow(/requires.*modal/);
     await truncate(source, 128 * 1024 * 1024 + 1);

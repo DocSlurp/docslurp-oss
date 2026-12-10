@@ -146,7 +146,11 @@ export const configure: ProcessorModule["configure"] = async (env) => {
       const sha256 = await stagePdf(input, inputPath, signal);
       signal.throwIfAborted();
       const probe = await provider.probe(config);
-      if (!probe.ok) throw new Error("The configured PDF parser VM failed its probe");
+      if (!probe.ok) {
+        // The provider's own detail says whether credentials, the image or the network failed; show it (bounded, one line).
+        const detail = probe.detail?.replace(/\s+/g, " ").trim().slice(0, 500);
+        throw new Error(`The configured PDF parser VM failed its probe${detail ? `: ${detail}` : ""}`);
+      }
       assertSandboxPolicy({ providerId: provider.id, isolation: probe.isolation, env: strictEnv });
       session = await provider.openSession(config, { activityId: randomUUID() });
       assertSandboxPolicy({ providerId: session.providerId, isolation: session.isolation, env: strictEnv });
