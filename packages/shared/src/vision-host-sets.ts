@@ -37,7 +37,7 @@
  */
 import { endpointPriceAt, lastEndpointPriceListing, type EndpointPrice, type EndpointPriceListing } from "./endpoint-prices.js";
 import type { OcrEscalationPriceCeiling } from "./ocr-escalation-routes.js";
-import { baseProviderSlug, isProviderAllowedByRegion } from "./provider-regions.js";
+import { baseProviderSlug, isProviderAllowedByRegion, providerRegion } from "./provider-regions.js";
 
 export interface VisionHostEntry {
   /** OpenRouter endpoint tag (`wafer/us`) or provider slug (`friendli`, every endpoint of a provider with a stated region). */
@@ -271,19 +271,25 @@ function measuredEntries(set: VisionHostSet): VisionHostEntry[] {
 }
 
 /**
- * Whether live routing may send `set`'s pages to `endpoint` at all: a provider known to be headquartered outside China
- * (provider-regions.ts; a provider missing from that table is unknown and left out, fail closed), and not denied.
+ * Whether live routing may send `set`'s pages to `endpoint` at all: not China-headquartered or China-serving
+ * (provider-regions.ts, each row sourced from the provider's own documents), and not denied. A provider missing from
+ * that table is unknown: allowed, but never measured, so it only ever follows the measured hosts as a fallback. The
+ * request's China policy still applies afterwards and, with China-based providers off, drops unknown providers too.
  */
 export function liveVisionHostAllowed(set: VisionHostSet, endpoint: string): boolean {
   const tag = endpoint.trim().toLowerCase();
-  if (!isProviderAllowedByRegion(baseProviderSlug(tag), false)) return false;
+  if (providerRegion(baseProviderSlug(tag)) === "cn") return false;
   // A denied slug or tag also covers the variants under it (`fireworks/us` denies `fireworks/us/spot`).
   return !Object.keys(set.denied ?? {}).some((denied) => tag === denied || tag.startsWith(`${denied}/`));
 }
 
-/** Whether `endpoint` itself passed `set`'s quality gate: its exact tag was measured (`VisionHostEntry.endpoints`). */
+/**
+ * Whether `endpoint` itself passed `set`'s quality gate: its exact tag was measured (`VisionHostEntry.endpoints`) and its
+ * provider has a known non-China region. An unknown provider is fallback-only even if a tag of its was measured.
+ */
 export function liveVisionHostMeasured(set: VisionHostSet, endpoint: string): boolean {
   const tag = endpoint.trim().toLowerCase();
+  if (!isProviderAllowedByRegion(baseProviderSlug(tag), false)) return false;
   return measuredEntries(set).some((entry) => (entry.endpoints ?? [entry.host]).includes(tag));
 }
 

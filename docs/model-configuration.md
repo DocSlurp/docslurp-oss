@@ -205,14 +205,15 @@ ceilings:
   best band cannot serve tries the model's other hosts before another model. When the automatic-call
   margin gate refuses that step at the wide band, it is sent under the best band instead.
 
-Neither band allows a per-image fee. Every host has a stated US or EU region
-([provider regions](provider-regions.md)) and is not China-owned. A host is sent pages only once it is
+Neither band allows a per-image fee. Every configured host has a stated US or EU region
+([provider regions](provider-regions.md)) and is not China-owned. Live routing (below) also reaches
+measured hosts that state no single US or EU region, such as hosts in South Korea or worldwide. A host is sent pages only once it is
 measured on the page-OCR development split; a host with a stated region and no measurement is listed as
 a candidate and never routed. To promote one, measure it and add its composite and eval run. A host
 passes on two repeats against a same-run control of a measured host: composite within 0.01, each tolerant
 component within 0.03, no page lost. CoreWeave, Inceptron, DeepInfra and Venice were promoted this way on
 2026-12-03, Pareto Inference and Particle AI on 2026-12-04. Inceptron is in the EU, so the GLM pool member ids
-end in `.eu+us`. A host OpenRouter serves but does not list (GPT-6 Luna's regional endpoints) is kept only with
+end in `.eu+us`. The id names the configured hosts' regions, not every host live routing reaches. A host OpenRouter serves but does not list (GPT-6 Luna's regional endpoints) is kept only with
 a one-page probe served by its own endpoint and priced from the probe's receipt.
 
 **Live routing (GLM 5.3 Flash).** A host set marked `live` is not limited to its configured hosts. Each page

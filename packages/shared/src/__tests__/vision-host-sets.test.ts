@@ -8,9 +8,9 @@ import { ENDPOINT_PRICES_REFRESH_MS, lastEndpointPriceListing, parseEndpointList
 import { cappedVisionAutomaticRoute } from "../ocr-escalation-routes.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
 import { resetPricingProviderForTests } from "../pricing-provider.js";
-import { isProviderAllowedByRegion, PROVIDER_REGIONS } from "../provider-regions.js";
+import { baseProviderSlug, isProviderAllowedByRegion, PROVIDER_REGIONS } from "../provider-regions.js";
 import { hostMatchesEndpoint } from "../provider-pools.js";
-import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, liveVisionHostAllowed, liveVisionHostRoute, routedVisionHosts, VISION_HOST_SETS, VISION_PAGE_SHAPE, visionBandCeiling, visionHostSet, visionLiveHostsEnabled, visionPrimaryCeiling } from "../vision-host-sets.js";
+import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, liveVisionHostAllowed, liveVisionHostMeasured, liveVisionHostRoute, routedVisionHosts, VISION_HOST_SETS, VISION_PAGE_SHAPE, visionBandCeiling, visionHostSet, visionLiveHostsEnabled, visionPrimaryCeiling } from "../vision-host-sets.js";
 
 afterEach(() => {
   resetPricingProviderForTests();
@@ -211,9 +211,33 @@ describe("live vision host routing (owner 2026-12-09: many hosts, ranked by live
       expect(denial.reason.length, host).toBeGreaterThan(10);
       expect(denial.date, host).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     }
-    // A provider missing from the region table (it could be China-based) is left out until it is reviewed.
-    const unknown = at({ ...snapshot(), endpoints: [...snapshot().endpoints, { ...snapshot().endpoints[0]!, endpoint: "brand-new-host" }] });
-    expect(unknown.only).not.toContain("brand-new-host");
+    // A provider missing from the region table is fallback-only: routed after every measured host, never first, even
+    // when it is the cheapest listed endpoint.
+    const cheapest = { ...snapshot().endpoints[0]!, endpoint: "brand-new-host", inputUsdPerMTok: 0.001, outputUsdPerMTok: 0.001, listedPromptUsdPerMTok: 0.001, listedCompletionUsdPerMTok: 0.001 };
+    const unknown = at({ ...snapshot(), endpoints: [...snapshot().endpoints, cheapest] });
+    expect(unknown.only).toContain("brand-new-host");
+    expect(unknown.unmeasured).toContain("brand-new-host");
+    expect(unknown.measured).not.toContain("brand-new-host");
+    expect(unknown.order.indexOf("brand-new-host")).toBeGreaterThanOrEqual(unknown.measured.length);
+    expect(liveVisionHostMeasured(GLM_53_FLASH_HOST_SET, "brand-new-host")).toBe(false);
+    // China-headquartered or China-serving providers stay out however cheap they are listed.
+    const china = at({ ...snapshot(), endpoints: [...snapshot().endpoints, { ...cheapest, endpoint: "z-ai/fp4" }, { ...cheapest, endpoint: "siliconflow" }] });
+    expect(china.only).not.toContain("z-ai/fp4");
+    expect(china.only).not.toContain("siliconflow");
+  });
+
+  it("decides each GLM listing provider on a sourced region row: HQ, serving region, source and check date", () => {
+    const providers = new Set(snapshot().endpoints.map((entry) => baseProviderSlug(entry.endpoint)));
+    for (const provider of providers) {
+      const row = PROVIDER_REGIONS[provider];
+      expect(row, provider).toBeDefined();
+      expect(row!.source, provider).toMatch(/^https:\/\//);
+      expect(row!.checked, provider).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(row!.serving?.length ?? 0, provider).toBeGreaterThan(3);
+    }
+    expect(PROVIDER_REGIONS.cohere!.headquarters).toBe("CA");
+    expect(PROVIDER_REGIONS.kt!.headquarters).toBe("KR");
+    expect(PROVIDER_REGIONS.doubleword!.headquarters).toBe("GB");
   });
 
   it("strips no allowed host through max_price: every allowed endpoint within the wide band is routed, only dearer ones are left out", () => {
