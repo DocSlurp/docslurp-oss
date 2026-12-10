@@ -26,7 +26,7 @@ import {
   visionTemperature,
   visionModelProfile,
 } from "./vision-model-profiles.js";
-import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
+import { attachVisionBilledUsage, attachVisionModelConfig, estimateTokens, findVisionBilledUsage, findVisionOutputRejected, runGuardedChatCompletion, VisionOutputRejectedError, VisionRequestStatusError, withIgnoredProvider, type DegenerateSignal, type TokenCounts } from "./vision-stream.js";
 import { findVisionGuardStop, VisionGuardStopError, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import {
   attachVisionServedRoute,
@@ -455,6 +455,12 @@ export async function executeVisionRuntime(args: {
    * ladder.
    */
   tablePage?: { member: LlmPoolMember };
+  /**
+   * An OpenRouter host (as a response names it, `servedProvider`) this read must not go to: a second read of the same
+   * image after that host's answer was not kept (vision-extract's Auto table region reads). OpenRouter routes only; it is
+   * added to the request's `provider.ignore`, so the read goes to another allowed host or is refused unbilled.
+   */
+  avoidProvider?: string;
 }): Promise<VisionExecutionResult> {
   const normalized = normalizeVisionConfig(args.vision, args.cfg, args.outputSchema);
   const selected = args.promptText !== undefined ? { ...normalized, prompt: args.promptText } : normalized;
@@ -813,7 +819,7 @@ function weightedGate(gate: VisionRequestGate, weightCents: number, route: Visio
 /** What one route's request needs from `executeVisionRuntime`'s call, plus whether it is plain page transcription. */
 type RouteRequestArgs = Pick<
   Parameters<typeof executeVisionRuntime>[0],
-  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage"
+  "imagePath" | "mimeType" | "outputPath" | "runner" | "signal" | "cfg" | "privacyMode" | "gate" | "reasoning" | "maxOutputTokens" | "singleAttempt" | "rejectEmptyOutput" | "billedRetries" | "maxImageTokens" | "requestText" | "cacheOrderedPrompt" | "priceCeiling" | "tablePage" | "avoidProvider"
 > & { transcription: boolean; imageFits?: VisionImageFits };
 
 /** Throws the gate's refusal when its cached state already decides it (VisionRequestGate.knownDenial). */
@@ -978,6 +984,7 @@ async function sendRouteVisionRequest(
     ...(args.singleAttempt ? { singleAttempt: true } : {}),
     ...(args.rejectEmptyOutput ? { rejectEmptyOutput: true } : {}),
     ...(args.billedRetries !== undefined ? { billedRetries: args.billedRetries } : {}),
+    ...(args.avoidProvider ? { avoidProvider: args.avoidProvider } : {}),
   };
   // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
   const reasoning = args.reasoning as unknown;
@@ -1255,6 +1262,8 @@ export async function runVisionRequest(args: {
   billedRetries?: number;
   /** The larger cap and its admission for the retry after a cut-off answer (GuardedCompletionArgs.lengthRetry). */
   lengthRetry?: { maxTokens: number; gate: VisionRequestGate | null };
+  /** An OpenRouter host this request must not go to (`executeVisionRuntime`'s `avoidProvider`). */
+  avoidProvider?: string;
 }): Promise<VisionRequestResult> {
   args = { ...args, model: isOpenRouterBaseUrl(args.baseUrl) ? speedBoostModel(resolveSupportedModelIdWithWarning(args.model), currentProviderPolicy().speedBoost === true) : resolveSupportedModelIdWithWarning(args.model) };
   return withObservation(
@@ -1410,7 +1419,8 @@ export async function runVisionRequest(args: {
         const own = (body as { provider?: Record<string, unknown> }).provider ?? {};
         Object.assign(body, { provider: { ...own, max_price: openRouterMaxPrice(args.maxPrice) } });
       }
-      const routedBody = isOpenRouter && nitroBaseModel(args.model) ? withOpenRouterProviderPreferences(body, currentProviderPolicy()) : body;
+      const preferred = isOpenRouter && nitroBaseModel(args.model) ? withOpenRouterProviderPreferences(body, currentProviderPolicy()) : body;
+      const routedBody = isOpenRouter && args.avoidProvider ? withIgnoredProvider(preferred, args.avoidProvider) : preferred;
       const result = await runGuardedChatCompletion({
         url: resolveChatCompletionsUrl(args.baseUrl),
         headers: {

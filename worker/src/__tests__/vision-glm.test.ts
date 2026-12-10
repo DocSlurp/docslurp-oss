@@ -22,7 +22,7 @@ afterEach(() => {
   setEndpointPricesForTests(null);
 });
 
-async function requestBody(model: string, prompt?: string, extra: { priceCeiling?: VisionPriceCeiling; response?: () => Response } = {}) {
+async function requestBody(model: string, prompt?: string, extra: { priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
   const bodies: Array<Record<string, any>> = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(String(init.body)));
@@ -40,6 +40,7 @@ async function requestBody(model: string, prompt?: string, extra: { priceCeiling
     runner: new CommandRunner(),
     privacyMode: "standard",
     ...(extra.priceCeiling ? { priceCeiling: extra.priceCeiling } : {}),
+    ...(extra.avoidProvider ? { avoidProvider: extra.avoidProvider } : {}),
   }));
   const body = bodies[0]!;
   body.messages[1].content[1].image_url.url = "<image>";
@@ -133,6 +134,13 @@ describe("GLM 5.3 Flash vision profile", () => {
       max_price: { prompt: 0.065, completion: 0.24, image: 0 } });
     expect(body.provider.sort).toBeUndefined();
     expect(body.provider.only).not.toContain("wafer/us");
+  });
+
+  it("a read that avoids a host keeps the live hosts and their order and adds that host to provider.ignore", async () => {
+    const plain = await requestBody(GLM);
+    const body = await requestBody(GLM, undefined, { avoidProvider: "Particle AI" });
+    expect(body.provider).toEqual({ ...plain.provider, ignore: ["Particle AI"] });
+    expect(plain.provider.ignore).toBeUndefined();
   });
 
   it("a request no host can serve under its ceiling fails as a routing exclusion, not a model failure", async () => {
