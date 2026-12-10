@@ -11,7 +11,8 @@ import { SpendCheckUnavailableError, setSpendCheckConfig } from "../db/spend-che
 import { pushUsageEvent } from "../lib/perf-context.js";
 
 import { documentExtractorRegistry } from "../extractors/registry.js";
-import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, type SandboxedOcrJob } from "../extractors/plugins.js";
+import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, type PageImageReaderProvider, type SandboxedOcrJob } from "../extractors/plugins.js";
+import { resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import type { Document, ProjectRun, UsageEvent } from "../models.js";
 import { PostgresPageBasisLedger } from "../db/page-basis-ledger.js";
 import { bindMemoryPageBasis, MemoryPageBasisLedger } from "../pipeline/page-basis-memory.js";
@@ -1057,8 +1058,79 @@ describe("Auto PDF scan page reader", () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     vi.stubEnv("DOCSLURP_OCR_PAGE_READER", "all");
     vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
+    resetPageReaderWarmForTest();
   });
-  afterEach(() => resetExtractorPluginsForTest());
+  afterEach(() => {
+    resetExtractorPluginsForTest();
+    resetPageReaderWarmForTest();
+  });
+
+  /** A reader with warm start (production's GPU reader shape): `start` makes it ready at once. */
+  function warmReader(minPages: number) {
+    const read = vi.fn<PageImageReaderProvider["read"]>(async (job) => ({
+      results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: "Reader words" })), usage: [],
+    }));
+    const ready = new Set<string>();
+    const start = vi.fn((scope: { orgId: string; runId: string }) => {
+      ready.add(`${scope.orgId}/${scope.runId}`);
+      return { state: "ready" as const };
+    });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
+      id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
+      maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5, read,
+      warm: { minPages, start, status: (scope) => ({ state: ready.has(`${scope.orgId}/${scope.runId}`) ? "ready" : "none" }) },
+    } });
+    return { read, start };
+  }
+
+  const EVAL_ORG = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+  it("keeps VM OCR below the reader's warm threshold and logs the Auto scan route's coverage", async () => {
+    const log = vi.spyOn(console, "log");
+    const h = await harness({ format: "pdf", pageCount: 3, scanRasters: true, extract: async () => ({ text: "Native layer\f\f\f" }) });
+    Object.assign(h.state.documents[0]!, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    const { read, start } = warmReader(118);
+    try {
+      await h.stage.run(h.state);
+      expect(start).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(h.jobs[0]?.pages).toEqual([2, 3]);
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(
+        /^\[ocr\] auto-pdf-scan warm-summary run=run-1 route=auto-scan document=doc-1 .*minPages=118 .*readerPages=0 .*hostedBelowThreshold=2 /));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it.each([
+    { orgId: EVAL_ORG, served: true },
+    { orgId: "66666666-7777-4888-8999-aaaaaaaaaaaa", served: false },
+  ])("an evaluation scope's warm threshold applies to its organization only (served=$served)", async ({ orgId, served }) => {
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS", ` ${EVAL_ORG.toUpperCase()} `);
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES", "1");
+    const log = vi.spyOn(console, "log");
+    const h = await harness({ format: "pdf", pageCount: 3, scanRasters: true, extract: async () => ({ text: "Native layer\f\f\f" }) });
+    h.state.run.orgId = orgId;
+    Object.assign(h.state.documents[0]!, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    const { read, start } = warmReader(118);
+    try {
+      await h.stage.run(h.state);
+      if (served) {
+        expect(start).toHaveBeenCalledWith({ orgId, runId: "run-1" });
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(h.jobs).toHaveLength(0);
+        expect(h.text()).toContain("Native layer\fReader words\fReader words");
+        expect(log).toHaveBeenCalledWith(expect.stringMatching(/route=auto-scan document=doc-1 state=ready .*minPages=1 .*readerPages=2 /));
+      } else {
+        // Another organization never reaches the reader, whatever the threshold: VM OCR reads its scans.
+        expect(start).not.toHaveBeenCalled();
+        expect(read).not.toHaveBeenCalled();
+        expect(h.jobs[0]?.pages).toEqual([2, 3]);
+      }
+    } finally {
+      await h.cleanup();
+    }
+  });
 
   it.each(["0", "2"])("replays a completed hosted read from a cached scan (reader cap=%s)", async (cap) => {
     vi.stubEnv("DOCSLURP_OCR_ESCALATION", "on");

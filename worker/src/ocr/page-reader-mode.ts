@@ -21,8 +21,45 @@ export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env):
   return !switchDisabled(env, "page-reader") && !switchDisabled(env, "ocr");
 }
 
-export function autoScanReaderAllows(pipeline: PipelineFeatures, env: NodeJS.ProcessEnv = process.env): boolean {
-  return autoScanPageReaderEnabled(env) && ocrPageReaderMode(env) === "all"
+const ORG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS`: the organizations the Auto scan reader serves, comma-separated ids (an
+ * evaluation organization while the reader is measured). Unset or empty: every organization. Throws on a malformed id.
+ */
+export function autoScanPageReaderOrgIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> | null {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS?.trim();
+  if (!raw) return null;
+  const ids = raw.split(",").map((id) => id.trim().toLowerCase());
+  const bad = ids.find((id) => !ORG_ID.test(id));
+  if (bad !== undefined) throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS must be comma-separated organization ids; got ${JSON.stringify(bad)}`);
+  return new Set(ids);
+}
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES`: the warm-start threshold (page-reader-warm.ts) for the Auto scan route
+ * only, an integer from 1 to 1000000, or null when unset (the reader's own threshold applies). It may be set only with
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS`, so a lowered threshold never starts readers for every organization's small
+ * runs: an evaluation's batches are far below the production break-even and would otherwise never reach the reader.
+ */
+export function autoScanPageReaderWarmMinPages(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) {
+    throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES must be an integer from 1 to 1000000; got ${JSON.stringify(raw)}`);
+  }
+  if (!autoScanPageReaderOrgIds(env)) {
+    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS");
+  }
+  return parsed;
+}
+
+export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!autoScanPageReaderEnabled(env)) return false;
+  const orgs = autoScanPageReaderOrgIds(env);
+  if (orgs && !(orgId && orgs.has(orgId.toLowerCase()))) return false;
+  return ocrPageReaderMode(env) === "all"
     && pipeline.quality === "auto" && effectiveLadder(pipeline).maxRung === "ocr"
     && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard") && !(Number(pipeline.maxCostCents) > 0);
 }
@@ -106,6 +143,8 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   if (autoScanPageReaderEnabled(env) && (ocrMode !== "vm" || mode !== "all")) {
     throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs VM OCR and DOCSLURP_OCR_PAGE_READER=all");
   }
+  autoScanPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
+  autoScanPageReaderWarmMinPages(env);
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off
