@@ -829,9 +829,9 @@ export function searchIndexLevelOfPipeline(
  * `index` otherwise (an extract-only plan has neither stage, so no stage completes a document early).
  */
 export function documentSearchableStage(
-  pipeline: Pick<PipelineFeatures, "embed" | "indexVectors"> & Partial<Pick<PipelineFeatures, "indexKeyword">>,
+  pipeline: (Pick<PipelineFeatures, "embed" | "indexVectors"> & Partial<Pick<PipelineFeatures, "indexKeyword">>) | null | undefined,
 ): "index" | "embed" {
-  return !pipeline.embed && !pipeline.indexVectors && pipeline.indexKeyword ? "embed" : "index";
+  return pipeline && !pipeline.embed && !pipeline.indexVectors && pipeline.indexKeyword ? "embed" : "index";
 }
 
 export const defaultPipelineFeatures: PipelineFeatures = {
