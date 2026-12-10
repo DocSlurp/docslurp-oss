@@ -14,7 +14,10 @@ import {
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
   purgeSupersededDocuments,
+  applyKgSearchFollowUp,
+  flushHistoryPrunes,
   refreshKnowledgeGraphNodes,
+  type KgSearchTarget,
   type PurgeStorage,
   type SupersededPurgeOptions,
   type SupersededPurgeResult,
@@ -416,6 +419,7 @@ export class Maintenance {
    */
   private async removeRunGraphContributions(projectId: string, runId: string): Promise<void> {
     if (!(await this.tableExists("kg_nodes"))) return;
+    let kgTargets: KgSearchTarget[] = [];
     await this.sql.begin(async (tx) => {
       const client = tx as unknown as Sql<Record<string, unknown>>;
       await lockProjectGraph(client, projectId);
@@ -453,12 +457,16 @@ export class Maintenance {
       `;
       // The project's keyword index of graph entities (`kg_search`) follows under the project's organization.
       const [project] = await client<{ org_id: string }[]>`select org_id from projects where id = ${projectId}`;
-      await refreshKnowledgeGraphNodes(
+      kgTargets = await refreshKnowledgeGraphNodes(
         client,
         affected.map((row) => row.node_id),
         project ? { lancedbRoot: resolveLanceDbConfig().root, orgId: project.org_id, projectId } : undefined,
       );
     });
+    // After commit, with no transaction or graph lock held. Best effort: a failure is logged and the retention
+    // cleanup above stands (`reconcileProjectKgSearch` repairs the table).
+    await applyKgSearchFollowUp(this.sql, kgTargets);
+    await flushHistoryPrunes(this.sql);
   }
 
   private async loadStorageIntegrityReferences(

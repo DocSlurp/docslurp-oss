@@ -258,10 +258,16 @@ export async function requireLanceDbMaintenance(
 /**
  * Background maintenance: hand the run to the process maintenance pool without waiting. The
  * pool keeps it referenced until it settles, runs one per table, bounds concurrency across
- * tables and drains on graceful shutdown. Returns false once the pool is closing.
+ * tables and drains on graceful shutdown. Returns false once the pool is closing. The run itself
+ * is serialized with every other maintenance run of the table through the process coordinator.
  */
 export function scheduleLanceDbMaintenance(uri: string, tableName: string, options: LanceDbMaintenanceOptions): boolean {
-  return lanceMaintenancePool().schedule(lanceMaintenanceKey(uri, tableName), () => runLanceDbMaintenance(uri, tableName, options));
+  const key = lanceMaintenanceKey(uri, tableName);
+  // The run goes through the same per-table coordinator as awaited and strict (erasure) runs, so a background pass
+  // never optimizes or prunes a table at the same time as an erasure pass in this process.
+  return lanceMaintenancePool().schedule(key, () => coordinator.request(key, async () => {
+    await runLanceDbMaintenance(uri, tableName, options);
+  }));
 }
 
 /** Below this many rows a merge-insert scan is cheap and a btree on "id" is not worth building. */

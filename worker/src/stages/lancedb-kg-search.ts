@@ -30,8 +30,10 @@ import { deleteLanceDbRecords, DirectMaintenanceCadence, writeLanceDbRecords, ty
  * The table holds one text row per entity (`kg_nodes`: name and aliases) and per community (`kg_communities`: label
  * and summary) so keyword search can match the graph with the same full-text index chunks use. Postgres stays the
  * source of truth: every write here is derived from rows read from Postgres at write time, so a replayed or reordered
- * call converges on what Postgres holds, and an entity's row can be rebuilt at any time (`syncProjectKgNodes` without
- * `nodeIds` reconciles the whole project).
+ * call converges on what Postgres holds, and an entity's row can be rebuilt at any time (`reconcileProjectKgSearch`
+ * rewrites the whole project; `scripts/kg-search-backfill.ts` runs it for every graph project). Writers in different
+ * processes are not ordered: a node sync re-reads Postgres after its upsert and removes rows whose node is gone, and
+ * purges apply their deletes after their Postgres transaction commits, so a concurrent upsert cannot outlive a delete.
  *
  * Tenant scope: the table lives at `<root>/<orgId>/<projectId>/kg` (VectorNamespaceManager.getKnowledgeGraphLocation),
  * one database per project, so a query cannot reach another project's rows and deleting the project's root deletes
@@ -99,11 +101,12 @@ const tableKey = (location: Pick<VectorLocation, "uri" | "table">) => `${locatio
 
 /** Tables this process has seen with their current full-text index: asked once per table, not once per write. */
 const ftsEnsured = new Set<string>();
-const cadence = new DirectMaintenanceCadence();
+let cadence = new DirectMaintenanceCadence();
 
 export function resetKgSearchMemoForTests(): void {
   ftsEnsured.clear();
   tails.clear();
+  cadence = new DirectMaintenanceCadence();
 }
 
 async function tableExists(location: VectorLocation): Promise<boolean> {
@@ -220,8 +223,12 @@ type CommonArgs = {
   createTable?: boolean;
 };
 
-/** Writes the effects of one operation: FTS index, counters, history prune or strict compaction. */
-async function settle(args: CommonArgs, effects: KgSearchEffects): Promise<void> {
+/**
+ * Writes the effects of one operation: FTS index, counters, history prune or strict compaction. `eraseRequested`: the
+ * call asked to delete something under `strictErase`. Erasure then compacts and prunes whenever the table exists,
+ * even when the rows were already gone: a retry after a failed compaction must still prune the history that holds them.
+ */
+async function settle(args: CommonArgs, effects: KgSearchEffects, eraseRequested = false): Promise<void> {
   const { location } = effects;
   const settings = lanceDbMaintenanceSettings(resolveLanceDbConfig().params);
   if (effects.upserted > 0) {
@@ -229,16 +236,14 @@ async function settle(args: CommonArgs, effects: KgSearchEffects): Promise<void>
     if (args.recordMaintenance !== false) await recordTableWrite(args.sql, location, effects.upserted);
     scheduleMaintenanceWhenDue(location, effects.upserted);
   }
-  if (effects.deleted > 0) {
-    if (args.strictErase) {
-      // Compaction and version pruning in the same call; a failure rejects so the caller's cleanup row stays queued.
-      await requireLanceDbMaintenance(location.uri, location.table, { ...settings, vectorIndexMinRows: 0, versionRetentionMs: 0 });
-    } else if (args.recordMaintenance !== false) {
-      try {
-        await markLanceDbHistoryPruneDue(args.sql, location.uri, location.table, settings.versionRetentionMs);
-      } catch (error) {
-        console.warn(`[kg-search] history prune not scheduled table=${location.table} error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-      }
+  if (args.strictErase && (effects.deleted > 0 || (eraseRequested && await tableExists(location)))) {
+    // Compaction and version pruning in the same call; a failure rejects so the caller's cleanup row stays queued.
+    await requireLanceDbMaintenance(location.uri, location.table, { ...settings, vectorIndexMinRows: 0, versionRetentionMs: 0 });
+  } else if (effects.deleted > 0 && !args.strictErase && args.recordMaintenance !== false) {
+    try {
+      await markLanceDbHistoryPruneDue(args.sql, location.uri, location.table, settings.versionRetentionMs);
+    } catch (error) {
+      console.warn(`[kg-search] history prune not scheduled table=${location.table} error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
     }
   }
 }
@@ -256,12 +261,37 @@ async function upsertRows(args: CommonArgs, location: VectorLocation, rows: KgSe
   return written;
 }
 
-/** Deletes rows by id; counts them only when the table exists (a missing table is nothing to delete or prune). */
+/**
+ * Deletes rows by id and returns how many existed: a missing table or ids that were never indexed are nothing to
+ * delete, compact or prune. Ids reaching here passed the strict entity-id alphabet (or were read back from the table).
+ */
 async function deleteRows(args: CommonArgs, location: VectorLocation, ids: string[]): Promise<number> {
   if (ids.length === 0) return 0;
-  if (!(await tableExists(location))) return 0;
+  const present = await countRowsById(location, ids);
+  if (present === 0) return 0;
   await deleteLanceDbRecords(location.uri, location.table, ids, args.retry);
-  return ids.length;
+  return present;
+}
+
+/** Rows of the table whose id is in `ids`; 0 when the table does not exist. */
+async function countRowsById(location: VectorLocation, ids: string[]): Promise<number> {
+  const db = await connectLanceDb(location.uri);
+  try {
+    if (!(await db.tableNames()).includes(location.table)) return 0;
+    const table = await db.openTable(location.table);
+    try {
+      let count = 0;
+      for (let index = 0; index < ids.length; index += WRITE_BATCH) {
+        const list = ids.slice(index, index + WRITE_BATCH).map((id) => `'${id.replaceAll("'", "''")}'`).join(", ");
+        count += await table.countRows(`id IN (${list})`);
+      }
+      return count;
+    } finally {
+      table.close();
+    }
+  } finally {
+    db.close();
+  }
 }
 
 // --- nodes -------------------------------------------------------------------------------------------------------------
@@ -320,9 +350,16 @@ export async function syncProjectKgNodes(args: SyncProjectKgNodesArgs): Promise<
           from kg_nodes where project_id = ${args.projectId} and id = any(${args.sql.array(batch)})
         `;
         const rows = nodes.flatMap((node) => nodeSearchRow(args.projectId, node) ?? []);
-        const present = new Set(rows.map((row) => row.entityId));
-        upserted += await upsertRows(args, location, rows);
-        deleted += await deleteRows(args, location, batch.filter((id) => !present.has(id)).map((id) => kgSearchRowId("node", id)));
+        const written = await upsertRows(args, location, rows);
+        upserted += written;
+        // Another worker may have deleted a node between the read above and the upsert (its own delete of the row
+        // can land before this write). Re-read after the write: a node gone by now loses its row here, so the
+        // table cannot keep an entity Postgres no longer has.
+        const live = written === 0 ? new Set<string>() : new Set((await args.sql<{ id: string }[]>`
+          select id from kg_nodes where project_id = ${args.projectId} and id = any(${args.sql.array(rows.map((row) => row.entityId))})
+        `).map((row) => row.id));
+        const keep = new Set(rows.filter((row) => written === 0 || live.has(row.entityId)).map((row) => row.entityId));
+        deleted += await deleteRows(args, location, batch.filter((id) => !keep.has(id)).map((id) => kgSearchRowId("node", id)));
       }
       return { location, upserted, deleted };
     }
@@ -351,7 +388,7 @@ export async function syncProjectKgNodes(args: SyncProjectKgNodesArgs): Promise<
     }
     return { location, upserted, deleted };
   });
-  await settle(args, effects);
+  await settle(args, effects, Boolean(requested?.length));
   return effects;
 }
 
@@ -406,6 +443,11 @@ export async function replaceProjectKgCommunities(args: CommonArgs): Promise<KgS
 export type DeleteKgSearchRowsArgs = CommonArgs & {
   nodeIds?: readonly string[];
   communityIds?: readonly string[];
+  /**
+   * Also delete every community row whose community is gone from Postgres (ids only are read). A retried erasure
+   * needs it: the community rows its first attempt deleted in Postgres are no longer reachable by membership.
+   */
+  orphanCommunities?: boolean;
 };
 
 /**
@@ -421,30 +463,57 @@ export async function deleteKgSearchRows(args: DeleteKgSearchRowsArgs): Promise<
   args.signal?.throwIfAborted();
   await assertProjectInOrg(args.sql, args.orgId, args.projectId);
   const ids = [...nodeIds.map((id) => kgSearchRowId("node", id)), ...communityIds.map((id) => kgSearchRowId("community", id))];
-  if (ids.length === 0) return { location, upserted: 0, deleted: 0 };
-  const effects = await serialized(tableKey(location), async (): Promise<KgSearchEffects> => ({
-    location, upserted: 0, deleted: await deleteRows(args, location, ids),
-  }));
-  await settle(args, effects);
+  if (ids.length === 0 && !args.orphanCommunities) return { location, upserted: 0, deleted: 0 };
+  const effects = await serialized(tableKey(location), async (): Promise<KgSearchEffects> => {
+    let deleted = await deleteRows(args, location, ids);
+    if (args.orphanCommunities) {
+      const rowIds = await readKindIds(location, "community");
+      for (let index = 0; index < rowIds.length; index += WRITE_BATCH) {
+        const batch = rowIds.slice(index, index + WRITE_BATCH);
+        const entityIds = batch.map((id) => id.slice("community:".length));
+        const live = new Set((await args.sql<{ id: string }[]>`
+          select id from kg_communities where project_id = ${args.projectId} and id = any(${args.sql.array(entityIds)})
+        `).map((row) => row.id));
+        deleted += await deleteRows(args, location, batch.filter((_, offset) => !live.has(entityIds[offset]!)));
+      }
+    }
+    return { location, upserted: 0, deleted };
+  });
+  await settle(args, effects, true);
   return effects;
+}
+
+export type KgSearchReconcileResult = { nodes: KgSearchEffects; communities: KgSearchEffects; ftsRebuilt: boolean };
+
+/**
+ * Backfill and repair: makes the project's `kg_search` table hold exactly what Postgres holds. Every node and
+ * community is rewritten from Postgres, rows of entities that are gone are removed, and the full-text index is
+ * ensured. Creates the table when the project has a graph and none exists (unless `createTable: false`). Run it for
+ * every graph project before a reader relies on the table, and after any logged best-effort sync failure.
+ */
+export async function reconcileProjectKgSearch(args: CommonArgs): Promise<KgSearchReconcileResult> {
+  const nodes = await syncProjectKgNodes({ ...args, nodeIds: undefined });
+  const communities = await replaceProjectKgCommunities(args);
+  // The memo may say "ensured" for a table rebuilt elsewhere; a repair asks the table itself.
+  ftsEnsured.delete(tableKey(nodes.location));
+  const ftsRebuilt = await ensureKgSearchFtsIndex(nodes.location);
+  return { nodes, communities, ftsRebuilt };
 }
 
 /**
  * Drops the project's table (project deletion cleanup; deleting the project's whole LanceDB root removes it too).
- * With `sql`, a project row that exists must belong to `orgId`; a project already deleted from Postgres is cleaned
- * up all the same, because its cleanup is what remains.
+ * A project row that still exists must belong to `orgId`; a project already deleted from Postgres is cleaned up all
+ * the same, because its cleanup is what remains.
  */
 export async function dropProjectKgSearch(args: {
-  sql?: Client;
+  sql: Client;
   orgId: string;
   projectId: string;
   root?: string;
 }): Promise<boolean> {
   const location = projectKgSearchLocation(args, args.root);
-  if (args.sql) {
-    const [project] = await args.sql<{ org_id: string }[]>`select org_id from projects where id = ${args.projectId}`;
-    if (project && project.org_id !== args.orgId) throw new KgSearchRefused("The project does not belong to this organization");
-  }
+  const [project] = await args.sql<{ org_id: string }[]>`select org_id from projects where id = ${args.projectId}`;
+  if (project && project.org_id !== args.orgId) throw new KgSearchRefused("The project does not belong to this organization");
   const dropped = await serialized(tableKey(location), async () => {
     const db = await connectLanceDb(location.uri);
     try {
@@ -456,7 +525,7 @@ export async function dropProjectKgSearch(args: {
     }
   });
   ftsEnsured.delete(tableKey(location));
-  if (args.sql) await args.sql`delete from vector_index_tables where table_key = ${tableKey(location)}`;
+  await args.sql`delete from vector_index_tables where table_key = ${tableKey(location)}`;
   return dropped;
 }
 
@@ -471,7 +540,7 @@ export interface KgSearchIndex {
 /**
  * Runs a derived-index write that must not fail the graph write it follows: the extraction was paid for and its
  * Postgres rows are committed, and a retry would skip a document already extracted. A failure is logged with its
- * project (never its text) and reported as false; `syncProjectKgNodes` without `nodeIds` repairs the table.
+ * project (never its text) and reported as false; `reconcileProjectKgSearch` repairs the table.
  * An abort is rethrown.
  */
 export async function kgSearchBestEffort(label: string, scope: { projectId: string }, work: () => Promise<unknown>): Promise<boolean> {

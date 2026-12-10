@@ -9,17 +9,20 @@ import { LANCEDB_KG_SEARCH_TABLE, VectorNamespaceManager, type KgSearchRow, type
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { refreshKnowledgeGraphNodes } from "../db/superseded-purge.js";
+import { applyKgSearchFollowUp, drainDocumentCleanupQueue, drainStorageCleanupQueue, refreshKnowledgeGraphNodes, type KgSearchRefresh } from "../db/superseded-purge.js";
+import * as kgSearch from "../stages/lancedb-kg-search.js";
 import {
   deleteKgSearchRows,
   dropProjectKgSearch,
   KgSearchRefused,
   lanceKgSearchIndex,
+  reconcileProjectKgSearch,
   projectKgSearchLocation,
   replaceProjectKgCommunities,
   resetKgSearchMemoForTests,
   syncProjectKgNodes,
 } from "../stages/lancedb-kg-search.js";
+import * as maintenance from "../stages/lancedb-maintenance.js";
 import { runLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
 import { lanceMaintenancePool } from "../stages/lancedb-maintenance-pool.js";
 import { writeLanceDbRecords } from "../stages/lancedb-writer.js";
@@ -366,6 +369,11 @@ describe("erasure", () => {
   });
 });
 
+/** What the purge paths do: the refresh in the transaction collects targets; the follow-up runs after commit. */
+async function refreshThenApply(nodeIds: string[], search: KgSearchRefresh) {
+  return applyKgSearchFollowUp(sql, await refreshKnowledgeGraphNodes(sql, nodeIds, search));
+}
+
 describe("graph refresh from the purge paths", () => {
   const node = (name: string) => ({
     key: graphNodeKey(name.toLowerCase(), "org"), canonicalName: name, normalizedName: name.toLowerCase(), entityType: "org",
@@ -435,7 +443,7 @@ describe("graph refresh from the purge paths", () => {
     const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
     await sql`delete from document_chunks where document_id = 'd1'`;
     await sql`delete from kg_edge_evidence where document_id = 'd1'`;
-    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w", strictErase: true });
+    await refreshThenApply(affected, { lancedbRoot: root, orgId: "o1", projectId: "w", strictErase: true });
 
     const after = await rows(location);
     expect(after.filter((row) => row.kind === "node").map((row) => row.text).sort()).toEqual(["Acme", "Initech"]);
@@ -453,7 +461,7 @@ describe("graph refresh from the purge paths", () => {
     const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
     await sql`delete from document_chunks where document_id = 'd1'`;
     await sql`delete from kg_edge_evidence where document_id = 'd1'`;
-    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o2", projectId: "w" });
+    await refreshThenApply(affected, { lancedbRoot: root, orgId: "o2", projectId: "w" });
     expect(await rows(location)).toEqual(before);
   });
 
@@ -464,7 +472,7 @@ describe("graph refresh from the purge paths", () => {
     const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
     await sql`delete from document_chunks where document_id = 'd1'`;
     await sql`delete from kg_edge_evidence where document_id = 'd1'`;
-    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root });
+    await refreshThenApply(affected, { lancedbRoot: root });
     expect(await rows(locationOf())).toEqual([]);
   });
 
@@ -478,14 +486,166 @@ describe("graph refresh from the purge paths", () => {
     await sql`delete from kg_edge_evidence where document_id = 'd1'`;
 
     // No table yet (never synced): the purge must not turn the project into one holding only some nodes.
-    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w" });
+    await refreshThenApply(affected, { lancedbRoot: root, orgId: "o1", projectId: "w" });
     expect(await tableNames(locationOf())).toEqual([]);
 
     await syncProjectKgNodes({ sql, ...W, root });
     await sql`delete from document_chunks where document_id = 'd2'`;
     await sql`delete from kg_edge_evidence where document_id = 'd2'`;
-    await refreshKnowledgeGraphNodes(sql, (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id), { lancedbRoot: root, orgId: "o1", projectId: "w" });
+    await refreshThenApply((await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id), { lancedbRoot: root, orgId: "o1", projectId: "w" });
     expect(await rows(locationOf())).toEqual([]);
+  });
+
+  it("does no LanceDB I/O inside the refresh: the transaction only collects scoped targets", async () => {
+    await seedDocument("d1");
+    await write("d1", ["Acme", "Globex"]);
+    await syncProjectKgNodes({ sql, ...W, root });
+    const before = await rows(locationOf());
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+    const targets = await sql.begin(async (tx) =>
+      refreshKnowledgeGraphNodes(tx as unknown as typeof sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w", strictErase: true }));
+    expect(targets).toEqual([expect.objectContaining({ orgId: "o1", projectId: "w", strictErase: true, nodeIds: expect.arrayContaining(affected) })]);
+    // Committed in Postgres, untouched in LanceDB until the follow-up runs.
+    expect(await sql`select id from kg_nodes`).toEqual([]);
+    expect(await rows(locationOf())).toEqual(before);
+    expect(await applyKgSearchFollowUp(sql, targets)).toEqual([]);
+    expect(await rows(locationOf())).toEqual([]);
+    expect(await filesContaining(locationOf().uri, "globex")).toEqual([]);
+  });
+
+  it("logs a failed ordinary follow-up and returns a failed erasure; a retry over gone rows still erases history", async () => {
+    await seedDocument("d1");
+    await seedDocument("d2");
+    await write("d1", ["Acme", "Zyxwvut Holdings"]);
+    await write("d2", ["Acme", "Initech"]);
+    const index = lanceKgSearchIndex(sql, { root });
+    await syncProjectKgNodes({ sql, ...W, root });
+    const context = { scope: "Supply chain", model: "test-model", privacyMode: "standard" as const };
+    await refreshProjectCommunities({ sql, projectId: "w", userId: "u1", runId: null, context, kgSearch: { orgId: "o1", index } });
+    const location = locationOf();
+    expect((await rows(location)).some((row) => row.kind === "community")).toBe(true);
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+    const targets = await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w", strictErase: true });
+
+    // The erasure's compaction fails after the rows were deleted.
+    const require = vi.spyOn(maintenance, "requireLanceDbMaintenance").mockRejectedValueOnce(new Error("bucket unavailable"));
+    const failures = await applyKgSearchFollowUp(sql, targets);
+    expect(failures).toHaveLength(1);
+    expect(String((failures[0]!.error as Error).message)).toContain("bucket unavailable");
+    expect(await search(location, "zyxwvut")).toEqual([]);
+    expect((await filesContaining(location.uri, "zyxwvut")).length).toBeGreaterThan(0);
+    require.mockRestore();
+
+    // The retry knows only the node ids (the communities are gone from Postgres already): it still erases the history
+    // and removes the orphaned community rows.
+    expect(await applyKgSearchFollowUp(sql, [{ ...targets[0]!, communityIds: [] }])).toEqual([]);
+    expect(await filesContaining(location.uri, "zyxwvut")).toEqual([]);
+    expect((await rows(location)).filter((row) => row.kind === "community")).toEqual([]);
+    // Full-text search works right after the strict erase.
+    expect(await search(location, "initech")).toHaveLength(1);
+
+    // An ordinary (non-strict) failure is logged and not returned.
+    vi.spyOn(maintenance, "requireLanceDbMaintenance").mockRejectedValue(new Error("never called"));
+    const failing = { ...targets[0]!, strictErase: false, projectId: "w", nodeIds: ["bad id"] };
+    expect(await applyKgSearchFollowUp(sql, [failing])).toEqual([]);
+  });
+});
+
+describe("cross-process ordering", () => {
+  it("a node deleted between a sync's read and its upsert loses the row the upsert wrote", async () => {
+    await addNode("n1", "Racing Entity");
+    await addNode("n2", "Keeper");
+    await syncProjectKgNodes({ sql, ...W, root });
+    let raced = false;
+    // Another worker commits the delete (and its own row delete) right after this sync read the node.
+    const racing = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = (sql as unknown as (s: TemplateStringsArray, ...v: unknown[]) => Promise<unknown>)(strings, ...values);
+      if (!raced && strings.join("?").includes("select id, run_id, canonical_name")) {
+        raced = true;
+        return query.then(async (result) => {
+          // Its own row delete lands before this sync's upsert, which would bring the row back.
+          await sql`delete from kg_nodes where id = 'n1'`;
+          return result;
+        });
+      }
+      return query;
+    }, { array: sql.array.bind(sql), json: sql.json.bind(sql) });
+    await syncProjectKgNodes({ sql: racing as unknown as typeof sql, ...W, root, nodeIds: ["n1", "n2"] });
+    expect(raced).toBe(true);
+    expect((await rows(locationOf())).map((row) => row.entityId)).toEqual(["n2"]);
+  });
+});
+
+describe("backfill and repair", () => {
+  it("reconcileProjectKgSearch rebuilds a project's table from Postgres: missing rows added, orphans removed, FTS ready", async () => {
+    await addNode("n1", "Acme", { aliases: ["Acme Corp"] });
+    await addNode("n2", "Globex");
+    await addCommunity("c1", "Suppliers", "Acme supplies Globex");
+    // A row left behind by a failed best-effort sync, for a node Postgres no longer has.
+    await writeLanceDbRecords(locationOf().uri, locationOf().table, [{
+      id: "node:gone", kind: "node", entityId: "gone", projectId: "w", runId: "", text: "Departed Entity", mentionCount: 1, sourceDocumentCount: 1,
+    }, {
+      id: "community:gone", kind: "community", entityId: "gone", projectId: "w", runId: "", text: "Departed Community", mentionCount: 1, sourceDocumentCount: 0,
+    }] as never);
+    const result = await reconcileProjectKgSearch({ sql, ...W, root });
+    expect(result.nodes.upserted).toBe(2);
+    expect(result.nodes.deleted).toBe(1);
+    expect(result.communities.deleted).toBe(1);
+    expect((await rows(locationOf())).map((row) => row.id)).toEqual(["community:c1", "node:n1", "node:n2"]);
+    expect(await search(locationOf(), "acme")).toEqual(["community:c1", "node:n1"]);
+    await expect(reconcileProjectKgSearch({ sql, orgId: "o2", projectId: "w", root })).rejects.toBeInstanceOf(KgSearchRefused);
+  });
+});
+
+describe("cleanup sweeps", () => {
+  const storage = { bucket: "b", listKeys: async () => ({ keys: [] as string[] }), deleteKeys: async () => undefined };
+  const sweepOptions = () => ({ graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: root, deleteVectorRows: async () => undefined });
+
+  it("keeps an expired extract's cleanup row until the kg_search erasure succeeded after commit", async () => {
+    await addNode("n1", "Zyxwvut Holdings");
+    await addNode("n2", "Keeper");
+    await syncProjectKgNodes({ sql, ...W, root });
+    await sql`delete from document_cleanup_queue`;
+    await sql`delete from kg_nodes where id = 'n1'`;
+    const ext = `ext_${"e".repeat(32)}`;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids)
+      values ('extract-doc', 'o1', 'u1', 'w', null, ${`extracts/o1/${ext}/raw/x.pdf`}, false, true, '[]'::jsonb, '{}', array['n1'])
+    `;
+    const require = vi.spyOn(maintenance, "requireLanceDbMaintenance").mockRejectedValueOnce(new Error("bucket unavailable"));
+    expect(await drainDocumentCleanupQueue(sql, storage, sweepOptions())).toEqual({ purged: 0, failed: 1 });
+    expect(await sql`select document_id, attempts, last_error, not_before > now() as held from document_cleanup_queue`)
+      .toEqual([{ document_id: "extract-doc", attempts: 1, last_error: "bucket unavailable", held: true }]);
+    expect((await filesContaining(locationOf().uri, "zyxwvut")).length).toBeGreaterThan(0);
+    require.mockRestore();
+
+    // Held back from the next sweep, then retried: the rows are already gone, the history is still erased.
+    expect(await drainDocumentCleanupQueue(sql, storage, sweepOptions())).toEqual({ purged: 0, failed: 0 });
+    await sql`update document_cleanup_queue set not_before = now()`;
+    expect(await drainDocumentCleanupQueue(sql, storage, sweepOptions())).toEqual({ purged: 1, failed: 0 });
+    expect(await sql`select document_id from document_cleanup_queue`).toEqual([]);
+    expect(await filesContaining(locationOf().uri, "zyxwvut")).toEqual([]);
+    expect(await search(locationOf(), "keeper")).toEqual(["node:n2"]);
+  });
+
+  it("drops a deleted project's kg_search table with its vector prefix", async () => {
+    await addNode("n1", "Acme");
+    await syncProjectKgNodes({ sql, ...W, root });
+    expect(await tableNames(locationOf())).toEqual([LANCEDB_KG_SEARCH_TABLE]);
+    const drop = vi.spyOn(kgSearch, "dropProjectKgSearch");
+    await sql`delete from storage_cleanup_queue`;
+    await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+      values ('vector_prefix', 'o1', 'o1|w', ${sql.json({ projectId: "w" })}, 'project_deleted')`;
+    await drainStorageCleanupQueue(sql, storage, sweepOptions());
+    expect(drop).toHaveBeenCalledWith(expect.objectContaining({ orgId: "o1", projectId: "w", root }));
+    expect(await sql`select count(*)::int as count from storage_cleanup_queue`).toEqual([{ count: 0 }]);
+    expect(await sql`select table_key from vector_index_tables where lance_table = ${LANCEDB_KG_SEARCH_TABLE}`).toEqual([]);
+    expect(await tableNames(locationOf())).toEqual([]);
   });
 });
 
