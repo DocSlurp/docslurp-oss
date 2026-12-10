@@ -4,7 +4,7 @@ import { nitroBaseModel } from "@docslurp/shared";
  * OpenRouter model id. Models without an entry keep the generic defaults.
  */
 
-import { liveVisionHostRoute, openRouterReasoningParams, visionHostSet, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type LiveVisionHostRoute, type OpenRouterReasoning, type VisionRequestProfile } from "@docslurp/shared";
+import { liveVisionHostRoute, openRouterReasoningParams, visionLiveHostsEnabled, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type LiveVisionHostRoute, type OpenRouterReasoning, type VisionRequestProfile } from "@docslurp/shared";
 
 import { unwrapWholeMarkdownFence } from "./vision-markdown-fence.js";
 import { normalizeMarkdownMathDelimiters } from "./vision-math-delimiters.js";
@@ -112,7 +112,7 @@ export interface LiveHostProvider { only: string[]; order: string[]; allow_fallb
 
 /** The live route of `model` when its host set routes live, else null. */
 export function liveHostRoute(model: string): LiveVisionHostRoute | null {
-  return visionHostSet(model)?.live ? liveVisionHostRoute(model) : null;
+  return visionLiveHostsEnabled(model) ? liveVisionHostRoute(model) : null;
 }
 
 export type OpenRouterRoute =

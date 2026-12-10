@@ -10,7 +10,7 @@ import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js
 import { resetPricingProviderForTests } from "../pricing-provider.js";
 import { isProviderAllowedByRegion, PROVIDER_REGIONS } from "../provider-regions.js";
 import { hostMatchesEndpoint } from "../provider-pools.js";
-import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, liveVisionHostAllowed, liveVisionHostRoute, routedVisionHosts, VISION_HOST_SETS, VISION_PAGE_SHAPE, visionBandCeiling, visionHostSet, visionPrimaryCeiling } from "../vision-host-sets.js";
+import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, liveVisionHostAllowed, liveVisionHostRoute, routedVisionHosts, VISION_HOST_SETS, VISION_PAGE_SHAPE, visionBandCeiling, visionHostSet, visionLiveHostsEnabled, visionPrimaryCeiling } from "../vision-host-sets.js";
 
 afterEach(() => {
   resetPricingProviderForTests();
@@ -294,6 +294,21 @@ describe("live vision host routing (owner 2026-12-09: many hosts, ranked by live
     const garbled = liveVisionHostRoute(GLM, { now: NOW, listing: { model: GLM, fetchedAt: NOW, endpoints: [{ ...endpoint("groq", 0.01, 0.02), priced: true, overrides: [] }] } })!;
     expect(garbled.source).toBe("configured");
     expect(garbled.only.length).toBeGreaterThan(1);
+  });
+
+  it("can be switched off by the operator, restoring the configured hosts", async () => {
+    expect(visionLiveHostsEnabled(GLM, {})).toBe(true);
+    expect(visionLiveHostsEnabled(GLM, { DOCSLURP_VISION_LIVE_HOSTS: "off" })).toBe(false);
+    expect(visionLiveHostsEnabled(GPT_6_LUNA_HOST_SET.model, {})).toBe(false);
+    const previous = process.env.DOCSLURP_VISION_LIVE_HOSTS;
+    process.env.DOCSLURP_VISION_LIVE_HOSTS = "off";
+    try {
+      const route = cappedVisionAutomaticRoute(`llm://openrouter/${GLM}`, visionPrimaryCeiling(GLM));
+      expect(route.hosts).toEqual(routedVisionHosts(GLM_53_FLASH_HOST_SET));
+      expect(route.order).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.DOCSLURP_VISION_LIVE_HOSTS; else process.env.DOCSLURP_VISION_LIVE_HOSTS = previous;
+    }
   });
 
   it("refreshes listings on a short cadence", () => {

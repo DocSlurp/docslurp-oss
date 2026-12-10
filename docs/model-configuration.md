@@ -214,6 +214,27 @@ component within 0.03, no page lost. CoreWeave, Inceptron, DeepInfra and Venice 
 2026-12-03, Pareto Inference and Particle AI on 2026-12-04. Inceptron is in the EU, so the GLM pool member ids
 end in `.eu+us`. A host OpenRouter serves but does not list (GPT-6 Luna's regional endpoints) is kept only with
 a one-page probe served by its own endpoint and priced from the probe's receipt.
+
+**Live routing (GLM 5.3 Flash).** A host set marked `live` is not limited to its configured hosts. Each page
+read goes to every endpoint in OpenRouter's current listing for the model, service tiers such as `flex`
+included, except:
+
+- providers based in China, or whose headquarters [provider regions](provider-regions.md) does not know;
+- the set's `denied` hosts and their variants (each entry records why and when);
+- endpoints listed above the wide band.
+
+Hosts are ordered by price for a typical page (2,500 tokens in, 1,000 out) and sent as `provider.order`
+together with `provider.only` and `allow_fallbacks`. We order them ourselves because OpenRouter does not
+document whether `sort: "price"` ranks by input price, output price or a blend.
+
+Endpoints whose exact tag was measured come first. A new endpoint, including a new variant of a measured
+provider, is tried only after every measured one, until its measurement is added. The margin gate prices
+the read at the first reachable host in that order.
+
+Listings are re-read every 5 minutes. When a read fails, the last good listing keeps routing. Before any
+listing is read, the measured endpoints are used. `DOCSLURP_VISION_LIVE_HOSTS=off` returns to the
+configured hosts with `sort: "price"`.
+
 GPT-6 Luna and DeepSeek V4.1 Flash remain explicit catalog choices.
 The `cheapest-hosted` and `open-weights-hosted` profiles currently use the same model.
 `DEFAULT_OPENROUTER_VISION_MODEL` in `packages/shared/src/embedding.ts` sets the

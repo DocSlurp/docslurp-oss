@@ -244,6 +244,14 @@ export function visionPageShapeWeight(endpoint: EndpointPrice, at: Date): number
     + (endpoint.requestUsd ?? 0) * 1e6 + (endpoint.imageUsd ?? 0) * 1e6;
 }
 
+/** Operator switch: `off` sends every host set to its configured hosts with `sort: "price"`, as before live routing. */
+export const VISION_LIVE_HOSTS_ENV = "DOCSLURP_VISION_LIVE_HOSTS";
+
+/** Whether `model` routes live: its host set has `live` and the operator has not turned live routing off. */
+export function visionLiveHostsEnabled(model: string, env: Record<string, string | undefined> = typeof process !== "undefined" && process?.env ? process.env : {}): boolean {
+  return Boolean(visionHostSet(model)?.live) && env[VISION_LIVE_HOSTS_ENV]?.trim().toLowerCase() !== "off";
+}
+
 /** The hosts a request is sent to and the order OpenRouter tries them in. */
 export interface LiveVisionHostRoute {
   /** `provider.order`: measured hosts cheapest first at the page shape, then unmeasured hosts, cheapest first. */
