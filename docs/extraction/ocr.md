@@ -128,6 +128,14 @@ never dispatched to a failed host. Unread pages may go through the guarded hoste
 when enabled and funded, followed by VM OCR. The hosted escalation is a Vision read. A nonblank scan that still
 has no usable output is recorded as a failed read. The default is off.
 
+A reader with warm start (see "Warm start") serves these pages only once it is warm for the run: until the run's
+reader pages in one worker process reach the warm threshold, its scans keep VM OCR. Each such batch logs
+`[ocr] auto-pdf-scan warm-summary ... route=auto-scan` with `readerPages` and the pages that kept VM OCR, so a run's
+reader coverage is visible. To measure the reader on small evaluation batches, which stay far below the production
+threshold, `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS` (comma-separated organization ids) limits the reader to those
+organizations, and `DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES` (1 to 1000000) sets this route's threshold for
+them. The threshold override is refused at startup without the organization list.
+
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
 boundary wrote, inside its own isolated VM, and returns Markdown per page. It runs after the recogniser's read and

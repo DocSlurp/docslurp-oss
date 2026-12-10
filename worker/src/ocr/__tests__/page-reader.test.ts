@@ -20,7 +20,9 @@ import {
   resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
 } from "../page-reader.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
-import { ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy } from "../page-reader-mode.js";
+import {
+  autoScanPageReaderOrgIds, autoScanPageReaderWarmMinPages, autoScanReaderAllows, ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy,
+} from "../page-reader-mode.js";
 import { ocrDocument } from "../read-document.js";
 
 let scratch: string;
@@ -138,6 +140,33 @@ describe("configuration", () => {
     expect(ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: "0" })).toBe(0);
     expect(ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: "20000" })).toBe(20_000);
     for (const bad of ["20001", "-1", "1.5", "many", "1e3"]) expect(() => ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: bad }), bad).toThrow(/MAX_PAGES/);
+  });
+
+  it("scopes the Auto scan reader to listed organizations and refuses malformed scoping at startup", () => {
+    const org = "11111111-2222-4333-8444-555555555555";
+    const auto = { quality: "auto", ladder: { maxRung: "ocr" } } as unknown as Parameters<typeof autoScanReaderAllows>[0];
+    const on = { DOCSLURP_AUTO_SCAN_PAGE_READER: "on", DOCSLURP_OCR_PAGE_READER: "all" };
+    expect(autoScanPageReaderOrgIds({})).toBeNull();
+    expect(autoScanReaderAllows(auto, org, on)).toBe(true);
+    expect(autoScanReaderAllows(auto, "another-org", on)).toBe(true);
+    const scoped = { ...on, DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: `${org.toUpperCase()}, 66666666-7777-4888-8999-aaaaaaaaaaaa` };
+    expect([...autoScanPageReaderOrgIds(scoped)!]).toEqual([org, "66666666-7777-4888-8999-aaaaaaaaaaaa"]);
+    expect(autoScanReaderAllows(auto, org, scoped)).toBe(true);
+    expect(autoScanReaderAllows(auto, "11111111-2222-4333-8444-555555555556", scoped)).toBe(false);
+    expect(autoScanReaderAllows(auto, null, scoped)).toBe(false);
+    expect(autoScanReaderAllows(auto, org, { ...scoped, DOCSLURP_AUTO_SCAN_PAGE_READER: "off" })).toBe(false);
+    for (const bad of ["org-1", `${org},`, `${org};${org}`, "*"]) {
+      expect(() => autoScanPageReaderOrgIds({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: bad }), bad).toThrow(/ORG_IDS/);
+      expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: bad }, "vm"), bad).toThrow(/ORG_IDS/);
+    }
+    // A lowered warm threshold needs the organization scope: it never starts readers for every organization's small runs.
+    expect(autoScanPageReaderWarmMinPages({})).toBeNull();
+    expect(autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: org, DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" })).toBe(1);
+    expect(() => autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" })).toThrow(/needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS/);
+    expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" }, "vm")).toThrow(/needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS/);
+    for (const bad of ["0", "-1", "1.5", "1000001", "few"]) {
+      expect(() => autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: org, DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: bad }), bad).toThrow(/WARM_MIN_PAGES/);
+    }
   });
 
   it("refuses to start with the flag on and no provider", () => {
