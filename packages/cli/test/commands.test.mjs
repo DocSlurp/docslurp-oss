@@ -414,6 +414,23 @@ test("upload --estimate posts file sizes to the estimate route and uploads nothi
   }
 });
 
+test("estimate honours DOCSLURP_URL, and says when local profiling is unavailable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docslurp-cli-"));
+  try {
+    const file = join(dir, "a.txt");
+    await writeFile(file, "hello");
+    const quote = { pages: { low: 1, high: 1 }, pricingVersion: "v", validUntil: "later", files: { total: 1, profiled: 0 },
+      ingest: { credits: null }, hosting: { bytes: { low: 5, high: 5 }, creditsPerMonth: null }, rates: { pagesPerDollar: null } };
+    const result = await invoke(["estimate", file], () => ({ body: quote }), { environmentUrl: true });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(result.requests.map((r) => [r.method, r.url]), [["POST", "/v1/estimate"]]);
+    assert.match(result.stdout, /Files:/);
+    assert.match(result.stderr, /Local profiling (unavailable|failed)/);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
 test("full-index and reprocess --estimate hit estimate routes only", async () => {
   const body = { estimate: { pages: 1, documents: 1, billing: "enforced", credits: { low: 2, high: 4 }, seconds: null, basis: "b" }, billing: "enforced" };
   const doc = await invoke(["full-index", "--document", "d1", "--estimate"], () => ({ body }));

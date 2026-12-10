@@ -24,6 +24,19 @@ function resolveApiUrl(flags: Record<string, string | boolean>): string {
 }
 
 /**
+ * The API base for `estimate`: the shared resolver (--api-url, then DOCSLURP_URL). The older DOCSLURP_API_URL still
+ * works as a deprecated fallback when DOCSLURP_URL is unset.
+ */
+function resolveEstimateApiUrl(flags: Record<string, string | boolean>): string {
+  const legacy = process.env.DOCSLURP_API_URL?.trim();
+  if (legacy && typeof flags.apiUrl !== "string" && !process.env.DOCSLURP_URL?.trim()) {
+    console.error("Warning: DOCSLURP_API_URL is deprecated; set DOCSLURP_URL instead.");
+    return resolveApiUrl({ apiUrl: legacy });
+  }
+  return resolveApiUrl(flags);
+}
+
+/**
  * --project, then DOCSLURP_PROJECT, then "default" (the organization's
  * default project). A project is an ID, slug or name; names match by slug.
  */
@@ -1194,26 +1207,43 @@ function formatEstimate(estimate: CostEstimate): string {
 }
 
 /**
- * Files for `POST /v1/uploads/estimate`. When the offline profiler (`@docslurp/estimate`) is installed beside the CLI, each
- * file is profiled locally (type, pages, PDF page facts, media duration; nothing is uploaded) and its profile sent with it;
- * otherwise files go by name and size, and the server estimates their pages from size.
+ * Files for `POST /v1/uploads/estimate`. When the offline profiler (`@docslurp/estimate`) is available, each file is
+ * profiled locally (type, pages, PDF page facts, media duration; nothing is uploaded) and its profile sent with it;
+ * otherwise files go by name and size, and the server estimates their pages from size. The profiler is found as an
+ * installed package first, then as the sibling package of a source checkout. When it cannot be found or fails, `onNote`
+ * says why, so a size-only estimate is never mistaken for a profiled one.
  */
-async function profiledEstimateFiles(paths: string[]): Promise<Array<{ name: string; size: number; profile?: unknown }>> {
+async function profiledEstimateFiles(paths: string[], onNote: (note: string) => void = () => {}): Promise<Array<{ name: string; size: number; profile?: unknown }>> {
   const sized = await Promise.all(paths.map(async (filePath) => ({ name: basename(filePath), size: (await openAsBlob(filePath)).size })));
   type Profiler = { createEstimator(): Promise<unknown>; estimatePaths(estimator: unknown, paths: string[]): Promise<{ request: { files: Array<{ name: string; size: number; profile?: unknown }> } }> };
-  let profiler: Profiler;
-  try {
-    // A variable specifier: the profiler is optional and never a build-time dependency.
-    const specifier = "@docslurp/estimate";
-    const [core, node] = await Promise.all([import(specifier), import(`${specifier}/node`)]);
-    profiler = { createEstimator: core.createEstimator, estimatePaths: node.estimatePaths };
-  } catch {
+  const load = async (core: string, node: string): Promise<Profiler> => {
+    // Variable specifiers: the profiler is optional and never a build-time dependency.
+    const [coreModule, nodeModule] = await Promise.all([import(core), import(node)]);
+    return { createEstimator: coreModule.createEstimator, estimatePaths: nodeModule.estimatePaths };
+  };
+  let profiler: Profiler | undefined;
+  const failures: string[] = [];
+  const candidates: Array<[string, string]> = [
+    ["@docslurp/estimate", "@docslurp/estimate/node"],
+    [new URL("../../estimate/js/index.mjs", import.meta.url).href, new URL("../../estimate/js/node.mjs", import.meta.url).href],
+  ];
+  for (const [core, node] of candidates) {
+    try {
+      profiler = await load(core, node);
+      break;
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (!profiler) {
+    onNote("Local profiling unavailable: @docslurp/estimate was not found next to this CLI; estimating from file names and sizes only.");
     return sized;
   }
   try {
     const result = await profiler.estimatePaths(await profiler.createEstimator(), paths);
     return result.request.files.map((file, index) => ({ ...file, name: sized[index]!.name, size: sized[index]!.size }));
-  } catch {
+  } catch (error) {
+    onNote(`Local profiling failed (${error instanceof Error ? error.message : String(error)}); estimating from file names and sizes only.`);
     return sized;
   }
 }
@@ -1235,8 +1265,8 @@ async function estimateCommand(files: string[], flags: Record<string, string | b
   if (typeof flags.months === "string") settings.hostingMonths = Number.parseInt(flags.months, 10);
   const visuals = resolveVisualsFlag(flags);
   if (visuals) settings.visuals = visuals;
-  const body = { files: await profiledEstimateFiles(files), ...(Object.keys(settings).length ? { settings } : {}) };
-  const base = (typeof flags.apiUrl === "string" ? flags.apiUrl : process.env.DOCSLURP_API_URL ?? "https://docslurp.io").replace(/\/$/, "");
+  const body = { files: await profiledEstimateFiles(files, (note) => console.error(`Note: ${note}`)), ...(Object.keys(settings).length ? { settings } : {}) };
+  const base = resolveEstimateApiUrl(flags);
   const response = await fetch(`${base}/v1/estimate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (!response.ok) {
     console.error(`Error: estimate failed (${response.status}): ${await response.text()}`);
