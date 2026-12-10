@@ -23,7 +23,10 @@ import {
   type PageImageInput,
   pageReaderImageBounds,
 } from "./page-reader.js";
-import { pageReaderWarmGate, pageReaderWarmPolicy, releasePageReaderWarmReservation } from "./page-reader-warm.js";
+import { autoScanPageReaderWarmMinPages } from "./page-reader-mode.js";
+import {
+  logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation,
+} from "./page-reader-warm.js";
 
 /** Read a bounded batch of PDF pages the native extraction found wordless. The caller OCRs what remains. */
 export async function readAutoPdfScanBatch(args: {
@@ -38,7 +41,7 @@ export async function readAutoPdfScanBatch(args: {
   const { state, document, pages, rasters, storage, runner, signal } = args;
   const result = { pages: [] as OcrDocumentPage[], inkPages: new Set<number>() };
   const { pipeline, orgId, id: runId } = state.run;
-  if (!autoScanReaderAllows(pipeline) || !orgId || !runId || !vmOnlyParsing() || rasters.requestedEngine !== "pdftoppm") {
+  if (!autoScanReaderAllows(pipeline, orgId) || !orgId || !runId || !vmOnlyParsing() || rasters.requestedEngine !== "pdftoppm") {
     return result;
   }
   const provider = pageImageReaderProvider();
@@ -48,9 +51,20 @@ export async function readAutoPdfScanBatch(args: {
   const maxPages = ocrPageReaderMaxPages();
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents();
   const readerPages = pages.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
-  const warm = pageReaderWarmPolicy(provider);
-  const readerReady = readerPages.length > 0 && await pageReaderOrgHasHeadroom(state, orgId, orgDailyMaxCostCents)
-    && (!warm || await pageReaderWarmGate(provider, { state, logTag, minPages: warm.minPages, orgDailyMaxCostCents }, readerPages.length) === "ready");
+  // An evaluation scope may lower the threshold for this route alone (autoScanPageReaderWarmMinPages).
+  const policy = pageReaderWarmPolicy(provider);
+  const warm = policy ? { minPages: autoScanPageReaderWarmMinPages() ?? policy.minPages } : null;
+  const headroom = readerPages.length > 0 && await pageReaderOrgHasHeadroom(state, orgId, orgDailyMaxCostCents);
+  const gate = headroom && warm
+    ? await pageReaderWarmGate(provider, { state, logTag, minPages: warm.minPages, orgDailyMaxCostCents }, readerPages.length) : null;
+  const readerReady = headroom && (!warm || gate === "ready");
+  if (gate && gate !== "ready") {
+    // Pages the reader could not take yet keep VM OCR; counted and logged so reader coverage is measurable (a run whose
+    // demand stays below the warm threshold never reaches the reader).
+    const scope = { orgId, runId };
+    recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", readerPages.length);
+    logPageReaderWarmSummary(scope, "auto-scan", document.id, logTag);
+  }
   // Reader-first Auto runs are capped at OCR. They can recover previously completed work on retry.
   const durable = ocrEscalationEnabled() ? state.store?.ocrEscalation : undefined;
   if (!readerReady && !durable) return result;
@@ -111,6 +125,10 @@ export async function readAutoPdfScanBatch(args: {
         onRead: ({ pageNumber }, { text }) => result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` }),
       });
       if (warm && summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation({ orgId, runId });
+      if (warm) {
+        recordPageReaderWarmRouting({ orgId, runId }, "reader", summary.replaced);
+        logPageReaderWarmSummary({ orgId, runId }, "auto-scan", document.id, logTag);
+      }
       recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
     }
     const escalated = result.pages.filter((page) => page.reader.startsWith("escalated:")).map((page) => page.pageNumber);
