@@ -5,7 +5,7 @@
   "engines": {
     "node": ">=24"
   },
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/DocSlurp/docslurp-oss.git"

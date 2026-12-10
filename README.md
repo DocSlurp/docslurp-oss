@@ -17,8 +17,8 @@ This repository provides the processing runtime, artifact processor CLI and Type
 
 | Path | What it is | License |
 | --- | --- | --- |
-| `worker/` | Document processing runtime: parsing, OCR, chunking, embedding, indexing, extraction | BUSL-1.1 (→ Apache-2.0 after 3 years) |
-| `packages/cli` | `@docslurp/cli`: upload files, watch runs, retrieve cited evidence | BUSL-1.1 (→ Apache-2.0 after 3 years) |
+| `worker/` | Document processing runtime: parsing, OCR, chunking, embedding, indexing, extraction | MIT |
+| `packages/cli` | `@docslurp/cli`: upload files, watch runs, retrieve cited evidence | MIT |
 | `packages/contrib-algolia-server` | Server-side Algolia-style sync adapter | MIT |
 | `packages/sdk` (incl. `@docslurp/sdk/embed`), `contrib-astro`, `contrib-search-compat`, `shared` | TypeScript SDK and embeddable widgets, Astro component, Algolia/Meilisearch/Typesense/Pagefind-compatible clients, shared contracts | MIT |
 | `packages/contrib-wordpress` | WordPress search plugin | MIT |
@@ -61,14 +61,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and [CODE_OF_
 
 ## License
 
-DocSlurp is **source-available, not OSI-approved open source**.
+DocSlurp is open source under the [MIT License](LICENSE): the worker, schema, CLI, SDKs, clients, shared contracts and the WordPress plugin. There are no usage, compute or deployment limits.
 
-- **Worker, schema fixtures and CLI** (`worker/`, `server/db/`, CLI): [Business Source License 1.1](LICENSE). Each version becomes Apache-2.0 three years after it is first published.
-  - **Free production use** for a deployment of up to **16 vCPUs across at most 4 worker or GPU instances** (parser/OCR sandboxes and self-hosted GPU inference count; per-request model APIs do not). No license key, no sign-up: it is an honor system and the software does not check.
-  - **Larger deployments** need a commercial license: email legal@docslurp.io.
-  - Offering DocSlurp to third parties as a hosted document ingestion, extraction, search or chat service is not covered by the free grant.
-  - Earlier versions keep the licenses they were published under (SSPL-1.0 with an Apache-2.0 future grant; Apache-2.0 for 0.1.x packages).
-- **SDKs, clients, shared contracts and the WordPress plugin**: MIT. Using them to talk to a DocSlurp server over HTTP does not bring your application under BUSL.
+- Earlier versions keep the licenses they were published under (SSPL-1.0 or BUSL-1.1 for server, worker and CLI releases before this change; Apache-2.0 for 0.1.x packages).
 - Third-party components keep their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/licensing.md](docs/licensing.md).
 
 "DocSlurp" and the DocSlurp logo are trademarks of 17th Street Labs, LLC (unregistered, registration pending); the licenses above do not grant rights to them. See [TRADEMARK.md](TRADEMARK.md).

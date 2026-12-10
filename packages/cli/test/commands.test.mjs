@@ -46,7 +46,7 @@ test("license is available without credentials or network access", async () => {
   const result = await invoke(["--license"], () => { throw new Error("License must be local"); }, { noKey: true });
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(result.requests, []);
-  assert.match(result.stdout, /Business Source License 1\.1/);
+  assert.match(result.stdout, /MIT License/);
 });
 
 test("a completed run or job with failed documents says how many failed and exits 2, never a clean 0", async () => {
