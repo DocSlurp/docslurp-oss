@@ -88,7 +88,7 @@ Ingestion must perform equally well at both ends of the workload:
 
 ## Licensing
 
-The worker, `server/db/` and the CLI are BUSL-1.1 (free production use up to 16 worker vCPUs across at most 4 worker or GPU instances; each version converts to Apache-2.0 after three years). The SDKs, clients (including the `contrib-*` packages) and `packages/shared` are MIT. New files take the license of their package; code from incompatibly licensed projects (for example AGPL or GPL sources) stays out of every package. See [LICENSE](LICENSE).
+Everything in this repository is MIT. New files take the MIT license; code from incompatibly licensed projects (for example AGPL or GPL sources) stays out of every package. See [LICENSE](LICENSE).
 
 ## Git and pull requests
 
