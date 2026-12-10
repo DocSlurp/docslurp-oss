@@ -1,6 +1,12 @@
 
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { connect } from "@lancedb/lancedb";
+import { lexicalIndexKey, VectorNamespaceManager } from "@docslurp/shared";
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +15,7 @@ import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
 import * as lanceConnection from "../stages/lancedb-connection.js";
 import { lanceTableKey } from "../stages/lancedb-write-queue.js";
+import { writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import { deleteLanceDbDocumentRows, artifactOwner, drainDocumentCleanupQueue, purgeSupersededDocuments, type DeleteVectorRows } from "../db/superseded-purge.js";
 
 
@@ -560,6 +567,104 @@ describe("superseded version purge", () => {
     const failing = await drainDocumentCleanupQueue(sql, storage, options(async () => { throw new Error("lance down"); }));
     expect(failing.failed).toBeGreaterThan(0);
     expect(await sql`select attempts > 0 as retried, last_error from document_cleanup_queue`).toEqual([{ retried: true, last_error: "lance down" }]);
+  });
+});
+
+describe("superseded keyword-only versions (real LanceDB)", () => {
+  // Keyword-only runs write text rows with no `index` stage, so no vector_indexes row: the purge finds their tables
+  // through documents.lexical_index_key and the write queue's outbox record.
+  let root: string;
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "superseded-keyword-"));
+    await sql`delete from vector_index_outbox`;
+    await sql`delete from vector_index_tables`;
+  });
+
+  const lexical = () => VectorNamespaceManager.getEmbeddingLocation(root, "o1", "w", "model/x", 4);
+  const queued = () => VectorNamespaceManager.getEmbeddingLocation(root, "o1", "w", "model/y", 4);
+
+  async function seedKeywordVersion(id: string, runId: string, createdAt: string) {
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status,
+        canonical_id, created_at, page_count, file_size, lexical_index_key)
+      values (${id}, 'o1', 'u1', 'w', ${runId}, 'handbook.md', 'text/markdown', 'u1/src/raw/handbook.md',
+        'queued', '/handbook', ${createdAt}, 1, 10, ${lexicalIndexKey(runId, "model/x", 4)})
+    `;
+    await sql`insert into document_chunks (id, document_id, run_id, user_id, chunk_index, text) values (${`${id}-000`}, ${id}, ${runId}, 'u1', 0, 'text')`;
+    const vector = [0.1, 0.2, 0.3, 0.4];
+    // Its text rows in the space its lexical key names, and (a later text job) in a space only the outbox records.
+    for (const location of [lexical(), queued()]) {
+      await writeLanceDbRecords(location.uri, location.table, [0, 1].map((index) => ({
+        id: `${id}-00${index}`, documentId: id, chunkIndex: index, text: `Confidential ${id} clause ${index}`, vector,
+        metadata: { documentId: id, sourceKey: "k", filename: "handbook.md" },
+      })));
+    }
+    await sql`
+      insert into vector_index_outbox (table_key, lance_uri, lance_table, org_id, document_id, run_id, artifact_key, status, written_at)
+      values (${lanceTableKey(queued().uri, queued().table)}, ${queued().uri}, ${queued().table}, 'o1', ${id}, ${runId},
+        ${`u1/${runId}/embeddings/${id}.json`}, 'written', now())
+    `;
+  }
+
+  async function documentIdsIn(location: { uri: string; table: string }): Promise<string[]> {
+    const conn = await connect(location.uri);
+    try {
+      const table = await conn.openTable(location.table);
+      const rows = await table.query().select(["documentId"]).toArray() as Array<{ documentId: string }>;
+      table.close();
+      return [...new Set(rows.map((row) => row.documentId))].sort();
+    } finally {
+      conn.close();
+    }
+  }
+
+  async function replaceKeywordVersion() {
+    await seedRun("run-1");
+    await seedRun("run-2");
+    await seedKeywordVersion("v1", "run-1", "2026-01-01");
+    await sql`update documents set status = 'completed' where id = 'v1'`;
+    await seedKeywordVersion("v2", "run-2", "2026-01-02");
+    await sql`update documents set status = 'completed' where id = 'v2'`;
+    await sql`update documents set superseded_at = now() - interval '1 second' where superseded_at is not null`;
+    expect(await sql`select id from documents where superseded_by_document_id = 'v2'`).toEqual([{ id: "v1" }]);
+    expect(await sql`select count(*)::int as count from vector_indexes`).toEqual([{ count: 0 }]);
+    expect(await documentIdsIn(lexical())).toEqual(["v1", "v2"]);
+  }
+
+  async function expectOldVersionGone() {
+    expect(await documentIdsIn(lexical())).toEqual(["v2"]);
+    expect(await documentIdsIn(queued())).toEqual(["v2"]);
+    expect(await sql`select document_id from vector_index_outbox order by document_id`).toEqual([{ document_id: "v2" }]);
+    expect(await sql`select id, lexical_index_key from documents where id = 'v1'`).toEqual([{ id: "v1", lexical_index_key: null }]);
+  }
+
+  it("purging the replaced version removes its text rows from every table it was written to", async () => {
+    try {
+      await replaceKeywordVersion();
+      const { storage } = fakeStorage([]);
+      expect(await purgeSupersededDocuments(sql, storage, { ...options(deleteLanceDbDocumentRows), lancedbRoot: root }))
+        .toEqual({ purged: 1, failed: 0 });
+      await expectOldVersionGone();
+      expect(await sql`select purged_at is not null as purged from documents where id = 'v1'`).toEqual([{ purged: true }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("archiving the replaced version removes its text rows too: an archived version is never searchable", async () => {
+    try {
+      await sql`update projects set retain_document_versions = 2 where id = 'w'`;
+      await replaceKeywordVersion();
+      const { storage } = fakeStorage([]);
+      expect(await purgeSupersededDocuments(sql, storage, { ...options(deleteLanceDbDocumentRows), lancedbRoot: root }))
+        .toEqual({ purged: 0, failed: 0, archived: 1 });
+      await expectOldVersionGone();
+      expect(await sql`select archived_at is not null as archived, purged_at from documents where id = 'v1'`)
+        .toEqual([{ archived: true, purged_at: null }]);
+    } finally {
+      await sql`update projects set retain_document_versions = null where id = 'w'`;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

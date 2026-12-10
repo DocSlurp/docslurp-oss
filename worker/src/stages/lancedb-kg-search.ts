@@ -398,7 +398,7 @@ type CommunityRow = { id: string; run_id: string | null; label: string; summary:
 
 /**
  * Replaces the project's `community:<id>` rows with the current `kg_communities`: the current ones are written
- * first, then every row of another community is removed, so a reader never sees the table without communities in
+ * first, then every row whose community is no longer in Postgres is removed, so a reader never sees the table without communities in
  * between. When no community remains, only the community rows are deleted (node rows stay).
  */
 export async function replaceProjectKgCommunities(args: CommonArgs): Promise<KgSearchEffects> {
@@ -407,7 +407,6 @@ export async function replaceProjectKgCommunities(args: CommonArgs): Promise<KgS
   await assertProjectInOrg(args.sql, args.orgId, args.projectId);
 
   const effects = await serialized(tableKey(location), async (): Promise<KgSearchEffects> => {
-    const current = new Set<string>();
     let upserted = 0;
     let last = "";
     for (;;) {
@@ -427,11 +426,12 @@ export async function replaceProjectKgCommunities(args: CommonArgs): Promise<KgS
         summary: community.summary,
         memberCount: Number(community.member_count),
       }) ?? []);
-      for (const row of rows) current.add(row.id);
       upserted += await upsertRows(args, location, rows);
     }
-    const stale = (await readKindIds(location, "community")).filter((id) => !current.has(id));
-    const deleted = await deleteRows(args, location, stale);
+    // Stale rows are decided against Postgres after the upserts, not against the ids read before them: a purge may
+    // have deleted a community (and its row) between that read and the upsert, which wrote the row back. Re-reading
+    // here removes it, so the table cannot keep a community Postgres no longer has.
+    const deleted = await deleteOrphanCommunityRows(args, location);
     return { location, upserted, deleted };
   });
   await settle(args, effects);
@@ -466,21 +466,26 @@ export async function deleteKgSearchRows(args: DeleteKgSearchRowsArgs): Promise<
   if (ids.length === 0 && !args.orphanCommunities) return { location, upserted: 0, deleted: 0 };
   const effects = await serialized(tableKey(location), async (): Promise<KgSearchEffects> => {
     let deleted = await deleteRows(args, location, ids);
-    if (args.orphanCommunities) {
-      const rowIds = await readKindIds(location, "community");
-      for (let index = 0; index < rowIds.length; index += WRITE_BATCH) {
-        const batch = rowIds.slice(index, index + WRITE_BATCH);
-        const entityIds = batch.map((id) => id.slice("community:".length));
-        const live = new Set((await args.sql<{ id: string }[]>`
-          select id from kg_communities where project_id = ${args.projectId} and id = any(${args.sql.array(entityIds)})
-        `).map((row) => row.id));
-        deleted += await deleteRows(args, location, batch.filter((_, offset) => !live.has(entityIds[offset]!)));
-      }
-    }
+    if (args.orphanCommunities) deleted += await deleteOrphanCommunityRows(args, location);
     return { location, upserted: 0, deleted };
   });
   await settle(args, effects, true);
   return effects;
+}
+
+/** Deletes every `community:<id>` row whose community is gone from the project's `kg_communities` (ids only read). */
+async function deleteOrphanCommunityRows(args: CommonArgs, location: VectorLocation): Promise<number> {
+  let deleted = 0;
+  const rowIds = await readKindIds(location, "community");
+  for (let index = 0; index < rowIds.length; index += WRITE_BATCH) {
+    const batch = rowIds.slice(index, index + WRITE_BATCH);
+    const entityIds = batch.map((id) => id.slice("community:".length));
+    const live = new Set((await args.sql<{ id: string }[]>`
+      select id from kg_communities where project_id = ${args.projectId} and id = any(${args.sql.array(entityIds)})
+    `).map((row) => row.id));
+    deleted += await deleteRows(args, location, batch.filter((_, offset) => !live.has(entityIds[offset]!)));
+  }
+  return deleted;
 }
 
 export type KgSearchReconcileResult = { nodes: KgSearchEffects; communities: KgSearchEffects; ftsRebuilt: boolean };

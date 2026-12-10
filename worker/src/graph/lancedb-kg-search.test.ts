@@ -9,7 +9,7 @@ import { LANCEDB_KG_SEARCH_TABLE, VectorNamespaceManager, type KgSearchRow, type
 import postgres from "postgres";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { applyKgSearchFollowUp, drainDocumentCleanupQueue, drainStorageCleanupQueue, refreshKnowledgeGraphNodes, type KgSearchRefresh } from "../db/superseded-purge.js";
+import { applyKgSearchFollowUp, drainDocumentCleanupQueue, drainStorageCleanupQueue, purgeSupersededDocuments, refreshKnowledgeGraphNodes, type DeleteVectorRows, type KgSearchRefresh } from "../db/superseded-purge.js";
 import * as kgSearch from "../stages/lancedb-kg-search.js";
 import {
   deleteKgSearchRows,
@@ -554,6 +554,61 @@ describe("graph refresh from the purge paths", () => {
     const failing = { ...targets[0]!, strictErase: false, projectId: "w", nodeIds: ["bad id"] };
     expect(await applyKgSearchFollowUp(sql, [failing])).toEqual([]);
   });
+
+  it("a failed erasure retry is queued under its own key, so deleting the document still cleans its own artifacts and rows", async () => {
+    const ext = `ext_${"f".repeat(32)}`;
+    await seedDocument("d1");
+    await seedDocument("d2");
+    // d1 is an extract version replaced by d2.
+    await sql`insert into extracts (id, org_id, project_id, user_id, storage_prefix, retention_hours, expires_at, pages)
+      values (${ext}, 'o1', 'w', 'u1', ${`extracts/o1/${ext}`}, 48, now() + interval '1 day', 1)`;
+    await sql`update project_runs set extract_id = ${ext}, storage_prefix = ${`extracts/o1/${ext}`} where id = 'run-d1'`;
+    await sql`update documents set source_key = ${`extracts/o1/${ext}/raw/d1.pdf`}, canonical_id = '/same', created_at = now() - interval '2 hours' where id = 'd1'`;
+    await sql`update documents set canonical_id = '/same', created_at = now() - interval '1 hour' where id = 'd2'`;
+    await sql`update documents set superseded_at = now() - interval '1 minute', superseded_by_document_id = 'd2' where id = 'd1'`;
+    await write("d1", ["Acme", "Zyxwvut Holdings"]);
+    await write("d2", ["Acme", "Initech"]);
+    await syncProjectKgNodes({ sql, ...W, root });
+    await sql`delete from document_cleanup_queue`;
+
+    // The purge commits, then its strict kg_search erasure fails: a retry row is queued.
+    const storage = { bucket: "b", listKeys: async () => ({ keys: [] as string[] }), deleteKeys: async () => undefined };
+    const purgeOptions = { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: root, deleteVectorRows: async () => undefined };
+    const require = vi.spyOn(maintenance, "requireLanceDbMaintenance").mockRejectedValueOnce(new Error("bucket unavailable"));
+    const purged = await purgeSupersededDocuments(sql, storage, purgeOptions);
+    expect((purged.purged ?? 0) + (purged.archived ?? 0)).toBe(1);
+    require.mockRestore();
+    const retry = await sql<{ document_id: string; keep_shared_artifacts: boolean; shares_vectors: boolean; source_key: string | null }[]>`
+      select document_id, keep_shared_artifacts, shares_vectors, source_key from document_cleanup_queue`;
+    expect(retry).toHaveLength(1);
+    expect(retry[0]!.document_id).toMatch(/^kg-erase:w:[0-9a-f-]{36}$/);
+    expect(retry[0]).toMatchObject({ keep_shared_artifacts: true, shares_vectors: true, source_key: null });
+
+    // The document is deleted while the retry is pending: its own cleanup row keeps its own flags.
+    await sql`insert into vector_indexes (id, document_id, backend, bucket, path, embedding_model, dimension)
+      values ('vi-d1', 'd1', 'lancedb', 'b', 'p', 'model/x', 4)`;
+    await sql`delete from documents where id = 'd1'`;
+    expect(await sql`select keep_shared_artifacts, shares_vectors from document_cleanup_queue where document_id = 'd1'`)
+      .toEqual([{ keep_shared_artifacts: false, shares_vectors: false }]);
+
+    const deletedKeys: string[] = [];
+    const vectorDeletes: Parameters<DeleteVectorRows>[0][] = [];
+    const sweepStorage = {
+      bucket: "b",
+      listKeys: async ({ prefix }: { prefix: string }) => ({ keys: ["u1/run-d1/markdown/d1.md", "u1/run-d1/markdown/d2.md"].filter((key) => key.startsWith(prefix)) }),
+      deleteKeys: async (keys: string[]) => { deletedKeys.push(...keys); },
+    };
+    expect(await drainDocumentCleanupQueue(sql, sweepStorage, { ...purgeOptions, deleteVectorRows: async (args) => { vectorDeletes.push(args); } }))
+      .toEqual({ purged: 2, failed: 0 });
+    // Its own artifacts and its extract source; never another document's file under the same run prefix.
+    expect(deletedKeys.sort()).toEqual([`extracts/o1/${ext}/raw/d1.pdf`, "u1/run-d1/markdown/d1.md"]);
+    expect(vectorDeletes.filter((call) => call.table === "chunks")).toEqual([
+      expect.objectContaining({ table: "chunks", documentIds: ["d1"], purgeHistory: true }),
+    ]);
+    expect(await sql`select document_id from document_cleanup_queue`).toEqual([]);
+    // The retried erasure ran too: no file of the table still holds the erased name.
+    expect(await filesContaining(locationOf().uri, "zyxwvut")).toEqual([]);
+  });
 });
 
 describe("cross-process ordering", () => {
@@ -578,6 +633,30 @@ describe("cross-process ordering", () => {
     await syncProjectKgNodes({ sql: racing as unknown as typeof sql, ...W, root, nodeIds: ["n1", "n2"] });
     expect(raced).toBe(true);
     expect((await rows(locationOf())).map((row) => row.entityId)).toEqual(["n2"]);
+  });
+
+  it("a community purged between a replace's read and its upsert loses the row the upsert wrote", async () => {
+    await addCommunity("c1", "Erased cluster", "Zyxwvut summary");
+    await addCommunity("c2", "Kept cluster", "Keeper summary");
+    await replaceProjectKgCommunities({ sql, ...W, root });
+    let raced = false;
+    // A purge commits the community's delete right after this replace read the communities.
+    const racing = Object.assign((strings: TemplateStringsArray, ...values: unknown[]) => {
+      const query = (sql as unknown as (s: TemplateStringsArray, ...v: unknown[]) => Promise<unknown>)(strings, ...values);
+      if (!raced && strings.join("?").includes("select id, run_id, label, summary, member_count")) {
+        raced = true;
+        return query.then(async (result) => {
+          // Its own delete of the row (before this replace's upsert, which writes the row back) changes nothing here.
+          await sql`delete from kg_communities where id = 'c1'`;
+          return result;
+        });
+      }
+      return query;
+    }, { array: sql.array.bind(sql), json: sql.json.bind(sql) });
+    await replaceProjectKgCommunities({ sql: racing as unknown as typeof sql, ...W, root });
+    expect(raced).toBe(true);
+    expect((await rows(locationOf())).map((row) => row.id)).toEqual(["community:c2"]);
+    expect(await search(locationOf(), "zyxwvut")).toEqual([]);
   });
 });
 
