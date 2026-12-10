@@ -353,24 +353,29 @@ export interface SandboxedOcrRunContext {
   /** Revalidate live authorization (the run is still live) when a provider wants to; an expired/revoked scope returns null. */
   authorizeCohort?: () => Promise<import("@docslurp/shared").ComputeCohortGrant | null>;
   /**
-   * The job's own run's queued page work (runBacklogHint): a capacity hint for placement, never an authorization or a
-   * billing figure. Never rejects; resolves undefined when unknown. Absent outside a run.
+   * OCR work still queued for the job's own run and the fleet's document-stage OCR (runBacklogHint): a capacity hint
+   * for placement, never an authorization or a billing figure. Never rejects; resolves undefined when unknown. Absent
+   * outside a run.
    */
   runBacklog?: () => Promise<RunBacklogHint | undefined>;
 }
 
 /**
- * Queued page work of one run when it was read. Fleet-internal: it counts only the job's own run and never reaches users.
+ * Queued OCR page work when it was read: the job's own run's page tasks plus the fleet's document-stage OCR pages still
+ * to come (the host's lookup, e.g. runBacklogPages). Fleet-internal: one integer for placement, never shown to users.
  * Consumers must reject a stale value by `observedAt`.
  */
 export interface RunBacklogHint {
-  /** Page tasks of the run still waiting to be claimed (a lower bound on remaining page work). */
+  /**
+   * The run's page tasks still waiting to be claimed, plus pages of every active Fastest run's PDF and image documents
+   * not yet through extract-markdown (an upper bound on their OCR: born-digital pages count until extraction).
+   */
   queuedPages: number;
   /** When the database answered (epoch ms on this worker's clock). */
   observedAt: number;
 }
 
-/** Counts a run's queued page tasks, only when the run belongs to `orgId` (worker startup binds it; tests). */
+/** Counts the backlog for a run, 0 unless the run belongs to `orgId` (worker startup binds runBacklogPages; tests). */
 export type RunBacklogLookup = (scope: { orgId: string; runId: string }) => Promise<number>;
 let runBacklogLookup: RunBacklogLookup | undefined;
 const runBacklogCache = new Map<string, { at: number; value: Promise<RunBacklogHint | undefined> }>();

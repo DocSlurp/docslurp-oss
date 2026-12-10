@@ -9,6 +9,7 @@ import { enforceRunSpend, spendCounterSql } from "./spend-check.js";
 import { compareKeys } from "./lock-order.js";
 import { retryTransaction } from "./transaction-retry.js";
 import { persistRunUsageEvents, debitRunUsageCredits } from "./usage-event-store.js";
+import { ladderSkipsOcr, pageReadingQuality, type PipelineLadder, type QualityMode } from "@docslurp/shared";
 
 /** page_work_tasks' key order (run, document, page): a replayed planner and the original lock shared rows in one order. */
 function inKeyOrder<T extends { runId: string; documentId: string; pageNumber: number }>(tasks: readonly T[]): T[] {
@@ -193,22 +194,105 @@ export const RUN_BACKLOG_COUNT_LIMIT = 100_000;
 
 /**
  * Queued (unclaimed) page tasks of one run, only when the run belongs to `orgId`; any other organization's run reads 0.
- * Served by page_work_tasks_pending_idx (run_id, status). Capped at RUN_BACKLOG_COUNT_LIMIT.
+ * Served by page_work_tasks_pending_idx (run_id, status). Capped at RUN_BACKLOG_COUNT_LIMIT. `owned` says whether the
+ * run belongs to `orgId`.
  */
-export async function queuedRunPageTasks(sql: Sql<Record<string, unknown>>, scope: { orgId: string; runId: string }): Promise<number> {
+export async function queuedRunPageTaskCount(sql: Sql<Record<string, unknown>>, scope: { orgId: string; runId: string }): Promise<{ owned: boolean; queued: number }> {
   for (const value of [scope.orgId, scope.runId]) {
     if (!value || value.length > 200) throw new Error("Invalid run backlog scope");
   }
   // A hint must never hold a pool connection on a slow database: the read gives up after 2 s.
   const [row] = await sql.begin(async (tx) => {
     await tx`set local statement_timeout = '2s'`;
-    return await tx<{ queued: number }[]>`
-    select count(*)::int as queued from (
-      select 1 from page_work_tasks t
-      where t.run_id = ${scope.runId} and t.status = 'queued'
-        and exists (select 1 from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId})
-      limit ${RUN_BACKLOG_COUNT_LIMIT}
-    ) q`;
+    return await tx<{ owned: boolean; queued: number }[]>`
+    select exists (select 1 from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId}) as owned,
+      (select count(*)::int from (
+        select 1 from page_work_tasks t
+        where t.run_id = ${scope.runId} and t.status = 'queued'
+          and exists (select 1 from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId})
+        limit ${RUN_BACKLOG_COUNT_LIMIT}
+      ) q) as queued`;
   });
-  return Number(row?.queued ?? 0);
+  return { owned: row?.owned === true, queued: Number(row?.queued ?? 0) };
 }
+
+/**
+ * One fleet-wide document-stage OCR read per database client per this window, however many runs and jobs ask. Longer
+ * than the per-run window: the read grows with in-flight documents, and consumers accept a hint up to 45 s old.
+ */
+export const DOCUMENT_STAGE_OCR_BACKLOG_CACHE_MS = 15_000;
+const documentStageOcrBacklogCache = new WeakMap<object, { at: number; value: Promise<number> }>();
+
+/**
+ * Pages that document-stage OCR may still read, fleet-wide: PDF and image documents of every active run whose pipeline
+ * reads scans with OCR (Auto capped at the `ocr` rung: Fastest), not yet through `extract-markdown`. Scans are only
+ * found inside extract-markdown, so a not-yet-extracted born-digital PDF counts too: an upper bound on that work, read
+ * from intake page counts. Fleet-wide on purpose: OCR compute is shared across organizations and drained by the whole
+ * fleet. The value is one integer for placement; no organization's documents, ids or names leave this function.
+ *
+ * Cost: two statements in one transaction, once per DOCUMENT_STAGE_OCR_BACKLOG_CACHE_MS per client. Active runs come
+ * from the partial index project_runs_org_active_idx; only Fastest runs not past extract-markdown have their documents
+ * read, by documents_run_id_idx, each checked for its extract-markdown checkpoint by index. Finished history is never
+ * read. The cost follows the unextracted documents of Fastest runs, about 7 buffer hits each. On PostgreSQL 17 with 1M
+ * finished documents: 0.1 ms for the runs; 20 ms for 3,300 documents (190 active runs, half past extraction, a third
+ * Smartest) and 53 ms (69k hits) for 10,000 (run-backlog-explain.db.test.ts checks the plans).
+ */
+export async function documentStageOcrBacklogPages(sql: Sql<Record<string, unknown>>): Promise<number> {
+  return await sql.begin(async (tx) => {
+    await tx`set local statement_timeout = '2s'`;
+    // Active runs still in or before extract-markdown, with their ladder settings (a few hundred small rows at most).
+    const runs = await tx<{ id: string; quality: unknown; ladder: unknown }[]>`
+      select r.id, r.pipeline -> 'quality' as quality, r.pipeline -> 'ladder' as ladder
+      from project_runs r
+      where r.status in ('queued', 'processing')
+        and not exists (
+          select 1 from project_run_stage_states rs where rs.run_id = r.id and rs.stage_name = 'extract-markdown' and rs.status = 'completed'
+        )`;
+    // Fast (and Auto capped at `fast`) reads no scan; Smartest sends scans to the vision model (page tasks), not OCR.
+    const ocrRuns = runs.filter((run) => {
+      const pipeline = { quality: run.quality as QualityMode | null, ladder: run.ladder as Partial<PipelineLadder> | null };
+      return pageReadingQuality(pipeline) === "auto" && !ladderSkipsOcr(pipeline);
+    }).map((run) => run.id);
+    if (!ocrRuns.length) return 0;
+    const [row] = await tx<{ pages: string | number | null }[]>`
+      select sum(greatest(d.page_count, coalesce(d.intake_page_count, 0), 1))::bigint as pages
+      from documents d
+      where d.run_id = any(${ocrRuns}::text[])
+        and d.status not in ('completed', 'failed', 'cancelled')
+        and (d.mime_type = 'application/pdf' or d.mime_type like 'image/%')
+        and not exists (
+          select 1 from document_run_stage_states s
+          where s.run_id = d.run_id and s.document_id = d.id and s.stage_name = 'extract-markdown' and s.status in ('completed', 'failed')
+        )`;
+    return Math.min(Number(row?.pages ?? 0), Number.MAX_SAFE_INTEGER);
+  });
+}
+
+/** documentStageOcrBacklogPages, shared per database client for DOCUMENT_STAGE_OCR_BACKLOG_CACHE_MS (concurrent callers share one read). */
+export function cachedDocumentStageOcrBacklogPages(sql: Sql<Record<string, unknown>>, now: () => number = Date.now): Promise<number> {
+  const at = now();
+  const cached = documentStageOcrBacklogCache.get(sql);
+  if (cached && at - cached.at >= 0 && at - cached.at < DOCUMENT_STAGE_OCR_BACKLOG_CACHE_MS) return cached.value;
+  const value = documentStageOcrBacklogPages(sql);
+  documentStageOcrBacklogCache.set(sql, { at, value });
+  // A failed read is not kept: the next caller reads again.
+  value.catch(() => { if (documentStageOcrBacklogCache.get(sql)?.value === value) documentStageOcrBacklogCache.delete(sql); });
+  return value;
+}
+
+/**
+ * The OCR backlog hint for one run (runBacklogHint): the run's queued page tasks plus the fleet's document-stage OCR
+ * pages still to come (documentStageOcrBacklogPages). A run that does not belong to `orgId` reads 0. A failed read
+ * rejects, so the hint is unknown and no cold host starts on it.
+ */
+export async function runBacklogPages(sql: Sql<Record<string, unknown>>, scope: { orgId: string; runId: string }, now: () => number = Date.now): Promise<number> {
+  const [run, fleet] = await Promise.all([queuedRunPageTaskCount(sql, scope), cachedDocumentStageOcrBacklogPages(sql, now)]);
+  if (!run.owned) return 0;
+  return Math.min(run.queued + fleet, Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * @deprecated The name the worker host binds (setExtractorRunBacklog): runBacklogPages, which also counts document-stage
+ * OCR pages. Kept so the host picks the fix up with the core pin; bind runBacklogPages in new code.
+ */
+export const queuedRunPageTasks = runBacklogPages;
