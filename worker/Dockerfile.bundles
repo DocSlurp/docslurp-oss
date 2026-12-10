@@ -6,7 +6,7 @@
 # Same pinned base image as worker/Dockerfile.lean, so bundles target the exact
 # python3 + glibc the worker runs. The base venv is rebuilt here with the same
 # script and lock so the bundle can drop packages the image already ships.
-FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS bundle-build
+FROM mirror.gcr.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS bundle-build
 COPY scripts/configure-debian-build-snapshot.sh /tmp/configure-debian-build-snapshot.sh
 RUN sh /tmp/configure-debian-build-snapshot.sh && rm /tmp/configure-debian-build-snapshot.sh \
  && apt-get update \
