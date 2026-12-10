@@ -284,9 +284,10 @@ A reader VM can take many minutes to boot. When the registered reader implements
   three starts the provider refuses. The start-up reservation stands until the reader answers one of the run's jobs (the
   provider records a warmed reader's boot on the first job it serves). A reader that goes away without serving the run
   (its boot failed, it idled out, or its worker is shutting down) settles the reservation at the VM time the provider
-  reports for it (`unusedCostCents` on `warm.status`), never above the reservation: when the provider reports `failed`,
-  and for every reservation still held at worker shutdown (`settlePageReaderWarmReservations`, called by the worker host
-  after activities drain). Without a reported cost the reservation stands for the day (fail closed), so a reader started
+  reports for it (`unusedCostCents` on `warm.status`, given only once final, after the reader stopped billing), never
+  above the reservation: on any status poll that carries it, and in `settlePageReaderWarmReservations`, which the worker
+  host runs periodically and at shutdown after activities drain. Without a reported cost the reservation stands for the
+  day (fail closed), so a reader started
   for nothing still counts against the organization's cap. A start the provider reports `refused` (its caps; nothing
   started) gives the reservation back. Wasted boots are visible in the provider's own telemetry and in the cap, not as
   usage events.

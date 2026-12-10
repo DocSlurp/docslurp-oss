@@ -70,7 +70,8 @@ function slowBootingReader(options: { minPages?: number; startResult?: PageReade
       },
       status(scope) {
         const state = scopes.get(key(scope)) ?? "none";
-        const unused = options.unusedCostCents !== undefined && state !== "none" ? { unusedCostCents: options.unusedCostCents } : {};
+        // Final only once the reader is gone, as providers must report it.
+        const unused = options.unusedCostCents !== undefined && state === "failed" ? { unusedCostCents: options.unusedCostCents } : {};
         return state === "ready" ? { state, bootMs: 900_000, bootCostCents: 25, ...unused } : { state, ...unused };
       },
     },
@@ -511,7 +512,7 @@ describe("OCR page reader", () => {
     expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
   });
 
-  it("at worker shutdown, settles each held warm-up at its reported cost; one org's settlement never touches another's", async () => {
+  it("the periodic or shutdown pass settles each held warm-up at its final reported cost; one org's settlement never touches another's", async () => {
     const reporting = slowBootingReader({ unusedCostCents: 4 });
     const silent = slowBootingReader();
     const budget = new InMemoryPageReaderOrgBudget();
@@ -521,6 +522,12 @@ describe("OCR page reader", () => {
     b.pageReaderBudget = budget;
     await pageReaderWarmGate(reporting.provider, { state: a, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 }, 5);
     await pageReaderWarmGate(silent.provider, { state: b, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 }, 5);
+    // Still booting: no final cost yet, nothing settles.
+    expect(await settlePageReaderWarmReservations()).toBe(0);
+    expect(await budget.committedCents("org-a")).toBeCloseTo(30, 3);
+    // Its reader is gone (torn down at shutdown, or idled out after the run stopped polling): the pass settles it.
+    reporting.failBoot({ orgId: "org-a", runId: "run-a" });
+    silent.failBoot({ orgId: "org-b", runId: "run-b" });
     expect(await settlePageReaderWarmReservations()).toBe(1);
     expect(await budget.committedCents("org-a")).toBeCloseTo(4, 3);
     // No reported cost: org-b's reservation stands for the day (fail closed), untouched by org-a's settlement.

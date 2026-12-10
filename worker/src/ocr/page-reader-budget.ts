@@ -38,7 +38,8 @@ export interface PageReaderOrgBudget {
   /**
    * Settle `ticket` at `costCents` capped at its reservation: a warm-up whose reader is gone without serving the run, at
    * the VM time its provider reports. Only a ticket of `orgId` that is still unsettled; returns false otherwise (and
-   * changes nothing). Never raises a ticket above its reservation, never lowers a cost already recorded.
+   * changes nothing). The settled cost is the larger of `costCents` and any cost already recorded on the open ticket,
+   * capped at its reservation.
    */
   settleUnused(ticket: string, orgId: string, costCents: number): Promise<boolean>;
   /** The organization's committed reader cost today (settled cost plus open reservations), read without a reservation. */

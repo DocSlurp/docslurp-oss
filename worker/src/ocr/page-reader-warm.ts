@@ -17,9 +17,9 @@
  * - The start-up reservation stands until the reader answers a job of the run (the provider records a warmed reader's
  *   boot on the first job it serves). A start the provider reports `refused` (nothing started) returns it and does not
  *   count as a launch. A reader that went away without serving the run (boot failed, idle, or its worker stopping) settles
- *   it at the VM time the provider reports for it (`unusedCostCents`), never above the reservation: when the provider
- *   reports `failed`, and for every reservation still held when the worker shuts down
- *   (settlePageReaderWarmReservations). Without a reported cost it stands for the day (fail closed).
+ *   it at the VM time the provider reports for it once final (`unusedCostCents`), never above the reservation: when a
+ *   status poll sees it, and in settlePageReaderWarmReservations (the host runs it periodically and at shutdown).
+ *   Without a reported cost it stands for the day (fail closed).
  *
  * Unset, the threshold is the provider's own `warm.minPages` (its cost model), else 500; `off` restores the blocking
  * behaviour (jobs wait for the reader).
@@ -143,6 +143,9 @@ function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWar
     return "failed";
   }
   const state = (["none", "booting", "ready", "failed", "refused"] as const).find((value) => value === status?.state) ?? "failed";
+  // The provider reports the unused reader's cost only once it is final: settle the start-up reservation at it.
+  const unused = count(status?.unusedCostCents);
+  if (entry?.reservation && unused !== null && state !== "refused") void settleUnusedReservation(entry, unused, state);
   if (entry && state !== entry.state) {
     entry.state = state;
     if (state === "ready") {
@@ -157,10 +160,6 @@ function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWar
       // `refused` means the provider started nothing (its caps): nothing was spent, so the reservation goes back, and the
       // refusal does not count against the run's launches. A `failed` start may have billed: its reservation settles at
       // the VM time the provider reports for it, or stands without a report.
-      if (state === "failed") {
-        const unused = count(status.unusedCostCents);
-        if (unused !== null && entry.reservation) void settleUnusedReservation(entry, unused, "failed");
-      }
       if (state === "refused") {
         if (entry.launches > 0) entry.launches -= 1;
         entry.refusals += 1;
@@ -289,10 +288,11 @@ export async function releasePageReaderWarmReservation(scope: Scope): Promise<vo
 }
 
 /**
- * Worker shutdown (after activities drained and the provider tore its readers down): settle every start-up reservation
- * this process still holds at the VM time its provider reports for the run's unused reader. A reservation without a
- * reported cost stands for the day (fail closed). Each settles only its own ticket under its own organization. Never
- * throws; returns how many were settled.
+ * Settle every start-up reservation this process holds whose provider now reports the run's unused reader's final cost
+ * (`unusedCostCents`). The host runs it periodically (a run that finished while its reader booted never polls again) and
+ * at shutdown, after activities drained and the provider tore its readers down. A reservation without a reported cost
+ * stands (fail closed). Each settles only its own ticket under its own organization. Never throws; returns how many were
+ * settled.
  */
 export async function settlePageReaderWarmReservations(): Promise<number> {
   let settled = 0;
@@ -305,11 +305,8 @@ export async function settlePageReaderWarmReservations(): Promise<number> {
     } catch {
       unused = null;
     }
-    if (unused === null) {
-      console.warn(`[page-reader] warm reservation kept at shutdown run=${entry.scope.runId}: provider reported no unused cost`);
-      continue;
-    }
-    if (await settleUnusedReservation(entry, unused, "shutdown")) settled += 1;
+    if (unused === null) continue;
+    if (await settleUnusedReservation(entry, unused, "sweep")) settled += 1;
   }
   return settled;
 }
