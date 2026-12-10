@@ -285,15 +285,17 @@ describe("live vision host routing (owner 2026-12-09: many hosts, ranked by live
 
   it("counts only exact measured endpoints as measured: a provider's new variant waits behind them, a denied host's variant never routes", () => {
     // 2026-12-09 evening: Fireworks listed spot endpoints (spot/flex at $0.0375/$0.125, below every measured host).
+    // fireworks/spot passed its sweep and is measured; spot/flex failed it (denied); an unmeasured variant waits.
     const route = at({ model: GLM, fetchedAt: NOW, endpoints: [
       { ...endpoint("fireworks/spot/flex", 0.0375, 0.125), priced: true, overrides: [] },
       { ...endpoint("fireworks/spot", 0.075, 0.25), priced: true, overrides: [] },
       { ...endpoint("fireworks/us/spot", 0.1125, 0.375), priced: true, overrides: [] },
+      { ...endpoint("fireworks/new-tier", 0.01, 0.02), priced: true, overrides: [] },
       { ...endpoint("fireworks/flex", 0.075, 0.25), priced: true, overrides: [] },
       { ...endpoint("pareto-inference/nvfp4", 0.0585, 0.235), priced: true, overrides: [] },
     ] });
-    expect(route.order).toEqual(["pareto-inference/nvfp4", "fireworks/flex", "fireworks/spot/flex", "fireworks/spot"]);
-    expect(route.unmeasured).toEqual(["fireworks/spot/flex", "fireworks/spot"]);
+    expect(route.order).toEqual(["pareto-inference/nvfp4", "fireworks/flex", "fireworks/spot", "fireworks/new-tier"]);
+    expect(route.unmeasured).toEqual(["fireworks/new-tier"]);
   });
 
   it("keeps routing on the last good listing when a refresh fails or the listing ages, and never falls back to a single host", async () => {

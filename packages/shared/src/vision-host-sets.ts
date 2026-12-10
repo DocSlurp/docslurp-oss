@@ -105,6 +105,9 @@ const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-202612
  */
 const HOST_SWEEP_RUN = "host-ab-v1/glm-5.3-flash/omnidocbench-40/2026-12-09-sweep";
 
+/** Same harness, set and gate as HOST_SWEEP_RUN, for Fireworks' spot endpoints listed later that evening (control 0.778). */
+const SPOT_SWEEP_RUN = "host-ab-v1/glm-5.3-flash/omnidocbench-40/2026-12-09-spot";
+
 /**
  * GLM 5.3 Flash. Low-precision hosts were measured equal to fp8 ones (fp4 and nvfp4 matched fp8 across 15 endpoints,
  * 2026-10-21), so any precision is accepted, host by host.
@@ -152,6 +155,7 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
   live: true,
   measured: Object.freeze([
     { host: "fireworks", quality: { value: 0.782, evalRef: HOST_SWEEP_RUN } },
+    { host: "fireworks/spot", quality: { value: 0.785, evalRef: SPOT_SWEEP_RUN } },
     { host: "near-ai", quality: { value: 0.79, evalRef: HOST_SWEEP_RUN }, endpoints: ["near-ai/fp8"] },
     { host: "river", quality: { value: 0.787, evalRef: HOST_SWEEP_RUN } },
     { host: "kt", quality: { value: 0.783, evalRef: HOST_SWEEP_RUN } },
@@ -178,6 +182,7 @@ export const GLM_53_FLASH_HOST_SET: VisionHostSet = Object.freeze({
     darkbloom: { date: "2026-12-09", reason: "-17 with failed reads; p50 46 s" },
     relace: { date: "2026-12-09", reason: "serves the model text-only: the page image is not read" },
     "fireworks/us": { date: "2026-12-04", reason: "failed the page-OCR gate (66/67 pages)" },
+    "fireworks/spot/flex": { date: "2026-12-09", reason: "served 7 of 80 page reads and 11 of 64 table reads in 40 minutes (shared-pool 429s, p50 130 s); table reads -16.5 against the control" },
   }),
 });
 
