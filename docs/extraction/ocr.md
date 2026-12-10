@@ -282,10 +282,14 @@ A reader VM can take many minutes to boot. When the registered reader implements
   threshold only decides when a run starts a new reader.
 - A run starts at most three readers per worker process, and a second only after an earlier one read pages; at most
   three starts the provider refuses. The start-up reservation stands until the reader answers one of the run's jobs (the
-  provider records a warmed reader's boot on the first job it serves), and otherwise for the day, so a reader started
-  for nothing, or whose boot failed, still counts against the organization's cap. A start the provider reports
-  `refused` (its caps; nothing started) gives the reservation back. Wasted boots are visible in the provider's own
-  telemetry and in the cap, not as usage events.
+  provider records a warmed reader's boot on the first job it serves). A reader that goes away without serving the run
+  (its boot failed, it idled out, or its worker is shutting down) settles the reservation at the VM time the provider
+  reports for it (`unusedCostCents` on `warm.status`), never above the reservation: when the provider reports `failed`,
+  and for every reservation still held at worker shutdown (`settlePageReaderWarmReservations`, called by the worker host
+  after activities drain). Without a reported cost the reservation stands for the day (fail closed), so a reader started
+  for nothing still counts against the organization's cap. A start the provider reports `refused` (its caps; nothing
+  started) gives the reservation back. Wasted boots are visible in the provider's own telemetry and in the cap, not as
+  usage events.
 - Telemetry per run and process: `warm-start` (demand, threshold, reservation), `warm-ready` (`bootSeconds`,
   `bootCostCents`), `warm-failed` or `warm-refused`, and after each document a cumulative `warm-summary` line with
   `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold` and `hostedUnavailable`, under the

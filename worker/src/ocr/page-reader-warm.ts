@@ -15,8 +15,11 @@
  * - A failed, refused or slow start never delays or fails a page. A run starts at most PAGE_READER_WARM_MAX_LAUNCHES
  *   readers per process, and a second only after the first one read pages.
  * - The start-up reservation stands until the reader answers a job of the run (the provider records a warmed reader's
- *   boot on the first job it serves); a reader that never answered keeps it for the day (fail closed). A start the
- *   provider reports `refused` (nothing started) returns it and does not count as a launch.
+ *   boot on the first job it serves). A start the provider reports `refused` (nothing started) returns it and does not
+ *   count as a launch. A reader that went away without serving the run (boot failed, idle, or its worker stopping) settles
+ *   it at the VM time the provider reports for it (`unusedCostCents`), never above the reservation: when the provider
+ *   reports `failed`, and for every reservation still held when the worker shuts down
+ *   (settlePageReaderWarmReservations). Without a reported cost it stands for the day (fail closed).
  *
  * Unset, the threshold is the provider's own `warm.minPages` (its cost model), else 500; `off` restores the blocking
  * behaviour (jobs wait for the reader).
@@ -72,7 +75,7 @@ interface RunWarm {
   refusals: number;
   launching: boolean;
   /** The start-up reservation on the organization's daily reader budget, until the run's first reader job. */
-  reservation: { ticket: string; budget: PageReaderOrgBudget } | null;
+  reservation: { ticket: string; budget: PageReaderOrgBudget; provider: PageImageReaderProvider } | null;
   state: PageReaderWarmStatus["state"];
   bootMs: number | null;
   bootCostCents: number | null;
@@ -112,6 +115,24 @@ function entryFor(scope: Scope, minPages = DEFAULT_PAGE_READER_WARM_MIN_PAGES): 
 
 const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
 
+/**
+ * Settle the run's start-up reservation at the provider-reported VM time of its unused reader (capped at the reservation
+ * by the ledger). Only this entry's own ticket, under its own organization. Returns whether a ticket was settled.
+ */
+async function settleUnusedReservation(entry: RunWarm, costCents: number, why: string): Promise<boolean> {
+  const reservation = entry.reservation;
+  if (!reservation) return false;
+  entry.reservation = null;
+  try {
+    const settled = await reservation.budget.settleUnused(reservation.ticket, entry.scope.orgId, costCents);
+    console.log(`[page-reader] warm reservation settled run=${entry.scope.runId} reason=${why} unusedCostCents=${costCents.toFixed(3)} settled=${settled}`);
+    return settled;
+  } catch (error) {
+    console.error(`[page-reader] warm reservation settle failed run=${entry.scope.runId}; it stands for the day: ${String(error).slice(0, 200)}`);
+    return false;
+  }
+}
+
 /** The provider's status for the scope, shape-checked; anything thrown or malformed reads as `failed`. */
 function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWarm | null, logTag: string): PageReaderWarmStatus["state"] {
   let status: PageReaderWarmStatus;
@@ -134,7 +155,12 @@ function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWar
     } else if (state === "failed" || state === "refused") {
       console.warn(`${logTag} warm-${state} run=${scope.runId} demand=${entry.demand}; pages keep their other route`);
       // `refused` means the provider started nothing (its caps): nothing was spent, so the reservation goes back, and the
-      // refusal does not count against the run's launches. A `failed` start may have billed: its reservation stands.
+      // refusal does not count against the run's launches. A `failed` start may have billed: its reservation settles at
+      // the VM time the provider reports for it, or stands without a report.
+      if (state === "failed") {
+        const unused = count(status.unusedCostCents);
+        if (unused !== null && entry.reservation) void settleUnusedReservation(entry, unused, "failed");
+      }
       if (state === "refused") {
         if (entry.launches > 0) entry.launches -= 1;
         entry.refusals += 1;
@@ -226,7 +252,7 @@ export async function pageReaderWarmGate(provider: PageImageReaderProvider, ctx:
     {
       // Kept (as reserved) until a job the reader answers; a start that failed may have billed, so it is never returned.
       // An earlier launch's reservation, if any is still open, stands too (its boot may have billed).
-      entry.reservation = { ticket: admission.ticket, budget };
+      entry.reservation = { ticket: admission.ticket, budget, provider };
     }
     const now = statusOf(provider, scope, entry, ctx.logTag);
     return now === "ready" ? "ready" : now === "booting" ? "warming" : "unavailable";
@@ -260,6 +286,32 @@ export async function releasePageReaderWarmReservation(scope: Scope): Promise<vo
   await reservation.budget.settle(reservation.ticket, 0).catch((error) => {
     console.error(`[page-reader] warm reservation settle failed run=${scope.runId}; it stands for the day: ${String(error).slice(0, 200)}`);
   });
+}
+
+/**
+ * Worker shutdown (after activities drained and the provider tore its readers down): settle every start-up reservation
+ * this process still holds at the VM time its provider reports for the run's unused reader. A reservation without a
+ * reported cost stands for the day (fail closed). Each settles only its own ticket under its own organization. Never
+ * throws; returns how many were settled.
+ */
+export async function settlePageReaderWarmReservations(): Promise<number> {
+  let settled = 0;
+  for (const entry of runs.values()) {
+    const reservation = entry.reservation;
+    if (!reservation?.provider.warm) continue;
+    let unused: number | null = null;
+    try {
+      unused = count(reservation.provider.warm.status({ ...entry.scope }).unusedCostCents);
+    } catch {
+      unused = null;
+    }
+    if (unused === null) {
+      console.warn(`[page-reader] warm reservation kept at shutdown run=${entry.scope.runId}: provider reported no unused cost`);
+      continue;
+    }
+    if (await settleUnusedReservation(entry, unused, "shutdown")) settled += 1;
+  }
+  return settled;
 }
 
 /** One line of the run's warm telemetry in this process (cumulative), for SigNoz: `[...] warm-summary run=... readerPages=...`. */

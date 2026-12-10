@@ -19,6 +19,7 @@ import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "../ocr/page-reader-mode.js";
 import {
   DEFAULT_PAGE_READER_WARM_MIN_PAGES, PAGE_READER_WARM_MAX_LAUNCHES, pageReaderWarmGate, pageReaderWarmMinPages, pageReaderWarmSnapshot, resetPageReaderWarmForTest,
+  settlePageReaderWarmReservations,
 } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { VisionExtractStage, type LegacyPageHints } from "../stages/vision-extract.js";
@@ -48,7 +49,7 @@ afterEach(async () => {
  * A reader whose VM boots slowly: `start` only marks it booting; the test calls `becomeReady()` (or `failBoot()`).
  * A job sent while it is not ready never settles, so any page waiting on the boot would hang the test.
  */
-function slowBootingReader(options: { minPages?: number; startResult?: PageReaderWarmStatus["state"]; estimate?: number; lostAfterReady?: boolean } = {}) {
+function slowBootingReader(options: { minPages?: number; startResult?: PageReaderWarmStatus["state"]; estimate?: number; lostAfterReady?: boolean; unusedCostCents?: number } = {}) {
   const scopes = new Map<string, PageReaderWarmStatus["state"]>();
   const key = (scope: { orgId: string; runId: string }) => `${scope.orgId}/${scope.runId}`;
   const jobs: PageImageReadJob[] = [];
@@ -69,7 +70,8 @@ function slowBootingReader(options: { minPages?: number; startResult?: PageReade
       },
       status(scope) {
         const state = scopes.get(key(scope)) ?? "none";
-        return state === "ready" ? { state, bootMs: 900_000, bootCostCents: 25 } : { state };
+        const unused = options.unusedCostCents !== undefined && state !== "none" ? { unusedCostCents: options.unusedCostCents } : {};
+        return state === "ready" ? { state, bootMs: 900_000, bootCostCents: 25, ...unused } : { state, ...unused };
       },
     },
     async read(job) {
@@ -483,5 +485,57 @@ describe("OCR page reader", () => {
     const result = await readOcrPagesWithConfiguredReader(await outcome(3), { state, documentId: "doc-1" }, { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_PAGE_READER_WARM_MIN_PAGES: "5" });
     expect(result!.skipped).toEqual({ "reader-below-threshold": 3 });
     expect(slow.starts).toHaveLength(0);
+  });
+
+  it("a warm-up whose reader failed without serving the run settles at the provider's reported VM time", async () => {
+    const slow = slowBootingReader({ unusedCostCents: 7 });
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    expect(await pageReaderWarmGate(slow.provider, ctx, 5)).toBe("warming");
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
+    slow.failBoot();
+    await pageReaderWarmGate(slow.provider, ctx, 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(7, 3);
+    expect(pageReaderWarmSnapshot({ orgId: "org-1", runId: "run-1" })!.reserved).toBe(false);
+  });
+
+  it("never settles a failed warm-up above its reservation", async () => {
+    const slow = slowBootingReader({ unusedCostCents: 500 });
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    await pageReaderWarmGate(slow.provider, ctx, 5);
+    slow.failBoot();
+    await pageReaderWarmGate(slow.provider, ctx, 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
+  });
+
+  it("at worker shutdown, settles each held warm-up at its reported cost; one org's settlement never touches another's", async () => {
+    const reporting = slowBootingReader({ unusedCostCents: 4 });
+    const silent = slowBootingReader();
+    const budget = new InMemoryPageReaderOrgBudget();
+    const a = runState([], { id: "run-a", orgId: "org-a" });
+    const b = runState([], { id: "run-b", orgId: "org-b" });
+    a.pageReaderBudget = budget;
+    b.pageReaderBudget = budget;
+    await pageReaderWarmGate(reporting.provider, { state: a, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 }, 5);
+    await pageReaderWarmGate(silent.provider, { state: b, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 }, 5);
+    expect(await settlePageReaderWarmReservations()).toBe(1);
+    expect(await budget.committedCents("org-a")).toBeCloseTo(4, 3);
+    // No reported cost: org-b's reservation stands for the day (fail closed), untouched by org-a's settlement.
+    expect(await budget.committedCents("org-b")).toBeCloseTo(30, 3);
+    expect(pageReaderWarmSnapshot({ orgId: "org-b", runId: "run-b" })!.reserved).toBe(true);
+  });
+
+  it("without a reported cost, a failed warm-up's reservation stands", async () => {
+    const slow = slowBootingReader();
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    await pageReaderWarmGate(slow.provider, ctx, 5);
+    slow.failBoot();
+    await pageReaderWarmGate(slow.provider, ctx, 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
   });
 });
