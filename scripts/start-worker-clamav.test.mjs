@@ -89,9 +89,9 @@ ${workerSignal ? `for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=
     worker,
     calls,
     versionTZ,
-    run: () => {
+    run: (extraEnv = {}) => {
       const r = spawnSync("bash", [launch], {
-        env,
+        env: { ...env, ...extraEnv },
         encoding: "utf8",
         timeout: 12000,
       });
@@ -120,8 +120,26 @@ test("hosted startup rejects a missing staged entry before starting the worker",
   await rm(join(f.dir, "vendor-artifacts", "operator-config", "worker-host.mjs"));
   const result = f.run();
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /requires a staged worker-host/);
+  assert.match(result.stderr, /requires a worker host entrypoint/);
   await assert.rejects(readFile(f.worker), { code: "ENOENT" });
+});
+
+test("hosted startup honours DOCSLURP_WORKER_ENTRYPOINT and names it when missing", async (t) => {
+  const f = await fixture(t);
+  await rm(join(f.dir, "vendor-artifacts", "operator-config", "worker-host.mjs"));
+  const missing = join(f.dir, "custom-host.mjs");
+  const refused = f.run({ DOCSLURP_WORKER_ENTRYPOINT: missing });
+  assert.equal(refused.status, 1);
+  assert.ok(refused.stderr.includes(missing), refused.stderr);
+  assert.match(refused.stderr, /DOCSLURP_WORKER_ENTRYPOINT/);
+  for (const bad of ["relative-host.mjs", "-e"]) {
+    const rejected = f.run({ DOCSLURP_WORKER_ENTRYPOINT: bad });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /must be an absolute path/);
+  }
+  await writeFile(missing, "");
+  const started = f.run({ DOCSLURP_WORKER_ENTRYPOINT: missing });
+  assert.equal(started.status, 0, started.stdout + started.stderr);
 });
 
 test("freshly copied files cannot hide an old signature header; refresh and periodic updater receive no credentials", async (t) => {

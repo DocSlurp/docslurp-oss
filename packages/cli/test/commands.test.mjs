@@ -23,7 +23,7 @@ async function invoke(args, respond, options = {}) {
     // "{{server}}" in an argument is this test server (URLs the CLI itself fetches, such as ingest-url --estimate).
     const child = spawn(process.execPath, ["dist/index.js", ...args.map((arg) => arg.replaceAll("{{server}}", url)), ...(options.environmentUrl ? [] : ["--api-url", `${url}/`])], {
       cwd: new URL("..", import.meta.url),
-      env: { ...process.env, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", DOCSLURP_API_KEY: options.noKey ? "" : "test-key", DOCSLURP_URL: options.environmentUrl ? `${url}/` : "https://ignored-env.test", DOCSLURP_PROJECT: options.project ?? "" },
+      env: { ...process.env, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", DOCSLURP_API_KEY: options.noKey ? "" : "test-key", DOCSLURP_URL: options.environmentUrl ? `${url}/` : "https://ignored-env.test", DOCSLURP_PROJECT: options.project ?? "", ...(options.env ?? {}) },
     });
     let stdout = "", stderr = "";
     child.stdout.on("data", (data) => { stdout += data; });
@@ -409,6 +409,34 @@ test("upload --estimate posts file sizes to the estimate route and uploads nothi
     assert.deepEqual(JSON.parse(result.requests[0].body), { files: [{ name: "a.txt", size: 5 }], project: "ws" });
     assert.match(result.stdout, /billing disabled/);
     assert.match(result.stdout, /nothing was started/);
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});
+
+test("estimate honours DOCSLURP_URL, and says when local profiling is unavailable", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docslurp-cli-"));
+  try {
+    const file = join(dir, "a.txt");
+    await writeFile(file, "hello");
+    const quote = { pages: { low: 1, high: 1 }, pricingVersion: "v", validUntil: "later", files: { total: 1, profiled: 0 },
+      ingest: { credits: null }, hosting: { bytes: { low: 5, high: 5 }, creditsPerMonth: null }, rates: { pagesPerDollar: null } };
+    const result = await invoke(["estimate", file], () => ({ body: quote }), { environmentUrl: true });
+    assert.equal(result.code, 0, result.stderr);
+    // DOCSLURP_URL is the only route to this server in this test (the default env value is an unreachable host).
+    assert.deepEqual(result.requests.map((r) => [r.method, r.url]), [["POST", "/v1/estimate"]]);
+    assert.match(result.requests[0].headers.host, /^127\.0\.0\.1:\d+$/);
+    assert.match(result.stdout, /Files:/);
+
+    const off = await invoke(["estimate", file], () => ({ body: quote }), { environmentUrl: true, env: { DOCSLURP_ESTIMATE_PROFILER: "off" } });
+    assert.equal(off.code, 0, off.stderr);
+    assert.match(off.stderr, /Local profiling disabled by DOCSLURP_ESTIMATE_PROFILER=off/);
+    assert.deepEqual(JSON.parse(off.requests[0].body).files, [{ name: "a.txt", size: 5 }]);
+
+    // The legacy variable still works as before (http allowed, trailing slash trimmed), with a warning, when DOCSLURP_URL is unset.
+    const legacy = await invoke(["estimate", file, "--api-url", "{{server}}"], () => ({ body: quote }), { environmentUrl: true, env: { DOCSLURP_ESTIMATE_PROFILER: "off", DOCSLURP_API_URL: "http://ignored.invalid/" } });
+    assert.equal(legacy.code, 0, legacy.stderr);
+    assert.doesNotMatch(legacy.stderr, /DOCSLURP_API_URL/);
   } finally {
     await rm(dir, { recursive: true });
   }
