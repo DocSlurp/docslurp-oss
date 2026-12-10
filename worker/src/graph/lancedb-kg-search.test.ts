@@ -24,6 +24,7 @@ import {
 } from "../stages/lancedb-kg-search.js";
 import * as maintenance from "../stages/lancedb-maintenance.js";
 import { runLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
+import { backfillKgSearch } from "../stages/kg-search-backfill.js";
 import { lanceMaintenancePool } from "../stages/lancedb-maintenance-pool.js";
 import { writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
@@ -598,6 +599,23 @@ describe("backfill and repair", () => {
     expect((await rows(locationOf())).map((row) => row.id)).toEqual(["community:c1", "node:n1", "node:n2"]);
     expect(await search(locationOf(), "acme")).toEqual(["community:c1", "node:n1"]);
     await expect(reconcileProjectKgSearch({ sql, orgId: "o2", projectId: "w", root })).rejects.toBeInstanceOf(KgSearchRefused);
+  });
+
+  it("backfills every graph project in scope, skipping projects without a graph", async () => {
+    await addNode("n1", "Acme");
+    await addNode("m1", "Initech", { projectId: "x" });
+    await addCommunity("c2", "Other", "Other summary", { projectId: "w2" });
+    await sql`delete from kg_communities where project_id <> 'w2'`;
+    const lines: string[] = [];
+    expect(await backfillKgSearch({ sql, scope: { orgId: "o1" }, root, dryRun: true, log: (line) => lines.push(line) }))
+      .toEqual([expect.objectContaining({ projectId: "w", nodesUpserted: 0 }), expect.objectContaining({ projectId: "w2" })]);
+    expect(await tableNames(locationOf())).toEqual([]);
+
+    const results = await backfillKgSearch({ sql, scope: { all: true }, root, log: (line) => lines.push(line) });
+    expect(results.map((result) => [result.orgId, result.projectId, result.nodesUpserted, result.communitiesUpserted, result.error]))
+      .toEqual([["o1", "w", 1, 0, undefined], ["o1", "w2", 0, 1, undefined], ["o2", "x", 1, 0, undefined]]);
+    expect(await search(locationOf(), "acme")).toEqual(["node:n1"]);
+    expect(await search(locationOf({ orgId: "o2", projectId: "x" }), "initech")).toEqual(["node:m1"]);
   });
 });
 

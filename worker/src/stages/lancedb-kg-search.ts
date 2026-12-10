@@ -31,7 +31,7 @@ import { deleteLanceDbRecords, DirectMaintenanceCadence, writeLanceDbRecords, ty
  * and summary) so keyword search can match the graph with the same full-text index chunks use. Postgres stays the
  * source of truth: every write here is derived from rows read from Postgres at write time, so a replayed or reordered
  * call converges on what Postgres holds, and an entity's row can be rebuilt at any time (`reconcileProjectKgSearch`
- * rewrites the whole project; `scripts/kg-search-backfill.ts` runs it for every graph project). Writers in different
+ * rewrites the whole project; `kg-search-backfill-cli.ts` runs it for every graph project). Writers in different
  * processes are not ordered: a node sync re-reads Postgres after its upsert and removes rows whose node is gone, and
  * purges apply their deletes after their Postgres transaction commits, so a concurrent upsert cannot outlive a delete.
  *

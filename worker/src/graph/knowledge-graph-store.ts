@@ -6,6 +6,9 @@ import { refreshProjectCommunities, type CommunityRefreshResult, type CommunityS
 import { replaceDocumentGraph, type ReplaceDocumentGraphInput, type ReplaceDocumentGraphResult } from "./graph-store.js";
 import type { GraphChunk } from "./extract.js";
 
+/** Documents per page when a retry re-syncs the nodes of documents an earlier attempt extracted. */
+const KG_SEARCH_DOCUMENT_BATCH = 500;
+
 /** Store surface graph enrichment writes through (pipeline CheckpointStore.graph). */
 export interface KnowledgeGraphStore {
   /** Current relational chunks; reused embedding artifacts can contain old document IDs. */
@@ -72,21 +75,31 @@ export class PostgresKnowledgeGraph implements KnowledgeGraphStore {
     await kgSearchBestEffort("node sync", { projectId }, () => index.syncNodes({ orgId, projectId }, nodeIds));
   }
 
+  /**
+   * Re-syncs the nodes the given documents support. Documents are read in pages (bounded `any()` lists and memory,
+   * one sync per page) and a node shared by several pages is synced once.
+   */
   async syncKgSearchDocuments(scope: { orgId: string | null; projectId: string }, documentIds: readonly string[]): Promise<void> {
     if (!this.kgSearch || !scope.orgId || documentIds.length === 0) return;
-    const ids = this.sql.array([...documentIds]);
-    const rows = await this.sql<{ node_id: string }[]>`
-      select ce.node_id from chunk_entities ce
-      join document_chunks c on c.id = ce.chunk_id
-      where c.document_id = any(${ids}) and ce.project_id = ${scope.projectId}
-      union
-      select e.source_node_id from kg_edge_evidence ev join kg_edges e on e.id = ev.edge_id
-      where ev.document_id = any(${ids}) and ev.project_id = ${scope.projectId}
-      union
-      select e.target_node_id from kg_edge_evidence ev join kg_edges e on e.id = ev.edge_id
-      where ev.document_id = any(${ids}) and ev.project_id = ${scope.projectId}
-    `;
-    await this.syncKgSearchNodes(scope, rows.map((row) => row.node_id));
+    const unique = [...new Set(documentIds)];
+    const synced = new Set<string>();
+    for (let index = 0; index < unique.length; index += KG_SEARCH_DOCUMENT_BATCH) {
+      const ids = this.sql.array(unique.slice(index, index + KG_SEARCH_DOCUMENT_BATCH));
+      const rows = await this.sql<{ node_id: string }[]>`
+        select ce.node_id from chunk_entities ce
+        join document_chunks c on c.id = ce.chunk_id
+        where c.document_id = any(${ids}) and ce.project_id = ${scope.projectId}
+        union
+        select e.source_node_id from kg_edge_evidence ev join kg_edges e on e.id = ev.edge_id
+        where ev.document_id = any(${ids}) and ev.project_id = ${scope.projectId}
+        union
+        select e.target_node_id from kg_edge_evidence ev join kg_edges e on e.id = ev.edge_id
+        where ev.document_id = any(${ids}) and ev.project_id = ${scope.projectId}
+      `;
+      const fresh = rows.map((row) => row.node_id).filter((id) => !synced.has(id));
+      for (const id of fresh) synced.add(id);
+      await this.syncKgSearchNodes(scope, fresh);
+    }
   }
 
   /** Documents whose graph was already extracted with this config (a re-run skips them). */

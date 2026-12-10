@@ -10,6 +10,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { defaultGraphConfig, graphConfigFingerprint, normalizePipelineFeatures } from "@docslurp/shared";
 
 import { replaceDocumentGraph } from "./graph-store.js";
+import { PostgresKnowledgeGraph } from "./knowledge-graph-store.js";
 vi.mock("./graph-store.js", async (original) => {
   const actual = await original<typeof import("./graph-store.js")>();
   return { ...actual, replaceDocumentGraph: vi.fn(actual.replaceDocumentGraph) };
@@ -188,6 +189,21 @@ describe("project knowledge graph persistence", () => {
     expect(mentions.every((mention) => mention.document_id === "copy" && mention.chunk_id !== "source-c0")).toBe(true);
     expect(await sql`select document_id from kg_document_state`).toEqual([{ document_id: "copy" }]);
     expect(generateOpenRouterText).not.toHaveBeenCalled();
+  });
+
+  it("re-syncs the nodes of already-extracted documents page by page, each node once", async () => {
+    const documentIds = Array.from({ length: 1_203 }, (_, index) => `doc-${index}`);
+    await seedDocument("d1", "Copper Works supplies Silver Labs.");
+    await sql`insert into kg_nodes (id, project_id, run_id, user_id, canonical_name, normalized_name, entity_type, mention_count)
+      values ('shared-node', 'w', 'run-d1', 'u1', 'Shared', 'shared', 'org', 1)`;
+    await sql`insert into chunk_entities (chunk_id, project_id, run_id, user_id, node_id, entity_name, entity_type, mention_count)
+      values ('d1-c0', 'w', 'run-d1', 'u1', 'shared-node', 'Shared', 'org', 1)`;
+    const syncNodes = vi.fn(async () => undefined);
+    const graph = new PostgresKnowledgeGraph(sql, { kgSearch: { syncNodes, replaceCommunities: vi.fn(async () => undefined) } });
+    // d1 sits in the first and (as a duplicate) the last page; its node is synced once.
+    await graph.syncKgSearchDocuments({ orgId: "o1", projectId: "w" }, ["d1", ...documentIds, "d1"]);
+    expect(syncNodes).toHaveBeenCalledTimes(1);
+    expect(syncNodes).toHaveBeenCalledWith({ orgId: "o1", projectId: "w" }, ["shared-node"]);
   });
 
   it("indexes the entities and communities a run writes in the project's kg_search table", async () => {
