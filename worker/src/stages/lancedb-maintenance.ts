@@ -1,4 +1,4 @@
-import { LANCEDB_SUMMARIES_TABLE } from "@docslurp/shared";
+import { LANCEDB_KG_SEARCH_TABLE, LANCEDB_SUMMARIES_TABLE } from "@docslurp/shared";
 import { vectorIndexConfig } from "./lancedb-vector-index.js";
 import { Index, type Connection, type Table } from "@lancedb/lancedb";
 import { performance } from "node:perf_hooks";
@@ -440,8 +440,13 @@ export async function runLanceDbMaintenance(
     optimizedMs = Math.round(performance.now() - optimizeStarted);
     rows = await table.countRows();
     let indices = await table.listIndices();
-    let vectorIndex = indices.find((index) => index.columns.includes("vector"));
-    if (rows >= Math.max(1, options.vectorIndexMinRows) && !vectorIndex) {
+    // The knowledge-graph search table holds text only: no vector column to index or consolidate, no documentId
+    // column to filter by. It still gets optimize() (compaction, version pruning), the id btree and the FTS index.
+    const textOnlyTable = tableName === LANCEDB_KG_SEARCH_TABLE;
+    let vectorIndex = textOnlyTable ? undefined : indices.find((index) => index.columns.includes("vector"));
+    if (textOnlyTable) {
+      // Nothing to build or rebuild.
+    } else if (rows >= Math.max(1, options.vectorIndexMinRows) && !vectorIndex) {
       // replace=false: a concurrent worker that already built the index wins.
       await table.createIndex("vector", { config: vectorIndexConfig(rows), replace: false });
       indexCreated = true;
@@ -466,7 +471,7 @@ export async function runLanceDbMaintenance(
     }
     // The summaries table is read only by documentId (every search prefilters on it), so it is indexed at any size.
     const documentIdIndexMinRows = tableName === LANCEDB_SUMMARIES_TABLE ? 1 : ID_INDEX_MIN_ROWS;
-    if (rows >= documentIdIndexMinRows && !indices.some((index) => index.columns.includes("documentId"))) {
+    if (!textOnlyTable && rows >= documentIdIndexMinRows && !indices.some((index) => index.columns.includes("documentId"))) {
       // Search scopes every query by documentId (an IN list, or NOT IN a few excluded documents)
       // and purges delete by it. BTREE rather than BITMAP: a large project holds thousands of
       // distinct documents, and LanceDB recommends BITMAP only below a few hundred distinct values.

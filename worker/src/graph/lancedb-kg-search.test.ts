@@ -1,0 +1,525 @@
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import type { PGlite } from "@electric-sql/pglite";
+import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
+import { connect } from "@lancedb/lancedb";
+import { LANCEDB_KG_SEARCH_TABLE, VectorNamespaceManager, type KgSearchRow, type VectorLocation } from "@docslurp/shared";
+import postgres from "postgres";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { refreshKnowledgeGraphNodes } from "../db/superseded-purge.js";
+import {
+  deleteKgSearchRows,
+  dropProjectKgSearch,
+  KgSearchRefused,
+  lanceKgSearchIndex,
+  projectKgSearchLocation,
+  replaceProjectKgCommunities,
+  resetKgSearchMemoForTests,
+  syncProjectKgNodes,
+} from "../stages/lancedb-kg-search.js";
+import { runLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
+import { lanceMaintenancePool } from "../stages/lancedb-maintenance-pool.js";
+import { writeLanceDbRecords } from "../stages/lancedb-writer.js";
+import { createMigratedDatabase } from "../test/migrated-db.js";
+import { serveOnRandomPort } from "../test/migrated-postgres.js";
+import { refreshProjectCommunities } from "./communities.js";
+import { graphNodeKey, type DocumentGraph } from "./extract.js";
+import { replaceDocumentGraph } from "./graph-store.js";
+
+/**
+ * The per-project `kg_search` table against a migrated Postgres and real LanceDB tables on disk: lazy creation, ICU
+ * full-text search over entity names, aliases and community text, node updates and deletes, community replacement,
+ * erasure (no deleted name left in any file), maintenance on a table without vector or document columns, and the
+ * tenant refusals (another organization, another project).
+ */
+
+let db: PGlite;
+let server: PGLiteSocketServer;
+let sql: postgres.Sql<Record<string, unknown>>;
+let root: string;
+
+beforeAll(async () => {
+  db = await createMigratedDatabase();
+  const served = await serveOnRandomPort(db);
+  server = served.server;
+  sql = postgres(`postgres://postgres@127.0.0.1:${served.port}/postgres`, { max: 1, prepare: false, onnotice: () => {} });
+  await sql`insert into "user"(id, name, email) values ('u1', 'A', 'a@example.com'), ('u2', 'B', 'b@example.com')`;
+  await sql`insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'Org', 'org', 'u1'), ('o2', 'Other', 'other', 'u2')`;
+}, 60_000);
+
+afterAll(async () => {
+  await sql?.end();
+  await server?.stop();
+  await db?.close();
+});
+
+beforeEach(async () => {
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
+  vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  resetKgSearchMemoForTests();
+  root = await mkdtemp(path.join(tmpdir(), "docslurp-kg-search-"));
+  await sql`delete from vector_index_tables`;
+  await sql`delete from kg_communities`;
+  await sql`delete from kg_nodes`;
+  await sql`delete from projects`;
+  await sql`insert into projects(id, org_id, user_id, name) values ('w', 'o1', 'u1', 'W'), ('w2', 'o1', 'u1', 'W2'), ('x', 'o2', 'u2', 'X')`;
+});
+
+afterEach(async () => {
+  // A large sync hands the table to the background maintenance pool; let it finish before the files go.
+  await lanceMaintenancePool().idle();
+  vi.restoreAllMocks();
+  await rm(root, { recursive: true, force: true });
+});
+
+const W = { orgId: "o1", projectId: "w" };
+const W2 = { orgId: "o1", projectId: "w2" };
+
+async function addNode(id: string, name: string, args: { projectId?: string; aliases?: string[]; mentions?: number; documents?: number; runId?: string | null } = {}) {
+  await sql`
+    insert into kg_nodes (id, project_id, run_id, user_id, canonical_name, normalized_name, entity_type, aliases, mention_count, source_document_count)
+    values (${id}, ${args.projectId ?? "w"}, ${args.runId ?? null}, 'u1', ${name}, ${name.toLowerCase()}, 'org',
+      ${sql.json(args.aliases ?? [])}, ${args.mentions ?? 1}, ${args.documents ?? 1})
+  `;
+}
+
+async function addCommunity(id: string, label: string, summary: string, args: { projectId?: string; members?: number } = {}) {
+  await sql`
+    insert into kg_communities (id, project_id, run_id, user_id, level, label, summary, member_count, member_hash, metadata)
+    values (${id}, ${args.projectId ?? "w"}, null, 'u1', 0, ${label}, ${summary}, ${args.members ?? 2}, ${`hash-${id}`}, '{}'::jsonb)
+  `;
+}
+
+const locationOf = (scope = W): VectorLocation => projectKgSearchLocation(scope, root);
+
+async function tableNames(location: VectorLocation): Promise<string[]> {
+  const conn = await connect(location.uri);
+  try {
+    return await conn.tableNames();
+  } finally {
+    conn.close();
+  }
+}
+
+async function withTable<T>(location: VectorLocation, work: (table: Awaited<ReturnType<Awaited<ReturnType<typeof connect>>["openTable"]>>) => Promise<T>): Promise<T> {
+  const conn = await connect(location.uri);
+  try {
+    const table = await conn.openTable(location.table);
+    try {
+      return await work(table);
+    } finally {
+      table.close();
+    }
+  } finally {
+    conn.close();
+  }
+}
+
+async function rows(location: VectorLocation): Promise<KgSearchRow[]> {
+  const found = await withTable(location, (table) => table.query().limit(100_000).toArray()) as Array<Record<string, unknown>>;
+  return found.map((row) => ({
+    id: String(row.id), kind: row.kind as KgSearchRow["kind"], entityId: String(row.entityId), projectId: String(row.projectId),
+    runId: String(row.runId), text: String(row.text), mentionCount: Number(row.mentionCount), sourceDocumentCount: Number(row.sourceDocumentCount),
+  })).sort((left, right) => left.id.localeCompare(right.id));
+}
+
+const search = async (location: VectorLocation, query: string) =>
+  (await withTable(location, (table) => table.query().fullTextSearch(query, { columns: "text" }).limit(100).toArray()))
+    .map((row) => String((row as { id: unknown }).id)).sort();
+
+/** Files under a directory whose bytes (lower-cased) contain the needle. */
+async function filesContaining(dir: string, needle: string): Promise<string[]> {
+  const hits: string[] = [];
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    if ((await readFile(file)).toString("latin1").toLowerCase().includes(needle.toLowerCase())) hits.push(file);
+  }
+  return hits;
+}
+
+describe("the table's location", () => {
+  it("is one database per project under the project root, independent of any embedding model", () => {
+    const location = locationOf();
+    expect(location).toEqual({ uri: `${root}/o1/w/kg`, table: LANCEDB_KG_SEARCH_TABLE });
+    expect(location.uri.startsWith(VectorNamespaceManager.getProjectRoot(root, "o1", "w"))).toBe(true);
+    expect(locationOf(W2).uri).not.toBe(location.uri);
+    expect(location.uri).not.toContain("vectors-");
+  });
+
+  it("refuses without a tenant scope", () => {
+    expect(() => projectKgSearchLocation({ orgId: "o1", projectId: "" }, root)).toThrow(/tenant isolation/);
+    expect(() => projectKgSearchLocation({ orgId: null, projectId: "w" }, root)).toThrow(/tenant isolation/);
+    expect(() => projectKgSearchLocation({ orgId: "o1", projectId: "../w" }, root)).toThrow(/safe projectId/);
+  });
+});
+
+describe("syncing nodes", () => {
+  it("creates the table only when a row exists, with the current full-text index", async () => {
+    const location = locationOf();
+    await addNode("n-gone", "Ghost");
+    await sql`delete from kg_nodes where id = 'n-gone'`;
+    // Nothing to store: no table, no directory.
+    expect(await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["n-gone", "n-never"] })).toMatchObject({ upserted: 0, deleted: 0 });
+    expect(await tableNames(location)).toEqual([]);
+
+    await addNode("n1", "Müller GmbH", { aliases: ["Mueller Group"], mentions: 4, documents: 2, runId: null });
+    await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["n1"] });
+    expect(await tableNames(location)).toEqual([LANCEDB_KG_SEARCH_TABLE]);
+    expect(await rows(location)).toEqual([{
+      id: "node:n1", kind: "node", entityId: "n1", projectId: "w", runId: "", text: "Müller GmbH Mueller Group",
+      mentionCount: 4, sourceDocumentCount: 2,
+    }]);
+    const indices = await withTable(location, (table) => table.listIndices());
+    expect(indices.some((index) => index.name === "text_fts_icu_v2" && index.columns.includes("text"))).toBe(true);
+    expect(indices.some((index) => index.columns.includes("vector") || index.columns.includes("documentId"))).toBe(false);
+  });
+
+  it("finds entities by name and alias with the language-neutral analyzer", async () => {
+    await addNode("n1", "Müller GmbH", { aliases: ["Mueller Group"] });
+    await addNode("n2", "東京製作所", { aliases: ["Tokyo Works"] });
+    await addNode("n3", "Initech");
+    await syncProjectKgNodes({ sql, ...W, root });
+    const location = locationOf();
+    expect(await search(location, "muller")).toEqual(["node:n1"]); // accent folding
+    expect(await search(location, "mueller")).toEqual(["node:n1"]); // alias
+    expect(await search(location, "tokyo")).toEqual(["node:n2"]);
+    expect(await search(location, "東京")).toEqual(["node:n2"]);
+    expect(await search(location, "initech")).toEqual(["node:n3"]);
+  });
+
+  it("replaces a node's row on update and removes it with the node, leaving no stale row", async () => {
+    await addNode("n1", "Acme", { aliases: ["Acme Corp"], mentions: 1 });
+    await addNode("n2", "Globex");
+    await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["n1", "n2"] });
+    const location = locationOf();
+
+    await sql`update kg_nodes set aliases = ${sql.json(["Acme Industries"])}, mention_count = 9, source_document_count = 3 where id = 'n1'`;
+    await sql`delete from kg_nodes where id = 'n2'`;
+    const effects = await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["n1", "n2"] });
+    expect(effects).toMatchObject({ upserted: 1, deleted: 1 });
+    expect(await rows(location)).toEqual([{
+      id: "node:n1", kind: "node", entityId: "n1", projectId: "w", runId: "", text: "Acme Acme Industries", mentionCount: 9, sourceDocumentCount: 3,
+    }]);
+    expect(await search(location, "globex")).toEqual([]);
+    expect(await search(location, "industries")).toEqual(["node:n1"]);
+    // Deleting a node marks the table's history for pruning.
+    const [marked] = await sql<{ due: Date | null }[]>`select history_prune_due_at as due from vector_index_tables where table_key = ${`${location.uri}#${location.table}`}`;
+    expect(marked?.due).toBeInstanceOf(Date);
+  });
+
+  it("reconciles a whole project: upserts every node and removes rows whose node is gone", async () => {
+    for (let index = 0; index < 25; index += 1) await addNode(`n${index}`, `Entity ${index}`);
+    await syncProjectKgNodes({ sql, ...W, root });
+    const location = locationOf();
+    expect(await rows(location)).toHaveLength(25);
+
+    await sql`delete from kg_nodes where id in ('n3', 'n7')`;
+    await addNode("n-new", "Brand New");
+    await syncProjectKgNodes({ sql, ...W, root });
+    const ids = (await rows(location)).map((row) => row.entityId);
+    expect(ids).toHaveLength(24);
+    expect(ids).toContain("n-new");
+    expect(ids).not.toContain("n3");
+    expect(ids).not.toContain("n7");
+  });
+
+  it("writes large syncs in batches", async () => {
+    await sql`
+      insert into kg_nodes (id, project_id, user_id, canonical_name, normalized_name, entity_type, aliases)
+      select 'b' || g, 'w', 'u1', 'Batch ' || g, 'batch ' || g, 'org', '[]'::jsonb from generate_series(1, 2300) g
+    `;
+    const effects = await syncProjectKgNodes({ sql, ...W, root });
+    expect(effects.upserted).toBe(2300);
+    expect(await rows(locationOf())).toHaveLength(2300);
+  });
+});
+
+describe("replacing communities", () => {
+  it("swaps in the current communities and leaves no stale community row (node rows stay)", async () => {
+    await addNode("n1", "Acme");
+    await syncProjectKgNodes({ sql, ...W, root });
+    for (let index = 0; index < 25; index += 1) await addCommunity(`c${index}`, `Community ${index}`, `Summary of cluster ${index} about logistics`);
+    await replaceProjectKgCommunities({ sql, ...W, root });
+    const location = locationOf();
+    expect((await rows(location)).filter((row) => row.kind === "community")).toHaveLength(25);
+
+    // A refresh gives every community a new id: the old rows must all go.
+    await sql`delete from kg_communities`;
+    await addCommunity("c-new-1", "Rail freight", "Rail corridors between ports", { members: 5 });
+    await addCommunity("c-new-2", "Cold chain", "Refrigerated shipping lanes");
+    const effects = await replaceProjectKgCommunities({ sql, ...W, root });
+    expect(effects).toMatchObject({ upserted: 2, deleted: 25 });
+    const after = await rows(location);
+    expect(after.filter((row) => row.kind === "community").map((row) => row.entityId)).toEqual(["c-new-1", "c-new-2"]);
+    expect(after.filter((row) => row.kind === "node").map((row) => row.entityId)).toEqual(["n1"]);
+    expect(after.find((row) => row.entityId === "c-new-1")).toMatchObject({ text: "Rail freight Rail corridors between ports", mentionCount: 5, sourceDocumentCount: 0 });
+    expect(await search(location, "refrigerated")).toEqual(["community:c-new-2"]);
+    expect(await search(location, "logistics")).toEqual([]);
+
+    await sql`delete from kg_communities`;
+    await replaceProjectKgCommunities({ sql, ...W, root });
+    expect((await rows(location)).map((row) => row.id)).toEqual(["node:n1"]);
+  });
+
+  it("creates nothing for a project with no communities", async () => {
+    await replaceProjectKgCommunities({ sql, ...W, root });
+    expect(await tableNames(locationOf())).toEqual([]);
+  });
+
+  it("is replaced after a community refresh through the index port, and a failure never fails the refresh", async () => {
+    await sql`
+      insert into kg_nodes (id, project_id, user_id, canonical_name, normalized_name, entity_type) values
+        ('a', 'w', 'u1', 'Acme', 'acme', 'supplier'), ('g', 'w', 'u1', 'Globex', 'globex', 'customer')
+    `;
+    await sql`
+      insert into kg_edges (id, project_id, user_id, source_node_id, target_node_id, predicate, normalized_predicate, weight)
+      values ('e1', 'w', 'u1', 'a', 'g', 'supplies', 'supplies', 2)
+    `;
+    const context = { scope: "Supply chain", model: "test-model", privacyMode: "standard" as const };
+    const index = lanceKgSearchIndex(sql, { root });
+    const result = await refreshProjectCommunities({ sql, projectId: "w", userId: "u1", runId: null, context, kgSearch: { orgId: "o1", index } });
+    expect(result.communities).toBe(1);
+    const communityRows = (await rows(locationOf())).filter((row) => row.kind === "community");
+    expect(communityRows).toHaveLength(1);
+    expect(communityRows[0]!.text).toContain("Acme");
+
+    const failing = { syncNodes: async () => {}, replaceCommunities: async () => { throw new Error("storage unavailable"); } };
+    await expect(refreshProjectCommunities({ sql, projectId: "w", userId: "u1", runId: null, context, kgSearch: { orgId: "o1", index: failing } }))
+      .resolves.toMatchObject({ communities: 1 });
+  });
+});
+
+describe("tenant boundaries", () => {
+  it("refuses another organization's project: nothing is read, written or deleted", async () => {
+    await addNode("n1", "Acme");
+    await syncProjectKgNodes({ sql, ...W, root });
+    const before = await rows(locationOf());
+    const wrong = { orgId: "o2", projectId: "w" };
+
+    await expect(syncProjectKgNodes({ sql, ...wrong, root, nodeIds: ["n1"] })).rejects.toThrow(KgSearchRefused);
+    await expect(syncProjectKgNodes({ sql, ...wrong, root })).rejects.toThrow(KgSearchRefused);
+    await expect(replaceProjectKgCommunities({ sql, ...wrong, root })).rejects.toThrow(KgSearchRefused);
+    await expect(deleteKgSearchRows({ sql, ...wrong, root, nodeIds: ["n1"] })).rejects.toThrow(KgSearchRefused);
+    await expect(dropProjectKgSearch({ sql, ...wrong, root })).rejects.toThrow(KgSearchRefused);
+    expect(await rows(locationOf())).toEqual(before);
+    // The other organization's own path was never created.
+    expect(await tableNames(locationOf(wrong))).toEqual([]);
+
+    // A project that exists under no organization at all.
+    await expect(syncProjectKgNodes({ sql, orgId: "o1", projectId: "missing", root, nodeIds: ["n1"] })).rejects.toThrow(KgSearchRefused);
+  });
+
+  it("fails closed without ids and on unsafe entity ids", async () => {
+    await expect(syncProjectKgNodes({ sql, orgId: "", projectId: "w", root, nodeIds: ["n1"] })).rejects.toThrow(/tenant isolation/);
+    await expect(syncProjectKgNodes({ sql, orgId: "o1", projectId: "", root })).rejects.toThrow(/tenant isolation/);
+    await expect(deleteKgSearchRows({ sql, ...W, root, nodeIds: ["x' OR 1=1 --"] })).rejects.toThrow(KgSearchRefused);
+    await expect(syncProjectKgNodes({ sql, ...W, root, nodeIds: ["a b"] })).rejects.toThrow(KgSearchRefused);
+  });
+
+  it("never writes another project's node into this project's table, and never touches its rows", async () => {
+    await addNode("n1", "Acme");
+    await addNode("other", "Hooli", { projectId: "w2" });
+    await syncProjectKgNodes({ sql, ...W2, root });
+    await syncProjectKgNodes({ sql, ...W, root });
+
+    // Asking project w for project w2's node id writes nothing for it and deletes nothing of w2's.
+    await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["other", "n1"] });
+    expect((await rows(locationOf(W))).map((row) => row.entityId)).toEqual(["n1"]);
+    expect((await rows(locationOf(W2))).map((row) => row.entityId)).toEqual(["other"]);
+
+    await deleteKgSearchRows({ sql, ...W, root, nodeIds: ["other"] });
+    expect((await rows(locationOf(W2))).map((row) => row.entityId)).toEqual(["other"]);
+  });
+});
+
+describe("erasure", () => {
+  it("strict deletes leave the deleted name in no file; ordinary deletes only hide it until maintenance prunes", async () => {
+    await addNode("n1", "Zyxwvut Holdings", { aliases: ["Qrstuvw Trading"] });
+    await addNode("n2", "Keeper");
+    await syncProjectKgNodes({ sql, ...W, root });
+    const location = locationOf();
+
+    await sql`delete from kg_nodes where id = 'n1'`;
+    await syncProjectKgNodes({ sql, ...W, root, nodeIds: ["n1"] });
+    expect(await search(location, "zyxwvut")).toEqual([]);
+    expect((await filesContaining(location.uri, "zyxwvut")).length).toBeGreaterThan(0);
+
+    await deleteKgSearchRows({ sql, ...W, root, nodeIds: ["n1"], strictErase: true });
+    expect(await filesContaining(location.uri, "zyxwvut")).toEqual([]);
+    expect(await filesContaining(location.uri, "qrstuvw")).toEqual([]);
+    expect((await rows(location)).map((row) => row.entityId)).toEqual(["n2"]);
+  });
+
+  it("drops the whole table for project cleanup", async () => {
+    await addNode("n1", "Acme");
+    await syncProjectKgNodes({ sql, ...W, root });
+    expect(await dropProjectKgSearch({ sql, ...W, root })).toBe(true);
+    expect(await tableNames(locationOf())).toEqual([]);
+    expect(await dropProjectKgSearch({ sql, ...W, root })).toBe(false);
+    // Cleanup after the project row is already gone.
+    await sql`delete from projects where id = 'w2'`;
+    await expect(dropProjectKgSearch({ sql, ...W2, root })).resolves.toBe(false);
+  });
+});
+
+describe("graph refresh from the purge paths", () => {
+  const node = (name: string) => ({
+    key: graphNodeKey(name.toLowerCase(), "org"), canonicalName: name, normalizedName: name.toLowerCase(), entityType: "org",
+    aliases: [] as string[], confidence: 0.8, mentionCount: 1,
+  });
+
+  async function seedDocument(id: string) {
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, total_documents, pipeline)
+      values (100, ${`run-${id}`}, 'o1', 'u1', 'w', 'bulk-upload', 'completed', 'completed', 1, '{}'::jsonb)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status)
+      values (${id}, 'o1', 'u1', 'w', ${`run-${id}`}, ${`${id}.md`}, 'text/markdown', ${`raw/${id}`}, 'completed')
+    `;
+    await sql`insert into document_chunks (id, document_id, run_id, user_id, chunk_index, text) values (${`${id}-c0`}, ${id}, ${`run-${id}`}, 'u1', 0, 'text')`;
+  }
+
+  function graph(documentId: string, names: string[]): DocumentGraph {
+    const nodes = names.map(node);
+    return {
+      nodes,
+      edges: nodes.slice(1).map((target) => ({
+        sourceKey: nodes[0]!.key, targetKey: target.key, predicate: "supplies", normalizedPredicate: "supplies", confidence: 0.7, weight: 1,
+      })),
+      chunkEntities: nodes.map((entry) => ({ chunkId: `${documentId}-c0`, nodeKey: entry.key, mentionCount: 1, confidence: 0.8, pageNumbers: [1] })),
+      source: "llm", llmFailed: false, windows: 1, charsAttempted: 10, charsRead: 10, charsTotal: 10, truncated: false,
+      inputTokens: 1, outputTokens: 1, durationMs: 1,
+    };
+  }
+
+  const write = (documentId: string, names: string[]) =>
+    replaceDocumentGraph(sql, { projectId: "w", userId: "u1", runId: `run-${documentId}`, documentId, configHash: "g4-test", graph: graph(documentId, names) });
+
+  it("returns every touched node, deleted ones included", async () => {
+    await seedDocument("d1");
+    const first = await write("d1", ["Acme", "Globex"]);
+    expect(first.affectedNodeIds).toHaveLength(2);
+    const ids = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id).sort();
+    expect([...first.affectedNodeIds].sort()).toEqual(ids);
+
+    // Re-extraction that drops Globex still reports it: its row (and its keyword row) must go.
+    const second = await write("d1", ["Acme", "Initech"]);
+    const afterIds = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    expect(second.affectedNodeIds).toEqual(expect.arrayContaining(ids));
+    expect(second.affectedNodeIds.length).toBe(3);
+    expect(afterIds).toHaveLength(2);
+  });
+
+  it("removes orphaned nodes and stale communities from kg_search, compacting history when erasing", async () => {
+    await seedDocument("d1");
+    await seedDocument("d2");
+    await write("d1", ["Acme", "Zyxwvut Holdings"]);
+    await write("d2", ["Acme", "Initech"]);
+    const index = lanceKgSearchIndex(sql, { root });
+    await syncProjectKgNodes({ sql, ...W, root });
+    const context = { scope: "Supply chain", model: "test-model", privacyMode: "standard" as const };
+    await refreshProjectCommunities({ sql, projectId: "w", userId: "u1", runId: null, context, kgSearch: { orgId: "o1", index } });
+    const location = locationOf();
+    const before = await rows(location);
+    expect(before.filter((row) => row.kind === "node")).toHaveLength(3);
+    expect(before.filter((row) => row.kind === "community").length).toBeGreaterThan(0);
+    const [community] = await sql<{ id: string }[]>`select id from kg_communities limit 1`;
+    expect(community).toBeDefined();
+
+    // As the purge does: d1's derived rows go, then a refresh over the nodes it supported.
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w", strictErase: true });
+
+    const after = await rows(location);
+    expect(after.filter((row) => row.kind === "node").map((row) => row.text).sort()).toEqual(["Acme", "Initech"]);
+    expect(after.filter((row) => row.kind === "community")).toEqual([]);
+    expect(await sql`select id from kg_communities`).toEqual([]);
+    expect(await filesContaining(location.uri, "zyxwvut")).toEqual([]);
+  });
+
+  it("an unrelated organization's scope neither writes nor deletes in this project's table", async () => {
+    await seedDocument("d1");
+    await write("d1", ["Acme", "Globex"]);
+    await syncProjectKgNodes({ sql, ...W, root });
+    const location = locationOf();
+    const before = await rows(location);
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o2", projectId: "w" });
+    expect(await rows(location)).toEqual(before);
+  });
+
+  it("works out each node's project and organization when the caller gives none", async () => {
+    await seedDocument("d1");
+    await write("d1", ["Acme", "Globex"]);
+    await syncProjectKgNodes({ sql, ...W, root });
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root });
+    expect(await rows(locationOf())).toEqual([]);
+  });
+
+  it("keeps surviving nodes' counts current and never creates a table", async () => {
+    await seedDocument("d1");
+    await seedDocument("d2");
+    await write("d1", ["Acme", "Globex"]);
+    await write("d2", ["Acme", "Initech"]);
+    const affected = (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id);
+    await sql`delete from document_chunks where document_id = 'd1'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd1'`;
+
+    // No table yet (never synced): the purge must not turn the project into one holding only some nodes.
+    await refreshKnowledgeGraphNodes(sql, affected, { lancedbRoot: root, orgId: "o1", projectId: "w" });
+    expect(await tableNames(locationOf())).toEqual([]);
+
+    await syncProjectKgNodes({ sql, ...W, root });
+    await sql`delete from document_chunks where document_id = 'd2'`;
+    await sql`delete from kg_edge_evidence where document_id = 'd2'`;
+    await refreshKnowledgeGraphNodes(sql, (await sql<{ id: string }[]>`select id from kg_nodes`).map((row) => row.id), { lancedbRoot: root, orgId: "o1", projectId: "w" });
+    expect(await rows(locationOf())).toEqual([]);
+  });
+});
+
+describe("maintenance", () => {
+  const record = (id: string, text: string): Record<string, unknown> => ({
+    id: `node:${id}`, kind: "node", entityId: id, projectId: "w", runId: "", text, mentionCount: 1, sourceDocumentCount: 1,
+  });
+
+  it("compacts and indexes a table with no vector or documentId column", async () => {
+    const location = locationOf();
+    // Written without the helper's own index, in several small commits.
+    for (let commit = 0; commit < 4; commit += 1) {
+      await writeLanceDbRecords(location.uri, location.table, [record(`a${commit}`, `Entity alpha ${commit}`), record(`b${commit}`, `Entity beta ${commit}`)] as never);
+    }
+    const result = await runLanceDbMaintenance(location.uri, location.table, { vectorIndexMinRows: 1, versionRetentionMs: 0, maxIndexSegments: 1 });
+    expect(result).toMatchObject({ ok: true, rows: 8, indexCreated: false, consolidated: false, ftsRebuilt: true });
+    expect(result.fragmentsRemoved).toBeGreaterThan(0);
+    expect(result.error).toBeUndefined();
+    const indices = await withTable(location, (table) => table.listIndices());
+    expect(indices.map((index) => index.name)).toContain("text_fts_icu_v2");
+    expect(indices.some((index) => index.columns.includes("vector") || index.columns.includes("documentId"))).toBe(false);
+    expect(await search(location, "alpha")).toHaveLength(4);
+  });
+
+  it("builds the id index once the table is large enough, and tolerates an empty table", async () => {
+    const location = locationOf();
+    await writeLanceDbRecords(location.uri, location.table, Array.from({ length: 1_100 }, (_, index) => record(`r${index}`, `Entity ${index}`)) as never);
+    const result = await runLanceDbMaintenance(location.uri, location.table, { vectorIndexMinRows: 1 });
+    expect(result.ok).toBe(true);
+    const indices = await withTable(location, (table) => table.listIndices());
+    expect(indices.some((index) => index.columns.includes("id"))).toBe(true);
+
+    await sql`delete from kg_nodes`;
+    await deleteKgSearchRows({ sql, ...W, root, nodeIds: Array.from({ length: 5 }, (_, index) => `r${index}`) });
+    expect((await runLanceDbMaintenance(location.uri, location.table, { vectorIndexMinRows: 1, versionRetentionMs: 0 })).ok).toBe(true);
+  });
+});

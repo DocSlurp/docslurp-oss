@@ -43,6 +43,19 @@ export function graphStateHash(configHash: string, graph: Pick<DocumentGraph, "l
   return graph.llmFailed ? `${configHash}${GRAPH_FALLBACK_HASH_SUFFIX}` : configHash;
 }
 
+const reportedHeals = new WeakSet<object>();
+
+export interface ReplaceDocumentGraphResult {
+  nodes: number;
+  edges: number;
+  /**
+   * The nodes whose row may have changed or been deleted (updated and deleted both): what is derived from nodes,
+   * such as the project's `kg_search` rows, is reconciled for exactly these ids (a node that no longer exists has
+   * its derived rows removed).
+   */
+  affectedNodeIds: string[];
+}
+
 /**
  * Replaces one document's contribution to the project graph: its chunk
  * mentions and edge evidence are swapped for the new extraction, nodes and
@@ -50,20 +63,17 @@ export function graphStateHash(configHash: string, graph: Pick<DocumentGraph, "l
  * re-derived. Running it twice for the same document is a no-op, so pipeline
  * runs, retries and rebuild jobs can all write progressively.
  */
-export async function replaceDocumentGraph(sql: Client, input: ReplaceDocumentGraphInput): Promise<{
-  nodes: number;
-  edges: number;
-}> {
+export async function replaceDocumentGraph(sql: Client, input: ReplaceDocumentGraphInput): Promise<ReplaceDocumentGraphResult> {
   // Nodes keyed before Unicode names (g3 and earlier) would never meet this document's keys: re-key them first.
-  await healLegacyGraphKeysOnce(sql, input.projectId);
-  return await sql.begin(async (tx) => {
+  const healed = await healLegacyGraphKeysOnce(sql, input.projectId);
+  const result = await sql.begin(async (tx) => {
     const client = tx as unknown as Client;
     await lockProjectGraph(client, input.projectId);
 
     const [document] = await client<{ run_id: string }[]>`
       select run_id from documents where id = ${input.documentId}
     `;
-    if (!document) return { nodes: 0, edges: 0 };
+    if (!document) return { nodes: 0, edges: 0, affectedNodeIds: [] };
 
     const previousNodes = await client<{ node_id: string }[]>`
       select distinct ce.node_id
@@ -141,8 +151,10 @@ export async function replaceDocumentGraph(sql: Client, input: ReplaceDocumentGr
       `;
     }
 
+    // Every node this document touched, before or after: updated ones are re-derived, unsupported ones deleted.
+    const affectedNodeIds = [...new Set([...previousNodes.map((row) => row.node_id), ...nodeIds.values()])];
     await refreshGraphElements(client, {
-      nodeIds: [...new Set([...previousNodes.map((row) => row.node_id), ...nodeIds.values()])],
+      nodeIds: affectedNodeIds,
       edgeIds: [...new Set([...previousEdges.map((row) => row.edge_id), ...edgeIds.values()])],
     });
 
@@ -169,8 +181,15 @@ export async function replaceDocumentGraph(sql: Client, input: ReplaceDocumentGr
         duration_ms = excluded.duration_ms,
         extracted_at = excluded.extracted_at
     `;
-    return { nodes: nodeIds.size, edges: edgeIds.size };
+    return { nodes: nodeIds.size, edges: edgeIds.size, affectedNodeIds };
   });
+  // Nodes a legacy-key heal renamed, merged or removed on the way in are affected too; its (memoized) result is
+  // reported by the first write that sees it, not by every later one.
+  if (healed?.affectedNodeIds.length && !reportedHeals.has(healed)) {
+    reportedHeals.add(healed);
+    return { ...result, affectedNodeIds: [...new Set([...result.affectedNodeIds, ...healed.affectedNodeIds])] };
+  }
+  return result;
 }
 
 async function upsertNodes(client: Client, input: ReplaceDocumentGraphInput): Promise<Map<GraphNodeKey, string>> {

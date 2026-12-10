@@ -24,6 +24,7 @@ import { deleteLanceDbRecords } from "../stages/lancedb-writer.js";
 import { legacyEmbeddingLocations, legacyOrgTable } from "../stages/lancedb-legacy-layout.js";
 import { lanceDbMaintenanceSettings, requestLanceDbMaintenance, requireLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
 import { markLanceDbHistoryPruneDue } from "../stages/lancedb-write-queue.js";
+import { deleteKgSearchRows, syncProjectKgNodes } from "../stages/lancedb-kg-search.js";
 
 /**
  * Superseded-version purge.
@@ -486,7 +487,7 @@ export async function purgeSupersededDocuments(
         for (const table of tables) {
           await client`delete from ${client(table)} where document_id = ${doc.id}`;
         }
-        await refreshKnowledgeGraphNodes(client, kgNodeIds);
+        await refreshKnowledgeGraphNodes(client, kgNodeIds, documentKgSearch(doc, options));
         await client`update documents set purged_at = now() where id = ${doc.id}`;
         // This version may have held the last live reference to artifacts it
         // reused from an older (possibly already purged) version.
@@ -638,7 +639,7 @@ async function archiveDocument(
   for (const table of archiveTables) {
     await client`delete from ${client(table)} where document_id = ${doc.id}`;
   }
-  await refreshKnowledgeGraphNodes(client, kgNodeIds);
+  await refreshKnowledgeGraphNodes(client, kgNodeIds, documentKgSearch(doc, options));
   await client`update documents set archived_at = now() where id = ${doc.id}`;
 }
 
@@ -732,9 +733,12 @@ export async function knowledgeGraphNodesForDocument(
 export async function refreshKnowledgeGraphNodes(
   sql: Sql<Record<string, unknown>>,
   nodeIds: string[],
+  search?: KgSearchRefresh,
 ): Promise<void> {
   if (nodeIds.length === 0 || !(await tableExists(sql, "kg_nodes"))) return;
   const ids = sql.array([...new Set(nodeIds)]);
+  // What the keyword index needs is known only before the refresh deletes nodes and communities.
+  const nodeTargets = search ? await kgSearchNodeTargets(sql, [...new Set(nodeIds)], search) : [];
   const memberships = await sql<{ community_id: string; node_id: string }[]>`
     select community_id, node_id from kg_community_members where node_id = any(${ids})
   `;
@@ -748,21 +752,111 @@ export async function refreshKnowledgeGraphNodes(
     where e.source_node_id = any(${ids}) or e.target_node_id = any(${ids})
   `;
   await refreshGraphElements(sql, { nodeIds });
-  if (memberships.length === 0) return;
 
-  const survivingNodes = new Set(
-    (await sql<{ id: string }[]>`select id from kg_nodes where id = any(${ids})`).map((row) => row.id),
-  );
-  const edgeIds = [...new Set(relations.map((row) => row.edge_id))];
-  const survivingEdges = new Set(edgeIds.length === 0 ? [] : (
-    await sql<{ id: string }[]>`select id from kg_edges where id = any(${sql.array(edgeIds)})`
-  ).map((row) => row.id));
-  const stale = new Set<string>();
-  for (const row of memberships) if (!survivingNodes.has(row.node_id)) stale.add(row.community_id);
-  for (const row of relations) if (!survivingEdges.has(row.edge_id)) stale.add(row.community_id);
-  if (stale.size === 0) return;
-  // Memberships cascade.
-  await sql`delete from kg_communities where id = any(${sql.array([...stale])})`;
+  const staleCommunities: Array<{ id: string; org_id: string; project_id: string }> = [];
+  if (memberships.length > 0) {
+    const survivingNodes = new Set(
+      (await sql<{ id: string }[]>`select id from kg_nodes where id = any(${ids})`).map((row) => row.id),
+    );
+    const edgeIds = [...new Set(relations.map((row) => row.edge_id))];
+    const survivingEdges = new Set(edgeIds.length === 0 ? [] : (
+      await sql<{ id: string }[]>`select id from kg_edges where id = any(${sql.array(edgeIds)})`
+    ).map((row) => row.id));
+    const stale = new Set<string>();
+    for (const row of memberships) if (!survivingNodes.has(row.node_id)) stale.add(row.community_id);
+    for (const row of relations) if (!survivingEdges.has(row.edge_id)) stale.add(row.community_id);
+    if (stale.size > 0) {
+      const staleIds = sql.array([...stale]);
+      if (search) {
+        staleCommunities.push(...await sql<{ id: string; org_id: string; project_id: string }[]>`
+          select c.id, p.org_id, c.project_id from kg_communities c join projects p on p.id = c.project_id
+          where c.id = any(${staleIds})
+        `);
+      }
+      // Memberships cascade.
+      await sql`delete from kg_communities where id = any(${staleIds})`;
+    }
+  }
+  if (!search) return;
+
+  // The project's `kg_search` rows follow: surviving nodes are rewritten (their counts moved), deleted nodes and
+  // communities are removed. An existing table is kept in step; none is created here.
+  for (const target of nodeTargets) {
+    if (!(await projectBelongsToOrg(sql, target.orgId, target.projectId))) continue;
+    const effects = await syncProjectKgNodes({
+      sql, orgId: target.orgId, projectId: target.projectId, nodeIds: target.nodeIds, root: search.lancedbRoot,
+      strictErase: search.strictErase, recordMaintenance: false, createTable: false,
+    });
+    if (effects.deleted > 0 && !search.strictErase) scheduleHistoryPrune(effects.location);
+  }
+  const communityTargets = new Map<string, { orgId: string; projectId: string; communityIds: string[] }>();
+  for (const community of staleCommunities) {
+    if (search.projectId && (community.project_id !== search.projectId || community.org_id !== search.orgId)) continue;
+    const key = `${community.org_id}\u0000${community.project_id}`;
+    const target = communityTargets.get(key) ?? { orgId: community.org_id, projectId: community.project_id, communityIds: [] };
+    target.communityIds.push(community.id);
+    communityTargets.set(key, target);
+  }
+  for (const target of communityTargets.values()) {
+    if (!(await projectBelongsToOrg(sql, target.orgId, target.projectId))) continue;
+    const effects = await deleteKgSearchRows({
+      sql, orgId: target.orgId, projectId: target.projectId, communityIds: target.communityIds, root: search.lancedbRoot,
+      strictErase: search.strictErase, recordMaintenance: false,
+    });
+    if (effects.deleted > 0 && !search.strictErase) scheduleHistoryPrune(effects.location);
+  }
+}
+
+/**
+ * Where a graph refresh also reconciles the project's `kg_search` table (lancedb-kg-search.ts). With `orgId` and
+ * `projectId` the nodes are taken to belong to that project; without them each node's project and organization are
+ * read from Postgres before the refresh. A project that is gone from Postgres, or is not this organization's, is
+ * skipped: nothing is written for it (its whole LanceDB root is removed by project deletion).
+ */
+export interface KgSearchRefresh {
+  lancedbRoot: string;
+  orgId?: string;
+  projectId?: string;
+  /** Erasure (an expired extract): compact the table and prune its older versions before returning. */
+  strictErase?: boolean;
+}
+
+/** The refresh options for one claimed document: its own project and organization; strict for an extract. */
+function documentKgSearch(
+  doc: { org_id: string; project_id: string; source_key: string | null },
+  options: Pick<SupersededPurgeOptions, "lancedbRoot">,
+): KgSearchRefresh {
+  return {
+    lancedbRoot: options.lancedbRoot,
+    orgId: doc.org_id,
+    projectId: doc.project_id,
+    strictErase: Boolean(doc.source_key?.startsWith("extracts/")),
+  };
+}
+
+async function projectBelongsToOrg(sql: Sql<Record<string, unknown>>, orgId: string, projectId: string): Promise<boolean> {
+  const [row] = await sql<{ id: string }[]>`select id from projects where id = ${projectId} and org_id = ${orgId}`;
+  return Boolean(row);
+}
+
+async function kgSearchNodeTargets(
+  sql: Sql<Record<string, unknown>>,
+  nodeIds: string[],
+  search: KgSearchRefresh,
+): Promise<Array<{ orgId: string; projectId: string; nodeIds: string[] }>> {
+  if (search.orgId && search.projectId) return [{ orgId: search.orgId, projectId: search.projectId, nodeIds }];
+  const rows = await sql<{ id: string; project_id: string; org_id: string }[]>`
+    select n.id, n.project_id, p.org_id from kg_nodes n join projects p on p.id = n.project_id
+    where n.id = any(${sql.array(nodeIds)})
+  `;
+  const targets = new Map<string, { orgId: string; projectId: string; nodeIds: string[] }>();
+  for (const row of rows) {
+    const key = `${row.org_id}\u0000${row.project_id}`;
+    const target = targets.get(key) ?? { orgId: row.org_id, projectId: row.project_id, nodeIds: [] };
+    target.nodeIds.push(row.id);
+    targets.set(key, target);
+  }
+  return [...targets.values()];
 }
 
 async function tableExists(sql: Sql<Record<string, unknown>>, name: string): Promise<boolean> {
@@ -1071,7 +1165,21 @@ async function cleanDeletedDocuments(
   await storage.deleteKeys([...keys]);
   await reclaimReusedArtifacts(client, storage, [...foreignUris]);
 
-  await refreshKnowledgeGraphNodes(client, [...new Set(rows.flatMap((row) => row.kg_node_ids))]);
+  // One refresh per project: the keyword index of a project's graph is reconciled under that project's organization.
+  const graphProjects = new Map<string, { orgId: string; projectId: string; nodeIds: Set<string>; strictErase: boolean }>();
+  for (const row of rows) {
+    const key = `${row.org_id}\u0000${row.project_id}`;
+    const group = graphProjects.get(key) ?? { orgId: row.org_id, projectId: row.project_id, nodeIds: new Set<string>(), strictErase: false };
+    for (const id of row.kg_node_ids) group.nodeIds.add(id);
+    // An expired extract's entity names must not survive in the table's older versions.
+    if (row.source_key?.startsWith("extracts/")) group.strictErase = true;
+    graphProjects.set(key, group);
+  }
+  for (const group of graphProjects.values()) {
+    await refreshKnowledgeGraphNodes(client, [...group.nodeIds], {
+      lancedbRoot: options.lancedbRoot, orgId: group.orgId, projectId: group.projectId, strictErase: group.strictErase,
+    });
+  }
   await client`delete from document_cleanup_queue where document_id = any(${client.array(rows.map((row) => row.document_id))})`;
 }
 

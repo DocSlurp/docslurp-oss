@@ -73,6 +73,9 @@ export class EmbedStage implements Stage {
 
   async run(state: WorkflowState, signal?: AbortSignal): Promise<void> {
     if (!state.run.pipeline.embed) {
+      // Extract only (no search index): no chunks, no embeddings, no index rows. Keyword search chunks the text and
+      // writes text-only index rows, still with no embedding call.
+      if (state.run.pipeline.indexKeyword) await this.runKeywordOnly(state, signal);
       return;
     }
 
@@ -155,79 +158,8 @@ export class EmbedStage implements Stage {
           const artifactKey = `${runArtifactRoot(state.run, document.userId)}/embeddings/${document.id}.json`;
           // structural: Document, Section and Pages with no model call; none: the chunk text alone.
           const preambleMode = resolveChunkPreamble(state.run.pipeline);
-          // HTML tables are parsed into cells in a parser VM before chunking (a fresh VM per
-          // embed activity: ~4.8 s p50 in production, 2026-11-11). extract-markdown and
-          // vision-extract store those cells from their already-warm VM lanes
-          // (DOCSLURP_TABLE_CELLS_CACHE); only tables missing from that artifact go to a VM here.
-          const tableSources = embedHtmlTableSources(extracted);
-          let tableCells: TableCellsLookup | undefined;
-          const cachedCellRetention = new TableCellRetention();
-          let chunkDrafts: CanonicalChunk[] = [];
-          let contentHash = "";
-          let existingUri: string | undefined;
-          try {
-            // Never on a PII-policy run (tableCellsCacheActive): stored cells predate pii-detect's redaction or block.
-            if (hasVmHtmlTableWork(tableSources) && tableCellsCacheActive(state.run.pipeline) && document.runId === state.run.id) {
-              const lookupStarted = Date.now();
-              const guest = tableCellsGuestVersion();
-              if (guest.version === null) reportUnknownGuest(guest.reason);
-              tableCells = await readTableCellsArtifact({
-                storage: this.storage,
-                key: tableCellsArtifactKey(state.run, document),
-                runId: state.run.id,
-                documentId: document.id,
-                // Bound to exactly what embed read: an artifact written for other content (an older write landing late) is refused.
-                generation: tableCellsGeneration(tableSources),
-                guestVersion: guest.version,
-                sources: tableSources,
-                retention: cachedCellRetention,
-                signal,
-              });
-              const reason = "reason" in tableCells ? tableCells.reason : null;
-              // `stale` (written for other table sources, e.g. a late older write) is expected and logged at info.
-              (tableCells.status === "invalid" || tableCells.status === "unavailable" ? console.warn : console.log)(
-                `[table-cells] embed document=${document.id} status=${tableCells.status} hits=${tableCells.hits} ` +
-                  `misses=${tableCells.misses}${reason ? ` reason=${reason}` : ""} ms=${Date.now() - lookupStarted}`,
-              );
-              state.pendingPerformance.push({
-                documentId: document.id,
-                scope: "document",
-                stageName: this.name,
-                metric: "table-cells-reuse",
-                value: tableCells.hits,
-                unit: "table",
-                tags: ["document", "tables"],
-                metadata: { status: tableCells.status, hits: tableCells.hits, misses: tableCells.misses, ...(reason ? { reason } : {}), lookupMs: Date.now() - lookupStarted },
-              });
-            }
-            const tableVmWork = hasVmHtmlTableWork(tableSources) && (tableCells === undefined || tableCells.misses > 0);
-            chunkDrafts = await withPreparedHtmlTables(tableSources, this.runner, async () => extracted.canonicalDocument
-              ? buildCanonicalChunksFromDocument(extracted.canonicalDocument, document.filename, {
-                  chunkOverlap: state.run.pipeline.chunkOverlap,
-                  maxTokens: chunkMaxTokens,
-                  sourceKind: document.mimeType.startsWith("image/") ? "image" : null
-                })
-              : await fallbackChunkDrafts(extracted.text, document.filename, state.run.pipeline.chunkOverlap, chunkMaxTokens, signal), signal, { cached: tableCells?.cached });
-            // Withheld pages and sections are placeholders in the text: a chunk of placeholders only is not indexed, and a
-            // chunk spanning a clean and a withheld page keeps its clean text and drops the withheld page.
-            chunkDrafts = withoutPlaceholderChunks(chunkDrafts);
-            contentHash = hashContent(
-              JSON.stringify({
-                documentTitle: document.filename,
-                extractor: extracted.extractor,
-                chunks: chunkDrafts.map((chunk) => ({
-                  text: chunk.text,
-                  headingPath: chunk.headingPath ?? [],
-                  pageNumber: chunk.pageNumber ?? null,
-                  pageNumbers: chunk.pageNumbers ?? []
-                }))
-              })
-            );
-            existingUri = checkDedup(state, contentHash, artifactSlot);
-          } finally {
-            tableCells?.cached.clear();
-            cachedCellRetention.release();
-          }
+          const { chunkDrafts, contentHash } = await this.draftChunks({ state, document, extracted, chunkMaxTokens, signal });
+          const existingUri = checkDedup(state, contentHash, artifactSlot);
           if (existingUri) {
             const artifactUri = await this.materializeChunksFromArtifact({
               state,
@@ -305,69 +237,12 @@ export class EmbedStage implements Stage {
             const contextualizedChunk = contextualized.chunks[index];
             const rawText = contextualizedChunk?.rawText ?? chunk.text;
             const text = contextualizedChunk?.text ?? rawText;
-            const tokenEstimate = estimateTokens(text);
-            return {
-              id: `${document.id}-${index.toString().padStart(3, "0")}`,
-              index,
-              text,
-              tokenEstimate,
-              vector: [] as number[],
-              headingPath: chunk.headingPath,
-              pageNumber: chunk.pageNumber,
-              pageNumbers: chunk.pageNumbers,
-              blockIds: chunk.blockIds,
-              blockTypes: chunk.blockTypes,
-              evidenceType: chunk.evidenceType,
-              canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
-              tableGranularity: chunk.tableGranularity ?? null,
-              tableRowIndex: chunk.tableRowIndex ?? null,
-              tableRowCount: chunk.tableRowCount ?? null,
-              tableColumnNames: chunk.tableColumnNames ?? [],
-              tableColumnTypes: chunk.tableColumnTypes ?? [],
-              tableCells: chunk.tableCells ?? [],
-              tableCell: chunk.tableCell ?? null,
-              regionBoxes: chunk.regionBoxes ?? [],
-              regions: chunk.regions ?? chunk.regionBoxes ?? [],
-              regionCoordinateSpace: chunk.regionCoordinateSpace ?? null,
-              sourceTrace: chunk.sourceTrace ?? null,
-              metadata: {
-                documentId: document.id,
-                source: extracted.extractor,
-                headingPath: chunk.headingPath,
-                pageNumber: chunk.pageNumber,
-                pageNumbers: chunk.pageNumbers,
-                blockIds: chunk.blockIds,
-                blockTypes: chunk.blockTypes,
-                evidenceType: chunk.evidenceType,
-                tableGranularity: chunk.tableGranularity ?? null,
-                tableRowIndex: chunk.tableRowIndex ?? null,
-                tableRowCount: chunk.tableRowCount ?? null,
-                tableColumnNames: chunk.tableColumnNames ?? [],
-                tableColumnTypes: chunk.tableColumnTypes ?? [],
-                tableCells: chunk.tableCells ?? [],
-                tableCell: chunk.tableCell ?? null,
-                regionBoxes: chunk.regionBoxes ?? [],
-                regions: chunk.regions ?? chunk.regionBoxes ?? [],
-                regionCoordinateSpace: chunk.regionCoordinateSpace ?? null,
-                locator: chunk.locator ?? null,
-                sourceTrace: chunk.sourceTrace ?? {
-                  canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
-                  parserArtifactUri: extracted.canonicalDocument?.source.parserArtifactUri ?? null,
-                  sourceArtifactUri: extracted.canonicalDocument?.source.artifactUri ?? null,
-                  blockIds: chunk.blockIds,
-                  pageNumbers: chunk.pageNumbers,
-                  extractor: extracted.extractor
-                },
-                overlapIndex: chunk.overlapIndex ?? 0,
-                canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
-                rawText,
-                contextPreamble: contextualizedChunk?.contextPreamble ?? "",
-                contextualized: text !== rawText,
-                contextualizationSource: contextualized.usage?.source ?? "heuristic",
-                embeddingInputKey: embeddingKeys[index],
-                embeddingReused: reusedVectors.has(embeddingKeys[index] ?? "")
-              }
-            };
+            return buildChunkRecord({
+              state, document, extracted, chunk, index, rawText, text,
+              contextPreamble: contextualizedChunk?.contextPreamble ?? "",
+              contextualizationSource: contextualized.usage?.source ?? "heuristic",
+              embeddingReuse: { key: embeddingKeys[index], reused: reusedVectors.has(embeddingKeys[index] ?? "") },
+            });
           });
 
           let textIndex: { stop(): Promise<void> } | null = null;
@@ -779,6 +654,208 @@ export class EmbedStage implements Stage {
     }));
   }
 
+  /**
+   * Keyword search without embeddings (`indexKeyword` with `embed` off): chunk each indexable document, store its
+   * `document_chunks`, write its text-only rows (no vector) to the project's LanceDB chunks table in the embedding
+   * space a later `hybrid` run fills in place, and stamp `documents.lexical_index_key`. Makes no embedding call and no
+   * model call of any kind. The rows are the only keyword index, so a failed write fails the document (never a silent
+   * success with nothing searchable), and a run without its tenant ids or the text writer refuses to start.
+   */
+  private async runKeywordOnly(state: WorkflowState, signal?: AbortSignal): Promise<void> {
+    const documents = indexableDocuments(state);
+    if (documents.length === 0) return;
+    const { orgId, projectId, id: runId } = state.run;
+    if (!orgId?.trim() || !projectId?.trim()) {
+      throw new Error("Keyword indexing requires the run's orgId and projectId for tenant isolation");
+    }
+    const indexText = this.indexDocumentText;
+    const store = state.store?.content;
+    if (!indexText || !store) {
+      throw new Error("Keyword indexing needs the LanceDB text writer and the run's store; refusing to finish with nothing searchable");
+    }
+    // The route's model and dimensions name the table; nothing is loaded or called.
+    const space = resolveEmbeddingModel(this.config, state.run.pipeline);
+    if (!Number.isSafeInteger(space.dimensions) || space.dimensions < 1) {
+      throw new Error(`Keyword indexing needs the embedding space's dimensions (${space.model} has none)`);
+    }
+    const chunkMaxTokens = chunkTokenBudget(space.modelUri);
+
+    await runDocuments(documents, state.docConcurrency, async (document) => {
+      const artifactSlot = `${document.id}:embeddings`;
+      await runDocumentStage(
+        state,
+        document,
+        this.name,
+        artifactSlot,
+        "keyword index ready",
+        async () => {
+          const extracted = await extractTextForEmbedding(
+            document,
+            this.runner,
+            this.storage,
+            state.artifactLedger.readDocument(document.id, "markdown"),
+            signal,
+            state.artifactLedger.readDocument(document.id, "canonical-document")
+          );
+          if (extracted.schemaArtifact) {
+            const schemaKey = `${runArtifactRoot(state.run, document.userId)}/json-schema/${document.id}.json`;
+            await this.storage.putJson(schemaKey, extracted.schemaArtifact);
+            state.artifactLedger.recordDocument(document.id, "json-schema", this.storage.uri(schemaKey));
+          }
+          // No dedup: the content hash never points a later run at a vectorless artifact.
+          const { chunkDrafts, contentHash } = await this.draftChunks({ state, document, extracted, chunkMaxTokens, signal });
+          const chunks = chunkDrafts.map((chunk, index) => {
+            const rawText = chunk.text.trim();
+            return buildChunkRecord({ state, document, extracted, chunk, index, rawText, text: rawText, contextPreamble: "", contextualizationSource: "heuristic" });
+          });
+          const pipelineVersion = createHash("sha256")
+            .update(JSON.stringify(pipelineVersionFeatures(state.run.pipeline)))
+            .digest("hex")
+            .slice(0, 8);
+          await this.materializeChunks({ state, document, chunks, contentHash, pipelineVersion, vectorSpace: space });
+
+          if (chunks.length > 0) {
+            const { written } = await indexText({
+              orgId, projectId, runId, documentId: document.id, recordCount: chunks.length,
+              space: { model: space.model, dimensions: space.dimensions },
+              recordMetadata: { sourceKey: document.sourceKey, filename: document.filename },
+              signal,
+            });
+            if (written) {
+              await store.markDocumentLexicalIndexed({ orgId, runId, documentId: document.id }, lexicalIndexKey(runId, space.model, space.dimensions));
+              recordDocumentMilestone(state.run, "lexical_indexed", document.pageCount);
+            } else {
+              console.warn(`[embed] keyword rows of document=${document.id} were replaced by a vector write; key not stamped`);
+            }
+          }
+
+          // The chunks (no vectors) for stages that read them from the artifact, such as graph enrichment.
+          const estimatedTokens = chunks.reduce((sum, chunk) => sum + chunk.tokenEstimate, 0);
+          const key = `${runArtifactRoot(state.run, document.userId)}/embeddings/${document.id}.json`;
+          const artifact: ReusableEmbeddingArtifact = {
+            documentId: document.id,
+            embedding: space,
+            vectorBackends: [],
+            chunking: "semantic-heading-unicode-max-1800-chars-and-model-tokens",
+            source: { mimeType: document.mimeType, filename: document.filename, extractor: extracted.extractor },
+            chunks,
+            usage: { estimatedTokens, tokenSource: "estimate", keywordOnly: true },
+            runtime: { kind: "keyword-only" },
+          };
+          await this.storage.putJson(key, artifact);
+
+          const allChunks = chunkDrafts.map((_chunk, index) => index);
+          await completeDocumentPages(
+            state, document, this.name,
+            embeddingPageCompletions(chunkDrafts, [{ chunkIndexes: allChunks }])[0] ?? [],
+            document.pageCount ?? 1,
+          );
+          state.pendingPerformance.push({
+            documentId: document.id,
+            scope: "document",
+            stageName: this.name,
+            metric: "keyword-chunk-count",
+            value: chunks.length,
+            unit: "chunk",
+            tags: ["document", "keyword", "chunking"],
+            metadata: { extractor: extracted.extractor, canonicalBacked: Boolean(extracted.canonicalDocument) },
+          });
+          return {
+            artifactUri: this.storage.uri(key),
+            stats: { chunks: chunks.length, keywordOnly: true, embeddingCalls: 0, estimatedTokens },
+          };
+        },
+        signal
+      );
+    });
+  }
+
+  /**
+   * The document's chunks, cut from its extracted text (HTML tables parsed in a parser VM first), with withheld-page
+   * placeholders removed, and the hash of their content. Shared by the embedding path and keyword-only indexing.
+   */
+  private async draftChunks(args: {
+    state: WorkflowState;
+    document: WorkflowState["documents"][number];
+    extracted: Awaited<ReturnType<typeof extractTextForEmbedding>>;
+    chunkMaxTokens: number;
+    signal?: AbortSignal;
+  }): Promise<{ chunkDrafts: CanonicalChunk[]; contentHash: string }> {
+    const { state, document, extracted, chunkMaxTokens, signal } = args;
+    // HTML tables are parsed into cells in a parser VM before chunking (a fresh VM per
+    // embed activity: ~4.8 s p50 in production, 2026-11-11). extract-markdown and
+    // vision-extract store those cells from their already-warm VM lanes
+    // (DOCSLURP_TABLE_CELLS_CACHE); only tables missing from that artifact go to a VM here.
+    const tableSources = embedHtmlTableSources(extracted);
+    let tableCells: TableCellsLookup | undefined;
+    const cachedCellRetention = new TableCellRetention();
+    let chunkDrafts: CanonicalChunk[] = [];
+    let contentHash = "";
+    try {
+      // Never on a PII-policy run (tableCellsCacheActive): stored cells predate pii-detect's redaction or block.
+      if (hasVmHtmlTableWork(tableSources) && tableCellsCacheActive(state.run.pipeline) && document.runId === state.run.id) {
+        const lookupStarted = Date.now();
+        const guest = tableCellsGuestVersion();
+        if (guest.version === null) reportUnknownGuest(guest.reason);
+        tableCells = await readTableCellsArtifact({
+          storage: this.storage,
+          key: tableCellsArtifactKey(state.run, document),
+          runId: state.run.id,
+          documentId: document.id,
+          // Bound to exactly what embed read: an artifact written for other content (an older write landing late) is refused.
+          generation: tableCellsGeneration(tableSources),
+          guestVersion: guest.version,
+          sources: tableSources,
+          retention: cachedCellRetention,
+          signal,
+        });
+        const reason = "reason" in tableCells ? tableCells.reason : null;
+        // `stale` (written for other table sources, e.g. a late older write) is expected and logged at info.
+        (tableCells.status === "invalid" || tableCells.status === "unavailable" ? console.warn : console.log)(
+          `[table-cells] embed document=${document.id} status=${tableCells.status} hits=${tableCells.hits} ` +
+            `misses=${tableCells.misses}${reason ? ` reason=${reason}` : ""} ms=${Date.now() - lookupStarted}`,
+        );
+        state.pendingPerformance.push({
+          documentId: document.id,
+          scope: "document",
+          stageName: this.name,
+          metric: "table-cells-reuse",
+          value: tableCells.hits,
+          unit: "table",
+          tags: ["document", "tables"],
+          metadata: { status: tableCells.status, hits: tableCells.hits, misses: tableCells.misses, ...(reason ? { reason } : {}), lookupMs: Date.now() - lookupStarted },
+        });
+      }
+      const tableVmWork = hasVmHtmlTableWork(tableSources) && (tableCells === undefined || tableCells.misses > 0);
+      chunkDrafts = await withPreparedHtmlTables(tableSources, this.runner, async () => extracted.canonicalDocument
+        ? buildCanonicalChunksFromDocument(extracted.canonicalDocument, document.filename, {
+            chunkOverlap: state.run.pipeline.chunkOverlap,
+            maxTokens: chunkMaxTokens,
+            sourceKind: document.mimeType.startsWith("image/") ? "image" : null
+          })
+        : await fallbackChunkDrafts(extracted.text, document.filename, state.run.pipeline.chunkOverlap, chunkMaxTokens, signal), signal, { cached: tableCells?.cached });
+      // Withheld pages and sections are placeholders in the text: a chunk of placeholders only is not indexed, and a
+      // chunk spanning a clean and a withheld page keeps its clean text and drops the withheld page.
+      chunkDrafts = withoutPlaceholderChunks(chunkDrafts);
+      contentHash = hashContent(
+        JSON.stringify({
+          documentTitle: document.filename,
+          extractor: extracted.extractor,
+          chunks: chunkDrafts.map((chunk) => ({
+            text: chunk.text,
+            headingPath: chunk.headingPath ?? [],
+            pageNumber: chunk.pageNumber ?? null,
+            pageNumbers: chunk.pageNumbers ?? []
+          }))
+        })
+      );
+    } finally {
+      tableCells?.cached.clear();
+      cachedCellRetention.release();
+    }
+    return { chunkDrafts, contentHash };
+  }
+
   /** Point this org's reuse refs at the artifact just written; never fails the stage. */
   private async recordReuseRefs(
     state: WorkflowState,
@@ -983,6 +1060,85 @@ export class EmbedStage implements Stage {
     await store.finalizeDocumentChunks(scope, keep, dbChunks.length > 0);
     if (dbChunks.length > 0) recordDocumentMilestone(args.state.run, "lexical_searchable", args.document.pageCount);
   }
+}
+
+/** One chunk's stored record (Postgres `document_chunks`, the embedding artifact, LanceDB hydration). */
+function buildChunkRecord(args: {
+  state: WorkflowState;
+  document: WorkflowState["documents"][number];
+  extracted: Awaited<ReturnType<typeof extractTextForEmbedding>>;
+  chunk: CanonicalChunk;
+  index: number;
+  rawText: string;
+  text: string;
+  contextPreamble: string;
+  contextualizationSource: string;
+  /** The embedding input key and whether its vector was reused; absent for keyword-only chunks (no embedding). */
+  embeddingReuse?: { key: string | undefined; reused: boolean };
+}) {
+  const { state, document, extracted, chunk, index, rawText, text, contextPreamble, contextualizationSource, embeddingReuse } = args;
+  const tokenEstimate = estimateTokens(text);
+  return {
+    id: `${document.id}-${index.toString().padStart(3, "0")}`,
+    index,
+    text,
+    tokenEstimate,
+    vector: [] as number[],
+    headingPath: chunk.headingPath,
+    pageNumber: chunk.pageNumber,
+    pageNumbers: chunk.pageNumbers,
+    blockIds: chunk.blockIds,
+    blockTypes: chunk.blockTypes,
+    evidenceType: chunk.evidenceType,
+    canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
+    tableGranularity: chunk.tableGranularity ?? null,
+    tableRowIndex: chunk.tableRowIndex ?? null,
+    tableRowCount: chunk.tableRowCount ?? null,
+    tableColumnNames: chunk.tableColumnNames ?? [],
+    tableColumnTypes: chunk.tableColumnTypes ?? [],
+    tableCells: chunk.tableCells ?? [],
+    tableCell: chunk.tableCell ?? null,
+    regionBoxes: chunk.regionBoxes ?? [],
+    regions: chunk.regions ?? chunk.regionBoxes ?? [],
+    regionCoordinateSpace: chunk.regionCoordinateSpace ?? null,
+    sourceTrace: chunk.sourceTrace ?? null,
+    metadata: {
+      documentId: document.id,
+      source: extracted.extractor,
+      headingPath: chunk.headingPath,
+      pageNumber: chunk.pageNumber,
+      pageNumbers: chunk.pageNumbers,
+      blockIds: chunk.blockIds,
+      blockTypes: chunk.blockTypes,
+      evidenceType: chunk.evidenceType,
+      tableGranularity: chunk.tableGranularity ?? null,
+      tableRowIndex: chunk.tableRowIndex ?? null,
+      tableRowCount: chunk.tableRowCount ?? null,
+      tableColumnNames: chunk.tableColumnNames ?? [],
+      tableColumnTypes: chunk.tableColumnTypes ?? [],
+      tableCells: chunk.tableCells ?? [],
+      tableCell: chunk.tableCell ?? null,
+      regionBoxes: chunk.regionBoxes ?? [],
+      regions: chunk.regions ?? chunk.regionBoxes ?? [],
+      regionCoordinateSpace: chunk.regionCoordinateSpace ?? null,
+      locator: chunk.locator ?? null,
+      sourceTrace: chunk.sourceTrace ?? {
+        canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
+        parserArtifactUri: extracted.canonicalDocument?.source.parserArtifactUri ?? null,
+        sourceArtifactUri: extracted.canonicalDocument?.source.artifactUri ?? null,
+        blockIds: chunk.blockIds,
+        pageNumbers: chunk.pageNumbers,
+        extractor: extracted.extractor
+      },
+      overlapIndex: chunk.overlapIndex ?? 0,
+      canonicalDocumentUri: state.artifactLedger.readDocument(document.id, "canonical-document") ?? null,
+      rawText,
+      contextPreamble,
+      contextualized: text !== rawText,
+      contextualizationSource,
+      ...(embeddingReuse ? { embeddingInputKey: embeddingReuse.key, embeddingReused: embeddingReuse.reused } : {})
+    }
+  };
 }
 
 /**

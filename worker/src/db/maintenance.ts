@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { defaultPipelineFeatures, normalizeStoredPipelineFeatures } from "@docslurp/shared";
+import { defaultPipelineFeatures, normalizeStoredPipelineFeatures, resolveLanceDbConfig } from "@docslurp/shared";
 import type { Sql } from "postgres";
 
 import { lockProjectGraph } from "../graph/graph-store.js";
@@ -451,7 +451,13 @@ export class Maintenance {
       await client`
         delete from kg_document_state where document_id in (select id from documents where run_id = ${runId})
       `;
-      await refreshKnowledgeGraphNodes(client, affected.map((row) => row.node_id));
+      // The project's keyword index of graph entities (`kg_search`) follows under the project's organization.
+      const [project] = await client<{ org_id: string }[]>`select org_id from projects where id = ${projectId}`;
+      await refreshKnowledgeGraphNodes(
+        client,
+        affected.map((row) => row.node_id),
+        project ? { lancedbRoot: resolveLanceDbConfig().root, orgId: project.org_id, projectId } : undefined,
+      );
     });
   }
 
@@ -1224,7 +1230,7 @@ export function buildStorageIntegrityReport(args: {
     }
 
     const pipeline = normalizeStoredPipelineFeatures(run.pipeline ?? defaultPipelineFeatures, `run ${run.runId}`);
-    if ((pipeline.embed || pipeline.indexVectors) && run.chunkCount === 0) {
+    if ((pipeline.embed || pipeline.indexVectors || pipeline.indexKeyword) && run.chunkCount === 0) {
       findings.push({
         kind: "missing-index-rows",
         severity: "error",
@@ -1233,7 +1239,7 @@ export function buildStorageIntegrityReport(args: {
         orgId: run.orgId,
         userId: run.userId,
         message:
-          "Completed run is missing document chunk rows even though vector indexing was enabled.",
+          "Completed run is missing document chunk rows even though search indexing was enabled.",
         metadata: {
           documentCount: run.documentCount,
           chunkCount: run.chunkCount,

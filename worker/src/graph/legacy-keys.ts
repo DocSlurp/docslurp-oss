@@ -27,6 +27,12 @@ export interface LegacyKeyHealResult {
   merged: number;
   /** Empty-key nodes (and nodes whose names have no keyable letter) removed. */
   removed: number;
+  /**
+   * Every node the pass renamed, merged away, removed or refreshed (merge survivors and neighbours included), so
+   * a caller can reconcile what is derived from nodes (the project's `kg_search` rows): ids that no longer exist
+   * are the ones to delete.
+   */
+  affectedNodeIds: string[];
 }
 
 /** The key the ASCII-only normalizer (fingerprint g3 and earlier) produced for a name. */
@@ -109,8 +115,9 @@ export async function healLegacyGraphKeys(sql: Client, projectId: string): Promi
       where project_id = ${projectId} order by id
     `;
     const byKey = new Map(nodes.map((node) => [`${node.normalized_name}\u0000${node.entity_type}`, node.id]));
-    const result: LegacyKeyHealResult = { renamed: 0, merged: 0, removed: 0 };
+    const result: LegacyKeyHealResult = { renamed: 0, merged: 0, removed: 0, affectedNodeIds: [] };
     const refresh = new Set<string>();
+    const affected = new Set<string>();
     for (const node of nodes) {
       const key = currentKeyOf(node);
       if (key === null) continue;
@@ -123,6 +130,7 @@ export async function healLegacyGraphKeys(sql: Client, projectId: string): Promi
         `;
         for (const neighbour of neighbours) refresh.add(neighbour.id);
         await tx`delete from kg_nodes where id = ${node.id}`;
+        affected.add(node.id);
         byKey.delete(oldKey);
         result.removed += 1;
         continue;
@@ -130,10 +138,13 @@ export async function healLegacyGraphKeys(sql: Client, projectId: string): Promi
       const target = byKey.get(`${key}\u0000${node.entity_type}`);
       if (target && target !== node.id) {
         for (const id of await mergeNode(tx, projectId, node.id, target)) refresh.add(id);
+        affected.add(node.id);
+        affected.add(target);
         byKey.delete(oldKey);
         result.merged += 1;
       } else {
         await tx`update kg_nodes set normalized_name = ${key}, updated_at = now() where id = ${node.id}`;
+        affected.add(node.id);
         byKey.delete(oldKey);
         byKey.set(`${key}\u0000${node.entity_type}`, node.id);
         result.renamed += 1;
@@ -144,6 +155,8 @@ export async function healLegacyGraphKeys(sql: Client, projectId: string): Promi
       const live = await tx<{ id: string }[]>`select id from kg_nodes where project_id = ${projectId} and id = any(${tx.array([...refresh])})`;
       if (live.length > 0) await refreshGraphElements(tx, { nodeIds: live.map((row) => row.id) });
     }
+    for (const id of refresh) affected.add(id);
+    result.affectedNodeIds = [...affected];
     return result;
   });
 }
