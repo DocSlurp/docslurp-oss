@@ -8,7 +8,8 @@
  * cap together. A job settles its ticket with the provider cost it recorded; a ticket never settled keeps its reservation
  * for the rest of the day (fail closed). A job its provider gave way before any compute ran releases its ticket instead
  * (releaseUnused): only that organization's own, still unsettled, cost-free ticket goes back to 0; anything else is refused
- * and the caller settles at the reservation.
+ * and the caller settles at the reservation. A warm-up whose reader went away without serving the run settles at the VM time
+ * its provider reports (settleUnused): only that organization's own, still unsettled ticket, never above its reservation.
  */
 import { randomUUID } from "node:crypto";
 
@@ -34,6 +35,13 @@ export interface PageReaderOrgBudget {
    * it at no less than its reservation).
    */
   releaseUnused(ticket: string, orgId: string): Promise<boolean>;
+  /**
+   * Settle `ticket` at `costCents` capped at its reservation: a warm-up whose reader is gone without serving the run, at
+   * the VM time its provider reports. Only a ticket of `orgId` that is still unsettled; returns false otherwise (and
+   * changes nothing). The settled cost is the larger of `costCents` and any cost already recorded on the open ticket,
+   * capped at its reservation.
+   */
+  settleUnused(ticket: string, orgId: string, costCents: number): Promise<boolean>;
   /** The organization's committed reader cost today (settled cost plus open reservations), read without a reservation. */
   committedCents(orgId: string): Promise<number>;
 }
@@ -86,6 +94,13 @@ export class InMemoryPageReaderOrgBudget implements PageReaderOrgBudget {
     Object.assign(row, { cost: 0, settled: true });
     return true;
   }
+
+  async settleUnused(ticket: string, orgId: string, costCents: number): Promise<boolean> {
+    const row = this.tickets.get(ticket);
+    if (!ticket || !orgId || !row || row.orgId !== orgId || row.settled) return false;
+    Object.assign(row, { cost: Math.min(row.reserved, Math.max(row.cost, cents(costCents))), settled: true });
+    return true;
+  }
 }
 
 type Client = Sql<Record<string, unknown>>;
@@ -136,6 +151,15 @@ export class PostgresPageReaderOrgBudget implements PageReaderOrgBudget {
     const rows = await this.sql<{ id: string }[]>`
       update ocr_page_reader_org_spend set cost_cents = 0, settled = true
       where id = ${ticket} and org_id = ${orgId} and settled = false and cost_cents = 0
+      returning id`;
+    return rows.length === 1;
+  }
+
+  async settleUnused(ticket: string, orgId: string, costCents: number): Promise<boolean> {
+    if (!ticket || !orgId) return false;
+    const rows = await this.sql<{ id: string }[]>`
+      update ocr_page_reader_org_spend set cost_cents = least(reserved_cents, greatest(cost_cents, ${cents(costCents)})), settled = true
+      where id = ${ticket} and org_id = ${orgId} and settled = false
       returning id`;
     return rows.length === 1;
   }

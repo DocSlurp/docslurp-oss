@@ -236,6 +236,22 @@ describe("validatePageReadResults", () => {
   });
 });
 
+describe("InMemoryPageReaderOrgBudget.settleUnused", () => {
+  it("settles only the organization's own open ticket, at no more than its reservation", async () => {
+    const budget = new InMemoryPageReaderOrgBudget();
+    const mine = await budget.admit({ orgId: "org-a", reserveCents: 45, capCents: 100 });
+    const theirs = await budget.admit({ orgId: "org-b", reserveCents: 45, capCents: 100 });
+    if (!mine.admitted || !theirs.admitted) throw new Error("not admitted");
+    expect(await budget.settleUnused(theirs.ticket, "org-a", 0)).toBe(false);
+    expect(await budget.settleUnused(mine.ticket, "org-b", 0)).toBe(false);
+    expect(await budget.committedCents("org-b")).toBe(45);
+    expect(await budget.settleUnused(mine.ticket, "org-a", 900)).toBe(true);
+    expect(await budget.committedCents("org-a")).toBe(45);
+    expect(await budget.settleUnused(mine.ticket, "org-a", 0)).toBe(false);
+    expect(await budget.committedCents("org-b")).toBe(45);
+  });
+});
+
 describe("InMemoryPageReaderOrgBudget.releaseUnused", () => {
   it("releases only the organization's own unsettled, cost-free ticket", async () => {
     const budget = new InMemoryPageReaderOrgBudget();
@@ -475,7 +491,7 @@ describe("readPagesWithProvider", () => {
     expect((await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(missing))).skipped).toEqual({ "budget-ledger-unavailable": 1 });
     const broken = runState();
     broken.pageReaderBudget = {
-      admit: async () => { throw new Error("database down"); }, settle: async () => undefined, releaseUnused: async () => false, committedCents: async () => { throw new Error("database down"); },
+      admit: async () => { throw new Error("database down"); }, settle: async () => undefined, releaseUnused: async () => false, settleUnused: async () => false, committedCents: async () => { throw new Error("database down"); },
     };
     expect((await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(broken))).skipped).toEqual({ "budget-ledger-unavailable": 1 });
     expect(provider.read).not.toHaveBeenCalled();

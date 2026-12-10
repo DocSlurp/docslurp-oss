@@ -476,6 +476,14 @@ export interface PageReaderWarmStatus {
   bootMs?: number;
   /** The provider's cost of that boot, in cents (telemetry only; the first job served by the warmed reader records it). */
   bootCostCents?: number;
+  /**
+   * Reported only once final: the provider cost, in cents, of the reader this scope's own `start` launched, for the VM
+   * time no job was charged for (boot, idle, teardown), after that reader is gone and no longer billing (0 when the
+   * scope's start launched nothing). The host settles the scope's start-up reservation at this cost, never above the
+   * reservation, whenever it sees it (status polls, a periodic pass, worker shutdown). A provider that cannot give a final
+   * figure omits it, and the reservation stands for the day (fail closed).
+   */
+  unusedCostCents?: number;
 }
 
 /**
