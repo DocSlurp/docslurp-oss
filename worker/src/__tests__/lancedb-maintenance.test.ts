@@ -23,6 +23,7 @@ import {
   planPageWindows,
   writeLanceDbDocumentInWindows,
   writeLanceDbRecords,
+  writeLanceDbTextRecords,
 } from "../stages/lancedb-writer.js";
 
 const DIM = 8;
@@ -302,6 +303,79 @@ describe("LanceDB maintenance", () => {
     const result = await runLanceDbMaintenance(dir, "chunks", { vectorIndexMinRows: 1_000_000, versionRetentionMs: 0 });
     expect(result).toMatchObject({ ok: true, rows: 70 });
     expect(await filesWithSecret()).toEqual([]);
+  });
+
+  it("maintains a text-only (keyword) chunks table past the vector threshold: scalar + FTS indexes, no vector index, strict erase", async () => {
+    const textRow = (documentId: string, index: number) => {
+      const { vector: _vector, ...rest } = record(documentId, index);
+      return { ...rest, id: `${documentId}-${index.toString().padStart(5, "0")}`, text: `keyword chunk ${index} ${documentId === "erased" ? "ERASEME" : "kept"}` };
+    };
+    await writeLanceDbTextRecords(dir, "chunks", [
+      ...Array.from({ length: 1_450 }, (_, i) => textRow("kept", i)),
+      ...Array.from({ length: 50 }, (_, i) => textRow("erased", i)),
+    ], DIM);
+    await withTable(async (table) => expect(await table.countRows("vector IS NOT NULL")).toBe(0));
+
+    const result = await runLanceDbMaintenance(dir, "chunks", { vectorIndexMinRows: 1_000 });
+    expect(result).toMatchObject({ ok: true, rows: 1_500, indexCreated: false });
+    expect(result.vectorIndexError).toBeUndefined();
+    await withTable(async (table) => {
+      const indices = await table.listIndices();
+      expect(indices.some((index) => index.columns.includes("id"))).toBe(true);
+      expect(indices.some((index) => index.columns.includes("documentId"))).toBe(true);
+      expect(indices.some((index) => index.name === "text_fts_icu_v2")).toBe(true);
+      expect(indices.some((index) => index.columns.includes("vector"))).toBe(false);
+    });
+
+    await withTable((table) => table.delete(`"documentId" IN ('erased')`));
+    const erased = await runLanceDbMaintenance(dir, "chunks", { vectorIndexMinRows: 1_000, versionRetentionMs: 0 });
+    expect(erased).toMatchObject({ ok: true, rows: 1_450, indexCreated: false });
+    await expect(deleteLanceDbDocumentRows({ uri: dir, table: "chunks", documentIds: ["erased"], purgeHistory: true })).resolves.toBeUndefined();
+    const hits: string[] = [];
+    for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile() && (await readFile(path.join(entry.parentPath, entry.name))).includes("ERASEME")) hits.push(entry.name);
+    }
+    expect(hits).toEqual([]);
+    await withTable(async (table) => {
+      const found = await table.search("keyword", "fts").limit(5).toArray();
+      expect(found.length).toBeGreaterThan(0);
+    });
+  });
+
+  it("a vector-index failure still builds the scalar and FTS indexes and reports the error", async () => {
+    await writeLanceDbRecords(dir, "chunks", Array.from({ length: 1_000 }, (_, i) => ({ ...record("d", i), id: `d-${i.toString().padStart(5, "0")}` })));
+    vi.spyOn(connection, "connectLanceDb").mockImplementation(async (uri: string) => {
+      const db = await connect(uri);
+      const openTable = db.openTable.bind(db);
+      return new Proxy(db, {
+        get(target, prop) {
+          if (prop !== "openTable") { const value = Reflect.get(target, prop); return typeof value === "function" ? value.bind(target) : value; }
+          return async (name: string) => {
+            const table = await openTable(name);
+            return new Proxy(table, {
+              get(inner, key) {
+                if (key === "createIndex") {
+                  return (column: string, options: unknown) => column === "vector"
+                    ? Promise.reject(new Error("kmeans exploded"))
+                    : inner.createIndex(column, options as Parameters<typeof inner.createIndex>[1]);
+                }
+                const value = Reflect.get(inner, key);
+                return typeof value === "function" ? value.bind(inner) : value;
+              },
+            });
+          };
+        },
+      });
+    });
+    const result = await runLanceDbMaintenance(dir, "chunks", { vectorIndexMinRows: 100 });
+    expect(result).toMatchObject({ ok: true, rows: 1_000, indexCreated: false, vectorIndexError: "kmeans exploded" });
+    vi.restoreAllMocks();
+    await withTable(async (table) => {
+      const indices = await table.listIndices();
+      expect(indices.some((index) => index.columns.includes("id"))).toBe(true);
+      expect(indices.some((index) => index.columns.includes("documentId"))).toBe(true);
+      expect(indices.some((index) => index.name === "text_fts_icu_v2")).toBe(true);
+    });
   });
 
   it("optimizes, builds the vector index past the threshold, and keeps search working", async () => {
