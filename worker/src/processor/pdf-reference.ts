@@ -43,6 +43,17 @@ async function stagePdf(input: string | Readable, destination: string, signal: A
   }
 }
 
+const secretEnvName = /TOKEN|SECRET|PASSWORD|KEY/i;
+
+/** One bounded line of provider text with URL userinfo and the values of secret-looking environment variables removed. */
+function redactProbeDetail(detail: string, env: NodeJS.ProcessEnv): string {
+  let text = detail.replace(/\s+/g, " ").trim().replace(/:\/\/[^\s/@]*@/g, "://[redacted]@");
+  for (const [name, value] of Object.entries(env)) {
+    if (secretEnvName.test(name) && value && value.length >= 4) text = text.split(value).join("[redacted]");
+  }
+  return text.slice(0, 500);
+}
+
 function markdownChunks(outputDir: string): ArtifactGraphAdapter {
   const id = "markdown-page-chunks";
   return {
@@ -148,7 +159,7 @@ export const configure: ProcessorModule["configure"] = async (env) => {
       const probe = await provider.probe(config);
       if (!probe.ok) {
         // The provider's own detail says whether credentials, the image or the network failed; show it (bounded, one line).
-        const detail = probe.detail?.replace(/\s+/g, " ").trim().slice(0, 500);
+        const detail = probe.detail ? redactProbeDetail(probe.detail, env) : "";
         throw new Error(`The configured PDF parser VM failed its probe${detail ? `: ${detail}` : ""}`);
       }
       assertSandboxPolicy({ providerId: provider.id, isolation: probe.isolation, env: strictEnv });

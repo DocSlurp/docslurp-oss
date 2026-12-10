@@ -29,9 +29,14 @@ function resolveApiUrl(flags: Record<string, string | boolean>): string {
  */
 function resolveEstimateApiUrl(flags: Record<string, string | boolean>): string {
   const legacy = process.env.DOCSLURP_API_URL?.trim();
-  if (legacy && typeof flags.apiUrl !== "string" && !process.env.DOCSLURP_URL?.trim()) {
-    console.error("Warning: DOCSLURP_API_URL is deprecated; set DOCSLURP_URL instead.");
-    return resolveApiUrl({ apiUrl: legacy });
+  const current = process.env.DOCSLURP_URL?.trim();
+  if (legacy && typeof flags.apiUrl !== "string") {
+    if (current) {
+      console.error("Warning: DOCSLURP_API_URL is deprecated and ignored because DOCSLURP_URL is set.");
+    } else {
+      console.error("Warning: DOCSLURP_API_URL is deprecated; set DOCSLURP_URL instead.");
+      return legacy.replace(/\/+$/, "");
+    }
   }
   return resolveApiUrl(flags);
 }
@@ -1222,21 +1227,25 @@ async function profiledEstimateFiles(paths: string[], onNote: (note: string) => 
     return { createEstimator: coreModule.createEstimator, estimatePaths: nodeModule.estimatePaths };
   };
   let profiler: Profiler | undefined;
-  const failures: string[] = [];
+  let lastFailure = "";
   const candidates: Array<[string, string]> = [
     ["@docslurp/estimate", "@docslurp/estimate/node"],
     [new URL("../../estimate/js/index.mjs", import.meta.url).href, new URL("../../estimate/js/node.mjs", import.meta.url).href],
   ];
+  if (process.env.DOCSLURP_ESTIMATE_PROFILER?.trim().toLowerCase() === "off") {
+    onNote("Local profiling disabled by DOCSLURP_ESTIMATE_PROFILER=off; estimating from file names and sizes only.");
+    return sized;
+  }
   for (const [core, node] of candidates) {
     try {
       profiler = await load(core, node);
       break;
     } catch (error) {
-      failures.push(error instanceof Error ? error.message : String(error));
+      lastFailure = error instanceof Error ? error.message : String(error);
     }
   }
   if (!profiler) {
-    onNote("Local profiling unavailable: @docslurp/estimate was not found next to this CLI; estimating from file names and sizes only.");
+    onNote(`Local profiling unavailable: @docslurp/estimate could not be loaded (${lastFailure.split("\n")[0].slice(0, 200)}); estimating from file names and sizes only.`);
     return sized;
   }
   try {

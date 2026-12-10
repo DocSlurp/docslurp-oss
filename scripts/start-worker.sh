@@ -155,8 +155,12 @@ if [[ "${DOCSLURP_WORKER_HOST:-external}" != "external" ]]; then
   echo "DOCSLURP_WORKER_HOST must be external" >&2
   exit 1
 fi
+if [[ "$WORKER_ENTRYPOINT" != /* || "$WORKER_ENTRYPOINT" == -* ]]; then
+  echo "[worker-start] error: DOCSLURP_WORKER_ENTRYPOINT must be an absolute path (got '${WORKER_ENTRYPOINT}')." >&2
+  exit 1
+fi
 if [[ ! -f "$WORKER_ENTRYPOINT" || -L "$WORKER_ENTRYPOINT" ]]; then
-  echo "[worker-start] error: Hosted worker startup requires a staged worker-host.mjs; no worker host entrypoint found at ${WORKER_ENTRYPOINT} (or it is a symlink)." >&2
+  echo "[worker-start] error: Hosted worker startup requires a worker host entrypoint; none found at ${WORKER_ENTRYPOINT} (or it is a symlink)." >&2
   echo "[worker-start] Provide one by setting DOCSLURP_WORKER_ENTRYPOINT to the absolute path of your worker host script, or by staging it at ${DEFAULT_WORKER_ENTRYPOINT} in the build context (see docs/worker-image.md)." >&2
   exit 1
 fi
