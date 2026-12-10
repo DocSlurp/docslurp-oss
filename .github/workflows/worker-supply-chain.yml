@@ -74,7 +74,7 @@ jobs:
           persist-credentials: false
 
       # Build all profiles on one runner: reuse Docker layers and clean disk once.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: '3.13'
           version: '0.13.4'
@@ -158,7 +158,7 @@ jobs:
           done
 
       - name: Generate worker source SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
@@ -169,7 +169,7 @@ jobs:
       # .grype.yaml, per advisory and pinned package version, with a reason.
       - name: Scan worker source SBOM
         id: worker-source-sbom-scan
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           sbom: worker-source-sbom.spdx.json
           config: .grype.yaml
@@ -194,6 +194,6 @@ jobs:
 
       - name: Upload worker scan SARIF
         if: always() && steps.worker-source-sbom-scan.outputs.sarif != ''
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: worker-github.sarif
