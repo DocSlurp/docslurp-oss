@@ -3,7 +3,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
@@ -163,6 +163,8 @@ export interface VisionPageOutput {
   finishReason?: string | null;
   /** Model id the provider reports having served, when it differs in form from `model` or is the only report. */
   servedModel?: string;
+  /** The upstream host that served the read, as the response names it (OpenRouter `provider`), when it reported one. */
+  servedProvider?: string;
   /** The provider on this read's usage row, so the page record names the same model as the usage event. */
   provider?: string;
   /** The OCR engine's reader label for the page (a recogniser, or `hosted:`/`escalated:`/`page-reader:` + id). */
@@ -397,7 +399,11 @@ const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages:
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
-type VisionReaderChoice = { tablePage?: TablePageRead; tableFallback?: string; escalation?: string };
+type VisionReaderChoice = {
+  tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
+  /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
+  avoidProvider?: string;
+};
 
 /**
  * The reader choice on a read's usage and failure records (`tablePageReader`): `luna-low` for a table page read,
@@ -1131,25 +1137,42 @@ export class VisionExtractStage implements Stage {
     options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
+    // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
+    let missed: { reason: "no-table" | "refused"; existing: string } | null = null;
     const accept = async (text: string): Promise<string | null> => {
+      missed = null;
       // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
       const texts = await pageTexts();
       // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
       if (!texts) return null;
       const existing = texts.get(pageNumber) ?? "";
       const kept: string[] = [];
-      for (const table of regionReadTables(text)) {
+      const tables = regionReadTables(text);
+      let held = 0;
+      for (const table of tables) {
         // The page already holds this table (its own read found it). A text-layer table region is read because the page's
         // own tables may be wrong: its read replaces them (replaceTextLayerTables) and is never dropped here.
         if (region.source !== "text" && pageHoldsTable(existing, table)) {
           console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
+          held += 1;
           continue;
         }
-        // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup.
-        const markup = (await readVisionRegionTable(table, this.runner, signal))?.markup;
+        // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup. A
+        // read with short rows is kept closed with empty cells, except on a born-digital page (source `text`), whose own
+        // text-layer table it would replace: a scan's or an image's alternative is its rows flattened into lines.
+        const markup = (await readVisionRegionTable(table, this.runner, signal, { padShortRows: region.source !== "text" }))?.markup;
         if (markup) kept.push(markup);
       }
-      if (!kept.length) return null;
+      if (!kept.length) {
+        // Why the read kept nothing, for the rejection rate: no table in the answer (the figure guard's empty response), or
+        // tables the VM table reader refused.
+        if (held < tables.length || !tables.length) {
+          const reason = tables.length ? "refused" : "no-table";
+          missed = { reason, existing };
+          console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} kept=none reason=${reason}`);
+        }
+        return null;
+      }
       // An uploaded image's OCR text already holds every line of the frame: a table that cannot take the place of its own
       // rows would only repeat them after the text, so the read is discarded (and not charged).
       if (options.placement && existing.trim() && !placeFlattenedTables(existing, kept).placed) {
@@ -1163,7 +1186,20 @@ export class VisionExtractStage implements Stage {
       }
       return kept.join("\n\n");
     };
-    const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit }, accept);
+    const limits = options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit };
+    const read = (reader: VisionReaderChoice = {}) =>
+      this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", limits, accept, reader);
+    let output = await read();
+    // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
+    // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
+    // and as its table on the next, 2026-12-09), and a read that keeps nothing charges the customer nothing.
+    const first = missed as { reason: "no-table" | "refused"; existing: string } | null;
+    if (!output.text.trim() && first && output.servedProvider && region.source === "scan" &&
+        tableRegionRetryEnabled() && ocrTextHasTableRun(first.existing) && !isCostCapExceeded(state) && !visionGuardFor(state).stop) {
+      console.log(`[table-region] document=${document.id} page=${pageNumber} second-read after=${first.reason}`);
+      output = await read({ avoidProvider: output.servedProvider });
+      console.log(`[table-region] document=${document.id} page=${pageNumber} second-read kept=${output.text.trim() ? "table" : "none"}`);
+    }
     return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true } : null;
   }
 
@@ -2791,6 +2827,7 @@ export class VisionExtractStage implements Stage {
           ...(!sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
+          ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
@@ -2829,6 +2866,7 @@ export class VisionExtractStage implements Stage {
         costCents: priceVisionResult(result, this.cfg),
         ...(result.finishReason !== undefined ? { finishReason: result.finishReason } : {}),
         ...(result.servedModel ? { servedModel: result.servedModel } : {}),
+        ...(result.servedProvider ? { servedProvider: result.servedProvider } : {}),
         ...(result.modelSwap ? { modelSwap: result.modelSwap } : {}),
       };
       let acceptError: unknown;

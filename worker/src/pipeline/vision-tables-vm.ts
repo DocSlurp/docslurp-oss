@@ -340,16 +340,40 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
  * RENDER_MAX_CHARS and RENDER_MAX_TAGS bounds. Larger ordinary tables use the established repair/GFM fallback.
  */
 function renderExactTable(rows: VisionTableRow[]): string | null {
+  return renderRegionTable(rows, false)?.markup ?? null;
+}
+
+/**
+ * A region table's rows as markup. Exact (`padShortRows` false): every row of both sections fills the same width. With
+ * `padShortRows`, a row that ends short of the table's width is closed with empty cells at its end, the only change: no
+ * cell, span, row or section of the read is dropped, moved or merged. Spans that overlap, a rowspan past its section and a
+ * header row after the body still refuse the table. Null when refused or past the renderer's bounds.
+ */
+function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean): { rows: VisionTableRow[]; markup: string; padded: boolean } | null {
   const firstBody = rows.findIndex((row) => !row.head);
-  const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
+  let sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
   if (!rows.length || sections[1]!.some((row) => row.head)) return null;
-  const placed = sections.map((section) => {
-    if (section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index))) return null;
-    return place(section, true);
-  });
-  const width = Math.max(...placed.map((section) => section?.width ?? 0));
-  if (!width || placed.some((section) => !section || section.filled.some((count) => count !== width))) return null;
-  return renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
+  if (sections.some((section) => section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index)))) return null;
+  let placed = sections.map((section) => place(section, true));
+  if (placed.some((section) => !section)) return null;
+  const width = Math.max(...placed.map((section) => section!.width));
+  if (!width) return null;
+  let padded = false;
+  if (placed.some((section) => section!.filled.some((count) => count !== width))) {
+    if (!padShortRows) return null;
+    // Placement fills a row's first free slots, so empty cells appended to a short row close it at the right edge.
+    sections = sections.map((section, s) => section.map((row, r) => {
+      const missing = width - placed[s]!.filled[r]!;
+      // A header row (in thead, or all header cells) is closed with header cells, any other row with data cells.
+      const h = row.head || (row.cells.length > 0 && row.cells.every((cell) => cell.h));
+      return missing > 0 ? { head: row.head, cells: [...row.cells, ...Array.from({ length: missing }, () => ({ h, rs: 1, cs: 1, t: "" }))] } : row;
+    }));
+    placed = sections.map((section) => place(section, true));
+    if (placed.some((section, s) => !section || (sections[s]!.length > 0 && section.width !== width) || section.filled.some((count) => count !== width))) return null;
+    padded = true;
+  }
+  const markup = renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
+  return markup === null ? null : { rows: [...sections[0]!, ...sections[1]!], markup, padded };
 }
 
 function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
@@ -535,6 +559,8 @@ export interface VisionRegionTable {
   rows: VisionTableRow[];
   /** An allow-listed HTML table rendered from the validated rows. */
   markup: string;
+  /** Short rows were closed with empty cells (`padShortRows`); `rows` are the padded rows. */
+  padded?: true;
 }
 
 /** Cheap envelope check only. The parser VM decides whether the response really is one table. */
@@ -543,11 +569,17 @@ export function isStandaloneVisionTable(text: string): boolean {
   return /^<table(?=[\s>])/i.test(trimmed) && /<\/table\s*>$/i.test(trimmed);
 }
 
-/** Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. */
+/**
+ * Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. With `padShortRows`,
+ * a table whose rows end at different widths (a header cell's colspan one short, a row that left out its trailing blank
+ * cells: about two in three of the Auto table reads this refused on 2026-12-09) is kept with those rows closed by empty
+ * cells at their end (renderRegionTable); every other refusal stays.
+ */
 export async function readVisionRegionTable(
   transcription: string,
   runner: Pick<CommandRunner, "run">,
   signal?: AbortSignal,
+  options: { padShortRows?: boolean } = {},
 ): Promise<VisionRegionTable | null> {
   signal?.throwIfAborted();
   if (transcription.length > VISION_TABLE_MAX_REGION_CHARS) return null;
@@ -565,8 +597,9 @@ export async function readVisionRegionTable(
       head,
       cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
     }));
-    const markup = renderExactTable(rows);
-    return markup === null ? null : { rows, markup };
+    const rendered = renderRegionTable(rows, options.padShortRows === true);
+    if (!rendered) return null;
+    return rendered.padded ? { rows: rendered.rows, markup: rendered.markup, padded: true } : { rows, markup: rendered.markup };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;
     console.error("[vision-tables] invalid region table rows; table refused");

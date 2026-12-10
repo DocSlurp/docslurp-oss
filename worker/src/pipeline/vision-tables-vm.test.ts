@@ -13,7 +13,7 @@ vi.mock("./vision-tables-guest.js", async (importOriginal) => {
 });
 
 import * as guestModule from "./vision-tables-guest.js";
-import { renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
+import { readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 import { reconstructRasterTable } from "../routing/raster-table.js";
 import type { ExecutorDeps } from "../routing/executors/types.js";
@@ -97,6 +97,33 @@ describe("raster table reconstruction from seeded bounds", () => {
     "x".repeat(256 * 1024 + 1),
   ])("refuses output without one complete rectangular table (%#)", async (text) => {
     expect(await reconstructRasterTable(region, reader(text))).toBeNull();
+  });
+
+  it("with padShortRows, closes short rows with empty cells at their end and keeps every cell", async () => {
+    const ragged = '<table><tr><th colspan="2">Spain</th></tr><tr><th rowspan="2">Domain</th><th>Male</th><th>Female</th></tr>' +
+      "<tr><td>27.3</td><td>16.8</td></tr><tr><td>Economics</td><td>42.9</td></tr></table>";
+    const runner = vmRunner();
+    expect(await readVisionRegionTable(ragged, runner)).toBeNull();
+    const result = await readVisionRegionTable(ragged, runner, undefined, { padShortRows: true });
+    expect(result?.padded).toBe(true);
+    expect(result?.markup.replaceAll("\n", "")).toBe(
+      '<table><tbody><tr><th colspan="2">Spain</th><th></th></tr><tr><th rowspan="2">Domain</th><th>Male</th><th>Female</th></tr>' +
+      "<tr><td>27.3</td><td>16.8</td></tr><tr><td>Economics</td><td>42.9</td><td></td></tr></tbody></table>");
+    // A complete rectangle is rendered exactly as without the option.
+    expect((await readVisionRegionTable(table, runner, undefined, { padShortRows: true }))?.markup.replaceAll("\n", "")).toBe(table);
+    expect(guest.hostCalls).toBe(0);
+  });
+
+  it.each([
+    "Unrelated prose " + table,
+    table + table,
+    '<table><tr><td rowspan="2">A</td></tr></table>',
+    '<table><tr><td>A</td><td rowspan="2">B</td></tr><tr><td colspan="2">C</td></tr><tr><td>D</td></tr></table>',
+    '<table><tbody><tr><td rowspan="2">A</td></tr></tbody><tbody><tr></tr></tbody></table>',
+    '<table><tr><td><table><tr><td>A</td></tr></table></td></tr></table>',
+    "<table><tbody><tr><td>A</td></tr></tbody><thead><tr><th>B</th><th>C</th></tr></thead></table>",
+  ])("with padShortRows, still refuses everything but short rows (%#)", async (text) => {
+    expect(await readVisionRegionTable(text, vmRunner(), undefined, { padShortRows: true })).toBeNull();
   });
 
   it("does not fall back when the parser VM refuses the job", async () => {
