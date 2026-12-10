@@ -59,16 +59,16 @@ describe("OpenRouter provider routing", () => {
 
   it("never reaches a China-based or unknown-region provider when opted out, whatever the caller asked for", () => {
     for (const slug of ["deepseek", "streamlake", "z-ai/fp8", "alibaba", "seed", "siliconflow/fp8"]) expect(providerRegion(slug), slug).toBe("cn");
-    for (const slug of ["relace", "typesafe", "makora", "liquid", "brand-new-host"]) expect(providerRegion(slug), slug).toBe("unknown");
-    const caller = { only: ["streamlake", "relace", "together", "amazon-bedrock/us-east-1"], order: ["deepseek", "relace", "together"], ignore: ["fireworks"], allow_fallbacks: false };
+    for (const slug of ["akashml", "typesafe", "cosine", "liquid", "brand-new-host"]) expect(providerRegion(slug), slug).toBe("unknown");
+    const caller = { only: ["streamlake", "akashml", "together", "amazon-bedrock/us-east-1"], order: ["deepseek", "akashml", "together"], ignore: ["fireworks"], allow_fallbacks: false };
     const provider = restrictToNonChinaProviders(caller);
     expect(provider).toEqual({ only: ["together", "amazon-bedrock/us-east-1"], order: ["together"], ignore: ["fireworks", ...CHINA_PROVIDER_SLUGS], allow_fallbacks: false });
-    expect(NON_CHINA_PROVIDER_SLUGS).not.toContain("relace");
+    expect(NON_CHINA_PROVIDER_SLUGS).not.toContain("akashml");
     expect(NON_CHINA_PROVIDER_SLUGS.some((slug) => providerRegion(slug) !== "other")).toBe(false);
   });
 
   it("refuses rather than sends when nothing the caller allowed is in a known non-China region", () => {
-    expect(() => restrictToNonChinaProviders({ only: ["deepseek", "relace"] })).toThrow(ProviderRegionRefusedError);
+    expect(() => restrictToNonChinaProviders({ only: ["deepseek", "akashml"] })).toThrow(ProviderRegionRefusedError);
     // An order with no allowed entry falls back to the full allowlist, never to an empty `only`.
     expect(restrictToNonChinaProviders({ order: ["streamlake"], allow_fallbacks: false })).toEqual({ only: [...NON_CHINA_PROVIDER_SLUGS], ignore: [...CHINA_PROVIDER_SLUGS], allow_fallbacks: false });
   });

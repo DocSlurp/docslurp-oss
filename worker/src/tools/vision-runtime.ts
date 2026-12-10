@@ -14,6 +14,7 @@ import {
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
+  liveHostRoute,
   openRouterProviderParams,
   visionImageUrlOptions,
   postProcessVisionText,
@@ -1394,7 +1395,12 @@ export async function runVisionRequest(args: {
       };
       if (isOpenRouter && args.providerOnly?.length) {
         const own = (body as { provider?: Record<string, unknown> }).provider ?? {};
-        Object.assign(body, { provider: { ...own, only: [...args.providerOnly], order: undefined, sort: own.sort ?? "price", allow_fallbacks: true } });
+        // A live host set keeps its live hosts and price order (the gate priced this read from the same route,
+        // shared ocr-escalation-routes.ts cappedVisionAutomaticRoute); max_price below bounds which can serve.
+        const live = nitroBaseModel(args.model) ? null : liveHostRoute(args.model);
+        Object.assign(body, { provider: live
+          ? { ...own, only: [...live.only], order: [...live.order], sort: undefined, allow_fallbacks: true }
+          : { ...own, only: [...args.providerOnly], order: undefined, sort: own.sort ?? "price", allow_fallbacks: true } });
       }
       // An org or project that turned off China-based providers keeps them out of every attempt: the
       // restriction is applied right before each send (vision-stream.ts `withProviderPolicy`).

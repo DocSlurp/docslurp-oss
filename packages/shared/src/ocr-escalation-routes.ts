@@ -18,7 +18,7 @@
  * Each route is one member of the `ocr` capability pool's second-read stage (capability-pools.ts), in this order.
  */
 import { visionAutomaticRoute, type AutomaticCallRoute } from "./automatic-call-margin.js";
-import { GLM_53_FLASH_HOST_SET, visionBandCeiling, visionHostSet } from "./vision-host-sets.js";
+import { GLM_53_FLASH_HOST_SET, liveVisionHostRoute, visionBandCeiling, visionHostSet, visionLiveHostsEnabled } from "./vision-host-sets.js";
 
 export const OCR_ESCALATION_GLM_MODEL = "llm://openrouter/z-ai/glm-5.3-flash";
 export const OCR_ESCALATION_QWEN_MODEL = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
@@ -68,13 +68,17 @@ export function cappedVisionAutomaticRoute(model: string, ceiling: OcrEscalation
   const lower = (sent: { inputUsdPerMTok: number; outputUsdPerMTok: number } | null | undefined) => sent
     ? { inputUsdPerMTok: Math.min(sent.inputUsdPerMTok, cap.inputUsdPerMTok), outputUsdPerMTok: Math.min(sent.outputUsdPerMTok, cap.outputUsdPerMTok) }
     : cap;
+  // A live host set is sent its live hosts in price order (vision-host-sets.ts liveVisionHostRoute), whatever the
+  // ceiling's configured hosts; the ceiling's band still bounds which of them can serve.
+  const live = visionLiveHostsEnabled(model) ? liveVisionHostRoute(model) : null;
   return {
     ...base,
-    hosts: [...ceiling.hosts],
+    hosts: live ? [...live.only] : [...ceiling.hosts],
+    ...(live ? { order: [...live.order] } : {}),
     capUsdPerMTok: lower(base.capUsdPerMTok),
     maxPriceSent: lower(base.maxPriceSent),
     capImageUsd: Math.min(base.capImageUsd ?? ceiling.imageUsd, ceiling.imageUsd),
-    // A model with a host set is sent `only` its hosts, sorted by price, with fallbacks (vision-model-profiles.ts).
+    // A model with a host set is sent `only` its hosts in price order, with fallbacks (vision-model-profiles.ts).
     ...(visionHostSet(model) ? { failover: "price-sorted" as const } : {}),
   };
 }

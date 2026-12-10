@@ -8,6 +8,7 @@ import { setEndpointPricesForTests } from "../endpoint-prices.js";
 import { policyModelId } from "../model-call-policy.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
 import { resetPricingProviderForTests } from "../pricing-provider.js";
+import { liveVisionHostRoute } from "../vision-host-sets.js";
 
 afterEach(() => resetPricingProviderForTests());
 
@@ -36,7 +37,12 @@ describe("OCR escalation readers", () => {
     const glm = OCR_ESCALATION_ROUTES[0]!;
     const route = ocrEscalationAutomaticRoute(glm);
     const ceiling = glm.priceCeiling!;
-    expect(route.hosts).toEqual([...ceiling.hosts]);
+    // GLM routes live: with no listing read, its measured hosts in their configured order (vision-host-sets.ts).
+    const live = liveVisionHostRoute(glm.model)!;
+    expect(route).toMatchObject({ hosts: [...live.only], order: [...live.order] });
+    // Every configured host is among them (by its measured endpoint), and more besides.
+    for (const host of ceiling.hosts) expect(live.only.some((tag) => tag === host || tag.startsWith(`${host}/`)), host).toBe(true);
+    expect(live.only.length).toBeGreaterThan(ceiling.hosts.length);
     expect(route.capUsdPerMTok).toEqual({ inputUsdPerMTok: ceiling.inputUsdPerMTok, outputUsdPerMTok: ceiling.outputUsdPerMTok });
     expect(route.maxPriceSent).toEqual(route.capUsdPerMTok);
     expect(route.capImageUsd).toBe(0);
@@ -55,9 +61,9 @@ describe("OCR escalation readers", () => {
     const expected = (decision.inputTokens * glm.priceCeiling!.inputUsdPerMTok + decision.outputTokens * glm.priceCeiling!.outputUsdPerMTok) / 1e6;
     expect(decision.worstCostUsd).toBeCloseTo(expected, 12);
     // With a listing, the cheapest routed host is what OpenRouter serves first: the call is priced there.
-    setEndpointPricesForTests({ [policyModelId(glm.model)]: { endpoints: glm.priceCeiling!.hosts.map((host, index) => (
+    setEndpointPricesForTests({ [policyModelId(glm.model)]: { endpoints: liveVisionHostRoute(glm.model)!.only.map((host, index) => (
       { endpoint: host, inputUsdPerMTok: index === 0 ? 0.0375 : 0.15, outputUsdPerMTok: index === 0 ? 0.125 : 0.5 })) } });
-    const listed = automaticCallMarginDecision("page-transcription", route, { role: "escalation", env: {} });
+    const listed = automaticCallMarginDecision("page-transcription", ocrEscalationAutomaticRoute(glm), { role: "escalation", env: {} });
     expect(listed).toMatchObject({ allowed: true, priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
     expect(listed.worstCostUsd!).toBeLessThan(decision.worstCostUsd!);
     setEndpointPricesForTests(null);
