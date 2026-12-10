@@ -95,11 +95,16 @@ describe("document-stage OCR backlog", () => {
     await doc("scan-capped", "org-a", "capped-a", "application/pdf", 10_000);
     await run("share-a", "org-a", { quality: "auto", ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0 } } });
     await doc("scan-share", "org-a", "share-a", "application/pdf", 10_000);
+    // Legacy rows: a parserPlaybook `fast` row reads no scan; the retired `good` is Auto, whose unset rung is `ocr`.
+    await run("playbook-a", "org-a", { parserPlaybook: "fast" });
+    await doc("scan-playbook", "org-a", "playbook-a", "application/pdf", 10_000);
+    await run("good-a", "org-a", { quality: "good", ladder: { maxRung: "ocr" } });
+    await doc("scan-good", "org-a", "good-a", "application/pdf", 7);
     await run("finished-a", "org-a", {}, "completed");
     await doc("scan-finished", "org-a", "finished-a", "application/pdf", 10_000);
   });
 
-  const expected = 3000 + 40 + 1 + 200 + 2000;
+  const expected = 3000 + 40 + 1 + 200 + 2000 + 7;
 
   it("counts Fastest runs' PDF and image pages not yet through extract-markdown, across organizations", async () => {
     expect(await documentStageOcrBacklogPages(sql)).toBe(expected);

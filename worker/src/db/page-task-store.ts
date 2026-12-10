@@ -9,7 +9,7 @@ import { enforceRunSpend, spendCounterSql } from "./spend-check.js";
 import { compareKeys } from "./lock-order.js";
 import { retryTransaction } from "./transaction-retry.js";
 import { persistRunUsageEvents, debitRunUsageCredits } from "./usage-event-store.js";
-import { ladderSkipsOcr, pageReadingQuality, type PipelineLadder, type QualityMode } from "@docslurp/shared";
+import { ladderSkipsOcr, pageReadingQuality, runLegacyQualitySql, type PipelineLadder, type QualityMode } from "@docslurp/shared";
 
 /** page_work_tasks' key order (run, document, page): a replayed planner and the original lock shared rows in one order. */
 function inKeyOrder<T extends { runId: string; documentId: string; pageNumber: number }>(tasks: readonly T[]): T[] {
@@ -241,8 +241,9 @@ export async function documentStageOcrBacklogPages(sql: Sql<Record<string, unkno
   return await sql.begin(async (tx) => {
     await tx`set local statement_timeout = '2s'`;
     // Active runs still in or before extract-markdown, with their ladder settings (a few hundred small rows at most).
+    // The quality word goes through pipeline-sql.ts (legacy words and parserPlaybook rows map to `fast` | `auto`).
     const runs = await tx<{ id: string; quality: unknown; ladder: unknown }[]>`
-      select r.id, r.pipeline -> 'quality' as quality, r.pipeline -> 'ladder' as ladder
+      select r.id, ${tx.unsafe(runLegacyQualitySql("r"))} as quality, r.pipeline -> 'ladder' as ladder
       from project_runs r
       where r.status in ('queued', 'processing')
         and not exists (

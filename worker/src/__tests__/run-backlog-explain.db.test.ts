@@ -54,7 +54,7 @@ it("the document-stage OCR backlog is index-served, no sequential scan, on a his
   // 20 active runs have no extract-markdown checkpoint: their 20 runs' documents (about 20 each, 12 pages) are to come.
   expect(await documentStageOcrBacklogPages(sql)).toBe(12 * Array.from({ length: 80_000 }, (_, g) => g % 4040).filter((r) => r < 20).length);
   const explain = async (query: string) => (await sql.unsafe(`explain ${query}`)).map((r: Record<string, string>) => r["QUERY PLAN"]).join("\n");
-  const runs = await explain(`select r.id, r.pipeline -> 'quality', r.pipeline -> 'ladder' from project_runs r
+  const runs = await explain(`select r.id, r.pipeline ->> 'quality', r.pipeline -> 'ladder' from project_runs r
     where r.status in ('queued', 'processing')
       and not exists (select 1 from project_run_stage_states rs where rs.run_id = r.id and rs.stage_name = 'extract-markdown' and rs.status = 'completed')`);
   expect(runs).not.toMatch(/Seq Scan on project_runs/);
