@@ -15,7 +15,7 @@ import type { ArtifactStore } from "../tools/storage.js";
 import { keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { setTimeout as delay } from "node:timers/promises";
-import { deleteLanceDbRecords } from "./lancedb-writer.js";
+import { deleteLanceDbRecords, lanceDbDocumentVectorRowIds } from "./lancedb-writer.js";
 import type { DocumentTextIndexer } from "./index-vectors.js";
 import { projectVectorLocation } from "./lancedb-location.js";
 import { detectLanguage, detectScript, resolveEmbeddingModel, resolveVectorBackends } from "../embeddings/resolver.js";
@@ -713,6 +713,16 @@ export class EmbedStage implements Stage {
             .digest("hex")
             .slice(0, 8);
           await this.materializeChunks({ state, document, chunks, contentHash, pipelineVersion, vectorSpace: space });
+
+          // A document indexed by an earlier hybrid run keeps its vectors in this table, and a text upsert keeps a
+          // matched row's vector. Remove them first: keyword search must not leave vectors of older (possibly
+          // pre-redaction) text beside the new rows. Deleted rows leave history at the next maintenance prune.
+          const location = projectVectorLocation(state.run, space);
+          const staleVectors = await lanceDbDocumentVectorRowIds(location.uri, location.table, document.id);
+          if (staleVectors.length > 0) {
+            await this.deleteVectors(location.uri, location.table, staleVectors);
+            console.log(`[embed] keyword-only document=${document.id} removed ${staleVectors.length} rows with vectors from an earlier run`);
+          }
 
           if (chunks.length > 0) {
             const { written } = await indexText({

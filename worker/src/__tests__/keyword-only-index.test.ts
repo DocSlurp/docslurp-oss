@@ -36,6 +36,7 @@ import { memoryCheckpointStore } from "../pipeline/checkpoint-store-memory.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { EmbedStage } from "../stages/embed.js";
 import { IndexStage, type DocumentTextIndexer, type StoredChunkRow } from "../stages/index-vectors.js";
+import { deleteLanceDbRecords, writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 
@@ -136,8 +137,8 @@ function harness(args: {
   const space = resolveEmbeddingModel(config, pipeline);
   const location = (orgId: string, projectId: string) => VectorNamespaceManager.getEmbeddingLocation(lanceRoot, orgId, projectId, space.model, space.dimensions);
 
-  async function run_(indexDocumentText?: DocumentTextIndexer) {
-    await new EmbedStage({} as CommandRunner, storage as unknown as ArtifactStore, config, async () => {}, indexDocumentText).run(state, undefined);
+  async function run_(indexDocumentText?: DocumentTextIndexer, deleteVectors: (uri: string, table: string, ids: readonly string[]) => Promise<void> = async () => {}) {
+    await new EmbedStage({} as CommandRunner, storage as unknown as ArtifactStore, config, deleteVectors, indexDocumentText).run(state, undefined);
   }
   return { state, store, storage, indexStage, space, location, run: run_, runId, documents };
 }
@@ -289,6 +290,33 @@ describe("Keyword search (embed off, indexKeyword on)", () => {
     expect(h.state.documentStage("doc-blocked", "embed")).toBeUndefined();
     expect([...h.store.content.chunks.values()].every((chunk) => chunk.documentId === "doc-clean")).toBe(true);
     expect([...h.store.content.lexicalIndexKeys.keys()]).toEqual(["doc-clean"]);
+  });
+
+  it("a hybrid-to-keyword downgrade leaves no vector of the earlier run behind", async () => {
+    const h = harness({ searchIndex: "keyword" });
+    const { uri, table } = h.location("org-a", "project-1");
+    // What a hybrid run left: rows with vectors for the same chunk ids (and one more), with older text.
+    const vector = Array.from({ length: h.space.dimensions }, (_, index) => Math.sin(index + 1));
+    await writeLanceDbRecords(uri, table, Array.from({ length: 6 }, (_, index) => ({
+      id: `doc-1-${String(index).padStart(3, "0")}`, documentId: "doc-1", chunkIndex: index,
+      text: `Unredacted card 4111 1111 1111 1111 in chunk ${index}`, vector,
+      metadata: { documentId: "doc-1", sourceKey: "k", filename: "doc-1.txt" },
+    })));
+    // Another document's vectors in the same table stay.
+    await writeLanceDbRecords(uri, table, [{
+      id: "doc-2-000", documentId: "doc-2", chunkIndex: 0, text: "Other document", vector,
+      metadata: { documentId: "doc-2", sourceKey: "k2", filename: "doc-2.txt" },
+    }]);
+
+    await h.run(h.indexStage.indexDocumentText, deleteLanceDbRecords);
+
+    expect(h.state.documentStage("doc-1", "embed")?.status).toBe("completed");
+    const written = await tableRows(h);
+    const own = written!.rows.filter((row) => row.documentId === "doc-1");
+    expect(own.length).toBeGreaterThan(0);
+    expect(own.filter((row) => row.vector !== null && row.vector !== undefined)).toEqual([]);
+    expect(own.map((row) => row.text).join(" ")).not.toContain("4111");
+    expect(written!.rows.filter((row) => row.documentId === "doc-2").map((row) => row.vector === null)).toEqual([false]);
   });
 
   it("indexes many small files, each through the writer with only its own chunks", async () => {
