@@ -823,6 +823,17 @@ export function searchIndexLevelOfPipeline(
   return "none";
 }
 
+/**
+ * The stage whose per-document checkpoint publishes a document to search: it completes the document, charges its Fast
+ * pages and counts its pages searchable. `embed` for keyword-only search (text-only rows, no `index` stage in the plan),
+ * `index` otherwise (an extract-only plan has neither stage, so no stage completes a document early).
+ */
+export function documentSearchableStage(
+  pipeline: Pick<PipelineFeatures, "embed" | "indexVectors"> & Partial<Pick<PipelineFeatures, "indexKeyword">>,
+): "index" | "embed" {
+  return !pipeline.embed && !pipeline.indexVectors && pipeline.indexKeyword ? "embed" : "index";
+}
+
 export const defaultPipelineFeatures: PipelineFeatures = {
   speedBoost: false,
   firstPass: "auto",

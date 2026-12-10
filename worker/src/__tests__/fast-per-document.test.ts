@@ -29,7 +29,7 @@ const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
 
 type Doc = { id: string; pages: number; status?: string; source?: string; failedStage?: boolean; intake?: number };
 
-async function seedRun(runId: string, docs: Doc[], options: { org?: string; perDocument?: boolean | null; control?: string; generation?: string } = {}) {
+async function seedRun(runId: string, docs: Doc[], options: { org?: string; perDocument?: boolean | null; control?: string; generation?: string; pipeline?: Record<string, unknown> } = {}) {
   const org = options.org ?? "o1";
   const project = org === "o1" ? "w" : "w2";
   // undefined: pinned per document; false: pinned run-wide; null: no pins at all (started by an earlier release).
@@ -37,8 +37,8 @@ async function seedRun(runId: string, docs: Doc[], options: { org?: string; perD
     : { [FAST_PER_DOCUMENT_SLOT]: options.perDocument === false ? "0" : "1", [PAGE_BILLING_RULES_SLOT]: "test" };
   await db.query(
     `insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, control_state, artifacts, monthly_reservation_cents)
-     values ($1, $2, 'u1', $3, 'upload', 'processing', 'embed', '{}', $4, $5, $6, $7, 1)`,
-    [runId, org, project, docs.length, options.generation ?? "g1", options.control ?? null, JSON.stringify(artifacts)],
+     values ($1, $2, 'u1', $3, 'upload', 'processing', 'embed', $8, $4, $5, $6, $7, 1)`,
+    [runId, org, project, docs.length, options.generation ?? "g1", options.control ?? null, JSON.stringify(artifacts), JSON.stringify(options.pipeline ?? {})],
   );
   for (const doc of docs) {
     await db.query(
@@ -147,6 +147,44 @@ afterAll(async () => {
 });
 
 describe("a document's Fast pages are charged when it completes", () => {
+  it("completes and charges a keyword-only document at embed, its searchable stage; a hybrid run waits for index", { timeout: 60_000 }, async () => {
+    await seedRun("kw", [{ id: "kw-a", pages: 5 }, { id: "kw-b", pages: 3 }], { pipeline: { embed: false, indexVectors: false, indexKeyword: true, pageIndex: true } });
+    const stageOf = async (store: Store, documentId: string, stage: string) => {
+      const state = await loadRunState(store, "kw");
+      await store.startDocumentStage(state, documentId, stage);
+      await store.completeDocumentStage(state, documentId, stage, "", {});
+    };
+    await withStore((store) => stageOf(store, "kw-a", "embed"));
+    const status = async (id: string) => (await db.query<{ status: string }>(`select status from documents where id = $1`, [id])).rows[0]!.status;
+    expect(await status("kw-a")).toBe("completed");
+    expect(await status("kw-b")).toBe("processing");
+    expect(await fastCharges("kw")).toEqual([{ id: "fast:kw:kw-a", pages: 5, org: "o1" }]);
+    // The run's first progress write counts what the searchable stage already completed.
+    await db.query(`update project_runs set pages_total = 8, pages_searchable = null where id = 'kw'`);
+    await withStore(async (store) => store.updateProgress(await loadRunState(store, "kw")));
+    expect((await db.query<{ pages: string }>(`select pages_searchable::text as pages from project_runs where id = 'kw'`)).rows[0]!.pages).toBe("5");
+    // A later index-phase stage keeps the searchable document completed.
+    await withStore(async (store) => {
+      const state = await loadRunState(store, "kw");
+      await store.startDocumentStage(state, "kw-a", "page-index");
+      expect(await status("kw-a")).toBe("completed");
+      await store.completeDocumentStage(state, "kw-a", "page-index", "", {});
+    });
+    expect(await status("kw-a")).toBe("completed");
+    // The stage boundary charges the rest of the run's completed documents, once.
+    await withStore((store) => stageOf(store, "kw-b", "embed"));
+    expect(await fastCharges("kw")).toEqual([{ id: "fast:kw:kw-a", pages: 5, org: "o1" }, { id: "fast:kw:kw-b", pages: 3, org: "o1" }]);
+
+    await seedRun("hy", [{ id: "hy-a", pages: 2 }], { pipeline: { embed: true, indexVectors: true } });
+    await withStore(async (store) => {
+      const state = await loadRunState(store, "hy");
+      await store.startDocumentStage(state, "hy-a", "embed");
+      await store.completeDocumentStage(state, "hy-a", "embed", "", {});
+    });
+    expect(await status("hy-a")).toBe("embed");
+    expect(await fastCharges("hy")).toEqual([]);
+  });
+
   it("charges fast:<run>:<document> in the completing transaction, less the pages a read charged, once", { timeout: 60_000 }, async () => {
     await seedRun("doc", [{ id: "doc-a", pages: 10 }, { id: "doc-b", pages: 4 }]);
     // Pages 1-2 were read by OCR and persisted; page 3 by vision, still in the ledger when the document completes.

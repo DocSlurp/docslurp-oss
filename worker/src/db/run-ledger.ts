@@ -4,7 +4,7 @@ import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
 import { assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
-import { INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
+import { documentSearchableStage, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
@@ -144,17 +144,17 @@ const HISTORICAL_PERFORMANCE_TTL_MS = 5 * 60_000;
 /** A newer canonical version that took over search from older ones. */
 
 /**
- * SQL fragment: this run's `index` stage has completed the document. With
+ * SQL fragment: this run's searchable stage (`index`, or `embed` for keyword-only search) has completed the document. With
  * WORKER_INDEX_BEFORE_ENRICH the enrichment stages (summary, structured
  * extraction, graph, page and proposition indexes) run after `index`; their
  * checkpoints must not flip a searchable document out of 'completed'.
  */
-function indexedInRun(client: Sql<Record<string, unknown>>, runId: string, documentId: string) {
+function indexedInRun(client: Sql<Record<string, unknown>>, state: Pick<WorkflowState, "run">, documentId: string) {
   return client`exists (
     select 1 from document_run_stage_states indexed
-    where indexed.run_id = ${runId}
+    where indexed.run_id = ${state.run.id}
       and indexed.document_id = ${documentId}
-      and indexed.stage_name = 'index'
+      and indexed.stage_name = ${documentSearchableStage(state.run.pipeline)}
       and indexed.status = 'completed'
   )`;
 }
@@ -255,12 +255,12 @@ function stageStateRowsQuery(client: Sql<Record<string, unknown>>, runId: string
  * Pages of the run's documents whose index checkpoint is complete (a document with no counted page still counts one,
  * as the index stage counts it). Correlated to the `project_runs` row being updated.
  */
-function indexedPagesSql(client: Sql<Record<string, unknown>>) {
+function indexedPagesSql(client: Sql<Record<string, unknown>>, stage: "index" | "embed") {
   return client`(
     select coalesce(sum(greatest(1, d.page_count)), 0)::bigint
     from document_run_stage_states s
     join documents d on d.id = s.document_id
-    where s.run_id = project_runs.id and s.stage_name = 'index' and s.status = 'completed'
+    where s.run_id = project_runs.id and s.stage_name = ${stage} and s.status = 'completed'
   )`;
 }
 
@@ -840,7 +840,7 @@ export class PostgresRunLedger implements CheckpointStore {
         const progressAssignments = progressColumns
           ? client`
               pages_searchable = least(greatest(${pagesTotal}, 0), case
-                when project_runs.pages_searchable is null then ${indexedPagesSql(client)}
+                when project_runs.pages_searchable is null then ${indexedPagesSql(client, documentSearchableStage(state.run.pipeline))}
                 else project_runs.pages_searchable + ${searchablePages}::bigint end),
               pages_counted_at = ${countsFinal ? client`coalesce(project_runs.pages_counted_at, now())` : client`project_runs.pages_counted_at`},`
           : client``;
@@ -1549,7 +1549,7 @@ export class PostgresRunLedger implements CheckpointStore {
     ], { stageBoundary: true, readControlState: options.readControlState, preloadRunState: options.preloadRunState });
     // The index stage's own pass is over and its checkpoint persisted the reads: a per-document run charges every completed
     // document still without its Fast charge (the first pass's documents the loop did not index again).
-    if (stage === "index" && !state.shard && !state.firstPassShard) await chargeCompletedDocumentsFast(this.sql, state);
+    if (stage === documentSearchableStage(state.run.pipeline) && !state.shard && !state.firstPassShard) await chargeCompletedDocumentsFast(this.sql, state);
 
     await this.appendEvent({
       userId: state.run.userId,
@@ -1708,7 +1708,7 @@ export class PostgresRunLedger implements CheckpointStore {
       update documents
       set status = case
             when status = 'pii_blocked' and ${stage} <> 'pii-detect' then status
-            when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
+            when status = 'completed' and ${indexedInRun(this.sql, state, documentId)} then status
             else 'processing'
           end,
           -- A PII (re)scan briefly lifts pii_blocked to 'processing'; chunks
@@ -1766,7 +1766,8 @@ export class PostgresRunLedger implements CheckpointStore {
     if (geoFinalSource && (stage !== "structured-extract" || geoFinalSource.documentId !== documentId ||
       geoFinalSource.runId !== state.run.id || geoFinalSource.projectId !== state.run.projectId ||
       geoFinalSource.orgId !== state.run.orgId)) throw new Error("Geo checkpoint scope mismatch");
-    const completesDocument = stage === "index";
+    // The stage that publishes the document to search: `index`, or `embed` for keyword-only search.
+    const completesDocument = stage === documentSearchableStage(state.run.pipeline);
     // The checkpoint records the document's page count: per-stage page progress at document granularity for stages
     // that finish a document's pages together, without a row per page (shared/run-stage-pages.ts).
     const documentPages = state.documents.find((entry) => entry.id === documentId)?.pageCount;
@@ -1821,7 +1822,7 @@ export class PostgresRunLedger implements CheckpointStore {
             update documents d
             set status = case
                   when status = 'pii_blocked' then status
-                  when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
+                  when status = 'completed' and ${indexedInRun(client, state, documentId)} then status
                   else 'completed'
                 end,
                 updated_at = now()
@@ -1882,7 +1883,7 @@ export class PostgresRunLedger implements CheckpointStore {
         update documents
         set status = case
               when status = 'pii_blocked' then status
-              when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
+              when status = 'completed' and ${indexedInRun(this.sql, state, documentId)} then status
               else ${stage}
             end,
             updated_at = now()
@@ -1909,7 +1910,7 @@ export class PostgresRunLedger implements CheckpointStore {
     });
     state.refreshStats();
 
-    if (stage === "index") {
+    if (completesDocument) {
       const document = state.documents.find((entry) => entry.id === documentId);
       const apiKeyId =
         typeof state.run.stats.apiKeyId === "string"
