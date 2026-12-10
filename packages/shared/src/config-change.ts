@@ -349,8 +349,14 @@ export function isIndexIdentitySetting(value: unknown): value is IndexIdentitySe
  */
 export const VECTOR_SWITCH_SETTINGS = ["embed", "indexVectors"] as const satisfies readonly (keyof PipelineFeatures)[];
 
+/**
+ * The search-index switches: the vector switches and keyword-only indexing. `searchIndex` (none, keyword, hybrid, deep)
+ * is written onto these three, so the reindex command takes it through them.
+ */
+export const SEARCH_INDEX_SWITCH_SETTINGS = [...VECTOR_SWITCH_SETTINGS, "indexKeyword"] as const satisfies readonly (keyof PipelineFeatures)[];
+
 /** Every setting the reindex command takes and a `reindex_required` refusal may name. */
-export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, ...VECTOR_SWITCH_SETTINGS] as const;
+export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, ...SEARCH_INDEX_SWITCH_SETTINGS] as const;
 export type ReindexSetting = (typeof REINDEX_SETTINGS)[number];
 
 export function isReindexSetting(value: unknown): value is ReindexSetting {

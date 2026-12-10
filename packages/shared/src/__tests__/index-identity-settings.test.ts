@@ -84,6 +84,14 @@ describe("reindexProjectSchema", () => {
     expect(reindexProjectSchema.safeParse({}).success).toBe(true);
     expect(reindexProjectSchema.safeParse({ pipeline: { summarize: true } }).success).toBe(false);
     expect(reindexProjectSchema.safeParse({ pipeline: { embed: true, indexVectors: true } }).success).toBe(true);
+    // searchIndex is written onto the three switches, every one of which reindex takes. `none` also turns the page index
+    // off, which is not an index setting: Extract only is a PATCH.
+    for (const level of ["keyword", "hybrid", "deep"] as const) {
+      expect(reindexProjectSchema.safeParse({ pipeline: { searchIndex: level } }).success).toBe(true);
+    }
+    expect(reindexProjectSchema.safeParse({ pipeline: { searchIndex: "none" } }).success).toBe(false);
+    expect(reindexProjectSchema.parse({ pipeline: { searchIndex: "hybrid" } }).pipeline).toMatchObject({ embed: true, indexVectors: true, indexKeyword: false });
+    expect(reindexProjectSchema.safeParse({ pipeline: { indexKeyword: true, embed: false, indexVectors: false } }).success).toBe(true);
     expect(reindexProjectSchema.safeParse({ apply: "new-uploads" }).success).toBe(false);
     expect(reindexProjectSchema.safeParse({ confirmEstimate: "nope" }).success).toBe(false);
   });

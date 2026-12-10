@@ -7,6 +7,7 @@ import {
   isSearchIndexLevel,
   mergePipelineFeatures,
   normalizePipelineFeatures,
+  normalizeStoredPipelineFeatures,
   pipelineFeatureOverridesSchema,
   pipelineFeaturesSchema,
   pipelineFieldsForSearchIndex,
@@ -136,6 +137,31 @@ describe("Fastest without semantic search", () => {
     expect(applyExtractionConfigInput({ quality: "fastest", embed: true })).not.toHaveProperty("indexKeyword", true);
     expect(applyExtractionConfigInput({ quality: "fastest", searchIndex: "none" })).toMatchObject({ embed: false, indexKeyword: false, pageIndex: false });
     expect(applyExtractionConfigInput({ quality: "fastest", searchIndex: "hybrid" })).toMatchObject({ embed: true, indexVectors: true, indexKeyword: false });
+  });
+
+  it("leaves an explicit embed: false Extract only, and a stored pipeline as it was stored", () => {
+    // An explicit embed or indexVectors decides the index: no keyword rows unless asked for.
+    expect(applyExtractionConfigInput({ quality: "fastest", embed: false })).not.toHaveProperty("indexKeyword");
+    expect(normalizePipelineFeatures({ quality: "fastest", embed: false } as never)).toMatchObject({ embed: false, indexVectors: false, indexKeyword: false });
+    expect(normalizePipelineFeatures({ embed: false } as never)).toMatchObject({ embed: false, indexKeyword: false });
+    expect(normalizePipelineFeatures({ quality: "fastest", searchIndex: "none" } as never)).toMatchObject({ embed: false, indexKeyword: false, pageIndex: false });
+    expect(normalizePipelineFeatures({ quality: "fastest", embed: false, searchIndex: "keyword" } as never)).toMatchObject({ embed: false, indexKeyword: true });
+    expect(normalizePipelineFeatures({ quality: "fastest", embed: false, indexKeyword: true } as never)).toMatchObject({ embed: false, indexKeyword: true });
+    // A stored row in the new shape (every switch explicit) keeps its meaning when read back.
+    const stored = { quality: "fastest", embed: false, indexVectors: false, pageIndex: true };
+    expect(normalizeStoredPipelineFeatures(stored as never, "test")).toMatchObject({ embed: false, indexKeyword: false });
+    expect(getPipelineStageOrder(normalizeStoredPipelineFeatures(stored as never, "test"))).not.toContain("embed");
+    // Fastest with nothing else said still gets keyword search.
+    expect(normalizePipelineFeatures({ quality: "fastest" } as never)).toMatchObject({ embed: false, indexKeyword: true });
+  });
+
+  it("drops indexKeyword once embed is on, so an upgrade to hybrid leaves one switch", () => {
+    const keyword = normalizePipelineFeatures({ searchIndex: "keyword" } as never);
+    const upgraded = mergePipelineFeatures(keyword, { embed: true, indexVectors: true });
+    expect(upgraded).toMatchObject({ embed: true, indexVectors: true, indexKeyword: false });
+    // A later embed: false is Extract only again, not keyword.
+    expect(mergePipelineFeatures(upgraded, { embed: false, indexVectors: false })).toMatchObject({ embed: false, indexVectors: false, indexKeyword: false });
+    expect(normalizePipelineFeatures({ embed: true, indexKeyword: true } as never).indexKeyword).toBe(false);
   });
 
   it("keeps an explicit indexKeyword choice", () => {

@@ -360,8 +360,12 @@ export function convertExtractionConfigInput<T>(source: T, options: { preferNew?
       const semanticSearch = target === "smartest" || explicitAuto || readScans === true;
       next.embed ??= source.indexVectors === true || semanticSearch;
       next.indexVectors ??= source.embed === false ? false : semanticSearch;
-      // Fastest without embeddings stays keyword-searchable through text-only index rows (no embedding call).
-      if (!searchIndex && !semanticSearch) next.indexKeyword ??= source.markdownExtraction !== false && next.embed === false;
+      // Fastest without embeddings stays keyword-searchable through text-only index rows (no embedding call), unless
+      // the input decides the index itself: an explicit `embed` or `indexVectors` (a stored row carries both, so a
+      // pipeline read back keeps its meaning, and `{ embed: false }` stays Extract only), or a `searchIndex`.
+      if (!searchIndex && !semanticSearch && source.embed === undefined && source.indexVectors === undefined) {
+        next.indexKeyword ??= source.markdownExtraction !== false && next.embed === false;
+      }
       // Native text remains available to keyword search when Fastest skips embeddings.
       if (source.quality === "fastest" && source.markdownExtraction !== false) next.pageIndex ??= true;
     }

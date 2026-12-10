@@ -1196,7 +1196,7 @@ export function normalizePipelineFeatures(
     && vision.modelUri === defaultVisionConfig.modelUri
     && (suppliedBuiltInVision || source?.vision?.modelUri === undefined || source.visionModelFromProfile);
   const { visionModelFromProfile: _storedVisionModelSource, ...settings } = source ?? {};
-  return withChunkPreambleInStep(pipelineFeaturesSchema.parse({
+  return withSearchSwitchesInStep(withChunkPreambleInStep(pipelineFeaturesSchema.parse({
     ...defaultPipelineFeatures,
     ...settings,
     visionModelFromProfile: visionModelFromProfile || undefined,
@@ -1275,7 +1275,16 @@ export function normalizePipelineFeatures(
     ...(source && qualityLevelOfPipeline(source).quality === "smartest" ? { visionFallback: true } : {}),
     // Smartest always keeps page images: the reader and cited-page previews show what the vision model read.
     ...(source && smartestLocksPageImages(source) ? { pageImages: true } : {}),
-  }));
+  })));
+}
+
+/**
+ * `embed` already writes keyword rows (with vectors), so `indexKeyword` is dropped beside it: a pipeline upgraded from
+ * keyword to hybrid then means Extract only again after a later `embed: false`, instead of silently landing on keyword.
+ */
+function withSearchSwitchesInStep(features: PipelineFeatures): PipelineFeatures {
+  if (features.embed && features.indexKeyword) features.indexKeyword = false;
+  return features;
 }
 
 /** A stored `chunkPreamble` wins (the retired `contextual` is stored as `structural`); the boolean mirrors it. */
