@@ -2,7 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORKER_ENTRYPOINT="${ROOT_DIR}/vendor-artifacts/operator-config/worker-host.mjs"
+# The worker host entrypoint is operator-provided: this repository ships the worker library and its checks, not a host
+# program. Point DOCSLURP_WORKER_ENTRYPOINT at the host script, or stage one at the default path below.
+DEFAULT_WORKER_ENTRYPOINT="${ROOT_DIR}/vendor-artifacts/operator-config/worker-host.mjs"
+WORKER_ENTRYPOINT="${DOCSLURP_WORKER_ENTRYPOINT:-${DEFAULT_WORKER_ENTRYPOINT}}"
 # V8 flags must be CLI arguments because Node rejects them in NODE_OPTIONS.
 WORKER_NODE_FLAGS=(--enable-experimental-regexp-engine-on-excessive-backtracks --regexp-backtracks-before-fallback=10000)
 VENV="${DOCSLURP_WORKER_VENV:-${ROOT_DIR}/.venv}"
@@ -153,7 +156,8 @@ if [[ "${DOCSLURP_WORKER_HOST:-external}" != "external" ]]; then
   exit 1
 fi
 if [[ ! -f "$WORKER_ENTRYPOINT" || -L "$WORKER_ENTRYPOINT" ]]; then
-  echo "Hosted worker startup requires a staged worker-host.mjs" >&2
+  echo "[worker-start] error: Hosted worker startup requires a staged worker-host.mjs; no worker host entrypoint found at ${WORKER_ENTRYPOINT} (or it is a symlink)." >&2
+  echo "[worker-start] Provide one by setting DOCSLURP_WORKER_ENTRYPOINT to the absolute path of your worker host script, or by staging it at ${DEFAULT_WORKER_ENTRYPOINT} in the build context (see docs/worker-image.md)." >&2
   exit 1
 fi
 CLAMAV_ENABLED="$(normalize_env_setting "${CLAMAV_ENABLED}")"
