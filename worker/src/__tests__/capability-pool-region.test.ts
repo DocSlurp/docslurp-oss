@@ -1,4 +1,5 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { liveVisionHostRoute } from "@docslurp/shared";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -100,12 +101,12 @@ describe("every in-run vision call is region-checked, page read or not", () => {
 });
 
 describe("speed boost keeps the evidenced allowlist", () => {
-  it("a speedBoost run sends `only` = the profile's stated US and EU hosts with the nitro variant", async () => {
+  it("a speedBoost run sends `only` = the model's measured hosts with the nitro variant", async () => {
     await call("llm://openrouter/z-ai/glm-5.3-flash", { pageRead: true }, undefined, { speedBoost: true });
     // The nitro route is sent as the base model with the speed-boost preferences (throughput ranking, price sort)...
     expect(bodies[0]!.provider).toHaveProperty("preferred_min_throughput");
-    // ...but only among the evidenced hosts.
-    expect(bodies[0]!.provider.only).toEqual(["pareto-inference", "fireworks/flex", "coreweave", "friendli", "inceptron", "deepinfra"]);
+    // ...but only among the measured hosts (never an unmeasured one, never the whole non-China list).
+    expect(bodies[0]!.provider.only).toEqual([...liveVisionHostRoute("z-ai/glm-5.3-flash")!.measured]);
   });
 });
 

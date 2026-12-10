@@ -2,7 +2,8 @@
  * Where each model-serving provider is based, for the China-based provider policy.
  *
  * Source: OpenRouter provider metadata, https://openrouter.ai/api/v1/providers (`headquarters`,
- * `datacenters`), checked 2026-10-29 (117 providers; `fake-provider` and `stealth` omitted). Region:
+ * `datacenters`), checked 2026-10-29 (117 providers; `fake-provider` and `stealth` omitted); rows marked 2026-12-09 were
+ * re-read then for the GLM 5.3 Flash hosts. Region:
  *
  * - `cn`: headquartered in China, or a Chinese-owned company listed under an international entity (named in
  *   `basis`). Its requests are under Chinese jurisdiction whatever its datacenters.
@@ -56,7 +57,7 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "cosine": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "crucible": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "crusoe": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
-  "darkbloom": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "darkbloom": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
   "databricks": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "decart": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "deepgram": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
@@ -64,6 +65,7 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "deepseek": { region: "cn", headquarters: "CN", datacenters: [], basis: "headquarters CN" },
   "dekallm": { region: "other", headquarters: "ID", datacenters: ["ID"], basis: "headquarters ID" },
   "digitalocean": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
+  "doubleword": { region: "other", headquarters: "GB", datacenters: ["US", "AU", "JP", "IN", "DE", "IL", "GB", "FR", "FI", "ES", "IS", "CA", "IE", "NL", "SE", "BE", "IT", "PL", "SG", "KR"], basis: "headquarters GB (OpenRouter metadata 2026-12-09)" },
   "elevenlabs": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "featherless": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "fireworks": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
@@ -83,9 +85,9 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "io-net": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "ionstream": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "krea": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
-  "kt": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "kt": { region: "other", headquarters: "KR", datacenters: ["KR"], basis: "headquarters KR (OpenRouter metadata 2026-12-09)" },
   "liquid": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
-  "makora": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "makora": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
   "mancer": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "mara": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "meta": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
@@ -96,7 +98,7 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "modular": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
   "moonshotai": { region: "cn", headquarters: "SG", datacenters: ["SG"], basis: "Chinese-owned: Moonshot AI (Beijing); listed under its Singapore entity" },
   "morph": { region: "other", headquarters: "US", datacenters: ["US"], basis: "headquarters US" },
-  "near-ai": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "near-ai": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
   "nebius": { region: "other", headquarters: "NL", datacenters: [], basis: "headquarters NL" },
   "nex-agi": { region: "cn", headquarters: "CN", datacenters: ["SG"], basis: "headquarters CN" },
   "nextbit": { region: "other", headquarters: "ES", datacenters: ["ES"], basis: "headquarters ES" },
@@ -119,9 +121,10 @@ export const PROVIDER_REGIONS: Readonly<Record<string, ProviderRegionEntry>> = {
   "quiver": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "recraft": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
   "recursive": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
-  "reka": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
-  "relace": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "reka": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
+  "relace": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
   "respan": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },
+  "river": { region: "other", headquarters: "US", datacenters: ["FI", "IS"], basis: "headquarters US (OpenRouter metadata 2026-12-09)" },
   "runway": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "sail-research": { region: "other", headquarters: "US", datacenters: [], basis: "headquarters US" },
   "sakana": { region: "unknown", headquarters: null, datacenters: [], basis: "no headquarters in OpenRouter metadata" },

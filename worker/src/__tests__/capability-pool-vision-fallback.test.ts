@@ -1,4 +1,5 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { liveVisionHostRoute } from "@docslurp/shared";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -115,8 +116,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
     // same-model step is not sent again: the next model is.
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna"]);
     expect(bodies[1]!.provider.only).toEqual(["amazon-bedrock/us-east-1", "azure/us"]);
-    expect(bodies[0]!.provider.only).toEqual(VISION_GLM_HOSTS);
-    expect(bodies[0]!.provider).toMatchObject({ sort: "price", allow_fallbacks: true });
+    // GLM routes live: every allowed host, in our price order (with no listing read, its measured hosts).
+    expect(bodies[0]!.provider).toMatchObject({ only: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only], order: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.order], allow_fallbacks: true });
     // GLM's list price, so no measured host is priced out; no image fee.
     expect(bodies[0]!.provider.max_price).toEqual(
       expect.objectContaining({ prompt: GLM_53_FLASH_HOST_SET.wide.inputUsdPerMTok, completion: GLM_53_FLASH_HOST_SET.wide.outputUsdPerMTok, image: 0 }));
@@ -175,7 +176,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toMatchObject({ result: { fallbackUsed: true, fallbackReason: "admission", text: "# Page", poolMemberId: "vision.llm.glm-5.3-flash.eu+us" } });
     expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash"]);
-    expect(bodies[0]!.provider.only).toEqual(VISION_GLM_HOSTS);
+    expect(bodies[0]!.provider.only).toEqual([...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only]);
   });
 
   it("narrows a fallback step the gate refuses at the model's list price to its best band before moving on", async () => {
@@ -238,13 +239,13 @@ describe("vision capability pool: the deployment's default fallback", () => {
     expect(automaticCallValueUsd).not.toHaveBeenCalled();
   });
 
-  it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's stated-US hosts, and stamps the member", async () => {
+  it("fails a page read over from Luna to GLM on Luna's routing refusal, on GLM's live hosts, and stamps the member", async () => {
     const { result } = await readPage({ pageRead: true });
     expect((result as { result: unknown }).result).toMatchObject({ fallbackUsed: true, poolMemberId: "vision.llm.glm-5.3-flash.eu+us", text: "# Page" });
     expect(bodies.map((body) => body.model)).toEqual(["openai/gpt-6-luna", "z-ai/glm-5.3-flash"]);
     expect(bodies[0]!.provider.only).toEqual(["amazon-bedrock/us-east-1", "azure/us"]);
-    // The fallback is sent on its pool member's route: GLM's measured hosts under its list price.
-    expect(bodies[1]!.provider.only).toEqual(VISION_GLM_HOSTS);
+    // The fallback is sent on GLM's live route under its list price.
+    expect(bodies[1]!.provider).toMatchObject({ only: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only], order: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.order] });
     expect(VISION_GLM_HOSTS).not.toContain("morph/fp8");
   });
 

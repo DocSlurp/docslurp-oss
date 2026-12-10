@@ -4,13 +4,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { automaticCallMarginDecision, visionAutomaticRoute } from "../automatic-call-margin.js";
 import { poolHostRegion, poolMemberAutomaticRoute, poolMemberCeilings, resolveCapabilityPools, type LlmPoolMember } from "../capability-pools.js";
 import { visionModelTokenPricing, visionInputUsdPerMillion } from "../embedding.js";
-import { setEndpointPricesForTests } from "../endpoint-prices.js";
+import { ENDPOINT_PRICES_REFRESH_MS, lastEndpointPriceListing, parseEndpointListing, refreshEndpointPrices, setEndpointPricesForTests } from "../endpoint-prices.js";
 import { cappedVisionAutomaticRoute } from "../ocr-escalation-routes.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
 import { resetPricingProviderForTests } from "../pricing-provider.js";
 import { isProviderAllowedByRegion, PROVIDER_REGIONS } from "../provider-regions.js";
 import { hostMatchesEndpoint } from "../provider-pools.js";
-import { GLM_53_FLASH_HOST_SET, routedVisionHosts, VISION_HOST_SETS, visionBandCeiling, visionHostSet, visionPrimaryCeiling } from "../vision-host-sets.js";
+import { GLM_53_FLASH_HOST_SET, GPT_6_LUNA_HOST_SET, liveVisionHostAllowed, liveVisionHostRoute, routedVisionHosts, VISION_HOST_SETS, VISION_PAGE_SHAPE, visionBandCeiling, visionHostSet, visionPrimaryCeiling } from "../vision-host-sets.js";
 
 afterEach(() => {
   resetPricingProviderForTests();
@@ -89,7 +89,8 @@ describe("vision host sets", () => {
         && poolHostRegion(endpoint.tag) !== null && PROVIDER_REGIONS[endpoint.tag.split("/")[0]!]?.region !== "cn"
         && perM(endpoint.pricing.prompt) <= set.wide.inputUsdPerMTok + 1e-9 && perM(endpoint.pricing.completion) <= set.wide.outputUsdPerMTok + 1e-9
         && !set.hosts.some((entry) => hostMatchesEndpoint(entry.host, endpoint.tag))
-        && !Object.keys(set.excluded ?? {}).some((excluded) => hostMatchesEndpoint(excluded, endpoint.tag)));
+        && !Object.keys(set.excluded ?? {}).some((excluded) => hostMatchesEndpoint(excluded, endpoint.tag))
+        && !Object.keys(set.denied ?? {}).some((denied) => hostMatchesEndpoint(denied, endpoint.tag)));
       expect(missing.map((endpoint) => endpoint.tag), set.model).toEqual([]);
     }
   });
@@ -175,5 +176,132 @@ describe("vision host sets", () => {
     // An escalation member keeps its one route.
     const ocr = resolveCapabilityPools({ env: {} }).ocr[0] as LlmPoolMember;
     expect(poolMemberCeilings(ocr)).toHaveLength(1);
+  });
+});
+
+describe("live vision host routing (owner 2026-12-09: many hosts, ranked by live prices)", () => {
+  const GLM = GLM_53_FLASH_HOST_SET.model;
+  const NOW = Date.parse("2026-12-09T18:45:00Z");
+  /** The 2026-12-09 GLM listing exactly as OpenRouter served it, parsed by the production parser. */
+  const snapshot = () => {
+    const parsed = parseEndpointListing({ data: { endpoints: listing.endpoints[GLM] } });
+    expect(parsed.complete).toBe(true);
+    return { model: GLM, fetchedAt: NOW, endpoints: parsed.endpoints };
+  };
+  const at = (listed: ReturnType<typeof snapshot>) => liveVisionHostRoute(GLM, { now: NOW, listing: listed })!;
+  const endpoint = (tag: string, input: number, output: number) => ({ endpoint: tag, inputUsdPerMTok: input, outputUsdPerMTok: output, listedPromptUsdPerMTok: input, listedCompletionUsdPerMTok: output });
+
+  it("routes every allowed endpoint of the live listing, service tiers included, minus China, unknown and denied hosts", () => {
+    const route = at(snapshot());
+    expect(route.source).toBe("listing");
+    expect(route.only).toEqual(route.order);
+    // Fireworks' flex tier is reachable only when named; the owner-approved hosts with no single region are routed.
+    for (const host of ["fireworks/flex", "fireworks", "pareto-inference/nvfp4", "near-ai/fp8", "river", "kt", "modal/fp4", "together", "doubleword/fp4"]) {
+      expect(route.only, host).toContain(host);
+    }
+    for (const tag of route.only) {
+      expect(isProviderAllowedByRegion(tag, false), tag).toBe(true);
+      expect(Object.keys(GLM_53_FLASH_HOST_SET.denied!).some((denied) => hostMatchesEndpoint(denied, tag)), tag).toBe(false);
+    }
+    // China-based (z-ai, siliconflow, baidu) never; every denied host has a reason and a date.
+    for (const tag of ["z-ai/fp8", "siliconflow/fp8", "baidu/fp8", "wafer/us", "wafer/nvfp4", "inference-net/us", "venice", "darkbloom/fp4", "relace/fp4"]) {
+      expect(route.only, tag).not.toContain(tag);
+    }
+    for (const [host, denial] of Object.entries(GLM_53_FLASH_HOST_SET.denied!)) {
+      expect(denial.reason.length, host).toBeGreaterThan(10);
+      expect(denial.date, host).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    }
+    // A provider missing from the region table (it could be China-based) is left out until it is reviewed.
+    const unknown = at({ ...snapshot(), endpoints: [...snapshot().endpoints, { ...snapshot().endpoints[0]!, endpoint: "brand-new-host" }] });
+    expect(unknown.only).not.toContain("brand-new-host");
+  });
+
+  it("strips no allowed host through max_price: every allowed endpoint within the wide band is routed, only dearer ones are left out", () => {
+    const listed = snapshot();
+    const route = at(listed);
+    for (const entry of listed.endpoints) {
+      if (!liveVisionHostAllowed(GLM_53_FLASH_HOST_SET, entry.endpoint)) continue;
+      const within = entry.listedPromptUsdPerMTok! <= GLM_53_FLASH_HOST_SET.wide.inputUsdPerMTok + 1e-12
+        && entry.listedCompletionUsdPerMTok! <= GLM_53_FLASH_HOST_SET.wide.outputUsdPerMTok + 1e-12;
+      expect(route.only.includes(entry.endpoint), entry.endpoint).toBe(within);
+    }
+    // 2026-12-09: 6 configured hosts before; 13 after, every one measured (the sweep covered every allowed endpoint).
+    expect(routedVisionHosts(GLM_53_FLASH_HOST_SET)).toHaveLength(6);
+    expect(route.only).toHaveLength(13);
+    expect(route.unmeasured).toEqual([]);
+  });
+
+  it("orders hosts by price at the page shape (input-heavy), not by input or output price alone", () => {
+    // Page shape 2,500 in / 1,000 out: A 525, B 575, C 600 (USD per million reads). C has the cheapest input, B the
+    // cheapest output; A is cheapest per page.
+    const route = at({ model: GLM, fetchedAt: NOW, endpoints: [
+      { ...endpoint("deepinfra/fp4", 0.04, 0.5), priced: true, overrides: [] },
+      { ...endpoint("coreweave/nvfp4", 0.15, 0.2), priced: true, overrides: [] },
+      { ...endpoint("pareto-inference/nvfp4", 0.05, 0.4), priced: true, overrides: [] },
+    ] });
+    expect(VISION_PAGE_SHAPE).toEqual({ input: 2_500, output: 1_000 });
+    expect(route.order).toEqual(["pareto-inference/nvfp4", "coreweave/nvfp4", "deepinfra/fp4"]);
+  });
+
+  it("never makes an unmeasured host first choice: it is tried only after every measured host, and the gate prices the measured one", () => {
+    // A new endpoint at a tenth of the price (darkbloom read -17 on 2026-12-09 while undercutting Pareto Inference).
+    setEndpointPricesForTests({ [GLM]: { endpoints: [
+      endpoint("groq", 0.005, 0.02), endpoint("pareto-inference/nvfp4", 0.0585, 0.235), endpoint("coreweave/nvfp4", 0.12, 0.38),
+    ] } });
+    const route = liveVisionHostRoute(GLM)!;
+    expect(route.measured).toEqual(["pareto-inference/nvfp4", "coreweave/nvfp4"]);
+    expect(route.unmeasured).toEqual(["groq"]);
+    expect(route.order).toEqual(["pareto-inference/nvfp4", "coreweave/nvfp4", "groq"]);
+    installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
+    const capped = cappedVisionAutomaticRoute(`llm://openrouter/${GLM}`, visionPrimaryCeiling(GLM));
+    expect(capped).toMatchObject({ hosts: route.only, order: route.order, failover: "price-sorted" });
+    const decision = automaticCallMarginDecision("page-transcription", capped, { env: {} });
+    expect(decision).toMatchObject({ priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0585, outputUsdPerMTok: 0.235 } });
+  });
+
+  it("counts only exact measured endpoints as measured: a provider's new variant waits behind them, a denied host's variant never routes", () => {
+    // 2026-12-09 evening: Fireworks listed spot endpoints (spot/flex at $0.0375/$0.125, below every measured host).
+    const route = at({ model: GLM, fetchedAt: NOW, endpoints: [
+      { ...endpoint("fireworks/spot/flex", 0.0375, 0.125), priced: true, overrides: [] },
+      { ...endpoint("fireworks/spot", 0.075, 0.25), priced: true, overrides: [] },
+      { ...endpoint("fireworks/us/spot", 0.1125, 0.375), priced: true, overrides: [] },
+      { ...endpoint("fireworks/flex", 0.075, 0.25), priced: true, overrides: [] },
+      { ...endpoint("pareto-inference/nvfp4", 0.0585, 0.235), priced: true, overrides: [] },
+    ] });
+    expect(route.order).toEqual(["pareto-inference/nvfp4", "fireworks/flex", "fireworks/spot/flex", "fireworks/spot"]);
+    expect(route.unmeasured).toEqual(["fireworks/spot/flex", "fireworks/spot"]);
+  });
+
+  it("keeps routing on the last good listing when a refresh fails or the listing ages, and never falls back to a single host", async () => {
+    // No listing read yet: every configured measured host, in configured order.
+    const configured = liveVisionHostRoute(GLM)!;
+    expect(configured.source).toBe("configured");
+    expect(configured.only.length).toBeGreaterThan(1);
+    // Exact measured endpoints, so a provider's unmeasured variant is not reached through its slug.
+    expect(configured.only).toEqual(expect.arrayContaining(["pareto-inference/nvfp4", "fireworks/flex", "coreweave/nvfp4", "friendli/zdr", "inceptron/fp8", "deepinfra/fp4", "near-ai/fp8", "kt"]));
+    // A good read, then a failed one: the last good listing keeps routing.
+    const good = { ok: true, status: 200, headers: new Headers(), text: async () => JSON.stringify({ data: { endpoints: listing.endpoints[GLM] } }) } as unknown as Response;
+    let calls = 0;
+    const flaky = (async () => { calls += 1; if (calls > 1) throw new Error("listing down"); return good; }) as unknown as typeof fetch;
+    expect(await refreshEndpointPrices(GLM, { fetch: flaky, now: () => NOW, force: true })).toBe(true);
+    expect(await refreshEndpointPrices(GLM, { fetch: flaky, now: () => NOW + 10 * 60_000, force: true })).toBe(false);
+    const later = NOW + 6 * 3_600_000;
+    expect(lastEndpointPriceListing(GLM, later)?.fetchedAt).toBe(NOW);
+    const stale = liveVisionHostRoute(GLM, { now: later })!;
+    expect(stale.source).toBe("listing");
+    expect(stale.only.length).toBeGreaterThan(1);
+    // A listing with no measured host left (a garbled read) does not narrow the route either.
+    const garbled = liveVisionHostRoute(GLM, { now: NOW, listing: { model: GLM, fetchedAt: NOW, endpoints: [{ ...endpoint("groq", 0.01, 0.02), priced: true, overrides: [] }] } })!;
+    expect(garbled.source).toBe("configured");
+    expect(garbled.only.length).toBeGreaterThan(1);
+  });
+
+  it("refreshes listings on a short cadence", () => {
+    expect(ENDPOINT_PRICES_REFRESH_MS).toBeLessThanOrEqual(5 * 60_000);
+  });
+
+  it("keeps GPT-6 Luna on its configured hosts: its measured hosts are unlisted regional endpoints", () => {
+    expect(GPT_6_LUNA_HOST_SET.live).toBeFalsy();
+    expect(liveVisionHostRoute(GPT_6_LUNA_HOST_SET.model)).toMatchObject({ source: "configured", only: routedVisionHosts(GPT_6_LUNA_HOST_SET) });
   });
 });

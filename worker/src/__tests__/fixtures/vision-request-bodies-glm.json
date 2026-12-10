@@ -37,14 +37,37 @@
         "request": 0
       },
       "only": [
-        "pareto-inference",
+        "pareto-inference/nvfp4",
         "fireworks/flex",
-        "coreweave",
-        "friendli",
-        "inceptron",
-        "deepinfra"
+        "coreweave/nvfp4",
+        "friendli/zdr",
+        "inceptron/fp8",
+        "deepinfra/fp4",
+        "fireworks",
+        "near-ai/fp8",
+        "river",
+        "kt",
+        "modal/fp4",
+        "together",
+        "doubleword/fp4",
+        "particle-ai/nvfp4"
       ],
-      "sort": "price"
+      "order": [
+        "pareto-inference/nvfp4",
+        "fireworks/flex",
+        "coreweave/nvfp4",
+        "friendli/zdr",
+        "inceptron/fp8",
+        "deepinfra/fp4",
+        "fireworks",
+        "near-ai/fp8",
+        "river",
+        "kt",
+        "modal/fp4",
+        "together",
+        "doubleword/fp4",
+        "particle-ai/nvfp4"
+      ]
     },
     "stream": true,
     "stream_options": {

@@ -40,6 +40,7 @@ import {
   type PageMode,
 } from "./pricing-provider.js";
 import { hostMatchesEndpoint } from "./provider-pools.js";
+import { VISION_PAGE_SHAPE } from "./vision-host-sets.js";
 
 
 /**
@@ -222,6 +223,11 @@ export interface AutomaticCallRoute {
    * dearest reachable host.
    */
   readonly failover?: "price-sorted";
+  /**
+   * The `provider.order` the request sends (vision-host-sets.ts `liveVisionHostRoute`): with `price-sorted`, the
+   * first-choice host is the first reachable host in this order rather than the cheapest one.
+   */
+  readonly order?: readonly string[] | null;
 }
 
 /** Why the system makes the call: what the provider's billed value may depend on (a retry may bill nothing new). */
@@ -263,7 +269,7 @@ const validPrice = (price: TokenPrice | null | undefined): price is TokenPrice =
   && Number.isFinite(price.outputUsdPerMTok) && price.outputUsdPerMTok >= 0;
 
 /** Tokens of a typical page read, used only to rank hosts the way OpenRouter's price sort does. */
-const PAGE_SHAPE = Object.freeze({ input: 2_500, output: 1_000 });
+const PAGE_SHAPE = VISION_PAGE_SHAPE;
 
 /**
  * The highest price the route can be billed at `at`, or the reason it is unknown. Each component (input, output) is
@@ -307,7 +313,13 @@ export function automaticRouteWorstPrice(
   if (reachable.length === 0) return cap ? fromCap("cap") : { unknown: "no listed endpoint the route allows" };
   if (reachable.some((endpoint) => !endpoint.priced)) return cap ? fromCap("cap") : { unknown: "an allowed endpoint has an unreadable price" };
   let input = 0, output = 0, requestUsd = 0, imageUsd = 0;
-  let firstChoice: { weight: number; input: number; output: number; requestUsd: number; imageUsd: number } | null = null;
+  let firstChoice: { rank: number; weight: number; input: number; output: number; requestUsd: number; imageUsd: number } | null = null;
+  const order = route.order?.map((host) => host.trim().toLowerCase()) ?? null;
+  // A host's place in the request's `order` (Infinity when the route sends none, or names it nowhere).
+  const rankOf = (endpoint: string) => {
+    const index = order ? order.findIndex((host) => host === endpoint || hostMatchesEndpoint(host, endpoint)) : -1;
+    return index < 0 ? Number.POSITIVE_INFINITY : index;
+  };
   for (const endpoint of reachable) {
     const floored = withPriceScheduleFloor(model, endpoint.endpoint, options.at, endpointPriceAt(endpoint, options.at, options.promptTokens));
     const timeVarying = endpoint.overrides.length > 0 || MODEL_PRICE_SCHEDULES.some((schedule) =>
@@ -325,8 +337,9 @@ export function automaticRouteWorstPrice(
     // OpenRouter's price sort, approximated on a page-shaped call (a page image and prompt in, a page of Markdown out).
     const weight = floored.inputUsdPerMTok * PAGE_SHAPE.input + floored.outputUsdPerMTok * PAGE_SHAPE.output
       + (endpoint.requestUsd ?? 0) * 1e6 + (endpoint.imageUsd ?? 0) * 1e6;
-    if (!firstChoice || weight < firstChoice.weight) {
-      firstChoice = { weight, input: floored.inputUsdPerMTok, output: floored.outputUsdPerMTok,
+    const rank = rankOf(endpoint.endpoint);
+    if (!firstChoice || rank < firstChoice.rank || (rank === firstChoice.rank && weight < firstChoice.weight)) {
+      firstChoice = { rank, weight, input: floored.inputUsdPerMTok, output: floored.outputUsdPerMTok,
         requestUsd: endpoint.requestUsd ?? 0, imageUsd: endpoint.imageUsd ?? 0 };
     }
   }
