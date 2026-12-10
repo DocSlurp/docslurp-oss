@@ -60,6 +60,17 @@ export function readTableRegionReads(env: NodeJS.ProcessEnv = process.env): Tabl
   return DEFAULT_TABLE_REGION_READS;
 }
 
+/**
+ * DOCSLURP_TABLE_REGION_SECOND_READ: whether a scanned page's table region read that kept no table, on a page whose OCR
+ * text reads like a table, is read once more on another host (vision-extract readTableRegion): `on` (the default) or `off`.
+ */
+export const TABLE_REGION_SECOND_READ_ENV = "DOCSLURP_TABLE_REGION_SECOND_READ";
+
+export function tableRegionRetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[TABLE_REGION_SECOND_READ_ENV]?.trim().toLowerCase();
+  return !(value === "off" || value === "0" || value === "false");
+}
+
 /** DOCSLURP_TABLE_REGION_MAX_PAGES: the most table regions read per document (default 25, 0 reads none). */
 export function maxTableRegions(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.DOCSLURP_TABLE_REGION_MAX_PAGES?.trim();
@@ -334,6 +345,35 @@ function tokens(text: string): string[] {
   return (text.slice(0, MAX_COMPARED_CHARS).replace(/<[^<>]*>/g, " ").toLowerCase().match(TOKEN) ?? []);
 }
 
+/** Han, Hiragana and Katakana: scripts written without spaces between words. */
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/u;
+const UNSPACED_SPLIT = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+)/u;
+
+/**
+ * Tokens for matching a page's OCR lines with a read table's cells: `tokens`, with each run of a script written without
+ * spaces (Chinese, Japanese) split into overlapping character pairs. Such a run is otherwise one token per line or cell
+ * ("紹興分行地址"), so an OCR line and the cell it was read from share none (the OCR joins cells its line holds that the
+ * table splits) and the read table followed the lines it repeats. Figures inside a run ("西路289號") stay tokens of their own.
+ */
+function rowTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const token of tokens(text)) {
+    if (!UNSPACED.test(token)) { out.push(token); continue; }
+    for (const part of token.split(UNSPACED_SPLIT)) {
+      if (!part) continue;
+      if (!UNSPACED.test(part)) {
+        const rest = part.match(TOKEN);
+        if (rest) out.push(...rest);
+        continue;
+      }
+      const chars = [...part];
+      if (chars.length === 1) out.push(part);
+      for (let index = 0; index + 1 < chars.length; index += 1) out.push(chars[index]! + chars[index + 1]!);
+    }
+  }
+  return out;
+}
+
 type Bag = Map<string, number>;
 
 function bag(list: readonly string[]): Bag {
@@ -443,7 +483,8 @@ const HELD_LINE_MIN_SHARE = 0.9;
  *   block of two or more of its own rows joins across one other line (a section label, a wrapped cell).
  * - Only rows in a table's place are removed; elsewhere only a line of four or more tokens a table holds nearly word for
  *   word (90%) goes. A short matching line elsewhere (a page footer, a heading naming a column) stays.
- * - Fail safe: when a removed line holds a figure no read table holds, nothing is removed and the tables follow the text.
+ * - Fail safe: a line holding a figure no read table holds stays (an OCR misread, or a figure the read left out).
+ * - Chinese and Japanese runs count as overlapping character pairs, since such a line or cell has no spaces.
  * Each table takes the place of its first removed row; a table with no rows follows the text.
  */
 export function replaceFlattenedRows(pageText: string, tableOrTables: string | readonly string[]): string {
@@ -451,16 +492,15 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
 }
 
 /**
- * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false when the fail safe
- * appended them all, when a table found no rows and follows the text (it then repeats what the lines already say), or when
+ * replaceFlattenedRows, also saying whether every table took the place of its rows (`placed`): false
+ * when a table found no rows and follows the text (it then repeats what the lines already say), or when
  * a line half of whose tokens (a figure among them) a table holds stays outside its place (a row the OCR split or misread would then be on the page
  * twice).
  */
 export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
-  const appended = () => ({ text: `${pageText.trimEnd()}\n\n${tables.join("\n\n")}\n`, placed: false });
   if (!tables.length) return { text: pageText, placed: true };
-  const tableBags = tables.map((table) => bag(tokens(table)));
+  const tableBags = tables.map((table) => bag(rowTokens(table)));
   const lines = pageText.split("\n");
   const rowOf: number[] = [];
   const held: boolean[] = [];
@@ -468,7 +508,7 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   // (a title naming a column holds no figure).
   const nearRow: boolean[] = [];
   for (const line of lines) {
-    const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(tokens(line));
+    const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(rowTokens(line));
     const size = bagSize(lineBag);
     let best = -1;
     let bestShare = 0;
@@ -481,6 +521,11 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
     nearRow.push(size >= FLATTENED_ROW_MIN_TOKENS && bestShare >= LEFTOVER_ROW_MIN_SHARE
       && [...lineBag.keys()].some((token) => NUMERIC_TOKEN.test(token) && tableBags[best]!.has(token)));
   }
+  // The last line of a paragraph whose lines above are not rows is prose that quotes a cell (a sentence the table repeats),
+  // not a row: it stays.
+  const tails = lines.flatMap((line, index) => index > 0 && line.trim() && lines[index - 1]!.trim() && rowOf[index - 1]! < 0
+    && !lines[index + 1]?.trim() ? [index] : []);
+  for (const index of tails) { rowOf[index] = -1; held[index] = false; nearRow[index] = false; }
   // Blocks: runs of one table's rows separated only by blank lines.
   type Block = { table: number; start: number; end: number; rows: number; gapBefore: number };
   const blocks: Block[] = [];
@@ -507,10 +552,12 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
     placeAt.set(blocks[first]!.start, table);
   }
   lines.forEach((_line, index) => { if (held[index] && !placeAt.has(index)) remove.add(index); });
-  // Fail safe: every figure a removed line held must be in a read table.
-  const tableFigures = new Set(tables.flatMap((table) => tokens(table).filter((token) => NUMERIC_TOKEN.test(token))));
-  for (const index of remove) {
-    if (tokens(lines[index]!).some((token) => NUMERIC_TOKEN.test(token) && !tableFigures.has(token))) return appended();
+  // Fail safe: every figure a removed line held must be in a read table. A line holding one the tables do not (an OCR
+  // misread, or a figure the read left out) stays where it is; the other rows still go, so one such line no longer leaves
+  // every row on the page beside the table that repeats it.
+  const tableFigures = new Set(tables.flatMap((table) => rowTokens(table).filter((token) => NUMERIC_TOKEN.test(token))));
+  for (const index of [...remove]) {
+    if (rowTokens(lines[index]!).some((token) => NUMERIC_TOKEN.test(token) && !tableFigures.has(token))) remove.delete(index);
   }
   const out: string[] = [];
   lines.forEach((line, index) => {
