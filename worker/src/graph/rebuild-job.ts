@@ -16,6 +16,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { refreshProjectCommunities } from "./communities.js";
 import { extractDocumentGraph } from "./extract.js";
 import { replaceDocumentGraph } from "./graph-store.js";
+import { kgSearchBestEffort, lanceKgSearchIndex, type KgSearchIndex } from "../stages/lancedb-kg-search.js";
 import { persistScopedUsageEvents } from "../db/usage-event-store.js";
 import { allowHostedCallForProject, openRouterTextCall, runWithPrivacyAuditScope } from "../lib/privacy-guard.js";
 import { runWithProviderRateScope, projectProviderScope } from "../lib/provider-rate-limit.js";
@@ -33,6 +34,8 @@ export interface GraphJobRunnerOptions {
   leaseMs?: number;
   /** Documents extracted at once. */
   concurrency?: number;
+  /** Optional override for the derived LanceDB kg_search index (defaults to LanceDB). */
+  kgSearch?: KgSearchIndex | null;
 }
 
 type GraphJobRow = {
@@ -145,6 +148,8 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
     call: openRouterTextCall("graph-extraction", job.model),
   }) ? textModelApiKey(config.openRouterApiKey, job.model) : undefined;
 
+  const kgSearch = options.kgSearch === undefined ? lanceKgSearchIndex(sql) : options.kgSearch;
+
   console.log(`[graph-job] started job=${job.id} project=${job.project_id} mode=${job.mode} depth=${graphConfig.depth}`);
 
   if (job.phase === "extracting" || job.phase === "queued") {
@@ -165,6 +170,7 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
 
       const progress: JobProgress = { processed: 0, failed: 0, windows: 0, inputTokens: 0, outputTokens: 0, costCents: 0 };
       const usage: Array<WorkerAiUsageInput & { id?: string }> = [];
+      const affectedNodeIds = new Set<string>();
       await Promise.all(documents.map(async (document) => {
         try {
           const chunks = await sql<{ id: string; text: string; page_number: number | null }[]>`
@@ -209,7 +215,7 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
               },
             },
           });
-          await replaceDocumentGraph(sql, {
+          const written = await replaceDocumentGraph(sql, {
             projectId: job.project_id,
             userId: job.user_id,
             runId: null,
@@ -217,6 +223,7 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
             configHash: job.config_hash,
             graph,
           });
+          for (const nodeId of written.affectedNodeIds) affectedNodeIds.add(nodeId);
           progress.processed += 1;
           progress.windows += graph.windows;
           // Stored with a fallback hash, so the next stale rebuild retries the model.
@@ -248,6 +255,10 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
           console.warn(`[graph-job] document failed job=${job.id} document=${document.id} error=${error instanceof Error ? error.message : String(error)}`);
         }
       }));
+      if (kgSearch && affectedNodeIds.size > 0) {
+        await kgSearchBestEffort("syncNodes", { projectId: job.project_id }, () =>
+          kgSearch.syncNodes({ orgId: job.org_id, projectId: job.project_id }, [...affectedNodeIds]));
+      }
       await persistJobUsage(sql, job, usage);
 
       cursor = documents[documents.length - 1]!.id;
@@ -324,6 +335,10 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
           },
         },
       });
+      if (kgSearch) {
+        await kgSearchBestEffort("replaceCommunities", { projectId: job.project_id }, () =>
+          kgSearch.replaceCommunities({ orgId: job.org_id, projectId: job.project_id }));
+      }
     } finally {
       // Calls that completed before a failure are still persisted.
       await persistJobUsage(sql, job, usage);

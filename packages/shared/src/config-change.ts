@@ -157,7 +157,7 @@ const TIER_RANK: Record<ChartExportTier, number> = { off: 0, free: 1, models: 2 
 
 const toggled = (key: "summarize" | "pageIndex" | "propositionIndex" | "graphRag" | "graphCommunitySummaries" | "entityIndex" |
   "htmlExtraction" | "markdownExtraction" | "preserveTables" | "preserveCode" | "preserveImages" | "pdfRegionExtraction" |
-  "visionFallback" | "embed" | "indexVectors"): FieldImpact =>
+  "visionFallback" | "embed" | "indexVectors" | "indexKeyword"): FieldImpact =>
   (before, after) => (after[key] && !before[key] ? "reindex-recommended" : "new-uploads");
 
 const PII_ACTION_RANK = { flag_for_review: 1, redact_artifacts: 2, block_indexing: 3, block_document: 4 } as const;
@@ -218,6 +218,7 @@ export const PIPELINE_FIELD_IMPACT: Record<keyof PipelineFeatures, FieldImpact> 
   pdfRegionExtraction: toggled("pdfRegionExtraction"),
   embed: toggled("embed"),
   indexVectors: toggled("indexVectors"),
+  indexKeyword: toggled("indexKeyword"),
   // Compared as the tiers that run for the caller's surface (an unset tier resolves to its origin default). Moving up a
   // tier (off -> free, free -> models) or gaining formats or diagrams while on recommends a reindex: billed for
   // `models` (priced by chartExportCredits), free otherwise. Turning it down or off applies to new uploads only.
@@ -348,8 +349,14 @@ export function isIndexIdentitySetting(value: unknown): value is IndexIdentitySe
  */
 export const VECTOR_SWITCH_SETTINGS = ["embed", "indexVectors"] as const satisfies readonly (keyof PipelineFeatures)[];
 
+/**
+ * The search-index switches: the vector switches and keyword-only indexing. `searchIndex` (none, keyword, hybrid, deep)
+ * is written onto these three, so the reindex command takes it through them.
+ */
+export const SEARCH_INDEX_SWITCH_SETTINGS = [...VECTOR_SWITCH_SETTINGS, "indexKeyword"] as const satisfies readonly (keyof PipelineFeatures)[];
+
 /** Every setting the reindex command takes and a `reindex_required` refusal may name. */
-export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, ...VECTOR_SWITCH_SETTINGS] as const;
+export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, ...SEARCH_INDEX_SWITCH_SETTINGS] as const;
 export type ReindexSetting = (typeof REINDEX_SETTINGS)[number];
 
 export function isReindexSetting(value: unknown): value is ReindexSetting {

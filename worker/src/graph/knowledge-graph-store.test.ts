@@ -1,10 +1,16 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import type { PGlite } from "@electric-sql/pglite";
+import { connect } from "@lancedb/lancedb";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultGraphConfig, graphConfigFingerprint, normalizePipelineFeatures } from "@docslurp/shared";
 
 import { replaceDocumentGraph } from "./graph-store.js";
+import { PostgresKnowledgeGraph } from "./knowledge-graph-store.js";
 vi.mock("./graph-store.js", async (original) => {
   const actual = await original<typeof import("./graph-store.js")>();
   return { ...actual, replaceDocumentGraph: vi.fn(actual.replaceDocumentGraph) };
@@ -16,6 +22,7 @@ vi.mock("../lib/ai.js", () => ({ generateOpenRouterText: vi.fn() }));
 import type { Config } from "../config.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { GraphEnrichStage } from "../stages/graph-enrich.js";
+import { lanceMaintenancePool } from "../stages/lancedb-maintenance-pool.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { Store } from "../db/store.js";
 import { Maintenance } from "../db/maintenance.js";
@@ -31,8 +38,14 @@ let db: PGlite;
 let server: PGLiteSocketServer;
 let sql: postgres.Sql<Record<string, unknown>>;
 let store: Store;
+// The project's keyword index of graph entities lives under the LanceDB root: a throwaway one, never the deployment's.
+let kgRoot: string;
+let previousLanceDbUri: string | undefined;
 
 beforeAll(async () => {
+  previousLanceDbUri = process.env.LANCEDB_URI;
+  kgRoot = await mkdtemp(path.join(tmpdir(), "docslurp-kg-store-"));
+  process.env.LANCEDB_URI = kgRoot;
   db = await createMigratedDatabase();
   const served = await serveOnRandomPort(db);
   server = served.server;
@@ -49,12 +62,19 @@ beforeAll(async () => {
 }, 60_000);
 
 afterAll(async () => {
+  if (previousLanceDbUri === undefined) delete process.env.LANCEDB_URI;
+  else process.env.LANCEDB_URI = previousLanceDbUri;
+  await lanceMaintenancePool().idle();
+  await rm(kgRoot, { recursive: true, force: true });
   await store?.close();
   await server?.stop();
   await db?.close();
 });
 
 beforeEach(async () => {
+  // Rows are wiped below without going through the graph store, so its keyword index starts empty too.
+  await lanceMaintenancePool().idle();
+  await rm(path.join(kgRoot, "o1"), { recursive: true, force: true });
   vi.mocked(generateOpenRouterText).mockReset();
   await sql`update projects set pipeline = ${sql.json({ entityIndex: true })} where id = 'w'`;
   await sql`delete from graph_jobs`;
@@ -169,6 +189,54 @@ describe("project knowledge graph persistence", () => {
     expect(mentions.every((mention) => mention.document_id === "copy" && mention.chunk_id !== "source-c0")).toBe(true);
     expect(await sql`select document_id from kg_document_state`).toEqual([{ document_id: "copy" }]);
     expect(generateOpenRouterText).not.toHaveBeenCalled();
+  });
+
+  it("re-syncs the nodes of already-extracted documents page by page, each node once", async () => {
+    const documentIds = Array.from({ length: 1_203 }, (_, index) => `doc-${index}`);
+    await seedDocument("d1", "Copper Works supplies Silver Labs.");
+    await sql`insert into kg_nodes (id, project_id, run_id, user_id, canonical_name, normalized_name, entity_type, mention_count)
+      values ('shared-node', 'w', 'run-d1', 'u1', 'Shared', 'shared', 'org', 1)`;
+    await sql`insert into chunk_entities (chunk_id, project_id, run_id, user_id, node_id, entity_name, entity_type, mention_count)
+      values ('d1-c0', 'w', 'run-d1', 'u1', 'shared-node', 'Shared', 'org', 1)`;
+    const syncNodes = vi.fn(async () => undefined);
+    const graph = new PostgresKnowledgeGraph(sql, { kgSearch: { syncNodes, replaceCommunities: vi.fn(async () => undefined) } });
+    // d1 sits in the first and (as a duplicate) the last page; its node is synced once.
+    await graph.syncKgSearchDocuments({ orgId: "o1", projectId: "w" }, ["d1", ...documentIds, "d1"]);
+    expect(syncNodes).toHaveBeenCalledTimes(1);
+    expect(syncNodes).toHaveBeenCalledWith({ orgId: "o1", projectId: "w" }, ["shared-node"]);
+  });
+
+  it("indexes the entities and communities a run writes in the project's kg_search table", async () => {
+    await seedDocument("d1", "Copper Works supplies Silver Labs and Gold Mills.");
+    await sql`update project_runs set artifacts = ${sql.json({ "d1:embeddings": "s3://test/u1/run-d1/embeddings/d1.json" })} where id = 'run-d1'`;
+    const run = await store.loadRun("run-d1");
+    run.pipeline = normalizePipelineFeatures({ entityIndex: true, graphCommunitySummaries: true });
+    const state = WorkflowState.create(run, await store.loadDocumentsForRun(run.id));
+    state.store = store;
+    const storage = {
+      bucket: "test",
+      getJson: vi.fn(async () => ({ chunks: [] })),
+      putJson: vi.fn(async () => {}),
+      uri: (key: string) => `s3://test/${key}`,
+    };
+    const config = { textGenerationModel: "test-model", openRouterApiKey: "" } as Config;
+    await new GraphEnrichStage({} as CommandRunner, storage as unknown as ArtifactStore, config).run(state);
+
+    const names = (await sql<{ name: string }[]>`select canonical_name as name from kg_nodes`).map((row) => row.name).sort();
+    expect(names.length).toBeGreaterThan(1);
+    const conn = await connect(`${kgRoot}/o1/w/kg`);
+    try {
+      const table = await conn.openTable("kg_search");
+      const rows = await table.query().limit(10_000).toArray() as Array<{ kind: string; text: string; projectId: string }>;
+      table.close();
+      expect(rows.every((row) => row.projectId === "w")).toBe(true);
+      expect(rows.filter((row) => row.kind === "node").map((row) => row.text).sort()).toEqual(names);
+      const communities = await sql<{ id: string }[]>`select id from kg_communities`;
+      expect(rows.filter((row) => row.kind === "community")).toHaveLength(communities.length);
+      expect(communities.length).toBeGreaterThan(0);
+    } finally {
+      conn.close();
+    }
   });
 
   it("persists reciprocal directed edges separately and merges reversed co-mentions", async () => {

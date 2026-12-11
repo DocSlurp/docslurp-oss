@@ -4,6 +4,7 @@ import { disposePendingAssetLedger } from "../db/document-asset-ledger.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
 import type { GeoFinalSource } from "../db/geo-final-source.js";
 import { recordExtractorFallback } from "../lib/extractor-fallback.js";
+import { documentSearchableStage } from "@docslurp/shared";
 import { reportException, initializeWorkerErrorReporting } from "@docslurp/shared/error-reporting";
 import { createHash } from "node:crypto";
 
@@ -439,9 +440,9 @@ export async function runDocumentStage(
 
       if (state.store) {
         await state.store.completeDocumentStage(state, document.id, stageName, artifactUri, stats, result.geoFinalSource);
-        // The index checkpoint publishes the document to search. Its pages reach the run row with the next progress
+        // The searchable stage's checkpoint (`index`, or `embed` for keyword-only search) publishes the document to search. Its pages reach the run row with the next progress
         // checkpoint (no statement of their own); a checkpoint that was already complete added them before.
-        if (stageName === "index" && !completedBefore) state.pendingSearchablePages += Math.max(1, document.pageCount);
+        if (stageName === documentSearchableStage(state.run.pipeline) && !completedBefore) state.pendingSearchablePages += Math.max(1, document.pageCount);
         await noteDocumentStageComplete(state, stageName, document.pageCount);
         if (needsDocumentProgressCheckpoint(state)) await state.store.updateProgress(state);
         await state.store.appendEvent(

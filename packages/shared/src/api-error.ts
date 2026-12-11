@@ -454,7 +454,7 @@ export function publicApiErrorDetails(details: unknown): ApiErrorDetails | undef
 }
 
 /** Lockable settings (`REINDEX_SETTINGS` in config-change.ts; repeated here so this module stays leaf-level). */
-const LOCKED_INDEX_SETTINGS: ReadonlySet<string> = new Set(["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends", "embed", "indexVectors"]);
+const LOCKED_INDEX_SETTINGS: ReadonlySet<string> = new Set(["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends", "embed", "indexVectors", "indexKeyword"]);
 
 /**
  * A `reindex_required` refusal's `details.reindex`: the locked settings the change altered, the re-index work it

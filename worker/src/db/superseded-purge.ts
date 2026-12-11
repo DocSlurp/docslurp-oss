@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -24,6 +25,8 @@ import { deleteLanceDbRecords } from "../stages/lancedb-writer.js";
 import { legacyEmbeddingLocations, legacyOrgTable } from "../stages/lancedb-legacy-layout.js";
 import { lanceDbMaintenanceSettings, requestLanceDbMaintenance, requireLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
 import { markLanceDbHistoryPruneDue } from "../stages/lancedb-write-queue.js";
+import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
+import { deleteKgSearchRows, dropProjectKgSearch, syncProjectKgNodes } from "../stages/lancedb-kg-search.js";
 
 /**
  * Superseded-version purge.
@@ -421,6 +424,8 @@ export async function purgeSupersededDocuments(
   const archiveTables = await existingTables(sql, ARCHIVE_TABLES);
 
   for (const { id: candidateId, action } of actions) {
+    // `kg_search` follow-up of this document, applied only once its transaction has committed.
+    let kgFollowUp: { doc: ClaimedDocument; targets: KgSearchTarget[] } | null = null;
     try {
       await sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
@@ -465,7 +470,7 @@ export async function purgeSupersededDocuments(
         if (!graphLock?.acquired) return;
 
         if (action === "archive") {
-          await archiveDocument(client, doc, options, deleteVectorRows, archiveTables);
+          kgFollowUp = { doc, targets: await archiveDocument(client, doc, options, deleteVectorRows, archiveTables) };
           result.archived = (result.archived ?? 0) + 1;
           return;
         }
@@ -475,6 +480,7 @@ export async function purgeSupersededDocuments(
         // is gone. Its own derived rows are still removed.
         if (!doc.vectors_shared) await deleteDocumentVectors(client, doc, options, deleteVectorRows);
         await deleteDocumentSummaries(client, doc, options, deleteVectorRows);
+        if (!doc.vectors_shared) await forgetDocumentVectorWrites(client, doc);
         // Partial reprocesses copy stage outputs but point at this version's
         // storage artifacts; their vectors are their own, so only the
         // artifacts stay.
@@ -486,7 +492,7 @@ export async function purgeSupersededDocuments(
         for (const table of tables) {
           await client`delete from ${client(table)} where document_id = ${doc.id}`;
         }
-        await refreshKnowledgeGraphNodes(client, kgNodeIds);
+        const kgTargets = await refreshKnowledgeGraphNodes(client, kgNodeIds, documentKgSearch(doc, options));
         await client`update documents set purged_at = now() where id = ${doc.id}`;
         // This version may have held the last live reference to artifacts it
         // reused from an older (possibly already purged) version.
@@ -515,13 +521,16 @@ export async function purgeSupersededDocuments(
           });
         }
         result.purged += 1;
+        kgFollowUp = { doc, targets: kgTargets };
       });
     } catch (error) {
+      kgFollowUp = null;
       result.failed += 1;
       console.warn(
         `[superseded-purge] failed error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
       );
     }
+    if (kgFollowUp) await applyDocumentKgSearchFollowUp(sql, kgFollowUp);
     await flushHistoryPrunes(sql);
   }
 
@@ -531,24 +540,92 @@ export async function purgeSupersededDocuments(
   return result;
 }
 
-/** Deletes a document's rows from its project's LanceDB database(s). */
+/** After a purge or archive committed: the `kg_search` follow-up, with a failed erasure kept durable for retry. */
+async function applyDocumentKgSearchFollowUp(
+  sql: Sql<Record<string, unknown>>,
+  followUp: { doc: ClaimedDocument; targets: KgSearchTarget[] },
+): Promise<void> {
+  const failures = await applyKgSearchFollowUp(sql, followUp.targets);
+  try {
+    await queueKgSearchErasureRetry(sql, followUp.doc, failures);
+  } catch (error) {
+    console.error(
+      `[kg-search] status=erasure-retry-not-queued document=${followUp.doc.id} project=${followUp.doc.project_id} ` +
+        `action=manual-reconciliation-required error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+    );
+  }
+}
+
+/**
+ * Deletes a document's rows from its project's LanceDB database(s), and forgets where they were written.
+ *
+ * The tables are found three ways, de-duplicated by `(uri, table)`: `vector_indexes` (written by the `index` stage),
+ * the embedding space of `documents.lexical_index_key` (`<runId>:<model>:<dimensions>`, stamped by a keyword-only
+ * run, which has no `index` stage and so no `vector_indexes` row), and the document's `vector_index_outbox` jobs (the
+ * write queue keeps a written text job as the record of where its rows live). An expired extract's delete is strict
+ * (`purgeHistory`): its text must not survive in the table's older versions.
+ */
 async function deleteDocumentVectors(
   client: Sql<Record<string, unknown>>,
   doc: ClaimedDocument,
   options: SupersededPurgeOptions,
   deleteVectorRows: DeleteVectorRows,
 ): Promise<void> {
+  const purgeHistory = Boolean(doc.source_key?.startsWith("extracts/"));
+  for (const location of await documentVectorLocations(client, doc, options)) {
+    const outcome = await deleteVectorRows({ uri: location.uri, table: location.table, documentIds: [doc.id], ...(purgeHistory ? { purgeHistory } : {}) });
+    if (outcome !== "missing") scheduleHistoryPrune(location);
+  }
+}
+
+/**
+ * After a document's own rows were deleted (and its summaries, which are looked up through the same records): a
+ * queued write must not put them back, and nothing is left for the delete trigger to purge, so the records go.
+ */
+async function forgetDocumentVectorWrites(client: Sql<Record<string, unknown>>, doc: ClaimedDocument): Promise<void> {
+  await client`delete from vector_index_outbox where document_id = ${doc.id} and (org_id is null or org_id = ${doc.org_id})`;
+  if (await lexicalIndexKeyColumnPresent(client)) {
+    await client`update documents set lexical_index_key = null where id = ${doc.id} and lexical_index_key is not null`;
+  }
+}
+
+/** Every LanceDB chunks table that may hold a document's rows (see deleteDocumentVectors), de-duplicated. */
+async function documentVectorLocations(
+  client: Sql<Record<string, unknown>>,
+  doc: ClaimedDocument,
+  options: SupersededPurgeOptions,
+): Promise<VectorLocation[]> {
+  const found = new Map<string, VectorLocation>();
+  const add = (location: VectorLocation) => found.set(locationKey(location), location);
+  const space = (model: string, dimension: number) => VectorNamespaceManager.getEmbeddingLocation(
+    options.lancedbRoot, doc.org_id, doc.project_id, model, dimension,
+  );
   const vectors = await client<VectorIndexRow[]>`
     select distinct backend, embedding_model, dimension from vector_indexes where document_id = ${doc.id}
   `;
-  for (const vector of vectors) {
-    if (vector.backend !== "lancedb") continue;
-    const location = VectorNamespaceManager.getEmbeddingLocation(
-      options.lancedbRoot, doc.org_id, doc.project_id, vector.embedding_model, vector.dimension,
-    );
-    const outcome = await deleteVectorRows({ uri: location.uri, table: location.table, documentIds: [doc.id] });
-    if (outcome !== "missing") scheduleHistoryPrune(location);
+  for (const vector of vectors) if (vector.backend === "lancedb") add(space(vector.embedding_model, vector.dimension));
+  if (await lexicalIndexKeyColumnPresent(client)) {
+    const [row] = await client<{ lexical_index_key: string | null }[]>`select lexical_index_key from documents where id = ${doc.id}`;
+    const lexical = parseLexicalIndexKey(row?.lexical_index_key ?? null);
+    if (lexical) add(space(lexical.model, lexical.dimensions));
   }
+  const outbox = await client<{ lance_uri: string; lance_table: string }[]>`
+    select distinct lance_uri, lance_table from vector_index_outbox where document_id = ${doc.id} and (org_id is null or org_id = ${doc.org_id})
+  `;
+  for (const row of outbox) if (row.lance_uri && row.lance_table) add({ uri: row.lance_uri, table: row.lance_table });
+  return [...found.values()];
+}
+
+/** `<runId>:<model>:<dimensions>` (lexicalIndexKey); the model may itself hold colons. Null when malformed. */
+function parseLexicalIndexKey(key: string | null): { model: string; dimensions: number } | null {
+  if (!key) return null;
+  const first = key.indexOf(":");
+  const last = key.lastIndexOf(":");
+  if (first <= 0 || last <= first + 1) return null;
+  const model = key.slice(first + 1, last);
+  const dimensions = Number(key.slice(last + 1));
+  if (!model || !Number.isInteger(dimensions) || dimensions <= 0) return null;
+  return { model, dimensions };
 }
 
 /**
@@ -569,20 +646,20 @@ async function deleteDocumentSummaries(
   options: SupersededPurgeOptions,
   deleteVectorRows: DeleteVectorRows,
 ): Promise<void> {
-  const spaces = await client<{ embedding_model: string; dimension: number }[]>`
-    select distinct embedding_model, dimension from vector_indexes where document_id = ${doc.id} and backend = 'lancedb'
-  `;
+  const locations = (await documentVectorLocations(client, doc, options)).map((chunks) => VectorNamespaceManager.summariesLocation(chunks));
   if (await tableExists(client, "document_summary_trees")) {
-    spaces.push(...await client<{ embedding_model: string; dimension: number }[]>`
+    const trees = await client<{ embedding_model: string; dimension: number }[]>`
       select embedding_model, dimension from document_summary_trees
       where document_id = ${doc.id} and embedding_model is not null and dimension is not null
-    `);
+    `;
+    for (const tree of trees) {
+      locations.push(VectorNamespaceManager.getEmbeddingLocation(
+        options.lancedbRoot, doc.org_id, doc.project_id, tree.embedding_model, tree.dimension, LANCEDB_SUMMARIES_TABLE,
+      ));
+    }
   }
   const seen = new Set<string>();
-  for (const space of spaces) {
-    const location = VectorNamespaceManager.getEmbeddingLocation(
-      options.lancedbRoot, doc.org_id, doc.project_id, space.embedding_model, space.dimension, LANCEDB_SUMMARIES_TABLE,
-    );
+  for (const location of locations) {
     if (seen.has(location.uri)) continue;
     seen.add(location.uri);
     await deleteVectorRows({ uri: location.uri, table: location.table, documentIds: [doc.id], purgeHistory: true });
@@ -631,15 +708,17 @@ async function archiveDocument(
   options: SupersededPurgeOptions,
   deleteVectorRows: DeleteVectorRows,
   archiveTables: readonly string[],
-): Promise<void> {
+): Promise<KgSearchTarget[]> {
   if (!doc.vectors_shared) await deleteDocumentVectors(client, doc, options, deleteVectorRows);
   await deleteDocumentSummaries(client, doc, options, deleteVectorRows);
+  if (!doc.vectors_shared) await forgetDocumentVectorWrites(client, doc);
   const kgNodeIds = await knowledgeGraphNodesForDocument(client, doc.id);
   for (const table of archiveTables) {
     await client`delete from ${client(table)} where document_id = ${doc.id}`;
   }
-  await refreshKnowledgeGraphNodes(client, kgNodeIds);
+  const kgTargets = await refreshKnowledgeGraphNodes(client, kgNodeIds, documentKgSearch(doc, options));
   await client`update documents set archived_at = now() where id = ${doc.id}`;
+  return kgTargets;
 }
 
 async function artifactKeys(
@@ -732,9 +811,12 @@ export async function knowledgeGraphNodesForDocument(
 export async function refreshKnowledgeGraphNodes(
   sql: Sql<Record<string, unknown>>,
   nodeIds: string[],
-): Promise<void> {
-  if (nodeIds.length === 0 || !(await tableExists(sql, "kg_nodes"))) return;
+  search?: KgSearchRefresh,
+): Promise<KgSearchTarget[]> {
+  if (nodeIds.length === 0 || !(await tableExists(sql, "kg_nodes"))) return [];
   const ids = sql.array([...new Set(nodeIds)]);
+  // What the keyword index needs is known only before the refresh deletes nodes and communities.
+  const nodeTargets = search ? await kgSearchNodeTargets(sql, [...new Set(nodeIds)], search) : [];
   const memberships = await sql<{ community_id: string; node_id: string }[]>`
     select community_id, node_id from kg_community_members where node_id = any(${ids})
   `;
@@ -748,21 +830,201 @@ export async function refreshKnowledgeGraphNodes(
     where e.source_node_id = any(${ids}) or e.target_node_id = any(${ids})
   `;
   await refreshGraphElements(sql, { nodeIds });
-  if (memberships.length === 0) return;
 
-  const survivingNodes = new Set(
-    (await sql<{ id: string }[]>`select id from kg_nodes where id = any(${ids})`).map((row) => row.id),
-  );
-  const edgeIds = [...new Set(relations.map((row) => row.edge_id))];
-  const survivingEdges = new Set(edgeIds.length === 0 ? [] : (
-    await sql<{ id: string }[]>`select id from kg_edges where id = any(${sql.array(edgeIds)})`
-  ).map((row) => row.id));
-  const stale = new Set<string>();
-  for (const row of memberships) if (!survivingNodes.has(row.node_id)) stale.add(row.community_id);
-  for (const row of relations) if (!survivingEdges.has(row.edge_id)) stale.add(row.community_id);
-  if (stale.size === 0) return;
-  // Memberships cascade.
-  await sql`delete from kg_communities where id = any(${sql.array([...stale])})`;
+  const staleCommunities: Array<{ id: string; org_id: string; project_id: string }> = [];
+  if (memberships.length > 0) {
+    const survivingNodes = new Set(
+      (await sql<{ id: string }[]>`select id from kg_nodes where id = any(${ids})`).map((row) => row.id),
+    );
+    const edgeIds = [...new Set(relations.map((row) => row.edge_id))];
+    const survivingEdges = new Set(edgeIds.length === 0 ? [] : (
+      await sql<{ id: string }[]>`select id from kg_edges where id = any(${sql.array(edgeIds)})`
+    ).map((row) => row.id));
+    const stale = new Set<string>();
+    for (const row of memberships) if (!survivingNodes.has(row.node_id)) stale.add(row.community_id);
+    for (const row of relations) if (!survivingEdges.has(row.edge_id)) stale.add(row.community_id);
+    if (stale.size > 0) {
+      const staleIds = sql.array([...stale]);
+      if (search) {
+        staleCommunities.push(...await sql<{ id: string; org_id: string; project_id: string }[]>`
+          select c.id, p.org_id, c.project_id from kg_communities c join projects p on p.id = c.project_id
+          where c.id = any(${staleIds})
+        `);
+      }
+      // Memberships cascade.
+      await sql`delete from kg_communities where id = any(${staleIds})`;
+    }
+  }
+  if (!search) return [];
+
+  // The project's `kg_search` rows follow, but only after the caller commits (`applyKgSearchFollowUp`): LanceDB is
+  // not transactional, and its object-storage I/O (and an erasure's compaction) must never run inside this
+  // transaction or under the project graph lock. Here the targets are only collected, scoped and ownership-checked.
+  const targets = new Map<string, KgSearchTarget>();
+  const target = (orgId: string, projectId: string) => {
+    const key = `${orgId}\u0000${projectId}`;
+    const existing = targets.get(key) ?? {
+      lancedbRoot: search.lancedbRoot, orgId, projectId, nodeIds: [], communityIds: [], strictErase: Boolean(search.strictErase),
+    };
+    targets.set(key, existing);
+    return existing;
+  };
+  for (const nodes of nodeTargets) target(nodes.orgId, nodes.projectId).nodeIds.push(...nodes.nodeIds);
+  for (const community of staleCommunities) {
+    if (search.projectId && (community.project_id !== search.projectId || community.org_id !== search.orgId)) continue;
+    target(community.org_id, community.project_id).communityIds.push(community.id);
+  }
+  const owned: KgSearchTarget[] = [];
+  for (const candidate of targets.values()) {
+    if (await projectBelongsToOrg(sql, candidate.orgId, candidate.projectId)) owned.push(candidate);
+  }
+  return owned;
+}
+
+/** One project's `kg_search` follow-up from a graph refresh, applied after its transaction commits. */
+export type KgSearchTarget = {
+  lancedbRoot: string;
+  orgId: string;
+  projectId: string;
+  /** Nodes the refresh touched: survivors are rewritten from Postgres, deleted ones lose their rows. */
+  nodeIds: string[];
+  /** Communities the refresh deleted. */
+  communityIds: string[];
+  /** Erasure: compact the table and prune its history before returning; a failure is reported. */
+  strictErase: boolean;
+};
+
+export type KgSearchFollowUpFailure = { target: KgSearchTarget; error: unknown };
+
+/**
+ * Applies `kg_search` follow-ups after the Postgres transaction that produced them committed, reading committed
+ * state, with no transaction or graph lock held. Every target is attempted. A non-strict failure is logged and
+ * dropped: the Postgres cleanup stands and `reconcileProjectKgSearch` repairs the table. Strict (erasure) failures
+ * are returned so the caller keeps them durable and retries.
+ */
+export async function applyKgSearchFollowUp(
+  sql: Sql<Record<string, unknown>>,
+  targets: readonly KgSearchTarget[],
+): Promise<KgSearchFollowUpFailure[]> {
+  const failures: KgSearchFollowUpFailure[] = [];
+  for (const target of targets) {
+    try {
+      const scope = { sql, orgId: target.orgId, projectId: target.projectId, root: target.lancedbRoot };
+      if (target.nodeIds.length > 0) {
+        // Never creates the table: a purge must not turn a project without `kg_search` into one holding a few nodes.
+        await syncProjectKgNodes({ ...scope, nodeIds: [...new Set(target.nodeIds)], createTable: false });
+      }
+      if (target.communityIds.length > 0 || target.strictErase) {
+        // Erasure also removes community rows whose community is gone (an earlier attempt may have deleted them in
+        // Postgres already), then compacts and prunes the table's history once, for nodes and communities together.
+        await deleteKgSearchRows({
+          ...scope, communityIds: [...new Set(target.communityIds)],
+          orphanCommunities: target.strictErase, strictErase: target.strictErase,
+        });
+      }
+    } catch (error) {
+      if (target.strictErase) failures.push({ target, error });
+      console.warn(
+        `[kg-search] follow-up failed project=${target.projectId} strict=${target.strictErase} ` +
+          `error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+      );
+    }
+  }
+  return failures;
+}
+
+/**
+ * A strict (erasure) follow-up that failed after its purge committed is kept durable as a document cleanup row: the
+ * cleanup sweep re-runs the graph refresh for those nodes (finding the deleted ones gone) and the strict follow-up,
+ * and deletes the row only once both succeeded.
+ *
+ * The row is keyed by a synthetic id (`KG_ERASURE_RETRY_PREFIX`), never the document's: the documents delete trigger
+ * upserts the document's own cleanup row by `document_id` and ORs its sharing flags, so a retry row under the
+ * document's id (which must keep shared artifacts and vectors, touching nothing else) would make a later delete of
+ * that document skip its own artifacts and LanceDB rows. The row has no run, source, vector targets or artifacts,
+ * and the sweep treats it as strict.
+ */
+async function queueKgSearchErasureRetry(
+  sql: Sql<Record<string, unknown>>,
+  doc: Pick<ClaimedDocument, "id" | "org_id" | "user_id" | "project_id">,
+  failures: readonly KgSearchFollowUpFailure[],
+): Promise<void> {
+  if (failures.length === 0) return;
+  const nodeIds = [...new Set(failures.flatMap((failure) => failure.target.nodeIds))];
+  const first = failures[0]!.error;
+  const message = (first instanceof Error ? first.message : String(first)).split("\n")[0] ?? "";
+  await sql`
+    insert into document_cleanup_queue (
+      document_id, org_id, user_id, project_id, run_id, source_key, delete_source, keep_shared_artifacts, shares_vectors,
+      kg_node_ids, last_error
+    ) values (
+      ${kgErasureRetryId(doc.project_id)}, ${doc.org_id}, ${doc.user_id}, ${doc.project_id}, null, null, false, true, true,
+      ${sql.array(nodeIds)}, ${message.slice(0, 2000)}
+    )
+  `;
+}
+
+/** Cleanup rows that only retry a `kg_search` erasure; no document has an id with a colon. */
+const KG_ERASURE_RETRY_PREFIX = "kg-erase:";
+
+function kgErasureRetryId(projectId: string): string {
+  return `${KG_ERASURE_RETRY_PREFIX}${projectId}:${randomUUID()}`;
+}
+
+function isKgErasureRetryRow(row: { document_id: string }): boolean {
+  return row.document_id.startsWith(KG_ERASURE_RETRY_PREFIX);
+}
+
+/**
+ * Where a graph refresh also reconciles the project's `kg_search` table (lancedb-kg-search.ts). With `orgId` and
+ * `projectId` the nodes are taken to belong to that project; without them each node's project and organization are
+ * read from Postgres before the refresh. A project that is gone from Postgres, or is not this organization's, is
+ * skipped: nothing is written for it (its whole LanceDB root is removed by project deletion).
+ */
+export interface KgSearchRefresh {
+  lancedbRoot: string;
+  orgId?: string;
+  projectId?: string;
+  /** Erasure (an expired extract): compact the table and prune its older versions before returning. */
+  strictErase?: boolean;
+}
+
+/** The refresh options for one claimed document: its own project and organization; strict for an extract. */
+function documentKgSearch(
+  doc: { org_id: string; project_id: string; source_key: string | null },
+  options: Pick<SupersededPurgeOptions, "lancedbRoot">,
+): KgSearchRefresh {
+  return {
+    lancedbRoot: options.lancedbRoot,
+    orgId: doc.org_id,
+    projectId: doc.project_id,
+    strictErase: Boolean(doc.source_key?.startsWith("extracts/")),
+  };
+}
+
+async function projectBelongsToOrg(sql: Sql<Record<string, unknown>>, orgId: string, projectId: string): Promise<boolean> {
+  const [row] = await sql<{ id: string }[]>`select id from projects where id = ${projectId} and org_id = ${orgId}`;
+  return Boolean(row);
+}
+
+async function kgSearchNodeTargets(
+  sql: Sql<Record<string, unknown>>,
+  nodeIds: string[],
+  search: KgSearchRefresh,
+): Promise<Array<{ orgId: string; projectId: string; nodeIds: string[] }>> {
+  if (search.orgId && search.projectId) return [{ orgId: search.orgId, projectId: search.projectId, nodeIds }];
+  const rows = await sql<{ id: string; project_id: string; org_id: string }[]>`
+    select n.id, n.project_id, p.org_id from kg_nodes n join projects p on p.id = n.project_id
+    where n.id = any(${sql.array(nodeIds)})
+  `;
+  const targets = new Map<string, { orgId: string; projectId: string; nodeIds: string[] }>();
+  for (const row of rows) {
+    const key = `${row.org_id}\u0000${row.project_id}`;
+    const target = targets.get(key) ?? { orgId: row.org_id, projectId: row.project_id, nodeIds: [] };
+    target.nodeIds.push(row.id);
+    targets.set(key, target);
+  }
+  return [...targets.values()];
 }
 
 async function tableExists(sql: Sql<Record<string, unknown>>, name: string): Promise<boolean> {
@@ -850,6 +1112,7 @@ export async function drainDocumentCleanupQueue(
   for (let index = 0; index < options.batchSize; index += 1) {
     let claimed: string[] = [];
     try {
+      let followUps: CleanupKgFollowUp[] = [];
       await sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
         const rows = await client<CleanupRow[]>`
@@ -862,9 +1125,13 @@ export async function drainDocumentCleanupQueue(
         `;
         claimed = rows.map((row) => row.document_id);
         if (rows.length === 0) return;
-        await cleanDeletedDocuments(client, storage, options, rows);
-        result.purged += rows.length;
+        followUps = await cleanDeletedDocuments(client, storage, options, rows);
       });
+      // Committed: LanceDB `kg_search` I/O runs now, outside the transaction and the project graph locks.
+      const kgFailed = await finishCleanupKgFollowUps(sql, followUps);
+      failedIds.push(...kgFailed);
+      result.failed += kgFailed.length;
+      result.purged += claimed.length - kgFailed.length;
     } catch (error) {
       if (claimed.length <= 1) {
         result.failed += Math.max(1, claimed.length);
@@ -902,6 +1169,7 @@ async function cleanOneDocument(
 ): Promise<"cleaned" | "failed" | "skipped"> {
   try {
     let outcome: "cleaned" | "skipped" = "skipped";
+    let followUps: CleanupKgFollowUp[] = [];
     await sql.begin(async (tx) => {
       const client = tx as unknown as Sql<Record<string, unknown>>;
       const rows = await client<CleanupRow[]>`
@@ -910,9 +1178,11 @@ async function cleanOneDocument(
         for update skip locked
       `;
       if (rows.length === 0) return;
-      await cleanDeletedDocuments(client, storage, options, rows);
+      followUps = await cleanDeletedDocuments(client, storage, options, rows);
       outcome = "cleaned";
     });
+    // Its failure is already recorded as an attempt on the row.
+    if ((await finishCleanupKgFollowUps(sql, followUps)).length > 0) return "failed";
     return outcome;
   } catch (error) {
     await recordDocumentCleanupFailure(sql, [documentId], error);
@@ -958,7 +1228,7 @@ async function cleanDeletedDocuments(
   rawStorage: PurgeStorage,
   options: SupersededPurgeOptions,
   rows: CleanupRow[],
-): Promise<void> {
+): Promise<CleanupKgFollowUp[]> {
   // Queue rows are independent of graph writers; lock all project graphs
   // in a stable order before refreshing their shared nodes and edges.
   for (const projectId of [...new Set(rows.map((row) => row.project_id))].sort()) {
@@ -1071,8 +1341,62 @@ async function cleanDeletedDocuments(
   await storage.deleteKeys([...keys]);
   await reclaimReusedArtifacts(client, storage, [...foreignUris]);
 
-  await refreshKnowledgeGraphNodes(client, [...new Set(rows.flatMap((row) => row.kg_node_ids))]);
-  await client`delete from document_cleanup_queue where document_id = any(${client.array(rows.map((row) => row.document_id))})`;
+  // One refresh per project: the keyword index of a project's graph is reconciled under that project's organization.
+  const graphProjects = new Map<string, { orgId: string; projectId: string; nodeIds: Set<string>; strictErase: boolean }>();
+  for (const row of rows) {
+    const key = `${row.org_id}\u0000${row.project_id}`;
+    const group = graphProjects.get(key) ?? { orgId: row.org_id, projectId: row.project_id, nodeIds: new Set<string>(), strictErase: false };
+    for (const id of row.kg_node_ids) group.nodeIds.add(id);
+    // An expired extract's entity names must not survive in the table's older versions; a retry row is always one.
+    if (row.source_key?.startsWith("extracts/") || isKgErasureRetryRow(row)) group.strictErase = true;
+    graphProjects.set(key, group);
+  }
+  const followUps: CleanupKgFollowUp[] = [];
+  for (const group of graphProjects.values()) {
+    const targets = await refreshKnowledgeGraphNodes(client, [...group.nodeIds], {
+      lancedbRoot: options.lancedbRoot, orgId: group.orgId, projectId: group.projectId, strictErase: group.strictErase,
+    });
+    if (targets.length === 0) continue;
+    const documentIds = rows.filter((row) => row.org_id === group.orgId && row.project_id === group.projectId).map((row) => row.document_id);
+    followUps.push({ targets, documentIds, strict: group.strictErase });
+  }
+  // A strict (erasure) follow-up keeps its queue rows until it has succeeded after commit; they are held back from
+  // other sweeps meanwhile. Every other row is done now.
+  const held = new Set(followUps.filter((followUp) => followUp.strict).flatMap((followUp) => followUp.documentIds));
+  const done = rows.map((row) => row.document_id).filter((id) => !held.has(id));
+  if (done.length > 0) await client`delete from document_cleanup_queue where document_id = any(${client.array(done)})`;
+  if (held.size > 0) {
+    await client`
+      update document_cleanup_queue set not_before = now() + ${KG_ERASURE_HOLD} * interval '1 second'
+      where document_id = any(${client.array([...held])})
+    `;
+  }
+  return followUps;
+}
+
+/** Seconds a cleanup row with a pending `kg_search` erasure is held back from other sweeps (and retried after). */
+const KG_ERASURE_HOLD = 600;
+
+/** The `kg_search` follow-up of one project's cleanup rows, applied after the cleanup transaction commits. */
+type CleanupKgFollowUp = { targets: KgSearchTarget[]; documentIds: string[]; strict: boolean };
+
+/**
+ * After a cleanup transaction committed: applies its `kg_search` follow-ups. A strict follow-up's queue rows are
+ * deleted once it succeeded; a failure counts as an attempt on them, and the sweep retries them later.
+ */
+async function finishCleanupKgFollowUps(sql: Sql<Record<string, unknown>>, followUps: readonly CleanupKgFollowUp[]): Promise<string[]> {
+  const failed: string[] = [];
+  for (const followUp of followUps) {
+    const failures = await applyKgSearchFollowUp(sql, followUp.targets);
+    if (!followUp.strict) continue;
+    if (failures.length === 0) {
+      await sql`delete from document_cleanup_queue where document_id = any(${sql.array(followUp.documentIds)})`;
+    } else {
+      failed.push(...followUp.documentIds);
+      await recordDocumentCleanupFailure(sql, followUp.documentIds, failures[0]!.error);
+    }
+  }
+  return failed;
 }
 
 /**
@@ -1612,6 +1936,10 @@ async function purgeProjectVectorPrefix(
   projectId: string,
 ): Promise<void> {
   const root = VectorNamespaceManager.getProjectRoot(lancedbRoot, orgId, projectId);
+  // The knowledge-graph search table holds entity names and community summaries and is not in vector_indexes, so no
+  // vector_table drop covers it. Dropped by name on every root kind, before the prefix purge (which an unsupported
+  // root skips).
+  await dropProjectKgSearch({ sql: client, orgId, projectId, root: lancedbRoot });
   const target = projectVectorPrefixTarget(root, storage.bucket);
   if (target.kind === "local") {
     await rm(target.path, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-import { LANCEDB_SUMMARIES_TABLE } from "@docslurp/shared";
+import { LANCEDB_KG_SEARCH_TABLE, LANCEDB_SUMMARIES_TABLE } from "@docslurp/shared";
 import { vectorIndexConfig } from "./lancedb-vector-index.js";
 import { Index, type Connection, type Table } from "@lancedb/lancedb";
 import { performance } from "node:perf_hooks";
@@ -176,6 +176,8 @@ export type LanceDbMaintenanceResult = {
   ftsMs?: number;
   /** The FTS build failed (the older index keeps serving) or is waiting out its back-off. */
   ftsError?: string;
+  /** The vector index build or consolidation failed; everything else in the pass succeeded and the next pass retries. */
+  vectorIndexError?: string;
   /** Fragments merged away by compaction and old versions / bytes removed by cleanup. */
   fragmentsRemoved?: number;
   versionsRemoved?: number;
@@ -256,10 +258,16 @@ export async function requireLanceDbMaintenance(
 /**
  * Background maintenance: hand the run to the process maintenance pool without waiting. The
  * pool keeps it referenced until it settles, runs one per table, bounds concurrency across
- * tables and drains on graceful shutdown. Returns false once the pool is closing.
+ * tables and drains on graceful shutdown. Returns false once the pool is closing. The run itself
+ * is serialized with every other maintenance run of the table through the process coordinator.
  */
 export function scheduleLanceDbMaintenance(uri: string, tableName: string, options: LanceDbMaintenanceOptions): boolean {
-  return lanceMaintenancePool().schedule(lanceMaintenanceKey(uri, tableName), () => runLanceDbMaintenance(uri, tableName, options));
+  const key = lanceMaintenanceKey(uri, tableName);
+  // The run goes through the same per-table coordinator as awaited and strict (erasure) runs, so a background pass
+  // never optimizes or prunes a table at the same time as an erasure pass in this process.
+  return lanceMaintenancePool().schedule(key, () => coordinator.request(key, async () => {
+    await runLanceDbMaintenance(uri, tableName, options);
+  }));
 }
 
 /** Below this many rows a merge-insert scan is cheap and a btree on "id" is not worth building. */
@@ -418,6 +426,7 @@ export async function runLanceDbMaintenance(
   let indexCreated = false;
   let consolidated = false;
   let fts: FtsEnsureResult | null = null;
+  let vectorIndexError: string | undefined;
   try {
     db = await connectLanceDb(uri);
     table = await db.openTable(tableName);
@@ -440,33 +449,19 @@ export async function runLanceDbMaintenance(
     optimizedMs = Math.round(performance.now() - optimizeStarted);
     rows = await table.countRows();
     let indices = await table.listIndices();
-    let vectorIndex = indices.find((index) => index.columns.includes("vector"));
-    if (rows >= Math.max(1, options.vectorIndexMinRows) && !vectorIndex) {
-      // replace=false: a concurrent worker that already built the index wins.
-      await table.createIndex("vector", { config: vectorIndexConfig(rows), replace: false });
-      indexCreated = true;
-    } else if (
-      vectorIndex
-      && options.maxIndexSegments
-      && (vectorIndex.numSegments ?? 1) > options.maxIndexSegments
-      && (!options.consolidateMaxRows || rows <= options.consolidateMaxRows)
-    ) {
-      // Collapse the delta segments into one index, then compact: fragments split by segment
-      // boundaries become mergeable once a single segment covers them all.
-      await table.createIndex("vector", { config: vectorIndexConfig(rows), replace: true });
-      const compacted = await table.optimize(optimizeOptions());
-      stats.compaction.fragmentsRemoved += compacted.compaction.fragmentsRemoved;
-      stats.prune.oldVersionsRemoved += compacted.prune.oldVersionsRemoved;
-      stats.prune.bytesRemoved += compacted.prune.bytesRemoved;
-      consolidated = true;
-    }
+    // The knowledge-graph search table holds text only: no vector column to index or consolidate, no documentId
+    // column to filter by. It still gets optimize() (compaction, version pruning), the id btree and the FTS index.
+    const textOnlyTable = tableName === LANCEDB_KG_SEARCH_TABLE;
+    let vectorIndex = textOnlyTable ? undefined : indices.find((index) => index.columns.includes("vector"));
+    // Scalar and full-text indexes first: a vector-index failure must never leave merge-insert, documentId prefilters,
+    // purges or keyword search without their indexes.
     if (rows >= ID_INDEX_MIN_ROWS && !indices.some((index) => index.columns.includes("id"))) {
       // merge-insert joins on "id"; a btree lets it look keys up instead of scanning the table.
       await table.createIndex("id", { config: Index.btree(), replace: false });
     }
     // The summaries table is read only by documentId (every search prefilters on it), so it is indexed at any size.
     const documentIdIndexMinRows = tableName === LANCEDB_SUMMARIES_TABLE ? 1 : ID_INDEX_MIN_ROWS;
-    if (rows >= documentIdIndexMinRows && !indices.some((index) => index.columns.includes("documentId"))) {
+    if (!textOnlyTable && rows >= documentIdIndexMinRows && !indices.some((index) => index.columns.includes("documentId"))) {
       // Search scopes every query by documentId (an IN list, or NOT IN a few excluded documents)
       // and purges delete by it. BTREE rather than BITMAP: a large project holds thousands of
       // distinct documents, and LanceDB recommends BITMAP only below a few hundred distinct values.
@@ -476,6 +471,39 @@ export async function runLanceDbMaintenance(
     if (lanceDbFtsIndexEnabled() && rows > 0) {
       fts = await ensureChunkTextFtsIndex(table, indices, { key: lanceMaintenanceKey(uri, tableName) });
       if (fts.error) console.warn(`[lancedb] fts rebuild failed table=${tableName} fts_ms=${fts.ms} error=${fts.error.split("\n")[0]}`);
+    }
+    if (!textOnlyTable) {
+      try {
+        // Keyword-only (text) rows carry a null vector. Lance cannot train an index over zero vectors, so the
+        // threshold counts rows that have one, not all rows.
+        const vectorRows = !vectorIndex && rows >= Math.max(1, options.vectorIndexMinRows)
+          ? await table.countRows("vector IS NOT NULL")
+          : rows;
+        if (!vectorIndex && vectorRows >= Math.max(1, options.vectorIndexMinRows)) {
+          // replace=false: a concurrent worker that already built the index wins.
+          await table.createIndex("vector", { config: vectorIndexConfig(vectorRows), replace: false });
+          indexCreated = true;
+        } else if (
+          vectorIndex
+          && options.maxIndexSegments
+          && (vectorIndex.numSegments ?? 1) > options.maxIndexSegments
+          && (!options.consolidateMaxRows || rows <= options.consolidateMaxRows)
+        ) {
+          // Collapse the delta segments into one index, then compact: fragments split by segment
+          // boundaries become mergeable once a single segment covers them all.
+          await table.createIndex("vector", { config: vectorIndexConfig(rows), replace: true });
+          const compacted = await table.optimize(optimizeOptions());
+          stats.compaction.fragmentsRemoved += compacted.compaction.fragmentsRemoved;
+          stats.prune.oldVersionsRemoved += compacted.prune.oldVersionsRemoved;
+          stats.prune.bytesRemoved += compacted.prune.bytesRemoved;
+          consolidated = true;
+        }
+      } catch (error) {
+        // Reported, not thrown: compaction, pruning and the other indexes already succeeded, and the next due pass
+        // retries the vector index (writes keep being searched by flat scan meanwhile).
+        vectorIndexError = error instanceof Error ? error.message : String(error);
+        console.warn(`[lancedb] vector index failed table=${tableName} rows=${rows} error=${vectorIndexError.split("\n")[0]}`);
+      }
     }
     if (indexCreated || consolidated) {
       indices = await table.listIndices();
@@ -498,6 +526,7 @@ export async function runLanceDbMaintenance(
       fragmentsRemoved, versionsRemoved, bytesRemoved,
       ftsRebuilt: fts?.rebuilt ?? false, ftsMs: fts?.ms ?? 0,
       ...(fts?.error ? { ftsError: fts.error } : fts?.backedOff ? { ftsError: "rebuild backed off after a failure" } : {}),
+      ...(vectorIndexError ? { vectorIndexError } : {}),
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

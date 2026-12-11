@@ -76,6 +76,29 @@ export type VisualsLevel = z.infer<typeof visualsLevelSchema>;
 export const VISUALS_LEVEL_RANK: Readonly<Record<VisualsLevel, number>> = { none: 0, figures: 1, charts: 2, "charts-ai": 3 };
 
 /**
+ * How far a run indexes what it extracts, one independent choice per layer: `none` is Extract only (Markdown, page images,
+ * figures, structured fields: no chunks, embeddings or index rows), `keyword` chunks the text and writes text-only index
+ * rows (no embedding call), `hybrid` adds embeddings and vector search, `deep` is `hybrid` with the graph and tree
+ * features it may carry. The auth scopes follow the same order (`search:keyword` < `search:hybrid` < `search:deep`).
+ */
+export const SEARCH_INDEX_LEVELS = ["none", "keyword", "hybrid", "deep"] as const;
+export const searchIndexLevelSchema = z.enum(SEARCH_INDEX_LEVELS);
+export type SearchIndexLevel = z.infer<typeof searchIndexLevelSchema>;
+export function isSearchIndexLevel(value: unknown): value is SearchIndexLevel {
+  return typeof value === "string" && (SEARCH_INDEX_LEVELS as readonly string[]).includes(value);
+}
+
+/** The stored fields one search-index level writes: the chunk/embedding/vector switches it fixes. */
+export function pipelineFieldsForSearchIndex(level: SearchIndexLevel): { embed: boolean; indexVectors: boolean; indexKeyword: boolean; pageIndex?: false } {
+  switch (level) {
+    case "none": return { embed: false, indexVectors: false, indexKeyword: false, pageIndex: false };
+    case "keyword": return { embed: false, indexVectors: false, indexKeyword: true };
+    case "hybrid":
+    case "deep": return { embed: true, indexVectors: true, indexKeyword: false };
+  }
+}
+
+/**
  * Semantics version of a run snapshot (`pipeline.configVersion`). Absent: legacy semantics (every run stamped before R1),
  * kept until the run completes, retries and resumes included. R0 reads it and refuses a version it does not know; R1
  * starts stamping it.
@@ -304,12 +327,18 @@ export function convertExtractionConfigInput<T>(source: T, options: { preferNew?
   const hasReadScans = "readScans" in source;
   const hasVisuals = "visuals" in source;
   const hasVersion = "configVersion" in source;
-  if (!level && !explicitAuto && !hasReadScans && !hasVisuals && !hasVersion) return { value: source, tierUnset: false };
+  const hasSearchIndex = "searchIndex" in source;
+  if (!level && !explicitAuto && !hasReadScans && !hasVisuals && !hasVersion && !hasSearchIndex) return { value: source, tierUnset: false };
   // Fail closed on a semantics version this release does not know.
   if (hasVersion) assertSupportedConfigVersion(source);
   const next: Record<string, unknown> = { ...source };
   delete next.configVersion;
   delete next.readScans;
+  delete next.searchIndex;
+  if (hasSearchIndex && source.searchIndex !== undefined && !isSearchIndexLevel(source.searchIndex)) {
+    throw new ExtractionConfigConflictError("searchIndex", "searchIndex must be one of none, keyword, hybrid, deep");
+  }
+  const searchIndex = hasSearchIndex && isSearchIndexLevel(source.searchIndex) ? source.searchIndex : undefined;
   if (hasReadScans && typeof source.readScans !== "boolean") {
     throw new ExtractionConfigConflictError("readScans", "readScans must be true or false");
   }
@@ -331,9 +360,29 @@ export function convertExtractionConfigInput<T>(source: T, options: { preferNew?
       const semanticSearch = target === "smartest" || explicitAuto || readScans === true;
       next.embed ??= source.indexVectors === true || semanticSearch;
       next.indexVectors ??= source.embed === false ? false : semanticSearch;
+      // Fastest without embeddings stays keyword-searchable through text-only index rows (no embedding call), unless
+      // the input decides the index itself: an explicit `embed` or `indexVectors` (a stored row carries both, so a
+      // pipeline read back keeps its meaning, and `{ embed: false }` stays Extract only), or a `searchIndex`.
+      if (!searchIndex && !semanticSearch && source.embed === undefined && source.indexVectors === undefined) {
+        next.indexKeyword ??= source.markdownExtraction !== false && next.embed === false;
+      }
       // Native text remains available to keyword search when Fastest skips embeddings.
       if (source.quality === "fastest" && source.markdownExtraction !== false) next.pageIndex ??= true;
     }
+  }
+  if (searchIndex) {
+    const fields = pipelineFieldsForSearchIndex(searchIndex);
+    if (!options.preferNew) {
+      for (const key of ["embed", "indexVectors", "indexKeyword"] as const) {
+        if (source[key] !== undefined && source[key] !== fields[key]) {
+          throw new ExtractionConfigConflictError("searchIndex", `searchIndex '${searchIndex}' conflicts with ${key}=${String(source[key])}; send one of them`);
+        }
+      }
+      if (fields.pageIndex === false && source.pageIndex === true) {
+        throw new ExtractionConfigConflictError("searchIndex", `searchIndex 'none' conflicts with pageIndex=true; send one of them`);
+      }
+    }
+    Object.assign(next, fields);
   }
   let tierUnset = false;
   if (hasVisuals) {

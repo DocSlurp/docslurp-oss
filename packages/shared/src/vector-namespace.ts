@@ -22,6 +22,12 @@ export const LANCEDB_CHUNKS_TABLE = "chunks";
  * so a missed filter can never serve a summary as source text.
  */
 export const LANCEDB_SUMMARIES_TABLE = "summaries";
+/**
+ * Knowledge-graph entity and community text (`kg_nodes`, `kg_communities`): one table per project, with no vector and
+ * no document column, at `<root>/<orgId>/<projectId>/kg` (VectorNamespaceManager.getKnowledgeGraphLocation). It is not
+ * one of LANCEDB_VECTOR_TABLES: it lives in no embedding space.
+ */
+export const LANCEDB_KG_SEARCH_TABLE = "kg_search";
 
 /** The tables a project's vector database may hold. A name outside this list is refused, never created. */
 export const LANCEDB_VECTOR_TABLES = [LANCEDB_CHUNKS_TABLE, LANCEDB_SUMMARIES_TABLE] as const;
@@ -74,6 +80,18 @@ export class VectorNamespaceManager {
     return {
       uri: `${VectorNamespaceManager.getProjectRoot(root, orgId, projectId)}/vectors-${modelSegment}-${dimensions}`,
       table,
+    };
+  }
+
+  /**
+   * The project's knowledge-graph search table (`kg_search`: entity and community text). It lives under the project
+   * root beside the vector spaces, in its own database, because it holds no embeddings and so belongs to no embedding
+   * space; deleting the project's root deletes it. Fails closed on an unsafe or missing org or project id.
+   */
+  static getKnowledgeGraphLocation(root: string, orgId: string, projectId: string): VectorLocation {
+    return {
+      uri: `${VectorNamespaceManager.getProjectRoot(root, orgId, projectId)}/kg`,
+      table: LANCEDB_KG_SEARCH_TABLE,
     };
   }
 
