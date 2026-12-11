@@ -1,4 +1,8 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { recordOcrEscalationPages } from "../ocr/escalation-stats.js";
+import { baseOcrCheckpoint } from "../ocr/checkpoint.js";
 import { describe, expect, it, vi } from "vitest";
 import { memoryCheckpointStore } from "../pipeline/checkpoint-store-memory.js";
 
@@ -514,5 +518,45 @@ describe("runDocumentStage keeps the Run going when one Document fails", () => {
         throw new Error("aborted mid-flight");
       }, controller.signal),
     ).rejects.toThrow("aborted mid-flight");
+  });
+});
+
+describe("OCR batch checkpoints after a first-pass extraction", () => {
+  // The stage registers one OCR batch checkpoint, as ocrDocument does, then completes.
+  async function completeWithCheckpoint(state: WorkflowState) {
+    const dir = await mkdtemp(path.join(tmpdir(), "first-pass-ocr-"));
+    const source = path.join(dir, "source.pdf");
+    await writeFile(source, "synthetic opaque source");
+    const objects = new Map<string, Buffer>();
+    const storage = {
+      getBytes: vi.fn(async (key: string) => objects.get(key) ?? Buffer.alloc(0)),
+      putBytes: vi.fn(async (key: string, bytes: Uint8Array) => { objects.set(key, Buffer.from(bytes)); }),
+      deleteKeys: vi.fn(async (keys: string[]) => { keys.forEach((key) => objects.delete(key)); }),
+    };
+    try {
+      await runDocumentStage(state, makeDocument(), "extract-markdown", "doc-1:markdown", "markdown", async () => {
+        await baseOcrCheckpoint({ storage, state, scope: ["org-1", "user-1", "run-1"], documentId: "doc-1", stage: "extract-markdown", source, settings: { pages: [1] } });
+        return { artifactUri: "s3://m", stats: {} };
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+    return storage.deleteKeys;
+  }
+
+  it("keeps them when the ordinary loop will extract the document again, and deletes them otherwise", async () => {
+    const rerun = makeState();
+    rerun.firstPassShard = true;
+    rerun.firstPassExtractionDiffers = true;
+    expect(await completeWithCheckpoint(rerun)).not.toHaveBeenCalled();
+
+    const final = makeState();
+    final.firstPassShard = true;
+    final.firstPassExtractionDiffers = false;
+    expect(await completeWithCheckpoint(final)).toHaveBeenCalledOnce();
+
+    const loop = makeState();
+    loop.firstPassExtractionDiffers = true;
+    expect(await completeWithCheckpoint(loop)).toHaveBeenCalledOnce();
   });
 });
