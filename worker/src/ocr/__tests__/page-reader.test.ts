@@ -285,6 +285,54 @@ describe("validatePageReadResults", () => {
   ])("rejects %s", (_name, raw) => {
     expect(() => validatePageReadResults(raw, keys, 10)).toThrow();
   });
+  it("accepts a table decline only from a job that offered it", () => {
+    const declined = [{ key: "a", status: "declined", reason: "table" }];
+    expect(validatePageReadResults(declined, keys, 10, { declineTables: true }).get("a")).toEqual({ key: "a", status: "declined", reason: "table" });
+    expect(() => validatePageReadResults(declined, keys, 10)).toThrow(/did not offer/);
+    expect(() => validatePageReadResults([{ key: "a", status: "declined", reason: "figure" }], keys, 10, { declineTables: true })).toThrow(/did not offer/);
+  });
+});
+
+describe("readPageImagesWithProvider table declines", () => {
+  it("offers declines only when asked, and never reads, charges or keeps a declined page", async () => {
+    const state = runState();
+    const offered: boolean[] = [];
+    const provider = reader(async (job) => {
+      offered.push(job.declineTables === true);
+      return {
+        results: job.pages.map((page, index) => index === 0 && job.declineTables
+          ? { key: page.key, status: "declined" as const, reason: "table" as const }
+          : { key: page.key, status: "read" as const, markdown: "Plain words on a scanned page" }),
+        usage: [{ provider: "test-vm", model: "x", metric: "anything", amount: 1, unit: "page", costCents: 0.1 }],
+      };
+    });
+    const pages = [{ pageNumber: 1, imagePath: await png("p1.png") }, { pageNumber: 2, imagePath: await png("p2.png") }];
+    const read: number[] = [];
+    const declined: number[] = [];
+    const accepted: number[] = [];
+    const summary = await readPageImagesWithProvider(pages, provider, ctx(state), {
+      metric: "ocr-page-reader", logTag: "[test]", declineTables: true,
+      acceptsText: (_text, page) => { accepted.push(page.pageNumber); return true; },
+      onDeclined: (page) => declined.push(page.pageNumber),
+      onRead: (page) => read.push(page.pageNumber),
+    });
+    expect(offered).toEqual([true]);
+    expect(summary).toMatchObject({ attempted: 2, replaced: 1, declined: 1, empty: 0, failed: {} });
+    expect(declined).toEqual([1]);
+    expect(read).toEqual([2]);
+    expect(accepted).toEqual([2]);
+    const charged = state.usageLedger.snapshot().filter((event) => event.metadata?.pageNumber === 1 && event.provider === UNIT_CHARGE_PROVIDER);
+    expect(charged).toEqual([]);
+
+    // Not offered: the job carries no declineTables and a decline is an invalid response (no page kept).
+    const strict = runState();
+    const rogue = reader(async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "declined" as const, reason: "table" as const })), usage: [] }));
+    const refused = await readPageImagesWithProvider([{ pageNumber: 1, imagePath: await png("p3.png") }], rogue, ctx(strict), {
+      metric: "ocr-page-reader", logTag: "[test]", onRead: () => { throw new Error("must not read"); },
+    });
+    expect((rogue.read.mock.calls[0]![0] as PageImageReadJob).declineTables).toBeUndefined();
+    expect(refused.failed).toEqual({ "invalid-response": 1 });
+  });
 });
 
 describe("InMemoryPageReaderOrgBudget.settleUnused", () => {

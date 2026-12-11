@@ -152,6 +152,16 @@ export function ocrPageReaderKeepFrames(mode: OcrPageReaderMode): "candidates" |
 }
 
 /**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE`: `on` (default) or `off`. On, a later pass of a run reuses each Auto scan page's
+ * reader outcome from an earlier pass (page-read-reuse.ts) instead of reading the page again.
+ */
+export function autoScanPageReadReuseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE?.trim().toLowerCase() || "on";
+  if (raw !== "on" && raw !== "off") throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE must be on or off");
+  return raw === "on";
+}
+
+/**
  * Startup check, run with the OCR mode check. Throws (the worker does not start) when the reader is on but cannot run as
  * configured: an unknown mode or page budget, no provider, a provider that is not ready, or an OCR mode with no boundary
  * PNGs to read (`hosted`, `off`).
@@ -164,6 +174,7 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   autoScanPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
   autoScanPageReaderWarmMinPages(env);
   autoScanPageReaderTableMode(env);
+  autoScanPageReadReuseEnabled(env);
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off

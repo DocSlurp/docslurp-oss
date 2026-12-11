@@ -1188,7 +1188,7 @@ describe("Auto PDF scan page reader", () => {
       if (tables) expect(text).toContain("| Jacket | 12 |");
       else expect(text).not.toContain("| Jacket | 12 |");
       expect(log).toHaveBeenCalledWith(expect.stringMatching(
-        new RegExp(`auto-pdf-scan set-aside document=doc-1 table=${tables ? 0 : 1} figureOnly=1 tables=${tables ?? "ocr"}$`)));
+        new RegExp(`auto-pdf-scan set-aside document=doc-1 table=${tables ? 0 : 1} declined=0 figureOnly=1 tables=${tables ?? "ocr"}$`)));
     } finally {
       await h.cleanup();
     }
@@ -1256,7 +1256,8 @@ describe("Auto PDF scan page reader", () => {
         expect(h.checkpoint()?.stats).toMatchObject({ ocrFailedPages: 1 });
       } else {
         expect(read).not.toHaveBeenCalled();
-        expect(h.renderScans).toHaveBeenCalledTimes(corrupt ? 1 : 0);
+        // Renders only: the reuse lookup's cached-only call renders nothing.
+        expect(h.renderScans.mock.calls.filter(([request]) => !(request as { cachedOnly?: boolean }).cachedOnly)).toHaveLength(corrupt ? 1 : 0);
         expect(h.jobs[0]?.pages).toEqual([2, 3]);
       }
       expect(h.richIds()).toEqual(["ocr:run-1:doc-1:2"]);

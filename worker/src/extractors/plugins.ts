@@ -463,6 +463,13 @@ export interface PageImageReadJob {
   requireReady?: boolean;
   /** If a host drains mid-job, the provider may send pages it never dispatched to one other ready host. */
   retryUnsentOnAnotherHost?: boolean;
+  /**
+   * Set by the host when it would set aside a read that holds a table (the Auto scan route under its default tables
+   * rule): a provider that can tell from a check cheaper than the read that a page holds a table may answer that page
+   * `{ status: "declined", reason: "table" }` instead of reading it. The page keeps the host's other route. A provider that
+   * cannot tell reads the page as usual. Never set, a `declined` answer is an invalid response.
+   */
+  declineTables?: boolean;
 }
 
 export const PAGE_READER_WARM_STATES = ["none", "booting", "ready", "failed", "refused"] as const;
@@ -512,7 +519,9 @@ export type PageImageReadFailure = (typeof PAGE_IMAGE_READ_FAILURES)[number];
 
 export type PageImageReadResult =
   | { key: string; status: "read"; markdown: string; inputTokens?: number; outputTokens?: number }
-  | { key: string; status: "failed"; reason: PageImageReadFailure };
+  | { key: string; status: "failed"; reason: PageImageReadFailure }
+  /** Only for a job with `declineTables`: the provider's pre-read check found a table, and the page was not read. */
+  | { key: string; status: "declined"; reason: "table" };
 
 export interface PageImageReaderProvider {
   /** Stable id for telemetry and ledger metadata, chosen by the plugin. */

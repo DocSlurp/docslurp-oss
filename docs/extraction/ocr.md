@@ -138,8 +138,17 @@ them. The threshold override is refused at startup without the organization list
 
 A reader read that is only figure descriptions is set aside, and the page goes to VM OCR. So is a read that holds a
 table, unless `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`. With the default `ocr`, a table scan takes the same route
-as with the reader off: VM OCR, then the table read its OCR table evidence selects. Each batch with set-aside pages
-logs `[ocr] auto-pdf-scan set-aside` with the counts.
+as with the reader off: VM OCR, then the table read its OCR table evidence selects. Under `ocr` the route also offers
+the reader to decline table pages before reading them (`declineTables`, [Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)),
+so a reader with a cheap table check does not spend a read the rule would set aside. Each batch with set-aside pages
+logs `[ocr] auto-pdf-scan set-aside` with the counts; `declined` is the part of `table` never read.
+
+A document can reach this route twice in one run: the later extract-markdown pass that escalates it reads its scan
+pages again. Each page's outcome (the kept read, or why it was set aside or declined) is stored under the run's
+artifact root, keyed by organization, document, reader, page and the SHA-256 of the exact PNG, and the later pass
+reuses it instead of a second read (`[ocr] auto-pdf-scan reused`). A record is reused only when every one of those
+matches, never by its image digest alone. A reused kept page makes the same per-run page charge as a fresh read, so it
+is charged once. `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE=off` turns this off.
 
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
