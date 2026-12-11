@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BILLABLE_UNIT_METRICS, setPrivateModelEndpointRegistryForTests, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
 
 import {
-  EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
+  autoScanPageImageReaderProvider, createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
   type PageImageReadJob, type PageImageReaderProvider, type SandboxedOcrProvider,
 } from "../../extractors/plugins.js";
 import type { ProjectRun, UsageEvent } from "../../models.js";
@@ -221,6 +221,39 @@ describe("configuration", () => {
     expect(() => register({ maxMarkdownBytes: 1.5 })).toThrow(/maxMarkdownBytes/);
     register({});
     expect(() => register({})).toThrow(/Only one page image reader/);
+  });
+
+  it("lets a plugin register a dedicated Auto scan reader; without one the route uses the page image reader", () => {
+    expect(createExtractorPluginHost().supportsAutoScanPageImageReader).toBe(true);
+    const standard = reader(echo);
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: standard });
+    expect(autoScanPageImageReaderProvider()).toBe(standard);
+    const dedicated = reader(echo, { id: "test-auto-scan-reader", estimateJobCostCents: () => 1 });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-auto-scan-plugin", autoScanPageImageReader: dedicated });
+    expect(autoScanPageImageReaderProvider()).toBe(dedicated);
+    const on = { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_SCAN_PAGE_READER: "on" };
+    expect(assertOcrPageReaderConfiguration(on, "vm")).toBe("all");
+    expect(dedicated.assertConfigured).toHaveBeenCalled();
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "second", autoScanPageImageReader: reader(echo, { id: "second-auto-scan" }) }))
+      .toThrow(/Only one Auto scan page image reader/);
+  });
+
+  it("refuses to start the Auto scan route on a dedicated reader that is not ready or cannot estimate its cost", () => {
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: reader(echo) });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "not-ready", autoScanPageImageReader: reader(echo, {
+      id: "test-auto-scan-reader", assertConfigured: () => { throw new Error("auto scan reader is not pinned"); },
+    }) });
+    const on = { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_SCAN_PAGE_READER: "on" };
+    expect(() => assertOcrPageReaderConfiguration(on, "vm")).toThrow(/not pinned/);
+    resetExtractorPluginsForTest();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: reader(echo) });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "no-estimate", autoScanPageImageReader: reader(echo, {
+      id: "test-auto-scan-reader", estimateJobCostCents: undefined,
+    }) });
+    expect(() => assertOcrPageReaderConfiguration(on, "vm")).toThrow(/estimates job cost/);
+    resetExtractorPluginsForTest();
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "bad", autoScanPageImageReader: reader(echo, { id: "Bad Id" }) }))
+      .toThrow(/lowercase id/);
   });
 
   it("reads usage off a rejection", () => {

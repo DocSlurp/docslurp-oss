@@ -1,7 +1,7 @@
 import { ocrPageHasWords } from "@docslurp/shared";
 
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
-import { pageImageReaderProvider } from "../extractors/plugins.js";
+import { autoScanPageImageReaderProvider } from "../extractors/plugins.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
 import { pageHoldsAnyTable } from "../lib/table-region.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
@@ -59,7 +59,8 @@ export async function readAutoPdfScanBatch(args: {
   if (!autoScanReaderAllows(pipeline, orgId) || !orgId || !runId || !vmOnlyParsing() || rasters.requestedEngine !== "pdftoppm") {
     return result;
   }
-  const provider = pageImageReaderProvider();
+  // A plugin's dedicated Auto scan reader when it registers one, else the page image reader.
+  const provider = autoScanPageImageReaderProvider();
   if (!provider || !visionPageReaderRegionAllowed(provider)) return result;
 
   const logTag = "[ocr] auto-pdf-scan";

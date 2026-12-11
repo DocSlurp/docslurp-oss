@@ -4,7 +4,7 @@
  */
 import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
-import { pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
+import { autoScanPageImageReaderProvider, pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
 import { pageReaderWarmMinPages } from "./page-reader-warm.js";
 
@@ -176,13 +176,17 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
     throw new Error(`DOCSLURP_OCR_PAGE_READER=${mode} needs a page image reader plugin (pageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else`);
   }
   provider.assertConfigured();
-  if (autoScanPageReaderEnabled(env) && typeof provider.estimateJobCostCents !== "function") {
+  // The Auto scan route may use a dedicated reader (autoScanPageImageReader); it must be as ready as the page reader.
+  const autoScan = autoScanPageImageReaderProvider() ?? provider;
+  if (autoScan !== provider) autoScan.assertConfigured();
+  if (autoScanPageReaderEnabled(env) && typeof autoScan.estimateJobCostCents !== "function") {
     throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs a page reader that estimates job cost");
   }
   const warmMinPages = pageReaderWarmMinPages(provider, env);
   const raw = env.DOCSLURP_OCR_PAGE_READER?.trim().toLowerCase() ?? "";
   const tier = (ROUTE_TIERS as readonly string[]).includes(raw) ? ` tier=${raw} option=${ocrPageReaderRoute(raw as RouteTier, env).optionId}` : "";
-  console.log(`[ocr] page-reader mode=${mode}${tier} provider=${provider.id} maxPages=${maxPages} orgDailyMaxCostCents=${orgDailyMaxCostCents} warmMinPages=${warmMinPages ?? "off"}`);
+  const autoScanId = autoScan !== provider ? ` autoScanProvider=${autoScan.id}` : "";
+  console.log(`[ocr] page-reader mode=${mode}${tier} provider=${provider.id}${autoScanId} maxPages=${maxPages} orgDailyMaxCostCents=${orgDailyMaxCostCents} warmMinPages=${warmMinPages ?? "off"}`);
   return mode;
 }
 
