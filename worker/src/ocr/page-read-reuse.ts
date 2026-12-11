@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 
 import { documentArtifactRoot } from "../lib/artifact-root.js";
-import type { ArtifactStore } from "../tools/storage.js";
 import { artifactReadFailureKind } from "../lib/artifact-read-error.js";
+import type { ArtifactStore } from "../tools/storage.js";
 
 /*
  * Auto scan reader results kept for the rest of their run. A document can reach the Auto scan route twice in one run (the
@@ -10,21 +10,27 @@ import { artifactReadFailureKind } from "../lib/artifact-read-error.js";
  * outcome for a page is stored under the run's own artifact root and reused by the later pass instead of a second read.
  *
  * Scope: the key carries the run's artifact root (run-scoped, `<user>/<run>` or the extract's own prefix), the
- * organization, the document, the reader, the page and the SHA-256 of the exact PNG the reader would be sent. The stored
- * record repeats all of them and is reused only when every one matches the caller's: a record is never found by its
- * content hash alone, and never for another organization, run, document, page, reader or render.
+ * organization, the document, the reading (reader, model, tables rule), the page and the SHA-256 of the exact PNG the
+ * reader would be sent. The stored record repeats all of them and is reused only when every one matches the caller's: a
+ * record is never found by its content hash alone, and never for another organization, run, document, page, reading or
+ * render. Records sit beside the page rasters they were read from and share their lifetime (document and run deletion).
  */
+
+/** Bumped when what a stored outcome means changes (the set-aside rule): older records are then never reused. */
+export const PAGE_READ_RULE_VERSION = 1;
 
 export type StoredPageReadOutcome =
   | { outcome: "kept"; text: string }
-  | { outcome: "set-aside"; reason: "table" | "figure-only" | "no-words" };
+  | { outcome: "set-aside"; reason: "table" | "figure-only" };
 
 export interface PageReadBinding {
   orgId: string;
   runId: string;
   documentId: string;
-  /** The reader's provider id. */
+  /** The reader's provider id and model, and the route's tables rule: a different reading is never reused. */
   reader: string;
+  model: string;
+  tables: "ocr" | "reader";
   pageNumber: number;
   /** SHA-256 (hex) of the PNG bytes the reader reads. */
   imageSha256: string;
@@ -32,33 +38,36 @@ export interface PageReadBinding {
 
 export type PageReadReuseStorage = Pick<ArtifactStore, "getBytes" | "putBytes">;
 
-const VERSION = 1;
 const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,200}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
 function checkedBinding(binding: PageReadBinding): PageReadBinding {
-  const { orgId, runId, documentId, reader, pageNumber, imageSha256 } = binding;
-  if (![orgId, runId, documentId, reader].every((value) => typeof value === "string" && SAFE_SEGMENT.test(value)) ||
+  const { orgId, runId, documentId, reader, model, tables, pageNumber, imageSha256 } = binding;
+  if (![orgId, runId, documentId].every((value) => typeof value === "string" && SAFE_SEGMENT.test(value)) ||
+      ![reader, model].every((value) => typeof value === "string" && value.length > 0 && value.length <= 200) ||
+      (tables !== "ocr" && tables !== "reader") ||
       !Number.isSafeInteger(pageNumber) || pageNumber < 1 || !SHA256.test(imageSha256)) {
-    throw new Error("page read reuse needs an explicit organization, run, document, reader, page and image digest");
+    throw new Error("page read reuse needs an explicit organization, run, document, reading, page and image digest");
   }
   return binding;
 }
 
-/** The record's storage key: under the run's artifact root, then the organization and document. */
-export function pageReadReuseKey(document: { id: string; userId: string; runId: string; artifactRoot?: string | null }, binding: PageReadBinding): string {
-  const { orgId, runId, documentId, reader, pageNumber, imageSha256 } = checkedBinding(binding);
-  if (document.id !== documentId) throw new Error("page read reuse binding names another document");
-  return `${documentArtifactRoot(document, runId)}/page-reads/${orgId}/${documentId}/${reader}/page-${pageNumber}-${imageSha256}.json`;
-}
-
 function bindingText(binding: PageReadBinding): string {
-  const { orgId, runId, documentId, reader, pageNumber, imageSha256 } = binding;
-  return JSON.stringify({ version: VERSION, orgId, runId, documentId, reader, pageNumber, imageSha256 });
+  const { orgId, runId, documentId, reader, model, tables, pageNumber, imageSha256 } = binding;
+  return JSON.stringify({ version: PAGE_READ_RULE_VERSION, orgId, runId, documentId, reader, model, tables, pageNumber, imageSha256 });
 }
 
-const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+/** The record's storage key: under the run's artifact root, then the organization, the document and the reading. */
+export function pageReadReuseKey(document: { id: string; userId: string; runId: string; artifactRoot?: string | null }, binding: PageReadBinding): string {
+  const { orgId, runId, documentId, reader, model, tables, pageNumber, imageSha256 } = checkedBinding(binding);
+  if (document.id !== documentId) throw new Error("page read reuse binding names another document");
+  // The reading as one fixed-length segment: a provider id or model name never shapes the path.
+  const reading = digest(JSON.stringify({ version: PAGE_READ_RULE_VERSION, reader, model, tables })).slice(0, 32);
+  return `${documentArtifactRoot(document, runId)}/page-reads/${orgId}/${documentId}/${reading}/page-${pageNumber}-${imageSha256}.json`;
+}
 
 /**
  * The stored outcome for exactly this binding, or null: none stored, unreadable, or a record whose binding or digest does
@@ -87,7 +96,7 @@ export async function loadPageRead(
     }
     const payload = JSON.parse(envelope.payload) as Record<string, unknown>;
     if (payload.outcome === "kept" && typeof payload.text === "string" && payload.text.trim()) return { outcome: "kept", text: payload.text };
-    if (payload.outcome === "set-aside" && (payload.reason === "table" || payload.reason === "figure-only" || payload.reason === "no-words")) {
+    if (payload.outcome === "set-aside" && (payload.reason === "table" || payload.reason === "figure-only")) {
       return { outcome: "set-aside", reason: payload.reason };
     }
     throw new Error("unknown outcome");

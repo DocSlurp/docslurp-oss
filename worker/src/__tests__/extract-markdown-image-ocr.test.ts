@@ -1256,7 +1256,8 @@ describe("Auto PDF scan page reader", () => {
         expect(h.checkpoint()?.stats).toMatchObject({ ocrFailedPages: 1 });
       } else {
         expect(read).not.toHaveBeenCalled();
-        expect(h.renderScans).toHaveBeenCalledTimes(corrupt ? 1 : 0);
+        // Renders only: the reuse lookup's cached-only call renders nothing.
+        expect(h.renderScans.mock.calls.filter(([request]) => !(request as { cachedOnly?: boolean }).cachedOnly)).toHaveLength(corrupt ? 1 : 0);
         expect(h.jobs[0]?.pages).toEqual([2, 3]);
       }
       expect(h.richIds()).toEqual(["ocr:run-1:doc-1:2"]);

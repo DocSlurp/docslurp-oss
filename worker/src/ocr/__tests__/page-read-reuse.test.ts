@@ -19,7 +19,7 @@ const ORG_A = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const ORG_B = "11111111-2222-4333-8444-555555555555";
 const IMAGE = "a".repeat(64);
 const docA = { id: "doc-a", userId: "user-a", runId: "run-a" };
-const bindingA: PageReadBinding = { orgId: ORG_A, runId: "run-a", documentId: "doc-a", reader: "test-reader", pageNumber: 3, imageSha256: IMAGE };
+const bindingA: PageReadBinding = { orgId: ORG_A, runId: "run-a", documentId: "doc-a", reader: "test-reader", model: "test-model", tables: "ocr", pageNumber: 3, imageSha256: IMAGE };
 
 beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -34,15 +34,18 @@ describe("auto scan page read reuse", () => {
     expect(() => autoScanPageReadReuseEnabled({ DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE: "yes" })).toThrow(/on or off/);
   });
 
-  it("keys a record under the run's artifact root, the organization and the document", () => {
-    expect(pageReadReuseKey(docA, bindingA)).toBe(`user-a/run-a/page-reads/${ORG_A}/doc-a/test-reader/page-3-${IMAGE}.json`);
+  it("keys a record under the run's artifact root, the organization, the document and the reading", () => {
+    const key = pageReadReuseKey(docA, bindingA);
+    expect(key).toMatch(new RegExp(`^user-a/run-a/page-reads/${ORG_A}/doc-a/[0-9a-f]{32}/page-3-${IMAGE}\\.json$`));
     const extract = { ...docA, artifactRoot: `extracts/${ORG_A}/ext_1` };
-    expect(pageReadReuseKey(extract, bindingA)).toBe(`extracts/${ORG_A}/ext_1/page-reads/${ORG_A}/doc-a/test-reader/page-3-${IMAGE}.json`);
+    expect(pageReadReuseKey(extract, bindingA)).toBe(key.replace("user-a/run-a/", `extracts/${ORG_A}/ext_1/`));
+    // A provider id or model name never shapes the path: it is hashed into the reading segment.
+    expect(pageReadReuseKey(docA, { ...bindingA, reader: "vendor.reader/../x", model: "m:1" })).toMatch(/\/doc-a\/[0-9a-f]{32}\/page-3-/);
   });
 
   it("refuses a binding without an explicit scope or naming another document", () => {
-    for (const bad of [{ orgId: "" }, { runId: "../run-b" }, { documentId: "doc/a" }, { pageNumber: 0 }, { imageSha256: "abc" }, { reader: "" }]) {
-      expect(() => pageReadReuseKey(docA, { ...bindingA, ...bad }), JSON.stringify(bad)).toThrow(/explicit organization/);
+    for (const bad of [{ orgId: "" }, { runId: "../run-b" }, { documentId: "doc/a" }, { pageNumber: 0 }, { imageSha256: "abc" }, { reader: "" }, { model: "" }, { tables: "all" }]) {
+      expect(() => pageReadReuseKey(docA, { ...bindingA, ...bad } as PageReadBinding), JSON.stringify(bad)).toThrow(/explicit organization/);
     }
     expect(() => pageReadReuseKey(docA, { ...bindingA, documentId: "doc-b" })).toThrow(/another document/);
   });
@@ -57,7 +60,7 @@ describe("auto scan page read reuse", () => {
     expect(await loadPageRead(store, docA, page4, "[test]")).toEqual({ outcome: "set-aside", reason: "table" });
   });
 
-  it("never reuses a read for another organization, run, document, page, reader or render, even with the same image bytes", async () => {
+  it("never reuses a read for another organization, run, document, page, reading (reader, model, tables rule) or render, even with the same bytes", async () => {
     const store = new MemoryStore();
     await savePageRead(store, docA, bindingA, { outcome: "kept", text: "Organization A's text" }, "[test]");
     const docB = { id: "doc-b", userId: "user-b", runId: "run-b" };
@@ -68,6 +71,8 @@ describe("auto scan page read reuse", () => {
       [docA, { ...bindingA, orgId: ORG_B }],
       [docA, { ...bindingA, pageNumber: 4 }],
       [docA, { ...bindingA, reader: "another-reader" }],
+      [docA, { ...bindingA, model: "another-model" }],
+      [docA, { ...bindingA, tables: "reader" }],
       [docA, { ...bindingA, imageSha256: "b".repeat(64) }],
     ];
     for (const [document, binding] of others) {
@@ -79,7 +84,7 @@ describe("auto scan page read reuse", () => {
     const store = new MemoryStore();
     await savePageRead(store, docA, bindingA, { outcome: "kept", text: "Organization A's text" }, "[test]");
     const docB = { id: "doc-a", userId: "user-b", runId: "run-b" };
-    const bindingB = { ...bindingA, orgId: ORG_B, runId: "run-b" };
+    const bindingB: PageReadBinding = { ...bindingA, orgId: ORG_B, runId: "run-b" };
     // Organization B's run reads the same document id and the same bytes: A's record placed at B's key is still refused.
     store.objects.set(pageReadReuseKey(docB, bindingB), store.objects.get(pageReadReuseKey(docA, bindingA))!);
     expect(await loadPageRead(store, docB, bindingB, "[test]")).toBeNull();

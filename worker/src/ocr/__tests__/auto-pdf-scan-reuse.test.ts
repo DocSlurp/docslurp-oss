@@ -35,12 +35,14 @@ const storage = {
 function rasters(runRoot: string) {
   return {
     requestedEngine: "pdftoppm" as const,
-    async renderSelectedPages(args: { pageNumbers: number[] }) {
-      return args.pageNumbers.map((pageNumber) => {
-        const key = `${runRoot}/images/doc-1/v2-150dpi/page-${pageNumber}.png`;
+    async renderSelectedPages(args: { pageNumbers: number[]; cachedOnly?: boolean }) {
+      const key = (pageNumber: number) => `${runRoot}/images/doc-1/v2-150dpi/page-${pageNumber}.png`;
+      // cachedOnly renders nothing: only pages an earlier call of this run cached.
+      return args.pageNumbers.filter((pageNumber) => !args.cachedOnly || objects.has(key(pageNumber))).map((pageNumber) => {
+        const cacheHit = objects.has(key(pageNumber));
         const bytes = Buffer.concat([pngHeader(1000, 1400), Buffer.alloc(40_000, pageNumber)]);
-        objects.set(key, bytes);
-        return { pageNumber, artifactKey: key, artifactUri: key, widthPx: 1000, heightPx: 1400, sizeBytes: bytes.length, cacheHit: false, mimeType: "image/png" };
+        objects.set(key(pageNumber), bytes);
+        return { pageNumber, artifactKey: key(pageNumber), artifactUri: key(pageNumber), widthPx: 1000, heightPx: 1400, sizeBytes: bytes.length, cacheHit, mimeType: "image/png" };
       });
     },
   };
@@ -144,6 +146,26 @@ describe("readAutoPdfScanBatch", () => {
     await pass(provider, ORG_B, "run-b");
     await pass(provider, ORG_A, "run-a2");
     expect(provider.pagesRead).toEqual([[1, 3], [1, 3], [1, 3]]);
+  });
+
+  it("reuses a later pass's pages even when the reader could not take new pages (spend cap reached)", async () => {
+    const provider = reader();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "auto-scan-test", autoScanPageImageReader: provider });
+    const first = await pass(provider, ORG_A, "run-a");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS", "0");
+    const second = await pass(provider, ORG_A, "run-a");
+    expect(provider.jobs).toHaveLength(1);
+    expect(second.pages).toEqual(first.pages);
+  });
+
+  it("reads again when the tables rule changed between passes, and never reuses a decline as a kept read", async () => {
+    const provider = reader();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "auto-scan-test", autoScanPageImageReader: provider });
+    await pass(provider, ORG_A, "run-a");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES", "reader");
+    const second = await pass(provider, ORG_A, "run-a");
+    expect(provider.pagesRead).toEqual([[1, 3], [1, 2, 3]]);
+    expect(second.pages.map((page) => page.pageNumber).sort()).toEqual([1, 2, 3]);
   });
 
   it("reads again with reuse off, and keeps table reads with the tables rule off", async () => {
