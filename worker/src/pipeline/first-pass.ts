@@ -703,7 +703,12 @@ export async function primeFirstPassResults(state: WorkflowState, storage: Pick<
     for (const document of state.documents) {
       if (signal?.aborted) break;
       const checkpoint = state.documentStage(document.id, "extract-markdown");
-      if (checkpoint?.status !== "completed" || !firstPassCheckpointStale(state, document.id, "extract-markdown", checkpoint)) continue;
+      // `processing`: the loop's own re-run started (startDocumentStage, which keeps the checkpoint's stats) and was
+      // interrupted before it completed, say by a scale-in stop. The stats still carry the first pass's stamp, so the
+      // completed first-pass result is still this document's and the retry is served from it, not parsed again. A loop
+      // run that completed (or failed) replaced the stats, and its own checkpoint stands.
+      if ((checkpoint?.status !== "completed" && checkpoint?.status !== "processing") ||
+        !firstPassCheckpointStale(state, document.id, "extract-markdown", checkpoint)) continue;
       const uri = state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
       const resultKey = uri ? keyFromStorageUri(uri, storage.bucket) : null;
       // Only this run's own result object for this document.
