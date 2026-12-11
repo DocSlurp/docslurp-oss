@@ -453,7 +453,10 @@ export async function runDocumentStage(
           }),
         );
       }
-      await cleanOcrCheckpoint(state, document.id, stageName).catch(error => {
+      // A first-pass extract-markdown that the ordinary loop runs again (firstPassCheckpointStale) keeps its OCR batch
+      // checkpoints: the loop's run loads them instead of reading every scanned page a second time, and deletes them when
+      // it completes. Without this an Auto scan was read twice, the second time from scratch.
+      if (!(stageName === "extract-markdown" && state.firstPassShard && state.firstPassExtractionDiffers)) await cleanOcrCheckpoint(state, document.id, stageName).catch(error => {
         console.error(`[ocr] checkpoint-cleanup-failed document=${document.id} stage=${stageName} error=${String(error)}`);
       });
       return;
