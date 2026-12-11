@@ -1744,26 +1744,9 @@ export class CommandRunner {
   }
 
   private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
-    const policy = resolveMalwareScanPolicy();
-    const databaseHealth = assessClamDatabaseHealth({
-      maxSignatureAgeHours: policy.maxSignatureAgeHours,
-      // A header dated more than an hour ahead is malformed, as in parseClamVmDatabaseHealth.
-      entries: definitions.signatureTimeMs <= Date.now() + 3_600_000 ? [{ path: "host:staged-daily-header", updatedAtMs: definitions.signatureTimeMs }] : [],
-    });
-    const databaseWarning = describeClamDatabaseHealth(databaseHealth, policy.maxSignatureAgeHours);
-    const base = {
-      engine: "clamdscan" as const,
-      available: true,
-      databaseStatus: databaseHealth.status,
-      databaseUpdatedAt: databaseHealth.updatedAt,
-      databaseAgeHours: databaseHealth.ageHours,
-      databaseSource: databaseHealth.source,
-      healthWarnings: [] as string[],
-    };
-    if ((databaseHealth.status === "stale" || databaseHealth.status === "missing" || databaseHealth.status === "unknown") && !policy.failOpenOnStaleDefinitions) {
-      return { ...base, status: "error", signature: null, stdout: "", stderr: databaseWarning ?? "clamav signature database is unavailable", exitCode: null };
-    }
-    if (databaseWarning) base.healthWarnings.push(databaseWarning);
+    const prepared = this.scannerScanBase(definitions);
+    if ("refused" in prepared) return prepared.refused;
+    const { base } = prepared;
     const plan = await this.plan("clamdscan", `--config-file=${SCANNER_CONFIG_FILE}`, "--fdpass", "--no-summary", "--infected", source);
     if (!plan.available) return { ...base, available: false, status: "error", signature: null, stdout: "", stderr: "clamdscan unavailable in the scanner VM", exitCode: null };
     plan.readOnlyInputs = true;
