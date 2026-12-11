@@ -166,12 +166,31 @@ export interface ModelImageTarget {
   targetLongEdgePx: number;
   maxBytes: number;
   encoding: "jpeg";
+  /**
+   * The smallest long edge a model-bound page render is lowered to when it comes out over `maxBytes` (renderSelectedPages
+   * `byteBudget`): below it the page is refused rather than read at a size too small for its text.
+   */
+  minLongEdgePx: number;
+}
+
+/** The floor a model-bound render over the byte budget is re-rendered down to (ModelImageTarget.minLongEdgePx). */
+export const MODEL_IMAGE_MIN_LONG_EDGE_PX = 1024;
+
+/**
+ * The long edge to re-render a page at after a render at `edge` came out at `bytes`, over `maxBytes`: the edge scaled by
+ * sqrt(maxBytes / bytes) (bytes grow with the pixel area) with a 10% margin, so one more render usually fits. Null when that
+ * edge would fall below `minLongEdgePx`: the page cannot fit at a size worth reading.
+ */
+export function budgetedLongEdge(edge: number, bytes: number, maxBytes: number, minLongEdgePx: number = MODEL_IMAGE_MIN_LONG_EDGE_PX): number | null {
+  if (!(Number.isInteger(edge) && edge >= 1 && bytes > maxBytes && maxBytes > 0)) return null;
+  const next = Math.min(edge - 1, Math.floor(edge * Math.sqrt(maxBytes / bytes) * 0.9));
+  return next >= minLongEdgePx ? next : edge > minLongEdgePx ? minLongEdgePx : null;
 }
 
 export function modelImageTarget(callerLongEdgePx?: number, env: NodeJS.ProcessEnv = process.env): ModelImageTarget {
   const triggerLongEdgePx = rasterUploadLongEdge(undefined, env);
   const targetLongEdgePx = callerLongEdgePx === undefined ? triggerLongEdgePx : Math.min(triggerLongEdgePx, rasterUploadLongEdge(callerLongEdgePx, env));
-  return { triggerLongEdgePx, targetLongEdgePx, maxBytes: visionImageMaxBytes(env), encoding: "jpeg" };
+  return { triggerLongEdgePx, targetLongEdgePx, maxBytes: visionImageMaxBytes(env), encoding: "jpeg", minLongEdgePx: Math.min(MODEL_IMAGE_MIN_LONG_EDGE_PX, targetLongEdgePx) };
 }
 
 /**
@@ -190,6 +209,40 @@ export function recordRasterFitUsage(documentId: string | undefined, event: Usag
 export function rasterUploadLongEdge(profileLongEdge: number | undefined, env: NodeJS.ProcessEnv = process.env): number {
   if (profileLongEdge !== undefined && Number.isFinite(profileLongEdge)) return Math.min(4_000, Math.max(256, Math.floor(profileLongEdge)));
   return readIntEnv(env, "DOCSLURP_VISION_RASTER_MAX_LONG_EDGE", DEFAULT_RASTER_LONG_EDGE_PX, 256, 4_000);
+}
+
+/** How a PDF page is rendered for a vision or OCR model: its long edge in pixels and the file format the renderer writes. */
+export interface PageRenderTarget {
+  longEdgePx: number;
+  format: "png" | "jpeg";
+  /** libjpeg quality for `format: "jpeg"` (Poppler writes 4:2:0 chroma). */
+  jpegQuality: number;
+}
+
+const DEFAULT_PAGE_LONG_EDGE_PX = 2048;
+const DEFAULT_PAGE_FORMAT: PageRenderTarget["format"] = "jpeg";
+const DEFAULT_PAGE_JPEG_QUALITY = 85;
+
+/**
+ * The image a vision or OCR model reads for a PDF page, rendered directly in the parser VM at this size and format, so no
+ * render is re-encoded or refitted afterwards. `DOCSLURP_VISION_PAGE_LONG_EDGE` (default 2048, 256 to 4000) is lowered to the
+ * model profile's edge and to `DOCSLURP_VISION_RASTER_MAX_LONG_EDGE`; `DOCSLURP_VISION_PAGE_FORMAT` is `jpeg` (default) or
+ * `png`; `DOCSLURP_VISION_PAGE_JPEG_QUALITY` defaults to 85 (50 to 95). `DOCSLURP_VISION_PAGE_RENDER=legacy` returns
+ * undefined: pages render as before (150 dpi PNG, capped by the profile edge). An invalid value throws instead of rendering
+ * something else.
+ */
+export function visionPageRenderTarget(profileLongEdge: number | undefined, env: NodeJS.ProcessEnv = process.env): PageRenderTarget | undefined {
+  const mode = env.DOCSLURP_VISION_PAGE_RENDER?.trim() || "target";
+  if (mode !== "target" && mode !== "legacy") throw new Error("DOCSLURP_VISION_PAGE_RENDER must be target or legacy");
+  if (mode === "legacy") return undefined;
+  const format = env.DOCSLURP_VISION_PAGE_FORMAT?.trim() || DEFAULT_PAGE_FORMAT;
+  if (format !== "jpeg" && format !== "png") throw new Error("DOCSLURP_VISION_PAGE_FORMAT must be jpeg or png");
+  const edge = Math.min(
+    readIntEnv(env, "DOCSLURP_VISION_PAGE_LONG_EDGE", DEFAULT_PAGE_LONG_EDGE_PX, 256, 4_000),
+    rasterUploadLongEdge(undefined, env),
+    profileLongEdge !== undefined && Number.isFinite(profileLongEdge) ? Math.max(256, Math.floor(profileLongEdge)) : 4_000,
+  );
+  return { longEdgePx: edge, format, jpegQuality: readIntEnv(env, "DOCSLURP_VISION_PAGE_JPEG_QUALITY", DEFAULT_PAGE_JPEG_QUALITY, 50, 95) };
 }
 
 const RESULT_KEYS = ["mimeType", "width", "height", "sourceWidth", "sourceHeight", "bytes"] as const;

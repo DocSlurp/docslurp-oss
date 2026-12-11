@@ -29,6 +29,7 @@ import { sanitizeExtractedMarkdown } from "../lib/extracted-markdown.js";
 import { configurePageAreaSink, createPageAreaSink, recordRenderedPageAreas } from "../pipeline/page-area-sink.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
+import { whitePng } from "../test/rendered-images.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
 /**
@@ -440,7 +441,7 @@ describe("rendered-area equivalents are authorized like every measured page (cou
         }
         calls.pdftoppm += 1;
         const [prefix, first] = plan.args;
-        await writeFile(`${prefix}-${first}.png`, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+        await writeFile(`${prefix}-${first}.png`, whitePng(100, 100));
         return { stdout: "", stderr: "" };
       },
     };

@@ -121,6 +121,69 @@ export interface CommandPlan {
   readOnlyInputs?: boolean;
   /** The most output bytes the command may hand back, per file and in total (SandboxLimits.maxOutputBytes). */
   maxOutputBytes?: number;
+  /** Fields added to the metadata of the remote usage events this command records (a smaller page re-render's attempt). */
+  usageMetadata?: Record<string, string | number | boolean>;
+  /**
+   * An absolute deadline (epoch ms, SandboxLimits.deadlineAt) for the whole command, queueing and transfer included: it is
+   * refused once past, its timeout is clamped to what is left, and a result that arrives after it is rejected
+   * (CommandDeadlineError), never accepted late.
+   */
+  deadlineAt?: number;
+}
+
+/**
+ * Output sizes a pdftoppm page render must fall between, in bytes per megapixel of its planned size, before the render command
+ * accepts it without the full in-VM decode (CommandRunner.renderPdfPageRange). The floors sit above a blank page (Poppler's
+ * JPEG with libjpeg's standard tables codes a white 4:2:0 page in about 16 KB per megapixel, its PNG in about 4) and below
+ * real pages with ink, so a render that is nearly empty for its pixel count (a scan or zlib stream that ended early and got
+ * its end marker back) is decoded; the ceilings sit above pure noise (a quality-95 JPEG, an incompressible PNG), which no page
+ * render reaches. Only the file size is read: no pixel is decoded to apply them.
+ */
+export const PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL = Object.freeze({
+  jpg: Object.freeze({ floor: 20_000, ceiling: 1_500_000 }),
+  png: Object.freeze({ floor: 6_000, ceiling: 3_200_000 }),
+});
+
+/**
+ * How a page render's own command checks what pdftoppm wrote (CommandRunner.renderPdfPageRange). `full` decodes every page
+ * image in the VM whatever the screen finds (a smaller render retried for a byte budget, or every render with
+ * DOCSLURP_PAGE_RENDER_FULL_CHECK). `pixels` is each page's planned pixel count, first to last page (plannedPdftoppmDimensions);
+ * without one per page the screen cannot run and the pages are decoded.
+ */
+export interface PageRenderCheck {
+  full?: boolean;
+  pixels?: readonly number[];
+}
+
+/** DOCSLURP_PAGE_RENDER_FULL_CHECK=1 (or true, on): decode every page render in its VM command, not only suspect ones. */
+export function pageRenderFullCheckForced(env: NodeJS.ProcessEnv = process.env): boolean {
+  return readBooleanFlag(env.DOCSLURP_PAGE_RENDER_FULL_CHECK, false);
+}
+
+let renderCheckText: Promise<string> | undefined;
+/** scripts/render_check.py's text, read once per process. */
+function renderCheckScript(scriptsDir: string): Promise<string> {
+  renderCheckText ??= readFile(path.join(scriptsDir, "render_check.py"), "utf8").catch((error: unknown) => {
+    renderCheckText = undefined;
+    throw error;
+  });
+  return renderCheckText;
+}
+
+/** A command's absolute deadline (CommandPlan.deadlineAt) passed before it started or before its result was accepted. */
+export class CommandDeadlineError extends Error {
+  constructor(binary: string, phase: "start" | "result") {
+    super(`${path.basename(binary)} ${phase === "start" ? "reached its deadline before it started" : "finished after its deadline; its output is discarded"}`);
+    this.name = "CommandDeadlineError";
+  }
+}
+
+/** The plan with its timeout clamped to what is left of its deadline; throws once the deadline has passed. */
+function withinDeadline(plan: CommandPlan): CommandPlan {
+  if (plan.deadlineAt === undefined) return plan;
+  const remainingMs = Math.floor(plan.deadlineAt - Date.now());
+  if (remainingMs < 1) throw new CommandDeadlineError(plan.binary, "start");
+  return { ...plan, timeoutMs: Math.min(plan.timeoutMs ?? remainingMs, remainingMs) };
 }
 
 /**
@@ -421,6 +484,14 @@ export class CommandRunner {
   }
 
   private async runOnce(plan: CommandPlan, signal?: AbortSignal): Promise<CommandResult> {
+    plan = withinDeadline(plan);
+    const result = await this.runObserved(plan, signal);
+    // Late output is never accepted: a command whose result arrived after its deadline failed, whatever it wrote.
+    if (plan.deadlineAt !== undefined && Date.now() > plan.deadlineAt) throw new CommandDeadlineError(plan.binary, "result");
+    return result;
+  }
+
+  private async runObserved(plan: CommandPlan, signal?: AbortSignal): Promise<CommandResult> {
     return withObservation(
       {
         name: "worker.command",
@@ -819,16 +890,23 @@ export class CommandRunner {
     lastPage: number,
     dpi = 150,
     maxEdgePx = 4000,
+    encoding: { format: "png" } | { format: "jpeg"; quality: number } = { format: "png" },
+    check: PageRenderCheck = {},
   ): Promise<CommandPlan> {
     // pdfinfo reports CropBox size. Select that same box, and scale before
     // Splash allocates pixels rather than trusting DPI/metadata alone.
     if (!Number.isInteger(maxEdgePx) || maxEdgePx < 1 || maxEdgePx > 4000) {
       throw new Error("Invalid bounded PDF raster edge");
     }
-    return await this.planDocumentTool({
+    if (encoding.format === "jpeg" && !(Number.isInteger(encoding.quality) && encoding.quality >= 1 && encoding.quality <= 100)) {
+      throw new Error("Invalid PDF raster JPEG quality");
+    }
+    // A JPEG page is written by Poppler itself (libjpeg, 4:2:0), so the VM returns the model's image with no second encode.
+    const format = encoding.format === "jpeg" ? ["-jpeg", "-jpegopt", `quality=${encoding.quality}`] : ["-png"];
+    const poppler = planDocumentToolInvocation({
       binary: "pdftoppm",
       args: [
-        "-png",
+        ...format,
         "-cropbox",
         "-scale-to",
         String(maxEdgePx),
@@ -838,9 +916,58 @@ export class CommandRunner {
         source,
         prefix,
       ],
-      fileArgIndexes: [10, 11],
+      fileArgIndexes: [format.length + 9, format.length + 10],
       supportsDoubleDash: true,
     });
+    // The same command then screens what Poppler wrote and decodes it in full only when the screen finds it suspect
+    // (scripts/render_check.py, passed as text so the VM image needs no new file). The screen reads no pixels and starts no
+    // interpreter: pdftoppm's exit status and stderr, then each page file's size against its planned pixel count
+    // (PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL). The full decode runs, still in this command, when `check.full` is set, when
+    // pdftoppm printed anything but a syntax warning, when a page's planned size is unknown or the files do not match the
+    // pages, or when a page's bytes per megapixel fall outside the floor and ceiling. The host then screens the structure
+    // and header of every page (readRenderedImage) without decoding a pixel.
+    const ext = encoding.format === "jpeg" ? "jpg" : "png";
+    const pages = lastPage - firstPage + 1;
+    const pixels = check.pixels ?? [];
+    const screenable = !check.full && pixels.length === pages && pixels.every((count) => Number.isSafeInteger(count) && count > 0);
+    const { floor, ceiling } = PAGE_RENDER_SCREEN_BYTES_PER_MEGAPIXEL[ext];
+    const script = [
+      'ext=$1 edge=$2 mode=$3 pixels=$4 floor=$5 ceiling=$6 check=$7',
+      'shift 7',
+      'prefix=${@: -1}',
+      // pdftoppm's stderr is relayed as it was; any line but a syntax warning (or a nonzero exit) is suspect.
+      'err=$(pdftoppm "$@" 2>&1 >/dev/null)',
+      'status=$?',
+      '[[ -z $err ]] || printf "%s\\n" "$err" >&2',
+      '(( status == 0 )) || exit "$status"',
+      'while IFS= read -r line; do [[ -z $line || $line == "Syntax Warning: "* ]] || mode=full; done <<<"$err"',
+      'if [[ $mode != full ]]; then',
+      '  shopt -s nullglob',
+      '  files=("$prefix"-*."$ext")',
+      '  IFS=, read -ra counts <<<"$pixels"',
+      '  if (( ${#files[@]} != ${#counts[@]} )); then',
+      '    mode=full',
+      '  else',
+      '    mapfile -t sizes < <(stat -c %s -- "${files[@]}")',
+      '    (( ${#sizes[@]} == ${#files[@]} )) || mode=full',
+      '    for i in "${!sizes[@]}"; do',
+      '      (( sizes[i] * 1000000 < floor * counts[i] || sizes[i] * 1000000 > ceiling * counts[i] )) && mode=full',
+      '    done',
+      '  fi',
+      'fi',
+      '[[ $mode == full ]] || exit 0',
+      'exec prlimit --as=1073741824 --cpu=30 -- python3 -I -c "$check" "$prefix" "$ext" "$edge"',
+    ].join("\n");
+    const tools = ["pdftoppm", "python3", ...(ext === "jpg" ? ["ffmpeg"] : [])];
+    const available = (await Promise.all(tools.map((tool) => this.isAvailable(tool)))).every(Boolean);
+    return {
+      binary: "bash",
+      args: [
+        "-o", "pipefail", "-c", script, "render-pdf-pages", ext, String(maxEdgePx), screenable ? "screen" : "full",
+        screenable ? pixels.join(",") : "", String(floor), String(ceiling), await renderCheckScript(this.scriptsDir), ...poppler.args,
+      ],
+      available,
+    };
   }
 
   async renderPdfPageWebp(source: string, output: string, page: number, dpi: number, maxEdgePx: number, effort: 1 | 6): Promise<CommandPlan> {
@@ -2102,6 +2229,7 @@ export class CommandRunner {
         timeoutMs: plan.timeoutMs ?? resolveCommandTimeoutMs(pages),
         ...(this.commandRssBudgetKb ? { rssBudgetMb: Math.round(this.commandRssBudgetKb / 1024) } : {}),
         ...(plan.maxOutputBytes !== undefined ? { maxOutputBytes: plan.maxOutputBytes } : {}),
+        ...(plan.deadlineAt !== undefined ? { deadlineAt: plan.deadlineAt } : {}),
       },
     });
     const { session, release } = await this.acquireSession();
@@ -2177,13 +2305,13 @@ export class CommandRunner {
     try {
       result = await launched.remote;
     } catch (error) {
-      if (error instanceof SandboxRunError && error.usage) recordRemoteUsage(error.usage);
+      if (error instanceof SandboxRunError && error.usage) recordRemoteUsage(withPlanUsageMetadata(plan, error.usage));
       noteSandboxInfrastructureError(error);
       throw error;
     } finally {
       clearInterval(progress);
     }
-    if (result.usage) recordRemoteUsage(result.usage);
+    if (result.usage) recordRemoteUsage(withPlanUsageMetadata(plan, result.usage));
     noteWorkProgress(`command-exit:${path.basename(plan.binary)}`);
     const context = currentPerfContext();
     if (context) {
@@ -3026,6 +3154,10 @@ export function buildSandboxCommand(args: {
  * there is no ledger to hold it: the cost would vanish from `usage_events`, so it is logged loudly and counted
  * (`docslurp.usage.unrecorded`) for the provider-cost loss alert.
  */
+function withPlanUsageMetadata(plan: CommandPlan, usage: UsageEvent): UsageEvent {
+  return plan.usageMetadata ? { ...usage, metadata: { ...usage.metadata, ...plan.usageMetadata } } : usage;
+}
+
 export function recordRemoteUsage(usage: UsageEvent): void {
   const context = currentPerfContext();
   // A context without a usage ledger (an isolation-only context of a deferred activity) is as unrecorded as none.

@@ -381,7 +381,7 @@ describe("unreceipted fits", () => {
 
 describe("model image target", () => {
   it("triggers on the hard cap only; a caller's smaller edge is the fit target", () => {
-    expect(modelImageTarget(undefined, {})).toEqual({ triggerLongEdgePx: 3072, targetLongEdgePx: 3072, maxBytes: DEFAULT_VISION_IMAGE_MAX_BYTES, encoding: "jpeg" });
+    expect(modelImageTarget(undefined, {})).toEqual({ triggerLongEdgePx: 3072, targetLongEdgePx: 3072, maxBytes: DEFAULT_VISION_IMAGE_MAX_BYTES, encoding: "jpeg", minLongEdgePx: 1024 });
     expect(modelImageTarget(1400, {})).toMatchObject({ triggerLongEdgePx: 3072, targetLongEdgePx: 1400 });
     expect(modelImageTarget(3800, {})).toMatchObject({ triggerLongEdgePx: 3072, targetLongEdgePx: 3072 });
   });

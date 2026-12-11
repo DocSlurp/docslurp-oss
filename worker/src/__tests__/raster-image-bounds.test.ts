@@ -8,6 +8,7 @@ import type { Document } from "../models.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
 import { registerExtractorPlugin, resetExtractorPluginsForTest, type ImageDownscaleResult } from "../extractors/plugins.js";
 import { runWithPerfContext } from "../lib/perf-context.js";
+import { whitePngOfSize } from "../test/rendered-images.js";
 import { jpegWithSize } from "../test/jpeg-header.js";
 
 /**
@@ -19,15 +20,9 @@ import { jpegWithSize } from "../test/jpeg-header.js";
 const MiB = 1024 * 1024;
 const usage = { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 };
 
-/** A PNG whose IHDR claims width x height, padded to `bytes`. */
+/** A real PNG of width x height, grown to `bytes` with a tEXt chunk (test/rendered-images.ts). */
 function png(width: number, height: number, bytes = 4096): Buffer {
-  const out = Buffer.alloc(Math.max(bytes, 33));
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(out);
-  out.writeUInt32BE(13, 8);
-  out.write("IHDR", 12);
-  out.writeUInt32BE(width, 16);
-  out.writeUInt32BE(height, 20);
-  return out;
+  return whitePngOfSize(width, height, bytes);
 }
 
 const roots: string[] = [];
@@ -238,7 +233,7 @@ describe("PDF page renders", () => {
   it("keeps a render over the byte budget as the PNG every reader expects, with no VM job and no JPEG to decode", async () => {
     // The page-embed path (96 dpi) and the PNG-only readers get the PNG the parser VM wrote, never a VM-made JPEG; the
     // vision runtime fits an oversize render at its own send (lib/vision-image-guard.ts).
-    const [page] = await renderPdf(png(1275, 1650, 5 * MiB), { dpi: 96 });
+    const [page] = await renderPdf(png(816, 1056, 5 * MiB), { dpi: 96 });
     expect(downscale).not.toHaveBeenCalled();
     expect(page).toMatchObject({ mimeType: "image/png", dpi: 96 });
     expect(page!.customerOriginal).toBeUndefined();

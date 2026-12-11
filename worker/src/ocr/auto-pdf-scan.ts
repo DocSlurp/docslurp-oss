@@ -88,9 +88,10 @@ export async function readAutoPdfScanBatch(args: {
   const downloaded = new Map<number, PageImageInput>();
   try {
     // Rendered within the reader's caps clamped to the global model image caps (pageReaderImageBounds): the VM writes a
-    // bounded PNG, and one still over the byte cap is not sent (its pages keep their fallback).
+    // bounded PNG, a dense page over the byte cap is rendered again smaller in the VM (byteBudget), and one still over it at
+    // the minimum edge is not sent (its pages keep their fallback).
     const bounds = pageReaderImageBounds(provider);
-    const rasterArgs = { document, runId, signal, maxLongEdgePx: bounds.maxLongEdgePx };
+    const rasterArgs = { document, runId, signal, maxLongEdgePx: bounds.maxLongEdgePx, byteBudget: { maxBytes: bounds.maxBytes, minLongEdgePx: bounds.minLongEdgePx } };
     const artifacts = readerReady ? await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: readerPages }) : [];
     const replayOnlyPages = durable ? pages.slice(readerReady ? readerPages.length : 0) : [];
     if (replayOnlyPages.length) {

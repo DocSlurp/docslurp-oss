@@ -44,6 +44,12 @@ export interface SandboxLimits {
    * provider's general limits.
    */
   maxOutputBytes?: number;
+  /**
+   * An absolute wall-clock deadline (epoch ms) for the whole command: admission, staging, execution and output transfer. A
+   * provider refuses to start or download past it and clamps the command's own timeout to what is left; the runner rejects
+   * a result that arrives after it. Teardown gets a short grace on top. Unset: only `timeoutMs`.
+   */
+  deadlineAt?: number;
 }
 
 export interface SandboxCommand {

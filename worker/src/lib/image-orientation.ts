@@ -99,11 +99,14 @@ export function reserveOrientationAttempt(state: { run: { stats: Record<string, 
 /**
  * Whether a vision read sends the oriented PNG instead of the image it was given: only when orientation changed the pixels
  * (a rotation or an applied EXIF turn), and only within the byte budget, so an upright fitted upload is sent as fitted and a
- * corrected one is never re-inflated past what the fit bounded. Sizes come from stat; nothing is decoded.
+ * corrected one is never re-inflated past what the fit bounded. Sizes come from stat; nothing is decoded. A PDF page render
+ * (`pageRender`) is our own render, not a fitted upload: a corrected one is always sent, and the vision send guard fits it if
+ * the PNG is over the budget, rather than the model reading the page sideways.
  */
 export async function useOrientedImage(oriented: { path: string; metadata: Pick<OrientationResult, "status" | "exifApplied"> }, original: string,
-  budgetBytes: number): Promise<boolean> {
+  budgetBytes: number, pageRender = false): Promise<boolean> {
   if (oriented.metadata.status !== "corrected" && !oriented.metadata.exifApplied) return false;
+  if (pageRender) return true;
   const [orientedSize, originalSize] = await Promise.all([stat(oriented.path), stat(original)]).then((s) => s.map((x) => x.size));
   return orientedSize! <= Math.max(budgetBytes, originalSize!);
 }

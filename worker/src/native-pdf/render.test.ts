@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Document } from "../models.js";
 import { PdfRasterCache, PdfSourceCache, readRasterEngine } from "../pipeline/pdf-asset-cache.js";
 import { imageDimensions, renderClipNative, renderPagesNative } from "./render.js";
+import { whitePng } from "../test/rendered-images.js";
 import type { NativePdfEngine, NativePdfRenderOptions } from "./types.js";
 
 /** pdfinfo -f/-l output: the "Pages:" line, then one numbered size line per page. */
@@ -14,11 +15,7 @@ function pdfinfoSizes(first: number, last: number): string {
 }
 
 function png(width: number, height: number): Buffer {
-  const buf = Buffer.alloc(33);
-  buf.write("\x89PNG\r\n\x1a\n", 0, "latin1");
-  buf.writeUInt32BE(width, 16);
-  buf.writeUInt32BE(height, 20);
-  return buf;
+  return whitePng(width, height);
 }
 
 function fakeEngine(opts: { fail?: boolean } = {}) {
@@ -116,12 +113,14 @@ describe("PdfRasterCache with PDF_RASTER_ENGINE=native-pdf", () => {
       async renderPdfPageRange(_s: string, prefix: string, first: number, last: number, dpi: number, edge: number) {
         pdftoppmCalls += 1;
         pdftoppmArgs.push({ dpi, edge });
-        return { binary: "pdftoppm", args: [prefix, String(first), String(last)], available: true };
+        return { binary: "pdftoppm", args: [prefix, String(first), String(last), String(edge)], available: true };
       },
       async run(plan: { binary?: string; args: string[] }) {
         if (plan.binary === "pdfinfo") return { stdout: pdfinfoSizes(Number(plan.args[0]), Number(plan.args[1])), stderr: "" };
-        const [prefix, a, b] = plan.args;
-        for (let p = Number(a); p <= Number(b); p += 1) await writeFile(`${prefix}-${p}.png`, png(1275, 1650));
+        const [prefix, a, b, edgeText] = plan.args;
+        // A Letter page at the planned edge, as Poppler writes it.
+        const edge = Math.min(Number(edgeText), 1650);
+        for (let p = Number(a); p <= Number(b); p += 1) await writeFile(`${prefix}-${p}.png`, png(Math.round(1275 * edge / 1650), edge));
         return { stdout: "", stderr: "" };
       },
     };

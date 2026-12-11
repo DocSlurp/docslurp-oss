@@ -116,5 +116,9 @@ it('sends the oriented PNG only when it changed the pixels and stays within the 
     expect(await useOrientedImage({ path: oriented, metadata: { status: 'upright', exifApplied: true } }, fitted, budget)).toBe(true);
     await writeFile(fitted, Buffer.alloc(9000)); await writeFile(oriented, Buffer.alloc(8000));
     expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(true);
+    // A PDF page render corrected to a PNG over the budget is still sent upright (the send guard fits it); an upright one is not.
+    await writeFile(fitted, Buffer.alloc(1000)); await writeFile(oriented, Buffer.alloc(9000));
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget, true)).toBe(true);
+    expect(await useOrientedImage({ path: oriented, metadata: { status: 'upright', exifApplied: false } }, fitted, budget, true)).toBe(false);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

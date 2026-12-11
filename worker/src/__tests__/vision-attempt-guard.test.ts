@@ -319,12 +319,14 @@ async function pageStage(args: {
   render?: { sizeBytes: number; widthPx: number | null; heightPx: number | null };
   /** Bytes of each downloaded render (default: not a PNG). */
   file?: Buffer;
+  /** The render's type (default image/png). */
+  mimeType?: string;
   config?: Partial<Config>;
 }) {
   const scratch = await mkdtemp(path.join(tmpdir(), "vision-guard-test-"));
   const rasters = {
     renderSelectedPages: vi.fn(async ({ pageNumbers }: { pageNumbers: number[] }) => pageNumbers.map((pageNumber) => ({
-      pageNumber, artifactKey: `k/${pageNumber}`, artifactUri: `s3://bucket/k/${pageNumber}`, mimeType: "image/png",
+      pageNumber, artifactKey: `k/${pageNumber}`, artifactUri: `s3://bucket/k/${pageNumber}`, mimeType: args.mimeType ?? "image/png",
       cacheHit: false, ...(args.render ?? { sizeBytes: 60_000, widthPx: 1275, heightPx: 1650 }),
     }))),
   };
@@ -612,6 +614,18 @@ describe("vision page loop under the guard", () => {
     expect(skips.get(1)?.outcome).toBe("unverified-render");
   });
 
+  it("a page read renders the JPEG target within the byte budget and sends it as a JPEG", async () => {
+    const harness = await pageStage({ pages: 1, answer: () => ({ text: "page text" }), mimeType: "image/jpeg", render: { sizeBytes: 900, widthPx: null, heightPx: null } });
+    scratch = harness.scratch;
+    const skips = new Map<number, VisionPageSkip>();
+    const outputs = await harness.run(runState(), noHints, skips);
+    expect(outputs.map((output) => output.pageNumber)).toEqual([1]);
+    expect(harness.rasters.renderSelectedPages.mock.calls[0]![0]).toMatchObject({
+      target: { format: "jpeg", longEdgePx: expect.any(Number) }, byteBudget: { maxBytes: expect.any(Number), minLongEdgePx: expect.any(Number) },
+    });
+    expect(visionRuntime.execute.mock.calls[0]![0]).toMatchObject({ mimeType: "image/jpeg" });
+  });
+
   it("fails open on a guard stop", () => {
     const stop: VisionGuardStop = { reason: "rejection-breaker", sticky: true, pageAttempts: 0, pageLimit: 2, runAttempts: 40,
       runFailures: 20, orgCents: 20, orgSettledCents: 20, orgLimitCents: 2_000, requestCents: 1, routeOverruns: 0, routeCorrection: 1 };
@@ -759,7 +773,7 @@ describe.skipIf(!PDFTOPPM)("padded blank PDFs", () => {
       .visionStatus).toBe("not-selected");
   });
 
-  it("render-images renders, vision reads the cache hit, and the blank check still runs", async () => {
+  it("with the default JPEG target, an ink-checked page keeps the 150 dpi PNG: drawn pages are read and blank ones skipped, fresh and cached", async () => {
     const strokes = Array.from({ length: 40 }, (_, row) =>
       Array.from({ length: 30 }, (_, column) => `${60 + column * 16} ${740 - row * 16} ${4 + ((row * column) % 9)} 6 re`).join(" "),
     ).join("\n") + "\nf";
@@ -795,22 +809,30 @@ describe.skipIf(!PDFTOPPM)("padded blank PDFs", () => {
       });
       const cache = new PdfRasterCache(runner, storage, { acquire: async () => ({ path: source, release: async () => {} }) } as unknown as PdfSourceCache, { engine: "pdftoppm" });
       const document = { id: "doc", userId: "user-1", filename: "upload.pdf", mimeType: "application/pdf", pageCount: 1 } as Document;
-      // render-images renders the page first (the normal pipeline).
-      const [rendered] = await cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1] });
-      expect(rendered!.cacheHit).toBe(false);
       const render = vi.spyOn(cache, "renderSelectedPages");
       const stage = new VisionExtractStage({} as never, storage as never, CFG, cache as never);
-      const skips = new Map<number, VisionPageSkip>();
-      const outputs = await (stage as unknown as {
-        extractVisionPagesFromCache(...a: unknown[]): Promise<Array<{ pageNumber: number }>>;
-      }).extractVisionPagesFromCache(runState(), document, VISION, [1], undefined, undefined, undefined, false,
-        { hints: { inkCheckPages: new Set([1]), fallbackTextPages: new Set() }, skips });
-      // Vision got the cache hit, which carries no dimensions.
-      const [hit] = await render.mock.results[0]!.value;
-      expect(hit).toMatchObject({ cacheHit: true, widthPx: null, heightPx: null });
-      expect(visionRuntime.execute).toHaveBeenCalledTimes(sent ? 1 : 0);
-      expect(outputs.map((page) => page.pageNumber)).toEqual(sent ? [1] : []);
-      expect(skips.get(1)?.outcome).toBe(sent ? undefined : "blank-render");
+      // The first read renders the page; the second reads the cache hit, which carries no dimensions.
+      for (const cacheHit of [false, true]) {
+        visionRuntime.execute.mockClear();
+        const state = runState();
+        const skips = new Map<number, VisionPageSkip>();
+        const outputs = await (stage as unknown as {
+          extractVisionPagesFromCache(...a: unknown[]): Promise<Array<{ pageNumber: number }>>;
+        }).extractVisionPagesFromCache(state, document, VISION, [1], undefined, undefined, undefined, false,
+          { hints: { inkCheckPages: new Set([1]), fallbackTextPages: new Set() }, skips });
+        const call = render.mock.calls.at(-1)![0] as { target?: unknown; byteBudget?: unknown };
+        expect(call).not.toHaveProperty("target");
+        expect(call).not.toHaveProperty("byteBudget");
+        const [page] = await render.mock.results.at(-1)!.value;
+        expect(page).toMatchObject({ cacheHit, mimeType: "image/png" });
+        if (cacheHit) expect(page).toMatchObject({ widthPx: null, heightPx: null });
+        expect(visionRuntime.execute).toHaveBeenCalledTimes(sent ? 1 : 0);
+        expect(outputs.map((output) => output.pageNumber)).toEqual(sent ? [1] : []);
+        expect(skips.get(1)?.outcome).toBe(sent ? undefined : "blank-render");
+        // The model's render has its own slot: the published page image slot is left to render-images.
+        expect(state.artifactLedger.readDocument("doc", "vision-page-1")).toBe(storage.uri(page.artifactKey));
+        expect(state.artifactLedger.readDocument("doc", "page-1")).toBeUndefined();
+      }
       render.mockRestore();
     }
   });

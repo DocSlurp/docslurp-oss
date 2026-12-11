@@ -88,10 +88,11 @@ function runState(document: Document, run: Record<string, unknown> = {}, pipelin
  * `<runId>-p<page>.png`; hosted calls are recorded and answered.
  */
 function harness(options: { files?: Record<number, Buffer>; renderEdge?: number[] } = {}) {
-  const rendered: Array<{ runId: string; pages: number[]; maxLongEdgePx?: number }> = [];
+  const rendered: Array<{ runId: string; pages: number[]; maxLongEdgePx?: number; format?: string }> = [];
   const rasters = {
-    renderSelectedPages: async ({ runId, pageNumbers, maxLongEdgePx }: { runId: string; pageNumbers: number[]; maxLongEdgePx?: number }) => {
-      rendered.push({ runId, pages: [...pageNumbers], ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}) });
+    renderSelectedPages: async ({ runId, pageNumbers, maxLongEdgePx, target }: { runId: string; pageNumbers: number[]; maxLongEdgePx?: number; target?: { format: string } }) => {
+      if (pageNumbers.length === 0) return [];
+      rendered.push({ runId, pages: [...pageNumbers], ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}), ...(target ? { format: target.format } : {}) });
       return pageNumbers.map((pageNumber) => ({ pageNumber, artifactKey: `${runId}/p${pageNumber}`, artifactUri: `s3://b/${runId}/p${pageNumber}`, mimeType: "image/png" }));
     },
   };
@@ -226,7 +227,8 @@ describe("which pages the reader reads", () => {
     expect(readerOutputs(outputs)).toEqual([1, 2, 6]);
     // Page 4 (drawn content) takes the hosted route's own ink check, which this fake render does not pass.
     expect(h.hosted.map((call) => call.page).sort()).toEqual([3, 5]);
-    expect(h.rendered[1]).toEqual({ runId: "run-1", pages: [3, 4, 5] });
+    // Hosted pages render at the model target (JPEG); the ink-checked page keeps the 150 dpi PNG its blank check reads.
+    expect(h.rendered.slice(1)).toEqual([{ runId: "run-1", pages: [3, 5], format: "jpeg" }, { runId: "run-1", pages: [4] }]);
     expect(outputs.find((output) => output.pageNumber === 1)!.text).toBe("# Read run-1-p1.png\n\nInline $x^2$.");
   });
 
@@ -350,7 +352,7 @@ describe("hosted fallback", () => {
     expect(readerOutputs(outputs)).toEqual([1, 3]);
     expect(h.hosted.map((call) => call.page)).toEqual([2]);
     // The hosted page renders at its own route's size, not the reader's.
-    expect(h.rendered.at(-1)).toEqual({ runId: "run-1", pages: [2] });
+    expect(h.rendered.at(-1)).toEqual({ runId: "run-1", pages: [2], format: "jpeg" });
   });
 
   it.each([

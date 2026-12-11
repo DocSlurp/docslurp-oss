@@ -19,6 +19,16 @@ export function longEdgeCappedDpi(widthPt: number, heightPt: number, requestedDp
   return Math.min(bounded, maxLongEdgePx * 72 / Math.max(widthPt, heightPt));
 }
 
+/**
+ * The DPI that renders a page's longest edge at `targetLongEdgePx` (a model's page-read size), never above `maxDpi`: a small
+ * page renders smaller rather than past 300 dpi. Computed from the page's measured point size, so no image is decoded.
+ */
+export function targetEdgeDpi(widthPt: number, heightPt: number, targetLongEdgePx: number, maxDpi = 300): number {
+  if (![widthPt, heightPt].every(value => Number.isFinite(value) && value > 0)) throw new Error("Invalid PDF page dimensions");
+  if (!(Number.isInteger(targetLongEdgePx) && targetLongEdgePx >= 1)) throw new Error("targetLongEdgePx must be a positive integer");
+  return Math.min(maxDpi, targetLongEdgePx * 72 / Math.max(widthPt, heightPt));
+}
+
 /** `boundedRasterEdge` at `dpi`, never above `maxLongEdgePx` when one is set. */
 export function longEdgeCappedEdge(widthPt: number, heightPt: number, dpi: number, maxLongEdgePx?: number): number {
   const edge = boundedRasterEdge(widthPt, heightPt, dpi);

@@ -16,7 +16,7 @@ import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
-import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
+import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes, readImageHeaderSize } from "../lib/raster-fit.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
@@ -66,7 +66,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, modelPageRenderArgs, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -392,6 +392,19 @@ const TASK_READ_BUDGETS = new Map<string, Promise<Map<number, "encoding-read" | 
 
 /** Errors whose vision attempt `recordFailedVisionAttempt` already recorded (once per call). */
 const recordedVisionErrors = new WeakSet<object>();
+
+/** The stored page raster a read sent to its model (render variant and all): reused by the routed verifier. */
+export interface ReadPageRaster { pageNumber: number; artifactKey: string; mimeType: string }
+
+/**
+ * The page raster the routed verifier judges: the one the routed read sent for the page (any route's render variant, or an
+ * executor's raster), and only when no read recorded one, `render` (the project's model target).
+ */
+export async function verifierPageRaster<T extends { artifactKey: string }>(
+  readRasters: ReadonlyMap<number, ReadPageRaster>, pageNumber: number, render: () => Promise<T | undefined>,
+): Promise<ReadPageRaster | T | undefined> {
+  return readRasters.get(pageNumber) ?? await render();
+}
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
 
@@ -1717,8 +1730,10 @@ export class VisionExtractStage implements Stage {
       if (previous && previous.outcome !== "failed" && outcome === "failed") return;
       executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber) });
     };
+    const readRasters = new Map<number, ReadPageRaster>();
     const deps = routed.execution.requests.length > 0
       ? createProductionExecutorDeps({
+          onRaster: (raster) => { if (!readRasters.has(raster.pageNumber)) readRasters.set(raster.pageNumber, raster); },
           runId: state.run.id,
           document,
           storage: this.storage,
@@ -1776,7 +1791,8 @@ export class VisionExtractStage implements Stage {
           },
         })
       : null;
-    const verification = await this.routedVerification(state, document, signal);
+    // The verifier judges the raster the routed read sent (its route's render variant), never a second render of the page.
+    const verification = await this.routedVerification(state, document, signal, readRasters);
     try {
       const result = await runRoutedVision({
         ...verification,
@@ -1795,7 +1811,7 @@ export class VisionExtractStage implements Stage {
             state, document, vision, pages, signal, key,
             (event, pageNumber) => { if (event) costCentsByPage.set(pageNumber, (costCentsByPage.get(pageNumber) ?? 0) + event.costCents); },
             options?.bypassCache ?? false,
-            { hints, skips },
+            { hints, skips, onPageRaster: (raster) => readRasters.set(raster.pageNumber, raster) },
           );
           return { outputs, costCentsByPage };
         },
@@ -1828,6 +1844,7 @@ export class VisionExtractStage implements Stage {
     state: WorkflowState,
     document: import("../models.js").Document,
     signal: AbortSignal | undefined,
+    readRasters: ReadonlyMap<number, ReadPageRaster> = new Map(),
   ): Promise<Pick<RoutedVisionArgs, "verifier" | "pageImage">> {
     const value = state.run.pipeline.pageRouter?.valueUsdPerQualityUnit ?? null;
     const gate = { valueUsdPerQualityUnit: value };
@@ -1848,7 +1865,11 @@ export class VisionExtractStage implements Stage {
     return {
       verifier: { verify: async (request) => (isCostCapExceeded(state) ? null : inner.verify(request)) },
       pageImage: async (pageNumber) => {
-        const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal });
+        // The raster the routed read sent for this page (whatever route, render variant or executor raster served it), so the
+        // verifier adds no render of its own. Only a page with no recorded read (an output served from the extraction cache)
+        // is rendered here, at the project's model target.
+        const raster = await verifierPageRaster(readRasters, pageNumber, async () => (await this.rasters.renderSelectedPages({ document, runId: state.run.id,
+          pageNumbers: [pageNumber], signal, ...(sniffedPdf(document) ? modelPageRenderArgs(state.run.pipeline.vision) : {}) }))[0]);
         if (!raster) return undefined;
         const imagePath = await this.storage.downloadToTempFile(
           raster.artifactKey,
@@ -2094,7 +2115,11 @@ export class VisionExtractStage implements Stage {
     storageKey?: string,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     bypassCache = false,
-    pageOptions: { finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
+    pageOptions: {
+      finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean;
+      /** Told the page raster each read actually sent (its render variant), so a later consumer reuses it. */
+      onPageRaster?: (raster: ReadPageRaster) => void;
+    } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
     const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"]): VisionPageSkip => {
@@ -2182,7 +2207,7 @@ export class VisionExtractStage implements Stage {
         // The chunk's own call writes no partial manifest (it would hold only that chunk); this call's caller does.
         const read = await this.readPagesWithPageReader(state, document, pageReader, readerPages, signal, (chunk, chunkSignal) => this.extractVisionPagesFromCache(
           state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, { ...pageOptions, pageReader: false },
-        ));
+        ), pageOptions.onPageRaster);
         completed.push(...read.outputs);
         const done = read.handled;
         const rest = missing.filter((page) => !done.has(page));
@@ -2198,17 +2223,28 @@ export class VisionExtractStage implements Stage {
     // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
     // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
     const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
+    // A PDF page renders in the VM straight at the model's read size and format, within the model byte budget: no second
+    // encode, no refit job (modelPageRenderArgs; legacy keeps the 150 dpi PNG).
+    const pdfRender = rasterUpload ? undefined : modelPageRenderArgs(vision);
+    // A page nominated only by drawn content is ink-checked from its render's PNG bytes per megapixel (inkCheckVerdict), a
+    // rule measured on the 150 dpi PNG only (a white page at a 2048 px PNG target already reads as ink): those pages keep
+    // that render (capped by the profile's edge), never a target render the check cannot judge.
+    const inkPngPages = pdfRender?.target ? missing.filter((page) => hints.inkCheckPages.has(page)) : [];
     let rasterPages: RasterPageArtifact[];
     try {
-      rasterPages = await this.rasters.renderSelectedPages({
+      const renderArgs = {
         document,
         runId: state.run.id,
-        pageNumbers: missing,
-        ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
+        ...(rasterUpload ? (maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}) : pdfRender),
         ...(fitAllowed ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
           ...event, metadata: { ...event.metadata, documentId: document.id, stage: this.name, operation: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,
-      });
+      };
+      rasterPages = await this.rasters.renderSelectedPages({ ...renderArgs, pageNumbers: missing.filter((page) => !inkPngPages.includes(page)) });
+      if (inkPngPages.length > 0) {
+        const { target: _target, byteBudget: _budget, ...inkArgs } = renderArgs as typeof renderArgs & { target?: unknown; byteBudget?: unknown };
+        rasterPages.push(...await this.rasters.renderSelectedPages({ ...inkArgs, pageNumbers: inkPngPages }));
+      }
     } catch (error) {
       // The VM refused the upload (malformed, too many pixels, a decompression bomb), or no downscale provider is registered
       // where only VMs parse: the page degrades to the OCR engine below, logged (the missing provider as an alert). Other
@@ -2224,8 +2260,12 @@ export class VisionExtractStage implements Stage {
       for (const page of missing) skip(page, "failed");
       rasterPages = [];
     }
+    // A model's render (a lossy JPEG, or a reader-sized PNG) is recorded under its own slot: `page-N` stays the lossless page
+    // image render-images and the deferred page render publish for the viewer and exports. Readers pick a page image in
+    // pageImageSlotsInPrecedence order (@docslurp/shared), so this render shows only where no published image exists.
     for (const page of rasterPages) {
-      state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
+      state.artifactLedger.recordDocument(document.id, `vision-page-${page.pageNumber}`, page.artifactUri);
+      pageOptions.onPageRaster?.({ pageNumber: page.pageNumber, artifactKey: page.artifactKey, mimeType: page.mimeType });
     }
     const attempts = await mapWithConcurrency(rasterPages, 2, async (page) => {
       const imagePath = await this.storage.downloadToTempFile(
@@ -2236,7 +2276,10 @@ export class VisionExtractStage implements Stage {
       try {
         // The render as vision would receive it: a cached render carries no dimensions, so read
         // them (and its size) from the file itself.
-        const facts = page.mimeType === "image/png" ? await readPngFileFacts(imagePath).catch(() => null) : null;
+        // A JPEG page render's size comes from its frame header (the bounded header read; nothing is decoded).
+        const facts = page.mimeType === "image/png" ? await readPngFileFacts(imagePath).catch(() => null)
+          : !rasterUpload && page.mimeType === "image/jpeg" ? await readImageHeaderSize(imagePath).then((size) => size && { sizeBytes: null, ...size }).catch(() => null)
+          : null;
         const image = {
           sizeBytes: facts?.sizeBytes ?? page.sizeBytes,
           // A fitted upload's size is the downscale provider's validated record (the JPEG itself is never parsed here).
@@ -2430,12 +2473,15 @@ export class VisionExtractStage implements Stage {
     pages: number[],
     signal?: AbortSignal,
     readHosted?: (pages: number[], signal: AbortSignal) => Promise<VisionPageOutput[]>,
+    onPageRaster?: (raster: ReadPageRaster) => void,
   ): Promise<{ outputs: VisionPageOutput[]; handled: Set<number> }> {
     const outputs: VisionPageOutput[] = [];
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
     const handled = new Set<number>();
-    // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds).
-    const maxLongEdgePx = pageReaderImageBounds(provider).maxLongEdgePx;
+    // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds); a
+    // dense page over the byte cap is rendered again smaller in the VM, and one still over it at the floor is not sent.
+    const readerBounds = pageReaderImageBounds(provider);
+    const maxLongEdgePx = readerBounds.maxLongEdgePx;
     let maxPages: number;
     let orgDailyMaxCostCents: number;
     try {
@@ -2505,18 +2551,24 @@ export class VisionExtractStage implements Stage {
       try {
         const rasters = await this.rasters.renderSelectedPages({
           document, runId: state.run.id, pageNumbers: batch, ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}), signal: batchSignal,
+          byteBudget: { maxBytes: readerBounds.maxBytes, minLongEdgePx: readerBounds.minLongEdgePx },
         });
-        const inputs: Array<PageImageInput & { artifactUri: string }> = [];
+        const inputs: Array<PageImageInput & { artifactUri: string; artifactKey: string; mimeType: string }> = [];
         for (const raster of rasters) {
           if (raster.mimeType !== "image/png" || !batch.includes(raster.pageNumber)) continue;
-          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document));
+          if (raster.sizeBytes > readerBounds.maxBytes) {
+            console.warn(`[vision-extract] page-reader raster over budget document=${document.id} page=${raster.pageNumber} bytes=${raster.sizeBytes} maxBytes=${readerBounds.maxBytes}`);
+            continue;
+          }
+          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document),
+            { maxBytes: readerBounds.maxBytes });
           temps.push(imagePath);
-          inputs.push({ pageNumber: raster.pageNumber, imagePath, artifactUri: raster.artifactUri });
+          inputs.push({ pageNumber: raster.pageNumber, imagePath, artifactUri: raster.artifactUri, artifactKey: raster.artifactKey, mimeType: raster.mimeType });
         }
         if (stopped) return;
         for (const input of inputs) await emitDocumentPageProgress(state, document, this.name, input.pageNumber, pages.length, "processing");
         const started = Date.now();
-        const read: Array<{ page: PageImageInput & { artifactUri: string }; output: VisionPageOutput }> = [];
+        const read: Array<{ page: PageImageInput & { artifactUri: string; artifactKey: string; mimeType: string }; output: VisionPageOutput }> = [];
         let summary: Awaited<ReturnType<typeof readPageImagesWithProvider>> | null = null;
         try {
           summary = await readPageImagesWithProvider(inputs, provider, {
@@ -2537,7 +2589,7 @@ export class VisionExtractStage implements Stage {
                 // Provider cost is on the usage ledger (vision-page-reader, 0 credits); the page's charge is its Rich page.
                 costCents: 0,
               };
-              read.push({ page: page as PageImageInput & { artifactUri: string }, output });
+              read.push({ page: page as PageImageInput & { artifactUri: string; artifactKey: string; mimeType: string }, output });
               outputs.push(output);
               handled.add(page.pageNumber);
             },
@@ -2561,7 +2613,8 @@ export class VisionExtractStage implements Stage {
         const latencyMs = read.length ? Math.round((Date.now() - started) / read.length) : 0;
         for (const { page, output } of read) {
           output.latencyMs = latencyMs;
-          state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
+          state.artifactLedger.recordDocument(document.id, `vision-page-${page.pageNumber}`, page.artifactUri);
+          onPageRaster?.({ pageNumber: page.pageNumber, artifactKey: page.artifactKey, mimeType: page.mimeType });
           await emitDocumentPageProgress(state, document, this.name, page.pageNumber, pages.length, "completed", { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs });
         }
       } finally {
@@ -2768,7 +2821,8 @@ export class VisionExtractStage implements Stage {
         const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
         // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
         // oriented PNG as before (it may be the only form a model accepts).
-        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes()));
+        // A corrected PDF page render (a JPEG target) is always sent; the send guard fits it if it is over the budget.
+        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes(), sniffedPdf(document)));
         if (changed && !useOriented) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
           // Record what the model was sent: the correction it never received is not reported as applied.

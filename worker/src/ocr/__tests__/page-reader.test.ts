@@ -454,8 +454,8 @@ describe("readPagesWithProvider", () => {
   it("clamps the provider's own caps to the global model image caps: never a PNG over the byte ceiling or the hard edge", async () => {
     vi.stubEnv("DOCSLURP_VISION_IMAGE_MAX_BYTES", String(1024 * 1024));
     try {
-      expect(pageReaderImageBounds({ maxImageBytes: 20 << 20 })).toEqual({ maxBytes: 1024 * 1024, maxLongEdgePx: 3072 });
-      expect(pageReaderImageBounds({ maxImageBytes: 512 * 1024, maxLongEdgePx: 2000 })).toEqual({ maxBytes: 512 * 1024, maxLongEdgePx: 2000 });
+      expect(pageReaderImageBounds({ maxImageBytes: 20 << 20 })).toEqual({ maxBytes: 1024 * 1024, maxLongEdgePx: 3072, minLongEdgePx: 1024 });
+      expect(pageReaderImageBounds({ maxImageBytes: 512 * 1024, maxLongEdgePx: 2000 })).toEqual({ maxBytes: 512 * 1024, maxLongEdgePx: 2000, minLongEdgePx: 1024 });
       const state = runState();
       const overBytes = path.join(scratch, "over-bytes.png");
       await writeFile(overBytes, Buffer.concat([pngHeader(1000, 1000), Buffer.alloc(1024 * 1024)]));

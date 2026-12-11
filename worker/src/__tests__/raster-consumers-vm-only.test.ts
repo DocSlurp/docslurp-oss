@@ -17,6 +17,7 @@ import { PdfRasterCache, PdfSourceCache, publishedPageWebpEffort } from "../pipe
 import { setDefaultParserSandbox, type InitializedParserSandbox } from "../sandbox/startup.js";
 import { watchSandboxInfrastructure } from "../sandbox/session-context.js";
 import { SandboxInfrastructureError, SandboxPolicyError, type SandboxCommand, type SandboxIsolation, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
+import { whitePng } from "../test/rendered-images.js";
 import { CommandRunner, type CommandPlan } from "../tools/runner.js";
 
 const roots: string[] = [];
@@ -299,7 +300,8 @@ describe("production: raster and text consumers never start Poppler on the worke
     expect(console.error).not.toHaveBeenCalledWith(expect.stringContaining("reason=no-vm-boundary"));
     const binaries = r.ran.map((command) => path.basename(command.binary));
     expect(binaries).toContain("pdfinfo");
-    expect(binaries).toContain("pdftoppm");
+    // pdftoppm runs in the VM inside the render command (pdftoppm, then its render check).
+    expect(r.ran.some((command) => command.binary === "bash" && command.args.includes("render-pdf-pages") && command.args.includes("-cropbox"))).toBe(true);
   });
 });
 
@@ -349,8 +351,9 @@ describe("published WebP rasters", () => {
         run: async (command) => {
           if (command.binary === "pdfinfo") return { exitCode: 0, stdout: sizes, stderr: "" };
           expect(command.limits.maxOutputBytes).toBe(64 * 1024 * 1024);
-          if (command.binary === "pdftoppm") {
-            await writeFile(`${command.args.at(-1)}-1.png`, Buffer.from("89504e470d0a1a0a", "hex"));
+          // The PNG fallback: pdftoppm and its render check, one command; a real page image of the planned size.
+          if (command.args.includes("render-pdf-pages")) {
+            await writeFile(`${command.args.at(-1)}-1.png`, whitePng(1275, 1650));
             return { exitCode: 0, stdout: "", stderr: "" };
           }
           expect(command.binary).toBe("bash");

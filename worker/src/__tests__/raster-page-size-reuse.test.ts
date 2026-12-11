@@ -8,6 +8,7 @@ import type { Document } from "../models.js";
 import { configurePageAreaSink } from "../pipeline/page-area-sink.js";
 import type { PageEquivalentRow } from "../db/page-equivalents.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
+import { whitePng } from "../test/rendered-images.js";
 import {
   PdfPageSizeMemo,
   pageSizeBinding,
@@ -89,13 +90,9 @@ function worker(storage: ReturnType<typeof sharedStorage>, options: { reuse?: bo
         return { stdout: [`Pages:           ${last}`, ...lines].join("\n"), stderr: "" };
       }
       const [prefix, first, last] = plan.args;
-      const header = Buffer.alloc(24);
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(header);
-      header.write("IHDR", 12);
-      header.writeUInt32BE(100, 16);
-      header.writeUInt32BE(100, 20);
+      // A complete 100 x 100 PNG: the host refuses a page image whose structure does not run to its end.
       for (let page = Number(first); page <= Number(last); page += 1) {
-        await writeFile(`${prefix}-${page}.png`, header);
+        await writeFile(`${prefix}-${page}.png`, whitePng(100, 100));
       }
       return { stdout: "", stderr: "" };
     },
