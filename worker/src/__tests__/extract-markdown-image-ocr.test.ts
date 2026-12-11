@@ -1164,6 +1164,36 @@ describe("Auto PDF scan page reader", () => {
     }
   });
 
+  it.each([
+    { tables: undefined, ocrPages: [2, 3] },
+    { tables: "reader", ocrPages: [3] },
+  ])("sets aside figure-only reads and, unless tables=reader, table reads for VM OCR (tables=$tables)", async ({ tables, ocrPages }) => {
+    if (tables) vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES", tables);
+    const log = vi.spyOn(console, "log");
+    const h = await harness({ format: "pdf", pageCount: 4, scanRasters: true, extract: async () => ({ text: "Native layer\f\f\f\f" }),
+      frames: (job) => job.pages!.map((frame) => ({ frame, text: `OCR words ${frame}` })) });
+    Object.assign(h.state.documents[0]!, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
+    spendStore(h, Infinity, new MemoryOcrEscalationLog());
+    const markdown = ["| Item | Cost |\n| --- | --- |\n| Jacket | 12 |", "<figure>\nA receipt reading TOTAL 12\n</figure>", "Reader words"];
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
+      id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
+      maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5,
+      read: async (job) => ({ results: job.pages.map((page, i) => ({ key: page.key, status: "read" as const, markdown: markdown[i]! })), usage: [] }),
+    } });
+    try {
+      await h.stage.run(h.state);
+      expect(h.jobs[0]?.pages).toEqual(ocrPages);
+      const text = h.text().join("\n");
+      expect(text).toContain("Reader words");
+      if (tables) expect(text).toContain("| Jacket | 12 |");
+      else expect(text).not.toContain("| Jacket | 12 |");
+      expect(log).toHaveBeenCalledWith(expect.stringMatching(
+        new RegExp(`auto-pdf-scan set-aside document=doc-1 table=${tables ? 0 : 1} figureOnly=1 tables=${tables ?? "ocr"}$`)));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   it("leaves failed and unsent reader pages to VM OCR at the OCR-only rung", async () => {
     vi.stubEnv("DOCSLURP_OCR_ESCALATION", "on");
     vi.stubEnv("DOCSLURP_OCR_PAGE_READER_MAX_PAGES", "2");

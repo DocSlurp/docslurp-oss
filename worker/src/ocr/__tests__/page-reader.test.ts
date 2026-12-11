@@ -19,9 +19,10 @@ import {
   readOcrPagesWithConfiguredReader, MAX_PAGE_READER_TOKENS_PER_PAGE, PAGE_READER_MAX_RELEASES_PER_ORG_DAY, pageReaderPagesRemaining, readPageImagesWithProvider,
   resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
 } from "../page-reader.js";
+import { autoScanReadSetAside } from "../auto-pdf-scan.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
 import {
-  autoScanPageReaderOrgIds, autoScanPageReaderWarmMinPages, autoScanReaderAllows, ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy,
+  autoScanPageReaderOrgIds, autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReaderAllows, ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy,
 } from "../page-reader-mode.js";
 import { ocrDocument } from "../read-document.js";
 
@@ -167,6 +168,23 @@ describe("configuration", () => {
     for (const bad of ["0", "-1", "1.5", "1000001", "few"]) {
       expect(() => autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: org, DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: bad }), bad).toThrow(/WARM_MIN_PAGES/);
     }
+  });
+
+  it("chooses who keeps an Auto scan page the reader read as a table", () => {
+    expect(autoScanPageReaderTableMode({})).toBe("ocr");
+    expect(autoScanPageReaderTableMode({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: " Reader " })).toBe("reader");
+    for (const bad of ["on", "vision", "1"]) {
+      expect(() => autoScanPageReaderTableMode({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: bad }), bad).toThrow(/_TABLES must be ocr or reader/);
+      expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: bad }, "vm"), bad).toThrow(/_TABLES/);
+    }
+    expect(autoScanReadSetAside("Plain words", "ocr")).toBeNull();
+    expect(autoScanReadSetAside("   ", "ocr")).toBe("no-words");
+    expect(autoScanReadSetAside("<figure>\nA chart of sales\n</figure>", "ocr")).toBe("figure-only");
+    expect(autoScanReadSetAside("Caption words\n<figure>\nA chart\n</figure>", "ocr")).toBeNull();
+    const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    expect(autoScanReadSetAside(table, "ocr")).toBe("table");
+    expect(autoScanReadSetAside("<table><tr><td>1</td></tr></table>", "ocr")).toBe("table");
+    expect(autoScanReadSetAside(table, "reader")).toBeNull();
   });
 
   it("refuses to start with the flag on and no provider", () => {

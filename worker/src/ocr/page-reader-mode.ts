@@ -55,6 +55,24 @@ export function autoScanPageReaderWarmMinPages(env: NodeJS.ProcessEnv = process.
   return parsed;
 }
 
+export const AUTO_SCAN_PAGE_READER_TABLE_MODES = ["ocr", "reader"] as const;
+export type AutoScanPageReaderTableMode = (typeof AUTO_SCAN_PAGE_READER_TABLE_MODES)[number];
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES`: which read an Auto scan page keeps when the reader read it as a table.
+ * - `ocr` (the default, also when unset): the reader's read is set aside and the page goes to VM OCR, as with the reader
+ *   off, so its OCR table evidence gives it the hosted table read (lib/table-region.ts scanTableRegion).
+ * - `reader`: the reader's table stands and the page gets no table read.
+ */
+export function autoScanPageReaderTableMode(env: NodeJS.ProcessEnv = process.env): AutoScanPageReaderTableMode {
+  const value = env.DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES?.trim().toLowerCase();
+  if (!value) return "ocr";
+  if (!(AUTO_SCAN_PAGE_READER_TABLE_MODES as readonly string[]).includes(value)) {
+    throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES must be ocr or reader; got ${JSON.stringify(value)}`);
+  }
+  return value as AutoScanPageReaderTableMode;
+}
+
 export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (!autoScanPageReaderEnabled(env)) return false;
   const orgs = autoScanPageReaderOrgIds(env);
@@ -145,6 +163,7 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   }
   autoScanPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
   autoScanPageReaderWarmMinPages(env);
+  autoScanPageReaderTableMode(env);
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off
