@@ -1,3 +1,7 @@
+## Batched malware scans and parallel format detection (2026-12-11)
+
+Quarantine sends the scans of a run's uploads that arrive together as one `clamdscan` command on the shared scanner session (`DOCSLURP_QUARANTINE_SCAN_BATCH`, on; up to 32 files), with each file's verdict read only from its own output line and any unsettled file scanned again on its own. Format-detect measures up to 8 documents at once (`DOCSLURP_FORMAT_DETECT_CONCURRENCY`, `1` restores one at a time); measurements still run in the parser VM. Migration `20261211T2330_ocr_warm_demand_drain` adds the warm OCR pool's finished-page and in-flight-lane counts.
+
 ## Doppler pinned to release v0.2.2 (2026-12-08)
 
 With a marker option Doppler keeps the links it makes from link annotations and its `<sup>`/`<sub>` tags, and breaks every image opener the document's text spells (DocSlurp/doppler#116). Output without a marker option is byte-identical to v0.2.1.

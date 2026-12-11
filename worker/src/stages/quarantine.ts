@@ -1,5 +1,5 @@
 import { VM_PDF_MAX_SOURCE_BYTES } from "@docslurp/shared";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { containsPdfEncryptName } from "../lib/quarantine-bytes.js";
@@ -20,6 +20,8 @@ import {
 } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { quarantineScanSnapshotEnabled, type CommandRunner } from "../tools/runner.js";
+import { quarantineScannerReuseEnabled } from "../sandbox/providers/modal/scanner.js";
+import { MalwareScanBatcher, quarantineScanBatchSettings } from "../lib/scan-batcher.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { sha256Bytes, sha256File, verifyQuarantineUpload } from "../sandbox/source-integrity.js";
 import { chartExportActive, chartExportConfigOf, chartExportModelsActive } from "../chart-export/config.js";
@@ -85,6 +87,16 @@ export class QuarantineStage implements Stage {
     // own per document, closed when its checks finish. Snapshot flag off: the stage runs as before.
     const snapshot = quarantineScanSnapshotEnabled();
     const perDocument = <T>(fn: () => Promise<T>): Promise<T> => snapshot ? this.runner.withMalwareScanner(fn) : fn();
+    // One scan command for the run's documents whose scans arrive together (DOCSLURP_QUARANTINE_SCAN_BATCH, default on), on
+    // the shared scanner session only: this run's files, each answered with its own verdict (lib/scan-batcher.ts).
+    const batching = quarantineScanBatchSettings();
+    const batcher = batching.enabled && snapshot && quarantineScannerReuseEnabled() && documents.length > 1
+      ? new MalwareScanBatcher((items) => this.runner.scanForMalwareBatch(items, signal), batching) : null;
+    const scanUpload = batcher ? async (source: string, scanSignal: AbortSignal | undefined, budgetMs: number) => {
+      // Size from the file system only (no read of its bytes): a large file is scanned in a command of its own.
+      const size = (await stat(source)).size;
+      return size <= batching.maxFileBytes ? await batcher.scan(source, budgetMs) : await this.runner.scanForMalware(source, scanSignal, budgetMs);
+    } : undefined;
     await runDocuments(documents, state.docConcurrency, async (document) => {
       const key = buildArtifactStorageKey(...runArtifactRoot(state.run, document.userId).split("/"), "quarantine", `${document.id}.json`);
       const artifactSlot = `${document.id}:quarantine`;
@@ -159,7 +171,8 @@ export class QuarantineStage implements Stage {
                 runner: this.runner,
                 policy: this.config,
                 signal,
-                scannedCopyDir: copyDir
+                scannedCopyDir: copyDir,
+                ...(scanUpload ? { scanForMalware: scanUpload } : {})
               });
 
               const scanFinished = performance.now();

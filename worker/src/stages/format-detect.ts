@@ -62,7 +62,9 @@ export class FormatDetectStage implements Stage {
   }
 
   async run(state: import("../pipeline/pipeline.js").WorkflowState, signal?: AbortSignal): Promise<void> {
-    for (const document of healthyDocuments(state)) {
+    // Several documents at once (DOCSLURP_FORMAT_DETECT_CONCURRENCY): each document's measurement still runs where it did,
+    // in the parser VM (page and text counts) or from the record quarantine verified; nothing new is read on this host.
+    await eachDocument(healthyDocuments(state), formatDetectConcurrency(), async (document) => {
       const key = `${runArtifactRoot(state.run, document.userId)}/format-detect/${document.id}.json`;
       const artifactSlot = `${document.id}:format-detect`;
 
@@ -127,6 +129,44 @@ export class FormatDetectStage implements Stage {
         },
         signal
       );
-    }
+    });
   }
+}
+
+/**
+ * DOCSLURP_FORMAT_DETECT_CONCURRENCY (default 8, 1 to 32): documents format-detect measures at once. `1` is the kill switch
+ * (one document after another, as before). An invalid value logs once and uses the default.
+ */
+export function formatDetectConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DOCSLURP_FORMAT_DETECT_CONCURRENCY?.trim();
+  if (!raw) return 8;
+  if (/^\d{1,2}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 32) return Number(raw);
+  if (!warnedConcurrency.has(raw)) {
+    warnedConcurrency.add(raw);
+    console.warn(`[format-detect] ALERT invalid DOCSLURP_FORMAT_DETECT_CONCURRENCY=${JSON.stringify(raw.slice(0, 20))} (1 to 32); using 8`);
+  }
+  return 8;
+}
+const warnedConcurrency = new Set<string>();
+
+/**
+ * Run `fn` for every document, at most `concurrency` at once, in order. After a failure no further document starts, every
+ * running one finishes, and the first error is thrown: as the serial loop, which stopped at the first failure, but never
+ * leaving work running after the stage has returned.
+ */
+export async function eachDocument(documents: Document[], concurrency: number, fn: (document: Document) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const lane = async () => {
+    while (!failure && next < documents.length) {
+      const document = documents[next++]!;
+      try {
+        await fn(document);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, documents.length)) }, lane));
+  if (failure) throw failure.error;
 }

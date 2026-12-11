@@ -137,6 +137,11 @@ export async function scanDocumentForQuarantine(args: {
    * the scan read is the copy every parser reads (lib/parse-source.ts). Without it the copy is removed after the scan.
    */
   scannedCopyDir?: string;
+  /**
+   * The upload's own malware scan, when the caller batches it with other files of the run (lib/scan-batcher.ts); default
+   * `runner.scanForMalware`. The decrypted copy of an encrypted PDF is always scanned on its own.
+   */
+  scanForMalware?: (source: string, signal: AbortSignal | undefined, budgetMs: number) => Promise<MalwareScanResult>;
 }): Promise<QuarantineArtifact> {
   const reasons: QuarantineReason[] = [];
   // Production reads the bytes in the parser VM (MIME sniff, ZIP inspection); never in this process. Facts follow from the sniff.
@@ -213,7 +218,7 @@ export async function scanDocumentForQuarantine(args: {
   // under a hard ceiling; past it the file is refused as unscanned, as before.
   const scanPages = measuredPdfPageObjects(inspected.pdf);
   const scanBudgetMs = clamScanBudgetMs({ bytes: args.bytes.length, pages: scanPages });
-  const malwareScan = await args.runner.scanForMalware(args.tempFile, args.signal, scanBudgetMs);
+  const malwareScan = await (args.scanForMalware ?? ((source, signal, budgetMs) => args.runner.scanForMalware(source, signal, budgetMs)))(args.tempFile, args.signal, scanBudgetMs);
   reasons.push(...malwareScanReasons(malwareScan, args.policy));
 
   // libclamav scans an owner-password PDF's unfiltered streams as ciphertext (clam-hostile-matrix.docker.test.ts): a PDF

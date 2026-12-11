@@ -261,6 +261,95 @@ describe("malware scans in a scanner session", () => {
     expect(commands).toHaveLength(2);
   });
 
+  describe("batched scans (DOCSLURP_QUARANTINE_SCAN_BATCH)", () => {
+    async function files(...names: string[]) {
+      return await Promise.all(names.map(async (name) => { const source = path.join(dir, name); await writeFile(source, "%PDF-1.4"); return source; }));
+    }
+    const batch = (sources: string[]) => inOrg("org-a", () => {
+      const runner = new CommandRunner();
+      return runner.withMalwareScanner(() => runner.scanForMalwareBatch(sources.map((source) => ({ source }))));
+    });
+    /** clamdscan without --infected: one line per file, in argument order. */
+    const perFile = (infected: (source: string) => boolean) => (command: SandboxCommand) => {
+      const sources = command.args.filter((arg) => arg.startsWith(dir));
+      const lines = sources.map((source) => infected(source) ? `${source}: Eicar-Test-Signature FOUND` : `${source}: OK`);
+      return { exitCode: sources.some(infected) ? 1 : 0, stdout: `${lines.join("\n")}\n` };
+    };
+
+    it("one command scans every file; one infected file in the batch is the only one infected, with only its own line", async () => {
+      const sources = await files("a.pdf", "infected.pdf", "c.pdf");
+      answer = perFile((source) => source.endsWith("infected.pdf"));
+      const results = await batch(sources);
+      expect(commands).toHaveLength(1);
+      expect(commands[0]).toMatchObject({ binary: "clamdscan", tenantKey: "org-a", requiresScanner: true });
+      expect(commands[0]!.args).toEqual(expect.arrayContaining(["--fdpass", "--no-summary", ...sources]));
+      expect(commands[0]!.args).not.toContain("--infected");
+      expect(results.map((result) => result.status)).toEqual(["clean", "infected", "clean"]);
+      expect(results[1]).toMatchObject({ signature: "Eicar-Test-Signature", stdout: `${sources[1]}: Eicar-Test-Signature FOUND\n` });
+      expect(results[0]!.stdout).toBe("");
+      expect(results[2]!.stdout).toBe("");
+    });
+
+    it("a line naming no file of the batch settles nothing: every file is scanned again on its own", async () => {
+      const sources = await files("a.pdf", "b.pdf");
+      answer = (command) => command.args.includes("--infected")
+        ? { exitCode: 0, stdout: "" }
+        : { exitCode: 0, stdout: `${sources[0]}: OK\n/tmp/other-run.pdf: OK\n${sources[1]}: OK\n` };
+      const results = await batch(sources);
+      expect(results.map((result) => result.status)).toEqual(["clean", "clean"]);
+      // The batch, then one command per file.
+      expect(commands).toHaveLength(3);
+      expect(commands.slice(1).every((command) => command.args.includes("--infected"))).toBe(true);
+    });
+
+    it("a missing, repeated or error line, or an exit other than 0 or 1, leaves that file to its own scan, never clean", async () => {
+      const sources = await files("a.pdf", "b.pdf", "c.pdf", "infected.pdf");
+      answer = (command) => {
+        if (command.args.includes("--infected")) {
+          const source = command.args.at(-1)!;
+          return source.endsWith("infected.pdf") ? { exitCode: 1, stdout: `${source}: Eicar-Test-Signature FOUND\n` } : { exitCode: 0, stdout: "" };
+        }
+        // a.pdf answered; b.pdf twice; c.pdf an error; infected.pdf missing. Exit 0 would contradict nothing here.
+        return { exitCode: 0, stdout: `${sources[0]}: OK\n${sources[1]}: OK\n${sources[1]}: OK\n${sources[2]}: lstat() failed ERROR\n` };
+      };
+      const results = await batch(sources);
+      expect(results.map((result) => result.status)).toEqual(["clean", "clean", "clean", "infected"]);
+      // a.pdf settled by the batch; the other three scanned again on their own.
+      expect(commands).toHaveLength(4);
+      // An exit-2 batch (a scan error) settles nothing.
+      commands = [];
+      answer = (command) => command.args.includes("--infected") ? { exitCode: 0, stdout: "" } : { exitCode: 2, stdout: `${sources[0]}: OK\n` };
+      expect((await batch(sources.slice(0, 2))).map((result) => result.status)).toEqual(["clean", "clean"]);
+      expect(commands).toHaveLength(3);
+    });
+
+    it("an exit code that disagrees with the lines (clean exit with a detection) settles nothing", async () => {
+      const sources = await files("a.pdf", "infected.pdf");
+      answer = (command) => command.args.includes("--infected")
+        ? (command.args.at(-1)!.endsWith("infected.pdf") ? { exitCode: 1, stdout: `${command.args.at(-1)}: Eicar-Test-Signature FOUND\n` } : { exitCode: 0, stdout: "" })
+        : { exitCode: 0, stdout: `${sources[0]}: OK\n${sources[1]}: Eicar-Test-Signature FOUND\n` };
+      expect((await batch(sources)).map((result) => result.status)).toEqual(["clean", "infected"]);
+      expect(commands).toHaveLength(3);
+    });
+
+    it("a detection name outside the loaded signatures is never a batch verdict", async () => {
+      const sources = await files("a.pdf", "b.pdf");
+      answer = (command) => command.args.includes("--infected") ? { exitCode: 0, stdout: "" } : { exitCode: 1, stdout: `${sources[0]}: OK\n${sources[1]}: Unknown-Name FOUND\n` };
+      const results = await batch(sources);
+      // Nothing of that answer is used: both files are scanned again on their own (here clean).
+      expect(results.map((result) => result.status)).toEqual(["clean", "clean"]);
+      expect(commands).toHaveLength(3);
+    });
+
+    it("outside a pooled scanner session (reuse off) every file is scanned on its own", async () => {
+      vi.stubEnv("DOCSLURP_QUARANTINE_SCANNER_REUSE", "off");
+      const sources = await files("a.pdf", "b.pdf");
+      expect((await batch(sources)).map((result) => result.status)).toEqual(["clean", "clean"]);
+      expect(commands).toHaveLength(2);
+      expect(commands.every((command) => command.args.includes("--infected"))).toBe(true);
+    });
+  });
+
   it.each([
     ["a tab separator", "fd[3]:\tLEAKED FOUND\n"],
     ["a CR hiding the record", "x: LEAKED FOUND\rx: Eicar-Test-Signature FOUND\n"],
