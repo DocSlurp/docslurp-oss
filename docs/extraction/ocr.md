@@ -85,6 +85,14 @@ most `DOCSLURP_OCR_MAX_LONG_EDGE` (default 2000 px, 640 to 4000), which bounds t
 (default 1) caps concurrent OCR jobs per worker process; plan memory as that many calls on top of the worker. In `vm`
 mode the memory is the VM's, not the worker's.
 
+A scanned PDF is read in 32-page batches. `DOCSLURP_OCR_DOC_PARALLEL` (default 1, 1 to 16) keeps that many of one
+document's batches in flight at once, still within `DOCSLURP_OCR_MAX_CONCURRENT` for the whole process. Batches are sent
+in document order, and each is authorized before its job starts against the run's balance, counting the pages of batches
+still in flight, so a wider document never reads pages the run could not pay for. A page is charged once per run whatever
+order its batch finishes in. An infrastructure failure, a refusal for funds or a cancellation stops new batches, lets the
+ones in flight finish (they are kept for the retry), then fails the activity. Each job carries the pages of its document
+still waiting for a batch (`documentQueuedPages` on the provider's run context), a placement hint for providers.
+
 A cap above the 2000 px default is an operator opt-in, off unless set. It buys detail on small print at the cost of more
 VM time and memory per page (a VM provider may need a larger size above 3000 px). A page still bills one Scan page,
 whatever the cap. The worker logs `[ocr] long-edge-opt-in` at startup when it is set, and the VM's time is recorded on
@@ -481,5 +489,6 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_MAX_CONCURRENT` | `1` | Concurrent OCR jobs per worker process. |
+| `DOCSLURP_OCR_DOC_PARALLEL` | `1` | OCR jobs (32-page batches) one scanned PDF keeps in flight at once, 1 to 16 (see [Sizing](#sizing)). |
 
 `DOCSLURP_OCR=off` no longer exists; use `DOCSLURP_OCR_MODE=off`.
