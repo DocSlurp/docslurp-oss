@@ -11,6 +11,7 @@ import type { PdfRasterCache } from "../pipeline/pdf-asset-cache.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { sha256File } from "../sandbox/source-integrity.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
 import type { CommandRunner } from "../tools/runner.js";
@@ -18,13 +19,14 @@ import { cleanupTempFile, type ArtifactStore } from "../tools/storage.js";
 import { recordOcrEscalationPages } from "./escalation-stats.js";
 import { ocrEscalationEnabled, replayHostedOcrRead } from "./hosted-reader.js";
 import type { OcrDocumentPage } from "./read-document.js";
+import { loadPageRead, savePageRead, type PageReadBinding, type StoredPageReadOutcome } from "./page-read-reuse.js";
 import {
   autoScanReaderAllows, checkedPng, ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents,
   OCR_PAGE_READER_METRIC, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
   type PageImageInput,
   pageReaderImageBounds,
 } from "./page-reader.js";
-import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages } from "./page-reader-mode.js";
+import { autoScanPageReadReuseEnabled, autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages } from "./page-reader-mode.js";
 import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation,
 } from "./page-reader-warm.js";
@@ -49,7 +51,7 @@ export async function readAutoPdfScanBatch(args: {
   document: Document;
   pages: number[];
   rasters: Pick<PdfRasterCache, "renderSelectedPages" | "requestedEngine">;
-  storage: Pick<ArtifactStore, "downloadToTempFile">;
+  storage: Pick<ArtifactStore, "downloadToTempFile" | "getBytes" | "putBytes">;
   runner: CommandRunner;
   signal?: AbortSignal;
 }): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number> }> {
@@ -135,27 +137,72 @@ export async function readAutoPdfScanBatch(args: {
     if (downloaded.size) {
       const tables = autoScanPageReaderTableMode();
       const setAside = { "figure-only": 0, table: 0 };
-      const summary = await readPageImagesWithProvider([...downloaded.values()], provider, {
+      // An earlier pass of this run already read (or declined) a page from these exact bytes: its outcome stands, with no
+      // second read (page-read-reuse.ts; scoped to the organization, run, document, reader, page and image digest).
+      const reuse = autoScanPageReadReuseEnabled() ? new Map<number, PageReadBinding>() : null;
+      const outcomes = new Map<number, StoredPageReadOutcome>();
+      const reused = { kept: 0, setAside: 0 };
+      const send: PageImageInput[] = [];
+      for (const page of downloaded.values()) {
+        if (reuse) {
+          const binding = { orgId, runId, documentId: document.id, reader: provider.id, pageNumber: page.pageNumber, imageSha256: await sha256File(page.imagePath) };
+          reuse.set(page.pageNumber, binding);
+          const prior = await loadPageRead(storage, document, binding, logTag);
+          if (prior?.outcome === "kept") {
+            reused.kept += 1;
+            result.pages.push({ pageNumber: page.pageNumber, text: prior.text, reader: `page-reader:${provider.id}` });
+            // The same flat OCR page charge a fresh read makes (one per run and page, so it adds nothing when already charged).
+            state.usageLedger.chargeOcrPage({ documentId: document.id, pageNumber: page.pageNumber, readBy: OCR_PAGE_READER_METRIC, model: provider.model });
+            continue;
+          }
+          if (prior?.outcome === "set-aside") {
+            reused.setAside += 1;
+            continue;
+          }
+        }
+        send.push(page);
+      }
+      const summary = await readPageImagesWithProvider(send, provider, {
         state, documentId: document.id, mode: "first", maxPages, orgDailyMaxCostCents, signal,
       }, {
         metric: OCR_PAGE_READER_METRIC, logTag, requireCostEstimate: true, requireReady: Boolean(warm), retryUnsentOnAnotherHost: true,
         maxLongEdgePx: bounds.maxLongEdgePx,
-        acceptsText: (text) => {
+        // Under the tables rule a read holding a table is set aside anyway: a reader may decline such pages unread.
+        declineTables: tables === "ocr",
+        onDeclined: ({ pageNumber }) => {
+          setAside.table += 1;
+          outcomes.set(pageNumber, { outcome: "set-aside", reason: "table" });
+        },
+        acceptsText: (text, { pageNumber }) => {
           const reason = autoScanReadSetAside(text, tables);
           if (reason && reason !== "no-words") setAside[reason] += 1;
+          if (reason) outcomes.set(pageNumber, { outcome: "set-aside", reason });
           return reason === null;
         },
-        onRead: ({ pageNumber }, { text }) => result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` }),
+        onRead: ({ pageNumber }, { text }) => {
+          outcomes.set(pageNumber, { outcome: "kept", text });
+          result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` });
+        },
       });
+      if (reuse) {
+        for (const [pageNumber, outcome] of outcomes) {
+          const binding = reuse.get(pageNumber);
+          if (binding) await savePageRead(storage, document, binding, outcome, logTag);
+        }
+        if (reused.kept + reused.setAside > 0) {
+          console.log(`${logTag} reused document=${document.id} kept=${reused.kept} setAside=${reused.setAside}: no second read`);
+        }
+      }
       if (warm && summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation({ orgId, runId });
       if (warm) {
-        recordPageReaderWarmRouting({ orgId, runId }, "reader", summary.replaced);
+        recordPageReaderWarmRouting({ orgId, runId }, "reader", summary.replaced + reused.kept);
         logPageReaderWarmSummary({ orgId, runId }, "auto-scan", document.id, logTag);
       }
-      recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
+      recordPageEscalation("ocr-page-reader", "replaced", summary.replaced + reused.kept);
       if (setAside.table + setAside["figure-only"] > 0) {
-        // Read but not kept: these pages go to VM OCR like the reader-off route. Logged so reader coverage stays measurable.
-        console.log(`${logTag} set-aside document=${document.id} table=${setAside.table} figureOnly=${setAside["figure-only"]} tables=${tables}`);
+        // Read (or declined unread) but not kept: these pages go to VM OCR like the reader-off route. Logged so reader
+        // coverage stays measurable; `declined` of the table count were never read.
+        console.log(`${logTag} set-aside document=${document.id} table=${setAside.table} declined=${summary.declined ?? 0} figureOnly=${setAside["figure-only"]} tables=${tables}`);
       }
     }
     const escalated = result.pages.filter((page) => page.reader.startsWith("escalated:")).map((page) => page.pageNumber);

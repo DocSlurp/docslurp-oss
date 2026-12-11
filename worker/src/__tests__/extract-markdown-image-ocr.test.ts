@@ -1188,7 +1188,7 @@ describe("Auto PDF scan page reader", () => {
       if (tables) expect(text).toContain("| Jacket | 12 |");
       else expect(text).not.toContain("| Jacket | 12 |");
       expect(log).toHaveBeenCalledWith(expect.stringMatching(
-        new RegExp(`auto-pdf-scan set-aside document=doc-1 table=${tables ? 0 : 1} figureOnly=1 tables=${tables ?? "ocr"}$`)));
+        new RegExp(`auto-pdf-scan set-aside document=doc-1 table=${tables ? 0 : 1} declined=0 figureOnly=1 tables=${tables ?? "ocr"}$`)));
     } finally {
       await h.cleanup();
     }

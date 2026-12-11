@@ -187,6 +187,11 @@ flag on and no provider (or `assertConfigured()` throwing), the worker refuses t
 - `read(job, signal)` resolves with `results` (at most one per key: `{ key, status: "read", markdown, inputTokens?,
   outputTokens? }` or `{ key, status: "failed", reason }`, reason one of `timeout`, `refused`, `oversized`, `invalid`,
   `vm-lost`, `capacity`) and `usage`, the provider cost of the job as usage events.
+- A job with `declineTables: true` comes from a route that would set aside a read holding a table (the Auto scan route
+  under its default tables rule). A provider with a check cheaper than the read that finds a table on a page may
+  answer that page `{ key, status: "declined", reason: "table" }` without reading it. The page keeps the host's other
+  route and is not charged. A provider without such a check reads the page as usual. A `declined` answer to a job
+  without `declineTables` is an invalid response.
 - A rejection that spent compute carries it as `pageReaderUsage` (an array of usage events, read with
   `pageReaderUsageOf`); set `ocrRefused: true` when the input was refused rather than the job failing to run. Either way
   the host keeps the recogniser's text: a page reader never fails a page.
