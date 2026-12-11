@@ -29,6 +29,9 @@ const storage = {
     return bytes;
   },
   async putBytes(key: string, data: Uint8Array): Promise<void> { objects.set(key, Buffer.from(data)); },
+  async listKeys(options: { prefix?: string }): Promise<{ keys: string[]; truncated: boolean }> {
+    return { keys: [...objects.keys()].filter((key) => key.startsWith(options.prefix ?? "")), truncated: false };
+  },
 };
 
 /** Page n renders as a PNG header followed by bytes of value n, cached under the run's own raster key. */

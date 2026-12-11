@@ -69,6 +69,12 @@ export function pageReadReuseKey(document: { id: string; userId: string; runId: 
   return `${documentArtifactRoot(document, runId)}/page-reads/${orgId}/${documentId}/${reading}/page-${pageNumber}-${imageSha256}.json`;
 }
 
+/** Where this document's records for one reading live (pageReadReuseKey without the page). */
+export function pageReadReusePrefix(document: { id: string; userId: string; runId: string; artifactRoot?: string | null }, binding: Omit<PageReadBinding, "pageNumber" | "imageSha256">): string {
+  const key = pageReadReuseKey(document, { ...binding, pageNumber: 1, imageSha256: "0".repeat(64) });
+  return key.slice(0, key.lastIndexOf("/") + 1);
+}
+
 /**
  * The stored outcome for exactly this binding, or null: none stored, unreadable, or a record whose binding or digest does
  * not match (logged; the page is read again, as it would be with reuse off).
@@ -114,11 +120,11 @@ export async function savePageRead(
   outcome: StoredPageReadOutcome,
   logTag: string,
 ): Promise<void> {
-  const key = pageReadReuseKey(document, binding);
-  const payload = JSON.stringify(outcome);
-  const bytes = Buffer.from(JSON.stringify({ binding: bindingText(binding), payload, digest: digest(payload) }));
-  if (bytes.length > MAX_RECORD_BYTES) return;
   try {
+    const key = pageReadReuseKey(document, binding);
+    const payload = JSON.stringify(outcome);
+    const bytes = Buffer.from(JSON.stringify({ binding: bindingText(binding), payload, digest: digest(payload) }));
+    if (bytes.length > MAX_RECORD_BYTES) return;
     await storage.putBytes(key, bytes, "application/json");
   } catch {
     console.warn(`${logTag} reuse record not stored document=${binding.documentId} page=${binding.pageNumber}`);

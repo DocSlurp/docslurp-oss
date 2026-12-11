@@ -19,7 +19,7 @@ import { cleanupTempFile, type ArtifactStore } from "../tools/storage.js";
 import { recordOcrEscalationPages } from "./escalation-stats.js";
 import { ocrEscalationEnabled, replayHostedOcrRead } from "./hosted-reader.js";
 import type { OcrDocumentPage } from "./read-document.js";
-import { loadPageRead, savePageRead, type PageReadBinding, type StoredPageReadOutcome } from "./page-read-reuse.js";
+import { loadPageRead, pageReadReusePrefix, savePageRead, type PageReadBinding, type StoredPageReadOutcome } from "./page-read-reuse.js";
 import {
   autoScanReaderAllows, checkedPng, ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents,
   OCR_PAGE_READER_METRIC, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
@@ -51,7 +51,7 @@ export async function readAutoPdfScanBatch(args: {
   document: Document;
   pages: number[];
   rasters: Pick<PdfRasterCache, "renderSelectedPages" | "requestedEngine">;
-  storage: Pick<ArtifactStore, "downloadToTempFile" | "getBytes" | "putBytes">;
+  storage: Pick<ArtifactStore, "downloadToTempFile" | "getBytes" | "putBytes" | "listKeys">;
   runner: CommandRunner;
   signal?: AbortSignal;
 }): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number> }> {
@@ -252,14 +252,20 @@ async function priorOutcomes(args: {
   maxBytes: number;
   download: (key: string) => Promise<string>;
   reading: Omit<PageReadBinding, "pageNumber" | "imageSha256">;
-  storage: Pick<ArtifactStore, "getBytes" | "putBytes">;
+  storage: Pick<ArtifactStore, "getBytes" | "putBytes" | "listKeys">;
   document: Document;
   logTag: string;
 }): Promise<Map<number, StoredPageReadOutcome>> {
   const found = new Map<number, StoredPageReadOutcome>();
-  const cached = await args.rasters.renderSelectedPages({ ...args.rasterArgs, pageNumbers: args.pages, cachedOnly: true });
+  // One listing of this document's records for this reading: only pages with a record are downloaded and hashed.
+  const prefix = pageReadReusePrefix(args.document, args.reading);
+  const listed = await args.storage.listKeys({ prefix, maxKeys: 10_000 });
+  const recorded = new Set(listed.keys.map((key) => Number(/^page-(\d+)-/.exec(key.slice(prefix.length))?.[1])).filter(Number.isSafeInteger));
+  const candidates = args.pages.filter((pageNumber) => recorded.has(pageNumber));
+  if (!candidates.length) return found;
+  const cached = await args.rasters.renderSelectedPages({ ...args.rasterArgs, pageNumbers: candidates, cachedOnly: true });
   await Promise.all(cached.map(async (raster) => {
-    if (!args.pages.includes(raster.pageNumber) || raster.customerOriginal || raster.mimeType !== "image/png" || raster.sizeBytes > args.maxBytes) return;
+    if (!candidates.includes(raster.pageNumber) || raster.customerOriginal || raster.mimeType !== "image/png" || raster.sizeBytes > args.maxBytes) return;
     const imagePath = await args.download(raster.artifactKey);
     let imageSha256: string;
     try {
