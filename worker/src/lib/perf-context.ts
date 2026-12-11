@@ -16,6 +16,11 @@ interface WorkerPerfContext {
   projectId?: string;
   /** Pages of the document being processed: scales subprocess wall-clock budgets. */
   pageCount?: number;
+  /**
+   * Scanned pages of this document still waiting for an OCR job after the one being dispatched (a placement hint for OCR
+   * host providers, never a billing figure). Set per OCR job by runWithOcrQueuedPages.
+   */
+  ocrQueuedPages?: number;
   pushPerformance: PerformanceSink;
   pushUsage?: (event: UsageEvent) => void;
 }
@@ -31,6 +36,16 @@ export function runWithPerfContext<T>(context: WorkerPerfContext, fn: () => Prom
 
 export function currentPerfContext(): WorkerPerfContext | undefined {
   return workerPerfStorage.getStore();
+}
+
+/**
+ * Run `fn` with this OCR job's queued-pages hint (WorkerPerfContext.ocrQueuedPages) on the current context, without a new
+ * observation span. Outside a perf context it just runs `fn`.
+ */
+export function runWithOcrQueuedPages<T>(queuedPages: number, fn: () => Promise<T>): Promise<T> {
+  const context = workerPerfStorage.getStore();
+  if (!context || !Number.isSafeInteger(queuedPages) || queuedPages < 0) return fn();
+  return workerPerfStorage.run({ ...context, ocrQueuedPages: queuedPages }, fn);
 }
 
 export function pushPerfMetric(args: {

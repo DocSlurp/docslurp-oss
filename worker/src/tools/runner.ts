@@ -2051,6 +2051,7 @@ export class CommandRunner {
         ...(scope ? { authorizeCohort: () => authorizeComputeCohort(scope) } : {}),
         // Read lazily (a provider asks only when it needs it), cached per run, scoped to the run's own organization.
         ...(context?.orgId && context.runId ? { runBacklog: () => runBacklogHint({ orgId: context.orgId!, runId: context.runId }) } : {}),
+        ...(context?.ocrQueuedPages !== undefined ? { documentQueuedPages: context.ocrQueuedPages } : {}),
       };
       return { remote: provider.run(plan.sandboxedOcr, signal, ocrContext), timeoutMs: provider.timeoutMs(frames), release: async () => {} };
     }

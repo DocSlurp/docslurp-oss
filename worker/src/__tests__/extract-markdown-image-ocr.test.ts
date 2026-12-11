@@ -827,6 +827,131 @@ describe("scanned PDF pages are filled by the OCR engine", () => {
     } finally { await h.cleanup(); error.mockRestore(); }
   });
 
+  describe("a long scan's batches in parallel (DOCSLURP_OCR_DOC_PARALLEL)", () => {
+    const scanText = (pageCount: number) => async () => ({ text: Array.from({ length: pageCount }, () => "").join("\f") + "\f" });
+    /** Wraps the fake boundary so each job takes `delayMs` and the peak number of jobs at once is recorded. */
+    function track(h: Awaited<ReturnType<typeof harness>>, delayMs = 20, fail?: (job: SandboxedOcrJob) => Error | null) {
+      const serve = h.runner.run.getMockImplementation()!;
+      const stats = { active: 0, peak: 0, order: [] as number[] };
+      h.runner.run.mockImplementation(async (plan: any) => {
+        stats.active += 1;
+        stats.peak = Math.max(stats.peak, stats.active);
+        stats.order.push(plan.sandboxedOcr.pages[0]);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, delayMs * (1 + (plan.sandboxedOcr.pages[0] % 3))));
+          const failure = fail?.(plan.sandboxedOcr);
+          if (failure) throw failure;
+          return await serve(plan);
+        } finally { stats.active -= 1; }
+      });
+      return stats;
+    }
+
+    it("keeps up to the width in flight, sends batches in document order and bills every page once", async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "3");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      const pageCount = OCR_PDF_BATCH_PAGES * 7 + 5;
+      const h = await harness({ format: "pdf", pageCount, extract: scanText(pageCount), frames: (job) => job.pages!.map((frame) => ({ frame, text: `Scan ${frame}` })) });
+      const stats = track(h);
+      try {
+        await h.stage.run(h.state);
+        expect(h.checkpoint()?.status).toBe("completed");
+        expect(stats.peak).toBe(3);
+        expect([...stats.order].sort((a, b) => a - b)).toEqual(Array.from({ length: 8 }, (_, i) => i * OCR_PDF_BATCH_PAGES + 1));
+        const ids = h.richIds();
+        expect(ids).toHaveLength(pageCount);
+        expect(new Set(ids).size).toBe(pageCount);
+        // Pages land in their own slots whatever order the batches finished in.
+        expect(h.text().find((text) => text.startsWith("Scan 1\f"))!.split("\f")).toEqual(Array.from({ length: pageCount }, (_, i) => `Scan ${i + 1}`));
+      } finally { await h.cleanup(); }
+    });
+
+    it("never passes the process's OCR cap, and unset keeps one batch at a time", async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      const pageCount = OCR_PDF_BATCH_PAGES * 4;
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "6");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "2");
+      const capped = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const cappedStats = track(capped);
+      try {
+        await capped.stage.run(capped.state);
+        expect(cappedStats.peak).toBe(2);
+        expect(capped.richIds()).toHaveLength(pageCount);
+      } finally { await capped.cleanup(); }
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      const serial = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const serialStats = track(serial);
+      try {
+        await serial.stage.run(serial.state);
+        expect(serialStats.peak).toBe(1);
+        expect(serial.richIds()).toHaveLength(pageCount);
+      } finally { await serial.cleanup(); }
+    });
+
+    it("authorizes each batch with the pages still in flight: a balance for two batches starts two, bills them once and pauses", async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "4");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const pageCount = OCR_PDF_BATCH_PAGES * 6;
+      const batchCredits = pageCredits("ocr", OCR_PDF_BATCH_PAGES);
+      const h = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const funded = spendStore(h, batchCredits * 2 + 0.01).ledger;
+      track(h);
+      try {
+        await expect(h.stage.run(h.state)).rejects.toMatchObject({ name: "RunPolicyError" });
+        expect(h.jobs).toHaveLength(2);
+        expect(h.richEvents()).toHaveLength(OCR_PDF_BATCH_PAGES * 2);
+        expect(new Set(h.richIds()).size).toBe(OCR_PDF_BATCH_PAGES * 2);
+        // The third batch was checked with both batches still in flight, before either was buffered, and refused.
+        expect(funded.checks).toEqual([batchCredits, pageCredits("ocr", OCR_PDF_BATCH_PAGES * 2), pageCredits("ocr", OCR_PDF_BATCH_PAGES * 3)]);
+      } finally { await h.cleanup(); }
+    });
+
+    it("lets batches in flight finish (charged once, kept for the retry) before an infrastructure failure fails the activity", async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "3");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const pageCount = OCR_PDF_BATCH_PAGES * 6;
+      const h = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const stats = track(h, 20, (job) => job.pages![0] === 1 ? new Error("vm create failed: capacity") : null);
+      try {
+        await expect(h.stage.run(h.state)).rejects.toMatchObject({ name: "OcrInfrastructureError" });
+        // Batch 2 (shortest) may finish and batch 4 start before batch 1 fails; after the failure nothing else starts, and
+        // every batch in flight finished (read, charged once, kept for the retry) before the activity failed.
+        const sent = [...stats.order].sort((a, b) => a - b);
+        expect(sent.slice(0, 3)).toEqual([1, 33, 65]);
+        expect(sent.length).toBeLessThanOrEqual(4);
+        expect(stats.active).toBe(0);
+        expect(h.richEvents()).toHaveLength(OCR_PDF_BATCH_PAGES * (sent.length - 1));
+        expect([...h.objects.keys()].filter((key) => key.includes("/ocr-retry/"))).toHaveLength(sent.length - 1);
+        expect(h.state.artifactLedger.readDocument("doc-1", "ocr-failed-pages")).toBeFalsy();
+      } finally { await h.cleanup(); error.mockRestore(); }
+    });
+
+    it(`stops after ${OCR_MAX_CONSECUTIVE_FAILED_BATCHES} refusals in completion order and fails the unsent pages unread`, async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "2");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const pageCount = OCR_PDF_BATCH_PAGES * 8;
+      const h = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const stats = track(h, 10, () => refused());
+      try {
+        await h.stage.run(h.state);
+        expect(stats.order.length).toBeLessThanOrEqual(OCR_MAX_CONSECUTIVE_FAILED_BATCHES + 1);
+        expect(stats.active).toBe(0);
+        const failed = JSON.parse(h.state.artifactLedger.readDocument("doc-1", "ocr-failed-pages") ?? "[]");
+        expect(failed).toEqual(Array.from({ length: pageCount }, (_, i) => i + 1));
+        expect(error.mock.calls.flat().join(" ")).toMatch(/scanned-pages-stopped document=doc-1/);
+        expect(h.richIds()).toEqual([]);
+      } finally { await h.cleanup(); error.mockRestore(); }
+    });
+  });
+
   it("reports scan-filled pages in ocrReadPages, ocrReadSource and scanFilledPages", async () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     const h = await harness({

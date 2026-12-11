@@ -115,6 +115,24 @@ export function ocrMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 32) : 1;
 }
 
+/**
+ * OCR jobs one scanned PDF keeps in flight at once (`DOCSLURP_OCR_DOC_PARALLEL`, 1 to 16): 1 by default, today's one batch
+ * after another. The process-wide bound stays DOCSLURP_OCR_MAX_CONCURRENT, so a wider document only queues for its slots.
+ * An invalid value logs once and keeps 1.
+ */
+export function ocrDocumentParallelism(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DOCSLURP_OCR_DOC_PARALLEL?.trim();
+  if (!raw) return 1;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 16) return parsed;
+  if (!warnedParallel.has(raw)) {
+    warnedParallel.add(raw);
+    console.warn(`[ocr] ALERT invalid DOCSLURP_OCR_DOC_PARALLEL=${JSON.stringify(raw.slice(0, 20))} (1 to 16); using 1`);
+  }
+  return 1;
+}
+const warnedParallel = new Set<string>();
+
 let active = 0;
 const waiting: Array<() => void> = [];
 async function withOcrSlot<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {

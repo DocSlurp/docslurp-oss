@@ -358,6 +358,12 @@ export interface SandboxedOcrRunContext {
    * outside a run.
    */
   runBacklog?: () => Promise<RunBacklogHint | undefined>;
+  /**
+   * Scanned pages of this job's document still waiting for an OCR job after this one (the document's later batches not yet
+   * sent): a placement hint, so a provider can see work coming before it is dispatched. Never an authorization or a billing
+   * figure. Absent when unknown (outside a scanned PDF's batches).
+   */
+  documentQueuedPages?: number;
 }
 
 /**
