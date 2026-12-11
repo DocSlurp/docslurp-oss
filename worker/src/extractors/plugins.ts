@@ -638,6 +638,11 @@ export interface ExtractorPlugin {
   /** Optional reader for the existing plain vision transcription route. */
   visionPageImageReader?: PageImageReaderProvider;
   /**
+   * Optional reader for the Auto scan route (`DOCSLURP_AUTO_SCAN_PAGE_READER`, ocr/auto-pdf-scan.ts). Absent, that route
+   * uses `pageImageReader`. The route's own switch, organization scope, budget, privacy and region checks apply unchanged.
+   */
+  autoScanPageImageReader?: PageImageReaderProvider;
+  /**
    * The capability pool members this plugin's services serve (@docslurp/shared capability-pools.ts): one per service that
    * reads customer pages, its `backend` the service's provider `id`, with where it processes pages (US, EU or an unpinned `global` region,
    * evidence), whether the pool fails over to it automatically, and its measured quality and pages per $1. A service
@@ -667,6 +672,8 @@ export interface ExtractorPluginHost {
   SandboxRunError: typeof SandboxRunError;
   loadModalSdk(): Promise<ModalSdk>;
   supportsVisionPageImageReader: true;
+  /** The worker reads `autoScanPageImageReader` registrations (older workers ignore them). */
+  supportsAutoScanPageImageReader: true;
   resolveModalImage(ref: string): string;
   planPageShards: typeof planPageShards;
   currentPerfContext: typeof currentPerfContext;
@@ -749,6 +756,7 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
     SandboxRunError,
     loadModalSdk: () => import("modal"),
     supportsVisionPageImageReader: true,
+    supportsAutoScanPageImageReader: true,
     resolveModalImage: (ref) => resolveModalImage(ref, undefined),
     planPageShards,
     currentPerfContext,
@@ -840,7 +848,8 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
   }
   if (plugin.pageImageReader && pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
   if (plugin.visionPageImageReader && visionPageImageReaderProvider()) throw new Error("Only one vision page image reader provider may be registered");
-  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader]) {
+  if (plugin.autoScanPageImageReader && registeredAutoScanPageImageReader()) throw new Error("Only one Auto scan page image reader provider may be registered");
+  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader, plugin.autoScanPageImageReader]) {
     if (!reader) continue;
     if (!PROVIDER_ID.test(reader.id ?? "")) throw new Error("Page image reader provider needs a lowercase id");
     if (typeof reader.model !== "string" || !PAGE_READER_MODEL_ID.test(reader.model)) throw new Error("Page image reader provider needs a model id");
@@ -886,7 +895,7 @@ function validatePoolMembers(plugin: ExtractorPlugin): ServicePoolMember[] {
   const own: Record<string, string | undefined> = {
     text: plugin.sandboxedPdf?.id,
   };
-  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id].filter((id): id is string => !!id);
+  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id, plugin.autoScanPageImageReader?.id].filter((id): id is string => !!id);
   return plugin.poolMembers.map((registration) => {
     const member = registerServicePoolMember(registration);
     const ok = member.capability === "ocr" ? ocrBackends.includes(member.backend) : own[member.capability] === member.backend;
@@ -1236,6 +1245,15 @@ export function visionPageImageReaderProvider(): PageImageReaderProvider | null 
   return plugins.find((plugin) => plugin.visionPageImageReader)?.visionPageImageReader ?? null;
 }
 
+function registeredAutoScanPageImageReader(): PageImageReaderProvider | null {
+  return plugins.find((plugin) => plugin.autoScanPageImageReader)?.autoScanPageImageReader ?? null;
+}
+
+/** The Auto scan route's reader: a registered `autoScanPageImageReader`, else the page image reader (the open default). */
+export function autoScanPageImageReaderProvider(): PageImageReaderProvider | null {
+  return registeredAutoScanPageImageReader() ?? pageImageReaderProvider();
+}
+
 /** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `image-downscale`, `vm-ocr`, `page-reader`). */
 export function loadedPluginCapabilities(): string[] {
   return [
@@ -1243,7 +1261,7 @@ export function loadedPluginCapabilities(): string[] {
     ...(imageOrientationProvider() ? ["image-orientation"] : []),
     ...(imageDownscaleProvider() ? ["image-downscale"] : []),
     ...(sandboxedOcrProvider() ? ["vm-ocr"] : []),
-    ...(pageImageReaderProvider() || visionPageImageReaderProvider() ? ["page-reader"] : []),
+    ...(pageImageReaderProvider() || visionPageImageReaderProvider() || registeredAutoScanPageImageReader() ? ["page-reader"] : []),
   ];
 }
 
