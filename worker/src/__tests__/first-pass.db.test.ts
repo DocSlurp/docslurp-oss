@@ -7,7 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { Store } from "../db/store.js";
 import { runDocumentStage } from "../pipeline/checkpoints.js";
-import { createStageExecution } from "../pipeline/stage-execution.js";
+import { createStageExecution, loadRunState } from "../pipeline/stage-execution.js";
 import type { Config } from "../config.js";
 import type { Stage } from "../pipeline/pipeline.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
@@ -530,6 +530,40 @@ describe("first pass: council #340 regressions", () => {
     expect(singleRuns).toBe(0);
     // Same Markdown as the first pass: no second PII scan or embedding.
     expect(seen.filter((s) => s.stage === "pii-detect" || s.stage === "embed")).toEqual([]);
+  });
+
+  it("C1: a loop re-extraction interrupted after it marked the checkpoint processing is still served from the first-pass result", async () => {
+    await seed({ piiPolicy: { enabled: true, mode: "block", patterns: ["ssn"] }, visionFallback: true });
+    script = all3;
+    await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+    // The loop's extract-markdown started on every document (startDocumentStage: 'processing') and its worker was
+    // stopped before any completed: nothing in memory survives, only the database rows.
+    const interrupted = await loadRunState(store, "r1");
+    for (const id of DOCS) await store.startDocumentStage(interrupted, id, "extract-markdown");
+    const statuses = await db.query<{ status: string }>(`select status from document_run_stage_states where run_id = 'r1' and stage_name = 'extract-markdown'`);
+    expect(statuses.rows.map((row) => row.status)).toEqual(["processing", "processing", "processing"]);
+    seen = [];
+    resetFirstPassResultsForTest();
+    for (const stage of ["extract-markdown", "pii-detect", "embed"]) await loopStage(stage);
+    // The retry reads the completed first pass's persisted result, never a second VM parse.
+    expect(seen.filter((s) => s.stage === "extract-markdown").map((s) => s.served)).toEqual(["doc d0 page 1", "doc d1 page 1", "doc d2 page 1"]);
+    expect(singleRuns).toBe(0);
+    expect(seen.filter((s) => s.stage === "pii-detect" || s.stage === "embed")).toEqual([]);
+  });
+
+  it("C1: once the loop's own extraction completed, its checkpoint is never replaced by the first-pass result", async () => {
+    await seed({ piiPolicy: { enabled: true, mode: "block", patterns: ["ssn"] }, visionFallback: true });
+    script = all3;
+    await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+    resetFirstPassResultsForTest();
+    await loopStage("extract-markdown");
+    // The loop's extraction failed for a document afterwards and is retried: its checkpoint no longer carries the stamp.
+    await db.exec(`update document_run_stage_states set status = 'processing' where run_id = 'r1' and stage_name = 'extract-markdown' and document_id = 'd0'`);
+    seen = [];
+    resetFirstPassResultsForTest();
+    await loopStage("extract-markdown");
+    expect(seen.filter((s) => s.stage === "extract-markdown").map((s) => [s.documentId, s.served])).toEqual([["d0", undefined]]);
+    expect(singleRuns).toBe(1);
   });
 
   it("a math batch's result is served as a math run's, in memory and from the persisted result (council #467)", async () => {
