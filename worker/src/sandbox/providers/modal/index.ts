@@ -2331,7 +2331,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               }
               const result = await lane.execute(command, Date.now(), signal);
               if (command.requiresScanner) {
-                const scans = (scannerScans.get(lane) ?? 0) + 1;
+                // A batched scan (several files of one run in one command, DOCSLURP_QUARANTINE_SCAN_BATCH) counts each file
+                // against the VM's scan budget and keeps each file's chance of a post-scan canary.
+                const files = Math.max(1, command.inputPaths.length);
+                const scans = (scannerScans.get(lane) ?? 0) + files;
                 scannerScans.set(lane, scans);
                 if (result.exitCode !== 0 && result.exitCode !== 1) recycle = "scan-error";
                 // A detection name outside the strict charset, or not in the loaded signature set, may be text a hijacked
@@ -2350,7 +2353,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 }
                 else recycle = (await lane.scannerIntegrity())
                   // A random share of scans is followed by an EICAR canary: a daemon answering clean is caught (r2 H1 b).
-                  ?? (Math.random() < scannerCanaryRate ? await postScanCanary(lane, command, signal) : undefined)
+                  ?? (Math.random() < 1 - (1 - scannerCanaryRate) ** files ? await postScanCanary(lane, command, signal) : undefined)
                   ?? (scans >= scannerMaxScans ? "max-scans" : undefined);
                 // One miss recycles this VM; misses on two VMs retire the snapshot (council #602 r3 M2).
                 if (recycle === "canary-missed") recordCanaryMiss(lane);

@@ -53,10 +53,17 @@ async function fixture(extra: Document[] = []) {
   // The scanner double reports what clamd reports for these bytes; the real stage, refusal and checkpoint code run.
   const sessions: Array<{ scanned: string[] }> = [];
   const current = new AsyncLocalStorage<{ scanned: string[] }>();
+  const verdict = async (p: string) => ({ status: (await readFile(p, "utf8")) === EICAR ? "infected" : "clean", engine: "clamdscan", signature: "Eicar-Test-Signature", databaseStatus: "fresh", healthWarnings: [] });
+  const batches: string[][] = [];
   const runner = {
     scanForMalware: vi.fn(async (p: string) => {
       current.getStore()?.scanned.push(p);
-      return { status: (await readFile(p, "utf8")) === EICAR ? "infected" : "clean", engine: "clamdscan", signature: "Eicar-Test-Signature", databaseStatus: "fresh", healthWarnings: [] };
+      return await verdict(p);
+    }),
+    // One command for the batch, one verdict per file in order (the real mapping is tested in scanner-scan.test.ts).
+    scanForMalwareBatch: vi.fn(async (items: Array<{ source: string }>) => {
+      batches.push(items.map((item) => item.source));
+      return await Promise.all(items.map((item) => verdict(item.source)));
     }),
     withMalwareScanner: vi.fn(async (fn: () => Promise<unknown>) => {
       const session = { scanned: [] as string[] };
@@ -66,15 +73,13 @@ async function fixture(extra: Document[] = []) {
   } as unknown as CommandRunner;
   const config = { quarantineEnabled: true, quarantineFailOpenOnToolMissing: false, quarantineMaxArchiveEntries: 10, quarantineMaxArchiveDepth: 3,
     quarantineMaxTotalUncompressedBytes: 1 << 20, quarantineMaxSingleEntryBytes: 1 << 20, quarantineMaxExpansionRatio: 10 } as Config;
-  return { state, stage: new QuarantineStage(runner, storage, config), runner, sessions };
+  return { state, stage: new QuarantineStage(runner, storage, config), runner, sessions, batches };
 }
 
 describe("quarantine scanner flags", () => {
   it.each([
     ["both off", "off", "off", 0],
-    ["snapshot (Q1: one scanner session per document)", "on", "off", 2],
-    // The batch flag was removed (council M1): a stale setting changes nothing, each document still gets its own session.
-    ["snapshot with the removed batch flag still set", "on", "on", 2],
+    ["snapshot, batching off (one scan command per document)", "on", "off", 2],
     ["batch without snapshot (ignored)", "off", "on", 0],
   ])("EICAR is refused and never reaches extraction or indexing: %s", async (_label, snapshot, batch, scannerSessions) => {
     vi.stubEnv("DOCSLURP_QUARANTINE_SCAN_SNAPSHOT", snapshot);
@@ -87,7 +92,26 @@ describe("quarantine scanner flags", () => {
     expect(healthyDocuments(f.state).map((document) => document.id)).toEqual(["report.txt"]);
     // Snapshot off: the stage never opens a scanner session (exactly today's path).
     expect(f.runner.withMalwareScanner).toHaveBeenCalledTimes(scannerSessions);
-    // Today each document opens its own session (a choice, not an isolation rule; AGENTS.md).
     expect(f.sessions.every((session) => session.scanned.length === 1)).toBe(true);
+    expect(f.batches).toEqual([]);
+  });
+
+  it("batching on (default): one scan command for the run's files; one infected file in the batch quarantines only that file", async () => {
+    vi.stubEnv("DOCSLURP_QUARANTINE_SCAN_SNAPSHOT", "on");
+    vi.stubEnv("DOCSLURP_QUARANTINE_SCAN_BATCH_WINDOW_MS", "1000");
+    const now = new Date();
+    const extra = ["notes.txt", "memo.txt"].map((name): Document => ({ id: name, userId: "u", runId: "run", filename: name, mimeType: "text/plain",
+      sourceKey: name, sourceSha256: sha256Bytes(Buffer.from("other")), parseSourceDecision: "unscanned-allowed", status: "queued",
+      extractionMode: "hybrid", pageCount: 1, createdAt: now, updatedAt: now }));
+    const f = await fixture(extra);
+    f.state.docConcurrency = 4;
+    await f.stage.run(f.state);
+    // All four documents' uploads went out in one command, never one scan each.
+    expect(f.batches).toHaveLength(1);
+    expect(f.batches[0]).toHaveLength(4);
+    expect(f.runner.scanForMalware).not.toHaveBeenCalled();
+    expect(f.state.documentStage("eicar.txt", "quarantine")?.status).toBe("failed");
+    for (const id of ["report.txt", "notes.txt", "memo.txt"]) expect(f.state.documentStage(id, "quarantine")?.status).toBe("completed");
+    expect(healthyDocuments(f.state).map((document) => document.id).sort()).toEqual(["memo.txt", "notes.txt", "report.txt"]);
   });
 });

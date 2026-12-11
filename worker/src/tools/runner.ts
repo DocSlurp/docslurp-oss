@@ -1631,11 +1631,99 @@ export class CommandRunner {
     }
   }
 
-  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+  /**
+   * Several files of one run in one scan command on the shared scanner session (DOCSLURP_QUARANTINE_SCAN_BATCH, lib/
+   * scan-batcher.ts): one lease, one staging and one clamdscan exec instead of one per file. Every file still gets only
+   * its own verdict: the batch prints one line per file (no `--infected`), each line must name exactly one of the batch's
+   * paths, and any file whose line is missing, repeated or not a plain clean or detection answer (an error, an untrusted
+   * name, an exit other than 0 or 1, a thrown command) is scanned again on its own, as before. Outside a pooled scanner
+   * session (reuse off, no snapshot, development) every file is scanned on its own.
+   */
+  async scanForMalwareBatch(items: ReadonlyArray<{ source: string; budgetMs?: number }>, signal?: AbortSignal): Promise<MalwareScanResult[]> {
+    const store = scannerDefinitionsStorage.getStore();
+    const sources = items.map((item) => path.resolve(item.source));
+    const alone = (index: number) => this.scanForMalware(items[index]!.source, signal, items[index]!.budgetMs);
+    if (items.length < 2 || !store?.pool || new Set(sources).size !== sources.length) return await Promise.all(items.map((_, index) => alone(index)));
+    const started = performance.now();
+    let settled: Array<MalwareScanResult | null> = items.map(() => null);
+    const lease = await store.pool();
+    const leased = new LeasedScannerScope(lease.entry);
+    const parent = sandboxScopeStorage.getStore();
+    let failed = false;
+    try {
+      settled = await runWithSandboxScope(leased, () => this.scanManyOnScannerSession(sources, lease.entry.header,
+        knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      const infrastructure = findSandboxInfrastructureError(error);
+      if (infrastructure?.sessionLevel) failed = true;
+      console.warn(`[quarantine] status=scan-batch-failed files=${items.length}: ${error instanceof Error ? error.message.slice(0, 160) : "error"}; scanning each file on its own`);
+    } finally {
+      if (leased.teardownError) {
+        failed = true;
+        parent?.latchTeardown(leased.teardownError);
+      }
+      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
+    const rescans = settled.filter((result) => result === null).length;
+    console.log(`[quarantine] status=scan-batch metric=quarantine_scan_batch files=${items.length} settled=${items.length - rescans} rescans=${rescans} ms=${Math.round(performance.now() - started)}`);
+    return await Promise.all(settled.map((result, index) => result ?? alone(index)));
+  }
+
+  /** The verdicts of one batched scan, in `sources` order; null for every file the batch did not settle exactly. */
+  private async scanManyOnScannerSession(sources: string[], definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal): Promise<Array<MalwareScanResult | null>> {
+    const none = sources.map(() => null);
+    const prepared = this.scannerScanBase(definitions);
+    if ("refused" in prepared) return sources.map(() => prepared.refused);
+    const { base } = prepared;
+    // No `--infected`: every file prints its own line (`<path>: OK` or `<path>: <name> FOUND`).
+    const plan = await this.plan("clamdscan", `--config-file=${SCANNER_CONFIG_FILE}`, "--fdpass", "--no-summary", ...sources);
+    if (!plan.available) return none;
+    plan.readOnlyInputs = true;
+    plan.requiresScanner = true;
+    plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
+    const launched = await this.launch(plan, signal);
+    let outcome: SandboxResult;
+    try {
+      outcome = "remote" in launched
+        ? await this.settleRemote(plan, launched, "malware-scan")
+        : await this.collectChild(plan, launched.child, launched.supervised, "malware-scan");
+    } finally {
+      await launched.release();
+    }
+    const { exitCode: code, stdout, stderr } = outcome;
+    if (code !== 0 && code !== 1) return none;
+    const lines = batchScanLines(stdout, sources);
+    // A line that names no file of this batch, or text outside the plain charset: nothing of this answer is used.
+    if (!lines || !clamOutputNamesValid(`${stdout}\n${stderr}`)) return none;
+    const results: Array<MalwareScanResult | null> = [];
+    let detections = 0;
+    for (const own of lines) {
+      const line = own.length === 1 ? own[0] : null;
+      if (!line) { results.push(null); continue; }
+      if (line.endsWith(": OK")) {
+        results.push({ ...base, stdout: "", stderr: "", exitCode: 0, status: "clean", signature: null });
+        continue;
+      }
+      const names = clamOutputNames(line);
+      let trusted = names.length === 1;
+      for (const name of names) if (trusted && !(await knownName(name).catch(() => false))) trusted = false;
+      // A name outside the loaded set may be text a hijacked daemon chose: nothing of this answer is used (as the provider).
+      if (!trusted) return none;
+      detections++;
+      // Only this file's own line travels with its verdict.
+      results.push({ ...base, stdout: `${line}\n`, stderr: "", exitCode: 1, ...clamDetection(`${line}\n`, "") });
+    }
+    // The exit code must agree with the lines: clean exits with no detection, a detection exits 1.
+    if ((code === 0) !== (detections === 0)) return none;
+    return results;
+  }
+
+  /** The scanner session's verdict fields from the staged header, or the error verdict stale signatures get. */
+  private scannerScanBase(definitions: ClamDefinitionsHeader): { base: Omit<MalwareScanResult, "status" | "signature" | "stdout" | "stderr" | "exitCode"> } | { refused: MalwareScanResult } {
     const policy = resolveMalwareScanPolicy();
     const databaseHealth = assessClamDatabaseHealth({
       maxSignatureAgeHours: policy.maxSignatureAgeHours,
-      // A header dated more than an hour ahead is malformed, as in parseClamVmDatabaseHealth.
       entries: definitions.signatureTimeMs <= Date.now() + 3_600_000 ? [{ path: "host:staged-daily-header", updatedAtMs: definitions.signatureTimeMs }] : [],
     });
     const databaseWarning = describeClamDatabaseHealth(databaseHealth, policy.maxSignatureAgeHours);
@@ -1649,9 +1737,16 @@ export class CommandRunner {
       healthWarnings: [] as string[],
     };
     if ((databaseHealth.status === "stale" || databaseHealth.status === "missing" || databaseHealth.status === "unknown") && !policy.failOpenOnStaleDefinitions) {
-      return { ...base, status: "error", signature: null, stdout: "", stderr: databaseWarning ?? "clamav signature database is unavailable", exitCode: null };
+      return { refused: { ...base, status: "error", signature: null, stdout: "", stderr: databaseWarning ?? "clamav signature database is unavailable", exitCode: null } };
     }
     if (databaseWarning) base.healthWarnings.push(databaseWarning);
+    return { base };
+  }
+
+  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+    const prepared = this.scannerScanBase(definitions);
+    if ("refused" in prepared) return prepared.refused;
+    const { base } = prepared;
     const plan = await this.plan("clamdscan", `--config-file=${SCANNER_CONFIG_FILE}`, "--fdpass", "--no-summary", "--infected", source);
     if (!plan.available) return { ...base, available: false, status: "error", signature: null, stdout: "", stderr: "clamdscan unavailable in the scanner VM", exitCode: null };
     plan.readOnlyInputs = true;
@@ -3059,6 +3154,28 @@ export function clamDetection(stdout: string, stderr: string): { status: "infect
   }
   if (encrypted !== null) return { status: "unscannable", signature: encrypted };
   return { status: "infected", signature: parseClamSignature(stdout) ?? parseClamSignature(stderr) };
+}
+
+/**
+ * A batched scan's output lines, grouped by the batch file each names (in `sources` order); null when any non-empty line
+ * names no file of the batch, so no answer is ever attributed to the wrong file. A plain line is `<path>: OK` or
+ * `<path>: <name> FOUND`; anything else (an ERROR line included) is a null entry, which leaves that file unsettled.
+ */
+export function batchScanLines(stdout: string, sources: readonly string[]): Array<Array<string | null>> | null {
+  const grouped = sources.map((): Array<string | null> => []);
+  for (const raw of stdout.split(/\r?\n/)) {
+    const line = raw.trimEnd();
+    if (!line) continue;
+    // The longest batch path the line starts with, followed by ": " (paths are this worker's own temporary names).
+    let match = -1;
+    for (const [i, source] of sources.entries()) {
+      if (line.startsWith(`${source}: `) && (match < 0 || source.length > sources[match]!.length)) match = i;
+    }
+    if (match < 0) return null;
+    const rest = line.slice(sources[match]!.length + 2);
+    grouped[match]!.push(rest === "OK" || /^\S+ FOUND$/.test(rest) ? line : null);
+  }
+  return grouped;
 }
 
 export function parseClamSignature(output: string): string | null {
