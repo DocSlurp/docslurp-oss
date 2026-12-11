@@ -3,6 +3,7 @@ import { ocrPageHasWords } from "@docslurp/shared";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { pageImageReaderProvider } from "../extractors/plugins.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
+import { pageHoldsAnyTable } from "../lib/table-region.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { Document } from "../models.js";
@@ -23,10 +24,24 @@ import {
   type PageImageInput,
   pageReaderImageBounds,
 } from "./page-reader.js";
-import { autoScanPageReaderWarmMinPages } from "./page-reader-mode.js";
+import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages } from "./page-reader-mode.js";
 import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation,
 } from "./page-reader-warm.js";
+
+const FIGURE_BLOCK = /<figure\b[^>]*>[\s\S]*?<\/figure>/gi;
+
+/**
+ * Why a reader read of a scan page is set aside for VM OCR, or null when it stands: no words; only figure descriptions
+ * (the page's words described, not transcribed); or a table, under `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=ocr`, so the
+ * page keeps the route it has with the reader off (OCR, then the hosted table read its OCR table evidence selects).
+ */
+export function autoScanReadSetAside(text: string, tables = autoScanPageReaderTableMode()): "no-words" | "figure-only" | "table" | null {
+  if (!ocrPageHasWords(text)) return "no-words";
+  if (!ocrPageHasWords(text.replace(FIGURE_BLOCK, " "))) return "figure-only";
+  if (tables === "ocr" && pageHoldsAnyTable(text)) return "table";
+  return null;
+}
 
 /** Read a bounded batch of PDF pages the native extraction found wordless. The caller OCRs what remains. */
 export async function readAutoPdfScanBatch(args: {
@@ -117,11 +132,18 @@ export async function readAutoPdfScanBatch(args: {
       result.inkPages.add(raster.pageNumber);
     }
     if (downloaded.size) {
+      const tables = autoScanPageReaderTableMode();
+      const setAside = { "figure-only": 0, table: 0 };
       const summary = await readPageImagesWithProvider([...downloaded.values()], provider, {
         state, documentId: document.id, mode: "first", maxPages, orgDailyMaxCostCents, signal,
       }, {
         metric: OCR_PAGE_READER_METRIC, logTag, requireCostEstimate: true, requireReady: Boolean(warm), retryUnsentOnAnotherHost: true,
-        maxLongEdgePx: bounds.maxLongEdgePx, acceptsText: ocrPageHasWords,
+        maxLongEdgePx: bounds.maxLongEdgePx,
+        acceptsText: (text) => {
+          const reason = autoScanReadSetAside(text, tables);
+          if (reason && reason !== "no-words") setAside[reason] += 1;
+          return reason === null;
+        },
         onRead: ({ pageNumber }, { text }) => result.pages.push({ pageNumber, text, reader: `page-reader:${provider.id}` }),
       });
       if (warm && summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation({ orgId, runId });
@@ -130,6 +152,10 @@ export async function readAutoPdfScanBatch(args: {
         logPageReaderWarmSummary({ orgId, runId }, "auto-scan", document.id, logTag);
       }
       recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
+      if (setAside.table + setAside["figure-only"] > 0) {
+        // Read but not kept: these pages go to VM OCR like the reader-off route. Logged so reader coverage stays measurable.
+        console.log(`${logTag} set-aside document=${document.id} table=${setAside.table} figureOnly=${setAside["figure-only"]} tables=${tables}`);
+      }
     }
     const escalated = result.pages.filter((page) => page.reader.startsWith("escalated:")).map((page) => page.pageNumber);
     if (escalated.length) {

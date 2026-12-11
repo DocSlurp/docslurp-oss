@@ -136,6 +136,11 @@ threshold, `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS` (comma-separated organizatio
 organizations, and `DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES` (1 to 1000000) sets this route's threshold for
 them. The threshold override is refused at startup without the organization list.
 
+A reader read that is only figure descriptions is set aside, and the page goes to VM OCR. So is a read that holds a
+table, unless `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`. With the default `ocr`, a table scan takes the same route
+as with the reader off: VM OCR, then the table read its OCR table evidence selects. Each batch with set-aside pages
+logs `[ocr] auto-pdf-scan set-aside` with the counts.
+
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
 boundary wrote, inside its own isolated VM, and returns Markdown per page. It runs after the recogniser's read and
