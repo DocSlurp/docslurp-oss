@@ -90,8 +90,11 @@ export class QuarantineStage implements Stage {
     // One scan command for the run's documents whose scans arrive together (DOCSLURP_QUARANTINE_SCAN_BATCH, default on), on
     // the shared scanner session only: this run's files, each answered with its own verdict (lib/scan-batcher.ts).
     const batching = quarantineScanBatchSettings();
+    // A batch never waits for more documents than the stage runs at once: once every running document is waiting on its
+    // scan, the batch goes at once (the window only bounds the wait for stragglers).
     const batcher = batching.enabled && snapshot && quarantineScannerReuseEnabled() && documents.length > 1
-      ? new MalwareScanBatcher((items) => this.runner.scanForMalwareBatch(items, signal), batching) : null;
+      ? new MalwareScanBatcher((items) => this.runner.scanForMalwareBatch(items, signal),
+        { windowMs: batching.windowMs, maxFiles: Math.min(batching.maxFiles, Math.max(2, state.docConcurrency)) }) : null;
     const scanUpload = batcher ? async (source: string, scanSignal: AbortSignal | undefined, budgetMs: number) => {
       // Size from the file system only (no read of its bytes): a large file is scanned in a command of its own.
       const size = (await stat(source)).size;
