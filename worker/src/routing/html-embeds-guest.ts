@@ -49,6 +49,12 @@ export function detectHtmlEmbeds(html: string): HtmlEmbedReport {
   // Strip comments so commented-out markup is not reported.
   const text = html.replace(/<!--[\s\S]*?-->/g, "");
 
+  // Use the existing embed report contract so mixed guest/host versions remain compatible.
+  for (const tag of text.matchAll(/<img\s[^<>]*>/gi)) {
+    if (!/\ssrc\s*=\s*["']data:image\/svg\+xml;base64,[a-z0-9+/]+={0,2}["']/i.test(tag[0])) continue;
+    push({ kind: "embed", src: null, hasInlineFallback: true, note: "Embedded SVG graphics require chart extraction" });
+    break;
+  }
   for (const m of text.matchAll(/<(iframe|embed|object|video|audio|canvas)(\s[^>]*)?>/gi)) {
     const tag = m[0];
     const name = m[1]!.toLowerCase();

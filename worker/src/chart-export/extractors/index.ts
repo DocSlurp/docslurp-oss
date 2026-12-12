@@ -6,7 +6,7 @@ import { openZipPackage } from "./safe-zip.js";
 import { clamp01, finalizeChart, utf8Bytes } from "./spec-utils.js";
 import { capRefusal, capVisual } from "./result-caps.js";
 import { buildScene, type TextPrim } from "./svg-scene.js";
-import { approximateVertexMarkers, prepareSvgChart, withoutVertexMarkers, type PreparedSvgChart, type SvgChartAnalysis } from "./svg-geometry.js";
+import { approximateVertexMarkers, panelLines, prepareSvgChart, withoutVertexMarkers, type PreparedSvgChart, type SvgChartAnalysis } from "./svg-geometry.js";
 import { detectDiagramGenerator, graphvizDiagram, mermaidFlowchart } from "./svg-diagram.js";
 import { emptyVisual, type DeterministicDeferral, type DeterministicRefusal, type DeterministicVisual, type DeterministicVisualResult } from "./types.js";
 import { parseXml, type XmlElement, type XmlNode } from "./xml.js";
@@ -265,8 +265,8 @@ function embeddedHits(hits: EmbeddedSpecHit[], prefix: string, acc: Acc) {
   }
 }
 
-/** One SVG document → at most one visual (a diagram, an embedded spec, or a geometry chart). */
-function handleSvg(text: string, locator: string, options: DeterministicVisualOptions, acc: Acc, words?: readonly SvgWord[]) {
+/** An SVG may contain independently calibrated panels. */
+function handleSvg(text: string, locator: string, options: DeterministicVisualOptions, acc: Acc, words?: readonly SvgWord[], base64 = false) {
   // SVGs not analysed are recorded as counted ordinal ranges, never dropped: past the input's SVG count, past the output
   // cap, or past the guest's deadline (a backstop below the host timeout, so the input returns what it has).
   if (acc.svgs >= CHART_EXTRACT_LIMITS.maxSvgsPerInput) return addDeferral(acc, DEFERRED_SVG_REASON, 1, true);
@@ -276,7 +276,8 @@ function handleSvg(text: string, locator: string, options: DeterministicVisualOp
     acc.current = acc.svgs++;
     try {
       // Density gate, first check: raw bytes (the rest run while the scene is built).
-      if (text.length > CHART_EXTRACT_LIMITS.maxSvgBytes) throw new ExtractLimitError("svg-too-large");
+      if ((base64 ? Buffer.byteLength(text, "base64") : text.length) > CHART_EXTRACT_LIMITS.maxSvgBytes) throw new ExtractLimitError("svg-too-large");
+      if (base64) text = Buffer.from(text, "base64").toString("utf8");
       const doc = parseXml(text, { keepComments: true });
       // Density gate: elements, attribute and text sizes, before the diagram (Mermaid / Graphviz) and geometry paths.
       gateDocument(doc);
@@ -303,7 +304,13 @@ function handleSvg(text: string, locator: string, options: DeterministicVisualOp
       }
       const svgRoot = doc.children.find((c) => c.type === "element" && c.local === "svg");
       if (!svgRoot || svgRoot.type !== "element") throw new ExtractLimitError("svg-no-root");
-      const v = analyzeGeometry(prepareSvgChart(svgRoot, wordsAsTexts(words)), locator);
+      const scene = buildScene(svgRoot);
+      const panels = panelLines(scene);
+      if (panels) {
+        panels.forEach((plot, i) => pushVisual(acc, geometryVisual(plot, locator + "/panel[" + i + "]", false)!));
+        return;
+      }
+      const v = analyzeGeometry(prepareSvgChart(svgRoot, wordsAsTexts(words), scene), locator);
       if (v) pushVisual(acc, v);
     } catch (error) {
       if (error instanceof ExtractLimitError && error.reason === "visual-limit") throw error;
@@ -455,7 +462,17 @@ function handleHtml(text: string, prefix: string, options: DeterministicVisualOp
     }
   });
   const dropped = { count: 0 };
-  inlineSvgs(text, CHART_EXTRACT_LIMITS.maxPartsPerPackage, dropped).forEach((svg, k) => handleSvg(svg, `${prefix}svg[${k}]`, options, acc));
+  const inline = inlineSvgs(text, CHART_EXTRACT_LIMITS.maxPartsPerPackage, dropped);
+  inline.forEach((svg, k) => handleSvg(svg, `${prefix}svg[${k}]`, options, acc));
+  // Only self-contained SVG images. Consume disjoint tags and bound decoded bytes before allocating.
+  let count = inline.length;
+  for (const tag of text.matchAll(/<img\s[^<>]*>/gi)) {
+    const encoded = /\ssrc\s*=\s*["']data:image\/svg\+xml;base64,([a-z0-9+/]+={0,2})["']/i.exec(tag[0])?.[1];
+    if (!encoded) continue;
+    if (count >= CHART_EXTRACT_LIMITS.maxPartsPerPackage) { dropped.count++; continue; }
+    const locator = prefix + "svg[" + count++ + "]";
+    handleSvg(encoded, locator, options, acc, undefined, true);
+  }
   // Inline SVGs past the per-part cap: counted as an ordinal range after this part's analysed ones (council r6 L1).
   addDeferral(acc, "html-svg-limit", dropped.count, true);
 }

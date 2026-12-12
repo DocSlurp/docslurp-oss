@@ -5,7 +5,7 @@ import type { ChartSpec } from "@docslurp/shared";
 import { extractDeterministicVisuals } from "../index.js";
 import { parseChartXml } from "../office-chart-xml.js";
 import { finalizeChart } from "../spec-utils.js";
-import { barPlot, catValAxes, chartXml, docx, linePlot, pptx, simplePlot, xlsx } from "./fixtures.js";
+import { barPlot, catValAxes, chartXml, docx, linePlot, pptx, simplePlot, xlsx, zip } from "./fixtures.js";
 
 const Q = ["Q1", "Q2", "Q3", "Q4"];
 
@@ -150,4 +150,15 @@ describe("office-chart-xml", () => {
   it("returns nothing for a package without chart parts", () => {
     expect(office(docx([]))).toEqual([]);
   });
+});
+
+it("maps reordered slides by the presentation list instead of package filenames", () => {
+  const bytes = zip({
+    "[Content_Types].xml": "<Types/>",
+    "ppt/presentation.xml": '<presentation><sldIdLst><sldId r:id="b"/><sldId r:id="a"/></sldIdLst></presentation>',
+    "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="a" Target="slides/slide1.xml"/><Relationship Id="b" Target="slides/slide2.xml"/></Relationships>',
+    "ppt/slides/_rels/slide2.xml.rels": '<Relationships><Relationship Id="c" Target="../charts/chart1.xml"/></Relationships>',
+    "ppt/charts/chart1.xml": chartXml({ plots: [barPlot([{ name: "Sales", cats: Q, vals: [1,2,3,4] }])] }),
+  });
+  expect(office(bytes)[0]?.slide).toBe(1);
 });
