@@ -493,6 +493,25 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect([...hints.tableRescuePages!].sort((a, b) => a - b)).toEqual(leakReads.map((page) => page.pageNumber));
   });
 
+  it("keeps independent table repairs out of the encoding budget, leaving room for encoding-only reads", () => {
+    const table = "| Office | Seats |\n| --- | --- |\n| London | 40 | new |";
+    const texts = [table, table, table, table, prose, prose, prose, prose];
+    const pages = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc", filename: "doc.pdf", text: texts.join("\f"), pageCount: texts.length,
+      evidence: { source: "canonical-document", artifactUri: "s3://x" }, routingV2: true, encodingRouting: true,
+      pageLayout: new Map(texts.map((text, i) => [i + 1, walkerPage({
+        grids: text === table ? [{ rows: 6, columns: 3, coverage: null }] : [],
+        encodings: route(["glyph-outlines"], []),
+      })])),
+    }).pages;
+    const hints = legacyPageHints(pages);
+    expect(pages.slice(0, 4).every(p => p.ocrDecision?.authorized)).toBe(true);
+    expect(pages.slice(0, 4).map(p => budgetedReadPurpose(hints, p.pageNumber, pages.length)[0]))
+      .toEqual(["page", "page", "page", "page"]);
+    expect([...hints.encodingReadPages!]).toEqual([5, 6, 7]);
+    expect(pages[7]!.ocrDecision?.authorized).toBe(false);
+  });
+
   it("every kept encoding read carries the encoding-read mark; a read the text needs on its own does not", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     const pageCount = 10;

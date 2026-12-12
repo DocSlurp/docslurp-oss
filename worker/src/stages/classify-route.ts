@@ -698,6 +698,10 @@ function buildEvidencePages(
     // Such a page is an encoding read; if the encoding cap drops it, it falls back to the leak-only read, which the table
     // cap then counts.
     const declinedIndependent = declined.ocrDecision?.authorized === true && (declined as { [UNCAPPED]?: unknown })[UNCAPPED] === undefined;
+    // An independent table repair already authorizes this read. Keep its decision when encoding evidence
+    // would replace it: the executor also recognizes legacy encoding signals without an explicit budget stamp.
+    // Otherwise these repairs consume the slots reserved for pages that only encoding evidence can recover.
+    if (declinedIndependent && withEncoding !== baseDecision) return declined;
     if (finished.ocrDecision?.authorized !== true || declinedIndependent) return finished;
     return {
       ...finished,
