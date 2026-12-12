@@ -5,8 +5,7 @@ Earlier versions were distributed under the Apache License, Version 2.0.
 Existing license grants remain in effect for those versions. Retain applicable
 upstream copyright, patent, license and attribution notices when redistributing
 code from those versions. The accompanying Apache-2.0 text preserves the
-previous repository notice and is the future (Change) license for SSPL-1.0 and
-BUSL-1.1 versions.
+previous repository notice.
 
 Third-party components retain their own licenses. DocSlurp's license does not
 relicense dependencies, models, fonts, assets or separately licensed files.

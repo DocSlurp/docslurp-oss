@@ -10,7 +10,7 @@
  */
 import { applyOpenRouterProviderPolicy, CHINA_PROVIDER_SLUGS, currentOpenRouterProviderPolicy, readPromptCacheTokens, readProviderCharge, resolveOpenRouterUsage } from "@docslurp/shared";
 
-import { fetchWithProviderRetry, isRoutingExclusion, ProviderRoutingExclusionError } from "../lib/provider-retry.js";
+import { fetchWithProviderRetry, isRoutingExclusion, ProviderRoutingExclusionError, readBoundedResponseBody } from "../lib/provider-retry.js";
 import type { ProviderRateLease } from "../lib/provider-rate-limit.js";
 import type { VisionRequestGate } from "../lib/vision-attempt-guard.js";
 
@@ -236,9 +236,52 @@ export function alternateRouteBody(
 /** A vision request the endpoint answered with an error status, before serving it (the message names only the status). */
 export class VisionRequestStatusError extends Error {
   override readonly name = "VisionRequestStatusError";
-  constructor(readonly status: number) {
+  /**
+   * The provider said the image was too large: a 413, or a 400 whose bounded body (the first 4 KiB, classified before it is
+   * discarded) names the image's size (isImageSizeRefusalBody). Any other 400 is not a size refusal.
+   */
+  readonly imageSizeRefusal: boolean;
+  constructor(readonly status: number, options: { imageSizeRefusal?: boolean } = {}) {
     super(`vision request failed: ${status}`);
+    this.imageSizeRefusal = options.imageSizeRefusal ?? status === 413;
   }
+}
+
+/** The part of an error body that is read to classify a 400 (the rest is never read). */
+export const VISION_ERROR_BODY_CLASSIFY_BYTES = 4_096;
+
+/**
+ * The part of an error body read for its receipt and classification; a longer body is cancelled unread past it, and its
+ * accounting is uncertain (never classified as a size refusal, never handed back).
+ */
+export const VISION_ERROR_BODY_MAX_BYTES = 64 * 1024;
+
+/**
+ * Phrases that name the image's own size, dimensions or byte count as over a limit, and explicit image-size error codes.
+ * Generic "too large" wording about a payload, a file or a request, and image errors about anything else (a URL, a
+ * redirect, a format), are not size refusals: a smaller fit could not fix them.
+ */
+const IMAGE_SIZE_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /\bimage_(?:too_large|size_exceeded|dimensions_exceeded)\b/i,
+  /\bimage(?: file| data)? (?:is )?too (?:large|big)\b/i,
+  /\bimage(?: file| data)? (?:exceeds?|exceeded|is (?:larger|bigger) than)\b[^.]{0,40}?(?:\b(?:size|dimensions?|resolution|pixels|bytes)\b|\b\d+(?:\.\d+)? ?(?:[kmg]i?b|bytes|px)\b)/i,
+  /\bimage(?:'s)? (?:size|dimensions?|resolution|width|height|bytes|pixels?|file size)\b[^.]{0,40}\b(?:exceeds?|exceeded|too (?:large|big)|larger than|greater than|over the|above the)\b/i,
+  /\b(?:exceeds?|exceeded)\b[^.]{0,30}\b(?:max(?:imum)?|limit)\b[^.]{0,20}\bimage (?:size|dimensions?|resolution|bytes|pixels)\b/i,
+  /\b(?:max(?:imum)?|limit)\b[^.]{0,10}\bimage (?:size|dimensions?|resolution|bytes|pixels)\b[^.]{0,30}\b(?:exceeds?|exceeded)\b/i,
+];
+
+/** True when a provider's error body (its first 4 KiB) says the request's image was too large (its size, bytes or dimensions). */
+export function isImageSizeRefusalBody(body: string): boolean {
+  const text = body.slice(0, VISION_ERROR_BODY_CLASSIFY_BYTES);
+  return IMAGE_SIZE_REFUSAL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * At most `limit` bytes of a response body as text, and whether more followed; the rest is cancelled unread. Each chunk is
+ * cut to the bytes still wanted before it is kept, so a single large chunk is never retained whole.
+ */
+export async function readBoundedBody(response: Response, limit: number = VISION_ERROR_BODY_CLASSIFY_BYTES): Promise<{ text: string; truncated: boolean }> {
+  return readBoundedResponseBody(response, limit);
 }
 
 export class VisionOutputRejectedError extends Error {
@@ -472,14 +515,17 @@ async function consumeStream(response: Response, abort: () => void): Promise<Vis
 }
 
 async function consumeJson(response: Response, guardTranscription = false): Promise<VisionAttempt> {
+  return parseJsonAttempt(await response.text(), response.status, guardTranscription);
+}
+
+function parseJsonAttempt(body: string, status: number, guardTranscription = false): VisionAttempt {
   const attempt = blankAttempt(false);
   // A body that is not JSON fails with a fixed message: the parser's own message quotes the start of the body.
-  const body = await response.text();
   let payload: Record<string, any>;
   try {
     payload = JSON.parse(body) as Record<string, any>;
   } catch {
-    console.warn(`[provider-error] label="vision response" code=invalid-json status=${response.status} detail=${JSON.stringify(body.replace(/\s+/g, " ").slice(0, 500))}`);
+    console.warn(`[provider-error] label="vision response" code=invalid-json status=${status} detail=${JSON.stringify(body.replace(/\s+/g, " ").slice(0, 500))}`);
     throw new Error("vision response was not valid JSON");
   }
   attempt.id = readRemoteLabel(payload.id);
@@ -612,6 +658,9 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
   else args.signal?.addEventListener("abort", onCaller, { once: true });
   let lease: ProviderRateLease | null = null;
   let attempt: VisionAttempt | null = null;
+  // The error body as read once (bounded) for its receipt, and whether that read found billed usage or could not finish.
+  let errorBody: { text: string; truncated: boolean } | null = null;
+  let errorBilled = false;
   try {
     const response = await fetchWithProviderRetry(args.url, {
       method: "POST",
@@ -621,9 +670,18 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
     }, {
       provider: args.providerLabel,
       onHttpError: async (response) => {
+        // Read once, bounded: a provider's error body is never buffered whole for its receipt.
+        errorBody = await readBoundedBody(response, VISION_ERROR_BODY_MAX_BYTES);
+        errorBilled = false;
+        if (errorBody.truncated) {
+          console.warn(`[usage-uncertain] label="vision response" model=${args.model} status=${response.status}: error body over ${VISION_ERROR_BODY_MAX_BYTES} bytes or unreadable; its receipt is unread and the request stays counted`);
+          // Uncertain accounting counts as billed: never handed back as an unbilled throttle.
+          return true;
+        }
         let failed: VisionAttempt;
-        try { failed = await consumeJson(response); } catch { return false; }
+        try { failed = parseJsonAttempt(errorBody.text, response.status); } catch { return false; }
         if (!failed.id && !failed.usage) return false;
+        errorBilled = true;
         await attachGenerationReceipt(args, failed);
         await observeUsage(args, failed);
         const summary = summarize(args, failed, history.length + 1, "provider-error");
@@ -639,21 +697,29 @@ async function runAttempt(args: GuardedCompletionArgs, body: Record<string, unkn
       ...(args.billedRetries !== undefined ? { maxBilledRetries: args.billedRetries } : {}),
     });
     if (!response.ok) {
-      const routingBody = response.status === 503 || response.status === 404 ? await response.clone().text().catch(() => "") : "";
+      // The receipt hook's bounded read, else one here: an error body is read once and never whole.
+      const body: { text: string; truncated: boolean } = (errorBody as { text: string; truncated: boolean } | null)
+        ?? await readBoundedBody(response.clone(), VISION_ERROR_BODY_MAX_BYTES);
+      const routingBody = response.status === 503 || response.status === 404 ? body.text : "";
       void response.body?.cancel().catch(() => {});
+      // Billed, or of uncertain accounting (a body too long to read): kept counted, never handed back or resent.
+      const uncertain = errorBilled || body.truncated;
+      // A size refusal (a 413, or a 400 whose first 4 KiB names the image's size) is decided before the streaming fallback,
+      // so a streamed request refused for its image goes to the smaller-image retry instead of resending the same image.
+      const imageSizeRefusal = !uncertain && (response.status === 413 || (response.status === 400 && isImageSizeRefusalBody(body.text)));
       if (routingBody && isRoutingExclusion(response.status, routingBody)) {
         // Refused before acceptance, nothing billed: handed back, never a failed request (a no-op when the retry layer
         // already handed it back).
         await args.gate?.unbilled("routing", { provider: args.providerLabel, status: response.status });
         throw new ProviderRoutingExclusionError(response.status, routingBody);
       }
-      if (streaming && STREAM_UNSUPPORTED_STATUSES.has(response.status)) {
+      if (streaming && STREAM_UNSUPPORTED_STATUSES.has(response.status) && !imageSizeRefusal && !uncertain) {
         // Refused before acceptance: no page admission, no breaker failure, no org count.
         await args.gate?.unbilled("unsupported", { provider: args.providerLabel, status: response.status });
         throw new StreamUnsupportedError(`vision stream unsupported: ${response.status}`, response.status);
       }
       args.gate?.failed();
-      throw new VisionRequestStatusError(response.status);
+      throw new VisionRequestStatusError(response.status, { imageSizeRefusal });
     }
     const isSse = streaming && (response.headers.get("content-type") ?? "").includes("text/event-stream");
     try {

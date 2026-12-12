@@ -69,3 +69,24 @@ it("releases only the organization's own unsettled, cost-free ticket", async () 
   expect(await budget.releaseUnused(mine.ticket, "org-a")).toBe(false);
   expect(await budget.committedCents("org-a")).toBe(12);
 });
+
+it("settles an unused warm-up at its reported cost, capped at the reservation, only for the organization's own open ticket", async () => {
+  const budget = new PostgresPageReaderOrgBudget(sql);
+  const mine = await budget.admit({ orgId: "org-a", reserveCents: 45, capCents: 100 });
+  const capped = await budget.admit({ orgId: "org-a", reserveCents: 45, capCents: 100 });
+  const theirs = await budget.admit({ orgId: "org-b", reserveCents: 45, capCents: 100 });
+  if (!mine.admitted || !capped.admitted || !theirs.admitted) throw new Error("not admitted");
+  // Negative: another organization's scope never settles (or touches) a ticket.
+  expect(await budget.settleUnused(theirs.ticket, "org-a", 0)).toBe(false);
+  expect(await budget.settleUnused(mine.ticket, "org-b", 0)).toBe(false);
+  expect(await budget.settleUnused(mine.ticket, "", 0)).toBe(false);
+  expect(await budget.settleUnused("no-such-ticket", "org-a", 0)).toBe(false);
+  expect(await budget.committedCents("org-b")).toBe(45);
+  expect(await budget.committedCents("org-a")).toBe(90);
+  // The organization's own open ticket settles at the VM time, once; never above the reservation.
+  expect(await budget.settleUnused(mine.ticket, "org-a", 3.5)).toBe(true);
+  expect(await budget.settleUnused(mine.ticket, "org-a", 0)).toBe(false);
+  expect(await budget.settleUnused(capped.ticket, "org-a", 500)).toBe(true);
+  expect(await budget.committedCents("org-a")).toBe(48.5);
+  expect(await budget.committedCents("org-b")).toBe(45);
+});

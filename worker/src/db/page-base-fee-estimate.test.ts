@@ -152,6 +152,8 @@ const READ_CHARGE_SITES: Record<string, PipelineRunStage[] | null> = {
   "ocr/page-reader.ts": ["extract-markdown", "vision-extract"],
   "ocr/hosted-reader.ts": ["extract-markdown", "vision-extract"],
   "routing/executors/deps.ts": ["extract-markdown", "vision-extract"],
+  // The Auto scan route's reused reads: charged again, as read, under extract-markdown (its only caller).
+  "ocr/auto-pdf-scan.ts": ["extract-markdown"],
   // Map mode's on-demand page materialization: its own job after the run, billed there, not by a run's stages.
   "deferred/materialize-pages.ts": null,
 };

@@ -50,7 +50,7 @@ import { keyFromStorageUri, readJsonFile } from "../tools/storage.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, tableCellsInactiveStatus, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionMayReadDocumentPages } from "../lib/vision-reads-pages.js";
 import { documentArtifactRoot, runArtifactRoot } from "../lib/artifact-root.js";
-import { pushPerfMetric } from "../lib/perf-context.js";
+import { pushPerfMetric, runWithOcrQueuedPages } from "../lib/perf-context.js";
 import { buildExtractionContract } from "../lib/extraction-contract.js";
 
 import type { Config } from "../config.js";
@@ -126,6 +126,7 @@ import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
+import { ocrDocumentParallelism } from "../ocr/engine.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { recordMeasuredPageCount, type PageCountResult } from "../lib/office-page-count.js";
 import { processedPdfPages, reconcileProcessedPdfPages } from "../lib/pdf-page-count.js";
@@ -736,14 +737,12 @@ export class ExtractMarkdownStage implements Stage {
                   let winningText = policyDecision.selectedMarkdown;
                   // The page tree's count (format-detect) against the pages extraction processed: bill and authorize the larger.
                   const pdfPageCheck = isPdf ? await reconcileProcessedPdfPages(state, document, processedPdfPages(winningText, winningCandidate.label)) : null;
-                  // What each extracted page holds, by the text rule: a page carrying many pages of text (tiny, invisible or
+                  // What each extracted page holds, by its characters: a page carrying many pages of text (tiny, invisible or
                   // off-page text included, which is indexed like any other) bills as that many (lib/page-equivalents.ts).
-                  // A VM-extracted PDF's page areas come from its layout facts (the page boxes the walker measured in the VM);
-                  // a host-rendered page records its area when rendered. Either way it is recorded and authorized here.
-                  const pageEquivalents = await recordExtractedPageEquivalents(state, document, format, winningText, [],
-                    // Billing input: only layout facts the VM's walker measured (source vm-pdf, fail closed). Doppler page facts
-                    // (DOCSLURP_DOPPLER_PAGE_FACTS=use) are routing evidence and never size a charge.
-                    { extractor: winningCandidate.label, ...(winningCandidate.layoutFacts && winningCandidate.layoutFactsSource === "vm-pdf" ? { pageSizesPt: winningCandidate.layoutFacts } : {}) });
+                  // No area here: a page's area bills only from the pixels a reader renders (pdf-asset-cache.ts), never
+                  // from the page box, so a page no reader renders (Text, text-layer pages) bills no area.
+                  const pageEquivalents = await recordExtractedPageEquivalents(state, document, format, winningText,
+                    { extractor: winningCandidate.label });
                   // Office, EPUB and spreadsheet files arrive counted as one page. Count what the extractor read, from its own
                   // output (no other parser runs and the source is not read again), and record it as documents.billing_pages
                   // before features and the completion charge read it (page-base-fee.ts). The page basis (page_count) stays what
@@ -1616,19 +1615,22 @@ export class ExtractMarkdownStage implements Stage {
     const hostedReader = createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
     const failed: number[] = [];
     let consecutiveFailedBatches = 0;
-    for (let start = 0; start < empty.length; start += OCR_PDF_BATCH_PAGES) {
-      const selected = empty.slice(start, start + OCR_PDF_BATCH_PAGES);
-      // Recorded as each batch is sent: a page sent to the OCR engine counts against the ladder's cap, text or not.
-      if (args.ladderBudget !== undefined) recordExtractEscalatedPages(state.artifactLedger, document.id, state.run.id, selected, args.contentHash);
-      // Each batch's OCR pages are authorized before its VM starts, as an image's read is: the cost cap, then the balance
-      // for this batch plus what earlier batches read (still buffered). A refusal pauses the run here (RunPolicyError, outside
-      // the refusal handling below); pages already read stay ledgered and are charged once.
-      await authorizeOcrRead(state, document.id, selected.length, "pdf-batch");
+    // Batches run DOCSLURP_OCR_DOC_PARALLEL at a time (default 1: one after another). Dispatch stays in document order and
+    // serial: each batch's ladder record and balance check happen before its VM starts, in that order, so billing is as
+    // before. Pages a batch reads are charged once per page per run by the ledger, whatever order batches finish in.
+    const width = ocrDocumentParallelism();
+    const batches: number[][] = [];
+    for (let start = 0; start < empty.length; start += OCR_PDF_BATCH_PAGES) batches.push(empty.slice(start, start + OCR_PDF_BATCH_PAGES));
+    const inFlight = new Set<Promise<void>>();
+    let inFlightPages = 0;
+    let dispatched = 0;
+    let stopped = false;
+    // The first error that must fail the activity (infrastructure, a refusal for funds, teardown, a cancelled signal).
+    // Raised only after every batch in flight has settled, so no VM read outlives the activity that charges it.
+    let fatal: { error: unknown } | null = null;
+    const runBatch = async (selected: number[], queuedAfter: number): Promise<void> => {
       let result: Awaited<ReturnType<typeof ocrDocument>>;
       const batchStarted = Date.now();
-      const reader = mode === "vm"
-        ? await readAutoPdfScanBatch({ state, document, pages: selected, rasters: this.rasters, storage: this.storage, runner: this.runner, signal })
-        : { pages: [], inkPages: new Set<number>() };
       const keep = (page: (typeof result.pages)[number]) => {
         if (!selected.includes(page.pageNumber) || !hasWords(page.text)) return;
         pages[page.pageNumber - 1] = page.text;
@@ -1638,20 +1640,23 @@ export class ExtractMarkdownStage implements Stage {
           ...(page.escalationHeld ? { escalationHeld: page.escalationHeld } : {}) });
         if (page.rulings) rulings.set(page.pageNumber, page.rulings);
       };
+      const reader = mode === "vm"
+        ? await readAutoPdfScanBatch({ state, document, pages: selected, rasters: this.rasters, storage: this.storage, runner: this.runner, signal })
+        : { pages: [], inkPages: new Set<number>() };
       reader.pages.forEach(keep);
       const batch = selected.filter((page) => !reads.has(page));
       if (!batch.length) {
         consecutiveFailedBatches = 0;
-        continue;
+        return;
       }
       try {
-        result = await ocrDocument({ checkpointStorage: this.storage,
+        result = await runWithOcrQueuedPages(queuedAfter, () => ocrDocument({ checkpointStorage: this.storage,
           runner: this.runner, state, documentId: document.id, source: args.sourcePath, kind: "pdf", pages: batch,
           // Measured: every walked page lacks words (scanned) or only some do (mixed); routing only.
           pdfShape: scanned.length >= pageCount ? "scanned" : "mixed",
           ...(args.ocrLanguage ? { languageSetting: args.ocrLanguage } : {}),
           hostedReader, stage: this.name, ...(signal ? { signal } : {}),
-        });
+        }));
       } catch (error) {
         rethrowIfTeardown(error);
         if (signal?.aborted) throw error;
@@ -1667,15 +1672,16 @@ export class ExtractMarkdownStage implements Stage {
         consecutiveFailedBatches += 1;
         console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} reason=${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
         pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: ["ocr"], metadata: { documentId: document.id } });
-        if (consecutiveFailedBatches >= OCR_MAX_CONSECUTIVE_FAILED_BATCHES) {
+        if (consecutiveFailedBatches >= OCR_MAX_CONSECUTIVE_FAILED_BATCHES && !stopped) {
           // The same refusal is coming back batch after batch (a refused document, a broken pin): stop spending VMs on it.
-          const rest = empty.slice(start + OCR_PDF_BATCH_PAGES);
+          // Counted in completion order; batches already in flight finish, the ones not yet sent fail unread.
+          stopped = true;
+          const rest = batches.slice(dispatched).flat();
           failed.push(...rest);
           console.error(`[ocr] scanned-pages-stopped document=${document.id} after=${consecutiveFailedBatches} failed batches; ${rest.length} remaining pages failed unread`);
           if (rest.length) pushPerfMetric({ metric: "ocr-pages-failed", value: rest.length, unit: "count", tags: ["ocr", "stopped"], metadata: { documentId: document.id } });
-          break;
         }
-        continue;
+        return;
       }
       consecutiveFailedBatches = 0;
       // Pages the boundary did not reach (past its frame cap) fail; none is left neither read nor failed.
@@ -1686,7 +1692,38 @@ export class ExtractMarkdownStage implements Stage {
       result.pages.forEach(keep);
       // A confirmed nonblank scan with no usable output from any reader is a failed read.
       for (const page of reader.inkPages) if (!reads.has(page) && !result.unreadPages.includes(page)) failed.push(page);
+    };
+    while (dispatched < batches.length && !stopped && !fatal) {
+      if (inFlight.size >= width) {
+        await Promise.race(inFlight);
+        continue;
+      }
+      const selected = batches[dispatched]!;
+      // Recorded as each batch is sent: a page sent to the OCR engine counts against the ladder's cap, text or not.
+      if (args.ladderBudget !== undefined) recordExtractEscalatedPages(state.artifactLedger, document.id, state.run.id, selected, args.contentHash);
+      // Each batch's OCR pages are authorized before its VM starts, as an image's read is: the cost cap, then the balance
+      // for this batch plus what earlier batches read (still buffered) and the pages of batches still in flight (not yet
+      // buffered). A refusal pauses the run here (RunPolicyError): no further batch starts, the ones in flight finish, and
+      // pages already read stay ledgered and are charged once.
+      try {
+        await authorizeOcrRead(state, document.id, selected.length + inFlightPages, "pdf-batch");
+      } catch (error) {
+        fatal = { error };
+        break;
+      }
+      dispatched += 1;
+      inFlightPages += selected.length;
+      const queuedAfter = batches.slice(dispatched).reduce((n, b) => n + b.length, 0);
+      const task: Promise<void> = runBatch(selected, queuedAfter)
+        .catch((error: unknown) => { fatal ??= { error }; })
+        .finally(() => { inFlightPages -= selected.length; inFlight.delete(task); });
+      inFlight.add(task);
     }
+    await Promise.all(inFlight);
+    if (fatal) throw (fatal as { error: unknown }).error;
+    // Batches can finish out of order: report pages in document order, as one batch after another did.
+    read.sort((a, b) => a - b);
+    failed.sort((a, b) => a - b);
     if (failed.length > 0) {
       // Vision must not read these pages in OCR's place (vision-extract excludes them).
       const list = recordOcrFailedPages(state, document.id, failed);
@@ -2244,8 +2281,8 @@ export class ExtractMarkdownStage implements Stage {
       console.warn(`[ocr] document=${context.documentId} renditions=${renditions}/${result.pages.length}: pages without one get no page-image vectors`);
     }
     const markdown = result.pages.map((page) => withoutPageBreaks(page.text)).join("\f");
-    // An uploaded image's frames also count their decoded area (a giant scan is several standard pages to read).
-    if (owner) await recordExtractedPageEquivalents(state, owner, "image", markdown, result.pages);
+    // An uploaded image bills one page a frame on every option (owner decision 2026-12-07): its OCR text and decoded area
+    // are not measured for billing.
     const scratchDir = await mkdtemp(path.join(tmpdir(), "docslurp-extract-ocr-"));
     const outputPath = path.join(scratchDir, "ocr.md");
     try {

@@ -4,7 +4,7 @@ import { nitroBaseModel } from "@docslurp/shared";
  * OpenRouter model id. Models without an entry keep the generic defaults.
  */
 
-import { openRouterReasoningParams, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type OpenRouterReasoning, type VisionRequestProfile } from "@docslurp/shared";
+import { liveVisionHostRoute, openRouterReasoningParams, visionLiveHostsEnabled, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type LiveVisionHostRoute, type OpenRouterReasoning, type VisionRequestProfile } from "@docslurp/shared";
 
 import { unwrapWholeMarkdownFence } from "./vision-markdown-fence.js";
 import { normalizeMarkdownMathDelimiters } from "./vision-math-delimiters.js";
@@ -107,6 +107,14 @@ export interface OpenRouterProviderPreferences {
  * sorts by current price. An org or project without China-based providers narrows either to its allowed hosts
  * (openrouter-routing.ts `restrictToNonChinaProviders`, applied before every send).
  */
+/** A live host set's routing: OpenRouter tries `order` first, then the rest of `only`. */
+export interface LiveHostProvider { only: string[]; order: string[]; allow_fallbacks: true; ignore?: string[] }
+
+/** The live route of `model` when its host set routes live, else null. */
+export function liveHostRoute(model: string): LiveVisionHostRoute | null {
+  return visionLiveHostsEnabled(model) ? liveVisionHostRoute(model) : null;
+}
+
 export type OpenRouterRoute =
   | OpenRouterProviderPreferences
   | { only: string[]; sort: "price" | "latency"; allow_fallbacks: boolean; ignore?: string[] };
@@ -154,6 +162,20 @@ export interface VisionModelProfile {
    * With this set, a request whose effort is not `none` sends no `temperature`; at `none` it keeps temperature 0.
    */
   temperatureOnlyWithoutReasoning?: boolean;
+  /**
+   * The host's own image guidance for this model, applied before any image is sent (lib/vision-image-guard.ts
+   * modelImageBounds). `maxBytes` and `maxLongEdgePx` are hard limits: an image over either is fitted in a VM first. Each
+   * can only lower the global default and ceiling (DOCSLURP_VISION_IMAGE_MAX_BYTES, DOCSLURP_VISION_RASTER_MAX_LONG_EDGE).
+   * `recommendedLongEdgePx` is the edge the host recommends (it downscales larger images itself): an image that must be
+   * fitted anyway is fitted to it, but it never adds a fit on its own. Unset: the global bounds.
+   */
+  imageLimits?: VisionModelImageLimits;
+}
+
+export interface VisionModelImageLimits {
+  maxBytes?: number;
+  maxLongEdgePx?: number;
+  recommendedLongEdgePx?: number;
 }
 
 /** Add a model with one entry; add a template to `visionPromptTemplates` only if it needs a new prompt. */
@@ -291,9 +313,16 @@ export function visionPromptKeyForModel(prompt: string | undefined, model: strin
 }
 
 /** Request-body fragment with the profile's OpenRouter routing, or nothing. */
-export function openRouterProviderParams(model: string | undefined): { provider?: OpenRouterRoute } {
+export function openRouterProviderParams(model: string | undefined): { provider?: OpenRouterRoute | LiveHostProvider } {
   const provider = visionModelProfile(model)?.openRouterProvider;
   if (!provider) return {};
+  // A live host set (shared vision-host-sets.ts liveVisionHostRoute) replaces the configured allowlist with the listed
+  // hosts in our own price order at the page shape, measured hosts first; speed boost ranks only the measured ones.
+  const live = model ? liveHostRoute(nitroBaseModel(model) ?? model) : null;
+  if (live) {
+    if (model && nitroBaseModel(model)) return { provider: { only: [...live.measured], allow_fallbacks: true } as OpenRouterRoute };
+    return { provider: { only: [...live.only], order: [...live.order], allow_fallbacks: true, ...("ignore" in provider && provider.ignore ? { ignore: [...provider.ignore] } : {}) } };
+  }
   // Speed boost (`:nitro`) ranks hosts by throughput, never beyond the profile's evidenced allowlist: it keeps `only` and
   // lets the speed-boost preferences set the sort (openrouter-routing.ts withOpenRouterProviderPreferences).
   if (model && nitroBaseModel(model)) {

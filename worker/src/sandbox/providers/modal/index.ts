@@ -2011,9 +2011,11 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           let command = original;
           /** Whether this command's own process ran: a staging failure before that may be another document's doing. */
           let ran = false;
+          const setupStart = performance.now();
           try {
             await ensureSandbox();
             throwIfAborted(signal);
+            const ready = performance.now();
             command = await withAssets(command);
             // On a VM another document used last, check its job roots first (council X #1): missing-and-uncreatable,
             // replaced (not a directory, a link) or owned by someone else is the previous document's doing.
@@ -2033,11 +2035,15 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             throwIfAborted(signal);
             const snapshot = await staging!.snapshot(command.writablePaths);
             throwIfAborted(signal);
+            const staged = performance.now();
             let outcome: RemoteOutcome;
             try {
               ran = true;
               commandRan = true;
               outcome = await runRemote(command, control, signal);
+              if (scanner) {
+                console.log(`[parser-sandbox] metric=scanner_command_ms setup_ms=${Math.round(ready - setupStart)} staging_ms=${Math.round(staged - ready)} execution_ms=${Math.round(performance.now() - staged)}`);
+              }
             } catch (error) {
               if (!(error instanceof SandboxOutputError)) logResourceFailure(command.binary, null, false);
               pendingDiscards.push(snapshot);

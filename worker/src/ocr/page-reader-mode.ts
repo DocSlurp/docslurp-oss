@@ -4,7 +4,7 @@
  */
 import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
-import { pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
+import { autoScanPageImageReaderProvider, pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
 import { pageReaderWarmMinPages } from "./page-reader-warm.js";
 
@@ -21,8 +21,63 @@ export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env):
   return !switchDisabled(env, "page-reader") && !switchDisabled(env, "ocr");
 }
 
-export function autoScanReaderAllows(pipeline: PipelineFeatures, env: NodeJS.ProcessEnv = process.env): boolean {
-  return autoScanPageReaderEnabled(env) && ocrPageReaderMode(env) === "all"
+const ORG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS`: the organizations the Auto scan reader serves, comma-separated ids (an
+ * evaluation organization while the reader is measured). Unset or empty: every organization. Throws on a malformed id.
+ */
+export function autoScanPageReaderOrgIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> | null {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS?.trim();
+  if (!raw) return null;
+  const ids = raw.split(",").map((id) => id.trim().toLowerCase());
+  const bad = ids.find((id) => !ORG_ID.test(id));
+  if (bad !== undefined) throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS must be comma-separated organization ids; got ${JSON.stringify(bad)}`);
+  return new Set(ids);
+}
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES`: the warm-start threshold (page-reader-warm.ts) for the Auto scan route
+ * only, an integer from 1 to 1000000, or null when unset (the reader's own threshold applies). It may be set only with
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS`, so a lowered threshold never starts readers for every organization's small
+ * runs: an evaluation's batches are far below the production break-even and would otherwise never reach the reader.
+ */
+export function autoScanPageReaderWarmMinPages(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) {
+    throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES must be an integer from 1 to 1000000; got ${JSON.stringify(raw)}`);
+  }
+  if (!autoScanPageReaderOrgIds(env)) {
+    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS");
+  }
+  return parsed;
+}
+
+export const AUTO_SCAN_PAGE_READER_TABLE_MODES = ["ocr", "reader"] as const;
+export type AutoScanPageReaderTableMode = (typeof AUTO_SCAN_PAGE_READER_TABLE_MODES)[number];
+
+/**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES`: which read an Auto scan page keeps when the reader read it as a table.
+ * - `ocr` (the default, also when unset): the reader's read is set aside and the page goes to VM OCR, as with the reader
+ *   off, so its OCR table evidence gives it the hosted table read (lib/table-region.ts scanTableRegion).
+ * - `reader`: the reader's table stands and the page gets no table read.
+ */
+export function autoScanPageReaderTableMode(env: NodeJS.ProcessEnv = process.env): AutoScanPageReaderTableMode {
+  const value = env.DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES?.trim().toLowerCase();
+  if (!value) return "ocr";
+  if (!(AUTO_SCAN_PAGE_READER_TABLE_MODES as readonly string[]).includes(value)) {
+    throw new Error(`DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES must be ocr or reader; got ${JSON.stringify(value)}`);
+  }
+  return value as AutoScanPageReaderTableMode;
+}
+
+export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!autoScanPageReaderEnabled(env)) return false;
+  const orgs = autoScanPageReaderOrgIds(env);
+  if (orgs && !(orgId && orgs.has(orgId.toLowerCase()))) return false;
+  return ocrPageReaderMode(env) === "all"
     && pipeline.quality === "auto" && effectiveLadder(pipeline).maxRung === "ocr"
     && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard") && !(Number(pipeline.maxCostCents) > 0);
 }
@@ -97,6 +152,16 @@ export function ocrPageReaderKeepFrames(mode: OcrPageReaderMode): "candidates" |
 }
 
 /**
+ * `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE`: `on` (default) or `off`. On, a later pass of a run reuses each Auto scan page's
+ * reader outcome from an earlier pass (page-read-reuse.ts) instead of reading the page again.
+ */
+export function autoScanPageReadReuseEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE?.trim().toLowerCase() || "on";
+  if (raw !== "on" && raw !== "off") throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE must be on or off");
+  return raw === "on";
+}
+
+/**
  * Startup check, run with the OCR mode check. Throws (the worker does not start) when the reader is on but cannot run as
  * configured: an unknown mode or page budget, no provider, a provider that is not ready, or an OCR mode with no boundary
  * PNGs to read (`hosted`, `off`).
@@ -106,6 +171,10 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   if (autoScanPageReaderEnabled(env) && (ocrMode !== "vm" || mode !== "all")) {
     throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs VM OCR and DOCSLURP_OCR_PAGE_READER=all");
   }
+  autoScanPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
+  autoScanPageReaderWarmMinPages(env);
+  autoScanPageReaderTableMode(env);
+  autoScanPageReadReuseEnabled(env);
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off
@@ -118,13 +187,17 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
     throw new Error(`DOCSLURP_OCR_PAGE_READER=${mode} needs a page image reader plugin (pageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else`);
   }
   provider.assertConfigured();
-  if (autoScanPageReaderEnabled(env) && typeof provider.estimateJobCostCents !== "function") {
+  // The Auto scan route may use a dedicated reader (autoScanPageImageReader); it must be as ready as the page reader.
+  const autoScan = autoScanPageImageReaderProvider() ?? provider;
+  if (autoScan !== provider) autoScan.assertConfigured();
+  if (autoScanPageReaderEnabled(env) && typeof autoScan.estimateJobCostCents !== "function") {
     throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs a page reader that estimates job cost");
   }
   const warmMinPages = pageReaderWarmMinPages(provider, env);
   const raw = env.DOCSLURP_OCR_PAGE_READER?.trim().toLowerCase() ?? "";
   const tier = (ROUTE_TIERS as readonly string[]).includes(raw) ? ` tier=${raw} option=${ocrPageReaderRoute(raw as RouteTier, env).optionId}` : "";
-  console.log(`[ocr] page-reader mode=${mode}${tier} provider=${provider.id} maxPages=${maxPages} orgDailyMaxCostCents=${orgDailyMaxCostCents} warmMinPages=${warmMinPages ?? "off"}`);
+  const autoScanId = autoScan !== provider ? ` autoScanProvider=${autoScan.id}` : "";
+  console.log(`[ocr] page-reader mode=${mode}${tier} provider=${provider.id}${autoScanId} maxPages=${maxPages} orgDailyMaxCostCents=${orgDailyMaxCostCents} warmMinPages=${warmMinPages ?? "off"}`);
   return mode;
 }
 

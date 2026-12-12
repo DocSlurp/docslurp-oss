@@ -233,11 +233,40 @@ describe("placing a read", () => {
     expect(both).toContain(b);
     const one = replaceFlattenedRows(page, [a]);
     expect(one).toContain(a);
-    // A figure only the OCR text holds (a row the read left out) keeps the OCR text whole; the table follows it.
-    const missing = replaceFlattenedRows("Region 2023 2024\nNorth 1 2\nSouth 3 4 7", a);
-    expect(missing).toContain("South 3 4 7");
-    expect(missing).toContain("North 1 2");
-    expect(missing.trimEnd().endsWith(a)).toBe(true);
+    // A figure only the OCR text holds (a misread, or a cell the read left out) keeps that line; the table still takes the
+    // place of the other rows, instead of following the whole OCR text and repeating every row.
+    const missing = placeFlattenedTables("Region 2023 2024\nNorth 1 2\nSouth 3 4 7", a);
+    expect(missing.text).toContain("South 3 4 7");
+    expect(missing.text).not.toContain("North 1 2");
+    expect(missing.text.indexOf(a)).toBeLessThan(missing.text.indexOf("South 3 4 7"));
+    expect(missing.text.split(a)).toHaveLength(2);
+    // The kept line is a near copy of a row, so the table is not reported placed (an uploaded image's read is dropped).
+    expect(missing.placed).toBe(false);
+  });
+
+  it("places a Chinese table in its flattened rows, though no line has spaces between words", () => {
+    const zh = "<table><tr><th>分行</th><th>地址</th><th>電話</th></tr><tr><td>紹興分行</td><td>人民西路289號</td><td>85123456</td></tr><tr><td>寧波分行</td><td>中山東路100號</td><td>87654321</td></tr></table>";
+    const page = "本行分支機構一覽\n分行 地址 電話\n紹興分行 人民西路289號 85123456\n寧波分行 中山東路100號 87654321\n以上資料截至年底。";
+    const placed = placeFlattenedTables(page, zh);
+    expect(placed.placed).toBe(true);
+    expect(placed.text).toContain("本行分支機構一覽");
+    expect(placed.text).toContain("以上資料截至年底。");
+    expect(placed.text).not.toContain("紹興分行 人民西路289號");
+    expect(placed.text.indexOf("本行分支機構一覽")).toBeLessThan(placed.text.indexOf(zh));
+    expect(placed.text.indexOf(zh)).toBeLessThan(placed.text.indexOf("以上資料截至年底。"));
+    // OCR joining two cells of a row into one run still matches it.
+    const joined = placeFlattenedTables("紹興分行人民西路289號 85123456\n寧波分行中山東路100號 87654321", zh);
+    expect(joined.placed).toBe(true);
+    expect(joined.text.trim()).toBe(zh);
+    // A paragraph whose last line quotes a cell stays whole, though the caption between it and the rows matches the header.
+    const quoted = "<table><tr><th>平台</th><th>措施</th></tr><tr><td>抖音</td><td>帮助商家学会如何用数据工具做好一场大促</td></tr><tr><td>京东</td><td>智能供应链系统每天给出决策信息</td></tr></table>";
+    const prose = "抖音推出积分挑战赛，帮助商\n家学会如何用数据工具做好一场大促\n\n表8：平台措施\n平台 措施\n抖音 帮助商家学会如何用数据工具做好一场大促\n京东 智能供应链系统每天给出决策信息";
+    const kept = placeFlattenedTables(prose, quoted);
+    expect(kept.text).toContain("帮助商\n家学会如何用数据工具做好一场大促");
+    expect(kept.text).not.toContain("京东 智能供应链系统");
+    expect(kept.text.split(quoted)).toHaveLength(2);
+    // A Chinese paragraph sharing a few characters with the table stays.
+    expect(replaceFlattenedRows("本行於紹興設有分行，服務當地客戶。\n紹興分行 人民西路289號 85123456", zh)).toContain("本行於紹興設有分行");
   });
 
   it("stays linear on hostile page text and read output", () => {

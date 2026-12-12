@@ -192,6 +192,7 @@ function regionEndInner(text: string, lower: string, start: number, blanks: Blan
   const limit = Math.min(text.length, start + VISION_TABLE_MAX_REGION_CHARS);
   const nextBlank = (from: number) => { const found = blanks.next(from); return found && found.index < limit ? found : null; };
   let depth = 0;
+  let cellEnd = "";
   let at = start;
   while (at < limit) {
     const lt = lower.indexOf("<", at);
@@ -199,11 +200,21 @@ function regionEndInner(text: string, lower: string, start: number, blanks: Blan
     if (gap && (lt === -1 || gap.index < lt)) {
       // A blank line followed by a line that is not markup ends an unclosed table.
       const next = gap.index + gap[0].length;
-      if (next >= text.length || text[next] !== "<") return gap.index;
+      if (next >= text.length || text[next] !== "<") {
+        // Plain paragraphs can continue a cell. Its matching close must be the next tag
+        // inside the region limit, otherwise retain the unclosed-table recovery below.
+        if (!cellEnd || lt < 0 || lt >= limit || !lower.startsWith(cellEnd, lt) ||
+            !isDelimiter(lower.charCodeAt(lt + cellEnd.length))) return gap.index;
+        at = lt;
+        continue;
+      }
       at = next;
       continue;
     }
     if (lt === -1 || lt >= limit) return cutAtLimit(limit);
+    if (lower.startsWith("<td", lt) && isDelimiter(lower.charCodeAt(lt + 3))) cellEnd = "</td";
+    else if (lower.startsWith("<th", lt) && isDelimiter(lower.charCodeAt(lt + 3))) cellEnd = "</th";
+    else cellEnd = "";
     if (lower.startsWith("<table", lt) && isDelimiter(lower.charCodeAt(lt + 6))) {
       depth += 1;
       // Real transcriptions nest a table or two; deeper nesting is degenerate output (and parse5's scope checks grow with

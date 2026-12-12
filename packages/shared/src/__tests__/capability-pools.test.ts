@@ -7,6 +7,7 @@ import {
   type CapabilityPoolServiceRegistration, type LlmPoolMember,
 } from "../capability-pools.js";
 import { OCR_ESCALATION_ROUTES } from "../ocr-escalation-routes.js";
+import { GLM_53_FLASH_HOST_SET, liveVisionHostRoute } from "../vision-host-sets.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
 import { resetPricingProviderForTests } from "../pricing-provider.js";
 import { PROVIDER_REGIONS } from "../provider-regions.js";
@@ -133,11 +134,14 @@ describe("capability pools: admission per member", () => {
   it("checks each LLM member through the margin gate at its own route, and leaves a project-chosen member unchecked", () => {
     const pools = resolveCapabilityPools({ env: {} });
     const [wafer, qwen] = pools.ocr as LlmPoolMember[];
-    expect(poolMemberAutomaticRoute(wafer!).hosts).toEqual([...VISION_GLM_HOSTS]);
+    // GLM routes live (vision-host-sets.ts liveVisionHostRoute): with no listing read, every measured host.
+    const glmLive = liveVisionHostRoute(GLM_53_FLASH_HOST_SET.model)!;
+    expect(glmLive.source).toBe("configured");
+    expect(poolMemberAutomaticRoute(wafer!)).toMatchObject({ hosts: [...glmLive.only], order: [...glmLive.order] });
     // Qwen runs on DeepInfra's own API at its list price: no OpenRouter host pin.
     expect(poolMemberAutomaticRoute(qwen!)).toMatchObject({ billing: "direct" });
     // The vision members are priced on their own ceilings (each model's measured hosts, no per-image fee).
-    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_GLM_HOSTS], capImageUsd: 0 });
+    expect(poolMemberAutomaticRoute(pools.vision[1] as LlmPoolMember)).toMatchObject({ hosts: [...glmLive.only], capImageUsd: 0 });
     expect(poolMemberAutomaticRoute(pools.vision[0] as LlmPoolMember)).toMatchObject({ hosts: [...VISION_LUNA_HOSTS], capImageUsd: 0 });
     // A member whose hosts fall outside its model's catalog route is refused, never widened.
     expect(() => poolMemberAutomaticRoute({ ...(pools.vision[1] as LlmPoolMember), priceCeiling: null, hosts: ["somewhere/us"] })).toThrow(/outside the model's catalog route/);

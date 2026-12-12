@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, setExtractorRunBacklog, type SandboxedOcrProvider, type SandboxedOcrJob } from "../extractors/plugins.js";
-import { runWithPerfContext } from "../lib/perf-context.js";
+import { runWithOcrQueuedPages, runWithPerfContext } from "../lib/perf-context.js";
 import { CommandRunner } from "../tools/runner.js";
 
 const job: SandboxedOcrJob = {
@@ -64,5 +64,22 @@ describe("sandboxed OCR run context", () => {
     const hint = await run.mock.calls[0]![2]!.runBacklog!();
     expect(lookup).toHaveBeenCalledWith({ orgId: "org-a", runId: "run-a" });
     expect(hint).toEqual({ queuedPages: 42, observedAt: expect.any(Number) });
+  });
+
+  it("passes a scanned document's queued OCR pages as a placement hint, only to the job it was set for", async () => {
+    const run = register();
+    const runner = new CommandRunner();
+    await runWithPerfContext(
+      { runId: "run-a", orgId: "org-a", documentId: "doc-1", scope: "document", stageName: "ocr", pushPerformance: () => {} },
+      async () => {
+        await runWithOcrQueuedPages(96, async () => runner.run(await runner.sandboxedOcrRead(job)));
+        await runner.run(await runner.sandboxedOcrRead(job));
+      },
+    );
+    expect(run.mock.calls[0]![2]).toMatchObject({ tenantKey: "org-a", documentQueuedPages: 96 });
+    expect(run.mock.calls[1]![2]).not.toHaveProperty("documentQueuedPages");
+    // Outside a stage's context there is nothing to attach it to, and an invalid count is never passed.
+    await runWithOcrQueuedPages(5, async () => runner.run(await runner.sandboxedOcrRead(job)));
+    expect(run.mock.calls[2]![2]).toEqual({});
   });
 });

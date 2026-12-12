@@ -4,8 +4,11 @@ import { automaticCallMarginDecision } from "../automatic-call-margin.js";
 import { VISION_GLM_HOSTS } from "../capability-pools.js";
 import { OCR_ESCALATION_ROUTES, ocrEscalationAutomaticRoute, ocrEscalationRoutes } from "../ocr-escalation-routes.js";
 import { pageUpgradeCredits } from "../billing.js";
+import { setEndpointPricesForTests } from "../endpoint-prices.js";
+import { policyModelId } from "../model-call-policy.js";
 import { DISTINCT_TEST_PRICING, installTestPricing } from "../pricing-testing.js";
 import { resetPricingProviderForTests } from "../pricing-provider.js";
+import { liveVisionHostRoute } from "../vision-host-sets.js";
 
 afterEach(() => resetPricingProviderForTests());
 
@@ -34,7 +37,12 @@ describe("OCR escalation readers", () => {
     const glm = OCR_ESCALATION_ROUTES[0]!;
     const route = ocrEscalationAutomaticRoute(glm);
     const ceiling = glm.priceCeiling!;
-    expect(route.hosts).toEqual([...ceiling.hosts]);
+    // GLM routes live: with no listing read, its measured hosts in their configured order (vision-host-sets.ts).
+    const live = liveVisionHostRoute(glm.model)!;
+    expect(route).toMatchObject({ hosts: [...live.only], order: [...live.order] });
+    // Every configured host is among them (by its measured endpoint), and more besides.
+    for (const host of ceiling.hosts) expect(live.only.some((tag) => tag === host || tag.startsWith(`${host}/`)), host).toBe(true);
+    expect(live.only.length).toBeGreaterThan(ceiling.hosts.length);
     expect(route.capUsdPerMTok).toEqual({ inputUsdPerMTok: ceiling.inputUsdPerMTok, outputUsdPerMTok: ceiling.outputUsdPerMTok });
     expect(route.maxPriceSent).toEqual(route.capUsdPerMTok);
     expect(route.capImageUsd).toBe(0);
@@ -42,18 +50,23 @@ describe("OCR escalation readers", () => {
     expect(ocrEscalationAutomaticRoute(OCR_ESCALATION_ROUTES[1]!)).toMatchObject({ billing: "direct" });
   });
 
-  it("the gate checks the GLM reader at the ceiling and admits it at the test prices", () => {
+  it("the gate checks the GLM reader at its first-choice host, and at the ceiling without a listing", () => {
     installUpgradeValue();
     const glm = OCR_ESCALATION_ROUTES[0]!;
-    const decision = automaticCallMarginDecision("page-transcription", ocrEscalationAutomaticRoute(glm), { role: "escalation", env: {}, now: Date.parse("2026-11-16T12:00:00Z") });
-    expect(decision).toMatchObject({ allowed: true, priceSource: "cap", price: { inputUsdPerMTok: glm.priceCeiling!.inputUsdPerMTok, outputUsdPerMTok: glm.priceCeiling!.outputUsdPerMTok } });
-    // The worst case is the page's planning tokens (the model's image tokens plus the prompt) at the ceiling, no image fee.
+    const route = ocrEscalationAutomaticRoute(glm);
+    const at = { role: "escalation" as const, env: {}, now: Date.parse("2026-11-16T12:00:00Z") };
+    // No fresh listing: the request's max_price (the model's list price) bounds every host it can reach.
+    const decision = automaticCallMarginDecision("page-transcription", route, at);
+    expect(decision).toMatchObject({ priceSource: "cap", price: { inputUsdPerMTok: glm.priceCeiling!.inputUsdPerMTok, outputUsdPerMTok: glm.priceCeiling!.outputUsdPerMTok } });
     const expected = (decision.inputTokens * glm.priceCeiling!.inputUsdPerMTok + decision.outputTokens * glm.priceCeiling!.outputUsdPerMTok) / 1e6;
     expect(decision.worstCostUsd).toBeCloseTo(expected, 12);
-    expect(decision.ratio).toBeCloseTo(pageUpgradeCredits("ocr", "rich") / 100 / expected, 9);
-    // The same reader without its ceiling is priced at the catalog's dearest host and image fee: a higher worst case.
-    const uncapped = automaticCallMarginDecision("page-transcription", { ...ocrEscalationAutomaticRoute(glm), capUsdPerMTok: { inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 }, maxPriceSent: { inputUsdPerMTok: 0.15, outputUsdPerMTok: 0.5 }, capImageUsd: (8_002 * 0.15) / 1e6 }, { role: "escalation", env: {}, now: Date.parse("2026-11-16T12:00:00Z") });
-    expect(uncapped.worstCostUsd!).toBeGreaterThan(decision.worstCostUsd! * 2);
+    // With a listing, the cheapest routed host is what OpenRouter serves first: the call is priced there.
+    setEndpointPricesForTests({ [policyModelId(glm.model)]: { endpoints: liveVisionHostRoute(glm.model)!.only.map((host, index) => (
+      { endpoint: host, inputUsdPerMTok: index === 0 ? 0.0375 : 0.15, outputUsdPerMTok: index === 0 ? 0.125 : 0.5 })) } });
+    const listed = automaticCallMarginDecision("page-transcription", ocrEscalationAutomaticRoute(glm), { role: "escalation", env: {} });
+    expect(listed).toMatchObject({ allowed: true, priceSource: "listing-first-choice", price: { inputUsdPerMTok: 0.0375, outputUsdPerMTok: 0.125 } });
+    expect(listed.worstCostUsd!).toBeLessThan(decision.worstCostUsd!);
+    setEndpointPricesForTests(null);
   });
 
   it("refuses a reader whose value does not cover its worst case, each reader on its own", () => {

@@ -169,7 +169,7 @@ describe("worker startup: every other path that sends customer pages", () => {
     const pools = initializeCapabilityPools({}, quiet.log);
     expect(priceCeilingHostProblems(pools)).toEqual([]);
     const glm = pools.vision[1] as LlmPoolMember;
-    const widened = { ...glm, priceCeiling: { ...glm.priceCeiling!, hosts: ["wafer/us", "wafer/nvfp4"] } };
+    const widened = { ...glm, priceCeiling: { ...glm.priceCeiling!, hosts: ["pareto-inference", "wafer/nvfp4"] } };
     expect(priceCeilingHostProblems({ ...pools, vision: [pools.vision[0]!, widened] })).toEqual([
       `${glm.id}: price ceiling host wafer/nvfp4 is not one of its hosts`,
       `${glm.id}: price ceiling host wafer/nvfp4 has no stated US or EU region`,

@@ -1,164 +1,21 @@
-DocSlurp software license
-Copyright 2025-2026 17th Street Labs, LLC and contributors
+MIT License
 
-Except for the MIT packages listed below and separately licensed third-party
-material, DocSlurp is licensed under the Business Source License 1.1
-(BUSL-1.1), with the parameters below and the license text reproduced
-unmodified after them. This includes server/ (the extracted API,
-@docslurp/server), worker/, packages/cli/, database code (server/db/) and
-server tooling.
+Copyright (c) 2025-2026 17th Street Labs, LLC and contributors
 
-The web frontend (app/: dashboard, chat home, marketing pages and docs site) is
-not part of the public source tree and is not licensed under this license.
-All rights reserved, unless a license file inside that directory says otherwise.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-MIT exceptions (including their examples, tests and integration code):
-  packages/sdk/
-  packages/contrib-astro/
-  packages/contrib-search-compat/
-  packages/contrib-algolia-server/
-  packages/shared/
-  packages/contrib-wordpress/
-  plugins/docslurp/
-Each package exception contains its own MIT LICENSE; the WordPress plugin
-license is packages/contrib-wordpress/docslurp-search/LICENSE. File-specific notices and
-third-party licenses take precedence for the material they cover.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-Earlier license grants are not revoked. Versions published under SSPL-1.0
-keep SSPL-1.0 and their three-year Apache-2.0 future grant (see
-LICENSES/SSPL-1.0.txt), and the 0.1.x SDK and CLI packages keep Apache-2.0.
-See NOTICE and THIRD_PARTY_NOTICES.md. BUSL-1.1 is source-available, not
-OSI-approved open source.
-
-Business Source License 1.1 parameters
-
-Licensor:             17th Street Labs, LLC, doing business as "DocSlurp, by
-                      17th Street Labs"
-
-Licensed Work:        DocSlurp, including the server (server/, including
-                      server/db/), the worker (worker/), the CLI
-                      (packages/cli/) and server tooling. The Licensed Work
-                      is (c) 2025-2026 17th Street Labs, LLC and contributors.
-
-Additional Use Grant: You may make production use of the Licensed Work,
-                      provided that:
-
-                      (a) your Deployment runs on no more than 16 vCPUs in
-                          total across its Worker or GPU Instances, and
-                          on no more than 4 Worker or GPU Instances; and
-
-                      (b) you do not offer the Licensed Work, or a work
-                          derived from it, to third parties as a hosted or
-                          managed document ingestion, extraction, search,
-                          retrieval or chat service.
-
-                      A "Deployment" is every copy of the Licensed Work
-                      operated by you or on your behalf, together with
-                      every copy operated by your affiliates.
-
-                      A "Worker or GPU Instance" is any physical machine,
-                      virtual machine, microVM, container or sandbox that
-                      runs the worker component of the Licensed Work,
-                      processes its jobs (including parser and OCR
-                      sandboxes), or provides GPU acceleration to it,
-                      including GPU model inference that you host. Model
-                      inference bought per request from a third-party API
-                      is not a Worker or GPU Instance.
-
-                      "vCPUs" are the logical CPUs available to each
-                      Worker or GPU Instance (its CPU quota, if lower),
-                      added up across the Deployment and measured at the
-                      busiest moment.
-
-                      Production use beyond this grant requires a
-                      commercial license from the Licensor. Using the
-                      Licensed Work only to access a DocSlurp service run
-                      by the Licensor is always permitted.
-
-Change Date:          For each version, three years after the date the
-                      Licensor first makes that version publicly available
-                      under this License.
-
-Change License:       Apache License, Version 2.0 (LICENSES/Apache-2.0.txt)
-
-For information about alternative licensing arrangements for the Licensed
-Work, including commercial licenses above the Additional Use Grant, contact
-legal@docslurp.io.
-
-Notice
-
-The Business Source License (this document, or the "License") is not an Open
-Source license. However, the Licensed Work will eventually be made available
-under an Open Source License, as stated in this License.
-
-Business Source License 1.1
-
-License text copyright © 2017 MariaDB Corporation Ab, All Rights Reserved.
-"Business Source License" is a trademark of MariaDB Corporation Ab.
-
-Terms
-
-The Licensor hereby grants you the right to copy, modify, create derivative
-works, redistribute, and make non-production use of the Licensed Work. The
-Licensor may make an Additional Use Grant, above, permitting limited
-production use.
-
-Effective on the Change Date, or the fourth anniversary of the first publicly
-available distribution of a specific version of the Licensed Work under this
-License, whichever comes first, the Licensor hereby grants you rights under
-the terms of the Change License, and the rights granted in the paragraph
-above terminate.
-
-If your use of the Licensed Work does not comply with the requirements
-currently in effect as described in this License, you must purchase a
-commercial license from the Licensor, its affiliated entities, or authorized
-resellers, or you must refrain from using the Licensed Work.
-
-All copies of the original and modified Licensed Work, and derivative works
-of the Licensed Work, are subject to this License. This License applies
-separately for each version of the Licensed Work and the Change Date may vary
-for each version of the Licensed Work released by Licensor.
-
-You must conspicuously display this License on each original or modified copy
-of the Licensed Work. If you receive the Licensed Work in original or
-modified form from a third party, the terms and conditions set forth in this
-License apply to your use of that work.
-
-Any use of the Licensed Work in violation of this License will automatically
-terminate your rights under this License for the current and all other
-versions of the Licensed Work.
-
-This License does not grant you any right in any trademark or logo of
-Licensor or its affiliates (provided that you may use a trademark or logo of
-Licensor as expressly required by this License).
-
-TO THE EXTENT PERMITTED BY APPLICABLE LAW, THE LICENSED WORK IS PROVIDED ON
-AN “AS IS” BASIS. LICENSOR HEREBY DISCLAIMS ALL WARRANTIES AND CONDITIONS,
-EXPRESS OR IMPLIED, INCLUDING (WITHOUT LIMITATION) WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, AND
-TITLE.
-
-MariaDB hereby grants you permission to use this License’s text to license
-your works, and to refer to it using the trademark “Business Source License”,
-as long as you comply with the Covenants of Licensor below.
-
-Covenants of Licensor
-
-In consideration of the right to use this License’s text and the “Business
-Source License” name and trademark, Licensor covenants to MariaDB, and to all
-other recipients of the licensed work to be provided by Licensor:
-
-1. To specify as the Change License the GPL Version 2.0 or any later version,
-   or a license that is compatible with GPL Version 2.0 or a later version,
-   where “compatible” means that software provided under the Change License can
-   be included in a program with software provided under GPL Version 2.0 or a
-   later version. Licensor may specify additional Change Licenses without
-   limitation.
-
-2. To either: (a) specify an additional grant of rights to use that does not
-   impose any additional restriction on the right granted in this License, as
-   the Additional Use Grant; or (b) insert the text “None”.
-
-3. To specify a Change Date.
-
-4. Not to modify this License in any other way.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -22,7 +22,7 @@ pnpm --filter @docslurp/worker build
 
 PDF text for development, tests and evals comes from Doppler's `pdftomarkdown`, never from stock `pdftotext`: stock Poppler
 lacks the fork's layout, table and page-fact output, so its text is not what DocSlurp extracts.
-[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.2.1](https://github.com/DocSlurp/doppler/releases/tag/v0.2.1) in `worker/doppler.json` and always runs as
+[Doppler](https://github.com/DocSlurp/doppler) (GPL-2.0-or-later) is pinned to [v0.2.2](https://github.com/DocSlurp/doppler/releases/tag/v0.2.2) in `worker/doppler.json` and always runs as
 separate executables, off `PATH`. Install it once per pin; every download is checked against the pinned sha256 first.
 
 **Without Docker** (Linux and macOS, no sudo):
@@ -130,7 +130,7 @@ AI-assisted contributions are welcome. You are responsible for reviewing the cod
 
 ## Licensing of contributions and the CLA
 
-DocSlurp uses different licenses for different parts of the tree (BUSL-1.1, converting to Apache-2.0 after three years, for the server, worker and CLI; MIT for the SDKs, shared contracts and client integrations; see [LICENSE](LICENSE)). To keep that model workable, and to let us offer commercial terms, **every contributor signs the [Contributor License Agreement](CLA.md)** before a pull request can be merged.
+The tree is MIT-licensed (see [LICENSE](LICENSE)). To keep licensing clear, and to let us offer separate commercial terms, **every contributor signs the [Contributor License Agreement](CLA.md)** before a pull request can be merged.
 
 - **You keep the copyright** in your contribution. You grant 17th Street Labs, LLC (DocSlurp) a copyright and patent license that includes the right to relicense it, and you confirm the work is yours to contribute. It is modelled on the Apache individual and corporate CLAs.
 - **Individuals:** open a pull request. The CLA Assistant bot comments with the exact sentence to reply with; the check turns green once you have signed. You sign once; it covers later pull requests under the same CLA version.

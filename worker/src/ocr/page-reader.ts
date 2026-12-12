@@ -30,6 +30,7 @@ import {
   type PageImageReaderProvider,
 } from "../extractors/plugins.js";
 import type { UsageEvent } from "../models.js";
+import { modelImageTarget } from "../lib/raster-fit.js";
 import { isCostCapExceeded } from "../pipeline/checkpoints.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
@@ -52,6 +53,8 @@ export interface PageReaderSummary {
   replaced: number;
   /** Pages the reader answered with no text (the recogniser's read stands). */
   empty: number;
+  /** Pages the reader declined before reading them (a table found by its pre-read check; `declineTables` jobs only). */
+  declined?: number;
   /** Pages sent but not read, by reason (provider failures, `job-failed`, `job-refused`, `invalid-response`, `missing`). */
   failed: Record<string, number>;
   /**
@@ -85,6 +88,16 @@ export const MAX_PAGE_READER_TOKENS_PER_PAGE = 100_000;
 /** Longest edge and pixel count a page PNG may report when the host has no exact size to expect (a rendered page). */
 export const PAGE_READER_MAX_EDGE_PX = 10_000;
 export const PAGE_READER_MAX_PIXELS = 40_000_000;
+
+/**
+ * The bounds a reader's PNG must meet: the provider's own byte cap and edge, each clamped to the global model image caps
+ * (modelImageTarget: DOCSLURP_VISION_IMAGE_MAX_BYTES and DOCSLURP_VISION_RASTER_MAX_LONG_EDGE). Renders for a reader are
+ * requested at this edge, so the VM writes a bounded PNG; a PNG still over either bound is refused and keeps its fallback.
+ */
+export function pageReaderImageBounds(provider: Pick<PageImageReaderProvider, "maxImageBytes" | "maxLongEdgePx">, env: NodeJS.ProcessEnv = process.env): { maxBytes: number; maxLongEdgePx: number } {
+  const target = modelImageTarget(provider.maxLongEdgePx, env);
+  return { maxBytes: Math.min(provider.maxImageBytes, target.maxBytes), maxLongEdgePx: target.targetLongEdgePx };
+}
 
 /** Markdown from the boundary without NUL and other C0 control characters (tab, newline and carriage return stay). */
 export function stripControlCharacters(text: string): string {
@@ -171,7 +184,7 @@ const isCount = (value: unknown): value is number => typeof value === "number" &
  * array, an unknown or repeated key, a status or failure reason outside the contract, Markdown that is not a string or is
  * over the provider's byte cap, or token counts that are not non-negative integers.
  */
-export function validatePageReadResults(raw: unknown, keys: ReadonlySet<string>, maxMarkdownBytes: number): Map<string, PageImageReadResult> {
+export function validatePageReadResults(raw: unknown, keys: ReadonlySet<string>, maxMarkdownBytes: number, options: { declineTables?: boolean } = {}): Map<string, PageImageReadResult> {
   if (!Array.isArray(raw)) throw new Error("results is not an array");
   if (raw.length > keys.size) throw new Error(`results has ${raw.length} entries for ${keys.size} pages`);
   const out = new Map<string, PageImageReadResult>();
@@ -198,6 +211,10 @@ export function validatePageReadResults(raw: unknown, keys: ReadonlySet<string>,
         throw new Error(`result ${index} has an unknown failure reason`);
       }
       out.set(key, { key, status: "failed", reason: record.reason as PageImageReadFailure });
+    } else if (record.status === "declined") {
+      // Only a job that offered it (declineTables) may be answered this way, and only for a table.
+      if (!options.declineTables || record.reason !== "table") throw new Error(`result ${index} declines a page the job did not offer`);
+      out.set(key, { key, status: "declined", reason: "table" });
     } else {
       throw new Error(`result ${index} has an unknown status`);
     }
@@ -301,7 +318,13 @@ export interface PageImageReadUse {
   /** Permit one alternate ready host for pages the first host never received. */
   retryUnsentOnAnotherHost?: boolean;
   /** Reject output that does not transcribe usable text before counting or charging it as a read. */
-  acceptsText?(text: string): boolean;
+  acceptsText?(text: string, page: PageImageInput): boolean;
+  /**
+   * Offer the reader to decline pages its pre-read check finds hold a table (PageImageReadJob.declineTables). Declined pages
+   * are not read or charged, and keep the caller's fallback; `onDeclined` hears of each.
+   */
+  declineTables?: boolean;
+  onDeclined?(page: PageImageInput): void;
   /** Called for each page the reader returned non-empty, validated text for, before its Rich page charge. */
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
@@ -347,17 +370,18 @@ export async function readPageImagesWithProvider(
   let sent = pagesSent.get(ctx.state.usageLedger);
   if (!sent) pagesSent.set(ctx.state.usageLedger, (sent = new Map()));
 
-  const maxEdge = use.maxLongEdgePx ?? PAGE_READER_MAX_EDGE_PX;
+  // The provider's caps clamped to the global model image caps (pageReaderImageBounds): no PNG over either is ever sent.
+  const bounds = pageReaderImageBounds(provider);
+  const maxEdge = Math.min(use.maxLongEdgePx ?? PAGE_READER_MAX_EDGE_PX, bounds.maxLongEdgePx);
   const ready: PageImageInput[] = [];
   for (const page of pages) {
-    // Re-checked here against the provider's own cap: still a PNG, of the size the host expects, never decoded.
-    const png = await checkedPng(page.imagePath, provider.maxImageBytes);
-    const fits = png && (page.expect
-      ? png.width === page.expect.width && png.height === page.expect.height
-      : png.width >= 1 && png.height >= 1 && Math.max(png.width, png.height) <= maxEdge && png.width * png.height <= PAGE_READER_MAX_PIXELS);
+    // Re-checked here against those caps: still a PNG, of the size the host expects, within the edge, never decoded.
+    const png = await checkedPng(page.imagePath, bounds.maxBytes);
+    const fits = png && png.width >= 1 && png.height >= 1 && Math.max(png.width, png.height) <= maxEdge && png.width * png.height <= PAGE_READER_MAX_PIXELS
+      && (!page.expect || (png.width === page.expect.width && png.height === page.expect.height));
     if (!fits) {
       bump(summary.skipped, "image-refused");
-      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber}: not the expected PNG, over ${provider.maxImageBytes} bytes or over its size bound`);
+      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber}: not the expected PNG, over ${bounds.maxBytes} bytes or over ${maxEdge} px on its long edge`);
       continue;
     }
     ready.push(page);
@@ -407,7 +431,7 @@ export async function readPageImagesWithProvider(
     try {
       const byKey = new Map<string, PageImageInput>();
       const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(use.requireReady ? { requireReady: true } : {}),
-        ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}) };
+        ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}), ...(use.declineTables ? { declineTables: true } : {}) };
       for (const page of chunk) {
         const key = randomUUID();
         byKey.set(key, page);
@@ -436,7 +460,8 @@ export async function readPageImagesWithProvider(
       const usage = (response as { usage?: unknown } | null)?.usage;
       let results: Map<string, PageImageReadResult>;
       try {
-        results = validatePageReadResults((response as { results?: unknown } | null)?.results, new Set(byKey.keys()), provider.maxMarkdownBytes);
+        results = validatePageReadResults((response as { results?: unknown } | null)?.results, new Set(byKey.keys()), provider.maxMarkdownBytes,
+          { declineTables: use.declineTables === true });
       } catch (error) {
         const tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
         jobCostCents += tokens.costCents;
@@ -460,8 +485,13 @@ export async function readPageImagesWithProvider(
         const result = results.get(key);
         if (!result) { bump(summary.failed, "missing"); continue; }
         if (result.status === "failed") { bump(summary.failed, result.reason); continue; }
+        if (result.status === "declined") {
+          summary.declined = (summary.declined ?? 0) + 1;
+          use.onDeclined?.(page);
+          continue;
+        }
         const text = stripControlCharacters(result.markdown).trim();
-        if (!text || use.acceptsText?.(text) === false) { summary.empty += 1; continue; }
+        if (!text || use.acceptsText?.(text, page) === false) { summary.empty += 1; continue; }
         use.onRead(page, { text, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0 });
         // The OCR route's reader bills one OCR page, once per run: the recogniser's read of the page usually charged it
         // already (the ledger dedups); a page nothing else read is charged now that it has text. The vision page reader
@@ -594,7 +624,7 @@ function logAiUsage(provider: PageImageReaderProvider, tokens: { inputTokens: nu
 function logSummary(summary: PageReaderSummary, ctx: PageReaderContext, use: Pick<PageImageReadUse, "logTag">): PageReaderSummary {
   console.log(
     `${use.logTag} document=${ctx.documentId} mode=${summary.mode} provider=${summary.provider} jobs=${summary.jobs} attempted=${summary.attempted} ` +
-      `replaced=${summary.replaced} empty=${summary.empty} released=${summary.released ?? 0} failed=${JSON.stringify(summary.failed)} skipped=${JSON.stringify(summary.skipped)}`,
+      `replaced=${summary.replaced} empty=${summary.empty} declined=${summary.declined ?? 0} released=${summary.released ?? 0} failed=${JSON.stringify(summary.failed)} skipped=${JSON.stringify(summary.skipped)}`,
   );
   return summary;
 }

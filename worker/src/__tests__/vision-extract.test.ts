@@ -946,7 +946,9 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  // scan-ragged: the read's header row is one cell short of its body rows. scan-second: the first host answers that there is
+  // no table, the second host (the first one avoided) reads it; scan-second-off: DOCSLURP_TABLE_REGION_SECOND_READ=off.
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -956,6 +958,8 @@ describe("facts-routed table regions through final page assembly", () => {
     if (kind === "off") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "off");
     // Fastest reads table regions only when they are turned on for it (the default is Smartest only).
     else if (kind !== "fastest-default" && kind !== "smartest") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
+    if (kind === "scan-second-off") vi.stubEnv("DOCSLURP_TABLE_REGION_SECOND_READ", "off");
+    const scan = kind.startsWith("scan");
     const dir = await mkdtemp(join(tmpdir(), "vision-table-region-"));
     const download = join(dir, "page.png");
     try {
@@ -970,12 +974,12 @@ describe("facts-routed table regions through final page assembly", () => {
         : { visionFallback: true, ladder: { maxRung: kind === "smartest" ? "intelligent" : "ocr" } });
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
-      const markdown = kind === "scan" || image ? flattened
+      const markdown = scan || image ? flattened
         : kind === "existing" || kind === "text" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
       const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
       const region = image ? imageScanTableRegion(flattened)!
-        : kind === "scan" || kind === "text"
-        ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: kind as "scan" | "text" }
+        : scan || kind === "text"
+        ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: scan ? "scan" as const : "text" as const }
         : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
       const classification = buildAdaptiveRoutingDecisionSurface({
         documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
@@ -1018,17 +1022,21 @@ describe("facts-routed table regions through final page assembly", () => {
       } as never);
       const prompts: string[] = [];
       let discarded = 0;
+      const avoided: Array<string | undefined> = [];
       const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
-        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>) => {
+        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>, reader?: { avoidProvider?: string }) => {
         prompts.push(String(vision.prompt));
         images.push(_image as { imagePath: string; mimeType: string });
+        avoided.push(reader?.avoidProvider);
+        const first = crop.mock.calls.length === 1;
         // image-unplaced: a misread figure (7.4 for the 7.1 the OCR line holds), so the table cannot take its rows' place.
-        const read = output(1, kind === "figure" ? "Empty response." : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
-          : kind === "scan" || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
+        const read = output(1, kind === "figure" ? "Empty response." : kind.startsWith("scan-second") && first ? "" : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
+          : kind === "scan-ragged" ? scanTable.replace("<th>Rank</th>", "")
+          : scan || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
         const kept = accept ? await accept(read.text) : read.text;
         if (kept === null) discarded += 1;
-        return { ...read, text: kept ?? "" };
+        return { ...read, servedProvider: first ? "Host A" : "Host B", text: kept ?? "" };
       });
       stage["callVisionOnImage"] = crop as never;
       stage["extractVisionPagesFromCache"] = async (_state, _document, _vision, pages) => {
@@ -1037,24 +1045,27 @@ describe("facts-routed table regions through final page assembly", () => {
       };
       await stage.run(state);
       const reads = !["off", "fast", "fastest-default", "image-large"].includes(kind);
-      expect(crop).toHaveBeenCalledTimes(Number(reads));
-      if (reads) expect(prompts).toEqual(["table-region"]);
+      const second = kind === "scan-second";
+      expect(crop).toHaveBeenCalledTimes(Number(reads) + Number(second));
+      if (reads) expect(prompts).toEqual(second ? ["table-region", "table-region"] : ["table-region"]);
+      // The second read avoids the host whose answer kept nothing.
+      expect(avoided).toEqual(second ? [undefined, "Host A"] : reads ? [undefined] : []);
       // Auto's whole-page table reads (scan, text, an uploaded image's whole frame) ask for a smaller render
       // (autoTableReadLongEdge); every other read keeps the default render. An uploaded image's whole frame is still sent
       // as the customer's original, which the render does not resize.
       if (reads) {
         const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number }])[0];
-        expect(asked.maxLongEdgePx).toBe(kind === "scan" || kind === "text" || kind.startsWith("image") ? 1_400 : undefined);
+        expect(asked.maxLongEdgePx).toBe(scan || kind === "text" || kind.startsWith("image") ? 1_400 : undefined);
       }
       // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
-      expect(discarded).toBe(Number(kind === "figure" || kind === "existing" || kind === "image-unplaced"));
+      expect(discarded).toBe(Number(["figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (kind === "fastest" || kind === "smartest") {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page.indexOf(native)).toBeLessThan(page.indexOf("<table"));
-      } else if (kind === "image-unplaced" || kind === "image-large") {
+      } else if (kind === "image-unplaced" || kind === "image-large" || kind === "scan-second-off") {
         expect(page).not.toContain("<table");
         expect(page).toContain("West 7.1 0.9 3");
       } else if (kind === "text") {
@@ -1062,13 +1073,15 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page).not.toContain("| North | 12.4 |");
-      } else if (kind === "scan" || image) {
+      } else if (scan || image) {
         // An image's frame is read as uploaded: never decoded or cropped on the host.
         if (image) expect(images).toEqual([{ imagePath: download, mimeType: "image/jpeg", pageNumber: 1 }]);
         expect(page).toContain("Station readings");
         expect(page).toContain("All stations reported.");
         expect(page).toContain("<td>West</td>");
         expect(page).not.toContain("West 7.1 0.9 3");
+        // A header row one cell short is closed with an empty header cell, never refused.
+        if (kind === "scan-ragged") expect(page).toContain("<th>Change</th><th></th></tr>");
       } else {
         // A figure (empty response), a table the page already holds, or a run that reads no region: the page is unchanged.
         expect(page).not.toContain("<table");

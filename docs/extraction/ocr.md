@@ -85,6 +85,14 @@ most `DOCSLURP_OCR_MAX_LONG_EDGE` (default 2000 px, 640 to 4000), which bounds t
 (default 1) caps concurrent OCR jobs per worker process; plan memory as that many calls on top of the worker. In `vm`
 mode the memory is the VM's, not the worker's.
 
+A scanned PDF is read in 32-page batches. `DOCSLURP_OCR_DOC_PARALLEL` (default 1, 1 to 16) keeps that many of one
+document's batches in flight at once, still within `DOCSLURP_OCR_MAX_CONCURRENT` for the whole process. Batches are sent
+in document order, and each is authorized before its job starts against the run's balance, counting the pages of batches
+still in flight, so a wider document never reads pages the run could not pay for. A page is charged once per run whatever
+order its batch finishes in. An infrastructure failure, a refusal for funds or a cancellation stops new batches, lets the
+ones in flight finish (they are kept for the retry), then fails the activity. Each job carries the pages of its document
+still waiting for a batch (`documentQueuedPages` on the provider's run context), a placement hint for providers.
+
 A cap above the 2000 px default is an operator opt-in, off unless set. It buys detail on small print at the cost of more
 VM time and memory per page (a VM provider may need a larger size above 3000 px). A page still bills one Scan page,
 whatever the cap. The worker logs `[ocr] long-edge-opt-in` at startup when it is set, and the VM's time is recorded on
@@ -127,6 +135,28 @@ project's privacy and provider-region policy. A compatible provider can try anot
 never dispatched to a failed host. Unread pages may go through the guarded hosted escalation route
 when enabled and funded, followed by VM OCR. The hosted escalation is a Vision read. A nonblank scan that still
 has no usable output is recorded as a failed read. The default is off.
+
+A reader with warm start (see "Warm start") serves these pages only once it is warm for the run: until the run's
+reader pages in one worker process reach the warm threshold, its scans keep VM OCR. Each such batch logs
+`[ocr] auto-pdf-scan warm-summary ... route=auto-scan` with `readerPages` and the pages that kept VM OCR, so a run's
+reader coverage is visible. To measure the reader on small evaluation batches, which stay far below the production
+threshold, `DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS` (comma-separated organization ids) limits the reader to those
+organizations, and `DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES` (1 to 1000000) sets this route's threshold for
+them. The threshold override is refused at startup without the organization list.
+
+A reader read that is only figure descriptions is set aside, and the page goes to VM OCR. So is a read that holds a
+table, unless `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`. With the default `ocr`, a table scan takes the same route
+as with the reader off: VM OCR, then the table read its OCR table evidence selects. Under `ocr` the route also offers
+the reader to decline table pages before reading them (`declineTables`, [Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)),
+so a reader with a cheap table check does not spend a read the rule would set aside. Each batch with set-aside pages
+logs `[ocr] auto-pdf-scan set-aside` with the counts; `declined` is the part of `table` never read.
+
+A document can reach this route twice in one run: the later extract-markdown pass that escalates it reads its scan
+pages again. Each page's outcome (the kept read, or why it was set aside or declined) is stored under the run's
+artifact root, keyed by organization, document, reader, page and the SHA-256 of the exact PNG, and the later pass
+reuses it instead of a second read (`[ocr] auto-pdf-scan reused`). A record is reused only when every one of those
+matches, never by its image digest alone. A reused kept page makes the same per-run page charge as a fresh read, so it
+is charged once. `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE=off` turns this off.
 
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
@@ -274,10 +304,15 @@ A reader VM can take many minutes to boot. When the registered reader implements
   threshold only decides when a run starts a new reader.
 - A run starts at most three readers per worker process, and a second only after an earlier one read pages; at most
   three starts the provider refuses. The start-up reservation stands until the reader answers one of the run's jobs (the
-  provider records a warmed reader's boot on the first job it serves), and otherwise for the day, so a reader started
-  for nothing, or whose boot failed, still counts against the organization's cap. A start the provider reports
-  `refused` (its caps; nothing started) gives the reservation back. Wasted boots are visible in the provider's own
-  telemetry and in the cap, not as usage events.
+  provider records a warmed reader's boot on the first job it serves). A reader that goes away without serving the run
+  (its boot failed, it idled out, or its worker is shutting down) settles the reservation at the VM time the provider
+  reports for it (`unusedCostCents` on `warm.status`, given only once final, after the reader stopped billing), never
+  above the reservation: on any status poll that carries it, and in `settlePageReaderWarmReservations`, which the worker
+  host runs periodically and at shutdown after activities drain. Without a reported cost the reservation stands for the
+  day (fail closed), so a reader started
+  for nothing still counts against the organization's cap. A start the provider reports `refused` (its caps; nothing
+  started) gives the reservation back. Wasted boots are visible in the provider's own telemetry and in the cap, not as
+  usage events.
 - Telemetry per run and process: `warm-start` (demand, threshold, reservation), `warm-ready` (`bootSeconds`,
   `bootCostCents`), `warm-failed` or `warm-refused`, and after each document a cumulative `warm-summary` line with
   `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold` and `hostedUnavailable`, under the
@@ -454,5 +489,6 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_MAX_CONCURRENT` | `1` | Concurrent OCR jobs per worker process. |
+| `DOCSLURP_OCR_DOC_PARALLEL` | `1` | OCR jobs (32-page batches) one scanned PDF keeps in flight at once, 1 to 16 (see [Sizing](#sizing)). |
 
 `DOCSLURP_OCR=off` no longer exists; use `DOCSLURP_OCR_MODE=off`.

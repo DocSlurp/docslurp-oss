@@ -1,3 +1,7 @@
+## Doppler pinned to release v0.2.2 (2026-12-08)
+
+With a marker option Doppler keeps the links it makes from link annotations and its `<sup>`/`<sub>` tags, and breaks every image opener the document's text spells (DocSlurp/doppler#116). Output without a marker option is byte-identical to v0.2.1.
+
 ## Doppler pinned to release v0.2.1 (2026-12-07)
 
 The installer uses a checksum-verified prebuilt Doppler archive on Apple silicon running macOS 26 or newer. The tagged Linux release reproduced all 38 routing Markdown, XHTML and streaming HTML fixtures byte for byte.
@@ -357,6 +361,10 @@ Owner decision: isolation keeps everything that stops one organization reading a
 - New `searches` key limit per mode (`{ metric: "searches", mode, limit, windowSeconds }`), answering 429 `search_limit_exceeded`; up to 8 limits per key.
 - Search cost tuning (server/scripts/perf-search-modes bench): API-key project checks read project access instead of the project summary, whose search-session count made every keyed search slower as history grew; the LanceDB disk cache reads only the requested range of a cached block (API CPU per search roughly halved, result lists unchanged).
 - Lean logging for API-key keyword and hybrid searches: charges and embedding usage written in batches (one record per key and mode every few seconds), history expiring after 7 days (keyword, no per-result rows) or 30 days (hybrid; migration 0139 `search_sessions.expires_at`, maintenance sweep). The pricing seam passes the search mode to the provider.
+
+## OSS repository relicensed to MIT (2026-12-09)
+
+- The whole open-core repository (worker, `server/db/`, CLI, SDKs, shared contracts) is MIT. The BUSL-1.1 Additional Use Grant (16 vCPUs / 4 instances, no hosted offering), the Change License and the BUSL and SSPL texts are gone. Earlier releases keep the licenses they shipped under. Details: `docs/licensing.md`.
 
 ## Server, worker and CLI move to BUSL-1.1 with a free tier (2026-11-12)
 

@@ -54,7 +54,7 @@ function harness(render: "ok" | "refused" | "unavailable" = "ok") {
   const vision = vi.spyOn(internals, "callVisionOnImage");
   const skips = new Map();
   const read = () => internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, [1], undefined, undefined, undefined, false, { skips });
-  return { read, renders, vision, skips };
+  return { read, renders, vision, skips, state };
 }
 
 afterEach(() => { vi.unstubAllEnvs(); ocr.calls = []; ocr.mode = "read"; vi.restoreAllMocks(); });
@@ -111,19 +111,36 @@ describe("an uploaded image's vision read degrades to OCR", () => {
     }
   });
 
-  it("keeps OCR infrastructure and a missing downscale provider as errors (retried or loud), never a host fallback", async () => {
+  it("keeps OCR infrastructure as an error (retried), never a host fallback", async () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     ocr.mode = "infra";
     const h = harness();
     h.vision.mockImplementation(async () => ({ pageNumber: 1, inputTokens: 1, outputTokens: 0, latencyMs: 1, text: "" }));
     await expect(h.read()).rejects.toMatchObject({ name: "OcrInfrastructureError" });
+  });
 
-    ocr.mode = "read";
+  it("degrades to OCR with a logged alert when no downscale provider is registered: no vision call, no host decode", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const missing = harness("unavailable");
-    await expect(missing.read()).rejects.toBeInstanceOf(RasterFitUnavailableError);
+    const outputs = await missing.read();
     expect(missing.vision).not.toHaveBeenCalled();
+    expect(outputs[0]).toMatchObject({ text: "OCR text 1", degradedFrom: "failed" });
     expect(ocr.calls).toEqual([{ pages: [1], kind: "image", source: "/cache/photo.png" }]);
+    expect(errors.mock.calls.some((call) => String(call[0]).includes("ALERT") && String(call[0]).includes("reason=no-provider"))).toBe(true);
+  });
+
+  it("buys no eager fit for a run whose vision requests are already refused (cached sticky stop)", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const h = harness();
+    const { visionGuardFor } = await import("../lib/vision-attempt-guard.js");
+    (visionGuardFor(h.state) as unknown as { stopped: unknown }).stopped = { reason: "rejection-breaker", sticky: true };
+    h.vision.mockImplementation(async (_s, _d, _v, image) => ({ pageNumber: image.pageNumber, inputTokens: 1, outputTokens: 1, latencyMs: 1, text: "vision text" }));
+    await h.read();
+    expect(h.renders.filter((render) => "rasterFit" in render)).toEqual([]);
   });
 
   it("with OCR off, an empty image read is a failed read, not an empty page", async () => {

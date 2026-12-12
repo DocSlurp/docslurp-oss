@@ -10,8 +10,8 @@
 import { overrideApplies, parseOverride, type LivePriceOverride } from "./live-model-prices.js";
 
 const OPENROUTER = "https://openrouter.ai/api/v1";
-/** How often tracked models are re-read. */
-export const ENDPOINT_PRICES_REFRESH_MS = 15 * 60_000;
+/** How often tracked models are re-read: prices on OpenRouter move often, and host routing ranks by them. */
+export const ENDPOINT_PRICES_REFRESH_MS = 5 * 60_000;
 /** A failed read of one model is retried no sooner than this. */
 export const ENDPOINT_PRICES_RETRY_MS = 60_000;
 const MAX_LISTING_BYTES = 1024 * 1024;
@@ -154,6 +154,18 @@ export function endpointPriceListing(model: string, maxAgeMs: number, now: numbe
   const listing = listings.get(key);
   if (!listing || now - listing.fetchedAt > maxAgeMs || listing.fetchedAt > now + 60_000) return null;
   return listing;
+}
+
+/**
+ * The last listing of `model` read completely, whatever its age (never one dated in the future), or null when none was
+ * read in this process. For routing only (which hosts to try, in which order): a stale listing still names the hosts
+ * that served the model, while pricing requires a fresh one (`endpointPriceListing`). Tracks the model for refresh.
+ */
+export function lastEndpointPriceListing(model: string, now: number = Date.now()): EndpointPriceListing | null {
+  const key = model.trim().toLowerCase();
+  track(key);
+  const listing = listings.get(key);
+  return listing && listing.fetchedAt <= now + 60_000 ? listing : null;
 }
 
 async function fetchListing(model: string, fetchImpl: typeof fetch): Promise<unknown> {

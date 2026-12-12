@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { openRouterReasoningParams, visionConfigSchema } from "@docslurp/shared";
+import { liveVisionHostRoute, openRouterReasoningParams, setEndpointPricesForTests, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
 import { CommandRunner } from "../tools/runner.js";
@@ -19,9 +19,10 @@ const cfg = { openRouterApiKey: "or-key", openAiApiKey: "", openAiBaseUrl: "http
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  setEndpointPricesForTests(null);
 });
 
-async function requestBody(model: string, prompt?: string, extra: { priceCeiling?: VisionPriceCeiling; response?: () => Response } = {}) {
+async function requestBody(model: string, prompt?: string, extra: { priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
   const bodies: Array<Record<string, any>> = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(String(init.body)));
@@ -39,6 +40,7 @@ async function requestBody(model: string, prompt?: string, extra: { priceCeiling
     runner: new CommandRunner(),
     privacyMode: "standard",
     ...(extra.priceCeiling ? { priceCeiling: extra.priceCeiling } : {}),
+    ...(extra.avoidProvider ? { avoidProvider: extra.avoidProvider } : {}),
   }));
   const body = bodies[0]!;
   body.messages[1].content[1].image_url.url = "<image>";
@@ -58,8 +60,8 @@ describe("GLM 5.3 Flash vision profile", () => {
     expect(visionReasoningParams(GLM)).toEqual({ reasoning: { effort: "minimal" } });
   });
 
-  it("routes only to endpoints measured to read the image, with failover confined to those endpoints", () => {
-    expect(openRouterProviderParams(GLM)).toEqual({ provider: { only: ["wafer/us", "pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"], sort: "price", allow_fallbacks: true } });
+  it("routes to its live hosts in our price order, with failover confined to those hosts", () => {
+    expect(openRouterProviderParams(GLM)).toEqual({ provider: { only: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only], order: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.order], allow_fallbacks: true } });
   });
 
   it("caps output at 8k and never raises a smaller shared cap", () => {
@@ -105,16 +107,40 @@ describe("GLM 5.3 Flash vision profile", () => {
   it("keeps an explicitly chosen template but still sends the profile routing, reasoning and cap", async () => {
     const body = await requestBody(GLM, "layout");
     expect(body.messages[1].content[0].text).toBe(visionPromptTemplates.layout);
-    expect(body.provider).toEqual({ only: ["wafer/us", "pareto-inference", "friendli", "inference-net/us", "coreweave", "particle-ai", "inceptron", "deepinfra", "venice"], sort: "price", allow_fallbacks: true, data_collection: "deny", max_price: visionMaxPrice(GLM) });
+    expect(body.provider).toEqual({ only: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only], order: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.order], allow_fallbacks: true, data_collection: "deny", max_price: visionMaxPrice(GLM) });
     expect(body.reasoning).toEqual({ effort: "minimal" });
     expect(body.max_tokens).toBe(8_192);
   });
 
-  it("a price-ceiling request sends max_price at the ceiling and is restricted to the ceiling's hosts", async () => {
+  it("sends the live listing's hosts in page-shape price order, an unmeasured host last and never under speed boost", async () => {
+    const listed = (tag: string, input: number, output: number) => ({ endpoint: tag, inputUsdPerMTok: input, outputUsdPerMTok: output, listedPromptUsdPerMTok: input, listedCompletionUsdPerMTok: output });
+    setEndpointPricesForTests({ [GLM]: { endpoints: [
+      listed("groq", 0.005, 0.02), listed("coreweave/nvfp4", 0.12, 0.38), listed("pareto-inference/nvfp4", 0.0585, 0.235),
+      listed("fireworks/flex", 0.075, 0.25), listed("wafer/us", 0.042, 0.184), listed("z-ai/fp8", 0.01, 0.01),
+    ] } });
+    const order = ["pareto-inference/nvfp4", "fireworks/flex", "coreweave/nvfp4", "groq"];
+    expect(openRouterProviderParams(GLM)).toEqual({ provider: { only: order, order, allow_fallbacks: true } });
+    expect(openRouterProviderParams(`${GLM}:nitro`)).toEqual({ provider: { only: order.slice(0, 3), allow_fallbacks: true } });
+    const body = await requestBody(GLM);
+    expect(body.provider).toMatchObject({ only: order, order, allow_fallbacks: true });
+    expect(body.provider.sort).toBeUndefined();
+  });
+
+  it("a price-ceiling request sends max_price at the ceiling over GLM's live hosts, never a denied one", async () => {
+    // The ceiling's band bounds which hosts can serve; a live host set keeps its own hosts and order.
     const ceiling = { inputUsdPerMillion: 0.065, outputUsdPerMillion: 0.24, imageUsd: 0, hosts: ["wafer/us"] };
     const body = await requestBody(GLM, undefined, { priceCeiling: ceiling });
-    expect(body.provider).toMatchObject({ only: ["wafer/us"], sort: "price", allow_fallbacks: true,
+    expect(body.provider).toMatchObject({ only: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.only], order: [...liveVisionHostRoute("z-ai/glm-5.3-flash")!.order], allow_fallbacks: true,
       max_price: { prompt: 0.065, completion: 0.24, image: 0 } });
+    expect(body.provider.sort).toBeUndefined();
+    expect(body.provider.only).not.toContain("wafer/us");
+  });
+
+  it("a read that avoids a host keeps the live hosts and their order and adds that host to provider.ignore", async () => {
+    const plain = await requestBody(GLM);
+    const body = await requestBody(GLM, undefined, { avoidProvider: "Particle AI" });
+    expect(body.provider).toEqual({ ...plain.provider, ignore: ["Particle AI"] });
+    expect(plain.provider.ignore).toBeUndefined();
   });
 
   it("a request no host can serve under its ceiling fails as a routing exclusion, not a model failure", async () => {

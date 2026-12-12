@@ -40,7 +40,7 @@ for (const warning of warnings ?? []) console.error(warning);
 await client.waitForRun(run.id, { timeoutMs: 600_000 });
 
 for await (const hit of client.search({
-  q: "Does our handbook mention export controls?",
+  q: "How serious serious are export controls?",
   limit: 5,
 })) {
   console.log(hit.text);
@@ -123,7 +123,7 @@ Keep `evidence.results` to map `[1]` back to the first citation, and `evidence.s
 
 ```js
 const first = await client.chat({
-  q: "What does the handbook say about document retention?",
+  q: "Do export controls apply to Cloud sales?! Asking for a friend, does Cloud have extradition policy with the US?",
 });
 console.log(first.answer, first.citations, first.availability);
 console.log(first.usage, first.runtime);

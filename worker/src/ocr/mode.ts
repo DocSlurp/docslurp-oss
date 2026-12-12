@@ -18,6 +18,7 @@ import { ocrOrientationEnabled } from "./orientation-policy.js";
 
 import { sandboxedOcrProvider } from "../extractors/plugins.js";
 import { assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "./page-reader-mode.js";
+import { OCR_DEFAULT_MAX_LONG_EDGE } from "../lib/ocr-long-edge.js";
 
 export const OCR_MODES = ["vm", "local", "hosted", "off"] as const;
 export type OcrMode = (typeof OCR_MODES)[number];
@@ -212,7 +213,7 @@ export function assertOcrConfiguration(env: NodeJS.ProcessEnv = process.env): Oc
 }
 
 /** The OCR long-edge default (engine.ts OCR_DEFAULT_MAX_LONG_EDGE); a larger cap is an explicit operator opt-in. */
-const OCR_LONG_EDGE_DEFAULT = 2000;
+const OCR_LONG_EDGE_DEFAULT = OCR_DEFAULT_MAX_LONG_EDGE;
 
 /** The configured long-edge cap when it opts in above the default (up to 4000), else null. */
 export function ocrLongEdgeOptIn(env: NodeJS.ProcessEnv = process.env): number | null {

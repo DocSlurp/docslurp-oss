@@ -22,7 +22,7 @@ const lunaRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/eval
 const regionRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-11-17.json", import.meta.url), "utf8")) as {
   endpoints: Record<string, { tag: string; pricing: { prompt: string; completion: string } }[]>;
 };
-const hostSetRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-04.json", import.meta.url), "utf8")) as {
+const hostSetRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/vision-route-prices-2026-12-09.json", import.meta.url), "utf8")) as {
   endpoints: Record<string, { tag: string; pricing: { prompt: string; completion: string } }[]>;
 };
 /** DeepInfra's /models/list pricing for vision routes priced from a direct provider's list (`basis: "provider-list"`). */
@@ -111,8 +111,10 @@ describe("official model price evidence", () => {
       const endpoints = [...(evidence.endpoints[id] ?? []), ...(routeEvidence.endpoints[id] ?? []), ...(lunaRouteEvidence.endpoints[id] ?? []), ...(regionRouteEvidence.endpoints[id] ?? []), ...(hostSetRouteEvidence.endpoints[id] ?? [])];
       const cheapestOf = (provider: string, side: "prompt" | "completion") => {
         // Service tiers (`/spot`, `/flex`, `/priority`, `/fast`) are separate offers the route never asks for: not its price.
+        // A service-tier endpoint counts only for a host that names its tier (`fireworks/flex`).
+        const tier = /\/(spot|flex|priority|fast)$/;
         const own = endpoints.filter((endpoint) => (endpoint.tag === provider || endpoint.tag.startsWith(`${provider}/`))
-          && !/\/(spot|flex|priority|fast)$/.test(endpoint.tag));
+          && (tier.test(provider) || !tier.test(endpoint.tag)));
         expect(own.length, `${id} ${provider}`).toBeGreaterThan(0);
         // The endpoint that fits both prices at once: the cheapest by prompt among those under both route prices.
         const fitting = own.filter((endpoint) => Number(endpoint.pricing.prompt) * 1e6 <= pricing.inputUsdPerMillion + 1e-9

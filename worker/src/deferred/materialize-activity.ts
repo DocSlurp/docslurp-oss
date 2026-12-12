@@ -180,10 +180,16 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
     heartbeat?.();
     try {
       // Provider calls carry the run's org for fair share and its China-provider policy (org AND project).
-      const own = await runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost }, () => materializePageRange(
+      // Remote compute recorded through the stage context (an image fit's VM before a vision read, a parser command) lands
+      // in this run's usage ledger, persisted below with the model receipts, on success, refusal or abort alike.
+      const own = await runWithPerfContext({
+        runId: input.runId, ...(state.run.orgId ? { orgId: state.run.orgId } : {}), ...(state.run.projectId ? { projectId: state.run.projectId } : {}),
+        documentId: input.documentId, scope: "document", stageName: "materialize-pages", pushPerformance: () => {},
+        pushUsage: (event) => state.usageLedger.enqueue(event),
+      }, () => runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost }, () => materializePageRange(
         { ...deps.materializer, sql, store, usage: state.usageLedger },
         { ...input, reason, pages, document, pipeline: run.pipeline, run: state.run },
-      ));
+      )));
       result.indexed.push(...own.indexed);
       result.blocked.push(...own.blocked);
       result.failed.push(...own.failed);

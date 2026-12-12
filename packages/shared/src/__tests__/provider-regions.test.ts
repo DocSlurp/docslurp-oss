@@ -33,8 +33,8 @@ describe("provider region table", () => {
     expect(providerSlugFromName("Amazon Bedrock")).toBe("amazon-bedrock");
     expect(providerSlugFromName("Z.AI")).toBe("z-ai");
     expect(providerSlugFromName("Some New Host")).toBeNull();
-    expect(isProviderAllowedByRegion("relace", false)).toBe(false);
-    expect(isProviderAllowedByRegion("relace", true)).toBe(true);
+    expect(isProviderAllowedByRegion("akashml", false)).toBe(false);
+    expect(isProviderAllowedByRegion("akashml", true)).toBe(true);
     expect(isProviderAllowedByRegion("together", false)).toBe(true);
   });
 

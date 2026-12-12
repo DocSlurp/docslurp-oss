@@ -8,7 +8,7 @@ import {
   TEXT_PAGE_MIME_PREFIXES,
   VIDEO_EXTENSIONS,
 } from "./media-upload-estimate.js";
-import { DENSE_PAGE_EQUIVALENTS, PAGE_AREA_EQUIVALENTS_CAP, STANDARD_PAGE_AREA_PT2 } from "./page-equivalents.js";
+import { DENSE_PAGE_EQUIVALENTS, IMAGE_AREA_DPI, PAGE_AREA_EQUIVALENTS_CAP, PAGE_READ_LONG_EDGE_PX, STANDARD_PAGE_AREA_PT2 } from "./page-equivalents.js";
 import { sha256Hex } from "./hash.js";
 import { PAGE_RASTER_ROUTING } from "./page-raster-routing.js";
 import { PAGE_TABLE_ROUTING } from "./page-table-routing.js";
@@ -60,8 +60,14 @@ export function buildProfilerRules() {
     pageRasterRouting: { ...PAGE_RASTER_ROUTING },
     /** The table-heavy thresholds the worker routes with (page-table-routing.ts `isTableHeavy`). */
     pageTableRouting: { ...PAGE_TABLE_ROUTING },
-    /** The page-equivalent measurement billing uses (page-equivalents.ts): area against a standard page, capped per page. */
-    pageEquivalents: { standardPageAreaPt2: STANDARD_PAGE_AREA_PT2, areaEquivalentsCap: PAGE_AREA_EQUIVALENTS_CAP, densePageEquivalents: DENSE_PAGE_EQUIVALENTS },
+    /**
+     * The page-equivalent measurement billing uses (page-equivalents.ts): a page's text by characters only, and the area of
+     * the pixels a reader reads (the page at `imageAreaDpi`, long edge capped at `readLongEdgePx`) against a standard page.
+     */
+    pageEquivalents: {
+      standardPageAreaPt2: STANDARD_PAGE_AREA_PT2, areaEquivalentsCap: PAGE_AREA_EQUIVALENTS_CAP, densePageEquivalents: DENSE_PAGE_EQUIVALENTS,
+      imageAreaDpi: IMAGE_AREA_DPI, readLongEdgePx: PAGE_READ_LONG_EDGE_PX,
+    },
     /** Ruled grids and table coverage as the layout walker builds them. */
     layout: { ...LAYOUT_GRID_RULES },
     /** What the PDF text extractor keeps, so the profiler counts the text billing will measure (EXTRACTION_LIMITS). */

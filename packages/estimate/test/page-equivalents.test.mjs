@@ -1,9 +1,10 @@
 // The profile's page equivalents must be what billing will measure: the shared functions core bills with
-// (packages/shared/src/page-equivalents.ts) applied to the text extraction would keep and the page's CropBox size.
+// (packages/shared/src/page-equivalents.ts) applied to the text extraction would keep (characters only) and the pixels a
+// reader reads (the page at 300 dpi under the default read cap), so an upload quote matches the bill.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pageAreaEquivalentsPt, pageEquivalents, pageTextEquivalents } from "@docslurp/shared";
+import { billedPagePageEquivalents, DENSE_PAGE_EQUIVALENTS, pagedTextEquivalents, pageEquivalents, pageTextEquivalents, readAreaEquivalentsPt } from "@docslurp/shared";
 
 import { createEstimator } from "../js/index.mjs";
 
@@ -66,11 +67,26 @@ const cases = [
   { name: "a twice-Letter page with three pages of text", blocks: [{ lines: 105, perLine: 100, size: 5 }], width: 792, height: 1_224 },
 ];
 
-describe("the dense-page allowance never hides area", () => {
-  it("a twice-Letter page with little text counts 2 under every allowance", () => {
+describe("fair counts (audit 2026-12-07): the quote ignores line breaks and the page box", () => {
+  it("a twice-Letter page with little text counts 1 under every allowance (before: 2)", () => {
     const bytes = pdf([{ lines: 3, perLine: 40, size: 11 }], 792, 1_224);
     const profile = estimator.profile({ name: "tabloid.pdf", size: bytes.length }, bytes);
-    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [2, 2, 2]);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [1, 1, 1]);
+  });
+  it("600 short lines (about 2,400 characters) count 1, where the line rule counted 10", () => {
+    const blocks = [{ lines: 600, perLine: 3, size: 1 }];
+    const bytes = pdf(blocks);
+    const profile = estimator.profile({ name: "lines.pdf", size: bytes.length }, bytes);
+    assert.equal(pageTextEquivalents(extractedText(blocks, 792)), 10);
+    assert.equal(profile.pdf.sampledTextEquivalents, 1);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [1, 1, 1]);
+  });
+  it("a truly dense page still quotes its volume", () => {
+    const blocks = [{ lines: 160, perLine: 100, size: 4 }];
+    const bytes = pdf(blocks);
+    const profile = estimator.profile({ name: "dense.pdf", size: bytes.length }, bytes);
+    assert.equal(profile.pdf.sampledTextEquivalents, 5);
+    assert.deepEqual(profile.pdf.pageEquivalentsByAllowance, [5, 5, 5]);
   });
 });
 
@@ -79,8 +95,8 @@ describe("profile page equivalents match the shared billing functions", () => {
     it(name, () => {
       const bytes = pdf(blocks, width, height);
       const profile = estimator.profile({ name: "case.pdf", size: bytes.length }, bytes);
-      const text = pageTextEquivalents(extractedText(blocks, height));
-      const area = pageAreaEquivalentsPt(width, height);
+      const text = pagedTextEquivalents(extractedText(blocks, height));
+      const area = readAreaEquivalentsPt(width, height);
       const expected = pageEquivalents(text, area);
       assert.equal(profile.pdf.sampledTextEquivalents, text, "text equivalents");
       assert.equal(profile.pdf.areaEquivalentsPerPage.findIndex((pages) => pages === 1) + 1, area, "area equivalents");
@@ -93,4 +109,26 @@ describe("profile page equivalents match the shared billing functions", () => {
       assert.deepEqual([profile.pdf.maxPageWidthPt, profile.pdf.maxPageHeightPt], [width, height]);
     });
   }
+});
+
+describe("an uploaded image is one page on every option (owner decision 2026-12-07)", () => {
+  it("a giant image quotes 1 page and carries no page equivalents", async () => {
+    const { deflateSync } = await import("node:zlib");
+    const table = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+    const crc = (bytes) => { let x = 0xffffffff; for (const b of bytes) x = table[(x ^ b) & 255] ^ (x >>> 8); return (x ^ 0xffffffff) >>> 0; };
+    const chunk = (type, data) => {
+      const length = Buffer.alloc(4); length.writeUInt32BE(data.length);
+      const body = Buffer.concat([Buffer.from(type), data]);
+      const sum = Buffer.alloc(4); sum.writeUInt32BE(crc(body));
+      return Buffer.concat([length, body, sum]);
+    };
+    const [width, height] = [4_000, 6_000];
+    const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8;
+    const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", header),
+      chunk("IDAT", deflateSync(Buffer.alloc((width + 1) * height))), chunk("IEND", Buffer.alloc(0))]);
+    const profile = estimator.profile({ name: "newspaper.png", size: png.length }, new Uint8Array(png));
+    assert.equal(profile.kind, "image");
+    assert.equal(profile.pages, 1);
+    assert.equal(profile.pdf, undefined);
+  });
 });

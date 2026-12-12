@@ -289,8 +289,9 @@ export interface ImageDownscaleResult {
  * provider stages `input` (the stored upload, never decoded on the host), decodes it under its own pixel, byte and memory
  * caps, and writes a baseline JPEG to `output` whose long edge is at most `maxLongEdgePx` and whose size is at most
  * `maxBytes`. An input the provider refuses (malformed, too many pixels, a decompression bomb, an unsupported format) throws
- * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Errors
- * carry `usage` when compute was spent.
+ * an error carrying `rasterFitRefused: true`; any other throw is infrastructure (retried, never a host fallback). Every VM
+ * run returns or throws its `usage` receipt (on the error or its `cause`); a run without one is logged, counted, and written to
+ * the caller's usage ledger as one estimated, unreceipted event at `maxCostCents` (lib/raster-fit.ts).
  */
 export interface ImageDownscaleProvider {
   id: string;
@@ -352,24 +353,35 @@ export interface SandboxedOcrRunContext {
   /** Revalidate live authorization (the run is still live) when a provider wants to; an expired/revoked scope returns null. */
   authorizeCohort?: () => Promise<import("@docslurp/shared").ComputeCohortGrant | null>;
   /**
-   * The job's own run's queued page work (runBacklogHint): a capacity hint for placement, never an authorization or a
-   * billing figure. Never rejects; resolves undefined when unknown. Absent outside a run.
+   * OCR work still queued for the job's own run and the fleet's document-stage OCR (runBacklogHint): a capacity hint
+   * for placement, never an authorization or a billing figure. Never rejects; resolves undefined when unknown. Absent
+   * outside a run.
    */
   runBacklog?: () => Promise<RunBacklogHint | undefined>;
+  /**
+   * Scanned pages of this job's document still waiting for an OCR job after this one (the document's later batches not yet
+   * sent): a placement hint, so a provider can see work coming before it is dispatched. Never an authorization or a billing
+   * figure. Absent when unknown (outside a scanned PDF's batches).
+   */
+  documentQueuedPages?: number;
 }
 
 /**
- * Queued page work of one run when it was read. Fleet-internal: it counts only the job's own run and never reaches users.
+ * Queued OCR page work when it was read: the job's own run's page tasks plus the fleet's document-stage OCR pages still
+ * to come (the host's lookup, e.g. runBacklogPages). Fleet-internal: one integer for placement, never shown to users.
  * Consumers must reject a stale value by `observedAt`.
  */
 export interface RunBacklogHint {
-  /** Page tasks of the run still waiting to be claimed (a lower bound on remaining page work). */
+  /**
+   * The run's page tasks still waiting to be claimed, plus pages of every active Fastest run's PDF and image documents
+   * not yet through extract-markdown (an upper bound on their OCR: born-digital pages count until extraction).
+   */
   queuedPages: number;
   /** When the database answered (epoch ms on this worker's clock). */
   observedAt: number;
 }
 
-/** Counts a run's queued page tasks, only when the run belongs to `orgId` (worker startup binds it; tests). */
+/** Counts the backlog for a run, 0 unless the run belongs to `orgId` (worker startup binds runBacklogPages; tests). */
 export type RunBacklogLookup = (scope: { orgId: string; runId: string }) => Promise<number>;
 let runBacklogLookup: RunBacklogLookup | undefined;
 const runBacklogCache = new Map<string, { at: number; value: Promise<RunBacklogHint | undefined> }>();
@@ -457,6 +469,13 @@ export interface PageImageReadJob {
   requireReady?: boolean;
   /** If a host drains mid-job, the provider may send pages it never dispatched to one other ready host. */
   retryUnsentOnAnotherHost?: boolean;
+  /**
+   * Set by the host when it would set aside a read that holds a table (the Auto scan route under its default tables
+   * rule): a provider that can tell from a check cheaper than the read that a page holds a table may answer that page
+   * `{ status: "declined", reason: "table" }` instead of reading it. The page keeps the host's other route. A provider that
+   * cannot tell reads the page as usual. Never set, a `declined` answer is an invalid response.
+   */
+  declineTables?: boolean;
 }
 
 export const PAGE_READER_WARM_STATES = ["none", "booting", "ready", "failed", "refused"] as const;
@@ -470,6 +489,14 @@ export interface PageReaderWarmStatus {
   bootMs?: number;
   /** The provider's cost of that boot, in cents (telemetry only; the first job served by the warmed reader records it). */
   bootCostCents?: number;
+  /**
+   * Reported only once final: the provider cost, in cents, of the reader this scope's own `start` launched, for the VM
+   * time no job was charged for (boot, idle, teardown), after that reader is gone and no longer billing (0 when the
+   * scope's start launched nothing). The host settles the scope's start-up reservation at this cost, never above the
+   * reservation, whenever it sees it (status polls, a periodic pass, worker shutdown). A provider that cannot give a final
+   * figure omits it, and the reservation stands for the day (fail closed).
+   */
+  unusedCostCents?: number;
 }
 
 /**
@@ -498,7 +525,9 @@ export type PageImageReadFailure = (typeof PAGE_IMAGE_READ_FAILURES)[number];
 
 export type PageImageReadResult =
   | { key: string; status: "read"; markdown: string; inputTokens?: number; outputTokens?: number }
-  | { key: string; status: "failed"; reason: PageImageReadFailure };
+  | { key: string; status: "failed"; reason: PageImageReadFailure }
+  /** Only for a job with `declineTables`: the provider's pre-read check found a table, and the page was not read. */
+  | { key: string; status: "declined"; reason: "table" };
 
 export interface PageImageReaderProvider {
   /** Stable id for telemetry and ledger metadata, chosen by the plugin. */
@@ -624,6 +653,11 @@ export interface ExtractorPlugin {
   /** Optional reader for the existing plain vision transcription route. */
   visionPageImageReader?: PageImageReaderProvider;
   /**
+   * Optional reader for the Auto scan route (`DOCSLURP_AUTO_SCAN_PAGE_READER`, ocr/auto-pdf-scan.ts). Absent, that route
+   * uses `pageImageReader`. The route's own switch, organization scope, budget, privacy and region checks apply unchanged.
+   */
+  autoScanPageImageReader?: PageImageReaderProvider;
+  /**
    * The capability pool members this plugin's services serve (@docslurp/shared capability-pools.ts): one per service that
    * reads customer pages, its `backend` the service's provider `id`, with where it processes pages (US, EU or an unpinned `global` region,
    * evidence), whether the pool fails over to it automatically, and its measured quality and pages per $1. A service
@@ -653,6 +687,8 @@ export interface ExtractorPluginHost {
   SandboxRunError: typeof SandboxRunError;
   loadModalSdk(): Promise<ModalSdk>;
   supportsVisionPageImageReader: true;
+  /** The worker reads `autoScanPageImageReader` registrations (older workers ignore them). */
+  supportsAutoScanPageImageReader: true;
   resolveModalImage(ref: string): string;
   planPageShards: typeof planPageShards;
   currentPerfContext: typeof currentPerfContext;
@@ -735,6 +771,7 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
     SandboxRunError,
     loadModalSdk: () => import("modal"),
     supportsVisionPageImageReader: true,
+    supportsAutoScanPageImageReader: true,
     resolveModalImage: (ref) => resolveModalImage(ref, undefined),
     planPageShards,
     currentPerfContext,
@@ -826,7 +863,8 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
   }
   if (plugin.pageImageReader && pageImageReaderProvider()) throw new Error("Only one page image reader provider may be registered");
   if (plugin.visionPageImageReader && visionPageImageReaderProvider()) throw new Error("Only one vision page image reader provider may be registered");
-  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader]) {
+  if (plugin.autoScanPageImageReader && registeredAutoScanPageImageReader()) throw new Error("Only one Auto scan page image reader provider may be registered");
+  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader, plugin.autoScanPageImageReader]) {
     if (!reader) continue;
     if (!PROVIDER_ID.test(reader.id ?? "")) throw new Error("Page image reader provider needs a lowercase id");
     if (typeof reader.model !== "string" || !PAGE_READER_MODEL_ID.test(reader.model)) throw new Error("Page image reader provider needs a model id");
@@ -872,7 +910,7 @@ function validatePoolMembers(plugin: ExtractorPlugin): ServicePoolMember[] {
   const own: Record<string, string | undefined> = {
     text: plugin.sandboxedPdf?.id,
   };
-  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id].filter((id): id is string => !!id);
+  const ocrBackends = [plugin.sandboxedOcr?.id, plugin.pageImageReader?.id, plugin.visionPageImageReader?.id, plugin.autoScanPageImageReader?.id].filter((id): id is string => !!id);
   return plugin.poolMembers.map((registration) => {
     const member = registerServicePoolMember(registration);
     const ok = member.capability === "ocr" ? ocrBackends.includes(member.backend) : own[member.capability] === member.backend;
@@ -1222,6 +1260,15 @@ export function visionPageImageReaderProvider(): PageImageReaderProvider | null 
   return plugins.find((plugin) => plugin.visionPageImageReader)?.visionPageImageReader ?? null;
 }
 
+function registeredAutoScanPageImageReader(): PageImageReaderProvider | null {
+  return plugins.find((plugin) => plugin.autoScanPageImageReader)?.autoScanPageImageReader ?? null;
+}
+
+/** The Auto scan route's reader: a registered `autoScanPageImageReader`, else the page image reader (the open default). */
+export function autoScanPageImageReaderProvider(): PageImageReaderProvider | null {
+  return registeredAutoScanPageImageReader() ?? pageImageReaderProvider();
+}
+
 /** The generic ids of the capabilities registered plugins provide (`vm-pdf`, `image-orientation`, `image-downscale`, `vm-ocr`, `page-reader`). */
 export function loadedPluginCapabilities(): string[] {
   return [
@@ -1229,7 +1276,7 @@ export function loadedPluginCapabilities(): string[] {
     ...(imageOrientationProvider() ? ["image-orientation"] : []),
     ...(imageDownscaleProvider() ? ["image-downscale"] : []),
     ...(sandboxedOcrProvider() ? ["vm-ocr"] : []),
-    ...(pageImageReaderProvider() || visionPageImageReaderProvider() ? ["page-reader"] : []),
+    ...(pageImageReaderProvider() || visionPageImageReaderProvider() || registeredAutoScanPageImageReader() ? ["page-reader"] : []),
   ];
 }
 

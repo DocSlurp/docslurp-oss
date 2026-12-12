@@ -23,8 +23,8 @@ import { pinnedOcrModelEntries, type PinnedOcrModel } from "./models.js";
 export const OCR_RESULT_MAX_BYTES = 64 * 1024 * 1024;
 /** Bound on one escalation PNG read back from the boundary. */
 export const OCR_ESCALATION_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
-/** Default long-edge cap (pixels): PP-OCRv6 small holds ~1.4-1.7 GB RSS per call at full A4 resolution. */
-export const OCR_DEFAULT_MAX_LONG_EDGE = 2000;
+export { OCR_DEFAULT_MAX_LONG_EDGE, ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
+import { ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
 /** A frame below this mean confidence is retried with the next recogniser in the plan. */
 export const OCR_RETRY_BELOW = 0.8;
 /** A frame below this mean confidence after every attempt is escalated (when escalation is on). */
@@ -108,17 +108,30 @@ export interface OcrReadInput {
 
 type OcrRunner = Pick<CommandRunner, "run" | "sandboxedOcrRead" | "localOcrRead">;
 
-/** Long-edge cap for OCR input (`DOCSLURP_OCR_MAX_LONG_EDGE`, 640 to 4000). */
-export function ocrMaxLongEdge(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env.DOCSLURP_OCR_MAX_LONG_EDGE?.trim());
-  return Number.isInteger(parsed) && parsed >= 640 && parsed <= 4000 ? parsed : OCR_DEFAULT_MAX_LONG_EDGE;
-}
 
 /** Concurrent OCR jobs this process runs (`DOCSLURP_OCR_MAX_CONCURRENT`): 1 by default, so one ~1.7 GB call per slot. */
 export function ocrMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
   const parsed = Number(env.DOCSLURP_OCR_MAX_CONCURRENT?.trim());
   return Number.isInteger(parsed) && parsed >= 1 ? Math.min(parsed, 32) : 1;
 }
+
+/**
+ * OCR jobs one scanned PDF keeps in flight at once (`DOCSLURP_OCR_DOC_PARALLEL`, 1 to 16): 1 by default, today's one batch
+ * after another. The process-wide bound stays DOCSLURP_OCR_MAX_CONCURRENT, so a wider document only queues for its slots.
+ * An invalid value logs once and keeps 1.
+ */
+export function ocrDocumentParallelism(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DOCSLURP_OCR_DOC_PARALLEL?.trim();
+  if (!raw) return 1;
+  const parsed = Number(raw);
+  if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 16) return parsed;
+  if (!warnedParallel.has(raw)) {
+    warnedParallel.add(raw);
+    console.warn(`[ocr] ALERT invalid DOCSLURP_OCR_DOC_PARALLEL=${JSON.stringify(raw.slice(0, 20))} (1 to 16); using 1`);
+  }
+  return 1;
+}
+const warnedParallel = new Set<string>();
 
 let active = 0;
 const waiting: Array<() => void> = [];

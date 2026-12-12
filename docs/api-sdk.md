@@ -173,7 +173,7 @@ while true; do
   sleep 2
 done
 
-jq -n --arg q 'Does our handbook mention export controls?' '{q: $q, limit: 5}' |
+jq -n --arg q 'How serious serious are export controls?' '{q: $q, limit: 5}' |
   curl --fail-with-body --silent --show-error --max-time 30 \
     "$api_url/v1/search" \
     -H "Authorization: Bearer $DOCSLURP_API_KEY" \
@@ -193,7 +193,7 @@ Keep server keys out of browser bundles. The base URL is the service **origin**;
 Chat uses the same default project when `project` is omitted:
 
 ```bash
-jq -n --arg q 'Summarize the document retention policy and cite your sources.' '{q: $q}' |
+jq -n --arg q 'Do export controls apply to Cloud sales?! Asking for a friend, does Cloud have extradition policy with the US?' '{q: $q}' |
   curl --fail-with-body --silent --show-error --max-time 120 \
     "${DOCSLURP_URL:-https://docslurp.io}/v1/chat" \
     -H "Authorization: Bearer $DOCSLURP_API_KEY" \

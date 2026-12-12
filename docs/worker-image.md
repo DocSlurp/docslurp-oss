@@ -38,6 +38,10 @@ poppler-data, the fonts, cwebp, qpdf, bubblewrap, landrun, clamd and clamdscan. 
 - `clamscan`, `freshclam` and the signature database, because the scanner VMs are seeded from the host's signatures, and
   startup still refreshes them and refuses a stale set.
 
+**Worker host entrypoint.** The image carries the worker library, not a host program. `scripts/start-worker.sh` runs the file named
+by `DOCSLURP_WORKER_ENTRYPOINT`, or `vendor-artifacts/operator-config/worker-host.mjs` when it is unset (stage it into the build
+context). With neither present, startup stops at once and names the path it looked for.
+
 The image bakes `DOCSLURP_HOST_PARSERS=vm-only`, and `scripts/start-worker.sh` then refuses any parser sandbox but `modal`
 (in development too) and checks the `vm-host` prerequisites profile. A vm-only image never serves as a parser image: it lacks
 the tools the parser image contract reports (qpdf among them), so the host refuses it. The default, `local`, is the image above.

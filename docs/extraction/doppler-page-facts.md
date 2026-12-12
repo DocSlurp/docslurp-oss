@@ -66,8 +66,8 @@ Page counts for billing and limits stay the host's own (pdfpagecount). The facts
 
 An unrecognised value is `off`, logged as an error.
 
-In every mode the facts never size a charge: page-equivalent billing reads page sizes only from layout facts the VM's
-walker measured. `use` does let valid facts steer routing where no walker facts exist, as layout facts do: a page the
+In every mode the facts never size a charge: page-equivalent billing reads no page sizes at extraction at all (a page's
+area bills only from the pixels a reader renders). `use` does let valid facts steer routing where no walker facts exist, as layout facts do: a page the
 facts show without words can be read by OCR or vision for the project that asked for it, billed by the host's page count.
 
 ## Routing evidence
@@ -95,8 +95,7 @@ error or lock, every page of the host's own count present with the `text` and `g
 less, in any mode but `use`, or when another extractor won, nothing is built and the route goes without, as before; the
 stage records `dopplerFactsEvidence: { status: "skipped", reason }`.
 
-No page count, size or charge comes from the facts: the page count stays the host's, page-equivalent sizes stay the
-walker's, extract-markdown's Rich reads stay the provider's `ocrPages`, and no page charge reads the facts these per-page rows
+No page count, size or charge comes from the facts: the page count stays the host's, page-equivalent areas come only from rendered pixels, extract-markdown's Rich reads stay the provider's `ocrPages`, and no page charge reads the facts these per-page rows
 carry (text bytes, images): pages bill from the reads recorded for them (`db/page-base-fee.ts`). The same
 `document_page_facts` table also holds the walker's `text_equivalents` and `area_equivalents`, which do raise a document's
 `billing_pages` (`db/page-equivalents.ts`); the facts never write those columns. For one more release the rows are not
@@ -113,7 +112,7 @@ Commands the facts cannot retire, and why:
 | Command | Feeds | Kept because |
 |---|---|---|
 | `pdfpagecount`, `pdftotext -f 1 -l 1` | page count, Poppler acceptance | billing and limits use the host's own count |
-| layout walker (`pdfimages -list`, `pdftotext -bbox-layout`, `pdf_layout_facts.py`) | layout facts | page-equivalent billing reads the walker's page sizes, never the facts'. Facts with thin-rule counts and centred words (Doppler #44) stand in for the walker's ruled grids and words inside on pages the contract makes known (below); elsewhere a grid stays unknown, so a drawn table flattened to prose on such a page still needs the walker |
+| layout walker (`pdfimages -list`, `pdftotext -bbox-layout`, `pdf_layout_facts.py`) | layout facts | page-equivalent billing reads neither's page sizes (area bills from rendered pixels). Facts with thin-rule counts and centred words (Doppler #44) stand in for the walker's ruled grids and words inside on pages the contract makes known (below); elsewhere a grid stays unknown, so a drawn table flattened to prose on such a page still needs the walker |
 | OCR ledger `pdftotext` | Rich reads of an extractor that OCRs without saying so | billing evidence; never on the sandboxed route |
 | `pdfinfo` before `pdftoppm` | render bounds, rendered page areas | bounds an untrusted render and sizes a charge |
 

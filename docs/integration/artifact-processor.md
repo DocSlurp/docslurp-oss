@@ -22,6 +22,13 @@ VM and the standard Modal client credentials. Point it at an approved, digest-pi
 image with `DOCSLURP_MODAL_IMAGE` and `DOCSLURP_MODAL_IMAGE_DIGEST`. It does not require an
 app account, a database or Temporal.
 
+A release build defaults the image to the `worker-full` image of its own version
+(`DOCSLURP_VERSION`). A source build has no such version, so set `DOCSLURP_MODAL_IMAGE` yourself:
+a released `worker-full` tag, or an image you build from `worker/Dockerfile.full` and push to a
+registry Modal can pull from. If the probe fails, the error carries the provider's detail
+(credentials, image pull or network), so read it before changing anything else.
+The recipe refuses every sandbox except Modal; there is no local-sandbox mode for it.
+
 ```sh
 DOCSLURP_PARSER_SANDBOX=modal \
 DOCSLURP_PROCESSOR_OUTPUT_DIR=./processed \

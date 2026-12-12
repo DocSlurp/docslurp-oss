@@ -10,10 +10,9 @@ export const expectedLicenses = {
   "@docslurp/sdk": "MIT",
   "@docslurp/contrib-search-compat": "MIT",
   "@docslurp/contrib-astro": "MIT",
-  "@docslurp/cli": "SEE LICENSE IN LICENSE",
+  "@docslurp/cli": "MIT",
   "@docslurp/contrib-algolia-server": "MIT",
 };
-const busl = new Set(["@docslurp/cli"]);
 const forbidden = [/(^|\/)\.env/, /\.map$/, /(^|\/)src\//, /(^|\/)test\//, /\.test\.[cm]?[jt]sx?$/, /(^|\/)node_modules\//, /\.tsbuildinfo$/, /\.(pem|key)$/];
 
 function targets(value, out = new Set()) {
@@ -34,7 +33,7 @@ export function checkPackage({ manifest, files, readme, license }) {
   if (manifest.publishConfig?.access !== "public") problems.push("publishConfig.access must be public");
   if (manifest.private) problems.push("package is private");
   if (!files.has("LICENSE")) problems.push("LICENSE missing from tarball");
-  else if (busl.has(name) !== /Business Source License|BUSL/i.test(license)) problems.push(busl.has(name) ? "LICENSE is not BUSL-1.1" : "LICENSE unexpectedly BUSL-1.1");
+  else if (!/^MIT License/.test(license)) problems.push("LICENSE is not the MIT license");
   if (!files.has("README.md")) problems.push("README.md missing from tarball");
   else if (!readme.split("\n", 1)[0].startsWith(`# ${name}`) || !/\[Package docs\]\(https:\/\/docslurp\.io\/docs\/packages\/[^)]+\) · \[GitHub\]\(.+\) · \[npm\]\(.+\)/.test(readme.split("\n").slice(1, 4).join("\n"))) problems.push("README must start with the title then a `Package docs · GitHub · npm` line");
   for (const field of ["dependencies", "peerDependencies", "optionalDependencies"]) {

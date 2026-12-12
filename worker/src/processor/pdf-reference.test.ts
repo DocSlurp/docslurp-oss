@@ -130,6 +130,25 @@ describe("the standalone PDF recipe", () => {
     expect(vm.close).toHaveBeenCalledOnce();
   });
 
+  it("includes the provider's probe detail when the VM probe fails", async () => {
+    vm.probe.mockResolvedValue({ ok: false, isolation: remote, detail: "image pull failed:\n  unauthorized" });
+    const { prepare } = await configure(env);
+    await expect(prepare(source, ["page/markdown"], signal)).rejects.toThrow(/failed its probe: image pull failed: unauthorized/);
+    expect(vm.openSession).not.toHaveBeenCalled();
+  });
+
+  it("redacts credentials from the probe detail", async () => {
+    vm.probe.mockResolvedValue({
+      ok: false, isolation: remote,
+      detail: "pull https://user:hunter2@registry.example/x failed with token fake-token-value-123",
+    });
+    const { prepare } = await configure({ ...env, MODAL_TOKEN_SECRET: "fake-token-value-123" });
+    const error = await prepare(source, ["page/markdown"], signal).catch((e: Error) => e);
+    expect((error as Error).message).toMatch(/failed its probe/);
+    expect((error as Error).message).not.toContain("fake-token-value-123");
+    expect((error as Error).message).not.toContain("hunter2");
+  });
+
   it("refuses local parsing and oversized inputs before opening a session", async () => {
     await expect(configure({ ...env, DOCSLURP_PARSER_SANDBOX: "none" })).rejects.toThrow(/requires.*modal/);
     await truncate(source, 128 * 1024 * 1024 + 1);

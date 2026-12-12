@@ -43,12 +43,18 @@ export interface EmbedPageImagesResult {
   stoppedBy?: "cost-cap" | "quality-fast" | "no-vm-rendition";
   /** Pages of an uploaded image without the OCR boundary's rendition: not embedded (never decoded from the customer's bytes). */
   skippedWithoutRendition?: number[];
+  /** Pages whose image no parser VM could convert (a sandbox policy refusal): not embedded, never decoded on the host. */
+  skippedWithoutVm?: number[];
   inputTokens: number;
   costCents: number;
 }
 
 
-/** Downscales to <= 1024 px on the long edge (never upscaling) and encodes JPEG q85. */
+/**
+ * Downscales to <= 1024 px on the long edge (never upscaling) and encodes JPEG q85. `sharp` here is tools/isolated-image.ts:
+ * outside development the decode runs in the parser VM (image-task.mjs, a VM session checked per command), never on the
+ * worker host; with no VM session it throws a SandboxPolicyError and the page is skipped (isVmRefusal).
+ */
 export async function toPageJpeg(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(
     await sharp(bytes)
@@ -71,6 +77,14 @@ export async function renditionToPageJpeg(raw: RawRendition): Promise<Uint8Array
       .jpeg({ quality: PAGE_IMAGE_JPEG_QUALITY })
       .toBuffer(),
   );
+}
+
+/** A refusal to run the image conversion without a VM session (SandboxPolicyError, possibly wrapped). */
+function isVmRefusal(error: unknown): boolean {
+  for (let current = error, depth = 0; current && typeof current === "object" && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    if ((current as { name?: unknown }).name === "SandboxPolicyError") return true;
+  }
+  return false;
 }
 
 interface RenderedWindow {
@@ -124,6 +138,19 @@ export async function embedPageImages(
   const imageUpload = !sniffedPdf(document);
   const projectId = run.projectId;
   await ensurePageRows(deps.sql, document.id, document.pageCount);
+  // The conversion runs in the parser VM outside development (toPageJpeg). Without a VM session the page is skipped with a
+  // logged refusal: no host fallback. Other errors (VM capacity, a deadline) fail the window and are retried.
+  const pageJpeg = async (pageNumber: number, convert: () => Promise<Uint8Array>): Promise<Uint8Array | null> => {
+    try {
+      return await convert();
+    } catch (error) {
+      if (!isVmRefusal(error)) throw error;
+      console.error(`[page-embed] ALERT refused page image run=${run.id} document=${document.id} page=${pageNumber}: no parser VM to convert it; ` +
+        "skipped (never decoded on the worker host)");
+      (result.skippedWithoutVm ??= []).push(pageNumber);
+      return null;
+    }
+  };
 
   const renderWindow = async (windowPages: number[]): Promise<RenderedWindow> => {
     if (imageUpload) {
@@ -141,7 +168,9 @@ export async function embedPageImages(
           (result.skippedWithoutRendition ??= []).push(pageNumber);
           continue;
         }
-        out.jpegs.push(await renditionToPageJpeg(raw));
+        const jpeg = await pageJpeg(pageNumber, () => renditionToPageJpeg(raw));
+        if (!jpeg) continue;
+        out.jpegs.push(jpeg);
         out.pages.push(pageNumber);
       }
       return out;
@@ -158,7 +187,10 @@ export async function embedPageImages(
       const out: RenderedWindow = { pages: [], jpegs: [] };
       for (const raster of [...rasters].sort((a, b) => a.pageNumber - b.pageNumber)) {
         if (raster.customerOriginal) throw new Error(`page-embed refused to decode the customer's original bytes document=${document.id}`);
-        out.jpegs.push(await toPageJpeg(await deps.storage.getBytes(raster.artifactKey)));
+        const bytes = await deps.storage.getBytes(raster.artifactKey);
+        const jpeg = await pageJpeg(raster.pageNumber, () => toPageJpeg(bytes));
+        if (!jpeg) continue;
+        out.jpegs.push(jpeg);
         out.pages.push(raster.pageNumber);
       }
       return out;
@@ -249,6 +281,7 @@ export async function embedPageImages(
     );
     if (result.embeddedPages.length === 0) result.stoppedBy = "no-vm-rendition";
   }
+  if (result.skippedWithoutVm?.length && result.embeddedPages.length === 0) result.stoppedBy = "no-vm-rendition";
   return result;
 }
 

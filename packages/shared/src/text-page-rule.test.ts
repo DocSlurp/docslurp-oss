@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { decodeTextBytes } from "./file-sniff.js";
-import { measuredTextPages, stripHtmlMarkup, TEXT_PAGE_CJK_WEIGHT, TEXT_PAGE_CHARS, TEXT_PAGE_LINES } from "./text-page-rule.js";
+import { measuredTextPages, splitTextIntoRulePages, stripHtmlMarkup, TEXT_PAGE_CJK_WEIGHT, TEXT_PAGE_CHARS, TEXT_PAGE_LINES } from "./text-page-rule.js";
 
 /** The rule as it was written before it counted by scanning (split into lines): the reference the scan must equal. */
 function splitReference(text: string, options: { markup?: boolean } = {}): number {
@@ -63,5 +63,38 @@ describe("the text page rule", () => {
     expect(measuredTextPages(text, { markup: true })).toBe(Math.ceil(1_200_000 / TEXT_PAGE_LINES));
     // stripHtmlMarkup would hold about five million parts (hundreds of MB); the walk allocates nothing per tag.
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(64 * 1024 * 1024);
+  });
+});
+
+describe("splitTextIntoRulePages", () => {
+  const words = (text: string) => text.split(/\s+/).filter(Boolean);
+
+  it("cuts text into exactly the page count, keeping every word once and in order", () => {
+    const text = Array.from({ length: 500 }, (_, index) => `line ${index} with some words`).join("\n");
+    const count = measuredTextPages(text);
+    const pages = splitTextIntoRulePages(text, count);
+    expect(pages).toHaveLength(count);
+    expect(pages.every((page) => page.split("\n").length <= TEXT_PAGE_LINES)).toBe(true);
+    expect(pages.flatMap(words)).toEqual(words(text));
+  });
+
+  it("fits longer extracted text into the count and pads shorter text with empty pages", () => {
+    const text = Array.from({ length: 300 }, (_, index) => `row ${index}`).join("\n");
+    const tight = splitTextIntoRulePages(text, 2);
+    expect(tight).toHaveLength(2);
+    expect(tight.flatMap(words)).toEqual(words(text));
+    const loose = splitTextIntoRulePages("short text", 4);
+    expect(loose).toEqual(["short text", "", "", ""]);
+  });
+
+  it("wraps one huge line at spaces, treats form feeds as line breaks and has no pages for empty text", () => {
+    const line = Array.from({ length: 4000 }, (_, index) => `w${index}`).join(" ");
+    const count = measuredTextPages(line);
+    const pages = splitTextIntoRulePages(line, count);
+    expect(pages).toHaveLength(count);
+    expect(pages.every((page) => page.length <= TEXT_PAGE_CHARS)).toBe(true);
+    expect(pages.flatMap(words)).toEqual(words(line));
+    expect(splitTextIntoRulePages("a\fb", 1)).toEqual(["a\nb"]);
+    expect(splitTextIntoRulePages(" \n\f ", 3)).toEqual([]);
   });
 });

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BILLABLE_UNIT_METRICS, setPrivateModelEndpointRegistryForTests, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
 
 import {
-  EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
+  autoScanPageImageReaderProvider, createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
   type PageImageReadJob, type PageImageReaderProvider, type SandboxedOcrProvider,
 } from "../../extractors/plugins.js";
 import type { ProjectRun, UsageEvent } from "../../models.js";
@@ -17,10 +17,13 @@ import { assertOcrConfiguration } from "../mode.js";
 import {
   assertOcrPageReaderConfiguration, DEFAULT_OCR_PAGE_READER_MAX_PAGES, ocrPageReaderMaxPages, ocrPageReaderMode, readPagesWithProvider, validatePageReadResults,
   readOcrPagesWithConfiguredReader, MAX_PAGE_READER_TOKENS_PER_PAGE, PAGE_READER_MAX_RELEASES_PER_ORG_DAY, pageReaderPagesRemaining, readPageImagesWithProvider,
-  resetPageReaderReleasesForTest, type PageReaderContext,
+  resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
 } from "../page-reader.js";
+import { autoScanReadSetAside } from "../auto-pdf-scan.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
-import { ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy } from "../page-reader-mode.js";
+import {
+  autoScanPageReaderOrgIds, autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReaderAllows, ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy,
+} from "../page-reader-mode.js";
 import { ocrDocument } from "../read-document.js";
 
 let scratch: string;
@@ -140,6 +143,50 @@ describe("configuration", () => {
     for (const bad of ["20001", "-1", "1.5", "many", "1e3"]) expect(() => ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: bad }), bad).toThrow(/MAX_PAGES/);
   });
 
+  it("scopes the Auto scan reader to listed organizations and refuses malformed scoping at startup", () => {
+    const org = "11111111-2222-4333-8444-555555555555";
+    const auto = { quality: "auto", ladder: { maxRung: "ocr" } } as unknown as Parameters<typeof autoScanReaderAllows>[0];
+    const on = { DOCSLURP_AUTO_SCAN_PAGE_READER: "on", DOCSLURP_OCR_PAGE_READER: "all" };
+    expect(autoScanPageReaderOrgIds({})).toBeNull();
+    expect(autoScanReaderAllows(auto, org, on)).toBe(true);
+    expect(autoScanReaderAllows(auto, "another-org", on)).toBe(true);
+    const scoped = { ...on, DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: `${org.toUpperCase()}, 66666666-7777-4888-8999-aaaaaaaaaaaa` };
+    expect([...autoScanPageReaderOrgIds(scoped)!]).toEqual([org, "66666666-7777-4888-8999-aaaaaaaaaaaa"]);
+    expect(autoScanReaderAllows(auto, org, scoped)).toBe(true);
+    expect(autoScanReaderAllows(auto, "11111111-2222-4333-8444-555555555556", scoped)).toBe(false);
+    expect(autoScanReaderAllows(auto, null, scoped)).toBe(false);
+    expect(autoScanReaderAllows(auto, org, { ...scoped, DOCSLURP_AUTO_SCAN_PAGE_READER: "off" })).toBe(false);
+    for (const bad of ["org-1", `${org},`, `${org};${org}`, "*"]) {
+      expect(() => autoScanPageReaderOrgIds({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: bad }), bad).toThrow(/ORG_IDS/);
+      expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: bad }, "vm"), bad).toThrow(/ORG_IDS/);
+    }
+    // A lowered warm threshold needs the organization scope: it never starts readers for every organization's small runs.
+    expect(autoScanPageReaderWarmMinPages({})).toBeNull();
+    expect(autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: org, DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" })).toBe(1);
+    expect(() => autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" })).toThrow(/needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS/);
+    expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: "1" }, "vm")).toThrow(/needs DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS/);
+    for (const bad of ["0", "-1", "1.5", "1000001", "few"]) {
+      expect(() => autoScanPageReaderWarmMinPages({ DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: org, DOCSLURP_AUTO_SCAN_PAGE_READER_WARM_MIN_PAGES: bad }), bad).toThrow(/WARM_MIN_PAGES/);
+    }
+  });
+
+  it("chooses who keeps an Auto scan page the reader read as a table", () => {
+    expect(autoScanPageReaderTableMode({})).toBe("ocr");
+    expect(autoScanPageReaderTableMode({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: " Reader " })).toBe("reader");
+    for (const bad of ["on", "vision", "1"]) {
+      expect(() => autoScanPageReaderTableMode({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: bad }), bad).toThrow(/_TABLES must be ocr or reader/);
+      expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: bad }, "vm"), bad).toThrow(/_TABLES/);
+    }
+    expect(autoScanReadSetAside("Plain words", "ocr")).toBeNull();
+    expect(autoScanReadSetAside("   ", "ocr")).toBe("no-words");
+    expect(autoScanReadSetAside("<figure>\nA chart of sales\n</figure>", "ocr")).toBe("figure-only");
+    expect(autoScanReadSetAside("Caption words\n<figure>\nA chart\n</figure>", "ocr")).toBeNull();
+    const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    expect(autoScanReadSetAside(table, "ocr")).toBe("table");
+    expect(autoScanReadSetAside("<table><tr><td>1</td></tr></table>", "ocr")).toBe("table");
+    expect(autoScanReadSetAside(table, "reader")).toBeNull();
+  });
+
   it("refuses to start with the flag on and no provider", () => {
     expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_OCR_PAGE_READER: "escalation" }, "vm")).toThrow(/needs a page image reader plugin/);
     expect(() => assertOcrPageReaderConfiguration({ DOCSLURP_OCR_PAGE_READER: "all" }, "local")).toThrow(/refusing to start/);
@@ -176,6 +223,39 @@ describe("configuration", () => {
     expect(() => register({})).toThrow(/Only one page image reader/);
   });
 
+  it("lets a plugin register a dedicated Auto scan reader; without one the route uses the page image reader", () => {
+    expect(createExtractorPluginHost().supportsAutoScanPageImageReader).toBe(true);
+    const standard = reader(echo);
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: standard });
+    expect(autoScanPageImageReaderProvider()).toBe(standard);
+    const dedicated = reader(echo, { id: "test-auto-scan-reader", estimateJobCostCents: () => 1 });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-auto-scan-plugin", autoScanPageImageReader: dedicated });
+    expect(autoScanPageImageReaderProvider()).toBe(dedicated);
+    const on = { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_SCAN_PAGE_READER: "on" };
+    expect(assertOcrPageReaderConfiguration(on, "vm")).toBe("all");
+    expect(dedicated.assertConfigured).toHaveBeenCalled();
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "second", autoScanPageImageReader: reader(echo, { id: "second-auto-scan" }) }))
+      .toThrow(/Only one Auto scan page image reader/);
+  });
+
+  it("refuses to start the Auto scan route on a dedicated reader that is not ready or cannot estimate its cost", () => {
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: reader(echo) });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "not-ready", autoScanPageImageReader: reader(echo, {
+      id: "test-auto-scan-reader", assertConfigured: () => { throw new Error("auto scan reader is not pinned"); },
+    }) });
+    const on = { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_SCAN_PAGE_READER: "on" };
+    expect(() => assertOcrPageReaderConfiguration(on, "vm")).toThrow(/not pinned/);
+    resetExtractorPluginsForTest();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader-plugin", pageImageReader: reader(echo) });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "no-estimate", autoScanPageImageReader: reader(echo, {
+      id: "test-auto-scan-reader", estimateJobCostCents: undefined,
+    }) });
+    expect(() => assertOcrPageReaderConfiguration(on, "vm")).toThrow(/estimates job cost/);
+    resetExtractorPluginsForTest();
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "bad", autoScanPageImageReader: reader(echo, { id: "Bad Id" }) }))
+      .toThrow(/lowercase id/);
+  });
+
   it("reads usage off a rejection", () => {
     const event = { provider: "p", model: "m", metric: "x", amount: 1, unit: "page", costCents: 1 };
     expect(pageReaderUsageOf(Object.assign(new Error("x"), { [PAGE_READER_USAGE_PROPERTY]: [event, null, { nope: 1 }] }))).toEqual([event]);
@@ -204,6 +284,70 @@ describe("validatePageReadResults", () => {
     ["too many results", [{ key: "a", status: "read", markdown: "x" }, { key: "b", status: "read", markdown: "x" }, { key: "a", status: "read", markdown: "x" }]],
   ])("rejects %s", (_name, raw) => {
     expect(() => validatePageReadResults(raw, keys, 10)).toThrow();
+  });
+  it("accepts a table decline only from a job that offered it", () => {
+    const declined = [{ key: "a", status: "declined", reason: "table" }];
+    expect(validatePageReadResults(declined, keys, 10, { declineTables: true }).get("a")).toEqual({ key: "a", status: "declined", reason: "table" });
+    expect(() => validatePageReadResults(declined, keys, 10)).toThrow(/did not offer/);
+    expect(() => validatePageReadResults([{ key: "a", status: "declined", reason: "figure" }], keys, 10, { declineTables: true })).toThrow(/did not offer/);
+  });
+});
+
+describe("readPageImagesWithProvider table declines", () => {
+  it("offers declines only when asked, and never reads, charges or keeps a declined page", async () => {
+    const state = runState();
+    const offered: boolean[] = [];
+    const provider = reader(async (job) => {
+      offered.push(job.declineTables === true);
+      return {
+        results: job.pages.map((page, index) => index === 0 && job.declineTables
+          ? { key: page.key, status: "declined" as const, reason: "table" as const }
+          : { key: page.key, status: "read" as const, markdown: "Plain words on a scanned page" }),
+        usage: [{ provider: "test-vm", model: "x", metric: "anything", amount: 1, unit: "page", costCents: 0.1 }],
+      };
+    });
+    const pages = [{ pageNumber: 1, imagePath: await png("p1.png") }, { pageNumber: 2, imagePath: await png("p2.png") }];
+    const read: number[] = [];
+    const declined: number[] = [];
+    const accepted: number[] = [];
+    const summary = await readPageImagesWithProvider(pages, provider, ctx(state), {
+      metric: "ocr-page-reader", logTag: "[test]", declineTables: true,
+      acceptsText: (_text, page) => { accepted.push(page.pageNumber); return true; },
+      onDeclined: (page) => declined.push(page.pageNumber),
+      onRead: (page) => read.push(page.pageNumber),
+    });
+    expect(offered).toEqual([true]);
+    expect(summary).toMatchObject({ attempted: 2, replaced: 1, declined: 1, empty: 0, failed: {} });
+    expect(declined).toEqual([1]);
+    expect(read).toEqual([2]);
+    expect(accepted).toEqual([2]);
+    const charged = state.usageLedger.snapshot().filter((event) => event.metadata?.pageNumber === 1 && event.provider === UNIT_CHARGE_PROVIDER);
+    expect(charged).toEqual([]);
+
+    // Not offered: the job carries no declineTables and a decline is an invalid response (no page kept).
+    const strict = runState();
+    const rogue = reader(async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "declined" as const, reason: "table" as const })), usage: [] }));
+    const refused = await readPageImagesWithProvider([{ pageNumber: 1, imagePath: await png("p3.png") }], rogue, ctx(strict), {
+      metric: "ocr-page-reader", logTag: "[test]", onRead: () => { throw new Error("must not read"); },
+    });
+    expect((rogue.read.mock.calls[0]![0] as PageImageReadJob).declineTables).toBeUndefined();
+    expect(refused.failed).toEqual({ "invalid-response": 1 });
+  });
+});
+
+describe("InMemoryPageReaderOrgBudget.settleUnused", () => {
+  it("settles only the organization's own open ticket, at no more than its reservation", async () => {
+    const budget = new InMemoryPageReaderOrgBudget();
+    const mine = await budget.admit({ orgId: "org-a", reserveCents: 45, capCents: 100 });
+    const theirs = await budget.admit({ orgId: "org-b", reserveCents: 45, capCents: 100 });
+    if (!mine.admitted || !theirs.admitted) throw new Error("not admitted");
+    expect(await budget.settleUnused(theirs.ticket, "org-a", 0)).toBe(false);
+    expect(await budget.settleUnused(mine.ticket, "org-b", 0)).toBe(false);
+    expect(await budget.committedCents("org-b")).toBe(45);
+    expect(await budget.settleUnused(mine.ticket, "org-a", 900)).toBe(true);
+    expect(await budget.committedCents("org-a")).toBe(45);
+    expect(await budget.settleUnused(mine.ticket, "org-a", 0)).toBe(false);
+    expect(await budget.committedCents("org-b")).toBe(45);
   });
 });
 
@@ -355,6 +499,31 @@ describe("readPagesWithProvider", () => {
     expect(sent).toEqual(["frame-0004.png"]);
   });
 
+  it("clamps the provider's own caps to the global model image caps: never a PNG over the byte ceiling or the hard edge", async () => {
+    vi.stubEnv("DOCSLURP_VISION_IMAGE_MAX_BYTES", String(1024 * 1024));
+    try {
+      expect(pageReaderImageBounds({ maxImageBytes: 20 << 20 })).toEqual({ maxBytes: 1024 * 1024, maxLongEdgePx: 3072 });
+      expect(pageReaderImageBounds({ maxImageBytes: 512 * 1024, maxLongEdgePx: 2000 })).toEqual({ maxBytes: 512 * 1024, maxLongEdgePx: 2000 });
+      const state = runState();
+      const overBytes = path.join(scratch, "over-bytes.png");
+      await writeFile(overBytes, Buffer.concat([pngHeader(1000, 1000), Buffer.alloc(1024 * 1024)]));
+      // The size the host expects, but over the hard 3072 px edge: the expected-size path is bounded too.
+      const overEdge = await png("over-edge.png", 5000, 50);
+      const fine = await png("fine.png", 1000, 1000);
+      const provider = reader(echo, { maxImageBytes: 20 << 20 });
+      const summary = await readPageImagesWithProvider([
+        { pageNumber: 1, imagePath: overBytes, expect: { width: 1000, height: 1000 } },
+        { pageNumber: 2, imagePath: overEdge, expect: { width: 5000, height: 50 } },
+        { pageNumber: 3, imagePath: fine, expect: { width: 1000, height: 1000 } },
+      ], provider, ctx(state), { metric: "ocr-page-reader", logTag: "[test]", onRead: () => undefined });
+      expect(summary.skipped).toEqual({ "image-refused": 2 });
+      const sent = (provider.read.mock.calls[0]![0] as PageImageReadJob).pages.map((page) => path.basename(page.imagePath));
+      expect(sent).toEqual(["fine.png"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("honours the per-document budget across calls and chunks jobs by maxPagesPerJob", async () => {
     const state = runState();
     const provider = reader(echo, { maxPagesPerJob: 2 });
@@ -421,7 +590,7 @@ describe("readPagesWithProvider", () => {
     expect((await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(missing))).skipped).toEqual({ "budget-ledger-unavailable": 1 });
     const broken = runState();
     broken.pageReaderBudget = {
-      admit: async () => { throw new Error("database down"); }, settle: async () => undefined, releaseUnused: async () => false, committedCents: async () => { throw new Error("database down"); },
+      admit: async () => { throw new Error("database down"); }, settle: async () => undefined, releaseUnused: async () => false, settleUnused: async () => false, committedCents: async () => { throw new Error("database down"); },
     };
     expect((await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(broken))).skipped).toEqual({ "budget-ledger-unavailable": 1 });
     expect(provider.read).not.toHaveBeenCalled();

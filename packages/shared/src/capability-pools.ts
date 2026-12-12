@@ -143,8 +143,8 @@ export const POOL_PROVIDER_REGIONS: Readonly<Record<string, PoolRegionEvidence>>
   friendli: { region: "US", evidence: "provider-docs", source: "https://friendli.ai/privacypolicy", checked: "2026-10-26" },
   // "Your data may be transferred, stored, and processed outside of your jurisdiction, specifically in the United States."
   deepinfra: { region: "US", evidence: "provider-docs", source: "https://deepinfra.com/privacy", checked: "2026-10-26" },
-  // "Specifically, we have servers for the Service in the US."
-  fireworks: { region: "US", evidence: "provider-docs", source: "https://fireworks.ai/privacy-policy", checked: "2026-10-26" },
+  // "Specifically, we have servers for the Service in the US." (re-read 2026-12-09; covers its flex tier, the same service)
+  fireworks: { region: "US", evidence: "provider-docs", source: "https://fireworks.ai/privacy-policy", checked: "2026-12-09" },
   gmicloud: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-10-26" },
   morph: { region: "US", evidence: "openrouter-metadata", source: "https://openrouter.ai/api/v1/providers", checked: "2026-10-26" },
   // `datacenters` lists only the US (or only an EU country) for each of these. A provider listing a country outside the

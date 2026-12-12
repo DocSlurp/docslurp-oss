@@ -1,5 +1,5 @@
 import type { Sql } from "postgres";
-import { deferredProfilesEnabled, documentLadderPolicy, qualityAllowsPageReading, splitTextIntoPagesStrict } from "@docslurp/shared";
+import { deferredProfilesEnabled, documentLadderPolicy, qualityAllowsPageReading, splitTextIntoPagesStrict, splitTextIntoRulePages, type NormalizedFormat } from "@docslurp/shared";
 import { ensurePageRows } from "../deferred/page-ledger.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { runDocumentStage, runDocuments } from "../pipeline/checkpoints.js";
@@ -8,6 +8,21 @@ import type { ArtifactStore } from "../tools/storage.js";
 import { extractTextForEmbedding, estimateTokens } from "./embedding-runtime.js";
 import { indexableDocuments } from "../pipeline/pii-gate.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
+import { TEXT_RULE_FORMATS } from "../lib/text-page-count.js";
+
+/**
+ * The page texts page-index files for a document, or null when its text does not say where its pages are.
+ * Form feeds that describe exactly `pageCount` pages are the pages (PDF and Office extractors write one per page). A
+ * text-rule file (Markdown, plain text, HTML, CSV, JSON, LaTeX) has no structural pages: its page count is the text page
+ * rule over its text, so its text is cut into those virtual pages. Without this, a multi-page text file whose form feeds
+ * do not happen to match its count stored no pages, and on the Text option (no chunks) none of its text was searchable.
+ */
+export function pageIndexTexts(text: string, pageCount: number, format: string | null | undefined): { pages: string[]; alignment: "form-feed" | "text-rule" } | null {
+  const aligned = splitTextIntoPagesStrict(text, pageCount);
+  if (aligned !== null) return { pages: aligned, alignment: "form-feed" };
+  if (format && TEXT_RULE_FORMATS.has(format as NormalizedFormat)) return { pages: splitTextIntoRulePages(text, pageCount), alignment: "text-rule" };
+  return null;
+}
 
 export function buildPageIndexSearchMetadata(pageCount: number): {
   mode: "page-index";
@@ -50,10 +65,11 @@ export class PageIndexStage implements Stage {
           const nativeOnly = !qualityAllowsPageReading(documentLadderPolicy(state.run.pipeline, Math.max(1, document.pageCount)).quality);
           // Fastest indexes its extraction output. Missing extraction must not cause a second read of the source.
           const extracted = await extractTextForEmbedding(document, this.runner, this.storage, markdown, signal, canonical, !nativeOnly);
-          // Page rows only when the text says where each page is: misaligned text is never filed under another
-          // page's number (the document's chunks still index it).
-          const alignedPages = splitTextIntoPagesStrict(extracted.text, document.pageCount);
-          const pageTexts = alignedPages ?? [];
+          // Page rows only when the text says where each page is (or, for a text-rule file, the rule's virtual pages):
+          // misaligned PDF or Office text is never filed under another page's number (the document's chunks still index it).
+          const format = state.artifactLedger.readDocument(document.id, "normalizedFormat");
+          const alignedPages = pageIndexTexts(extracted.text, document.pageCount, format);
+          const pageTexts = alignedPages?.pages ?? [];
 
           const pageRows: Array<{
             id: string;
@@ -97,7 +113,7 @@ export class PageIndexStage implements Stage {
             artifactUri: this.storage.uri(key),
             stats: {
               pages: pageRows.length,
-              pageAlignment: alignedPages === null ? "unknown" : "form-feed",
+              pageAlignment: alignedPages?.alignment ?? "unknown",
               search
             },
           };
