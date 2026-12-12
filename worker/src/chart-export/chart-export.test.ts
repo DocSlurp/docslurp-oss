@@ -1102,6 +1102,27 @@ describe("Office charts on documents without known pages (council round 4, detai
     }
   });
 
+  it("keeps charts beside numbered slides when the deck is stored as one canonical page", async () => {
+    const storage = memoryStorage();
+    const deck = seed(storage, "## Slide 1\n\nA\n\n### Notes\n\nFirst\n\n## Slide 2\n\nB\n\n### Notes\n\nSecond", 1);
+    for (const run of ["first", "again"]) {
+      await exportOnce(storage, deck.ledger, [office("Later plot", 2), office("Earlier plot", 1)], run, PPTX, 1);
+      const after = read<Canonical>(storage, deck.ledger, "canonical-document");
+      const text = after.blocks.map(b => b.text).join("\n");
+      expect(text.match(/## Slide [12]|### Notes|Earlier plot|Later plot/g)).toEqual([
+        "## Slide 1", "Earlier plot", "### Notes", "## Slide 2", "Later plot", "### Notes",
+      ]);
+    }
+  });
+
+  it("does not infer multiple slides from a stray slide heading", async () => {
+    const storage = memoryStorage();
+    const deck = seed(storage, "## Slide 2\n\nA\n\n### Notes\n\nSpeaker", 1);
+    await exportOnce(storage, deck.ledger, [office("Local plot", 1)], "single", PPTX, 1);
+    const after = read<Canonical>(storage, deck.ledger, "canonical-document");
+    expect(after.blocks.map(b => b.text).join("\n")).toMatch(/Local plot[\s\S]*### Notes/);
+  });
+
   it("a pageless chart in a document with known pages is appended unpaged, never onto page 1", async () => {
     const storage = memoryStorage();
     const ledger = seedDocument(storage);

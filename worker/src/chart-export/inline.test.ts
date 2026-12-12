@@ -471,6 +471,9 @@ describe("inline chart plan and host validation", () => {
     // Every inspectable EPUB runs, SVG file or not: charts drawn inline in XHTML have no cheaper signal (council r3 M3).
     expect(inlineChartPlan("epub", zip(0), 1000, () => "")).toEqual({ run: true, packaged: true });
     expect(inlineChartPlan("epub", zip(0, true), 1000, () => "")).toEqual({ run: false, reason: "archive-refused" });
+    const embedded = '<img src="data:image/svg+xml;base64,PHN2Zy8+">';
+    expect(inlineChartPlan("html", text, embedded.length, () => embedded)).toEqual({ run: true, packaged: false });
+    expect(inlineChartPlan("html", text, 32, () => '<img src="plot.svg">')).toEqual({ run: false, reason: "no-signal" });
     expect(inlineChartPlan("json", text, 10, () => "  [1,2]")).toEqual({ run: false, reason: "no-signal" });
     expect(inlineChartPlan("json", text, 10, () => " {\"mark\":\"bar\",\"data\":{}}")).toEqual({ run: true, packaged: false });
     expect(inlineChartPlan("json", text, 10, () => " {\"mark\":\"bar\"}")).toEqual({ run: false, reason: "no-signal" });
