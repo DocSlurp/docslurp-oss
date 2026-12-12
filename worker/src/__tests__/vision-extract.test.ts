@@ -938,6 +938,10 @@ describe("facts-routed table regions through final page assembly", () => {
   const flattened = "Station readings\nStation Reading Change Rank\nNorth 12.4 1.2 1\nSouth 9.8 0.4 2\nWest 7.1 0.9 3\nAll stations reported.";
   const scanTable = "<table><thead><tr><th>Station</th><th>Reading</th><th>Change</th><th>Rank</th></tr></thead><tbody>" +
     "<tr><td>North</td><td>12.4</td><td>1.2</td><td>1</td></tr><tr><td>South</td><td>9.8</td><td>0.4</td><td>2</td></tr><tr><td>West</td><td>7.1</td><td>0.9</td><td>3</td></tr></tbody></table>";
+  const secondScanTable = scanTable.replaceAll("Station", "Depot")
+    .replaceAll("North", "East").replaceAll("South", "Central").replaceAll("West", "Coastal");
+  const secondFlattened = flattened.replaceAll("Station", "Depot")
+    .replaceAll("North", "East").replaceAll("South", "Central").replaceAll("West", "Coastal");
   function output(pageNumber: number, text: string): VisionPageOutput {
     return {
       pageNumber, text, runtime: "openai-compatible", model: "fixture", prompt: "fixture", baseUrl: null,
@@ -948,7 +952,7 @@ describe("facts-routed table regions through final page assembly", () => {
 
   // scan-ragged: the read's header row is one cell short of its body rows. scan-second: the first host answers that there is
   // no table, the second host (the first one avoided) reads it; scan-second-off: DOCSLURP_TABLE_REGION_SECOND_READ=off.
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "figure", "existing", "scan", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -974,7 +978,7 @@ describe("facts-routed table regions through final page assembly", () => {
         : { visionFallback: true, ladder: { maxRung: kind === "smartest" ? "intelligent" : "ocr" } });
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
-      const markdown = scan || image ? flattened
+      const markdown = kind === "scan-multiple" ? `${flattened}\n\n${secondFlattened}` : scan || image ? flattened
         : kind === "existing" || kind === "text" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
       const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
       const region = image ? imageScanTableRegion(flattened)!
@@ -1031,6 +1035,7 @@ describe("facts-routed table regions through final page assembly", () => {
         const first = crop.mock.calls.length === 1;
         // image-unplaced: a misread figure (7.4 for the 7.1 the OCR line holds), so the table cannot take its rows' place.
         const read = output(1, kind === "figure" ? "Empty response." : kind.startsWith("scan-second") && first ? "" : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
+          : kind === "scan-multiple" ? `${scanTable}\n\n${secondScanTable}`
           : kind === "scan-ragged" ? scanTable.replace("<th>Rank</th>", "")
           : scan || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
@@ -1047,7 +1052,8 @@ describe("facts-routed table regions through final page assembly", () => {
       const reads = !["off", "fast", "fastest-default", "image-large"].includes(kind);
       const second = kind === "scan-second";
       expect(crop).toHaveBeenCalledTimes(Number(reads) + Number(second));
-      if (reads) expect(prompts).toEqual(second ? ["table-region", "table-region"] : ["table-region"]);
+      const prompt = scan || image ? "scan-tables" : "table-region";
+      if (reads) expect(prompts).toEqual(second ? [prompt, prompt] : [prompt]);
       // The second read avoids the host whose answer kept nothing.
       expect(avoided).toEqual(second ? [undefined, "Host A"] : reads ? [undefined] : []);
       // Auto's whole-page table reads (scan, text, an uploaded image's whole frame) ask for a smaller render
@@ -1061,6 +1067,11 @@ describe("facts-routed table regions through final page assembly", () => {
       expect(discarded).toBe(Number(["figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
+      if (kind === "scan-multiple") {
+        expect(resolveVisionPromptTemplate(prompt)).toContain("one HTML table per distinct table");
+        expect(page.match(/<table>/g)).toHaveLength(2);
+        expect(page.indexOf("<th>Station</th>")).toBeLessThan(page.indexOf("<th>Depot</th>"));
+      }
       if (kind === "fastest" || kind === "smartest") {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");

@@ -1,3 +1,4 @@
+import { recordPipelineTelemetry, withObservation } from "@docslurp/shared/observability";
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
@@ -1187,8 +1188,30 @@ export class VisionExtractStage implements Stage {
       return kept.join("\n\n");
     };
     const limits = options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit };
-    const read = (reader: VisionReaderChoice = {}) =>
-      this.callVisionOnImage(state, document, { ...selection, prompt: "table-region" }, image, signal, undefined, "region", limits, accept, reader);
+    const prompt = region.source === "scan" && isWholeFrameRegion(region) ? "scan-tables" : "table-region";
+    const read = (reader: VisionReaderChoice = {}) => {
+      const labels = { source: region.source ?? "unknown", prompt, attempt: reader.avoidProvider ? "retry" : "first" };
+      return withObservation({
+        name: "vision.table-region",
+        metadata: labels,
+        result: (result: { output: VisionPageOutput; outcome: string; tablesKept: number }) => ({
+          metadata: { outcome: result.outcome, tablesKept: result.tablesKept },
+        }),
+      }, async () => {
+        try {
+          const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept, reader);
+          const tablesKept = htmlTables(output.text).length;
+          const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
+          recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
+          if (tablesKept) recordPipelineTelemetry("vision.table_region.tables_kept", tablesKept, labels);
+          return { output, outcome, tablesKept };
+        } catch (error) {
+          const outcome = signal?.aborted ? "cancelled" : findVisionGuardStop(error)?.reason ?? "failed";
+          recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
+          throw error;
+        }
+      }).then(({ output }) => output);
+    };
     let output = await read();
     // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
     // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
