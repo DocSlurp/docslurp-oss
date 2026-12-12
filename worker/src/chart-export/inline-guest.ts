@@ -129,7 +129,7 @@ export type InlinePlan = { run: true; packaged: boolean } | { run: false; reason
  *   an escape can only spell them with an escaped ASCII character (`\u00XX`, XX below 0x80).
  * - A non-JSON script region needs the literal `"$schema"`, `"mark"` or `"data"`, or a Plotly call.
  * - A script typed plotly (its array is read as traces), an XML/XHTML-typed script or a `<metadata>` block (their bodies
- *   are entity-decoded first) and an inline `<svg>` always run.
+ *   are entity-decoded first) and inline or base64 SVGs always run.
  */
 const SCHEMA_KEY = /"\$schema"\s*:/;
 const DATA_KEY = /"data"\s*:/;
@@ -137,7 +137,7 @@ const DATA_COMPANION = /"(?:mark|layer|encoding|type|y|values)"\s*:/;
 const ESCAPED_ASCII = /\\u00[0-7][0-9a-fA-F]/;
 const LITERAL_SPEC_KEY = /"\$schema"|"mark"|"data"/;
 const PLOTLY_CALL = /\bPlotly\.(?:newPlot|react|plot)\s*\(/;
-const ALWAYS = /<(?:svg|metadata)\b/i;
+const ALWAYS = /<(?:svg|metadata)\b|data:image\/svg\+xml;base64,/i;
 interface ScriptTypes { any: boolean; plotly: boolean; xml: boolean; json: boolean }
 
 /**

@@ -368,11 +368,16 @@ async function applyVisualGroups(
   const kept = canonical.blocks.filter((block) => !priorUnpaged(block));
   const removedUnpaged = kept.length !== canonical.blocks.length;
 
+  // Some decks arrive as a single canonical page. Its page 1 is the entire deck, not slide 1.
+  const headings = presentation && pageCount === 1
+    ? kept.filter(block => block.type === "heading" && block.text.startsWith("## "))
+    : [];
+  const singlePageDeck = headings.length > 1 && headings.every((block, i) => block.text === "## Slide " + (i + 1));
   const byPage = new Map<number, ExportedVisual[]>();
   const appended: ExportedVisual[] = [];
   for (const visual of args.visuals) {
     if (args.keep.has(visual.id)) continue;
-    if (!pagesKnown || visual.pageNumber === null || visual.pageNumber > pageCount) {
+    if (!pagesKnown || singlePageDeck || visual.pageNumber === null || visual.pageNumber > pageCount) {
       appended.push(visual);
       unpaged.add(visual.id);
     } else {
@@ -421,7 +426,7 @@ async function applyVisualGroups(
   // Measured pages can outnumber slides. A complete sequence of numbered slide headings still
   // gives a safe insertion point without inventing page numbers or moving speaker notes.
   const slots = new Map<number, number>();
-  if (presentation && !pagesKnown) {
+  if (presentation && (!pagesKnown || singlePageDeck)) {
     for (const [index, block] of blocks.entries()) {
       if (block.type !== "heading") continue;
       if (/^## /.test(block.text)) {
