@@ -1277,3 +1277,11 @@ Pre-release: APIs may change, so pin the version you validate in production. MIT
 [![17th Street Labs logo](https://docslurp.io/sponsors/17th-street-labs-readme.svg)](https://17thstreetlabs.com)
 
 [17th Street Labs](https://17thstreetlabs.com) is DocSlurp’s primary sponsor.
+
+### Text-first Markdown
+
+Use `textFirstMarkdown(fullMarkdown, "pdf", nativeMarkdown)` for an optional reading copy.
+Supply only the same version’s native text with the same access and redaction policy, or omit it.
+The helper can substitute a matching text layer on illustrated pages and omit explicit estimated
+chart values. For `"docx"` and `"xlsx"` it omits generated source appendices. Keep the full output
+for search, archival, chart data and formulas. The reading copy can omit content.
