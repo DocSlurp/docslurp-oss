@@ -1088,6 +1088,20 @@ describe("Office charts on documents without known pages (council round 4, detai
     expect(contract.charts.map((c) => [c.id, c.pageNumber])).toEqual([["chart-p3-d1", null]]);
   });
 
+  it("places slide charts before notes even when measured pages outnumber numbered slides", async () => {
+    for (const count of [2, 4]) {
+      const storage = memoryStorage();
+      const deck = seed(storage, "## Slide 1\n\nA\n\n### Notes\n\nSpeaker\n\f\n## Slide 2\n\nB", count);
+      for (const run of ["first", "again"]) {
+        await exportOnce(storage, deck.ledger, [office("Slide chart", 1)], run, PPTX, count);
+        const after = read<Canonical>(storage, deck.ledger, "canonical-document");
+        const text = after.blocks.map(b => b.text).join("\n");
+        expect(text).toMatch(/## Slide 1[\s\S]*Slide chart[\s\S]*### Notes[\s\S]*## Slide 2/);
+        expect(text.match(/Slide chart/g)?.length).toBe(1);
+      }
+    }
+  });
+
   it("a pageless chart in a document with known pages is appended unpaged, never onto page 1", async () => {
     const storage = memoryStorage();
     const ledger = seedDocument(storage);

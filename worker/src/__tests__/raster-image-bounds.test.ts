@@ -158,6 +158,20 @@ describe("raster uploads for a model", () => {
     expect(a.page.artifactKey).toBe(b.page.artifactKey);
   });
 
+  it("reuses a fit published while a slower caller downloads the same source", async () => {
+    const document = upload("late-download", png(6000, 8000, 4 * MiB));
+    const download = sourceStorage.downloadToTempFile;
+    vi.spyOn(sourceStorage, "downloadToTempFile").mockImplementationOnce(async (key, pattern) => {
+      // The other request completes and leaves the in-flight map before this download returns.
+      await render(document, { model: true });
+      return download(key, pattern);
+    });
+    const late = await render(document, { model: true });
+    expect(downscale).toHaveBeenCalledOnce();
+    expect(late.page).toMatchObject({ cacheHit: true, sizeBytes: FITTED_BYTES });
+    expect(late.pushUsage).not.toHaveBeenCalled();
+  });
+
   it("keeps fits of identical bytes in two organizations under each document's own key", async () => {
     const bytes = png(6000, 8000, 30 * MiB);
     const a = await render(upload("doc-org-a", bytes, "image/png", "org-a"), { model: true });

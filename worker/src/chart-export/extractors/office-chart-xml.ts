@@ -407,13 +407,30 @@ export function workbookResolver(pkg: ZipPackage, budget: CellBudget = cellBudge
 
 function slideOfChart(pkg: ZipPackage): Map<string, number> {
   const out = new Map<string, number>();
+  // Part names survive slide reordering. Only the presentation list gives display order.
+  const order = new Map<string, number>();
+  if (pkg.names.includes("ppt/presentation.xml")) {
+    try {
+      const list = firstChild(rootElement(parseXml(pkg.readText("ppt/presentation.xml"))), "sldIdLst");
+      if (list) {
+        const rels = relsMap(pkg, "ppt/_rels/presentation.xml.rels");
+        for (const [i, slide] of elementChildren(list, "sldId").entries()) {
+          const rel = rels.get(slide.attrs["r:id"] ?? "");
+          const part = rel && resolvePartPath("ppt/presentation.xml", rel.target);
+          if (!part || order.has(part)) return out;
+          order.set(part, i + 1);
+        }
+      }
+    } catch { return out; }
+  }
   for (const name of pkg.names) {
     const m = /^ppt\/slides\/_rels\/slide([0-9]{1,6})\.xml\.rels$/.exec(name);
     if (!m) continue;
     try {
       for (const { target } of relsMap(pkg, name).values()) {
         const part = resolvePartPath(`ppt/slides/slide${m[1]}.xml`, target);
-        if (part && CHART_PART.test(part) && !out.has(part)) out.set(part, Number(m[1]));
+        const number = order.size ? order.get(`ppt/slides/slide${m[1]}.xml`) : Number(m[1]);
+        if (number && part && CHART_PART.test(part) && !out.has(part)) out.set(part, number);
       }
     } catch { /* a broken rels file only loses the slide number */ }
   }
