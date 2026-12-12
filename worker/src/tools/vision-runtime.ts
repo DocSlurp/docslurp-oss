@@ -187,6 +187,8 @@ export const visionPromptTemplates = {
   // diagrams and photos that the facts' table shape matched from being written as tables.
   "table-region":
     "Transcribe the visible table as a single HTML table. Use thead for header rows and th for header cells, including row headers. Preserve merged cells with rowspan and colspan. Emit an empty cell for each visible blank, and do not emit cells for slots covered by a span. Copy cell text as shown. Output only the table, without a caption, surrounding prose, or a code fence. If there is no table, return an empty response. If the image is a figure, diagram, chart, chemical structure, illustration or photo rather than a grid of data values in rows and columns, return an empty response.",
+  "scan-tables":
+    "Transcribe every visible data table on this scanned page. Return one HTML table per distinct table, in page reading order. Inspect the entire page, including small tables, loosely spaced rows, and tables below paragraphs. Do not merge distinct tables or split a continuous table. Use thead and th for headers, including row labels. Preserve rowspans, colspans, blank cells, printed dashes, signed values, and units. Put a printed units line into a spanning header row when it applies to the whole table. Copy cells verbatim. Output only HTML tables with no captions, prose, or code fences. If there are no data tables, return an empty response. Do not turn figures, charts, diagrams, illustrations, or photos into tables.",
   "chart-data":
     "This image is a chart or graph. Transcribe its title, axis labels and units, and every data series as a GitHub-flavored markdown table of the plotted values. Keep printed values distinct from visual readings." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
   diagram:
