@@ -60,8 +60,9 @@ export type RasterEngineName = "pdftoppm" | "native-pdf";
 /** Per-process memo of raster uploads' fit decisions (by document, source, edge and budget), so repeated stages skip the header read. */
 const RASTER_FIT_REASON_MEMO_MAX = 4_096;
 const rasterFitReasonMemo = new Map<string, RasterFitReason | null>();
+type RasterFitOutcome = { sizeBytes: number; widthPx: number; heightPx: number } | { cachedBytes: number } | null;
 /** Raster-upload fits in flight in this process, by their document-scoped artifact key: concurrent misses share one VM job. */
-const rasterFitsInFlight = new Map<string, Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null>>();
+const rasterFitsInFlight = new Map<string, Promise<RasterFitOutcome>>();
 
 /**
  * PDF_RASTER_ENGINE=pdftoppm|native-pdf (default pdftoppm). Native renders run inside the worker process,
@@ -648,7 +649,7 @@ export class PdfRasterCache {
    * checked by magic bytes, exact size, its bounded frame header and the provider's bounded record (lib/raster-fit.ts).
    * Returns null only in local development with no provider (nothing stored). Concurrent calls for one key share one fit.
    */
-  private fitImageToKey(args: Parameters<PdfRasterCache["runImageFit"]>[0]): Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null> {
+  private fitImageToKey(args: Parameters<PdfRasterCache["runImageFit"]>[0]): Promise<RasterFitOutcome> {
     let inFlight = rasterFitsInFlight.get(args.key);
     if (!inFlight) {
       inFlight = this.runImageFit(args).finally(() => rasterFitsInFlight.delete(args.key));
@@ -667,7 +668,11 @@ export class PdfRasterCache {
     reason: RasterFitReason;
     recordUsage?: (event: UsageEvent) => void;
     signal?: AbortSignal;
-  }): Promise<{ sizeBytes: number; widthPx: number; heightPx: number } | null> {
+  }): Promise<RasterFitOutcome> {
+    // A slower source download can outlive another request's entire fit. Recheck inside the
+    // shared promise so a stale miss cannot launch another VM job after that promise settled.
+    const cachedBytes = await this.storage.objectSize(args.key);
+    if (cachedBytes !== null) return { cachedBytes };
     const scratch = await mkdtemp(path.join(tmpdir(), "docslurp-raster-fit-"));
     try {
       const output = path.join(scratch, "fit.jpg");
@@ -770,7 +775,7 @@ export class PdfRasterCache {
     let engineName: RasterEngineName = resolved.name;
     const existing = new Map<number, number | null>();
     await Promise.all(pageNumbers.map(async (pageNumber) => {
-      existing.set(pageNumber, fit && cachedFit !== null ? cachedFit : await this.storage.objectSize(keys.get(pageNumber)!));
+      existing.set(pageNumber, fit ? cachedFit : await this.storage.objectSize(keys.get(pageNumber)!));
     }));
     // A prior VM capacity fallback may have published the PNG under its own extension.
     if (webpEffort) await Promise.all(pageNumbers.filter(page => existing.get(page) === null).map(async page => {
@@ -796,7 +801,8 @@ export class PdfRasterCache {
           const stored = await this.fitImageToKey({ document: args.document, input: source.path, key: keys.get(1)!, pageNumber: 1, maxLongEdgePx: fitEdge,
             maxBytes, reason: fitReason!, ...(args.rasterFit?.recordUsage ? { recordUsage: args.rasterFit.recordUsage } : {}), ...(args.signal ? { signal: args.signal } : {}) });
           if (!stored) throw new Error("Raster fit unavailable for a fitted key");
-          generated.set(1, stored);
+          if ("cachedBytes" in stored) existing.set(1, stored.cachedBytes);
+          else generated.set(1, stored);
         } else if (!isPdf) {
           const bytes = await readFile(source.path);
           await this.storage.putBytes(keys.get(1)!, bytes, outputMimeType);
