@@ -356,6 +356,7 @@ async function applyVisualGroups(
   const contract = extractionContractSchema.parse(contractJson);
   const canonical = canonicalDocumentSchema.parse(canonicalJson);
   const pageCount = Math.max(1, canonical.stats.pageCount);
+  const presentation = document.mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation";
   const pagesKnown = canonical.blocks.some((block) => block.pageNumber !== null);
 
   // The previous export's unpaged groups, by the group recorded on their blocks.
@@ -367,11 +368,16 @@ async function applyVisualGroups(
   const kept = canonical.blocks.filter((block) => !priorUnpaged(block));
   const removedUnpaged = kept.length !== canonical.blocks.length;
 
+  // Some decks arrive as a single canonical page. Its page 1 is the entire deck, not slide 1.
+  const headings = presentation && pageCount === 1
+    ? kept.filter(block => block.type === "heading" && block.text.startsWith("## "))
+    : [];
+  const singlePageDeck = headings.length > 1 && headings.every((block, i) => block.text === "## Slide " + (i + 1));
   const byPage = new Map<number, ExportedVisual[]>();
   const appended: ExportedVisual[] = [];
   for (const visual of args.visuals) {
     if (args.keep.has(visual.id)) continue;
-    if (!pagesKnown || visual.pageNumber === null || visual.pageNumber > pageCount) {
+    if (!pagesKnown || singlePageDeck || visual.pageNumber === null || visual.pageNumber > pageCount) {
       appended.push(visual);
       unpaged.add(visual.id);
     } else {
@@ -392,7 +398,9 @@ async function applyVisualGroups(
       const { text, removed } = stripVisualGroups(pagesText[pageNumber - 1] ?? "", args.strip);
       const blocks = args.nonce ? visuals.map((v) => wrapVisualGroup(v.id, args.nonce!, args.blockFor(v))).filter(Boolean) : [];
       if (removed.length === 0 && blocks.length === 0) return [];
-      const markdown = [text, ...blocks].filter((part) => part.trim()).join("\n\n");
+      const notes = presentation ? /^### Notes[ \t]*$/m.exec(text)?.index : undefined;
+      const parts = notes === undefined ? [text, ...blocks] : [text.slice(0, notes).trimEnd(), ...blocks, text.slice(notes)];
+      const markdown = parts.filter((part) => part.trim()).join("\n\n");
       if (!markdown.trim()) return [];
       return [{
         pageNumber,
@@ -415,14 +423,33 @@ async function applyVisualGroups(
 
   // Unpaged: the document's other unpaged blocks as they were, then the new groups appended at the end.
   const blocks = [...base.blocks, ...kept.filter((block) => block.pageNumber === null)];
+  // Measured pages can outnumber slides. A complete sequence of numbered slide headings still
+  // gives a safe insertion point without inventing page numbers or moving speaker notes.
+  const slots = new Map<number, number>();
+  if (presentation && (!pagesKnown || singlePageDeck)) {
+    for (const [index, block] of blocks.entries()) {
+      if (block.type !== "heading") continue;
+      if (/^## /.test(block.text)) {
+        if (block.text !== "## Slide " + (slots.size + 1)) { slots.clear(); break; }
+        if (slots.get(slots.size) === blocks.length) slots.set(slots.size, index);
+        slots.set(slots.size + 1, blocks.length);
+      } else if (block.text === "### Notes" && slots.size && slots.get(slots.size) === blocks.length) {
+        slots.set(slots.size, index);
+      }
+    }
+  }
+  const inserts = new Map<number, CanonicalBlock[]>();
   let order = blocks.reduce((max, block) => Math.max(max, block.order), -1) + 1;
   for (const visual of args.nonce ? appended : []) {
     const markdown = wrapVisualGroup(visual.id, args.nonce!, args.blockFor(visual));
     if (!markdown) continue;
     const parsed = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "chart-export" });
     const provenance = { kind: "specialist-append", adapter: "chart-export", model: model([visual]), confidence: 1, confidenceBasis: "specialist", reason: "chart-export-append-unpaged", artifactUri: null };
+    const at = visual.source === "office-chart-xml" && visual.pageNumber !== null ? slots.get(visual.pageNumber) : undefined;
+    const target = at === undefined ? blocks : inserts.get(at) ?? [];
+    if (at !== undefined) inserts.set(at, target);
     parsed.blocks.forEach((block, index) => {
-      blocks.push({
+      target.push({
         ...block,
         id: `${document.id}:chart-export:${visual.id}:${index.toString().padStart(4, "0")}`,
         order: order++,
@@ -431,6 +458,15 @@ async function applyVisualGroups(
         metadata: { ...block.metadata, extractor: "chart-export", provenance, [UNPAGED_GROUP_KEY]: { id: visual.id, nonce: args.nonce } },
       });
     });
+  }
+  if (inserts.size) {
+    const placed: CanonicalBlock[] = [];
+    for (let i = 0; i <= blocks.length; i++) {
+      for (const block of inserts.get(i) ?? []) placed.push(block);
+      if (blocks[i]) placed.push(blocks[i]!);
+    }
+    blocks.length = 0;
+    placed.forEach((block, i) => blocks.push({ ...block, order: i }));
   }
   const unpagedChanged = removedUnpaged || blocks.length !== base.blocks.length + kept.filter((block) => block.pageNumber === null).length;
   // Rebuild Markdown and the contract from the final blocks (no replacement: nothing else is re-parsed).

@@ -380,8 +380,7 @@ export function analyzeSvgChart(root: XmlElement, work: MarkerWork = { pairTests
   return prepared.complete(withoutVertexMarkers(prepared.markers, prepared.lines, work));
 }
 
-export function prepareSvgChart(root: XmlElement, extraTexts: readonly TextPrim[] = []): PreparedSvgChart {
-  const scene = buildScene(root);
+export function prepareSvgChart(root: XmlElement, extraTexts: readonly TextPrim[] = [], scene = buildScene(root)): PreparedSvgChart {
   // Text placed beside the SVG (a PDF figure's words): read exactly like the SVG's own <text>.
   if (extraTexts.length) scene.texts.push(...extraTexts);
   const generator = detectGenerator(scene);
@@ -650,4 +649,53 @@ function buildDigest(d: {
   let s = out.join("\n");
   if (s.length > max) s = `${s.slice(0, max - 2)} …`;
   return s;
+}
+
+/** Separate small multiples and twin axes. Never calibrate one subplot against a neighbour's ticks. */
+export function panelLines(scene: Scene): SvgChartAnalysis[] | null {
+  if (!scene.lines.some(l => /\bmatplotlib\.axis_\d+\b/.test(l.groups))) return null;
+  const panels = new Map<string, Scene>();
+  for (const p of [...scene.lines, ...scene.texts]) {
+    const id = /\baxes_\d+\b/.exec(p.groups)?.[0];
+    if (!id) continue;
+    if (!panels.has(id)) panels.set(id, { ...scene, lines: [], texts: [], points: [], rects: [] });
+    if (panels.size > 32) return null;
+    const panel = panels.get(id)!;
+    if (p.kind === "line") panel.lines.push(p);
+    else panel.texts.push(p);
+  }
+  if (panels.size < 2) return null;
+  const legend = scene.texts.filter(inLegend);
+  if (legend.length > 32) return null;
+  const keys = findLegend(legend, scene, new Set());
+  const strokes = scene.lines.filter(l => !inAxis(l) && !inLegend(l) && /\bline2d_\d+\b/.test(l.groups));
+  const plots: SvgChartAnalysis[] = [];
+  for (const panel of panels.values()) {
+    const lines = panel.lines.filter(l => !inAxis(l) && !inLegend(l) && /\bline2d_\d+\b/.test(l.groups));
+    const line = lines[0];
+    if (lines.length !== 1 || !line?.stroke || line.closed || line.curves || line.points.length < 3 || line.points.length > 512) return null;
+    const yt = matplotlibTicks(panel, "y");
+    if (yt.length < 3 || yt.length > 128 || yt.some(t => t.value === null)) return null;
+    const scale = fitScale(yt);
+    if (!scale || scale.kind !== "linear" || scale.n !== yt.length || scale.residual > 0.0001) return null;
+    const local = findLegend(panel.texts.filter(inLegend), panel, new Set());
+    const shared = strokes.filter(l => l.stroke === line.stroke).length === 1 ? keys : [];
+    const title = local.find(k => k.color === line.stroke)?.name ??
+      shared.find(k => k.color === line.stroke)?.name ??
+      panel.texts.find(t => !inAxis(t) && !inLegend(t) && !t.rotated)?.text;
+    if (!title) return null;
+    const xt = matplotlibTicks(panel, "x").sort((a,b) => a.pos - b.pos);
+    const dx = line.points[1]![0] - line.points[0]![0];
+    if (dx <= 0 || line.points.some(([x], i) => Math.abs(x - line.points[0]![0] - dx * i) > 0.01)) return null;
+    // Unlabelled intervals remain ordinal. Do not invent missing dates or borrow another panel's labels.
+    const labelled = xt.length === line.points.length && xt.every((t,i) => Math.abs(t.pos - line.points[i]![0]) < 0.01);
+    const points = line.points.map(([,y], i) => ({
+      x: labelled ? xt[i]!.label : String(i + 1), y: roundTo(scale.inv(y), scale),
+    }));
+    if (points.some(p => !Number.isFinite(p.y) || p.y < scale.min - scale.step || p.y > scale.max + scale.step)) return null;
+    plots.push({ generator: "matplotlib", digest: null, confidence: 0.91, reason: null,
+      spec: { title, chartType: "line", xAxis: { scale: "band", label: labelled ? null : "Observation" },
+        yAxis: { scale: "linear", unit: scale.unit }, series: [{ name: title, points }] } });
+  }
+  return plots;
 }
