@@ -670,7 +670,9 @@ function buildEvidencePages(
     // extractor encoding facts may add a read (never remove one): a read of their own, or a table-unreliable read on a table
     // route only they added. Either is capped per document (capEncodingReadPages); a capped page is the page as it is
     // without the encodings (its route, hint and decision), so it neither reads nor carries their vision-rescue hint.
-    const withEncoding = encodingReadDecision(baseDecision, encodings);
+    // Never replace an existing crop or a table repair with an optional whole-page formula read.
+    const mathText = region || tableRegion || layout?.mixedRasterRegion || page.route === "table-heavy" ? "" : nativeText;
+    const withEncoding = encodingReadDecision(baseDecision, encodings, mathText);
     const finished = finishEvidencePage(page, withEncoding);
     if (tableRegion && (tableRegion.source === "scan" || !finished.ocrDecision?.authorized)) {
       // The scan's whole-page read was its OCR during extraction: the region is the only further read, never a second page read.
@@ -707,6 +709,7 @@ function buildEvidencePages(
       ...finished,
       [ENCODING_UNCAPPED]: {
         page: { ...declined, signals: [...declined.signals, ENCODING_READ_CAPPED_SIGNAL] },
+        flattened: withEncoding.signals.includes(FLATTENED_MATH_SIGNAL),
         noNativeText: (words ?? 0) === 0,
         unreadable: encodings?.unreadableMathGlyphs ?? 0,
       },
@@ -755,16 +758,19 @@ const ENCODING_UNCAPPED = Symbol("encoding-read-uncapped");
 /**
  * At most encodingReadPageCap(pageCount) pages of a document are read because extractor encoding facts alone asked for it
  * (math only a read recovers, tables drawn as outlines): pages with no native text first, then the most unreadable math
- * glyphs, then page order. The rest keep the decision they had without the encodings (signal `encoding-read-capped`);
+ * glyphs, then page order. Flattened formulas use only leftover slots. The rest keep the decision they had without the encodings (signal `encoding-read-capped`);
  * the capped pages are logged.
  */
 function capEncodingReadPages(pages: AdaptivePageRoutingEntry[], pageCount: number): AdaptivePageRoutingEntry[] {
-  type Uncapped = { page: AdaptivePageRoutingEntry; noNativeText: boolean; unreadable: number };
+  type Uncapped = { page: AdaptivePageRoutingEntry; flattened: boolean; noNativeText: boolean; unreadable: number };
   type Capped = AdaptivePageRoutingEntry & { [ENCODING_UNCAPPED]?: Uncapped };
   const reads = (pages as Capped[])
     .map((page, index) => ({ index, uncapped: page[ENCODING_UNCAPPED] }))
     .filter((entry): entry is { index: number; uncapped: Uncapped } => entry.uncapped !== undefined)
-    .sort((a, b) => Number(b.uncapped.noNativeText) - Number(a.uncapped.noNativeText) || b.uncapped.unreadable - a.uncapped.unreadable || a.index - b.index);
+    .sort((a, b) =>
+      Number(a.uncapped.flattened) - Number(b.uncapped.flattened) ||
+      Number(b.uncapped.noNativeText) - Number(a.uncapped.noNativeText) ||
+      b.uncapped.unreadable - a.uncapped.unreadable || a.index - b.index);
   const cap = encodingReadPageCap(pageCount);
   const dropped = new Set(reads.slice(cap).map(({ index }) => index));
   if (dropped.size) {
@@ -813,6 +819,7 @@ export function stricterReadBudget(a: "encoding-read" | "table-rescue" | null | 
 }
 export const ENCODING_MATH_GRID_SIGNAL = "encoding-math-grid";
 export const ENCODING_RASTER_TABLE_SIGNAL = "encoding-table-raster-candidate";
+const FLATTENED_MATH_SIGNAL = "encoding-math-read:flattened";
 export const ENCODING_MATH_READ_SIGNAL = "ocr-authorized:encoding-math-unreadable";
 export const ENCODING_TABLE_READ_SIGNAL = "ocr-authorized:encoding-table-outlines";
 
@@ -823,21 +830,42 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
 }
 
 /**
+ * A selectable layer can have perfectly readable glyphs but lose the layout of formulas.
+ * Require both dense operators and repeated relations, including structural symbols beyond
+ * minus signs and comparisons. Preserve authored math, tables and code. Never infer math
+ * from Greek prose, numeric columns or a handful of scientific units alone.
+ */
+function flattenedMath(text: string): boolean {
+  if (!text || text.length > PAGE_SCAN_MAX_CHARS ||
+      /[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(text)) return false;
+  return countMatches(text, /[\u2200-\u22ff]/g) >= 12 &&
+    hasDistinctTerms(text, /[\u2200-\u22ff]/g, 2) &&
+    countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g) >= 4 &&
+    countMatches(text, /[∀∃∅∇∈∉∋∏∑√∞∫∂∧∨∩∪⊂⊆⊃⊇⊕⊗]/g) >= 3;
+}
+
+/**
  * The page-image decision with extractor encoding facts added (evidence routing; `encodings` only when encoding routing is
  * on and the page's encodings are known). Facts can add a read, never remove one:
  * - math only a read recovers (raster strips, glyph outlines, Type 3 bitmap fonts; unmapped math glyphs when the run did
  *   not read math and the page has no TeX or MathML source): the page is read;
+ * - dense math flattened into plain glyphs without TeX delimiters can use a remaining encoding slot;
  * - a table drawn as glyph outlines: the page is read;
  * - a raster image shaped like a table is a candidate only (charts and logos match too): a signal, no read.
  * Executors read whole pages here; extractor math regions (full level) are not yet a read scope.
  */
-export function encodingReadDecision(decision: AdaptiveOcrDecision, encodings: PageEncodingRoute | null): AdaptiveOcrDecision {
+export function encodingReadDecision(decision: AdaptiveOcrDecision, encodings: PageEncodingRoute | null, nativeText = ""): AdaptiveOcrDecision {
   if (!encodings || decision.authorized) return decision;
   if (encodings.math === "vision") {
     return { authorized: true, confidence: Math.max(decision.confidence, 0.75), signals: [...decision.signals, ENCODING_MATH_READ_SIGNAL, `encoding-math-read:${encodingMathVisionFlags(encodings).join("+")}`] };
   }
   if (encodings.table === "vision") {
     return { authorized: true, confidence: Math.max(decision.confidence, 0.72), signals: [...decision.signals, ENCODING_TABLE_READ_SIGNAL, encodingTableSignal(encodings)] };
+  }
+  if (encodings.math === "text" && encodings.table === "none" && !encodings.rasterTableCandidate &&
+      encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math") &&
+      flattenedMath(nativeText)) {
+    return { authorized: true, confidence: Math.max(decision.confidence, 0.75), signals: [...decision.signals, ENCODING_MATH_READ_SIGNAL, FLATTENED_MATH_SIGNAL] };
   }
   return decision;
 }

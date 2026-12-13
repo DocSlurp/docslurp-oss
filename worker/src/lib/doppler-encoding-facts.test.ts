@@ -419,6 +419,66 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect(encodingReadDecision(declined, route([], [])).authorized).toBe(false);
   });
 
+  it("rescues dense flattened formulas only on an aligned text-math page without a source", () => {
+    const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
+    const noRead = { authorized: false, confidence: 0.4, signals: [] };
+    const math = route(["text-math"], [], true);
+    const read = encodingReadDecision(noRead, math, text);
+    expect(read.signals).toContain("encoding-math-read:flattened");
+    expect(encodingReadDecision(noRead, math, text + " |x| ≤ 1").authorized).toBe(true);
+    expect(read.authorized).toBe(true);
+    for (const keep of [null, route([], []), route(["actualtext-tex", "text-math"], []), route(["text-math"], ["booktabs"]),
+      route(["text-math"], ["raster-table-like"]), route(["math-font-no-unicode"], [], true)]) {
+      expect(encodingReadDecision(noRead, keep, text)).toBe(noRead);
+    }
+    for (const keep of ["", prose, "∈".repeat(40), "α ≤ β − γ = δ ".repeat(20), "$x$ " + text, "\\[f(x)\\] " + text,
+      "<table>" + text, "| x | y |\n| --- | --- |\n" + text, "```\n" + text, text.repeat(500)]) {
+      expect(encodingReadDecision(noRead, math, keep)).toBe(noRead);
+    }
+    const pageCount = 40;
+    const pages = (encodingRouting: boolean) => buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc", filename: "doc.pdf", text: Array(pageCount).fill(text).join("\n\f\n"), pageCount,
+      evidence: { source: "canonical-document", artifactUri: "s3://x" }, routingV2: true, encodingRouting,
+      pageLayout: new Map(Array.from({ length: pageCount }, (_, i) => [i + 1, walkerPage({ encodings: math })])),
+    }).pages;
+    const kept = pages(true).filter(p => p.ocrDecision?.authorized);
+    expect(kept).toHaveLength(encodingReadPageCap(pageCount));
+    expect(kept.every(p => p.ocrDecision?.signals.includes(ENCODING_READ_ONLY_SIGNAL))).toBe(true);
+    expect(pages(false).some(p => p.ocrDecision?.authorized)).toBe(false);
+  });
+
+  it("keeps the table crop decision even after the region budget is exhausted", () => {
+    const count = 40;
+    const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
+    for (const source of ["scan", "raster"] as const) {
+      const layout = walkerPage({
+        encodings: route(["stacked-math"], []),
+        mixedRasterRegion: { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table", source },
+      });
+      const pages = buildAdaptiveRoutingDecisionSurface({
+        documentId: "doc", filename: "doc.pdf", text: Array(count).fill(text).join("\f"), pageCount: count,
+        evidence: { source: "canonical-document", artifactUri: "s3://x" }, routingV2: true, encodingRouting: true, tableRegions: true,
+        pageLayout: new Map(Array.from({ length: count }, (_, i) => [i + 1, layout])),
+      }).pages;
+      expect(pages[0]?.mixedRasterRegion).toEqual(layout.mixedRasterRegion);
+      expect(pages.some(p => p.ocrDecision?.authorized)).toBe(false);
+    }
+  });
+
+  it("never displaces a mandatory encoding read for flattened math", () => {
+    const n = 6;
+    const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
+    const pages = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc", filename: "doc.pdf", text: Array(n).fill(text).join("\f"), pageCount: n,
+      evidence: { source: "canonical-document", artifactUri: "s3://x" }, routingV2: true, encodingRouting: true,
+      pageLayout: new Map(Array.from({ length: n }, (_, i) => [i + 1, walkerPage({
+        words: i === n - 1 ? 60 : 0, encodings: route([i === n - 1 ? "glyph-outlines" : "text-math"], []),
+      })])),
+    }).pages;
+    expect(pages.at(-1)?.ocrDecision?.signals).toContain("encoding-math-read:glyph-outlines");
+    expect(pages.filter(p => p.ocrDecision?.authorized)).toHaveLength(encodingReadPageCap(n));
+  });
+
   it("flag off: stored encodings change nothing", () => {
     const layout = walkerPage({ encodings: route(["raster-strips"], ["booktabs"]) });
     const off = surface(layout, false);
