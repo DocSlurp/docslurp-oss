@@ -6,7 +6,7 @@ DocSlurp uses Better Auth's native magic-link plugin for existing-account sign-i
 
 Set `RESEND_API_KEY` and `EMAIL_FROM` using the existing authentication email configuration. Both values must be present; otherwise the plugin and UI option are disabled. Set `BETTER_AUTH_URL` (or `APP_URL`) to the canonical public auth origin. That origin must serve the frontend `/auth/magic-link` page and proxy `/api/auth/*` to the server. Production requires HTTPS. No new schema migration or dependency is required.
 
-Links expire in five minutes, work once, and do not create accounts. Registration remains a separate flow. Password, email-verification codes, passkeys and company sign-in remain available as configured.
+Links expire in 30 minutes, work once, and do not create accounts. Registration remains a separate flow. Password, email-verification codes, passkeys and company sign-in remain available as configured.
 
 ## Flow and API
 
