@@ -279,7 +279,10 @@ evidence against a table. Exactly what they can change:
   recovers (`ocr-authorized:encoding-math-unreadable`): raster strips, glyph outlines, Type 3 bitmap fonts, and unmapped
   math glyphs when the run did not read math, the page has no TeX or MathML source (today only `actualtext-tex`; the other
   source bits are reserved) and at least 16 glyphs are unreadable
-  (`encodingCounts` bucket 5). Read reason `encoding`.
+  (`encodingCounts` bucket 5). A text-math page with dense operators and repeated relations but no math markup
+  can also use a remaining slot when the text layer has flattened the formulas (`encoding-math-read:flattened`).
+  This requires aligned page text and skips known tables and pages with embedded formula sources. Other encoding
+  reads have priority. Read reason `encoding`.
 - **Cap those reads:** at most `encodingReadPageCap(pages)` pages a document (the table-leak cap's shape: 3 plus 5% of the
   pages, at most 20) are read because of the encodings: their own reads, and table-unreliable reads on a table route only
   they added. Pages with no native text go first, then the most unreadable math glyphs, then page order. The rest are the
