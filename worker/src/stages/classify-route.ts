@@ -831,16 +831,21 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
 
 /**
  * A selectable layer can have perfectly readable glyphs but lose the layout of formulas.
- * Require both dense operators and repeated relations, including structural symbols beyond
+ * Require repeated relations and structural symbols beyond
  * minus signs and comparisons. Preserve authored math, tables and code. Never infer math
  * from Greek prose, numeric columns or a handful of scientific units alone.
  */
 function flattenedMath(text: string): boolean {
   if (!text || text.length > PAGE_SCAN_MAX_CHARS ||
       /[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(text)) return false;
-  return countMatches(text, /[\u2200-\u22ff]/g) >= 12 &&
+  const relations = countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g);
+  if (relations < 3) return false;
+  // A single integral, radical or summation can lose its structure even when
+  // the surrounding notation uses mostly ASCII relations.
+  if (/[∑∫√∂∇∏]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
+  return relations >= 4 &&
+    countMatches(text, /[\u2200-\u22ff]/g) >= 12 &&
     hasDistinctTerms(text, /[\u2200-\u22ff]/g, 2) &&
-    countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g) >= 4 &&
     countMatches(text, /[∀∃∅∇∈∉∋∏∑√∞∫∂∧∨∩∪⊂⊆⊃⊇⊕⊗]/g) >= 3;
 }
 
