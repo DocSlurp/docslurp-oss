@@ -447,6 +447,17 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect(pages(false).some(p => p.ocrDecision?.authorized)).toBe(false);
   });
 
+  it("recovers sparse structural symbols surrounded by ASCII relations", () => {
+    const declined = { authorized: false, confidence: 0.4, signals: [] };
+    const text = prose + "\n" + "F(x) = ∫ f(x) dx, F(0) = 0 and F(1) = 1.";
+    const math = route(["text-math"], [], true);
+    expect(encodingReadDecision(declined, math, text).signals).toContain("encoding-math-read:flattened");
+    expect(encodingReadDecision(declined, math, prose + " F(x) = ∫ f(x) dx")).toBe(declined);
+    expect(encodingReadDecision(declined, math, text.replace("∫", ""))).toBe(declined);
+    expect(encodingReadDecision(declined, route([], []), text)).toBe(declined);
+    expect(encodingReadDecision(declined, route(["text-math"], ["booktabs"]), text)).toBe(declined);
+  });
+
   it("keeps the table crop decision even after the region budget is exhausted", () => {
     const count = 40;
     const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
