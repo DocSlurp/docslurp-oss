@@ -1,13 +1,29 @@
+import { FULL_PAGE_SCAN_SIGNAL } from "../lib/scan-vision-model.js";
 import { BLANK_PAGE_SIGNAL, DRAWN_CONTENT_SIGNAL, GARBLED_TEXT_LAYER_SIGNAL, TEXT_LAYER_DISAGREES_SIGNAL, type AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { describe, expect, it } from "vitest";
 
 import type { PageImageEvidence } from "../lib/page-image-evidence.js";
-import { classifyAdaptivePage, pageReadReason, parsePageLayoutFacts, summarizeRoutingDecisions } from "./classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, classifyAdaptivePage, pageReadReason, parsePageLayoutFacts, summarizeRoutingDecisions } from "./classify-route.js";
 
 const page = (pageNumber: number, ocrDecision?: { authorized: boolean; signals: string[] }) =>
   ({ pageNumber, ocrDecision: ocrDecision && { confidence: 0.9, ...ocrDecision } }) as unknown as AdaptivePageRoutingEntry;
 const evidence = (pageNumber: number, extra: Partial<PageImageEvidence> = {}): PageImageEvidence =>
   ({ pageNumber, wordCount: 0, imageCount: 0, imageCoverage: 0, largestImageCoverage: 0, ...extra });
+
+describe("whole-page scan evidence", () => {
+  const scan = (extra: Partial<PageImageEvidence>) => buildAdaptiveRoutingDecisionSurface({
+    documentId: "doc", filename: "doc.pdf", text: "", pageCount: 1,
+    evidence: { source: "canonical-document", artifactUri: "s3://example" }, routingV2: true,
+    pageImageEvidence: new Map([[1, evidence(1, extra)]]),
+  }).pages[0];
+
+  it("marks a known page-sized raster with no visible text", () => {
+    expect(scan({ imageCount: 1, largestImageCoverage: 0.95 }).signals).toContain(FULL_PAGE_SCAN_SIGNAL);
+    expect(scan({ imageCount: 1, largestImageCoverage: 0.95, wordCount: 20 }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
+    expect(scan({ imageCount: 1, largestImageCoverage: 0.3 }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
+    expect(scan({ imageCount: 1, largestImageCoverage: 0.95, imagesKnown: false }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
+  });
+});
 
 describe("routing decision stats", () => {
   it("names why a page was read", () => {

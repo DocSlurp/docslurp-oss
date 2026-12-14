@@ -1,3 +1,4 @@
+import { FULL_PAGE_SCAN_SIGNAL, scanVisionModel } from "../lib/scan-vision-model.js";
 import { recordPipelineTelemetry, withObservation } from "@docslurp/shared/observability";
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
@@ -221,6 +222,8 @@ export interface LegacyPageHints {
   figurePages?: ReadonlySet<number>;
   /** Built from page triage (legacyPageHints): without it no page is known not to be a figure, so none goes to the reader. */
   triaged?: boolean;
+  /** Page triage proved an ordinary whole-page raster scan. */
+  fullPageScanPages?: ReadonlySet<number>;
   /** Pages page routing marks table-bearing (lib/table-page-reader.ts isTablePage). */
   tablePages?: ReadonlySet<number>;
   /**
@@ -252,10 +255,12 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
   const tableRescuePages = new Set<number>();
   const encodingReadPages = new Set<number>();
   const figurePages = new Set<number>();
+  const fullPageScanPages = new Set<number>();
   const tablePages = new Set<number>();
   const tableReaderPages = new Set<number>();
   for (const page of pages) {
     if (isTablePage(page)) tablePages.add(page.pageNumber);
+    else if (page.signals.includes(FULL_PAGE_SCAN_SIGNAL)) fullPageScanPages.add(page.pageNumber);
     if (isTableReaderPage(page)) tableReaderPages.add(page.pageNumber);
     // Stored triage of an earlier release only (figurePages).
     if (page.route === "chart-or-figure" || page.route === "image-heavy") figurePages.add(page.pageNumber);
@@ -270,7 +275,7 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
     }
   }
   return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages, tableReaderPages,
-    cascadePages: cascadePages(pages, tablePages), triaged: true };
+    cascadePages: cascadePages(pages, tablePages), fullPageScanPages, triaged: true };
 }
 
 /**
@@ -330,7 +335,7 @@ export function taskReadPurpose(hints: Pick<LegacyPageHints, "tableRescuePages" 
  * so the page is admitted as the document's own run would admit it (budgetedReadPurpose).
  */
 export function pageTaskHints(
-  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableReader" | "tableCascade"> &
+  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableReader" | "tableCascade" | "fullPageScan"> &
     Partial<Pick<import("../temporal/shared.js").VisionPageTask, "pageCount" | "visionPages">>,
   trusted: "encoding-read" | "table-rescue" | null = null,
 ): LegacyPageHints {
@@ -340,6 +345,7 @@ export function pageTaskHints(
   const purpose = stricterReadBudget(trusted, (task.payloadVersion ?? 1) >= VISION_PAGE_TASK_PAYLOAD_VERSION ? task.readPurpose : null);
   return {
     inkCheckPages: page(task.inkCheck),
+    fullPageScanPages: page(task.fullPageScan),
     fallbackTextPages: page(task.fallbackText),
     vmOcrPages: page(task.vmOcr),
     tableRescuePages: page(purpose === "table-rescue"),
@@ -405,6 +411,7 @@ type VisionReaderChoice = {
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
+  automaticScanPage?: true;
 };
 
 /**
@@ -415,6 +422,7 @@ function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string
   if (reader.tablePage && reader.escalation) return { tablePageReader: `${TABLE_PAGE_READER_LABEL}:escalation:${reader.escalation}` };
   if (reader.tablePage) return { tablePageReader: TABLE_PAGE_READER_LABEL };
   if (reader.tableFallback) return { tablePageReader: `fallback:${reader.tableFallback}` };
+  if (reader.automaticScanPage) return { scanPageReader: "gemini-3.1-flash-lite" };
   return {};
 }
 
@@ -507,6 +515,7 @@ export class VisionExtractStage implements Stage {
         tasks.push({
           runId: state.run.id, documentId: document.id, pageNumber, pageCount: pages.length, vision,
           ...(routing.hints.inkCheckPages.has(pageNumber) ? { inkCheck: true } : {}),
+          ...(routing.hints.fullPageScanPages?.has(pageNumber) ? { fullPageScan: true } : {}),
           ...(routing.hints.fallbackTextPages.has(pageNumber) ? { fallbackText: true } : {}),
           ...(routing.hints.vmOcrPages?.has(pageNumber) ? { vmOcr: true } : {}),
           ...(routing.hints.tablePages?.has(pageNumber)
@@ -2293,13 +2302,20 @@ export class VisionExtractStage implements Stage {
         const tableRead = tableReaderOf(hints, page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
         const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, page.pageNumber) : null;
         const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+        let selected = scanVisionModel(vision, state.run.pipeline,
+          sniffedPdf(document) && purpose === "page" && !tableRead && cascade !== "neighbour" &&
+          !hints.tablePages?.has(page.pageNumber) && hints.fullPageScanPages?.has(page.pageNumber) === true);
+        if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
+          selected = vision;
+        }
+        const reader: VisionReaderChoice = selected !== vision ? { automaticScanPage: true } : {};
         readingPage = true;
         const output = tableRead
           ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
           : escalation
-            ? await this.readCascadePage(state, document, vision, escalation, cascade!, pageImage, signal, usageSink, limits,
-              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)))
-            : await this.callVisionOnImage(state, document, vision, pageImage, signal, usageSink, purpose, limits);
+            ? await this.readCascadePage(state, document, selected, escalation, cascade!, pageImage, signal, usageSink, limits,
+              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)), reader)
+            : await this.callVisionOnImage(state, document, selected, pageImage, signal, usageSink, purpose, limits, undefined, reader);
         readingPage = false;
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
@@ -2673,8 +2689,9 @@ export class VisionExtractStage implements Stage {
     usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
     limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
     escalationCap: number,
+    reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
-    const first = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, "page", limits);
+    const first = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, "page", limits, undefined, reader);
     const where = `document=${document.id} page=${image.pageNumber} lane=${cascade}`;
     const keep = (outcome: string, extra = "") => {
       console.log(`[table-escalation] ${where} outcome=${outcome}${extra}`);
@@ -2850,6 +2867,7 @@ export class VisionExtractStage implements Stage {
           // model, then OCR in extractVisionPagesFromCache), never an empty page.
           ...(!sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
+          ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
         });

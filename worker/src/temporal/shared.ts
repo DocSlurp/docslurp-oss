@@ -358,6 +358,8 @@ export interface VisionPageTask {
   vision: VisionConfig;
   /** Skip the call when the page's render is blank (pages nominated only by drawn-content bytes). */
   inkCheck?: boolean;
+  /** The persisted page triage marked an ordinary whole-page raster scan. */
+  fullPageScan?: boolean;
   /** The page has usable native or OCR text to keep if vision gives nothing. */
   fallbackText?: boolean;
   /** A scan beside native text: read by the VM OCR engine (DOCSLURP_OCR_MODE=vm), never a hosted vision model. */

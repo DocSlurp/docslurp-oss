@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AutomaticCallRefusedError, defaultVisionConfig, GLM_53_FLASH_HOST_SET, installTestPricing, DISTINCT_TEST_PRICING, resetActiveCapabilityPoolsForTests, resetPricingProviderForTests, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, visionConfigSchema } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
+import { GEMINI_SCAN_MODEL } from "../lib/scan-vision-model.js";
 import { guardedVisionCall } from "../lib/guarded-vision-call.js";
 import { MemoryVisionAttemptBackend, visionGuardFor } from "../lib/vision-attempt-guard.js";
 import { CommandRunner } from "../tools/runner.js";
@@ -35,8 +36,10 @@ let qwenOutage: boolean;
 let lunaDown: boolean;
 /** GLM answers 429 this many times before serving. */
 let glmThrottles: number;
+let geminiRefused: boolean;
 beforeEach(() => {
   glmThrottles = 0;
+  geminiRefused = false;
   vi.stubEnv("AI_PROVIDER_MAX_INLINE_WAIT_MS", "1");
   glmBestBandDown = false;
   qwenOutage = false;
@@ -61,6 +64,9 @@ beforeEach(() => {
       }
       return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
     }
+    if (body.model === "google/gemini-3.1-flash-lite" && geminiRefused) {
+      return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
+    }
     if (glmThrottles > 0 && body.model === "z-ai/glm-5.3-flash") {
       glmThrottles -= 1;
       return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429, headers: { "retry-after": "0" } });
@@ -74,7 +80,7 @@ beforeEach(() => {
     if (glmOutage && body.model === "z-ai/glm-5.3-flash") {
       return new Response(JSON.stringify({ error: { message: "No endpoints found matching your data policy and max_price" } }), { status: 404 });
     }
-    const provider = body.model === "openai/gpt-6-luna" ? "Azure" : "Wafer";
+    const provider = body.model === "openai/gpt-6-luna" ? "Azure" : body.model === "google/gemini-3.1-flash-lite" ? "Google Vertex" : "Wafer";
     return new Response(JSON.stringify({ model: body.model, provider, choices: [{ message: { content: "# Page" }, finish_reason: "stop" }], usage: { prompt_tokens: 3_000, completion_tokens: 300 } }),
       { headers: { "content-type": "application/json" } });
   }));
@@ -86,7 +92,7 @@ afterEach(() => {
   resetPricingProviderForTests();
 });
 
-async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
+async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; automaticScanPage?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
@@ -99,6 +105,51 @@ async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: 
   }).catch((error: unknown) => error);
   return { result, host };
 }
+
+describe("automatic scan vision route", () => {
+  const selected = visionConfigSchema.parse({
+    modelUri: GEMINI_SCAN_MODEL, prompt: "page-table-grid", remoteFallbackModelUri: defaultVisionConfig.modelUri,
+  });
+  const options = { pageRead: true, automaticScanPage: true as const };
+
+  it("prices the admitted scan read on the pinned Vertex hosts before dispatch", async () => {
+    const calls: unknown[] = [];
+    installTestPricing({ automaticCallValueUsd: (call) => { calls.push(call); return 1; } });
+    const { result } = await readPage(options, selected);
+    expect(result).toMatchObject({ result: { text: "# Page" } });
+    expect(calls).toEqual([expect.objectContaining({ kind: "page-transcription", role: "pick" })]);
+    expect(bodies.map((body) => body.model)).toEqual(["google/gemini-3.1-flash-lite"]);
+    expect(bodies[0]!.provider).toMatchObject({
+      only: ["google-vertex/us", "google-vertex/eu"], max_price: { prompt: 0.275, completion: 1.65 },
+    });
+  });
+
+  it("refuses both scan and fallback routes before sending when neither meets the margin", async () => {
+    installTestPricing({ automaticCallValueUsd: () => Number.NaN });
+    const onPrepareImage = vi.fn(async () => {});
+    const { result } = await readPage({ ...options, onPrepareImage }, selected);
+    expect(shouldFailOpenVisionError(result)).toBe(true);
+    expect(onPrepareImage).not.toHaveBeenCalled();
+    expect(bodies).toEqual([]);
+  });
+
+  it.each([false, true])("uses the guarded default fallback after a refused primary (dispatched=%s)", async (dispatched) => {
+    geminiRefused = dispatched;
+    const calls: unknown[] = [];
+    installTestPricing({ automaticCallValueUsd: (call) => {
+      calls.push(call);
+      return dispatched || call.role === "fallback" ? 1 : Number.NaN;
+    } });
+    const { result } = await readPage(options, selected);
+    expect(result).toMatchObject({ result: { text: "# Page", fallbackUsed: true } });
+    expect(bodies.map((body) => body.model)).toEqual(dispatched
+      ? ["google/gemini-3.1-flash-lite", "z-ai/glm-5.3-flash"] : ["z-ai/glm-5.3-flash"]);
+    expect(calls).toEqual([
+      expect.objectContaining({ kind: "page-transcription", role: "pick" }),
+      expect.objectContaining({ kind: "page-transcription", role: "fallback", primaryBilled: false }),
+    ]);
+  });
+});
 
 describe("vision capability pool: the deployment's default fallback", () => {
   it("steps down the ladder on a routing outage: GLM over every measured host, then Luna on its US hosts", async () => {
