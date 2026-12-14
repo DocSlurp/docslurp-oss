@@ -132,7 +132,12 @@ install_with_uv() {
   local hash_args
   hash_args="$(hash_args_for "$1")" || return 1
   # shellcheck disable=SC2086 # hash_args is empty or one flag.
-  uv pip install --no-cache --python "${VENV_PYTHON}" ${hash_args} -r "$1"
+  uv pip install --no-cache --python "${VENV_PYTHON}" "${wheel_args[@]}" ${hash_args} -r "$1" || return 1
+  if (( ${#wheel_args[@]} )); then
+    uv pip uninstall --python "${VENV_PYTHON}" orjson || return 1
+    uv pip check --python "${VENV_PYTHON}" || return 1
+    verify_json_replacement
+  fi
 }
 
 install_with_pip() {
@@ -148,10 +153,39 @@ install_with_pip() {
     index_args=(--extra-index-url https://download.pytorch.org/whl/cpu)
   fi
   # shellcheck disable=SC2086 # hash_args is empty or one flag.
-  "${VENV_PYTHON}" -m pip install --no-cache-dir "${index_args[@]}" ${hash_args} -r "$1"
+  "${VENV_PYTHON}" -m pip install --no-cache-dir "${index_args[@]}" "${wheel_args[@]}" ${hash_args} -r "$1" || return 1
+  if (( ${#wheel_args[@]} )); then
+    "${VENV_PYTHON}" -m pip uninstall --yes orjson || return 1
+    "${VENV_PYTHON}" -m pip check || return 1
+    verify_json_replacement
+  fi
+}
+
+verify_json_replacement() {
+  "${VENV_PYTHON}" - <<'PY'
+import importlib.metadata as metadata
+import meteorjson
+import orjson
+if any(dist.metadata["Name"].lower() == "orjson" for dist in metadata.distributions()):
+    raise RuntimeError("Original orjson distribution remains installed")
+if orjson is not meteorjson:
+    raise RuntimeError("The reviewed JSON compatibility shim is not active")
+PY
 }
 
 install_requirements() {
+  local wheel_args=()
+  if grep -q '^pymilvus==3\.0\.2+security1' "$1" || {
+    [[ "$1" == "${FULL_REQUIREMENTS}" ]] && grep -q '^pymilvus==3\.0\.2+security1' "${ROOT_DIR}/worker/requirements-heavy.txt"
+  }; then
+    local source_args=()
+    if [[ -n "${DOCSLURP_PYMILVUS_SOURCE_WHEEL:-}" ]]; then
+      source_args=(--source "${DOCSLURP_PYMILVUS_SOURCE_WHEEL}")
+    fi
+    python3 "${ROOT_DIR}/worker/scripts/prepare_pymilvus_wheel.py" \
+      --output-dir "${VENV}/.docslurp-wheels" "${source_args[@]}" || return 1
+    wheel_args=(--find-links "${VENV}/.docslurp-wheels")
+  fi
   case "${REQUIREMENTS_INSTALLER}" in
     auto)
       if command -v uv >/dev/null 2>&1; then

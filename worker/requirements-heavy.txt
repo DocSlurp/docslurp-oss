@@ -8,4 +8,5 @@ unstructured[all-docs]
 
 # Optional vector backends are installed at startup, not baked into images.
 lancedb>=0.41.0,<0.42
-pymilvus>=2.5.0
+# Local metadata repair requires the maintained orjson-compatible shim.
+pymilvus==3.0.2+security1
