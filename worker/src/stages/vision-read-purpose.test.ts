@@ -60,6 +60,12 @@ describe("route plans persist the read budget with each assignment", () => {
 });
 
 describe("page task payloads are versioned; the plan data decides their purpose", () => {
+  it("keeps the scan model hint separate from the read budget on fanned-out pages", () => {
+    const hints = pageTaskHints({ pageNumber: 7, fullPageScan: true }, "encoding-read");
+    expect(hints.fullPageScanPages).toEqual(new Set([7]));
+    expect(budgetedReadPurpose(hints, 7, 100)[0]).toBe("encoding-read");
+    expect(pageTaskHints({ pageNumber: 7 }).fullPageScanPages?.size).toBe(0);
+  });
   it("a legacy payload's purpose is ignored; a v2 payload can only make the read stricter", () => {
     const purposeOf = (hints: ReturnType<typeof pageTaskHints>) => budgetedReadPurpose(hints, 7, 100)[0];
     // Legacy (no version): only the trusted plan data.

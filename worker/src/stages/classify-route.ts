@@ -1,7 +1,8 @@
+import { FULL_PAGE_SCAN_SIGNAL } from "../lib/scan-vision-model.js";
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
-import { isOcrLayerScan, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
+import { isOcrLayerScan, OCR_LAYER_SCAN_MIN_COVERAGE, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -613,12 +614,24 @@ function buildEvidencePages(
     // An invisible OCR layer over a page-sized scan is marked, whatever the route: Smartest reads it whole
     // (lib/ocr-layer-page-reader.ts); every other option serves the layer as before.
     const ocrLayerScan = isOcrLayerScan(layout);
-    const marked = (entry: AdaptivePageRoutingEntry) => ocrLayerScan ? { ...entry, signals: [...entry.signals, OCR_LAYER_SCAN_SIGNAL] } : entry;
+    const imageEvidence = evidence?.get(pageNumber);
+    const largestImageCoverage = imageEvidence && imageEvidence.imagesKnown !== false
+      ? imageEvidence.largestImageCoverage : layout?.largestImageCoverage ?? 0;
+    const nativeWordCount = imageEvidence?.wordCount ?? layout?.words;
+    const fullPageScan = ocrLayerScan || (nativeWordCount === 0 && largestImageCoverage >= OCR_LAYER_SCAN_MIN_COVERAGE);
+    const marked = (entry: AdaptivePageRoutingEntry) => {
+      const scanSignals = ocrLayerScan ? [OCR_LAYER_SCAN_SIGNAL] : [];
+      // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
+      if (fullPageScan && (entry.route === "straightforward-text" || entry.route === "handwriting-or-degraded") &&
+          !entry.specializedContent?.length && !layout?.encodings?.mathFlags.length && !layout?.mixedRasterRegion) {
+        scanSignals.push(FULL_PAGE_SCAN_SIGNAL);
+      }
+      return scanSignals.length ? { ...entry, signals: [...entry.signals, ...scanSignals] } : entry;
+    };
     const page = marked(classify(encodings));
     // The page as it is without extractor encoding facts: what a capped encoding read falls back to (capEncodingReadPages).
     const pageWithoutEncodings = encodings ? marked(classify(null)) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
-    const imageEvidence = evidence?.get(pageNumber);
     // A table region alone (extraction attaches it under fewer gates than this stage reads it) never makes the layout known.
     const layoutKnown = layout !== undefined && (layout.images !== null ||
       (layout.mixedRasterRegion !== undefined && (layout.mixedRasterRegion.kind !== "table" || args.tableRegions === true)));
