@@ -83,8 +83,8 @@ export class MalwareScanBatcher {
   constructor(private readonly scanMany: BatchScan, private readonly settings: Pick<ScanBatchSettings, "maxFiles" | "windowMs">) {}
 
   /**
-   * This file's own verdict, from the batch it joins. The batch is sent from the async context of the scan that fills it
-   * or, after the window, of the scan that opened it: either one is a document of this run inside its scanner context.
+   * This file receives its own verdict. The batch runs in the first surviving scan’s async context,
+   * even when the scan that opened the timer has already left its scanner context.
    * If `signal` aborts while the entry is still pending (pre-flush), it is removed and rejected immediately without
    * entering a shared batch; once flushed, the in-flight batch settles safely without breaking sibling files.
    */
