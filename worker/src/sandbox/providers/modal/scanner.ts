@@ -492,7 +492,8 @@ export interface ScannerRegistryRecord {
 
 /** The registry partition of a cache key: a hash, so the key (image, regions) never shapes a partition name. */
 export function scannerRegistryPartition(key: string): string {
-  return `s${createHash("sha256").update(key).digest("hex").slice(0, 40)}`;
+  // A fresh partition keeps older, truncated records from filling the bounded lookup window.
+  return `s${createHash("sha256").update("decimal-ms:").update(key).digest("hex").slice(0, 40)}`;
 }
 
 /** Registry records live a day: a signature set is replaced about daily, and an older snapshot is rebuilt on demand. */
@@ -511,9 +512,11 @@ export function scannerRegistryScope(queue: string, env: NodeJS.ProcessEnv = pro
   return `${queue}|${env.MODAL_ENVIRONMENT?.trim() ?? ""}`;
 }
 
-export function scannerRegistryRecord(secret: string, scope: string, key: string, snapshotId: string, listing: string, builtAt = Date.now()): ScannerRegistryRecord {
+export function scannerRegistryRecord(secret: string, scope: string, key: string, snapshotId: string, listing: string, builtAt = Date.now()): Omit<ScannerRegistryRecord, "builtAt"> & { builtAt: string } {
   const record = { v: 2 as const, key, snapshotId, builtAt, listing };
-  return { ...record, mac: recordMac(secret, scope, record) };
+  // Modal Queue encodes integer numbers as signed 32-bit values. Sign the original milliseconds
+  // and transport them as canonical decimal text so every worker verifies the same timestamp.
+  return { ...record, builtAt: String(builtAt), mac: recordMac(secret, scope, record) };
 }
 
 /**
@@ -524,13 +527,15 @@ export function pickScannerRegistryRecord(secret: string, scope: string, items: 
   let best: ScannerRegistryRecord | undefined;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
-    const record = item as Partial<ScannerRegistryRecord>;
+    const wire = item as Partial<Omit<ScannerRegistryRecord, "builtAt">> & { builtAt?: unknown };
+    if (typeof wire.builtAt !== "string" || !/^(0|[1-9][0-9]{0,14})$/.test(wire.builtAt)) continue;
+    const record = { ...wire, builtAt: Number(wire.builtAt) };
     if (record.v !== 2 || record.key !== key || typeof record.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(record.snapshotId)) continue;
     if (typeof record.listing !== "string" || !/^[0-9a-f]{64}$/.test(record.listing) || typeof record.mac !== "string" || !/^[0-9a-f]{64}$/.test(record.mac)) continue;
     // Unsigned or wrongly signed records (anyone else with access to the queue) are never used (council #602 H2).
     const expected = Buffer.from(recordMac(secret, scope, record as ScannerRegistryRecord), "hex");
     if (!timingSafeEqual(expected, Buffer.from(record.mac, "hex"))) continue;
-    if (typeof record.builtAt !== "number" || !Number.isFinite(record.builtAt) || record.builtAt > now + 3_600_000 || now - record.builtAt > SCANNER_REGISTRY_TTL_MS) continue;
+    if (record.builtAt > now + 3_600_000 || now - record.builtAt > SCANNER_REGISTRY_TTL_MS) continue;
     if (skip.has(record.snapshotId)) continue;
     if (!best || record.builtAt > best.builtAt) best = record as ScannerRegistryRecord;
   }

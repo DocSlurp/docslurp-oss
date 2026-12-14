@@ -1,3 +1,4 @@
+import { Queue, type ModalClient } from "modal";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -234,6 +235,26 @@ describe("scanner settings and registry records", () => {
     expect(modalScannerRegistryName({ NODE_ENV: "production", DOCSLURP_ENVIRONMENT: "staging" })).toBe("docslurp-scanner-snapshots-staging");
     expect(modalScannerRegistryName({ DOCSLURP_MODAL_SCANNER_REGISTRY: "off" })).toBeUndefined();
     expect(() => modalScannerRegistryName({ DOCSLURP_MODAL_SCANNER_REGISTRY: "bad name/" })).toThrow(/REGISTRY/);
+  });
+
+  it("keeps signed epoch milliseconds through the installed Modal queue codec", async () => {
+    // Exercise the real serializer with only the network transport replaced.
+    let value: Uint8Array | undefined;
+    const queue = new Queue({ cpClient: {
+      queuePut: async (request: { values: Uint8Array[] }) => { value = request.values[0]; },
+      queueNextItems: async () => ({ items: [{ entryId: "1", value }] }),
+    } } as unknown as ModalClient, "test");
+    const now = 1_800_000_000_123;
+    const secret = "s".repeat(40);
+    const signed = scannerRegistryRecord(secret, "scope", "key", "sn-1", "0".repeat(64), now);
+    await queue.put(signed);
+    const item = (await queue.iterate().next()).value;
+    const pick = (record: unknown, at = now) => pickScannerRegistryRecord(secret, "scope", [record], "key", at);
+    expect(pick(item)?.builtAt).toBe(now);
+    expect(pick(item, now + SCANNER_REGISTRY_TTL_MS + 1)).toBeUndefined();
+    for (const builtAt of [now | 0, String(now + 1), "0" + now, now + "ms", [String(now)], null]) {
+      expect(pick({ ...item, builtAt })).toBeUndefined();
+    }
   });
 
   it("picks the newest record for exactly the key, ignoring other keys, malformed, expired and unrestorable ones", () => {
