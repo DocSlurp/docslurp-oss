@@ -10,6 +10,7 @@ import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
+import { disagreesWithScanOcr } from "../lib/scan-ocr-agreement.js";
 import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
 import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
@@ -3395,7 +3396,7 @@ export class VisionExtractStage implements Stage {
   private async reconcileExtractionArtifacts(
     state: WorkflowState,
     document: import("../models.js").Document,
-    _selection: VisionConfig,
+    selection: VisionConfig,
     outputs: VisionPageOutput[],
     visionArtifactUri: string,
   ): Promise<{
@@ -3435,6 +3436,10 @@ export class VisionExtractStage implements Stage {
     );
     const replayedScanPages = new Set(canonicalDocument.blocks
       .filter((block) => block.metadata.extractor === "scan-ocr-fallback").map((block) => block.pageNumber));
+    const hasSavedOcr = ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
+    let savedOcr: ReturnType<typeof readFirstPassScanFill> | undefined;
+    const firstPassScanFill = () => savedOcr ??= readFirstPassScanFill(state, document, this.storage);
+    const transcription = isPageTranscription({ vision: selection, outputSchema: state.run.pipeline.outputSchema });
     const replacements: CanonicalPageReplacement[] = [];
     const rejectedVision: CanonicalReconciliationDecision[] = [];
     const pageText = (pageNumber: number) => canonicalDocument.blocks.filter((block) => block.pageNumber === pageNumber)
@@ -3478,22 +3483,32 @@ export class VisionExtractStage implements Stage {
           artifactUri: visionArtifactUri,
         },
       };
-      if (replayedScanPages.has(output.pageNumber) && !output.mixedRasterRegion && !ocrPageHasWords(output.text)) {
-        rejectedVision.push({ pageNumber: output.pageNumber, outcome: "rejected", reason: "no-usable-vision-text",
+      let rejection: string | null = null;
+      if (!output.mixedRasterRegion && replayedScanPages.has(output.pageNumber) && !ocrPageHasWords(output.text)) {
+        rejection = "no-usable-vision-text";
+      } else if (hasSavedOcr && transcription && !output.mixedRasterRegion && output.runtime !== "ocr-vm") {
+        const ocr = (await firstPassScanFill())?.pages.get(output.pageNumber);
+        if (ocr && disagreesWithScanOcr(ocr, output.text)) rejection = "disagrees-with-scan-ocr";
+      }
+      if (rejection) {
+        rejectedVision.push({ pageNumber: output.pageNumber, outcome: "rejected", reason: rejection,
           source: replacement.source, replacedBlockIds: [] });
       } else {
         replacements.push(replacement);
       }
     }
     const restored: CanonicalPageReplacement[] = [];
-    if (ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT)) {
+    if (hasSavedOcr) {
+      const rejectedPages = new Set(rejectedVision.map((decision) => decision.pageNumber));
       const readablePages = new Set(canonicalDocument.blocks.filter((block) => ocrPageHasWords(block.text))
         .map((block) => block.pageNumber));
       for (const output of outputs) {
-        if (output.mixedRasterRegion || ocrPageHasWords(output.text)) readablePages.add(output.pageNumber);
+        if (!rejectedPages.has(output.pageNumber) && (output.mixedRasterRegion || ocrPageHasWords(output.text))) {
+          readablePages.add(output.pageNumber);
+        }
       }
       if (!readablePages.has(null) && readablePages.size < canonicalDocument.stats.pageCount) {
-        const firstPassOcr = await readFirstPassScanFill(state, document, this.storage);
+        const firstPassOcr = await firstPassScanFill();
         if (firstPassOcr) {
           for (const [pageNumber, markdown] of firstPassOcr.pages) {
             if (readablePages.has(pageNumber)) continue;

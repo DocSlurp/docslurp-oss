@@ -68,9 +68,8 @@ function seedExtraction({ storage, document, state }: ReturnType<typeof setup>, 
   return { evidenceKey };
 }
 
-async function seedScanFallback(ctx: ReturnType<typeof setup>) {
+async function seedScanFallback(ctx: ReturnType<typeof setup>, text = "Scanned invoice OCR\fOlder reading of page two") {
   const key = "u1/run-1/markdown/doc-1.vm-pdf.md.ocr.md";
-  const text = "Scanned invoice OCR\fOlder reading of page two";
   await ctx.storage.putBytes(key, Buffer.from(text));
   ctx.state.artifactLedger.recordDocument(ctx.document.id, FIRST_PASS_RESULT_ARTIFACT, ctx.storage.uri("u1/run-1/first-pass/doc-1.json"));
   await recordFirstPassScanFill(ctx.state, ctx.document, ctx.storage, {
@@ -120,6 +119,38 @@ describe("summary evidence follows the current markdown", () => {
     expect(result.markdown).toBe(`Scanned invoice ${hasVision ? "vision" : "OCR"}\f# Native text\n\nkeep this`);
     expect((await summarySource(ctx))?.text).toContain(hasVision ? "Scanned invoice vision" : "Scanned invoice OCR");
   });
+
+  it.each(["rewritten prose", "reordered paragraphs", "formula recovery"] as const)(
+    "compares a whole-page transcription with saved OCR for %s", async (kind) => {
+      const ctx = setup();
+      seedExtraction(ctx, "\fNative page");
+      const left = "The supplier agreed to deliver the leather jackets after the new warehouse was opened. ".repeat(8).trim();
+      const right = "The quality team inspected the samples, counted the cartons, and signed the shipping documents. ".repeat(8).trim();
+      const scan = `${left}\n\n${right}`;
+      const translated = (
+        "The team agreed the cartons were inspected after the supplier counted the jackets. The shipping documents opened the warehouse. "
+      ).repeat(14).trim();
+      const vision = kind === "reordered paragraphs" ? `${right}\n\n${left}`
+        : kind === "formula recovery" ? `${translated}\n\n$$Q = 2x$$` : translated;
+      await seedScanFallback(ctx, `${scan}\fOlder reading of page two`);
+      const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+
+      const result = await (stage as unknown as {
+        reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{
+          markdown: string;
+          decisions: Array<{ outcome: string; reason: string }>;
+        }>;
+      }).reconcileExtractionArtifacts(ctx.state, ctx.document, { prompt: "<OCR>" },
+        [{ pageNumber: 1, text: vision, model: "vision-test" }], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+      const disagreed = kind === "rewritten prose";
+      expect(result.markdown).toContain(disagreed ? left : vision.split("\n\n")[0]);
+      expect(result.markdown).toContain("Native page");
+      expect(result.decisions.some((decision) => decision.outcome === "rejected" &&
+        decision.reason === "disagrees-with-scan-ocr")).toBe(disagreed);
+      expect((await summarySource(ctx))?.text).toContain(disagreed ? left : vision.split("\n\n")[0]);
+    },
+  );
 
   it("restores saved OCR through the stage when the vision cost cap has been reached", async () => {
     const ctx = setup();
