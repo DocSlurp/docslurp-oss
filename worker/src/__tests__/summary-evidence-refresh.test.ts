@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { normalizePipelineFeatures } from "@docslurp/shared";
 
 import { fromEnv } from "../config.js";
+import { SANDBOXED_PDF_MAX_MARKDOWN_BYTES } from "../extractors/plugins.js";
+import { MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import { buildExtractionContract } from "../lib/extraction-contract.js";
 import type { Document, ProjectRun } from "../models.js";
@@ -16,7 +18,7 @@ import { refreshSummaryEvidence } from "../stages/summary-evidence-refresh.js";
 import { readSummarySource } from "../stages/summary-source.js";
 import { VisionExtractStage } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import type { ArtifactStore, StorageReadOptions } from "../tools/storage.js";
 
 const BUCKET = "b";
 
@@ -24,7 +26,7 @@ class MemoryStore {
   readonly bucket = BUCKET;
   readonly objects = new Map<string, Buffer>();
   uri(key: string) { return `s3://${BUCKET}/${key}`; }
-  async getBytes(key: string) { return this.objects.get(key)!; }
+  async getBytes(key: string, _options?: StorageReadOptions) { return this.objects.get(key)!; }
   async getJson<T>(key: string): Promise<T> { return JSON.parse(this.text(key)) as T; }
   async putJson(key: string, value: unknown) { this.objects.set(key, Buffer.from(JSON.stringify(value))); }
   async putBytes(key: string, data: Uint8Array) { this.objects.set(key, Buffer.from(data)); }
@@ -68,9 +70,8 @@ function seedExtraction({ storage, document, state }: ReturnType<typeof setup>, 
   return { evidenceKey };
 }
 
-async function seedScanFallback(ctx: ReturnType<typeof setup>) {
+async function seedScanFallback(ctx: ReturnType<typeof setup>, text = "Scanned invoice OCR\fOlder reading of page two") {
   const key = "u1/run-1/markdown/doc-1.vm-pdf.md.ocr.md";
-  const text = "Scanned invoice OCR\fOlder reading of page two";
   await ctx.storage.putBytes(key, Buffer.from(text));
   ctx.state.artifactLedger.recordDocument(ctx.document.id, FIRST_PASS_RESULT_ARTIFACT, ctx.storage.uri("u1/run-1/first-pass/doc-1.json"));
   await recordFirstPassScanFill(ctx.state, ctx.document, ctx.storage, {
@@ -120,6 +121,71 @@ describe("summary evidence follows the current markdown", () => {
     expect(result.markdown).toBe(`Scanned invoice ${hasVision ? "vision" : "OCR"}\f# Native text\n\nkeep this`);
     expect((await summarySource(ctx))?.text).toContain(hasVision ? "Scanned invoice vision" : "Scanned invoice OCR");
   });
+
+  it.each(["rewritten prose", "reordered paragraphs", "formula recovery"] as const)(
+    "compares a whole-page transcription with saved OCR for %s", async (kind) => {
+      const ctx = setup();
+      seedExtraction(ctx, "\fNative page");
+      const left = "The supplier agreed to deliver the leather jackets after the new warehouse was opened. ".repeat(8).trim();
+      const right = "The quality team inspected the samples, counted the cartons, and signed the shipping documents. ".repeat(8).trim();
+      const scan = `${left}\n\n${right}`;
+      const translated = (
+        "The team agreed the cartons were inspected after the supplier counted the jackets. The shipping documents opened the warehouse. "
+      ).repeat(14).trim();
+      const vision = kind === "reordered paragraphs" ? `${right}\n\n${left}`
+        : kind === "formula recovery" ? `${translated}\n\n$$Q = 2x$$` : translated;
+      await seedScanFallback(ctx, `${scan}\fOlder reading of page two`);
+      const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+
+      const result = await (stage as unknown as {
+        reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{
+          markdown: string;
+          decisions: Array<{ outcome: string; reason: string }>;
+        }>;
+      }).reconcileExtractionArtifacts(ctx.state, ctx.document, { prompt: "<OCR>" },
+        [{ pageNumber: 1, text: vision, model: "vision-test" }], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+      const disagreed = kind === "rewritten prose";
+      expect(result.markdown).toContain(disagreed ? left : vision.split("\n\n")[0]);
+      expect(result.markdown).toContain("Native page");
+      expect(result.decisions.some((decision) => decision.outcome === "rejected" &&
+        decision.reason === "disagrees-with-scan-ocr")).toBe(disagreed);
+      expect((await summarySource(ctx))?.text).toContain(disagreed ? left : vision.split("\n\n")[0]);
+    },
+  );
+
+  it.each(["under-cap", "over-cap", "large-vision-output"] as const)(
+    "keeps the optional comparison bounded and preserves the independent OCR fallback: %s", async (mode) => {
+      const ctx = setup();
+      seedExtraction(ctx, "\f");
+      const key = await seedScanFallback(ctx);
+      const originalGetBytes = ctx.storage.getBytes.bind(ctx.storage);
+      const reads = vi.spyOn(ctx.storage, "getBytes").mockImplementation(async (objectKey, options) => {
+        if (mode === "over-cap" && objectKey === key && options?.maxBytes === MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES) {
+          throw new Error("object exceeds the supplied read limit");
+        }
+        return originalGetBytes(objectKey, options);
+      });
+      const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+      const firstText = mode === "large-vision-output" ? "x ".repeat(MAX_SCAN_OCR_COMPARE_CHARS) : "Transcribed first page";
+      const secondText = mode === "over-cap" ? "" : mode === "large-vision-output" ? firstText : "Transcribed second page";
+      const result = await (stage as unknown as {
+        reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{ markdown: string }>;
+      }).reconcileExtractionArtifacts(ctx.state, ctx.document, { prompt: "<OCR>" }, [
+        { pageNumber: 1, text: firstText, model: "vision-test" },
+        { pageNumber: 2, text: secondText, model: "vision-test" },
+      ], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+      const readLimits = reads.mock.calls.filter(([objectKey]) => objectKey === key).map(([, options]) => options?.maxBytes);
+      if (mode === "over-cap") {
+        expect(readLimits).toEqual([MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES, SANDBOXED_PDF_MAX_MARKDOWN_BYTES]);
+        expect(result.markdown).toContain("Older reading of page two");
+      } else {
+        expect(readLimits).toEqual(mode === "under-cap" ? [MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES] : []);
+        expect(result.markdown).toContain(firstText.trim());
+      }
+    },
+  );
 
   it("restores saved OCR through the stage when the vision cost cap has been reached", async () => {
     const ctx = setup();
