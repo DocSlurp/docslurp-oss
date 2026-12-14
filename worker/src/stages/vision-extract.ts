@@ -410,6 +410,7 @@ type VisionReaderChoice = {
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
+  automaticScanPage?: true;
 };
 
 /**
@@ -420,6 +421,7 @@ function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string
   if (reader.tablePage && reader.escalation) return { tablePageReader: `${TABLE_PAGE_READER_LABEL}:escalation:${reader.escalation}` };
   if (reader.tablePage) return { tablePageReader: TABLE_PAGE_READER_LABEL };
   if (reader.tableFallback) return { tablePageReader: `fallback:${reader.tableFallback}` };
+  if (reader.automaticScanPage) return { scanPageReader: "gemini-3.1-flash-lite" };
   return {};
 }
 
@@ -2305,13 +2307,14 @@ export class VisionExtractStage implements Stage {
         if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
           selected = vision;
         }
+        const reader: VisionReaderChoice = selected !== vision ? { automaticScanPage: true } : {};
         readingPage = true;
         const output = tableRead
           ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
           : escalation
             ? await this.readCascadePage(state, document, selected, escalation, cascade!, pageImage, signal, usageSink, limits,
-              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)))
-            : await this.callVisionOnImage(state, document, selected, pageImage, signal, usageSink, purpose, limits);
+              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)), reader)
+            : await this.callVisionOnImage(state, document, selected, pageImage, signal, usageSink, purpose, limits, undefined, reader);
         readingPage = false;
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
@@ -2685,8 +2688,9 @@ export class VisionExtractStage implements Stage {
     usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
     limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
     escalationCap: number,
+    reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
-    const first = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, "page", limits);
+    const first = await this.callVisionOnImage(state, document, vision, image, signal, usageSink, "page", limits, undefined, reader);
     const where = `document=${document.id} page=${image.pageNumber} lane=${cascade}`;
     const keep = (outcome: string, extra = "") => {
       console.log(`[table-escalation] ${where} outcome=${outcome}${extra}`);
@@ -2862,6 +2866,7 @@ export class VisionExtractStage implements Stage {
           // model, then OCR in extractVisionPagesFromCache), never an empty page.
           ...(!sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
+          ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
         });

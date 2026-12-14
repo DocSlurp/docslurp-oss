@@ -2,7 +2,7 @@ import { defaultVisionConfig, effectiveLadder, ladderSkipsOcr, privacyModeAllows
 
 export const FULL_PAGE_SCAN_SIGNAL = "full-page-raster-scan";
 export const SMARTEST_SCAN_VISION_MODEL_ENV = "DOCSLURP_SMARTEST_SCAN_VISION_MODEL";
-const GEMINI_SCAN_MODEL = "llm://openrouter/google/gemini-3.1-flash-lite";
+export const GEMINI_SCAN_MODEL = "llm://openrouter/google/gemini-3.1-flash-lite";
 
 /** Choose a model for an already-authorized whole-page read. There is no extra read or budget here. */
 export function scanVisionModel(

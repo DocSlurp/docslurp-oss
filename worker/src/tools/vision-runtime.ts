@@ -1,3 +1,4 @@
+import { GEMINI_SCAN_MODEL } from "../lib/scan-vision-model.js";
 import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
@@ -396,6 +397,8 @@ export async function executeVisionRuntime(args: {
   prepareImage?: () => Promise<{ imagePath: string; mimeType?: string }>;
   /** Set for billable page reads when the run inherited its vision model from the default profile. */
   visionModelFromProfile?: true;
+  /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
+  automaticScanPage?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -517,7 +520,8 @@ export async function executeVisionRuntime(args: {
     : pageRead && args.gate && selected.runtime !== "remote-openai"
       ? visionFallbackLadder(selected.modelUri, process.env, undefined, inheritedDefault).map((member) => ({ uri: member.model, member }))
       : [];
-  const fromPool = !selected.remoteFallbackModelUri;
+  // The worker-selected scan fallback follows the automatic pool's outage and refusal rules.
+  const fromPool = !selected.remoteFallbackModelUri || args.automaticScanPage === true;
   let preparedImage: Promise<Partial<Pick<RouteRequestArgs, "imagePath" | "mimeType">>> | undefined;
   const prepareImage = () => preparedImage ??= args.prepareImage?.() ?? Promise.resolve({});
   let preparingPrimary = false;
@@ -526,8 +530,18 @@ export async function executeVisionRuntime(args: {
   // that first-choice host (automatic-call-margin.ts `failover`). A model with no host set keeps its catalog route.
   // A table page read goes under its member's own ceiling (the model's wide band: all its measured hosts).
   const tableCeiling = args.tablePage ? poolMemberCeilings(args.tablePage.member)[0] ?? null : null;
-  const primaryCeiling = args.tablePage ? tableCeiling
-    : args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null;
+  let scanCeiling: OcrEscalationPriceCeiling | null = null;
+  if (args.automaticScanPage) {
+    const route = visionAutomaticRoute(selected.modelUri);
+    if (!args.gate || !args.pageRead || args.tablePage || args.priceCeiling || selected.modelUri !== GEMINI_SCAN_MODEL ||
+        route.billing !== "openrouter" || !route.hosts?.length || !route.maxPriceSent || route.capImageUsd === undefined) {
+      throw new UnpricedVisionRouteError(selected.modelUri, "requires an admitted automatic scan page route");
+    }
+    // This model has no live measured host set. Use its pinned catalog ceiling and hosts as a single restriction.
+    scanCeiling = { ...route.maxPriceSent, imageUsd: route.capImageUsd, hosts: route.hosts };
+  }
+  const primaryCeiling = args.tablePage ? tableCeiling : scanCeiling ??
+    (args.gate && inheritedDefault && !args.priceCeiling ? visionPrimaryCeiling(selected.modelUri) : null);
   // With a ladder behind it, the primary does not retry a possibly billed failure (5xx, timeout): under its best band it
   // may reach a single host, and retrying that host spends the page's attempt bound before the ladder (the model's other
   // hosts) can run. Unbilled throttles still back off and retry: they never count toward that bound.
@@ -545,13 +559,15 @@ export async function executeVisionRuntime(args: {
       // Valued at the run's option class like any page read of the run: a table page bills that class once, whoever reads it.
       tableDecision = assertAutomaticModelCallAllowed(selected.modelUri, "table page reader", { kind: "page-transcription", route, pageClass: marginPageClass(args.gate.pageClass) });
     }
-    const primaryDecision = tableDecision ?? (args.gate && inheritedDefault && !args.tablePage
-      ? assertAutomaticModelCallAllowed(selected.modelUri, "default vision model", {
-          kind: "page-transcription",
-          pageClass: marginPageClass(args.gate.pageClass),
-          route: primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri),
-        })
-      : null);
+    const primaryLabel = scanCeiling ? "automatic scan vision model" : "default vision model";
+    let primaryDecision = tableDecision;
+    if (!primaryDecision && args.gate && (inheritedDefault || scanCeiling) && !args.tablePage) {
+      const route = primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri);
+      if (scanCeiling) await prepareAutomaticCallPrices("page-transcription", [route]);
+      primaryDecision = assertAutomaticModelCallAllowed(selected.modelUri, primaryLabel, {
+        kind: "page-transcription", pageClass: marginPageClass(args.gate.pageClass), route,
+      });
+    }
     preparingPrimary = true;
     const image = await prepareImage();
     preparingPrimary = false;
@@ -561,7 +577,7 @@ export async function executeVisionRuntime(args: {
         costUsd: served.costCents !== undefined ? served.costCents / 100 : null,
         inputTokens: served.inputTokens,
         outputTokens: served.outputTokens,
-      }, "default vision model");
+      }, primaryLabel);
     }
     if (primaryMember) recordPoolServed("vision", primaryMember);
     return primaryMember ? { ...served, poolMemberId: primaryMember } : served;
@@ -650,7 +666,8 @@ export async function executeVisionRuntime(args: {
       const sameAsPrimary = (candidate: OcrEscalationPriceCeiling | null) => step.uri === selected.modelUri && primaryCeiling !== null
         && candidate !== null && candidate.inputUsdPerMTok <= primaryCeiling.inputUsdPerMTok && candidate.outputUsdPerMTok <= primaryCeiling.outputUsdPerMTok
         && candidate.hosts.every((host) => primaryCeiling.hosts.includes(host));
-      const named: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : [];
+      const scanFallbackCeiling = scanCeiling ? visionPrimaryCeiling(step.uri) : null;
+      const named: Array<OcrEscalationPriceCeiling | null> = step.member ? poolMemberCeilings(step.member) : scanFallbackCeiling ? [scanFallbackCeiling] : [];
       const ceilings = named.length === 0 ? [null] : named.filter((candidate) => !(outage && sameAsPrimary(candidate)));
       if (ceilings.length === 0) { skip(outage ?? "routing"); continue; }
       let ceiling: OcrEscalationPriceCeiling | null = ceilings[0] ?? null;
@@ -668,7 +685,7 @@ export async function executeVisionRuntime(args: {
           continue;
         }
         for (const [at, candidate] of ceilings.entries()) {
-          const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : visionAutomaticRoute(step.uri);
+          const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : cappedVisionAutomaticRoute(step.uri, candidate);
           await prepareAutomaticCallPrices("page-transcription", [route]);
           const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead,
             pageClass: marginPageClass(args.gate.pageClass) };
