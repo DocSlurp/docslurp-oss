@@ -37,7 +37,7 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { clamOutputNames, clamOutputNamesValid, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { CLAM_MAX_RECORDS, clamOutputNames, clamOutputNamesValid, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
 import { LeasedScannerScope, ScannerSessionPool, type ScannerLease } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
@@ -313,6 +313,23 @@ export interface MalwareScanResult {
   stdout: string;
   stderr: string;
   exitCode: number | null;
+  /**
+   * Where the scan's wall time went, set only by the scanner-session paths (never serialized into an artifact; the
+   * quarantine stage reads it into stats and drops it). Timings only: no file content or name.
+   */
+  timings?: MalwareScanTimings;
+}
+
+/** Sub-timings of one malware scan (all whole milliseconds except the batch size). */
+export interface MalwareScanTimings {
+  /** Time the scan waited in the batcher for more files before its batch was sent (lib/scan-batcher.ts). */
+  batchWaitMs?: number;
+  /** Scanner pool lease: waiting for a restored scanner VM. */
+  leaseMs?: number;
+  /** Staging, the clamdscan command and verdict mapping, inside the lease. */
+  execMs?: number;
+  /** Files scanned by the one command this file's verdict came from (1 when scanned alone). */
+  batchSize?: number;
 }
 
 export interface MalwareScanPolicy {
@@ -1608,14 +1625,15 @@ export class CommandRunner {
    * "skipped": the scanner path has no fail-open.
    */
   private async scanWithScannerDaemon(source: string, store: ScannerDefinitionsStore, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
-    // Pooled: one lease per scan.
+    // Pooled: one lease per scan. Measure from before pool acquire through VM admission (launched.started) as leaseMs.
+    const startedAt = performance.now();
     const lease = store.pool ? await store.pool() : undefined;
-    if (!lease) return this.scanOnScannerSession(source, store.header, store.knownName, signal, budgetMs);
+    if (!lease) return this.scanOnScannerSession(source, store.header, store.knownName, signal, budgetMs, startedAt);
     const leased = new LeasedScannerScope(lease.entry);
     const parent = sandboxScopeStorage.getStore();
     let failed = false;
     try {
-      return await runWithSandboxScope(leased, () => this.scanOnScannerSession(source, lease.entry.header, knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal, budgetMs));
+      return await runWithSandboxScope(leased, () => this.scanOnScannerSession(source, lease.entry.header, knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal, budgetMs, startedAt));
     } catch (error) {
       // Only a session-level failure retires the shared session (council #602 M4); an abort, a timeout or a failure of
       // one VM (the provider already replaced it) does not.
@@ -1640,25 +1658,40 @@ export class CommandRunner {
    * session (reuse off, no snapshot, development) every file is scanned on its own.
    */
   async scanForMalwareBatch(items: ReadonlyArray<{ source: string; budgetMs?: number }>, signal?: AbortSignal): Promise<MalwareScanResult[]> {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+    }
     const store = scannerDefinitionsStorage.getStore();
     const sources = items.map((item) => path.resolve(item.source));
     const alone = (index: number) => this.scanForMalware(items[index]!.source, signal, items[index]!.budgetMs);
-    if (items.length < 2 || !store?.pool || new Set(sources).size !== sources.length) return await Promise.all(items.map((_, index) => alone(index)));
+    if (items.length < 2 || !store?.pool || new Set(sources).size !== sources.length) {
+      return await Promise.all(items.map(async (_, index) => {
+        const result = await alone(index);
+        return { ...result, timings: { ...result.timings, batchSize: 1 } };
+      }));
+    }
     const started = performance.now();
     let settled: Array<MalwareScanResult | null> = items.map(() => null);
+    const timing = { admittedAt: null as number | null };
     const lease = await store.pool();
     const leased = new LeasedScannerScope(lease.entry);
     const parent = sandboxScopeStorage.getStore();
     let failed = false;
+    let leaseMs = 0;
+    let execMs = 0;
     try {
       settled = await runWithSandboxScope(leased, () => this.scanManyOnScannerSession(sources, lease.entry.header,
-        knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal));
+        knownNameChecker(lease.entry.spec.signatureSetHash, lease.entry.spec.definitionsDir), signal, timing));
     } catch (error) {
       if (signal?.aborted) throw error;
       const infrastructure = findSandboxInfrastructureError(error);
       if (infrastructure?.sessionLevel) failed = true;
       console.warn(`[quarantine] status=scan-batch-failed files=${items.length}: ${error instanceof Error ? error.message.slice(0, 160) : "error"}; scanning each file on its own`);
     } finally {
+      const finishedAt = performance.now();
+      const leaseEnd = timing.admittedAt ?? finishedAt;
+      leaseMs = Math.max(0, Math.round(leaseEnd - started));
+      execMs = timing.admittedAt !== null ? Math.max(0, Math.round(finishedAt - timing.admittedAt)) : 0;
       if (leased.teardownError) {
         failed = true;
         parent?.latchTeardown(leased.teardownError);
@@ -1666,12 +1699,24 @@ export class CommandRunner {
       await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
     }
     const rescans = settled.filter((result) => result === null).length;
-    console.log(`[quarantine] status=scan-batch metric=quarantine_scan_batch files=${items.length} settled=${items.length - rescans} rescans=${rescans} ms=${Math.round(performance.now() - started)}`);
-    return await Promise.all(settled.map((result, index) => result ?? alone(index)));
+    console.log(`[quarantine] status=scan-batch metric=quarantine_scan_batch files=${items.length} settled=${items.length - rescans} rescans=${rescans} ms=${Math.max(0, Math.round(performance.now() - started))}`);
+    const timings: MalwareScanTimings = { leaseMs, execMs, batchSize: items.length };
+    return await Promise.all(settled.map(async (result, index) => {
+      if (result) return { ...result, timings };
+      const fallback = await alone(index);
+      return {
+        ...fallback,
+        timings: {
+          leaseMs: leaseMs + (fallback.timings?.leaseMs ?? 0),
+          execMs: execMs + (fallback.timings?.execMs ?? 0),
+          batchSize: 1
+        }
+      };
+    }));
   }
 
   /** The verdicts of one batched scan, in `sources` order; null for every file the batch did not settle exactly. */
-  private async scanManyOnScannerSession(sources: string[], definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal): Promise<Array<MalwareScanResult | null>> {
+  private async scanManyOnScannerSession(sources: string[], definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, timing?: { admittedAt: number | null }): Promise<Array<MalwareScanResult | null>> {
     const none = sources.map(() => null);
     const prepared = this.scannerScanBase(definitions);
     if ("refused" in prepared) return sources.map(() => prepared.refused);
@@ -1683,6 +1728,10 @@ export class CommandRunner {
     plan.requiresScanner = true;
     plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     const launched = await this.launch(plan, signal);
+    if (timing) {
+      if ("remote" in launched && launched.started) void launched.started.then(() => { timing.admittedAt = performance.now(); });
+      else timing.admittedAt = performance.now();
+    }
     let outcome: SandboxResult;
     try {
       outcome = "remote" in launched
@@ -1695,7 +1744,7 @@ export class CommandRunner {
     if (code !== 0 && code !== 1) return none;
     const lines = batchScanLines(stdout, sources);
     // A line that names no file of this batch, or text outside the plain charset: nothing of this answer is used.
-    if (!lines || !clamOutputNamesValid(`${stdout}\n${stderr}`)) return none;
+    if (!lines || !clamOutputNamesValid(`${stdout}\n${stderr}`, Math.max(CLAM_MAX_RECORDS, sources.length * 2))) return none;
     const results: Array<MalwareScanResult | null> = [];
     let detections = 0;
     for (const own of lines) {
@@ -1743,7 +1792,7 @@ export class CommandRunner {
     return { base };
   }
 
-  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number): Promise<MalwareScanResult> {
+  private async scanOnScannerSession(source: string, definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, budgetMs?: number, startedAt = performance.now()): Promise<MalwareScanResult> {
     const prepared = this.scannerScanBase(definitions);
     if ("refused" in prepared) return prepared.refused;
     const { base } = prepared;
@@ -1755,6 +1804,8 @@ export class CommandRunner {
     // per-scan limit and killing the client would orphan its thread (council M1), so the client waits for clamd's verdict.
     plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     const launched = await this.launch(plan, signal);
+    let admittedAt: number | null = "remote" in launched && launched.started ? null : performance.now();
+    if ("remote" in launched && launched.started) void launched.started.then(() => { admittedAt = performance.now(); });
     let outcome: SandboxResult;
     try {
       outcome = "remote" in launched
@@ -1763,8 +1814,15 @@ export class CommandRunner {
     } finally {
       await launched.release();
     }
+    const finishedAt = performance.now();
+    const leaseEnd = admittedAt ?? finishedAt;
+    const timings: MalwareScanTimings = {
+      leaseMs: Math.max(0, Math.round(leaseEnd - startedAt)),
+      execMs: admittedAt !== null ? Math.max(0, Math.round(finishedAt - admittedAt)) : 0,
+      batchSize: 1
+    };
     const { exitCode: code, stdout, stderr } = outcome;
-    const result = { ...base, stdout, stderr, exitCode: code };
+    const result = { ...base, stdout, stderr, exitCode: code, timings };
     if (code === 0) return { ...result, status: "clean", signature: null };
     if (code === 1) {
       // Checked again on this host, with the verdict's own parser (council #602 r3 H1): plain output only, and every

@@ -197,11 +197,11 @@ export const CLAM_SIGNATURE_NAME = /^[A-Za-z0-9._:-]{1,128}$/;
  * verdict uses) names a signature in the strict form (council #602 r3 H1). A tab, CR, U+2028/2029 or any other control
  * or non-ASCII character fails: no second parser can read a record the gate did not see.
  */
-export function clamOutputNamesValid(output: string): boolean {
+export function clamOutputNamesValid(output: string, maxRecords = CLAM_MAX_RECORDS): boolean {
   if (!/^[\x20-\x7e\n]*$/.test(output)) return false;
   let records = 0;
   for (const { signature } of clamFoundLines(output)) {
-    if (++records > CLAM_MAX_RECORDS || !CLAM_SIGNATURE_NAME.test(signature)) return false;
+    if (++records > maxRecords || !CLAM_SIGNATURE_NAME.test(signature)) return false;
   }
   return true;
 }

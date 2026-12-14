@@ -40,12 +40,38 @@ export function quarantineScanBatchSettings(env: NodeJS.ProcessEnv = process.env
   };
 }
 
+/**
+ * DOCSLURP_QUARANTINE_CONCURRENCY (1 to 64): documents the quarantine stage checks at once, and so the most files one scan
+ * batch can gather. Unset or invalid (logged once) it is `fallback`, the run's document concurrency
+ * (WORKER_DOC_CONCURRENCY). Decoupled from that so scan batches (up to DOCSLURP_QUARANTINE_SCAN_BATCH_MAX files) can
+ * fill while the heavier stages stay at their own concurrency.
+ */
+export function quarantineConcurrency(fallback: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.DOCSLURP_QUARANTINE_CONCURRENCY?.trim();
+  if (!raw) return fallback;
+  if (/^\d{1,2}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 64) return Number(raw);
+  if (!warnedConcurrency.has(raw)) {
+    warnedConcurrency.add(raw);
+    console.warn(`[quarantine] ALERT invalid DOCSLURP_QUARANTINE_CONCURRENCY=${JSON.stringify(raw.slice(0, 20))} (1 to 64); using ${fallback}`);
+  }
+  return fallback;
+}
+const warnedConcurrency = new Set<string>();
+
+/** Files per scan command: never more than the stage runs at once (or the run's documents), never fewer than 2. */
+export function quarantineBatchMaxFiles(batchMax: number, concurrency: number, documentCount?: number): number {
+  const active = documentCount === undefined ? concurrency : Math.min(concurrency, documentCount);
+  return Math.min(batchMax, Math.max(2, active));
+}
+
 export type BatchScan = (items: Array<{ source: string; budgetMs?: number }>) => Promise<MalwareScanResult[]>;
 
 interface Pending {
   item: { source: string; budgetMs?: number };
+  enqueuedAt: number;
   resolve: (result: MalwareScanResult) => void;
   reject: (error: unknown) => void;
+  cleanup?: () => void;
 }
 
 export class MalwareScanBatcher {
@@ -57,10 +83,35 @@ export class MalwareScanBatcher {
   /**
    * This file's own verdict, from the batch it joins. The batch is sent from the async context of the scan that fills it
    * or, after the window, of the scan that opened it: either one is a document of this run inside its scanner context.
+   * If `signal` aborts while the entry is still pending (pre-flush), it is removed and rejected immediately without
+   * entering a shared batch; once flushed, the in-flight batch settles safely without breaking sibling files.
    */
-  scan(source: string, budgetMs?: number): Promise<MalwareScanResult> {
+  scan(source: string, budgetMs?: number, signal?: AbortSignal): Promise<MalwareScanResult> {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    }
     return new Promise<MalwareScanResult>((resolve, reject) => {
-      this.pending.push({ item: { source, ...(budgetMs === undefined ? {} : { budgetMs }) }, resolve, reject });
+      const entry: Pending = {
+        enqueuedAt: performance.now(),
+        item: { source, ...(budgetMs === undefined ? {} : { budgetMs }) },
+        resolve,
+        reject
+      };
+      if (signal) {
+        const onAbort = () => {
+          const idx = this.pending.indexOf(entry);
+          if (idx < 0) return;
+          this.pending.splice(idx, 1);
+          if (this.pending.length === 0 && this.timer) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+          }
+          reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+        };
+        entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.pending.push(entry);
       if (this.pending.length >= this.settings.maxFiles) this.flush();
       else this.timer ??= setTimeout(() => this.flush(), this.settings.windowMs);
     });
@@ -70,14 +121,20 @@ export class MalwareScanBatcher {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     const batch = this.pending.splice(0, this.settings.maxFiles);
+    for (const entry of batch) entry.cleanup?.();
     if (this.pending.length) this.timer = setTimeout(() => this.flush(), this.settings.windowMs);
     if (!batch.length) return;
+    const sent = performance.now();
     void (async () => {
       try {
         const results = await this.scanMany(batch.map((entry) => entry.item));
         // One verdict per file, in order: anything else is an internal error, never a verdict for some other file.
         if (results.length !== batch.length) throw new Error(`batched scan returned ${results.length} verdicts for ${batch.length} files`);
-        batch.forEach((entry, index) => entry.resolve(results[index]!));
+        // Each caller's own wait and the batch size ride on its own copy of its own verdict.
+        batch.forEach((entry, index) => {
+          const result = results[index]!;
+          entry.resolve({ ...result, timings: { batchSize: batch.length, ...result.timings, batchWaitMs: Math.max(0, Math.round(sent - entry.enqueuedAt)) } });
+        });
       } catch (error) {
         for (const entry of batch) entry.reject(error);
       }

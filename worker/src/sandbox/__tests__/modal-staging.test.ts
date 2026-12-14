@@ -2842,6 +2842,50 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     await session.close();
   });
 
+  it("SP-1: batch canary sends ONLY the single canary file (no sibling customer files) and rejects a non-canary FOUND path", async () => {
+    const batchFiles = Array.from({ length: 16 }, (_, i) => `/tmp/docslurp-quarantine-abc/doc-${i}.pdf`);
+    const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished(batchFiles.map((f) => `${f}: OK`).join("\n") + "\n", 0)) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const batchCmd = { ...command, args: ["--fdpass", "--no-summary", ...batchFiles], inputPaths: batchFiles, readablePaths: batchFiles, writablePaths: [], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
+    expect((await session.run!(batchCmd)).exitCode).toBe(0);
+    // First command is the canary: must contain ONLY flags + the single canary file (never the 15 sibling customer files).
+    expect(state.commands).toHaveLength(2);
+    const canaryArgv = state.commands[0]!;
+    for (const f of batchFiles) expect(canaryArgv).not.toContain(f);
+    expect(canaryArgv.filter((a) => a.endsWith(".pdf"))).toHaveLength(1);
+    await session.close();
+
+    // If a compromised daemon reports a non-canary path as FOUND instead of the canary file itself, the canary MUST fail.
+    const { sdk: spoofSdk } = fakeSdk({
+      exec: async (argv) => {
+        const file = argv.at(-1) ?? "";
+        if (/[0-9a-f]{12}\.pdf$/.test(file)) return finished(`${batchFiles[0]}: Eicar-Test-Signature FOUND\n`, 1);
+        return finished("", 0);
+      }
+    });
+    const spoofProvider = createModalProvider(async () => spoofSdk);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const spoofSession = await spoofProvider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    await expect(spoofSession.run!(batchCmd)).rejects.toThrow(/canary/);
+    await spoofSession.close();
+  });
+
+  it("SP-1: 16-file batch with 12 detections settles cleanly in 1 command with zero VM recycles (scaled CLAM_MAX_RECORDS)", async () => {
+    const batchFiles = Array.from({ length: 16 }, (_, i) => `/tmp/docslurp-quarantine-abc/doc-${i}.pdf`);
+    const batchOutput = batchFiles.map((f, i) => (i < 12 ? `${f}: Eicar-Test-Signature FOUND` : `${f}: OK`)).join("\n") + "\n";
+    const { state, sdk } = fakeSdk({ exec: async () => finished(batchOutput, 1) });
+    const provider = createModalProvider(async () => sdk);
+    const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
+    const batchCmd = { ...command, args: ["--fdpass", "--no-summary", ...batchFiles], inputPaths: batchFiles, readablePaths: batchFiles, writablePaths: [], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
+    const result = await session.run!(batchCmd);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe(batchOutput);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(state.scannerEvents).not.toContain(`terminate:${state.commandVms[0]}`);
+    await session.close();
+  });
+
   it.each([
     ["a tab separator", "fd[3]:\tLEAKED FOUND\n"],
     ["a CR hiding the record", "x: LEAKED FOUND\rx: Eicar-Test-Signature FOUND\n"],
