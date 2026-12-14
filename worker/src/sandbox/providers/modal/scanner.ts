@@ -526,18 +526,22 @@ export function scannerRegistryRecord(secret: string, scope: string, key: string
 export function pickScannerRegistryRecord(secret: string, scope: string, items: readonly unknown[], key: string, now = Date.now(), skip: ReadonlySet<string> = new Set()): ScannerRegistryRecord | undefined {
   let best: ScannerRegistryRecord | undefined;
   for (const item of items) {
-    if (!item || typeof item !== "object") continue;
-    const wire = item as Partial<Omit<ScannerRegistryRecord, "builtAt">> & { builtAt?: unknown };
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    // Only own, authenticated fields belong in the selected record.
+    if (!["v", "key", "snapshotId", "builtAt", "listing", "mac"].every(field => Object.hasOwn(item, field))) continue;
+    const wire = item as Record<string, unknown>;
     if (typeof wire.builtAt !== "string" || !/^(0|[1-9][0-9]{0,14})$/.test(wire.builtAt)) continue;
-    const record = { ...wire, builtAt: Number(wire.builtAt) };
-    if (record.v !== 2 || record.key !== key || typeof record.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(record.snapshotId)) continue;
-    if (typeof record.listing !== "string" || !/^[0-9a-f]{64}$/.test(record.listing) || typeof record.mac !== "string" || !/^[0-9a-f]{64}$/.test(record.mac)) continue;
+    if (wire.v !== 2 || wire.key !== key || typeof wire.snapshotId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(wire.snapshotId)) continue;
+    if (typeof wire.listing !== "string" || !/^[0-9a-f]{64}$/.test(wire.listing) || typeof wire.mac !== "string" || !/^[0-9a-f]{64}$/.test(wire.mac)) continue;
+    const record: ScannerRegistryRecord = {
+      v: 2, key, snapshotId: wire.snapshotId, builtAt: Number(wire.builtAt), listing: wire.listing, mac: wire.mac,
+    };
     // Unsigned or wrongly signed records (anyone else with access to the queue) are never used (council #602 H2).
-    const expected = Buffer.from(recordMac(secret, scope, record as ScannerRegistryRecord), "hex");
+    const expected = Buffer.from(recordMac(secret, scope, record), "hex");
     if (!timingSafeEqual(expected, Buffer.from(record.mac, "hex"))) continue;
     if (record.builtAt > now + 3_600_000 || now - record.builtAt > SCANNER_REGISTRY_TTL_MS) continue;
     if (skip.has(record.snapshotId)) continue;
-    if (!best || record.builtAt > best.builtAt) best = record as ScannerRegistryRecord;
+    if (!best || record.builtAt > best.builtAt) best = record;
   }
   return best;
 }
