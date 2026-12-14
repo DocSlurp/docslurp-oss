@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { Queue, type ModalClient } from "modal";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -236,6 +238,31 @@ describe("scanner settings and registry records", () => {
     expect(() => modalScannerRegistryName({ DOCSLURP_MODAL_SCANNER_REGISTRY: "bad name/" })).toThrow(/REGISTRY/);
   });
 
+  it("keeps signed epoch milliseconds through the installed Modal queue codec", async () => {
+    // Exercise the real serializer with only the network transport replaced.
+    let value: Uint8Array | undefined;
+    const queue = new Queue({ cpClient: {
+      queuePut: async (request: { values: Uint8Array[] }) => { value = request.values[0]; },
+      queueNextItems: async () => ({ items: [{ entryId: "1", value }] }),
+    } } as unknown as ModalClient, "test");
+    const now = 1_800_000_000_123;
+    const secret = "s".repeat(40);
+    const signed = scannerRegistryRecord(secret, "scope", "key", "sn-1", "0".repeat(64), now);
+    await queue.put(signed);
+    const item = (await queue.iterate().next()).value;
+    const pick = (record: unknown, at = now) => pickScannerRegistryRecord(secret, "scope", [record], "key", at);
+    expect(pick(item)?.builtAt).toBe(now);
+    expect(pick(item, now + SCANNER_REGISTRY_TTL_MS + 1)).toBeUndefined();
+    expect(pick(item, now - 3_600_001)).toBeUndefined();
+    expect(pick({ ...item, mac: undefined })).toBeUndefined();
+    expect(pick(Object.create(item))).toBeUndefined();
+    expect(pick(Object.assign([], item))).toBeUndefined();
+    expect(pick({ ...item, extra: true })).toEqual(pick(item));
+    for (const builtAt of ["1".repeat(16), now | 0, String(now + 1), "0" + now, now + "ms", [String(now)], null]) {
+      expect(pick({ ...item, builtAt })).toBeUndefined();
+    }
+  });
+
   it("picks the newest record for exactly the key, ignoring other keys, malformed, expired and unrestorable ones", () => {
     const now = 10 * SCANNER_REGISTRY_TTL_MS;
     const secret = "s".repeat(40);
@@ -249,7 +276,7 @@ describe("scanner settings and registry records", () => {
       scannerRegistryRecord(secret, scope, "k", "sn-expired", listing, now - SCANNER_REGISTRY_TTL_MS - 1),
       scannerRegistryRecord("w".repeat(40), scope, "k", "sn-wrong-key", listing, now),
       forged,
-      { v: 2, key: "k", snapshotId: "sn-unsigned", builtAt: now, listing },
+      { v: 2, key: "k", snapshotId: "sn-unsigned", builtAt: String(now), listing },
       { v: 1, key: "k", snapshotId: "sn-v1", builtAt: now },
       "garbage",
       null,
@@ -259,6 +286,7 @@ describe("scanner settings and registry records", () => {
     expect(pickScannerRegistryRecord(secret, scope, records, "missing", now)).toBeUndefined();
     // r2 M2: a record signed for another queue or Modal environment never verifies here, even with the same key.
     expect(pickScannerRegistryRecord(secret, "queue-dev|dev", records, "k", now)).toBeUndefined();
+    expect(scannerRegistryPartition("k")).not.toBe("s" + createHash("sha256").update("k").digest("hex").slice(0, 40));
     expect(scannerRegistryPartition("k")).toMatch(/^s[0-9a-f]{40}$/);
     expect(scannerRegistryPartition("k")).not.toBe(scannerRegistryPartition("other"));
   });

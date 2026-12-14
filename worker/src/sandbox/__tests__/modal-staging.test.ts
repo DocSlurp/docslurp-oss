@@ -2635,7 +2635,7 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     const spec = { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180 };
     const key = scannerSnapshotKey(config, modalResources(config), ["us"], spec);
     registry.set(scannerRegistryPartition(key), [
-      { v: 2, key, snapshotId: "sn-unsigned", builtAt: Date.now(), listing: LISTING },
+      { v: 2, key, snapshotId: "sn-unsigned", builtAt: String(Date.now()), listing: LISTING },
       scannerRegistryRecord("y".repeat(40), REGISTRY_SCOPE, key, "sn-other-key", LISTING),
       { v: 1, key, snapshotId: "sn-v1", builtAt: Date.now() },
     ]);
