@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { normalizePipelineFeatures } from "@docslurp/shared";
 
 import { fromEnv } from "../config.js";
+import { SANDBOXED_PDF_MAX_MARKDOWN_BYTES } from "../extractors/plugins.js";
+import { MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import { buildExtractionContract } from "../lib/extraction-contract.js";
 import type { Document, ProjectRun } from "../models.js";
@@ -16,7 +18,7 @@ import { refreshSummaryEvidence } from "../stages/summary-evidence-refresh.js";
 import { readSummarySource } from "../stages/summary-source.js";
 import { VisionExtractStage } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import type { ArtifactStore, StorageReadOptions } from "../tools/storage.js";
 
 const BUCKET = "b";
 
@@ -24,7 +26,7 @@ class MemoryStore {
   readonly bucket = BUCKET;
   readonly objects = new Map<string, Buffer>();
   uri(key: string) { return `s3://${BUCKET}/${key}`; }
-  async getBytes(key: string) { return this.objects.get(key)!; }
+  async getBytes(key: string, _options?: StorageReadOptions) { return this.objects.get(key)!; }
   async getJson<T>(key: string): Promise<T> { return JSON.parse(this.text(key)) as T; }
   async putJson(key: string, value: unknown) { this.objects.set(key, Buffer.from(JSON.stringify(value))); }
   async putBytes(key: string, data: Uint8Array) { this.objects.set(key, Buffer.from(data)); }
@@ -149,6 +151,39 @@ describe("summary evidence follows the current markdown", () => {
       expect(result.decisions.some((decision) => decision.outcome === "rejected" &&
         decision.reason === "disagrees-with-scan-ocr")).toBe(disagreed);
       expect((await summarySource(ctx))?.text).toContain(disagreed ? left : vision.split("\n\n")[0]);
+    },
+  );
+
+  it.each(["under-cap", "over-cap", "large-vision-output"] as const)(
+    "keeps the optional comparison bounded and preserves the independent OCR fallback: %s", async (mode) => {
+      const ctx = setup();
+      seedExtraction(ctx, "\f");
+      const key = await seedScanFallback(ctx);
+      const originalGetBytes = ctx.storage.getBytes.bind(ctx.storage);
+      const reads = vi.spyOn(ctx.storage, "getBytes").mockImplementation(async (objectKey, options) => {
+        if (mode === "over-cap" && objectKey === key && options?.maxBytes === MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES) {
+          throw new Error("object exceeds the supplied read limit");
+        }
+        return originalGetBytes(objectKey, options);
+      });
+      const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+      const firstText = mode === "large-vision-output" ? "x ".repeat(MAX_SCAN_OCR_COMPARE_CHARS) : "Transcribed first page";
+      const secondText = mode === "over-cap" ? "" : mode === "large-vision-output" ? firstText : "Transcribed second page";
+      const result = await (stage as unknown as {
+        reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{ markdown: string }>;
+      }).reconcileExtractionArtifacts(ctx.state, ctx.document, { prompt: "<OCR>" }, [
+        { pageNumber: 1, text: firstText, model: "vision-test" },
+        { pageNumber: 2, text: secondText, model: "vision-test" },
+      ], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+
+      const readLimits = reads.mock.calls.filter(([objectKey]) => objectKey === key).map(([, options]) => options?.maxBytes);
+      if (mode === "over-cap") {
+        expect(readLimits).toEqual([MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES, SANDBOXED_PDF_MAX_MARKDOWN_BYTES]);
+        expect(result.markdown).toContain("Older reading of page two");
+      } else {
+        expect(readLimits).toEqual(mode === "under-cap" ? [MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES] : []);
+        expect(result.markdown).toContain(firstText.trim());
+      }
     },
   );
 

@@ -1,6 +1,7 @@
 import { wordTokens } from "./parser-policy.js";
 
-const MAX_COMPARE_CHARS = 16_384;
+export const MAX_SCAN_OCR_COMPARE_CHARS = 16_384;
+export const MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES = 8 * 1024 * 1024;
 const MIN_PROSE_TOKENS = 100;
 const MIN_WORD_AGREEMENT = 0.5;
 const MIN_ADJACENT_WORD_AGREEMENT = 0.5;
@@ -29,9 +30,10 @@ function agreement(ocr: string[], vision: string[], adjacent: boolean): number {
  * paragraphs still agrees. Short, unrelated and structured transcriptions have other checks.
  */
 export function disagreesWithScanOcr(ocr: string, vision: string): boolean {
+  if (ocr.length > MAX_SCAN_OCR_COMPARE_CHARS || vision.length > MAX_SCAN_OCR_COMPARE_CHARS) return false;
   if (STRUCTURED_MARKDOWN.test(ocr) || STRUCTURED_MARKDOWN.test(vision)) return false;
-  const original = wordTokens(ocr.slice(0, MAX_COMPARE_CHARS));
-  const candidate = wordTokens(vision.slice(0, MAX_COMPARE_CHARS));
+  const original = wordTokens(ocr);
+  const candidate = wordTokens(vision);
   return original.length >= MIN_PROSE_TOKENS && candidate.length >= MIN_PROSE_TOKENS &&
     agreement(original, candidate, false) >= MIN_WORD_AGREEMENT &&
     agreement(original, candidate, true) < MIN_ADJACENT_WORD_AGREEMENT;

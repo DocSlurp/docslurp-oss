@@ -10,7 +10,7 @@ import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
-import { disagreesWithScanOcr } from "../lib/scan-ocr-agreement.js";
+import { disagreesWithScanOcr, MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
 import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
@@ -3437,8 +3437,7 @@ export class VisionExtractStage implements Stage {
     const replayedScanPages = new Set(canonicalDocument.blocks
       .filter((block) => block.metadata.extractor === "scan-ocr-fallback").map((block) => block.pageNumber));
     const hasSavedOcr = ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
-    let savedOcr: ReturnType<typeof readFirstPassScanFill> | undefined;
-    const firstPassScanFill = () => savedOcr ??= readFirstPassScanFill(state, document, this.storage);
+    let comparisonOcr: ReturnType<typeof readFirstPassScanFill> | undefined;
     const transcription = isPageTranscription({ vision: selection, outputSchema: state.run.pipeline.outputSchema });
     const replacements: CanonicalPageReplacement[] = [];
     const rejectedVision: CanonicalReconciliationDecision[] = [];
@@ -3486,8 +3485,10 @@ export class VisionExtractStage implements Stage {
       let rejection: string | null = null;
       if (!output.mixedRasterRegion && replayedScanPages.has(output.pageNumber) && !ocrPageHasWords(output.text)) {
         rejection = "no-usable-vision-text";
-      } else if (hasSavedOcr && transcription && !output.mixedRasterRegion && output.runtime !== "ocr-vm") {
-        const ocr = (await firstPassScanFill())?.pages.get(output.pageNumber);
+      } else if (hasSavedOcr && transcription && !output.mixedRasterRegion && output.runtime !== "ocr-vm" &&
+                 output.text.length <= MAX_SCAN_OCR_COMPARE_CHARS) {
+        comparisonOcr ??= readFirstPassScanFill(state, document, this.storage, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES);
+        const ocr = (await comparisonOcr)?.pages.get(output.pageNumber);
         if (ocr && disagreesWithScanOcr(ocr, output.text)) rejection = "disagrees-with-scan-ocr";
       }
       if (rejection) {
@@ -3508,7 +3509,9 @@ export class VisionExtractStage implements Stage {
         }
       }
       if (!readablePages.has(null) && readablePages.size < canonicalDocument.stats.pageCount) {
-        const firstPassOcr = await firstPassScanFill();
+        // A failed optional comparison read may have hit its smaller limit.
+        // Keep the original limit when restoring OCR for otherwise unreadable pages.
+        const firstPassOcr = await comparisonOcr ?? await readFirstPassScanFill(state, document, this.storage);
         if (firstPassOcr) {
           for (const [pageNumber, markdown] of firstPassOcr.pages) {
             if (readablePages.has(pageNumber)) continue;
