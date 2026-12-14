@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { MalwareScanResult } from "../tools/runner.js";
@@ -120,6 +121,27 @@ describe("quarantine concurrency (DOCSLURP_QUARANTINE_CONCURRENCY)", () => {
     await vi.advanceTimersByTimeAsync(60);
     expect((await first).timings).toEqual({ batchWaitMs: 100, leaseMs: 5, execMs: 9, batchSize: 2 });
     expect((await second).timings).toEqual({ batchWaitMs: 60, leaseMs: 5, execMs: 9, batchSize: 2 });
+  });
+
+  it("runs flush inside the surviving sibling's AsyncLocalStorage when the timer opener aborts pre-flush", async () => {
+    vi.useFakeTimers();
+    const als = new AsyncLocalStorage<string>();
+    const observedContexts: Array<string | undefined> = [];
+    const batcher = new MalwareScanBatcher(async (items) => {
+      observedContexts.push(als.getStore());
+      return items.map((item) => verdict(item.source));
+    }, { windowMs: 100, maxFiles: 4 });
+
+    const openerAbort = new AbortController();
+    const opener = als.run("doc-1-exited", () => batcher.scan("/tmp/a.pdf", undefined, openerAbort.signal));
+    const sibling = als.run("doc-2-live", () => batcher.scan("/tmp/b.pdf"));
+
+    openerAbort.abort(new Error("doc-1 inspect failed"));
+    await expect(opener).rejects.toThrow("doc-1 inspect failed");
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect((await sibling).status).toBe("clean");
+    expect(observedContexts).toEqual(["doc-2-live"]);
   });
 });
 

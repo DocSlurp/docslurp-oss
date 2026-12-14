@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import type { MalwareScanResult } from "../tools/runner.js";
 
 /**
@@ -71,6 +72,7 @@ interface Pending {
   enqueuedAt: number;
   resolve: (result: MalwareScanResult) => void;
   reject: (error: unknown) => void;
+  runInContext: <T>(fn: () => T) => T;
   cleanup?: () => void;
 }
 
@@ -95,7 +97,8 @@ export class MalwareScanBatcher {
         enqueuedAt: performance.now(),
         item: { source, ...(budgetMs === undefined ? {} : { budgetMs }) },
         resolve,
-        reject
+        reject,
+        runInContext: AsyncResource.bind(<T>(fn: () => T) => fn())
       };
       if (signal) {
         const onAbort = () => {
@@ -127,7 +130,9 @@ export class MalwareScanBatcher {
     const sent = performance.now();
     void (async () => {
       try {
-        const results = await this.scanMany(batch.map((entry) => entry.item));
+        // Run inside the first surviving entry's async context so a pre-flush abort of the timer opener never runs
+        // scanMany inside an exited scanner-definitions AsyncLocalStorage.
+        const results = await batch[0]!.runInContext(() => this.scanMany(batch.map((entry) => entry.item)));
         // One verdict per file, in order: anything else is an internal error, never a verdict for some other file.
         if (results.length !== batch.length) throw new Error(`batched scan returned ${results.length} verdicts for ${batch.length} files`);
         // Each caller's own wait and the batch size ride on its own copy of its own verdict.

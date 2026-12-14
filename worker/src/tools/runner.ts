@@ -1592,8 +1592,11 @@ export class CommandRunner {
     try {
       return await scannerDefinitionsStorage.run(store, fn);
     } finally {
-      // A document that never scanned (refused earlier) still releases its staged copy.
-      if (unused) await unused.release().catch(() => {});
+      // A document that never scanned (refused earlier) still releases its staged copy; clear first so a stale
+      // closure can never hand an already-released staged directory into ScannerSessionPool.
+      const stale = unused;
+      unused = undefined;
+      if (stale) await stale.release().catch(() => {});
     }
   }
 
