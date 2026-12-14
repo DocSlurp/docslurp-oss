@@ -9,7 +9,7 @@ import path from "node:path";
 
 import type { Config } from "../config.js";
 import type { Stage } from "../pipeline/pipeline.js";
-import { buildQuarantineStats, scanDocumentForQuarantine, assertAcceptedQuarantine, inspectQuarantine, quarantineTelemetryLine, verifyIntakeFileFacts } from "../lib/quarantine.js";
+import { buildQuarantineStats, scanDocumentForQuarantine, inspectAndScanConcurrently, assertAcceptedQuarantine, inspectQuarantine, quarantineTelemetryLine, verifyIntakeFileFacts } from "../lib/quarantine.js";
 import { runDocumentStage, runDocuments, } from "../pipeline/checkpoints.js";
 import { healthyDocuments } from "../pipeline/document-health.js";
 import {
@@ -19,9 +19,9 @@ import {
   sourceStorageKey
 } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
-import { quarantineScanSnapshotEnabled, type CommandRunner } from "../tools/runner.js";
+import { quarantineScanSnapshotEnabled, type CommandRunner, type MalwareScanTimings } from "../tools/runner.js";
 import { quarantineScannerReuseEnabled } from "../sandbox/providers/modal/scanner.js";
-import { MalwareScanBatcher, quarantineScanBatchSettings } from "../lib/scan-batcher.js";
+import { MalwareScanBatcher, quarantineBatchMaxFiles, quarantineConcurrency, quarantineScanBatchSettings } from "../lib/scan-batcher.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { sha256Bytes, sha256File, verifyQuarantineUpload } from "../sandbox/source-integrity.js";
 import { chartExportActive, chartExportConfigOf, chartExportModelsActive } from "../chart-export/config.js";
@@ -46,10 +46,12 @@ export async function quarantineSourceEvidence(file: string, options: { countTex
   // or a header no binary magic number claims): a PDF or media file pays only for its hash.
   let text: TextEvidenceCounter | null | undefined;
   let bytes = Buffer.alloc(0);
+  let sizeBytes = 0;
   let tail: Buffer = Buffer.alloc(0);
   let encryptName = false;
   for await (const chunk of createReadStream(file)) {
     const data = chunk as Buffer;
+    sizeBytes += data.byteLength;
     hash.update(data);
     if (text === undefined) text = !options.countText || options.countText(data.subarray(0, 1024)) ? new TextEvidenceCounter() : null;
     text?.update(data);
@@ -62,7 +64,7 @@ export async function quarantineSourceEvidence(file: string, options: { countTex
     }
   }
   // An empty file has no chunk: its (empty) text facts are still counted.
-  return { bytes, scannedSha256: hash.digest("hex"), encryptName: encryptName || containsPdfEncryptName(tail), text: text === null ? null : (text ?? new TextEvidenceCounter()).result() };
+  return { bytes, sizeBytes, scannedSha256: hash.digest("hex"), encryptName: encryptName || containsPdfEncryptName(tail), text: text === null ? null : (text ?? new TextEvidenceCounter()).result() };
 }
 
 export class QuarantineStage implements Stage {
@@ -90,17 +92,22 @@ export class QuarantineStage implements Stage {
     // One scan command for the run's documents whose scans arrive together (DOCSLURP_QUARANTINE_SCAN_BATCH, default on), on
     // the shared scanner session only: this run's files, each answered with its own verdict (lib/scan-batcher.ts).
     const batching = quarantineScanBatchSettings();
-    // A batch never waits for more documents than the stage runs at once: once every running document is waiting on its
-    // scan, the batch goes at once (the window only bounds the wait for stragglers).
-    const batcher = batching.enabled && snapshot && quarantineScannerReuseEnabled() && documents.length > 1
+    // DOCSLURP_QUARANTINE_CONCURRENCY, default the run's document concurrency: the stage's own bound, so scan batches
+    // can fill past the other stages' WORKER_DOC_CONCURRENCY.
+    const concurrency = quarantineConcurrency(state.docConcurrency);
+    // A batch never waits for more documents than the stage runs at once (or the run has): once every running document
+    // is waiting on its scan, the batch goes at once (the window only bounds the wait for stragglers). Disabled at
+    // concurrency 1 so a single active document never stalls waiting for a second file.
+    const batcher = batching.enabled && snapshot && quarantineScannerReuseEnabled() && documents.length > 1 && concurrency > 1
       ? new MalwareScanBatcher((items) => this.runner.scanForMalwareBatch(items, signal),
-        { windowMs: batching.windowMs, maxFiles: Math.min(batching.maxFiles, Math.max(2, state.docConcurrency)) }) : null;
-    const scanUpload = batcher ? async (source: string, scanSignal: AbortSignal | undefined, budgetMs: number) => {
+        { windowMs: batching.windowMs, maxFiles: quarantineBatchMaxFiles(batching.maxFiles, concurrency, documents.length) }) : null;
+    const scanUpload = async (source: string, scanSignal: AbortSignal | undefined, budgetMs: number) => {
+      if (!batcher) return await this.runner.scanForMalware(source, scanSignal, budgetMs);
       // Size from the file system only (no read of its bytes): a large file is scanned in a command of its own.
       const size = (await stat(source)).size;
-      return size <= batching.maxFileBytes ? await batcher.scan(source, budgetMs) : await this.runner.scanForMalware(source, scanSignal, budgetMs);
-    } : undefined;
-    await runDocuments(documents, state.docConcurrency, async (document) => {
+      return size <= batching.maxFileBytes ? await batcher.scan(source, budgetMs, scanSignal) : await this.runner.scanForMalware(source, scanSignal, budgetMs);
+    };
+    await runDocuments(documents, concurrency, async (document) => {
       const key = buildArtifactStorageKey(...runArtifactRoot(state.run, document.userId).split("/"), "quarantine", `${document.id}.json`);
       const artifactSlot = `${document.id}:quarantine`;
 
@@ -140,6 +147,7 @@ export class QuarantineStage implements Stage {
                 ? await quarantineSourceEvidence(tempFile, { countText: (header) => textEvidenceWanted(header, document.filename, provisional) })
                 : undefined;
               const bytes = evidence?.bytes ?? await readFile(tempFile);
+              const sizeBytes = evidence?.sizeBytes ?? bytes.length;
               // The scanned bytes must be the bytes the server hashed. Their hash is what the decision binds parsers of the
               // upload to (council R8-L1), so a swap after this scan is refused even for a row without a server hash.
               const scannedSha256 = evidence?.scannedSha256 ?? sha256Bytes(bytes);
@@ -159,23 +167,58 @@ export class QuarantineStage implements Stage {
               const textRequest = evidence && (evidence.text === null || hostCountsTextPages(evidence.text, provisional))
                 ? null : textPagesRequestFor(document, provisional);
               const inspectionStarted = performance.now();
-              const inspection = await inspectQuarantine({ bytes, filename: document.filename, tempFile, runner: this.runner, policy: this.config, ...(charts ? { charts } : {}), ...(signal ? { signal } : {}), ...(textRequest ? { text: textRequest, ...(evidence?.text ? { textEvidence: evidence.text } : {}) } : {}) });
-              const inspectionFinished = performance.now();
+              // The upload scan's own sub-timings; captured and stripped here so they never reach the stored artifact
+              // (neither on the early parallel scan nor on a budget rescan).
+              let scanTimings: MalwareScanTimings | undefined;
+              const recordScanTimings = (next: MalwareScanTimings | undefined) => {
+                if (!next) return;
+                if (!scanTimings) {
+                  scanTimings = { ...next };
+                  return;
+                }
+                scanTimings = {
+                  ...(scanTimings.batchWaitMs !== undefined || next.batchWaitMs !== undefined
+                    ? { batchWaitMs: (scanTimings.batchWaitMs ?? 0) + (next.batchWaitMs ?? 0) } : {}),
+                  ...(scanTimings.leaseMs !== undefined || next.leaseMs !== undefined
+                    ? { leaseMs: (scanTimings.leaseMs ?? 0) + (next.leaseMs ?? 0) } : {}),
+                  ...(scanTimings.execMs !== undefined || next.execMs !== undefined
+                    ? { execMs: (scanTimings.execMs ?? 0) + (next.execMs ?? 0) } : {}),
+                  ...(next.batchSize !== undefined
+                    ? { batchSize: next.batchSize }
+                    : scanTimings.batchSize !== undefined ? { batchSize: scanTimings.batchSize } : {})
+                };
+              };
+              const rawScan = async (source: string, scanSignal: AbortSignal | undefined, budgetMs: number) => {
+                const { timings, ...verdict } = await scanUpload(source, scanSignal, budgetMs);
+                recordScanTimings(timings);
+                return verdict;
+              };
+              // The upload's raw scan needs only the file, not the inspection: both run at once (the parser VM and the scanner
+              // VM), and both verdicts are judged together below. Either failing refuses the document.
+              const concurrent = await inspectAndScanConcurrently({
+                bytes: sizeBytes,
+                ...(signal ? { signal } : {}),
+                inspect: (innerSignal) => inspectQuarantine({ bytes, filename: document.filename, tempFile, runner: this.runner, policy: this.config, ...(charts ? { charts } : {}), ...(innerSignal ? { signal: innerSignal } : {}), ...(textRequest ? { text: textRequest, ...(evidence?.text ? { textEvidence: evidence.text } : {}) } : {}) }),
+                scan: (innerSignal, budgetMs) => rawScan(tempFile, innerSignal, budgetMs)
+              });
+              const { inspection } = concurrent;
               const verified = verifyIntakeFileFacts(document, inspection);
               const scanStarted = performance.now();
               const artifact = await scanDocumentForQuarantine({
                 inspection,
+                earlyMalwareScan: concurrent.earlyMalwareScan,
                 documentId: document.id,
                 filename: document.filename,
                 declaredMimeType: verified?.scanDeclaredMimeType ?? document.mimeType,
                 bytes,
+                sizeBytes,
                 hostEncryptName: evidence?.encryptName,
                 tempFile,
                 runner: this.runner,
                 policy: this.config,
                 signal,
                 scannedCopyDir: copyDir,
-                ...(scanUpload ? { scanForMalware: scanUpload } : {})
+                scanForMalware: rawScan
               });
 
               const scanFinished = performance.now();
@@ -267,8 +310,11 @@ export class QuarantineStage implements Stage {
                   quarantineSessionEntryMs: Math.round(sessionEntered - stageStarted),
                   quarantineDownloadMs: Math.round(downloaded - sessionEntered),
                   quarantinePreparationMs: Math.round(inspectionStarted - downloaded),
-                  quarantineInspectionMs: Math.round(inspectionFinished - inspectionStarted),
-                  quarantineScanChecksMs: Math.round(scanFinished - scanStarted),
+                  // Each phase's own duration; they overlap, so the two sum to more than the wall time spent on both.
+                  quarantineInspectionMs: Math.round(concurrent.inspectionMs),
+                  quarantineScanChecksMs: Math.round(concurrent.scanMs + (scanFinished - scanStarted)),
+                  quarantineParallelOverlapMs: Math.round(Math.max(0, concurrent.inspectionMs + concurrent.scanMs - concurrent.wallMs)),
+                  ...(scanTimings ? scanTimingStats(scanTimings) : {}),
                   quarantinePersistMs: Math.round(performance.now() - scanFinished), ...(textPages ? { textPages: textPages.pages, textPagesEstimate: textPages.estimate } : {}) }
               };
             } finally {
@@ -284,6 +330,16 @@ export class QuarantineStage implements Stage {
       );
     });
   }
+}
+
+/** The upload scan's sub-timings as stats (parts of quarantineScanChecksMs; absent when the scan did not report them). */
+export function scanTimingStats(timings: MalwareScanTimings): Record<string, number> {
+  const stats: Record<string, number> = {};
+  if (timings.batchWaitMs !== undefined) stats.quarantineScanBatchWaitMs = timings.batchWaitMs;
+  if (timings.leaseMs !== undefined) stats.quarantineScanLeaseMs = timings.leaseMs;
+  if (timings.execMs !== undefined) stats.quarantineScanExecMs = timings.execMs;
+  if (timings.batchSize !== undefined) stats.quarantineScanBatchSize = timings.batchSize;
+  return stats;
 }
 
 const warned = new Set<string>();
