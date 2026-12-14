@@ -3,7 +3,7 @@ import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { calculateWorkerTargetMachines, parseOrgDemand, queryWorkerScalerSnapshot } from "@docslurp/shared";
+import { calculatePoolTargetMachines, calculateWorkerTargetMachines, formatWorkerScalerMetricLines, parseOrgDemand, queryWorkerScalerSnapshot, resolveWorkerScalerConfig } from "@docslurp/shared";
 import { Store } from "../db/store.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
@@ -115,6 +115,40 @@ describe("document shard checkpoints", () => {
     await store.startRunStage(state, "embed");
     const [row] = await sql<{ shard_demand: number }[]>`select shard_demand from project_runs where id = 'run-big'`;
     expect(row!.shard_demand).toBe(0);
+  });
+});
+
+describe("dedicated queue placement", () => {
+  it("separates the same org's queued and sharded work before applying the slot cap", async () => {
+    const params = { pageFanout: 128, defaultOrgSlots: 2, loadtestMaxMachines: 125 };
+    const config = resolveWorkerScalerConfig({}, 2);
+    const before = await queryWorkerScalerSnapshot(sql, params);
+    await sql`insert into organizations(id, name, slug, created_by_user_id, worker_slots)
+      values ('mixed', 'Mixed', 'mixed', 'u1', 24)`;
+    await sql`insert into projects(id, org_id, user_id, name) values ('mx', 'mixed', 'u1', 'M')`;
+    await sql`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage,
+        shard_demand, loadtest_task_queue, lease_expires_at) values
+      (100,'dedicated','mixed','u1','mx','bulk-upload','processing','extract',32,'separate',now()+interval '1 minute'),
+      (100,'probe','mixed','u1','mx','bulk-upload','queued','quarantine',0,'separate',null),
+      (100,'regular','mixed','u1','mx','bulk-upload','queued','quarantine',0,null,null)`;
+    const snapshot = await queryWorkerScalerSnapshot(sql, params);
+    const orgs = parseOrgDemand(snapshot.org_demand).filter(org => org.orgKey === "mixed");
+    expect(orgs).toEqual([{ orgKey: "mixed", slots: 24, demand: 26, loadtestDemand: 25 }]);
+    expect(calculateWorkerTargetMachines({ orgs, workerActive: 0 }, config)).toBe(1);
+    expect(calculatePoolTargetMachines(orgs, new Set(), config)).toBe(12);
+    expect(snapshot.default_worker_active).toBe(before.default_worker_active);
+    expect(snapshot.worker_active).toBe(before.worker_active + 1);
+
+    await sql`update project_runs set status='completed' where id='regular'`;
+    const only = await queryWorkerScalerSnapshot(sql, params);
+    const lines = formatWorkerScalerMetricLines({
+      ...only, worker_active: 1, default_worker_active: 0,
+      org_demand: parseOrgDemand(only.org_demand).filter(org => org.orgKey === "mixed"),
+    }, config, params);
+    expect(lines).toContain("docslurp_worker_demand_target_machines 0");
+    expect(lines).toContain("docslurp_worker_demand_orgs 0");
+    expect(lines).toContain("docslurp_loadtest_worker_target_machines 12");
+    await sql`update project_runs set status='completed' where org_id='mixed'`;
   });
 });
 
