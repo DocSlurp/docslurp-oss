@@ -188,6 +188,8 @@ export const WORKER_DENIED_TABLES = Object.freeze({
   passkey: "Better Auth passkey credentials",
   query_suggestions: "search (API only)",
   rateLimit: "Better Auth rate limiting",
+  referral_claims: "billing: referral claims and reservations",
+  referral_issuers: "billing: organization referral codes",
   schema_migrations: "legacy migration bookkeeping",
   search_eval_fixtures: "search evaluation (admin)",
   search_experiment_results: "search evaluation view (admin)",
