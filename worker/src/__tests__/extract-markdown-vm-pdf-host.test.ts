@@ -19,7 +19,7 @@ import { PRODUCER_MARKER, docLine, figurePage, fullFixture, jsonl, runLine, scan
 import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
 import { PAGE_BILLING_RULES_SLOT } from "../db/page-base-fee.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT } from "../extractors/doppler-figures.js";
-import { DOPPLER_MATH_FLAGS, dopplerFlagBit } from "../lib/doppler-encoding-facts.js";
+import { DOPPLER_MATH_FLAGS, DOPPLER_TABLE_FLAGS, dopplerFlagBit } from "../lib/doppler-encoding-facts.js";
 import { dopplerPageFactsJsonl, parseDopplerPageFacts } from "../lib/doppler-page-facts.js";
 
 function parseFacts(raw: string, pageCount: number) {
@@ -561,6 +561,27 @@ describe("Doppler page facts as routing evidence on the sandboxed route", () => 
         { documentId: "doc-1", runId: "run-1", pageNumber: 3, textBytes: 8, wordCount: 8, imageCount: 1, factsSource: "doppler-facts" },
       ]);
       expect(checkpoint?.stats).toMatchObject({ hostPdfProbes: "skipped-sandboxed-route", dopplerFactsEvidence: { status: "built", pages: 3, evidencePages: 1, rows: 3 } });
+    } finally { await h.cleanup(); }
+  });
+
+  it.each(["raster-table-like", "outlined-text-grid"] as const)("marks %s for a Fast preview without authorizing a read", async (flag) => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");
+    const native = "Native text describes the equipment used to record measurements at the site. ".repeat(8);
+    const flags = { mathBits: 0, tableBits: dopplerFlagBit(DOPPLER_TABLE_FLAGS, flag), encodingCounts: 0 };
+    const h = await pinned({
+      markdown: [native, native, native + "\n<table><tr><td>123</td></tr></table>"].join("\f"),
+      pageFacts: jsonl([docLine(), textPage(1), textPage(2, flags), textPage(3, flags), runLine()]),
+    });
+    h.state.run.pipeline.quality = "fast";
+    h.state.run.pipeline.visionFallback = false;
+    try {
+      await h.stage.run(h.state);
+      await new ClassifyRouteStage(h.storage as never).run(h.state);
+      const surface = [...h.json.entries()].find(([key]) => key.endsWith("/classify/doc-1.json"))?.[1] as AdaptiveRoutingDecisionSurface;
+      expect(surface.pages.filter((page) => page.signals.includes("table-preview")).map((page) => page.pageNumber)).toEqual([2]);
+      expect(surface.pages.some((page) => page.mixedRasterRegion)).toBe(false);
+      expect(h.hostPdf()).toEqual([]);
     } finally { await h.cleanup(); }
   });
 

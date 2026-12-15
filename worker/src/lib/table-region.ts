@@ -21,6 +21,8 @@ export type TableRegionSource = NonNullable<TableRegion["source"]>;
 
 /** Signal on a page that carries a table region. */
 export const TABLE_REGION_SIGNAL = "table-region";
+/** Preserve the rendered page beside native text. Never authorizes a model read. */
+export const TABLE_PREVIEW_SIGNAL = "table-preview";
 
 /** Margin around a detected box, in points: rules and the outer cell padding sit on or just outside it. */
 export const TABLE_REGION_MARGIN_PT = 6;
