@@ -171,6 +171,11 @@ import type { Config } from "../config.js";
 import { readJsonFile } from "./storage.js";
 import type { CommandRunner } from "./runner.js";
 
+/** Shared by region retry admission and prompt selection for a bounded Auto PDF read. */
+export function compactTableReadEnabled(boundedTablePdf: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
+  return boundedTablePdf === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
+}
+
 const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
 
 export const visionPromptTemplates = {
@@ -476,8 +481,8 @@ export async function executeVisionRuntime(args: {
   const normalized = normalizeVisionConfig(args.vision, args.cfg, args.outputSchema);
   // The same prompt and profile follow every fallback. Only the region reader can attest the render.
   const template = args.vision.prompt?.trim();
-  const compact = args.boundedTablePdf && args.gate?.pageClass === "ocr" && args.promptText === undefined
-    && (template === "table-region" || template === "scan-tables") && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
+  const compact = args.promptText === undefined && (template === "table-region" || template === "scan-tables")
+    && compactTableReadEnabled(args.boundedTablePdf, args.gate?.pageClass);
   const profile = compact ? { readProfile: template === "scan-tables"
     ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
   const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);

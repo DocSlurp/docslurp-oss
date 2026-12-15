@@ -74,7 +74,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -1279,12 +1279,14 @@ export class VisionExtractStage implements Stage {
         }
       }).then(({ output }) => output);
     };
+    // A compact read budgets one attempt. Even a discarded response can have been billed by the host.
+    const compact = compactTableReadEnabled(options.boundedTablePdf, visionGuardFor(state).pageClass);
     let output = await read();
     // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
     // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
     // and as its table on the next, 2026-12-09), and a read that keeps nothing charges the customer nothing.
     const first = missed as { reason: "no-table" | "refused"; existing: string } | null;
-    if (!output.text.trim() && first && output.servedProvider && region.source === "scan" &&
+    if (!compact && !output.text.trim() && first && output.servedProvider && region.source === "scan" &&
         tableRegionRetryEnabled() && ocrTextHasTableRun(first.existing) && !isCostCapExceeded(state) && !visionGuardFor(state).stop) {
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read after=${first.reason}`);
       output = await read({ avoidProvider: output.servedProvider });
