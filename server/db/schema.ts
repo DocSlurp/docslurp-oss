@@ -1096,6 +1096,7 @@ export const documentChunks = pgTable(
   (table) => [
     // The folded keyword leg reads to_tsvector('simple', docslurp_fold_text(text)) (migration 0121). Its GIN expression
     // index, document_chunks_ts_folded_expr_idx, is built CONCURRENTLY by scripts/folded-search-index.mjs, not by a migration.
+    index("document_chunks_parent_page_id_idx").using("btree", table.parentPageId.asc().nullsLast().op("text_ops")),
     // Chunk ranges of one document (summary-tree guide mode), migration 0165.
     index("document_chunks_document_chunk_index_idx").using(
       "btree",
