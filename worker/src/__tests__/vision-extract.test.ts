@@ -18,6 +18,9 @@ import {
   type VisionPageOutput,
   visionPricingSource,
   VisionExtractStage,
+  VISION_PAGES_IN_FLIGHT_DEFAULT,
+  VISION_PAGES_IN_FLIGHT_MAX,
+  visionPagesInFlight,
 } from "../stages/vision-extract.js";
 import { buildAdaptiveRoutingDecisionSurface } from "../stages/classify-route.js";
 import { resolveVisionPromptTemplate } from "../tools/vision-runtime.js";
@@ -341,6 +344,55 @@ describe("legacy vision page cost admission", () => {
   });
 });
 
+
+describe("hosted vision page concurrency", () => {
+  async function readPages(pageCount: number, env: Record<string, string> = {}) {
+    for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+    const document = { id: "wide-doc", filename: "scan.pdf", mimeType: "application/pdf", sourceKey: "scan.pdf" } as Document;
+    const state = WorkflowState.create({ id: "wide-run", spentCents: 0, pipeline: { ...defaultPipelineFeatures, maxCostCents: null } } as never, [document]);
+    const rendered: number[] = [];
+    const rasters = { renderSelectedPages: async ({ pageNumbers }: { pageNumbers: number[] }) => {
+      rendered.push(...pageNumbers);
+      return pageNumbers.map(pageNumber => ({ pageNumber, artifactKey: `p${pageNumber}`, artifactUri: `s3://bucket/p${pageNumber}`, mimeType: "image/png" }));
+    } };
+    const storage = { downloadToTempFile: async () => join(await mkdtemp(join(tmpdir(), "vision-wide-")), "page.png") };
+    const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, rasters as never);
+    const internals = stage as unknown as { callVisionOnImage: (...args: any[]) => Promise<any>; extractVisionPagesFromCache: (...args: any[]) => Promise<any[]> };
+    let active = 0;
+    let peak = 0;
+    const read: number[] = [];
+    vi.spyOn(internals, "callVisionOnImage").mockImplementation(async (_state, _doc, _vision, image) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      read.push(image.pageNumber);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      active -= 1;
+      return { pageNumber: image.pageNumber, inputTokens: 1, outputTokens: 1, latencyMs: 1, text: `page ${image.pageNumber}` };
+    });
+    try {
+      const outputs = await internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, Array.from({ length: pageCount }, (_, i) => i + 1));
+      return { outputs, peak, read, rendered };
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+
+  it("keeps eight reads of one document in flight by default and reads every page once", async () => {
+    const { outputs, peak, read, rendered } = await readPages(20);
+    expect(peak).toBe(8);
+    expect([...read].sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(rendered).toHaveLength(20);
+    expect(outputs.map(output => output.pageNumber)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
+
+  it("follows VISION_PAGES_IN_FLIGHT and falls back to the default on a bad value", async () => {
+    expect((await readPages(12, { VISION_PAGES_IN_FLIGHT: "3" })).peak).toBe(3);
+    expect((await readPages(12, { VISION_PAGES_IN_FLIGHT: "1" })).peak).toBe(1);
+    expect((await readPages(12, { VISION_PAGES_IN_FLIGHT: "nope" })).peak).toBe(8);
+    expect(visionPagesInFlight({ VISION_PAGES_IN_FLIGHT: "999" })).toBe(VISION_PAGES_IN_FLIGHT_MAX);
+    expect(visionPagesInFlight({ VISION_PAGES_IN_FLIGHT: "0" })).toBe(VISION_PAGES_IN_FLIGHT_DEFAULT);
+  });
+});
 
 it("preserves completed and nonselected facts when later selected pages hit the cap", () => {
   expect(buildVisionPageFacts({ documentId: "d", runId: "r", pageCount: 4,

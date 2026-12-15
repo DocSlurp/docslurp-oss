@@ -71,7 +71,7 @@ export async function resolveWorkerCapabilities(probes: WorkerCapabilityProbes):
   if (leases) capabilities.push("billing.credit-leases");
   if (lexical) capabilities.push("search.early-lexical");
   // Only a worker whose PDF provider converts batches can run a first pass: without it the fleet never records one.
-  if (probes.firstPassBatch?.()) capabilities.push("workflow.first-pass");
+  if (probes.firstPassBatch?.()) capabilities.push("workflow.first-pass", "workflow.first-pass-overlap");
   return capabilities.sort();
 }
 
