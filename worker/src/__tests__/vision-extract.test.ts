@@ -1172,12 +1172,15 @@ describe("caption admission and per-page accounting", () => {
       usageSource: "provider", inputTokens: 100, outputTokens: 4, latencyMs: 1, fallbackUsed: false, fallbackReason: null,
     } as never);
     const storage = { downloadToTempFile: async () => {
-      const path = join(await mkdtemp(join(tmpdir(), "caption-accounting-")), "image.webp");
+      const path = join(await mkdtemp(join(tmpdir(), "caption-accounting-")), "image.png");
       await writeFile(path, "identical render");
       return path;
     } };
+    // The captioner renders its own input after render-images has published the first page.
+    const published = "s3://b/previews/page-1.webp";
+    state.artifactLedger.recordDocument(document.id, "page-1", published);
     const renderSelectedPages = vi.fn(async () => [1, 2].map((pageNumber) => ({
-      pageNumber, mimeType: "image/webp", artifactKey: "key", artifactUri: "s3://b/key", cacheHit: true,
+      pageNumber, mimeType: "image/png", artifactKey: "key", artifactUri: "s3://b/key.png", cacheHit: true,
     })));
     const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, { renderSelectedPages } as never);
     const skips = new Map<number, VisionPageSkip>();
@@ -1186,6 +1189,8 @@ describe("caption admission and per-page accounting", () => {
     expect(renderSelectedPages).toHaveBeenCalledOnce();
     expect(runtime).toHaveBeenCalledTimes(kind === "stop" ? 1 : 2);
     expect(runtime.mock.calls[0]?.[0]).toMatchObject({ captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 256 });
+    expect(state.artifactLedger.readDocument(document.id, "page-1")).toBe(published);
+    expect(state.artifactLedger.readDocument(document.id, "page-2")).toBe("s3://b/key.png");
     const events = state.usageLedger.checkpoint().events;
     const reads = events.filter((event) => event.metric === "page-analysis");
     expect(reads).toHaveLength(runtime.mock.calls.length);

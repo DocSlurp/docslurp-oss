@@ -2332,7 +2332,11 @@ export class VisionExtractStage implements Stage {
       rasterPages = [];
     }
     for (const page of rasterPages) {
-      state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
+      // Additive captions keep the Markdown and its published preview. A model input
+      // can have a different format or resolution, so only fill an empty page slot.
+      const slot = `page-${page.pageNumber}` as const;
+      if (variant && state.artifactLedger.readDocument(document.id, slot)) continue;
+      state.artifactLedger.recordDocument(document.id, slot, page.artifactUri);
     }
     const renderBatchMs = Math.round(performance.now() - renderStarted);
     const evidence = variant && variant !== "additive" && !rasterUpload && rasterPages.length
