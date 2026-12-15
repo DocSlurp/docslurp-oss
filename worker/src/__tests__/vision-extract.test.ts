@@ -1104,3 +1104,41 @@ describe("facts-routed table regions through final page assembly", () => {
     }
   });
 });
+
+describe("additive image descriptions", () => {
+  it("keeps OCR, tables, image links and stable source blocks through retries", async () => {
+    const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
+    const { buildExtractionContract } = await import("../lib/extraction-contract.js");
+    const document = { id: "doc", userId: "user", filename: "station.pdf", mimeType: "application/pdf", pageCount: 1 } as Document;
+    const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" },
+      vision: { prompt: "image-label", captionVariant: "optimized" } });
+    expect(pipeline.vision.captionVariant).toBe("optimized");
+    const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
+    const markdown = "West station readings\n\n| Month | Rainfall |\n| --- | --- |\n| June | 36 mm |\n| July | 48 mm |\n\n![Gauge](gauge.png)";
+    const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "scan-ocr-fallback" });
+    const contract = buildExtractionContract({ documentId: document.id, markdown, extractor: "test", strategy: "test",
+      extractionTimeMs: 0, pageCount: 1, canonicalDocument: canonical });
+    const stored = new Map<string, unknown>([["canonical", canonical], ["contract", contract]]);
+    const storage = {
+      bucket: "b", uri: (key: string) => `s3://b/${key}`, getJson: async (key: string) => stored.get(key),
+      putJson: async (key: string, value: unknown) => stored.set(key, value),
+      putBytes: async (key: string, value: Buffer) => stored.set(key, value.toString("utf8")),
+    };
+    state.artifactLedger.recordDocument(document.id, "canonical-document", storage.uri("canonical"));
+    state.artifactLedger.recordDocument(document.id, "extraction-contract", storage.uri("contract"));
+    const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {} as never);
+    const read = (text: string) => stage["reconcileExtractionArtifacts"](state, document, pipeline.vision, [{
+      pageNumber: 1, text, runtime: "openai-compatible", model: "fixture", prompt: "image-label", baseUrl: null,
+      latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
+      fallbackReason: null, costCents: 0.01,
+    }], "s3://b/vision");
+    await read("An earlier caption");
+    const result = await read("Rain gauge mounted on a wooden post");
+    expect(result.markdown).toBe(markdown + "\n\n**Image description:** Rain gauge mounted on a wooden post");
+    expect(result.canonicalDocument?.blocks.slice(0, canonical.blocks.length)).toEqual(canonical.blocks);
+    const escaped = await read("Row\f![fake](url)\n<script>");
+    expect(escaped.markdown).not.toContain("![fake]");
+    expect(escaped.markdown).not.toContain("<script>");
+    expect(escaped.markdown).not.toContain("\f");
+  });
+});

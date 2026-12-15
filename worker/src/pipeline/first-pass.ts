@@ -1,9 +1,8 @@
 /*
- * The first pass: a run's PDFs converted in sandboxed PDF batches (extractors/sandboxed-pdf-batch.ts), each document advancing
- * on its own as soon as its batch result arrives: extract-markdown (served from the batch result, no second VM), PII detection
- * when the project enables it, then embed, which writes its chunks and marks it keyword searchable. The batch's documents are
- * indexed once the batch ends. Documents the first pass does not finish, and pages that need more than the text layer, are
- * left to the run's ordinary stage loop, which follows.
+ * The first pass: PDFs are converted in sandboxed batches, and eligible caption images use the ordinary OCR extractor.
+ * Each document advances through extract-markdown, PII when configured, and embed, which writes its chunks and marks it
+ * keyword searchable. Documents ready for final indexing are indexed at the end of the batch. Caption transcripts can
+ * become keyword searchable before the ordinary stage loop adds captions and indexes the final Markdown.
  *
  * Rules:
  * - One run per batch; the database's view of every document's organization and run is checked before any VM work.
@@ -18,7 +17,7 @@ import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/p
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { dopplerImageLimits, figuresEnabled, isPageImageWithheld, ocrPageHasWords, piiPolicyWithholds, splitTextIntoPagesStrict, type PipelineFeatures } from "@docslurp/shared";
+import { documentLadderPolicy, dopplerImageLimits, figuresEnabled, ladderSkipsOcr, isPageImageWithheld, ocrPageHasWords, piiPolicyWithholds, splitTextIntoPagesStrict, type PipelineFeatures } from "@docslurp/shared";
 import { pageScopedTextVerified, perPageArtifactServable } from "../lib/pii-page-withholding.js";
 import {
   acceptSandboxedPdfBatchEvent, assertSingleScopeBatch, batchFileJob, batchUsageOf, sandboxedPdfBatchProvider, unfinishedBatchFiles,
@@ -50,6 +49,10 @@ import { StaleExecutionError } from "../db/execution-ownership.js";
 import { loadRunState } from "./stage-execution.js";
 import type { WorkflowState } from "./pipeline.js";
 import { firstPassPublishGate } from "./first-pass-gate.js";
+import { additiveCaption } from "../stages/caption-policy.js";
+import { visionRunReadsPages } from "../lib/vision-reads-pages.js";
+import { resolveOcrMode } from "../ocr/mode.js";
+import { ladderKeepsImageUnread } from "../routing/auto-ladder.js";
 import { firstPassExtractionDiffers, firstPassPipeline } from "./first-pass-pipeline.js";
 
 export { firstPassPipeline };
@@ -116,6 +119,23 @@ export function firstPassCandidate(document: Pick<Document, "mimeType" | "fileFa
   // stage loop takes it. A document with no parse decision from this build is refused there, never batched.
   if (document.parseSourceDecision === "scanned-copy" || document.parseSourceDecision === "unscanned") return false;
   return bytes <= provider.maxSourceBytes;
+}
+
+/** The ordinary loop still runs vision for these documents after the first pass publishes their transcript. */
+function earlyCaptionTranscript(state: WorkflowState): boolean {
+  const { pipeline } = state.run;
+  return pipeline.markdownExtraction && pipeline.embed && pipeline.afterFirstPass !== "none"
+    && ladderSkipsOcr(pipeline) && Boolean(additiveCaption(state))
+    && visionRunReadsPages(pipeline) && resolveOcrMode() === "vm";
+}
+
+function firstPassCaptionImage(state: WorkflowState, document: Document): boolean {
+  if (!document.mimeType.startsWith("image/") || document.status === "failed"
+    || state.artifactLedger.readDocument(document.id, "normalizedFormat") !== "image") return false;
+  const policy = documentLadderPolicy(state.run.pipeline, document.pageCount);
+  return policy.quality === "auto" && !ladderKeepsImageUnread(policy, {
+    filename: document.filename, mimeType: document.mimeType, sniffedMimeType: document.fileFacts?.sniffedMimeType ?? null,
+  });
 }
 
 /**
@@ -216,12 +236,15 @@ export async function planFirstPass(store: FirstPassStore, runId: string): Promi
     .map((document) => document.id);
   if (!provider) return { batches: [], limits: null, coversRun: false, countFirst: deferred(new Set()) };
   const scopes = await store.records.documentScopes(state.documents.map((document) => document.id));
+  const captionTranscripts = earlyCaptionTranscript(state);
   const candidates = state.documents.flatMap((document) => {
     const scope = scopes.get(document.id);
     if (!scope || scope.runId !== runId || scope.orgId !== state.run.orgId) return [];
     if ([...(state.documentStages.get(document.id)?.values() ?? [])].some((stage) => stage.status === "failed")) return [];
     if (state.documentStages.get(document.id)?.get("extract-markdown")?.status === "completed") return [];
-    if (!firstPassCandidate(document, scope.bytes, sandboxedPdfProvider())) return [];
+    const pdf = firstPassCandidate(document, scope.bytes, sandboxedPdfProvider());
+    const image = captionTranscripts && scope.bytes <= provider.maxBatchBytes && firstPassCaptionImage(state, document);
+    if (!pdf && !image) return [];
     return [{ documentId: document.id, pages: document.pageCount, bytes: scope.bytes }];
   });
   const limits = { maxFiles: provider.maxFiles, maxBatchBytes: provider.maxBatchBytes, maxBatchPages: provider.maxBatchPages };
@@ -356,6 +379,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
   const scopes = await deps.store.records.documentScopes(input.documentIds);
   const pipeline = state.run.pipeline;
   const options = firstPassBatchOptions(pipeline);
+  const captionTranscripts = earlyCaptionTranscript(state);
   // The ordinary loop extracts these documents again (C1): keep each batch result where it can be served without a VM.
   const persistResults = firstPassExtractionDiffers(pipeline);
   // The batch's own scope: aborted on any failure (or the activity's cancellation), so no drain outlives the batch.
@@ -378,9 +402,22 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
   let providerUsageRecorded = false;
   try {
     const files: SandboxedPdfBatchFile[] = [];
+    const captionImages: string[] = [];
     for (const documentId of input.documentIds) {
       if (batch.signal.aborted) throw batch.signal.reason instanceof Error ? batch.signal.reason : new Error("first-pass batch aborted");
       const document = documents.get(documentId)!;
+      if (!sniffedPdf(document)) {
+        const scope = scopes.get(documentId);
+        if (!state.run.orgId || scope?.orgId !== state.run.orgId || scope.runId !== input.runId) {
+          throw new Error("First-pass document does not belong to its run and organization");
+        }
+        if (captionTranscripts && scope.bytes <= provider.maxBatchBytes && firstPassCaptionImage(state, document)) {
+          captionImages.push(documentId);
+        } else {
+          handedBack.push({ documentId, reason: "ineligible" });
+        }
+        continue;
+      }
       // The same admission and integrity checks as any parser command: a refused source never enters a batch VM.
       let source: string;
       try {
@@ -410,9 +447,10 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     }
 
     // Documents advance as their results arrive, a few at a time: each drain runs the ordinary stages as one shard.
-    const ready: string[] = [];
-    /** Documents whose text layer misses pages: extracted now, embedded by the stage loop after OCR or vision. */
-    const extractOnly = new Set<string>();
+    const ready = [...captionImages];
+    /** Documents with scanned pages stay unfinished. A completed OCR transcript may still be keyword searchable early. */
+    const needsFollowUp = new Set(captionImages);
+    extracted.push(...captionImages);
     const figureReady = new Map<string, { dir: string; outcome: SandboxedPdfFigureOutcome }>();
     /** Documents the publish gate passed (figures are stored only for these). */
     const cleared = new Set<string>();
@@ -439,7 +477,14 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
           if (scanFill && extraction.artifactUri && !piiPolicyWithholds(pipeline.piiPolicy)) {
             await recordFirstPassScanFill(fresh, documents.get(id)!, deps.storage, { ...scanFill, textUri: extraction.artifactUri });
           }
-          if (!extractOnly.has(id)) publishable.push(id);
+          const readPages = extraction.stats?.ocrReadPages;
+          const hasCaptionTranscript = captionTranscripts && typeof readPages === "number" && readPages > 0;
+          if (hasCaptionTranscript && !needsFollowUp.has(id)) {
+            // The OCR receipt can also identify scans when the PDF batch returned no layout facts.
+            needsFollowUp.add(id);
+            extracted.push(id);
+          }
+          if (!needsFollowUp.has(id) || (hasCaptionTranscript && extraction.stats?.ocrFailedPages === 0)) publishable.push(id);
         }
         if (publishable.length) {
           usage = addUsage(usage, await deps.runStage("embed", publishable, batch.signal));
@@ -450,7 +495,8 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
             const searchable = now() - started;
             timings.firstSearchableMs ??= searchable;
             timings.allSearchableMs = searchable;
-            embedded.push(...done);
+            // Keyword visibility is provisional until the ordinary stages scan and index the final Markdown.
+            embedded.push(...done.filter((id) => !needsFollowUp.has(id)));
           }
         }
       } catch (error) {
@@ -505,10 +551,9 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
       results.set(key(input.runId, file.documentId), cached);
       cachedKeys.push(key(input.runId, file.documentId));
       if (pipeline.quality !== "fast" && textlessPages(sandboxedPdfLayoutFacts(batchFileJob(job, event.index)!), event.processedPages ?? event.pages) > 0) {
-        // The text layer misses pages the project reads (OCR or vision): extract now (served from the batch), embed after
-        // the stage loop reads them. Fast quality reads the text layer only, so its documents are embedded now.
+        // A document with scans returns to the stage loop so it can finish reading those pages.
         extracted.push(file.documentId);
-        extractOnly.add(file.documentId);
+        needsFollowUp.add(file.documentId);
       }
       ready.push(file.documentId);
       drain();
@@ -526,6 +571,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
       }
     };
 
+    drain();
     if (files.length > 0) {
       let run: { usage: UsageEvent[] };
       try {

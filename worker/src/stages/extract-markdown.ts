@@ -49,6 +49,7 @@ import { ladderForbidsVision,
 import { keyFromStorageUri, readJsonFile } from "../tools/storage.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, tableCellsInactiveStatus, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionMayReadDocumentPages } from "../lib/vision-reads-pages.js";
+import { additiveCaption, CAPTION_SOURCE_SCAN_PAGES } from "./caption-policy.js";
 import { documentArtifactRoot, runArtifactRoot } from "../lib/artifact-root.js";
 import { pushPerfMetric, runWithOcrQueuedPages } from "../lib/perf-context.js";
 import { buildExtractionContract } from "../lib/extraction-contract.js";
@@ -220,6 +221,13 @@ export async function assertSandboxedPdfMarkdownBounded(outputPath: string): Pro
 
 /** Scanned PDF pages one OCR job reads; a long scan runs as several jobs. */
 export const OCR_PDF_BATCH_PAGES = 32;
+
+function splitOcrFillPages(text: string, pageCount: number): string[] | null {
+  // A fully scanned PDF can come back with no page breaks when the extractor found no words at all.
+  return splitFormFeedPages(text, pageCount)
+    ?? (pageCount === 1 ? [text] : !ocrPageHasWords(text) ? Array<string>(pageCount).fill("") : null);
+}
+
 /**
  * OCR read stats for a document: every page OCR read (the winner's, reported or inferred, plus the scan-fill engine's),
  * where the reads came from, how many pages scan-fill read, and how many pages' OCR failed.
@@ -363,12 +371,11 @@ export class ExtractMarkdownStage implements Stage {
         const ladderPolicy = documentLadderPolicy(state.run.pipeline, document.pageCount);
         const pageQuality = ladderPolicy.quality;
         const ladderBinding = pageQuality === "auto" && ladderPolicy.aboveFastBinding;
-        // Smartest has no OCR step: the text-layer extractors run (as in Fast), and scans and image pages are left for
-        // the vision model. Only while vision can actually read this run's pages; otherwise OCR reads them, so a scan is
-        // never left unread because vision is off or refused by the privacy mode.
-        // Per document: a document vision-extract will not read (its playbook disallows vision, a text-native source) is
-        // read by OCR here, as on Fastest.
-        const skipOcr = pageQuality === "auto" && ladderSkipsOcr(state.run.pipeline) && visionMayReadDocumentPages(state, document, true);
+        // Smartest uses the vision model to transcribe scans when vision may read this document.
+        // Additive caption variants keep OCR as the transcript source and use vision for captions.
+        const smartestVision = pageQuality === "auto" && ladderSkipsOcr(state.run.pipeline) && visionMayReadDocumentPages(state, document, true);
+        const additiveCaptions = smartestVision && Boolean(additiveCaption(state));
+        const skipOcr = smartestVision && (!additiveCaptions || resolveOcrMode() === "off");
         const playbook =
           (state.artifactLedger.readDocument(document.id, "parser-playbook") as
             | keyof typeof parserPlaybookCatalog
@@ -377,7 +384,7 @@ export class ExtractMarkdownStage implements Stage {
         // Fast runs only text-layer extractors with OCR off, whatever the request or project asked for.
         const { config: extractionConfig, removed: fastRemoved } = documentExtractionForQuality(
           { ...defaultDocumentExtractionConfig, ...(state.run.pipeline.documentExtraction ?? {}) },
-          ladderBinding || skipOcr ? "fast" : pageQuality,
+          ladderBinding || smartestVision ? "fast" : pageQuality,
         );
         if (fastRemoved.length > 0) {
           console.warn(
@@ -473,6 +480,10 @@ export class ExtractMarkdownStage implements Stage {
                 if (existingUri) {
                   const inheritedFailures = state.artifactLedger.read(`${OCR_FAILED_PAGES_KEY}:${contentHash}`);
                   if (inheritedFailures) state.artifactLedger.recordDocument(document.id, OCR_FAILED_PAGES_KEY, inheritedFailures);
+                  if (additiveCaptions) {
+                    const sourceScans = state.artifactLedger.read(`${CAPTION_SOURCE_SCAN_PAGES}:${contentHash}`);
+                    if (sourceScans) state.artifactLedger.recordDocument(document.id, CAPTION_SOURCE_SCAN_PAGES, sourceScans);
+                  }
                   inheritExtractEscalatedPages(state.artifactLedger, document.id, contentHash);
                   // A copy of a measured Office, EPUB or spreadsheet file bills its original's count, never intake's one page.
                   const inheritedPages = measuredPagesOf(state.artifactLedger.read(`${MEASURED_PAGES_KEY}:${contentHash}`));
@@ -504,7 +515,7 @@ export class ExtractMarkdownStage implements Stage {
                 const ladderKeepsImage = ladderKeepsImageUnread(ladderPolicy, { filename: document.filename, mimeType: document.mimeType, sniffedMimeType: document.fileFacts?.sniffedMimeType ?? null });
                 const isImageSource = format === "image" || (document.mimeType ?? "").startsWith("image/");
                 const keepImageUnread = isImageSource && (!qualityAllowsPageReading(pageQuality) || ladderKeepsImage);
-                // Smartest: an image goes to the vision model, not OCR (an empty extraction that vision fills).
+                // A vision-only image starts with empty Markdown for the vision stage.
                 const imageToVision = isImageSource && !keepImageUnread && skipOcr;
                 // An Office file no reader here can open fails now, loudly and for good, never through a weaker reader.
                 const unsupported = keepImageUnread || imageToVision ? null : await unsupportedSourceReason(tempFile, {
@@ -759,8 +770,19 @@ export class ExtractMarkdownStage implements Stage {
                   // text-layer extractors never OCR. The engine charges each page it reads.
                   const sourceLexical = new Map((splitTextIntoPagesStrict(winningText, document.pageCount) ?? [])
                     .map((text, index) => [index + 1, winningCandidate.ocrPages?.includes(index + 1) ? null : ocrPageHasWords(text)] as const));
+                  const ocrFillPages = isPdf && qualityAllowsPageReading(pageQuality) && (!skipOcr || additiveCaptions)
+                    ? splitOcrFillPages(winningText, Math.max(1, Math.trunc(document.pageCount) || 1)) : null;
+                  if (isPdf && additiveCaptions) {
+                    // Keep the source routing facts even after OCR fills these slots with words.
+                    const sourceScans = JSON.stringify([...new Set([
+                      ...(scanFillPageNumbers(ocrFillPages) ?? []), ...(winningCandidate.ocrPages ?? []),
+                    ])].sort((a, b) => a - b));
+                    state.artifactLedger.recordDocument(document.id, CAPTION_SOURCE_SCAN_PAGES, sourceScans);
+                    state.artifactLedger.record(`${CAPTION_SOURCE_SCAN_PAGES}:${contentHash}`, sourceScans);
+                  }
                   const scanFill = isPdf && qualityAllowsPageReading(pageQuality) && !skipOcr
-                    ? await this.ocrScannedPdfPages(state, document, { sourcePath: tempFile, text: winningText, textKey: winningCandidate.textKey, ocrLanguage: extractionConfig.ocr.language, contentHash,
+                    ? await this.ocrScannedPdfPages(state, document, { sourcePath: tempFile, split: ocrFillPages, textKey: winningCandidate.textKey, ocrLanguage: extractionConfig.ocr.language, contentHash,
+                      ...(additiveCaptions && winningCandidate.ocrPages?.length ? { alreadyRead: new Set(winningCandidate.ocrPages) } : {}),
                       ...(ladderPolicy.ladder.active ? { ladderBudget: ladderPolicy.aboveFastBudget } : {}) }, signal)
                     : null;
                   // The one text this stage stored byte for byte (UTF-8 of this string): the page offset index describes stored
@@ -1574,21 +1596,18 @@ export class ExtractMarkdownStage implements Stage {
   private async ocrScannedPdfPages(
     state: import("../pipeline/pipeline.js").WorkflowState,
     document: import("../models.js").Document,
-    args: { sourcePath: string; text: string; textKey: string; ocrLanguage?: string; contentHash: string; ladderBudget?: number },
+    args: { sourcePath: string; split: string[] | null; textKey: string; ocrLanguage?: string; contentHash: string; alreadyRead?: ReadonlySet<number>; ladderBudget?: number },
     signal?: AbortSignal,
   ): Promise<{ text: string; textUri: string; pages: number[]; reads: Map<number, ScanFillPageRead>; rulings: Map<number, OcrPageRulings> } | null> {
     const pageCount = Math.max(1, Math.trunc(document.pageCount) || 1);
-    // A fully scanned PDF often comes back as no text at all (some extractors add page breaks only around text): every page
-    // is empty then.
-    const split = splitFormFeedPages(args.text, pageCount)
-      ?? (pageCount === 1 ? [args.text] : !/[\p{L}\p{N}]/u.test(ocrLedgerPageText(args.text)) ? Array<string>(pageCount).fill("") : null);
+    const { split } = args;
     if (!split) {
       console.error(`[ocr] scanned-pages-unread document=${document.id} reason=no-page-breaks: the extracted text has no reliable page breaks`);
       pushPerfMetric({ metric: "ocr-pages-refused", value: 1, unit: "count", tags: ["ocr", "no-page-breaks"], metadata: { documentId: document.id } });
       return null;
     }
     const hasWords = ocrPageHasWords;
-    const scanned = scanFillPageNumbers(split)!;
+    const scanned = scanFillPageNumbers(split)!.filter((page) => !args.alreadyRead?.has(page));
     // Auto ladder above-fast share: the OCR engine reads at most the document's budget of scanned pages, in document order
     // (every one lacks native text alike); the rest stay unread here and are kept as page images (render-images). Pages an
     // earlier attempt of this run already sent count first, so a retry that sees other scanned pages cannot pass the cap.

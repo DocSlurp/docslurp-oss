@@ -1,3 +1,8 @@
+import { additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES } from "./caption-policy.js";
+import { createCaptionExecution, captionVisionRoutes } from "./caption-execution.js";
+import { prepareCaptionImage, type CaptionVisualKind } from "./caption-image.js";
+import { loadChartFacts } from "../chart-export/facts-candidates.js";
+import { parsePageLayoutFacts } from "../lib/page-layout-facts.js";
 import { FULL_PAGE_SCAN_SIGNAL, scanVisionModel } from "../lib/scan-vision-model.js";
 import { recordPipelineTelemetry, withObservation } from "@docslurp/shared/observability";
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
@@ -141,6 +146,18 @@ import {
 } from "../ocr/page-reader-warm.js";
 
 export interface VisionPageOutput {
+  caption?: {
+    kinds: readonly CaptionVisualKind[];
+    cropped: boolean;
+    resized: boolean;
+    cacheHit: boolean;
+    escalated: boolean;
+    prepareMs: number;
+    renderBatchMs: number;
+    renderBatchPages: number;
+    renderCacheHit: boolean;
+    readMs: number;
+  };
   pageNumber: number;
   ocrRulings?: import("../lib/table-region.js").OcrPageRulings;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
@@ -411,6 +428,7 @@ type VisionReaderChoice = {
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
+  caption?: true;
   automaticScanPage?: true;
 };
 
@@ -419,6 +437,7 @@ type VisionReaderChoice = {
  * `fallback:<reason>` for the run's own read after one failed. Absent on every other read.
  */
 function visionReaderMetadata(reader: VisionReaderChoice): Record<string, string> {
+  if (reader.caption) return { purpose: "image-caption" };
   if (reader.tablePage && reader.escalation) return { tablePageReader: `${TABLE_PAGE_READER_LABEL}:escalation:${reader.escalation}` };
   if (reader.tablePage) return { tablePageReader: TABLE_PAGE_READER_LABEL };
   if (reader.tableFallback) return { tablePageReader: `fallback:${reader.tableFallback}` };
@@ -444,6 +463,20 @@ export class VisionExtractStage implements Stage {
     private readonly cfg: Config,
     private readonly rasters: PdfRasterCache,
   ) {}
+
+  // No cross-run storage. During an activity identical model inputs can
+  // share one admitted read, even across documents belonging to the run.
+  private readonly captionRuns = new WeakMap<WorkflowState, ReturnType<typeof createCaptionExecution>>();
+
+  private async captionEvidence(state: WorkflowState, document: import("../models.js").Document) {
+    const uri = state.artifactLedger.readDocument(document.id, "page-layout-facts");
+    const key = uri && keyFromStorageUri(uri, this.storage.bucket);
+    const [facts, layout] = await Promise.all([
+      loadChartFacts(this.storage, state.artifactLedger, document),
+      key ? this.storage.getJson(key).then((data) => parsePageLayoutFacts(data, document.pageCount)).catch(() => null) : null,
+    ]);
+    return { facts, layout };
+  }
 
   async planPageTasks(state: WorkflowState, signal?: AbortSignal, progress?: (phase: string, completed?: number) => void) {
     const checkpoint = () => { signal?.throwIfAborted(); progress?.("planning-pages", tasks.length); };
@@ -871,7 +904,8 @@ export class VisionExtractStage implements Stage {
               ? await this.recordRoutedValidation(state, document, routed.plan, routed.execution, routedResult, key)
               : null;
 
-            const failedPages = [...skips.values()].sort((left, right) => left.pageNumber - right.pageNumber);
+            const skippedDecorations = [...skips.values()].filter((page) => page.outcome === "caption-decoration").length;
+            const failedPages = [...skips.values()].filter((page) => page.outcome !== "caption-decoration").sort((left, right) => left.pageNumber - right.pageNumber);
             const guardStop = visionGuardFor(state).stop;
             this.recordVisionOutcomeTelemetry(state, document, outputs.length, failedPages, guardStop, routingV2);
 
@@ -892,9 +926,17 @@ export class VisionExtractStage implements Stage {
               0,
             );
 
+            const variant = additiveCaption(state);
+            const caption = variant && {
+              variant, cacheHits: outputs.filter((p) => p.caption?.cacheHit).length,
+              cropped: outputs.filter((p) => p.caption?.cropped).length, resized: outputs.filter((p) => p.caption?.resized).length,
+              skipped: skippedDecorations, escalations: outputs.filter((p) => p.caption?.escalated).length,
+              inputTokens, outputTokens, costCents,
+            };
             await this.storage.putJson(key, {
               documentId: document.id,
               selection,
+              ...(caption ? { caption } : {}),
               reason:
                 "fallback for scans, ligatures, tables, and image-heavy pages",
               skipped: false,
@@ -922,6 +964,7 @@ export class VisionExtractStage implements Stage {
                 model: page.model,
                 baseUrl: page.baseUrl,
                 prompt: page.prompt,
+                ...(page.caption ? { caption: page.caption } : {}),
                 latencyMs: page.latencyMs,
                 inputTokens: page.inputTokens,
                 outputTokens: page.outputTokens,
@@ -950,6 +993,7 @@ export class VisionExtractStage implements Stage {
                   runtime: page.runtime,
                   model: page.model,
                   fallbackUsed: page.fallbackUsed,
+                  ...(page.caption ? { caption: page.caption } : {}),
                   ...(page.modelSwap ? { modelSwap: page.modelSwap } : {}),
                 ...(page.orientation ? { orientation: page.orientation } : {}),
                 },
@@ -1009,6 +1053,7 @@ export class VisionExtractStage implements Stage {
               artifactUri: this.storage.uri(key),
               stats: {
                 ...(tableCells ? { tableCells } : {}),
+                ...(caption ? { caption } : {}),
                 pages: outputs.length,
                 inputTokens,
                 outputTokens,
@@ -1386,6 +1431,16 @@ export class VisionExtractStage implements Stage {
       if (needed) {
         selectedPages = Array.from({ length: pageCount }, (_, index) => index + 1);
       }
+    }
+
+    if (additiveCaption(state) && !ladderForbidsVision(state.run.pipeline)) {
+      const scans = captionSourcePages(state.artifactLedger.readDocument(document.id, CAPTION_SOURCE_SCAN_PAGES), pageCount);
+      const images = document.mimeType.startsWith("image/") ? [1] : [];
+      const mixed = (routing?.pages ?? []).filter((page) => page.mixedRasterRegion && page.pageNumber <= pageCount)
+        .map((page) => page.pageNumber);
+      selectedPages = [...new Set([...selectedPages, ...scans, ...images, ...mixed])];
+      if (selectedPages.length && !needed) reason = "caption-source-image";
+      needed = selectedPages.length > 0;
     }
 
     const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>();
@@ -2231,6 +2286,14 @@ export class VisionExtractStage implements Stage {
     // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
     // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
     const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
+    const variant = vision.prompt === "image-label" && additiveCaption(state);
+    const optimized = variant === "optimized";
+    let execution = this.captionRuns.get(state);
+    if (optimized && !execution) {
+      execution = createCaptionExecution({ orgId: state.run.orgId, concurrency: isSequentialCappedVision(state) ? 1 : 2, signal });
+      this.captionRuns.set(state, execution);
+    }
+    const renderStarted = performance.now();
     let rasterPages: RasterPageArtifact[];
     try {
       rasterPages = await this.rasters.renderSelectedPages({
@@ -2260,7 +2323,11 @@ export class VisionExtractStage implements Stage {
     for (const page of rasterPages) {
       state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
     }
-    const attempts = await mapWithConcurrency(rasterPages, 2, async (page) => {
+    const renderBatchMs = Math.round(performance.now() - renderStarted);
+    const evidence = variant && variant !== "additive" && !rasterUpload && rasterPages.length
+      ? await this.captionEvidence(state, document) : null;
+    const processPage = async (page: RasterPageArtifact) => {
+      const prepareStarted = performance.now();
       const imagePath = await this.storage.downloadToTempFile(
         page.artifactKey,
         trustedTempDownloadPattern("docslurp-vision-raster-", document),
@@ -2299,23 +2366,74 @@ export class VisionExtractStage implements Stage {
         const pageImage = { imagePath, mimeType: page.mimeType, pageNumber: page.pageNumber, artifactUri: page.artifactUri,
           widthPx: image.widthPx, heightPx: image.heightPx };
         const [purpose, limits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
-        const tableRead = tableReaderOf(hints, page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
-        const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, page.pageNumber) : null;
-        const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
-        let selected = scanVisionModel(vision, state.run.pipeline,
-          sniffedPdf(document) && purpose === "page" && !tableRead && cascade !== "neighbour" &&
-          !hints.tablePages?.has(page.pageNumber) && hints.fullPageScanPages?.has(page.pageNumber) === true);
-        if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
-          selected = vision;
+        let output: VisionPageOutput;
+        if (variant) {
+          const original = { path: imagePath, mimeType: page.mimeType, customerOriginal: page.customerOriginal || rasterUpload,
+            release: async () => {} };
+          const prepared = variant === "additive"
+            ? { image: original, kinds: ["unknown"] as const, cropped: false, resized: false, skip: false }
+            : await prepareCaptionImage(original, {
+              facts: evidence?.facts?.pages.get(page.pageNumber), layout: evidence?.layout?.get(page.pageNumber),
+              widthPx: image.widthPx, heightPx: image.heightPx, maxLongEdge: maxLongEdgePx, signal,
+            });
+          try {
+            if (prepared.skip) return { output: null, error: null, skip: skip(page.pageNumber, "caption-decoration") };
+            const { path, mimeType } = prepared.image;
+            const input = { ...pageImage, imagePath: path, mimeType };
+            const routes = optimized ? captionVisionRoutes(vision, state.run.pipeline.privacyMode) : { primary: vision, escalation: null };
+            const readStarted = performance.now();
+            let escalated = false;
+            const read = async () => {
+              const call = (model: VisionConfig) => this.callVisionOnImage(state, document, model, input, signal, usageSink,
+                purpose, limits, undefined, optimized ? { caption: true } : {});
+              const primary = await call(routes.primary);
+              if (!routes.escalation || (primary.text.trim() && primary.finishReason !== "length") ||
+                  isCostCapExceeded(state) || !(await allowHostedCall(state, visionCall(resolveVisionRoute(routes.escalation)), [document.id]))) return primary;
+              signal?.throwIfAborted();
+              escalated = true;
+              const retry = await call(routes.escalation);
+              return { ...retry, latencyMs: primary.latencyMs + retry.latencyMs, costCents: primary.costCents + retry.costCents,
+                inputTokens: primary.inputTokens + retry.inputTokens, outputTokens: primary.outputTokens + retry.outputTokens };
+            };
+            // The cache carries no locator, usage, page number or timing across reads.
+            const result = optimized && execution
+              ? await execution.caption({ imagePath: path, mimeType,
+                policyIdentity: JSON.stringify([state.run.id, routes, state.run.pipeline.privacyMode, state.run.pipeline.visionModelFromProfile, purpose]) },
+                read, (value) => value.finishReason !== "length" && !value.modelSwap && !escalated)
+              : { hit: false as const, output: await read() };
+            if (result.hit) {
+              const { hit: _, ...provenance } = result;
+              output = { ...provenance, pageNumber: page.pageNumber, prompt: vision.prompt, baseUrl: null,
+                latencyMs: 0, inputTokens: 0, outputTokens: 0, usageSource: "caption-cache", fallbackUsed: false, fallbackReason: null, costCents: 0 };
+            } else {
+              if (!result.output) return { output: null, error: null, skip: skip(page.pageNumber, "failed") };
+              output = result.output;
+            }
+            output.caption = { kinds: prepared.kinds, cropped: prepared.cropped, resized: prepared.resized, cacheHit: result.hit, escalated,
+              prepareMs: Math.round(readStarted - prepareStarted), renderBatchMs, renderBatchPages: rasterPages.length,
+              renderCacheHit: page.cacheHit, readMs: Math.round(performance.now() - readStarted) };
+          } finally {
+            if (prepared.image !== original) await prepared.image.release();
+          }
+        } else {
+          const tableRead = tableReaderOf(hints, page.pageNumber) ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+          const cascade = !tableRead && purpose === "page" ? cascadeReasonFor(hints, page.pageNumber) : null;
+          const escalation = cascade && readTableEscalation() !== "off" ? tablePageRead(vision, state.run.pipeline.outputSchema) : null;
+          let selected = scanVisionModel(vision, state.run.pipeline,
+            sniffedPdf(document) && purpose === "page" && !tableRead && cascade !== "neighbour" &&
+            !hints.tablePages?.has(page.pageNumber) && hints.fullPageScanPages?.has(page.pageNumber) === true);
+          if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
+            selected = vision;
+          }
+          const reader: VisionReaderChoice = selected !== vision ? { automaticScanPage: true } : {};
+          readingPage = true;
+          output = tableRead
+            ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
+            : escalation
+              ? await this.readCascadePage(state, document, selected, escalation, cascade!, pageImage, signal, usageSink, limits,
+                tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)), reader)
+              : await this.callVisionOnImage(state, document, selected, pageImage, signal, usageSink, purpose, limits, undefined, reader);
         }
-        const reader: VisionReaderChoice = selected !== vision ? { automaticScanPage: true } : {};
-        readingPage = true;
-        const output = tableRead
-          ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
-          : escalation
-            ? await this.readCascadePage(state, document, selected, escalation, cascade!, pageImage, signal, usageSink, limits,
-              tableEscalationPageCap(hints.visionPages ?? maxInt(1, document.pageCount)), reader)
-            : await this.callVisionOnImage(state, document, selected, pageImage, signal, usageSink, purpose, limits, undefined, reader);
         readingPage = false;
         const result = { inputTokens: output.inputTokens, outputTokens: output.outputTokens, latencyMs: output.latencyMs };
         await emitDocumentPageProgress(
@@ -2354,7 +2472,10 @@ export class VisionExtractStage implements Stage {
       } finally {
         await cleanupTempFile(imagePath);
       }
-    });
+    };
+    const attempts = optimized && execution
+      ? await execution.map(rasterPages, processPage)
+      : await mapWithConcurrency(rasterPages, 2, processPage);
 
     const outputs = attempts
       .map((attempt) => attempt.output)
@@ -2364,7 +2485,7 @@ export class VisionExtractStage implements Stage {
     const fatal = attempts.find(
       (attempt) => attempt.error && !shouldFailOpenVisionError(attempt.error),
     );
-    if (rasterUpload && !fatal) {
+    if (rasterUpload && !fatal && !additiveCaption(state)) {
       // An uploaded image never completes silently empty: a read every vision route failed, refused or answered with nothing
       // degrades to the OCR engine (vision degrades gradually: other hosts and the fallback model were tried first).
       const degraded = missing.filter((page) => {
@@ -2863,9 +2984,10 @@ export class VisionExtractStage implements Stage {
           gate,
           // A page read of the vision capability: region-checked routes, pool serves and the pool default fallback.
           pageRead: true,
+          ...(reader.caption ? { captionOnly: true, singleAttempt: true, maxOutputTokens: 256 } : {}),
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
           // model, then OCR in extractVisionPagesFromCache), never an empty page.
-          ...(!sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
+          ...(!reader.caption && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
@@ -3059,7 +3181,7 @@ export class VisionExtractStage implements Stage {
       });
     }
     for (const page of failedPages) {
-      if (page.outcome === "blank-render") continue;
+      if (page.outcome === "blank-render" || page.outcome === "caption-decoration") continue;
       // A page selected for a model read that keeps only its text (every ladder step failed or was refused): a failed
       // read the ingest report warns about (page reason `vision-text-fallback`) and SigNoz alerts on.
       if (page.fallbackText && page.outcome !== "ladder-capped" && page.outcome !== "unverified-render") {
@@ -3454,7 +3576,7 @@ export class VisionExtractStage implements Stage {
     );
     const replayedScanPages = new Set(canonicalDocument.blocks
       .filter((block) => block.metadata.extractor === "scan-ocr-fallback").map((block) => block.pageNumber));
-    const hasSavedOcr = ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
+    const hasSavedOcr = !additiveCaption(state) && ladderSkipsOcr(state.run.pipeline) && state.artifactLedger.readDocument(document.id, FIRST_PASS_RESULT_ARTIFACT);
     let comparisonOcr: ReturnType<typeof readFirstPassScanFill> | undefined;
     const transcription = isPageTranscription({ vision: selection, outputSchema: state.run.pipeline.outputSchema });
     const replacements: CanonicalPageReplacement[] = [];
@@ -3463,7 +3585,13 @@ export class VisionExtractStage implements Stage {
       .map((block) => block.text).join("\n\n");
     for (const output of outputs) {
       const pageEvidence = routingByPage.get(output.pageNumber);
-      let markdown = output.text;
+      // Page tasks written by an older worker may lack caption metadata. Use the
+      // recorded prompt, excluding independent OCR and region reads.
+      const caption = additiveCaption(state) && !output.mixedRasterRegion && output.runtime !== "ocr-vm";
+      if (caption && !output.text.trim()) continue;
+      let markdown = caption
+        ? "**Image description:** " + escapeMarkdownText(output.text.replace(/\s+/gu, " ").trim())
+        : output.text;
       let append = output.mixedRasterRegion !== undefined;
       if (output.mixedRasterRegion?.kind === "table") {
         const existing = pageText(output.pageNumber);
@@ -3484,7 +3612,7 @@ export class VisionExtractStage implements Stage {
       const replacement: CanonicalPageReplacement = {
         pageNumber: output.pageNumber,
         markdown,
-        ...(append ? { append: true } : {}),
+        ...(caption ? { append: "caption" as const } : append ? { append: true } : {}),
         source: {
           adapter: "vision",
           model: output.model,
@@ -3561,7 +3689,7 @@ export class VisionExtractStage implements Stage {
     // Always a string: the contract schema requires one, and this reconciled contract is what a retried attempt, render-images
     // and chart export parse next. VisionConfig names no model of its own (it was `selection.model`, always undefined,
     // which JSON dropped, so every retry after a reconciliation failed schema validation).
-    reconciled.extractionContract.metadata.ocrStats = {
+    if (!additiveCaption(state)) reconciled.extractionContract.metadata.ocrStats = {
       method: "vision",
       confidence:
         acceptedConfidence.length > 0
