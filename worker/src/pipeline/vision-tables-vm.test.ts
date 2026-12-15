@@ -99,6 +99,16 @@ describe("raster table reconstruction from seeded bounds", () => {
     expect(await reconstructRasterTable(region, reader(text))).toBeNull();
   });
 
+  it("rebuilds compact HTML with optional end tags omitted, preserving spans, row headers and blanks", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const compact = table.replace(/<\/t[hdr]>/g, "");
+    const runner = vmRunner();
+    const result = await readVisionRegionTable(compact, runner);
+    expect(result?.markup.replaceAll("\n", "")).toBe(table);
+    expect(runner.run).toHaveBeenCalledTimes(1);
+    expect(guest.hostCalls).toBe(0);
+  });
+
   it("with padShortRows, closes short rows with empty cells at their end and keeps every cell", async () => {
     const ragged = '<table><tr><th colspan="2">Spain</th></tr><tr><th rowspan="2">Domain</th><th>Male</th><th>Female</th></tr>' +
       "<tr><td>27.3</td><td>16.8</td></tr><tr><td>Economics</td><td>42.9</td></tr></table>";
