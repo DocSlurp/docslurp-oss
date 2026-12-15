@@ -171,6 +171,14 @@ export class RenderImagesStage implements Stage {
     // the per-document and per-run caps. Every other textless page stays unread. A document the Auto ladder keeps
     // entirely at the fast rung (pipeline.ladder: no page may go above fast, or an image extraction kept unread under a
     // share, ladderKeepsImageUnread) is kept the same way.
+    // A preview accompanies native text regardless of the page reader's decision.
+    // The existing render budget applies after textless pages have had first claim.
+    const previewCandidates = isPdf && state.run.pipeline.pageImages !== false && state.run.pipeline.preserveImages !== false
+      && request?.status === "ready"
+      ? request.pages.filter((page) => page.signals.includes(TABLE_PREVIEW_SIGNAL)
+          && Number.isSafeInteger(page.pageNumber) && page.pageNumber >= 1 && page.pageNumber <= document.pageCount)
+        .map((page) => page.pageNumber)
+      : [];
     const ladderPolicy = documentLadderPolicy(state.run.pipeline, Math.max(1, document.pageCount));
     const ladderFast = isImage && ladderKeepsImageUnread(ladderPolicy, { filename: document.filename, mimeType: document.mimeType, sniffedMimeType: document.fileFacts?.sniffedMimeType ?? null });
     if (!qualityAllowsPageReading(ladderPolicy.quality) || ladderFast) {
@@ -197,12 +205,9 @@ export class RenderImagesStage implements Stage {
       // must never displace a scan or make a native page count as unread.
       const previews = new Set<number>();
       const wanted = new Set(selection.kept);
-      if (isPdf && canonicalDocument && state.run.pipeline.preserveImages !== false && request?.status === "ready"
-          && (!selection.reason || selection.reason === "cap")) {
-        for (const page of request.pages) {
-          const n = page.pageNumber;
-          if (!Number.isSafeInteger(n) || n < 1 || n > document.pageCount || textless.has(n)
-              || !page.signals.includes(TABLE_PREVIEW_SIGNAL)) continue;
+      if (!selection.reason || selection.reason === "cap") {
+        for (const n of previewCandidates) {
+          if (textless.has(n)) continue;
           if (wanted.size >= caps.perDocument && !wanted.has(n)) continue;
           previews.add(n);
           wanted.add(n);
@@ -275,16 +280,21 @@ export class RenderImagesStage implements Stage {
     // is kept (fail closed); pages past a cap stay unread.
     let keepAsImage = new Set<number>();
     let unreadPages: number[] = [];
-    if (ladder && ladder.keepAsImage.length > 0 && !options.shard) {
+    let tablePreviews: number[] = [];
+    if (!options.shard && (ladder?.keepAsImage.length || previewCandidates.length)) {
       const caps = fastPageImageCaps();
-      const textless = new Set(pagesKeptAsImage({ canonicalDocument: await this.loadCanonicalDocument(state, document.id), pageCount: Math.max(1, document.pageCount), isImage: false, routing: request }).kept);
-      const candidates = ladder.keepAsImage.filter((page) => textless.has(page)).sort((a, b) => a - b);
-      const wanted = candidates.slice(0, caps.perDocument);
+      const selection = pagesKeptAsImage({ canonicalDocument: await this.loadCanonicalDocument(state, document.id),
+        pageCount: Math.max(1, document.pageCount), isImage: false, routing: request });
+      const textless = new Set(selection.kept);
+      const candidates = (ladder?.keepAsImage ?? []).filter((page) => textless.has(page)).sort((a, b) => a - b);
+      const previews = selection.reason ? [] : [...new Set(previewCandidates)].filter((page) => !textless.has(page));
+      const wanted = [...candidates, ...previews].slice(0, caps.perDocument);
       const reserve = state.store?.budgets.reserveFastPageImageRenders.bind(state.store.budgets);
       const granted = wanted.length === 0 || !reserve
         ? 0
         : await reserve({ runId: state.run.id, documentId: document.id, wanted: wanted.length, perRun: caps.perRun });
-      keepAsImage = new Set(wanted.slice(0, granted));
+      keepAsImage = new Set(candidates.slice(0, granted));
+      tablePreviews = wanted.slice(candidates.length, granted);
       unreadPages = candidates.filter((page) => !keepAsImage.has(page));
       if (unreadPages.length > 0) {
         console.warn(`[render-images] ladder page images limited document=${document.id} run=${state.run.id} ` +
@@ -299,8 +309,8 @@ export class RenderImagesStage implements Stage {
     const withKept = ladder ? [...new Set([...selected.filter((page) => !unselected.has(page)), ...keepAsImage])].sort((a, b) => a - b) : selected;
     const pageNumbers = isImage
       ? withKept.filter((pageNumber) => pageNumber === 1)
-      : hostPages.length > 0 ? [...new Set([...withKept, ...hostPages])].sort((a, b) => a - b) : withKept;
-    return { pageNumbers, request, routed, keptAsImage: [...keepAsImage].sort((a, b) => a - b), unreadPages };
+      : hostPages.length || tablePreviews.length ? [...new Set([...withKept, ...hostPages, ...tablePreviews])].sort((a, b) => a - b) : withKept;
+    return { pageNumbers, request, routed, keptAsImage: [...keepAsImage].sort((a, b) => a - b), unreadPages, tablePreviews };
   }
 
   /**

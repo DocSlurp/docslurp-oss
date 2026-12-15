@@ -2124,8 +2124,7 @@ export class ExtractMarkdownStage implements Stage {
     const tableRegions = tableRegionReadsAllowed(state.run.pipeline) && state.run.pipeline.visionFallback;
     // A page preview is a host render, independent of OCR and paid region reads. Only
     // request it for aligned text pages with a table missing from the native result.
-    const previewTexts = !qualityAllowsPageReading(documentLadderPolicy(state.run.pipeline, pageCount).quality)
-      && state.run.pipeline.pageImages !== false && state.run.pipeline.preserveImages !== false
+    const previewTexts = state.run.pipeline.pageImages !== false && state.run.pipeline.preserveImages !== false
       ? pageAlignedTexts(winningText, pageCount) : null;
     if (mixedRegions || tableRegions || previewTexts) {
       const measured = pageLayoutFactsFromDopplerFacts(check.checked.facts);
@@ -2147,7 +2146,9 @@ export class ExtractMarkdownStage implements Stage {
             enriched ??= new Map(base);
             enriched.set(pageNumber, { ...(base.get(pageNumber) ?? layout), tablePreview: true });
           }
-          continue;
+          // A refused or skipped read must still leave the original visible. Keep
+          // the preview independent of selection for a paid region read.
+          if (!tableRegions && !mixedRegions) continue;
         }
         // A table region (facts-routed, lib/table-region.ts) comes first: it is the narrower read. A scanned page OCR read is
         // a table region when it holds no table already and its OCR text reads like a flattened table or the OCR boundary
@@ -2164,7 +2165,7 @@ export class ExtractMarkdownStage implements Stage {
         if (!region) continue;
         counts[region.source ?? "mixed"] = (counts[region.source ?? "mixed"] ?? 0) + 1;
         enriched ??= new Map(base);
-        enriched.set(pageNumber, { ...(base.get(pageNumber) ?? layout), mixedRasterRegion: region });
+        enriched.set(pageNumber, { ...(enriched.get(pageNumber) ?? base.get(pageNumber) ?? layout), mixedRasterRegion: region });
       }
       if (Object.keys(counts).length) console.log(`[table-region] document=${document.id} regions=${JSON.stringify(counts)}`);
       layoutFacts = enriched ?? layoutFacts;
