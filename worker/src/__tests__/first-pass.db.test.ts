@@ -370,7 +370,7 @@ describe("first pass", () => {
     await seed({
       ladder: { maxRung: "intelligent" }, visionFallback: true,
       vision: { prompt: "image-label", captionVariant: "additive" },
-      piiPolicy: { enabled: true, mode: "block", patterns: ["ssn"] },
+      piiPolicy: { enabled: true, mode: "block", action: "flag_for_review", patterns: ["ssn"] },
     });
     ocrReadPages.set("d0", 1);
     ocrReadPages.set("d1", 1);
@@ -393,7 +393,7 @@ describe("first pass", () => {
 
   it("includes uploaded caption images and requires the same publish gate before their early embed", async () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
-    await seed({ ladder: { maxRung: "intelligent" }, visionFallback: true, vision: { prompt: "image-label" } });
+    await seed({ ladder: { maxRung: "intelligent" }, visionFallback: true, vision: { prompt: "image-label", captionVariant: "optimized" } });
     await db.exec(`
       update documents set mime_type = 'image/png', filename = id || '.png' where id in ('d0', 'd1');
       update project_runs set artifacts = '{"d0:normalizedFormat":"image","d1:normalizedFormat":"image"}'::jsonb where id = 'r1';
@@ -408,6 +408,19 @@ describe("first pass", () => {
     expect(await searchable()).toEqual({ d0: true, d1: false, d2: false });
     expect(batchCalls).toBe(0);
     expect(downloads).toEqual([]);
+  });
+
+  it("withholds the entire provisional pass when new caption content will require PII clearance", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    await seed({ ladder: { maxRung: "intelligent" }, visionFallback: true,
+      vision: { prompt: "image-label", captionVariant: "optimized" },
+      piiPolicy: { enabled: true, mode: "block", action: "redact_artifacts", patterns: ["ssn"] } });
+    expect((await planFirstPass(deps().store, "r1")).batches).toEqual([]);
+    const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+    expect(result.indexed).toEqual([]);
+    expect(seen).toEqual([]);
+    expect(await docStage("d0", "pii-detect")).toBeUndefined();
+    expect(await searchable()).toEqual({ d0: false, d1: false, d2: false });
   });
 
   it("leaves legacy caption scans to the ordinary loop even when OCR succeeded", async () => {

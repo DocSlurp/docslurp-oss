@@ -1129,6 +1129,8 @@ describe("additive image descriptions", () => {
     const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {} as never);
     const read = (text: string) => stage["reconcileExtractionArtifacts"](state, document, pipeline.vision, [{
       pageNumber: 1, text, runtime: "openai-compatible", model: "fixture", prompt: "image-label", baseUrl: null,
+      caption: { kinds: ["photo"], cropped: false, resized: false, cacheHit: false, escalated: false, prepareMs: 0,
+        renderBatchMs: 1, renderBatchPages: 1, renderCacheHit: false, readMs: 5 },
       latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
       fallbackReason: null, costCents: 0.01,
     }], "s3://b/vision");
@@ -1136,9 +1138,77 @@ describe("additive image descriptions", () => {
     const result = await read("Rain gauge mounted on a wooden post");
     expect(result.markdown).toBe(markdown + "\n\n**Image description:** Rain gauge mounted on a wooden post");
     expect(result.canonicalDocument?.blocks.slice(0, canonical.blocks.length)).toEqual(canonical.blocks);
+    const uri = state.artifactLedger.readDocument(document.id, "extraction-contract")!;
+    const updated = extractionContractSchema.parse(stored.get(uri.slice("s3://b/".length)));
+    expect(updated.images.find((image) => image.id === "vision-1")?.description).toBe("Rain gauge mounted on a wooden post");
     const escaped = await read("Row\f![fake](url)\n<script>");
     expect(escaped.markdown).not.toContain("![fake]");
     expect(escaped.markdown).not.toContain("<script>");
     expect(escaped.markdown).not.toContain("\f");
+    // An active router can return a composite page under the same global prompt.
+    // It must keep its page semantics, including table structure.
+    const merged = "Rainfall report\n\n| Quarter | mm |\n| --- | --- |\n| Q1 | 82 |";
+    const routed = await stage["reconcileExtractionArtifacts"](state, document, pipeline.vision, [{
+      pageNumber: 1, text: merged, runtime: "routed", model: "fixture", prompt: "image-label", baseUrl: null,
+      latencyMs: 2, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
+      fallbackReason: null, costCents: 0.01,
+    }], "s3://b/routed");
+    expect(routed.markdown).toBe(merged);
   });
+});
+
+describe("caption admission and per-page accounting", () => {
+  afterEach(() => { vi.restoreAllMocks(); resetPricingProviderForTests(); });
+  it.each(["stop", "length", "empty"])("keeps provider receipts and meters only completed descriptions (%s)", async (kind) => {
+    installTestPricing(DISTINCT_TEST_PRICING);
+    const document = { id: "d", mimeType: "application/pdf", filename: "file.pdf", pageCount: 2 } as Document;
+    const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" },
+      vision: { prompt: "image-label", captionVariant: "optimized" } });
+    const state = WorkflowState.create({ id: "r", orgId: "org", pipeline } as never, [document]);
+    state.usageLedger.runId = "r";
+    const runtime = vi.spyOn(await import("../tools/vision-runtime.js"), "executeVisionRuntime").mockResolvedValue({
+      model: "fixture", route: { provider: "openrouter", billing: "openrouter" }, runtime: "openai-compatible", baseUrl: null,
+      text: kind === "empty" ? "" : "A gauge", prompt: "image-label", costCents: 0.12, finishReason: kind === "length" ? "length" : "stop",
+      usageSource: "provider", inputTokens: 100, outputTokens: 4, latencyMs: 1, fallbackUsed: false, fallbackReason: null,
+    } as never);
+    const storage = { downloadToTempFile: async () => {
+      const path = join(await mkdtemp(join(tmpdir(), "caption-accounting-")), "image.webp");
+      await writeFile(path, "identical render");
+      return path;
+    } };
+    const renderSelectedPages = vi.fn(async () => [1, 2].map((pageNumber) => ({
+      pageNumber, mimeType: "image/webp", artifactKey: "key", artifactUri: "s3://b/key", cacheHit: true,
+    })));
+    const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, { renderSelectedPages } as never);
+    const skips = new Map<number, VisionPageSkip>();
+    const outputs = await stage["extractVisionPagesFromCache"](state, document, pipeline.vision, [1, 2], undefined, undefined,
+      undefined, false, { skips });
+    expect(renderSelectedPages).toHaveBeenCalledOnce();
+    expect(runtime).toHaveBeenCalledTimes(kind === "stop" ? 1 : 2);
+    expect(runtime.mock.calls[0]?.[0]).toMatchObject({ captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 256 });
+    const events = state.usageLedger.checkpoint().events;
+    const reads = events.filter((event) => event.metric === "page-analysis");
+    expect(reads).toHaveLength(runtime.mock.calls.length);
+    for (const read of reads) expect(read).toMatchObject({ costCents: 0, metadata: { providerCostCents: 0.12 } });
+    expect(events.filter((event) => event.metric === BILLABLE_UNIT_METRICS.richPage)).toHaveLength(kind === "stop" ? 2 : 0);
+    if (kind === "stop") {
+      expect(outputs.map((p) => p.pageNumber)).toEqual([1, 2]);
+      expect(outputs.filter((p) => p.caption?.cacheHit)).toHaveLength(1);
+      expect(outputs.reduce((n, p) => n + p.inputTokens, 0)).toBe(100);
+    } else {
+      expect(outputs).toEqual([]);
+      expect(skips.size).toBe(2);
+      expect(reads.every((event) => event.metadata?.outcome === "discarded")).toBe(true);
+    }
+  });
+});
+
+it("keeps unversioned caption histories and structured output on the original path", async () => {
+  const { additiveCaption, captionSourcePages } = await import("../stages/caption-policy.js");
+  const pipeline = normalizePipelineFeatures({ vision: { prompt: "image-label" } });
+  expect(additiveCaption(WorkflowState.create({ id: "old", pipeline } as never, []))).toBeUndefined();
+  const structured = { ...pipeline, outputSchema: { type: "object" }, vision: { ...pipeline.vision, captionVariant: "optimized" } };
+  expect(additiveCaption(WorkflowState.create({ id: "structured", pipeline: structured } as never, []))).toBeUndefined();
+  expect(captionSourcePages("[1,0,5,2.5]", 4)).toEqual([1]);
+  expect(captionSourcePages("malformed", 4)).toEqual([]);
 });

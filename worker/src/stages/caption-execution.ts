@@ -27,6 +27,8 @@ type CaptionImage = {
 } & ({ imageBytes: Uint8Array; imagePath?: never } | { imagePath: string; imageBytes?: never });
 
 interface CaptionProvenance {
+  /** Used only for per-page unit accounting, never reported as a new model call. */
+  outputTokens?: number;
   text: string;
   model: string;
   runtime: string;
@@ -35,7 +37,7 @@ interface CaptionProvenance {
   servedProvider?: string;
 }
 
-type CaptionResult<T> = ({ hit: true } & CaptionProvenance) | { hit: false; output: T | null };
+type CaptionResult<T> = ({ hit: true; describedTokens: number } & Omit<CaptionProvenance, "outputTokens">) | { hit: false; output: T | null };
 
 async function digestImage(image: CaptionImage, signal?: AbortSignal): Promise<string> {
   const hash = createHash("sha256");
@@ -51,8 +53,9 @@ export function createCaptionExecution(options: { orgId?: string | null; signal?
   const concurrency = Number.isFinite(configured)
     ? Math.min(MAX_CONCURRENCY, Math.max(1, Math.floor(configured)))
     : DEFAULT_CONCURRENCY;
-  const completed = new Map<string, CaptionProvenance>();
-  const pending = new Map<string, Promise<CaptionProvenance | null>>();
+  type Cached = Omit<CaptionProvenance, "outputTokens"> & { describedTokens: number };
+  const completed = new Map<string, Cached>();
+  const pending = new Map<string, Promise<Cached | null>>();
 
   return {
     /** Preserve output order and drain started work before reporting failure or cancellation. */
@@ -105,7 +108,7 @@ export function createCaptionExecution(options: { orgId?: string | null; signal?
 
       if (pending.size >= MAX_CACHED_CAPTIONS) return await uncached();
       let output: T | null = null;
-      const request = Promise.resolve().then(async (): Promise<CaptionProvenance | null> => {
+      const request = Promise.resolve().then(async (): Promise<Cached | null> => {
         signal?.throwIfAborted();
         output = await read();
         signal?.throwIfAborted();
@@ -115,7 +118,7 @@ export function createCaptionExecution(options: { orgId?: string | null; signal?
           + (servedModel?.length ?? 0) + (servedProvider?.length ?? 0);
         if (size > MAX_CACHED_CAPTION_CHARS) return null;
         return {
-          text, model, runtime,
+          text, model, runtime, describedTokens: output.outputTokens ?? 0,
           ...(provider !== undefined && { provider }),
           ...(servedModel !== undefined && { servedModel }),
           ...(servedProvider !== undefined && { servedProvider }),

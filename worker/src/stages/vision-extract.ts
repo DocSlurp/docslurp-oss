@@ -429,6 +429,7 @@ type VisionReaderChoice = {
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
   caption?: true;
+  optimizeCaption?: boolean;
   automaticScanPage?: true;
 };
 
@@ -483,6 +484,9 @@ export class VisionExtractStage implements Stage {
     const tasks: import("../temporal/shared.js").VisionPageTask[] = [];
     checkpoint();
     if (!state.run.pipeline.visionFallback || isSequentialCappedVision(state)) return tasks;
+    // Single-page activities cannot share input digests, regional geometry or a raster batch.
+    // Document shards still run concurrently. Capped runs keep their normal spend admission.
+    if (additiveCaption(state)) return tasks;
     // Fast never reads a page; pages without a text layer were kept as page images (render-images).
     if (!qualityAllowsPageReading(state.run.pipeline.quality)) return tasks;
     if (!(await this.visionAllowed(state))) return tasks;
@@ -635,7 +639,7 @@ export class VisionExtractStage implements Stage {
   /** Pages this run's ladder plan lets vision read in the document: the pinned plan, else a fresh plan (cached). */
   private async ladderAllowsPageTask(state: WorkflowState, document: import("../models.js").Document, pageNumber: number): Promise<boolean> {
     const pin = readLadderPin(state.artifactLedger, document.id, state.run.id);
-    if (pin) return pin.escalated.has(pageNumber);
+    if (pin) return (additiveCaption(state) ? pin.intelligent : pin.escalated).has(pageNumber);
     const key = `${state.run.id}:${document.id}:${JSON.stringify(state.run.pipeline.ladder ?? null)}`;
     let allowed = LADDER_TASK_PLANS.get(key);
     if (!allowed) {
@@ -1597,6 +1601,7 @@ export class VisionExtractStage implements Stage {
   ): { active: boolean; selectedPages: number[]; hints: LegacyPageHints; summary: Record<string, unknown>; decisions: LadderPlan["decisions"] } {
     const { policy, plan } = planDocumentLadder({
       pipeline: state.run.pipeline, runId: state.run.id, documentId: document.id, pageCount, selectedPages, triage, ledger: state.artifactLedger,
+      caption: Boolean(additiveCaption(state)),
     });
     const active = policy.ladder.active;
     if (!active) {
@@ -1616,6 +1621,11 @@ export class VisionExtractStage implements Stage {
     // Fastest (a highest rung below intelligent) never calls a vision model: every page it reads here is read by the OCR
     // engine in its VM, or not at all (its scans were already read by OCR during extraction). Under Smartest only pages
     // a share cap lowered from intelligent are read on the OCR rung, by the OCR engine, the page reader or transcription.
+    if (additiveCaption(state)) {
+      const admitted = new Set(decisions.filter((d) => d.rung === "intelligent").map((d) => d.pageNumber));
+      return { active, selectedPages: selectedPages.filter((n) => admitted.has(n)), hints,
+        summary: ladderPlanSummary({ ...plan, decisions }, policy.ladder), decisions };
+    }
     const forbidsVision = ladderForbidsVision(state.run.pipeline);
     const lowered = decisions.filter((decision) => decision.rung === "ocr" && (forbidsVision || decision.need === "intelligent")).map((decision) => decision.pageNumber);
     // Fastest has no other reader, so its pages also go to the local OCR sandbox when no VM provider is configured.
@@ -1883,7 +1893,7 @@ export class VisionExtractStage implements Stage {
             state, document, vision, pages, signal, key,
             (event, pageNumber) => { if (event) costCentsByPage.set(pageNumber, (costCentsByPage.get(pageNumber) ?? 0) + event.costCents); },
             options?.bypassCache ?? false,
-            { hints, skips },
+            { hints, skips, routed: true },
           );
           return { outputs, costCentsByPage };
         },
@@ -2182,7 +2192,7 @@ export class VisionExtractStage implements Stage {
     storageKey?: string,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     bypassCache = false,
-    pageOptions: { finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
+    pageOptions: { routed?: boolean; evidence?: ReturnType<VisionExtractStage["captionEvidence"]>; finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
     const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"]): VisionPageSkip => {
@@ -2190,6 +2200,7 @@ export class VisionExtractStage implements Stage {
       pageOptions.skips?.set(pageNumber, entry);
       return entry;
     };
+    const variant = !pageOptions.routed && vision.prompt === "image-label" && additiveCaption(state);
     const requestedPages = [...new Set(selectedPageNumbers)].sort((a, b) => a - b);
     if (requestedPages.length === 0) {
       return [];
@@ -2221,13 +2232,14 @@ export class VisionExtractStage implements Stage {
     if (isSequentialCappedVision(state)) {
       if (isCostCapExceeded(state)) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
       if (missing.length > 1) {
+        const evidence = variant && variant !== "additive" && sniffedPdf(document) ? this.captionEvidence(state, document) : undefined;
         for (const pageNumber of missing) {
           if (isCostCapExceeded(state)) break;
           try {
             // Capped runs read one page per admission on the hosted route: a reader job of many pages could pass the cap by
             // its whole batch, and a one-page job pays the reader's per-job reservation for every page.
             completed.push(...await this.extractVisionPagesFromCache(
-              state, document, vision, [pageNumber], signal, storageKey, usageSink, bypassCache, { ...pageOptions, pageReader: false },
+              state, document, vision, [pageNumber], signal, storageKey, usageSink, bypassCache, { ...pageOptions, pageReader: false, evidence },
             ));
           } catch (error) {
             // Infrastructure, cancellation and quarantine errors retain their
@@ -2286,7 +2298,6 @@ export class VisionExtractStage implements Stage {
     // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
     // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
     const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
-    const variant = vision.prompt === "image-label" && additiveCaption(state);
     const optimized = variant === "optimized";
     let execution = this.captionRuns.get(state);
     if (optimized && !execution) {
@@ -2325,7 +2336,7 @@ export class VisionExtractStage implements Stage {
     }
     const renderBatchMs = Math.round(performance.now() - renderStarted);
     const evidence = variant && variant !== "additive" && !rasterUpload && rasterPages.length
-      ? await this.captionEvidence(state, document) : null;
+      ? await (pageOptions.evidence ?? this.captionEvidence(state, document)) : null;
     const processPage = async (page: RasterPageArtifact) => {
       const prepareStarted = performance.now();
       const imagePath = await this.storage.downloadToTempFile(
@@ -2385,7 +2396,7 @@ export class VisionExtractStage implements Stage {
             let escalated = false;
             const read = async () => {
               const call = (model: VisionConfig) => this.callVisionOnImage(state, document, model, input, signal, usageSink,
-                purpose, limits, undefined, optimized ? { caption: true } : {});
+                purpose, limits, undefined, { caption: true, optimizeCaption: optimized });
               const primary = await call(routes.primary);
               if (!routes.escalation || (primary.text.trim() && primary.finishReason !== "length") ||
                   isCostCapExceeded(state) || !(await allowHostedCall(state, visionCall(resolveVisionRoute(routes.escalation)), [document.id]))) return primary;
@@ -2402,11 +2413,17 @@ export class VisionExtractStage implements Stage {
                 read, (value) => value.finishReason !== "length" && !value.modelSwap && !escalated)
               : { hit: false as const, output: await read() };
             if (result.hit) {
-              const { hit: _, ...provenance } = result;
+              const { hit: _, describedTokens, ...provenance } = result;
+              // The same per-page unit as a retained live answer, with no new
+              // provider receipt, token consumption or attempt ticket.
+              state.usageLedger.chargeRichPage({ documentId: document.id, pageNumber: page.pageNumber,
+                model: provenance.model, readBy: "page-analysis", outputTokens: describedTokens });
               output = { ...provenance, pageNumber: page.pageNumber, prompt: vision.prompt, baseUrl: null,
                 latencyMs: 0, inputTokens: 0, outputTokens: 0, usageSource: "caption-cache", fallbackUsed: false, fallbackReason: null, costCents: 0 };
             } else {
-              if (!result.output) return { output: null, error: null, skip: skip(page.pageNumber, "failed") };
+              if (!result.output?.text.trim() || result.output.finishReason === "length") {
+                return { output: null, error: null, skip: skip(page.pageNumber, "rejected") };
+              }
               output = result.output;
             }
             output.caption = { kinds: prepared.kinds, cropped: prepared.cropped, resized: prepared.resized, cacheHit: result.hit, escalated,
@@ -2464,6 +2481,9 @@ export class VisionExtractStage implements Stage {
         if (!(error instanceof Object && recordedVisionErrors.has(error))) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error);
         }
+        if (variant && !signal?.aborted && findProviderRetryableError(error)) {
+          return { output: null, error: null, skip: skip(page.pageNumber, "failed") };
+        }
         const recovered = readingPage && await this.recoverFailedScan(state, document, vision, hints, page, imagePath, error, pageOptions.finalAttempt === true, skip, signal);
         if (recovered) return { output: recovered, error: null, skip: null };
         if (!shouldFailOpenVisionError(error)) return { output: null, error, skip: null };
@@ -2485,7 +2505,8 @@ export class VisionExtractStage implements Stage {
     const fatal = attempts.find(
       (attempt) => attempt.error && !shouldFailOpenVisionError(attempt.error),
     );
-    if (rasterUpload && !fatal && !additiveCaption(state)) {
+    const alreadyTranscribed = variant && Number(state.documentStages.get(document.id)?.get("extract-markdown")?.stats?.ocrReadPages) > 0;
+    if (rasterUpload && !fatal && !alreadyTranscribed) {
       // An uploaded image never completes silently empty: a read every vision route failed, refused or answered with nothing
       // degrades to the OCR engine (vision degrades gradually: other hosts and the fallback model were tried first).
       const degraded = missing.filter((page) => {
@@ -2984,7 +3005,7 @@ export class VisionExtractStage implements Stage {
           gate,
           // A page read of the vision capability: region-checked routes, pool serves and the pool default fallback.
           pageRead: true,
-          ...(reader.caption ? { captionOnly: true, singleAttempt: true, maxOutputTokens: 256 } : {}),
+          ...(reader.optimizeCaption ? { captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 256 } : {}),
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
           // model, then OCR in extractVisionPagesFromCache), never an empty page.
           ...(!reader.caption && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
@@ -3034,7 +3055,10 @@ export class VisionExtractStage implements Stage {
         ...(result.modelSwap ? { modelSwap: result.modelSwap } : {}),
       };
       let acceptError: unknown;
-      let discarded = false;
+      // An incomplete description is never a page read for billing. Keep the
+      // provider receipt even when the page retains only its source content.
+      let discarded = reader.caption === true && (!result.text.trim() || result.finishReason === "length");
+      if (discarded) output.text = "";
       if (accept) {
         try {
           const kept = await accept(result.text);
@@ -3585,9 +3609,9 @@ export class VisionExtractStage implements Stage {
       .map((block) => block.text).join("\n\n");
     for (const output of outputs) {
       const pageEvidence = routingByPage.get(output.pageNumber);
-      // Page tasks written by an older worker may lack caption metadata. Use the
-      // recorded prompt, excluding independent OCR and region reads.
-      const caption = additiveCaption(state) && !output.mixedRasterRegion && output.runtime !== "ocr-vm";
+      // Routed outputs can contain native prose, tables and specialist reads
+      // together. Only a dedicated image description is an appended caption.
+      const caption = output.caption !== undefined;
       if (caption && !output.text.trim()) continue;
       let markdown = caption
         ? "**Image description:** " + escapeMarkdownText(output.text.replace(/\s+/gu, " ").trim())
@@ -3689,7 +3713,7 @@ export class VisionExtractStage implements Stage {
     // Always a string: the contract schema requires one, and this reconciled contract is what a retried attempt, render-images
     // and chart export parse next. VisionConfig names no model of its own (it was `selection.model`, always undefined,
     // which JSON dropped, so every retry after a reconciliation failed schema validation).
-    if (!additiveCaption(state)) reconciled.extractionContract.metadata.ocrStats = {
+    if (outputs.some((output) => !output.caption)) reconciled.extractionContract.metadata.ocrStats = {
       method: "vision",
       confidence:
         acceptedConfidence.length > 0
@@ -3700,7 +3724,11 @@ export class VisionExtractStage implements Stage {
     for (const output of outputs) {
       if (output.mixedRasterRegion || !output.text.trim()) continue;
       const imageId = `vision-${output.pageNumber}`;
-      if (reconciled.extractionContract.images.some((image) => image.id === imageId)) continue;
+      const current = reconciled.extractionContract.images.find((image) => image.id === imageId);
+      if (current) {
+        if (output.caption && reconciled.changedPages.includes(output.pageNumber)) current.description = output.text.slice(0, 500);
+        continue;
+      }
       reconciled.extractionContract.images.push({
         id: imageId,
         path: `vision-page-${output.pageNumber}.png`,

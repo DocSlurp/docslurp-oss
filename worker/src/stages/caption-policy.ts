@@ -5,7 +5,8 @@ import type { WorkflowState } from "../pipeline/pipeline.js";
 export function captionVariant(state: WorkflowState) {
   const { vision, outputSchema } = state.run.pipeline;
   if (vision?.prompt !== "image-label" || outputSchema) return undefined;
-  return vision.captionVariant ?? "optimized";
+  // The producer pins new runs. Unversioned histories and tasks retain the original behavior.
+  return vision.captionVariant ?? "legacy";
 }
 
 export function additiveCaption(state: WorkflowState) {

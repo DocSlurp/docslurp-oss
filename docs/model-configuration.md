@@ -250,6 +250,19 @@ The provider-reported
 charge is recorded when present. Otherwise cataloged hosted vision models fall back
 to their own list price instead of the generic `COST_PER_1K_*` rates.
 
+### Image descriptions alongside OCR
+
+Use `vision.prompt = "image-label"` with `vision.captionVariant = "optimized"` for a short description after the source text. For example, a scan of an MVIDIA shipment manifest can retain its OCR rows and an image link, followed by **Image description:** Two pallets of chip trays. The page and its description remain subject to the project's quality, privacy and spend limits. Other prompts and structured output keep their existing behavior.
+
+| Variant | Behavior |
+| --- | --- |
+| `additive` | Preserve native or OCR content and append the full-image description. |
+| `selective` | Also use validated geometry to crop or downsize rendered pages in the VM and skip confirmed decorations. |
+| `optimized` | Also bound the reply, reuse identical inputs within a run activity and avoid transcription fallback calls. |
+| `legacy` or an unversioned stored run | Keep the original page replacement behavior. |
+
+Run producers should persist the chosen variant at creation. Eligible first-pass OCR can become searchable while the description is pending. When a policy can redact or withhold content, publication waits for the final privacy scan. A cache hit consumes no additional provider tokens. A completed description keeps the same page class whether reused or generated.
+
 ### Tuned vision models
 
 The default and these opt-in hosted models are in the vision catalog (OpenRouter list prices checked

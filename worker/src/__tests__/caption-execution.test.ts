@@ -77,7 +77,7 @@ describe("caption execution", () => {
     expect(read).toHaveBeenCalledTimes(1);
     ready.resolve(answer);
     const hit = {
-      hit: true, text: answer.text, model: answer.model, runtime: answer.runtime,
+      hit: true, describedTokens: 12, text: answer.text, model: answer.model, runtime: answer.runtime,
       provider: answer.provider, servedProvider: answer.servedProvider,
     };
     await expect(first).resolves.toEqual({ hit: false, output: answer });

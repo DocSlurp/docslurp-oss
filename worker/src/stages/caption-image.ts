@@ -9,6 +9,7 @@ import { readPngFileFacts } from "../lib/page-image-evidence.js";
 import type { PageLayoutFacts } from "../lib/page-layout-facts.js";
 import { modelImageTarget } from "../lib/raster-fit.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import isolatedImage from "../tools/isolated-image.js";
 
 export type CaptionVisualKind = "table" | "diagram" | "photo" | "decoration" | "unknown";
@@ -174,7 +175,7 @@ export async function prepareCaptionImage(
   if (image.customerOriginal) return { image, kinds: ["unknown"], cropped: false, resized: false, skip: false };
   const plan = planCaptionImage(options);
   const unchanged = { image, kinds: plan.kinds, cropped: false, resized: false, skip: plan.skip };
-  if (plan.skip) return unchanged;
+  if (plan.skip || !vmOnlyParsing()) return unchanged;
 
   const maxLongEdge = modelImageTarget(options.maxLongEdge).targetLongEdgePx;
   let output: string | undefined;

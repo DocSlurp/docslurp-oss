@@ -234,7 +234,9 @@ export async function planFirstPass(store: FirstPassStore, runId: string): Promi
   const deferred = (taken: Set<string>) => state.documents
     .filter((document) => !taken.has(document.id) && sniffedPdf(document) && document.pageCountSource === "assumed" && document.status !== "failed")
     .map((document) => document.id);
-  if (!provider) return { batches: [], limits: null, coversRun: false, countFirst: deferred(new Set()) };
+  // A provisional PII receipt must never authorize a later, unscanned caption artifact.
+  // Keep these runs on the ordinary extract -> vision -> PII -> publish path.
+  if (!provider || (additiveCaption(state) && piiPolicyWithholds(state.run.pipeline.piiPolicy))) return { batches: [], limits: null, coversRun: false, countFirst: deferred(new Set()) };
   const scopes = await store.records.documentScopes(state.documents.map((document) => document.id));
   const captionTranscripts = earlyCaptionTranscript(state);
   const candidates = state.documents.flatMap((document) => {
@@ -406,6 +408,10 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     for (const documentId of input.documentIds) {
       if (batch.signal.aborted) throw batch.signal.reason instanceof Error ? batch.signal.reason : new Error("first-pass batch aborted");
       const document = documents.get(documentId)!;
+      if (additiveCaption(state) && piiPolicyWithholds(pipeline.piiPolicy)) {
+        handedBack.push({ documentId, reason: "ineligible" });
+        continue;
+      }
       if (!sniffedPdf(document)) {
         const scope = scopes.get(documentId);
         if (!state.run.orgId || scope?.orgId !== state.run.orgId || scope.runId !== input.runId) {

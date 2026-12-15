@@ -11,6 +11,8 @@ const codec = vi.hoisted(() => ({
   open: vi.fn(),
 }));
 
+const vmOnlyParsing = vi.hoisted(() => vi.fn(() => true));
+vi.mock("../lib/vm-only-parsing.js", () => ({ vmOnlyParsing }));
 vi.mock("../tools/isolated-image.js", () => ({ default: codec.open }));
 codec.open.mockReturnValue(codec);
 codec.png.mockReturnValue(codec);
@@ -134,6 +136,9 @@ describe("caption preparation", () => {
     expect(await prepareCaptionImage(original, options)).toMatchObject({ image: original, cropped: false, resized: false, skip: false });
     expect(codec.open).not.toHaveBeenCalled();
     const image = { ...original, customerOriginal: false };
+    vmOnlyParsing.mockReturnValueOnce(false);
+    expect((await prepareCaptionImage(image, options)).image).toBe(image);
+    expect(codec.open).not.toHaveBeenCalled();
     codec.toFile.mockRejectedValueOnce(new Error("unavailable"));
     expect(await prepareCaptionImage(image, options)).toMatchObject({ image, cropped: false, resized: false, skip: false });
   });
