@@ -319,3 +319,21 @@ describe("reads outside the plan", () => {
     expect(renderSelectedPages).not.toHaveBeenCalled();
   });
 });
+
+it("admits captions above OCR only within the pinned share, including scans filled before triage", async () => {
+  const doc = pdf(10);
+  const pages = Array.from({ length: 10 }, (_, i) => i + 1);
+  const state = runState(doc, {
+    visionFallback: true,
+    ladder: { maxRung: "intelligent", maxEscalationShare: { aboveOcr: 0.1 } },
+    vision: { ...defaultPipelineFeatures.vision, prompt: "image-label", captionVariant: "optimized" },
+  });
+  recordExtractEscalatedPages(state.artifactLedger, doc.id, state.run.id, pages);
+  state.artifactLedger.recordDocument(doc.id, "caption-source-scan-pages", JSON.stringify(pages));
+  const { stage, internals } = stageFor(pages.map((n) => page(n, "text")));
+  const result = await internals.checkNeedsVision(doc, 10, state);
+  expect(result.selectedPages).toEqual([1]);
+  expect(readLadderPin(state.artifactLedger, doc.id, state.run.id)?.intelligent).toEqual(new Set([1]));
+  expect(await stage["ladderAllowsPageTask"](state, doc, 2)).toBe(false);
+  expect(await stage.planPageTasks(state)).toEqual([]);
+});

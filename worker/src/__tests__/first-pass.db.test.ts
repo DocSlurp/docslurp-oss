@@ -101,6 +101,7 @@ const textEvent = (index: number, pages = 1, words = 50) => ({
 let seen: Array<{ stage: string; documentId: string; pageCount?: number; served?: string; glyphs?: boolean }>;
 let piiFails: Set<string>;
 let visionReplaces: Set<string>;
+let ocrReadPages: Map<string, number>;
 /** N1: the index stage skips these documents (no checkpoint), as a stage that silently no-ops would. */
 let indexSkips: Set<string>;
 /** N1: the index stage throws for these documents (after embed completed). */
@@ -128,15 +129,20 @@ function stages(): Stage[] {
       // The real stage asks the runner, which asks the first pass; the output is the batch's Markdown.
       const output = path.join(work, `${document.id}-${Date.now()}.md`);
       const job: SandboxedPdfJob = { input: "/unused", output };
-      const served = await serveFirstPassResult(currentPerfContext(), job);
+      const image = document.mimeType.startsWith("image/");
+      const served = !image && await serveFirstPassResult(currentPerfContext(), job);
       const { readFile } = await import("node:fs/promises");
       // Not served: the ordinary route boots a VM (counted).
-      if (!served) await sandboxedPdfProvider()!.run(job, {} as never);
+      if (!image && !served) await sandboxedPdfProvider()!.run(job, {} as never);
       const text = served ? await readFile(output, "utf8") : undefined;
       seen.push({ stage: "extract-markdown", documentId: document.id, pageCount: document.pageCount, served: text, ...(served ? { glyphs: firstPassResultGlyphs(currentPerfContext()) } : {}) });
       if (state.firstPassShard) expect(state.run.pipeline.documentExtraction.order.pdf).toEqual(["vm-pdf"]);
       state.artifactLedger.recordDocument(document.id, "markdown", `s3://t/markdown/${document.id}.json`);
-      return { markdownSha256: createHash("sha256").update(text ?? "vm").digest("hex") };
+      return {
+        markdownSha256: createHash("sha256").update(text ?? "vm").digest("hex"),
+        ocrReadPages: ocrReadPages.get(document.id) ?? 0,
+        ocrFailedPages: 0,
+      };
     })),
     // The ordinary loop's vision stage: replaces d0's Markdown (a reconciled version), leaves the others.
     perDocument("vision-extract", async (state, document) => {
@@ -207,6 +213,7 @@ beforeEach(async () => {
   registerFakeProvider();
   batchCalls = 0; singleRuns = 0; pageCounts = 0; lastJob = undefined; seen = []; piiFails = new Set(); embedHold = null;
   stored = new Map(); downloads = []; sourceBytes = new Map(); visionReplaces = new Set(); indexSkips = new Set(); indexThrows = new Set();
+  ocrReadPages = new Map();
   // Production's PDF route: every PDF in a VM, page counts included.
   vi.stubEnv("DOCSLURP_PDF_MODE", "vm");
   await seed();
@@ -356,6 +363,77 @@ describe("first pass", () => {
     expect(await docStage("d0", "extract-markdown")).toBe("completed");
     expect(await docStage("d0", "embed")).toBeUndefined();
     expect(await searchable()).toEqual({ d0: false, d1: true, d2: true });
+  });
+
+  it("publishes an additive caption PDF's OCR after PII, then rechecks and indexes the final Markdown", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    await seed({
+      ladder: { maxRung: "intelligent" }, visionFallback: true,
+      vision: { prompt: "image-label", captionVariant: "additive" },
+      piiPolicy: { enabled: true, mode: "block", action: "flag_for_review", patterns: ["ssn"] },
+    });
+    ocrReadPages.set("d0", 1);
+    ocrReadPages.set("d1", 1);
+    piiFails.add("d1");
+    script = async (_job, emit) => { await emit(textEvent(0, 1, 0)); await emit(textEvent(1, 1, 0)); await emit(textEvent(2, 1, 0)); };
+    const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+    expect(result.extracted.sort()).toEqual(DOCS);
+    expect(result.indexed).toEqual([]);
+    expect(await searchable()).toEqual({ d0: true, d1: false, d2: false });
+    expect(seen.filter((s) => s.documentId === "d0").map((s) => s.stage)).toEqual(["extract-markdown", "pii-detect", "embed"]);
+    expect(await docStage("d0", "index")).toBeUndefined();
+
+    seen = [];
+    visionReplaces.add("d0");
+    for (const stage of ["extract-markdown", "vision-extract", "pii-detect", "embed", "index"]) await loopStage(stage);
+    expect(seen.filter((s) => s.documentId === "d0").map((s) => s.stage))
+      .toEqual(["extract-markdown", "vision-extract", "pii-detect", "embed", "index"]);
+    expect(singleRuns).toBe(0);
+  });
+
+  it("includes uploaded caption images and requires the same publish gate before their early embed", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    await seed({ ladder: { maxRung: "intelligent" }, visionFallback: true, vision: { prompt: "image-label", captionVariant: "optimized" } });
+    await db.exec(`
+      update documents set mime_type = 'image/png', filename = id || '.png' where id in ('d0', 'd1');
+      update project_runs set artifacts = '{"d0:normalizedFormat":"image","d1:normalizedFormat":"image"}'::jsonb where id = 'r1';
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts) values ('r1', 'd0', 'quarantine', 'completed', 1);
+    `);
+    expect((await planFirstPass(store, "r1")).batches.flat().sort()).toEqual(DOCS);
+    ocrReadPages.set("d0", 1);
+    ocrReadPages.set("d1", 1);
+    const result = await runFirstPassBatch(deps({ quarantineEnabled: true }), { runId: "r1", documentIds: ["d0", "d1"] });
+    expect(result.extracted).toEqual(["d0", "d1"]);
+    expect(result.indexed).toEqual([]);
+    expect(await searchable()).toEqual({ d0: true, d1: false, d2: false });
+    expect(batchCalls).toBe(0);
+    expect(downloads).toEqual([]);
+  });
+
+  it("withholds the entire provisional pass when new caption content will require PII clearance", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    await seed({ ladder: { maxRung: "intelligent" }, visionFallback: true,
+      vision: { prompt: "image-label", captionVariant: "optimized" },
+      piiPolicy: { enabled: true, mode: "block", action: "redact_artifacts", patterns: ["ssn"] } });
+    expect((await planFirstPass(deps().store, "r1")).batches).toEqual([]);
+    const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
+    expect(result.indexed).toEqual([]);
+    expect(seen).toEqual([]);
+    expect(await docStage("d0", "pii-detect")).toBeUndefined();
+    expect(await searchable()).toEqual({ d0: false, d1: false, d2: false });
+  });
+
+  it("leaves legacy caption scans to the ordinary loop even when OCR succeeded", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    await seed({
+      ladder: { maxRung: "intelligent" }, visionFallback: true,
+      vision: { prompt: "image-label", captionVariant: "legacy" },
+    });
+    ocrReadPages.set("d0", 1);
+    script = async (_job, emit) => { await emit(textEvent(0, 1, 0)); };
+    const result = await runFirstPassBatch(deps(), { runId: "r1", documentIds: ["d0"] });
+    expect(result.extracted).toEqual(["d0"]);
+    expect(await searchable()).toEqual({ d0: false, d1: false, d2: false });
   });
 
   it("a slow embedding of one group does not hold back documents that arrive after it", async () => {

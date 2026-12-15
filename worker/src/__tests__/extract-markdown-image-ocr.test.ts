@@ -64,7 +64,7 @@ async function harness(args: {
   filename?: string;
   pageCount?: number;
   pipeline?: Record<string, unknown>;
-  extract?: (label: string) => Promise<{ text: string }>;
+  extract?: (label: string) => Promise<{ text: string; ocrPages?: number[] }>;
   /** What the fake OCR boundary reads for a job. */
   frames?: (job: SandboxedOcrJob) => FakeFrame[];
   /** The whole result the fake boundary writes, when a case needs more than its frames. */
@@ -148,10 +148,10 @@ async function harness(args: {
   internals.extractCandidate = async (extractor: { label: string }, textKey: string, ...rest: unknown[]) => {
     attempted.push(extractor.label);
     if (REAL_EXECUTORS.has(extractor.label)) return await realExtractCandidate(extractor, textKey, ...rest);
-    const { text } = await (args.extract ?? (async () => { throw new Error("no text-layer extractor expected"); }))(extractor.label);
+    const { text, ocrPages } = await (args.extract ?? (async () => { throw new Error("no text-layer extractor expected"); }))(extractor.label);
     const tempTextPath = path.join(scratch, `${extractor.label}.md`);
     await writeFile(tempTextPath, text);
-    return { label: extractor.label, plan: (extractor as any).plan, textKey, textUri: `s3://test/${textKey}`, tempTextPath };
+    return { label: extractor.label, plan: (extractor as any).plan, textKey, textUri: `s3://test/${textKey}`, tempTextPath, ocrPages };
   };
   const pageCount = args.pageCount ?? 1;
   const mimeType = args.mimeType ?? (args.format === "image" ? "image/png" : "application/pdf");
@@ -1173,6 +1173,106 @@ describe("Smartest has no OCR step: scans and images are left for the vision mod
     try {
       await h.stage.run(h.state);
       expect(h.jobs[0]).toMatchObject({ kind: "pdf", pages: [2] });
+    } finally { await h.cleanup(); }
+  });
+});
+
+describe("Smartest additive captions preserve a separate transcript", () => {
+  const CAPTIONS = {
+    ladder: { maxRung: "intelligent" },
+    visionFallback: true,
+    vision: { ...defaultPipelineFeatures.vision, prompt: "image-label", captionVariant: "additive" },
+  };
+
+  beforeEach(() => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+  });
+
+  it("reads uploaded image frames once through the configured OCR boundary", async () => {
+    const h = await harness({ format: "image", pipeline: CAPTIONS });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      expect(h.attempted).toEqual(["ocr"]);
+      expect(h.jobs).toHaveLength(1);
+      expect(h.jobs[0]).toMatchObject({ kind: "image" });
+      expect(h.text()).toContainEqual(expect.stringContaining("OCR page 1"));
+      expect(h.richIds()).toEqual(["ocr:run-1:doc-1:1"]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("preserves PDF native text and only sends unread scan pages to OCR", async () => {
+    const h = await harness({
+      format: "pdf", pageCount: 4, pipeline: CAPTIONS,
+      extract: async () => ({ text: "Native manifest text\f\fAlready transcribed\f\f", ocrPages: [3, 4] }),
+    });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      expect(h.jobs).toHaveLength(1);
+      expect(h.jobs[0]).toMatchObject({ kind: "pdf", pages: [2] });
+      expect(h.text()).toContainEqual(expect.stringContaining("Native manifest text\fOCR page 2\fAlready transcribed"));
+      expect(h.state.artifactLedger.readDocument("doc-1", "caption-source-scan-pages")).toBe("[2,3,4]");
+    } finally { await h.cleanup(); }
+  });
+
+  it("does not read images when OCR is off, leaving the caption eligible", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "off");
+    const h = await harness({ format: "image", pipeline: CAPTIONS });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      expect(h.checkpoint()?.stats).toMatchObject({ needsVision: true });
+      expect(h.attempted).toEqual(["image-textless"]);
+      expect(h.jobs).toEqual([]);
+      expect(h.richIds()).toEqual([]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("keeps legacy captions on the previous vision-only path", async () => {
+    const h = await harness({
+      format: "image", pipeline: { ...CAPTIONS, vision: { ...CAPTIONS.vision, captionVariant: "legacy" } },
+    });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      expect(h.attempted).toEqual(["image-textless"]);
+      expect(h.jobs).toEqual([]);
+      expect(h.richIds()).toEqual([]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("respects the no-scan ladder even with the caption prompt", async () => {
+    const h = await harness({ format: "image", pipeline: { ...CAPTIONS, ladder: { maxRung: "fast" } } });
+    try {
+      await h.stage.run(h.state);
+      expect(h.checkpoint()?.status).toBe("completed");
+      expect(h.attempted).toEqual(["image-textless"]);
+      expect(h.jobs).toEqual([]);
+      expect(h.richIds()).toEqual([]);
+    } finally { await h.cleanup(); }
+  });
+
+  it("reuses a committed first-pass OCR read when the caption run extracts the PDF again", async () => {
+    const h = await harness({
+      format: "pdf", pageCount: 2, pipeline: { ...CAPTIONS, visionFallback: false },
+      extract: async () => ({ text: "Native manifest text\f\f" }),
+    });
+    try {
+      h.state.firstPassShard = true;
+      h.state.firstPassExtractionDiffers = true;
+      await h.stage.run(h.state);
+      expect(h.jobs).toHaveLength(1);
+      expect(h.checkpoint()?.status).toBe("completed");
+
+      h.state.firstPassShard = false;
+      h.state.run.pipeline.visionFallback = true;
+      await h.stage.run(h.state);
+
+      expect(h.jobs).toHaveLength(1);
+      expect(h.text()).toContainEqual(expect.stringContaining("Native manifest text\fOCR page 2"));
+      expect(h.state.artifactLedger.readDocument("doc-1", "caption-source-scan-pages")).toBe("[2]");
+      expect(h.richIds()).toEqual(["ocr:run-1:doc-1:2"]);
     } finally { await h.cleanup(); }
   });
 });

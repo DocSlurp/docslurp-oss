@@ -1554,6 +1554,7 @@ const visionConfigObjectSchema = z
     target: modelTargetSchema.optional(),
     modelUri: llmModelUriSchema.optional(),
     prompt: z.string().trim().min(1).max(200).default("<OCR>"),
+    captionVariant: z.enum(["legacy", "additive", "selective", "optimized"]).optional(),
     remoteFallbackModelUri: llmModelUriSchema.nullable().default(null),
     benchmarkProfile: visionBenchmarkProfileSchema.default("difficult-pages"),
   })

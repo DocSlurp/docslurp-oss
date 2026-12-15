@@ -115,13 +115,16 @@ export function planDocumentLadder(args: {
   documentId: string;
   pageCount: number;
   selectedPages: readonly number[];
+  caption?: boolean;
   triage: readonly AdaptivePageRoutingEntry[];
   ledger: Pick<Ledger, "readDocument">;
 }): DocumentLadder {
   const policy = documentLadderPolicy(args.pipeline, args.pageCount);
   const plan = planLadder({
     pageCount: args.pageCount,
-    needs: ladderNeeds(args.selectedPages, args.triage),
+    // OCR has paid for the transcript only. A description needs its own above-OCR admission.
+    needs: ladderNeeds(args.selectedPages, args.triage).map((entry) => args.caption
+      ? { ...entry, need: "intelligent" as const, reason: "image-caption" } : entry),
     policy,
     alreadyEscalated: extractEscalatedPages(args.ledger, args.documentId, args.runId),
   });

@@ -397,6 +397,8 @@ export async function executeVisionRuntime(args: {
   prepareImage?: () => Promise<{ imagePath: string; mimeType?: string }>;
   /** Set for billable page reads when the run inherited its vision model from the default profile. */
   visionModelFromProfile?: true;
+  /** A description has no transcription fallback. Keep the default model's pricing and region checks. */
+  captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
   /**
@@ -513,7 +515,7 @@ export async function executeVisionRuntime(args: {
   // The project's fallback, else (page reads in a run only) the deployment's fallback ladder: the same model on other
   // providers, a secondary model, the OCR pool (visionFallbackLadder). Text-only is what the caller keeps when every
   // step fails, and it reports that page as a failed read.
-  const ladder: LadderStep[] = args.tablePage
+  const ladder: LadderStep[] = args.tablePage || args.captionOnly
     ? []
     : selected.remoteFallbackModelUri
     ? [{ uri: selected.remoteFallbackModelUri, member: null }]
