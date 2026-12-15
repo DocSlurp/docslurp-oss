@@ -31,6 +31,7 @@ import { recordPageFacts } from "../pipeline/page-facts.js";
 import { freeVisualCandidateStats } from "../chart-export/free-stats.js";
 import { chartExportActive } from "../chart-export/config.js";
 import { freeInlineMode } from "../chart-export/inline.js";
+import { TABLE_PREVIEW_SIGNAL } from "../lib/table-region.js";
 import { hostPageImagePagesOf } from "../db/document-asset-ledger.js";
 
 export class RenderImagesStage implements Stage {
@@ -60,7 +61,7 @@ export class RenderImagesStage implements Stage {
             ? await state.store.getCompletedPages(state.run.id, document.id, this.name)
             : new Set<number>();
           const remaining = skipCompletedPages(completedPages, allPages);
-          const { pageNumbers, request, routed, keptAsImage, unreadPages } = await this.selectPages(state, document);
+          const { pageNumbers, request, routed, keptAsImage, unreadPages, tablePreviews = [] } = await this.selectPages(state, document);
           const pages = await this.rasters.renderSelectedPages({
             document,
             runId: state.run.id,
@@ -71,14 +72,18 @@ export class RenderImagesStage implements Stage {
           for (const page of pages) {
             state.artifactLedger.recordDocument(document.id, `page-${page.pageNumber}`, page.artifactUri);
           }
-          // Fast: pages without a text layer are kept as their stored page image, never read. Only pages whose
+          // Fast: textless pages keep their image. Table previews supplement native text. Only pages whose
           // image rendered get a reference, so every reference resolves.
           const renderedUris = new Map(pages.map((page) => [page.pageNumber, page.artifactUri]));
+          const previewPages = tablePreviews.filter((page) => renderedUris.has(page));
           const keptPages = keptAsImage.filter((pageNumber) => renderedUris.has(pageNumber));
           // A retried stage finds the references already in place (no change) and still reports the pages.
           await applyPageImageReferences({
             state, document, storage: this.storage, manifestUri: this.storage.uri(key),
-            pages: keptPages.map((pageNumber) => ({ pageNumber, artifactUri: renderedUris.get(pageNumber)! })),
+            pages: [
+              ...keptPages.map((pageNumber) => ({ pageNumber, artifactUri: renderedUris.get(pageNumber)! })),
+              ...previewPages.map((pageNumber) => ({ pageNumber, artifactUri: renderedUris.get(pageNumber)!, tablePreview: true })),
+            ],
           });
           const referencedPages = keptPages;
           // Ingest report facts (best effort; billing never reads them). Textless pages Fast did not render (cap, blank,
@@ -124,6 +129,7 @@ export class RenderImagesStage implements Stage {
               ...(visualCandidates?.lowConfidence ? { lowConfidenceVisualCandidates: visualCandidates.lowConfidence } : {}),
               rasterPolicy: "selected-pages-only",
               requestedPages: pageNumbers.length,
+              ...(previewPages.length ? { tablePreviewPages: previewPages.length } : {}),
               renderedPages: pages.filter((page) => !page.cacheHit).length,
               reusedPages: pages.filter((page) => page.cacheHit).length,
               onDemand: pages.length === 0,
@@ -161,7 +167,7 @@ export class RenderImagesStage implements Stage {
     const mimeType = document.mimeType ?? "";
     const isPdf = mimeType === "application/pdf";
     const isImage = mimeType.startsWith("image/");
-    // Fast never reads a page: render exactly the pages without a text layer, which keep their page image, up to
+    // Fast keeps textless pages and can append a preview for tables missing from native text, up to
     // the per-document and per-run caps. Every other textless page stays unread. A document the Auto ladder keeps
     // entirely at the fast rung (pipeline.ladder: no page may go above fast, or an image extraction kept unread under a
     // share, ladderKeepsImageUnread) is kept the same way.
@@ -187,13 +193,28 @@ export class RenderImagesStage implements Stage {
         console.log(`[render-images] page images off document=${document.id} run=${state.run.id} unread=${selection.kept.length + selection.unread.length}`);
         return { pageNumbers: [], request, routed: null, keptAsImage: [], unreadPages: [...selection.unread, ...selection.kept].sort((a, b) => a - b) };
       }
+      // Give existing scan and ledger renders first claim on the budget. A preview
+      // must never displace a scan or make a native page count as unread.
+      const previews = new Set<number>();
+      const wanted = new Set(selection.kept);
+      if (isPdf && canonicalDocument && state.run.pipeline.preserveImages !== false && request?.status === "ready"
+          && (!selection.reason || selection.reason === "cap")) {
+        for (const page of request.pages) {
+          const n = page.pageNumber;
+          if (!Number.isSafeInteger(n) || n < 1 || n > document.pageCount || textless.has(n)
+              || !page.signals.includes(TABLE_PREVIEW_SIGNAL)) continue;
+          if (wanted.size >= caps.perDocument && !wanted.has(n)) continue;
+          previews.add(n);
+          wanted.add(n);
+        }
+      }
       // The per-run cap is a Postgres reservation shared by every worker (db/fast-page-image-budget.ts). Without a
       // store to reserve from, nothing renders (fail closed).
       const reserve = state.store?.budgets.reserveFastPageImageRenders.bind(state.store.budgets);
-      const granted = selection.kept.length === 0 || !reserve
+      const granted = wanted.size === 0 || !reserve
         ? 0
-        : await reserve({ runId: state.run.id, documentId: document.id, wanted: selection.kept.length, perRun: caps.perRun });
-      const pageNumbers = selection.kept.slice(0, granted);
+        : await reserve({ runId: state.run.id, documentId: document.id, wanted: wanted.size, perRun: caps.perRun });
+      const pageNumbers = [...wanted].slice(0, granted).sort((a, b) => a - b);
       // Extra ledger pages can contain valid text. Render their preview without replacing that text.
       const keptAsImage = pageNumbers.filter((page) => textless.has(page));
       const unreadPages = [...selection.unread, ...selection.kept.slice(granted)].sort((a, b) => a - b);
@@ -205,7 +226,7 @@ export class RenderImagesStage implements Stage {
             `capPerDocument=${caps.perDocument} capPerRun=${caps.perRun}`,
         );
       }
-      return { pageNumbers, request, routed: null, keptAsImage, unreadPages };
+      return { pageNumbers, request, routed: null, keptAsImage, unreadPages, tablePreviews: pageNumbers.filter((n) => previews.has(n)) };
     }
     // Page images off on a run no vision model reads (Fastest; Smartest always keeps page images): the rasters this
     // stage stores would only be viewer images, so none is rendered. OCR renders its own frames inside its boundary.

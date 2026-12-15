@@ -26,6 +26,12 @@ Pages read at query time (on-demand indexing, `indexingMode: map`) follow the sa
 text layer with the OCR engine (one Scan page), Smartest with the vision model (a Vision page), and Fastest
 leaves it as a page image.
 
+With Fastest and page images enabled, a PDF page with selectable prose can also carry a table
+drawn as shapes or embedded as an image. When the PDF provider reports such a table and native
+extraction returned no table on that page, the worker can append a link to the rendered page
+after its text. The original prose stays searchable. This preview uses the existing page image
+limits, requires image preservation and does not run OCR or vision.
+
 **Page images** (`pageImages`, default `true`) store the rendered page images used for thumbnails, the reader and
 cited-page previews. `false` (Fastest only) renders no new viewer image; images already stored are still served, and
 OCR still renders the pages it reads. **Smartest always keeps page images**: `pageImages: false` on a Smartest project or

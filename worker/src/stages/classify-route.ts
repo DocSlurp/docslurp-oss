@@ -1,6 +1,6 @@
 import { FULL_PAGE_SCAN_SIGNAL } from "../lib/scan-vision-model.js";
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { maxTableRegions, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
+import { maxTableRegions, TABLE_PREVIEW_SIGNAL, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
 import { isOcrLayerScan, OCR_LAYER_SCAN_MIN_COVERAGE, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
@@ -204,6 +204,11 @@ export class ClassifyRouteStage implements Stage {
             tableRescue: !ladderForbidsVision(state.run.pipeline),
           });
 
+          if (surface.status === "ready" && pageLayout) {
+            for (const page of surface.pages) {
+              if (pageLayout.get(page.pageNumber)?.tablePreview) page.signals.push(TABLE_PREVIEW_SIGNAL);
+            }
+          }
           await this.storage.putJson(key, surface);
           if (surface.status === "deferred") {
             return {

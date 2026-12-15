@@ -134,6 +134,7 @@ import { recordExtractedPageEquivalents } from "../lib/page-equivalents.js";
 import { collectPageLayoutFacts } from "../lib/page-layout-evidence.js";
 import { routingFactsWithDopplerFacts } from "../lib/page-evidence-doppler.js";
 import { dopplerPageFactsJsonl } from "../lib/doppler-page-facts.js";
+import { pageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { dopplerFurnitureJsonl } from "../lib/doppler-furniture.js";
 import { sandboxedPdfFurniture } from "../extractors/sandboxed-pdf-furniture.js";
 import { sandboxedPdfPageFacts } from "../extractors/sandboxed-pdf-page-facts.js";
@@ -2121,7 +2122,12 @@ export class ExtractMarkdownStage implements Stage {
       : undefined;
     const mixedRegions = mixedRasterRegionsEnabled() && ladderSkipsOcr(state.run.pipeline) && state.run.pipeline.visionFallback;
     const tableRegions = tableRegionReadsAllowed(state.run.pipeline) && state.run.pipeline.visionFallback;
-    if (mixedRegions || tableRegions) {
+    // A page preview is a host render, independent of OCR and paid region reads. Only
+    // request it for aligned text pages with a table missing from the native result.
+    const previewTexts = !qualityAllowsPageReading(documentLadderPolicy(state.run.pipeline, pageCount).quality)
+      && state.run.pipeline.pageImages !== false && state.run.pipeline.preserveImages !== false
+      ? pageAlignedTexts(winningText, pageCount) : null;
+    if (mixedRegions || tableRegions || previewTexts) {
       const measured = pageLayoutFactsFromDopplerFacts(check.checked.facts);
       const base = layoutFacts ?? candidate.layoutFacts ?? measured;
       // A scanned page's table region is Fastest's: Smartest reads the scan whole, never as a region.
@@ -2132,6 +2138,17 @@ export class ExtractMarkdownStage implements Stage {
       const counts: Record<string, number> = {};
       for (const [pageNumber, layout] of measured) {
         const facts = check.checked.facts.pages.get(pageNumber);
+        if (previewTexts) {
+          const text = previewTexts[pageNumber - 1] ?? "";
+          const encoding = facts && pageEncodingRoute(facts);
+          if (facts && !ocrPages.has(pageNumber) && text.trim() && encoding?.status === "known"
+              && (encoding.route.rasterTableCandidate || encoding.route.tableFlags.includes("outlined-text-grid") || discoverTableRegion(facts))
+              && !pageHoldsAnyTable(text)) {
+            enriched ??= new Map(base);
+            enriched.set(pageNumber, { ...(base.get(pageNumber) ?? layout), tablePreview: true });
+          }
+          continue;
+        }
         // A table region (facts-routed, lib/table-region.ts) comes first: it is the narrower read. A scanned page OCR read is
         // a table region when it holds no table already and its OCR text reads like a flattened table or the OCR boundary
         // counted table rulings on it.
