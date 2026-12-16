@@ -46,6 +46,7 @@ import {
   quarantineScannerMaxWaiters,
   scannerRegistryScope,
   modalScannerRegistryName,
+  CLAM_MAX_RECORDS,
   clamOutputNamesValid,
   clamOutputNames,
   SCANNER_SOCKET_DIR,
@@ -1322,14 +1323,25 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           const ext = /\.[A-Za-z0-9]{1,8}$/.exec(source)?.[0] ?? ".pdf";
           const file = path.join(dir, `${randomBytes(6).toString("hex")}${ext}`);
           await writeFile(file, canaryPayload(), { mode: 0o600 });
-          const swap = (p: string) => (p === source ? file : p === path.dirname(source) ? dir : p);
-          const command: SandboxCommand = { ...template, args: template.args.map(swap), inputPaths: template.inputPaths.map(swap), readablePaths: template.readablePaths.map(swap), writablePaths: template.writablePaths.map(swap) };
+          // Single-file canary: drop all sibling customer files from batched templates so a canary never re-scans
+          // customer files and a sibling's detection can never satisfy it (council SP-1).
+          const customerInputs = new Set(template.inputPaths);
+          const flagArgs = template.args.filter((arg) => !customerInputs.has(arg) && arg !== source);
+          const command: SandboxCommand = {
+            ...template,
+            args: [...flagArgs, file],
+            inputPaths: [file],
+            readablePaths: [file],
+            writablePaths: []
+          };
           const result = await lane.execute(command, Date.now(), signal);
           const output = `${result.stdout}\n${result.stderr}`;
           // No exit (its time limit) says the VM was slow, not that it answered wrongly: not a miss (council #602 r5 L3).
           if (result.exitCode === null) throw new Error("scanner canary exceeded its time limit");
           if (result.exitCode !== 1) return `exit-${result.exitCode}`;
           if (!clamOutputNamesValid(output) || !clamOutputNames(output).length || !(await canaryNamesKnown(output))) return "names";
+          // The canary file itself must appear in a FOUND output line so a non-canary path can never satisfy it.
+          if (!output.split("\n").some((line) => line.startsWith(`${file}: `) && line.endsWith(" FOUND"))) return "names";
           return null;
         } finally {
           await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -2339,7 +2351,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 if (result.exitCode !== 0 && result.exitCode !== 1) recycle = "scan-error";
                 // A detection name outside the strict charset, or not in the loaded signature set, may be text a hijacked
                 // daemon chose (council #602 H1, r2 H1 a).
-                else if (!clamOutputNamesValid(`${result.stdout}\n${result.stderr}`) || !(await namesKnown(`${result.stdout}\n${result.stderr}`))) {
+                else if (!clamOutputNamesValid(`${result.stdout}\n${result.stderr}`, Math.max(CLAM_MAX_RECORDS, files * 2)) || !(await namesKnown(`${result.stdout}\n${result.stderr}`))) {
                   // Unknown names are an error verdict always; the VM is recycled at most 3 times per 10 minutes per session,
                   // so uploads of unusual detections cannot churn the shared VMs (council #602 r3 M-1).
                   const now = Date.now();

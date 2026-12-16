@@ -192,6 +192,43 @@ describe("quality fast: kept-as-image renders are bounded", () => {
     return { stage: new RenderImagesStage(rasters as never, storage), rendered };
   }
 
+  describe.each(["fast", "ocr", "intelligent"] as const)("mixed-page previews with %s", (rung) => {
+    it.each(["render", "disabled", "no-budget", "failed"] as const)("preserves mixed-page text and only links a stored table preview (%s)", async (mode) => {
+      const { state, storage, objects } = fastState();
+      state.store = memoryCheckpointStore();
+      if (rung !== "fast") state.run.pipeline = normalizePipelineFeatures({ quality: "auto", ladder: { maxRung: rung } });
+      state.store.budgets.reserveFastPageImageRenders = async ({ wanted }) => mode === "no-budget" ? (rung === "fast" ? 1 : 0) : wanted;
+      if (mode === "disabled") state.run.pipeline.pageImages = false;
+      objects.set("classification", {
+        status: "ready", documentId: "doc", label: "x", confidence: 1, signals: [], suggestedPlaybook: null,
+        documentComplexity: "simple", dominantRoutes: [], visionPolicy: "skip", specializedContentSummary: [],
+        evidence: { source: "canonical-document", artifactUri: "s3://bucket/c.json", characterCount: 1, pageCount: 2 },
+        pages: [{ pageNumber: 1, route: "straightforward-text", confidence: 1, textDensityScore: 1,
+          signals: ["table-preview"], extractorHint: "cheap-text", specializedContent: [] }],
+      });
+      state.artifactLedger.recordDocument("doc", "classification", "s3://bucket/classification");
+      const rasters = { renderSelectedPages: async ({ pageNumbers }: { pageNumbers: number[] }) =>
+        pageNumbers.filter((n) => n !== 1 || mode !== "failed").map((pageNumber) => ({
+          pageNumber, artifactKey: `images/doc/page-${pageNumber}.webp`,
+          artifactUri: `s3://bucket/images/doc/page-${pageNumber}.webp`, mimeType: "image/webp",
+        })) };
+      await new RenderImagesStage(rasters as never, storage).run(state);
+      const uri = state.artifactLedger.readDocument("doc", "extraction-contract")!;
+      const contract = objects.get(uri.replace("s3://bucket/", "")) as { rawText: string };
+      expect(contract.rawText).toContain("Born-digital text on page one.");
+      expect(contract.rawText).not.toContain("view the original table");
+      const md = state.artifactLedger.readDocument("doc", "markdown");
+      const written = md ? String(objects.get(md.replace("s3://bucket/", ""))) : markdown;
+      expect(written).toContain("Born-digital text on page one.");
+      expect(written.includes("images/page-0001.webp")).toBe(mode === "render");
+      if (rung === "fast") expect(written.includes("images/page-0002.webp")).toBe(mode !== "disabled");
+      if (mode === "render") {
+        expect(await applyPageImageReferences({ state, storage, document, manifestUri: "s3://bucket/images/manifest.json",
+          pages: [{ pageNumber: 1, artifactUri: "s3://bucket/images/doc/page-1.webp", tablePreview: true }] })).toEqual([]);
+      }
+    });
+  });
+
   function blankState(withCanonical: boolean, runId: string, extra: Record<string, unknown> = {}) {
     const canonical = buildCanonicalDocumentFromMarkdown({ documentId: "blank", text: "\f".repeat(manyPages - 1), pageCount: manyPages, extractor: "native-pdf" });
     const contract = buildExtractionContract({

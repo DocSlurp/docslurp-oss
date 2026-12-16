@@ -450,6 +450,78 @@ describe("malware scans in a scanner session", () => {
     expect(contexts).toHaveLength(0);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("scanner-snapshot-unsupported"));
   });
+
+  it("SP-1: scanForMalwareBatch settles 12 infected files in one command (scaled CLAM_MAX_RECORDS)", async () => {
+    const files = Array.from({ length: 12 }, (_, i) => path.join(dir, `infected-${i}.pdf`));
+    answer = (cmd) => {
+      const lines = cmd.args.filter((a) => files.includes(a)).map((f) => `${f}: Eicar-Test-Signature FOUND`).join("\n") + "\n";
+      return { exitCode: 1, stdout: lines };
+    };
+    const runner = new CommandRunner();
+    const results = await inOrg("org-a", () =>
+      runner.withMalwareScanner(() => runner.scanForMalwareBatch(files.map((source) => ({ source }))))
+    );
+    expect(commands).toHaveLength(1);
+    expect(results).toHaveLength(12);
+    expect(results.every((r) => r.status === "infected" && r.signature === "Eicar-Test-Signature")).toBe(true);
+    expect(results.every((r) => r.timings?.batchSize === 12)).toBe(true);
+  });
+
+  it("DD-4: measures VM admission delay (onStart) in leaseMs and post-admission work in execMs for single and batched scans", async () => {
+    const provider = {
+      id: "modal",
+      openSession: async (_config: unknown, context: SandboxSessionContext) => {
+        contexts.push(context);
+        return {
+          providerId: "modal",
+          reportsStart: true,
+          isolation: { filesystem: true, network: "full", processes: true, location: "remote" },
+          run: async (command: SandboxCommand, _signal?: AbortSignal, hooks?: { onStart?: () => void }) => {
+            commands.push(command);
+            await new Promise((r) => setTimeout(r, 45));
+            hooks?.onStart?.();
+            await new Promise((r) => setTimeout(r, 25));
+            const batchFiles = command.args.filter((a) => a.startsWith(dir));
+            const out = batchFiles.length > 1 ? batchFiles.map((f) => `${f}: OK`).join("\n") + "\n" : "";
+            return { exitCode: 0, stdout: out, stderr: "", cpuSeconds: 0 };
+          },
+          close: async () => { closes++; },
+        };
+      },
+    } as unknown as ParserSandboxProvider;
+    setDefaultParserSandbox({ provider, config: {}, isolation: { filesystem: true, network: "full", processes: true, location: "remote" }, tools: ["clamdscan", "clamscan"] });
+
+    const runner = new CommandRunner();
+    const single = await inOrg("org-a", () =>
+      runner.withMalwareScanner(() => runner.scanForMalware(path.join(dir, "single.pdf")))
+    );
+    expect(single.timings?.leaseMs).toBeGreaterThanOrEqual(35);
+    expect(single.timings?.execMs).toBeGreaterThanOrEqual(15);
+    expect(single.timings?.batchSize).toBe(1);
+
+    const batched = await inOrg("org-a", () =>
+      runner.withMalwareScanner(() => runner.scanForMalwareBatch([
+        { source: path.join(dir, "b1.pdf") },
+        { source: path.join(dir, "b2.pdf") }
+      ]))
+    );
+    expect(batched).toHaveLength(2);
+    for (const r of batched) {
+      expect(r.timings?.leaseMs).toBeGreaterThanOrEqual(35);
+      expect(r.timings?.execMs).toBeGreaterThanOrEqual(15);
+      expect(r.timings?.batchSize).toBe(2);
+    }
+  });
+
+  it("DD-4/DD-8: reports batchSize=1 when scanForMalwareBatch bypasses batching on duplicate paths", async () => {
+    const dup = path.join(dir, "same.pdf");
+    const runner = new CommandRunner();
+    const results = await inOrg("org-a", () =>
+      runner.withMalwareScanner(() => runner.scanForMalwareBatch([{ source: dup }, { source: dup }]))
+    );
+    expect(results).toHaveLength(2);
+    expect(results.every((r) => r.timings?.batchSize === 1)).toBe(true);
+  });
 });
 
 describe("ClamAV scan limits (council M2: files over 100 MB scanned clean)", () => {

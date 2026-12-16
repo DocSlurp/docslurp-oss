@@ -335,29 +335,15 @@ image must stay at or under 2.5 GiB. It also checks that runtime pip is off, tha
 `/app` and the venv are not writable by uid 10001, that the bundle cache is
 writable, and that no pnpm store, pnpm or venv pip ships. The other images keep
 the 6 GiB budget and the "no torch, chromadb, lancedb or pymilvus baked" check (chromadb is no longer a dependency at all).
-# Optional Milvus JSON dependency
+# Optional Milvus Python client
 
-The full and fallback Python requirements use a locally versioned
-`pymilvus==3.0.2+security1` wheel while the upstream client still requires the
-affected `orjson` distribution. `worker/scripts/prepare_pymilvus_wheel.py`
-reproduces this wheel from an exact SHA-256-pinned upstream wheel. It changes
-the distribution version and dependency metadata to require
-`meteorjson-orjson==0.1.0`; runtime code and upstream licenses are preserved.
-The resulting wheel must match its independently reviewed SHA-256 before an
-installer can use it. No built wheel is published or checked into this repo.
+Full and fallback Python requirements pin PyMilvus 3.0.5, which uses Python's
+standard-library JSON module, and dnspython 2.9.2, which fixes both known DNS
+resource-exhaustion advisories. This combination requires Python 3.11 or newer.
+Base and OCR requirements remain separate.
 
-Both installer paths retain normal dependency validation and hash checking for
-locked requirements. Startup installation removes any old `orjson` distribution
-after a successful replacement install, checks the dependency graph and verifies
-the compatibility shim in a fresh interpreter. Base and OCR locks do not select
-this optional client. For offline provisioning, set
-`DOCSLURP_PYMILVUS_SOURCE_WHEEL` to the exact upstream source wheel; its checksum
-is still mandatory. Full lock regeneration needs the reproduced wheel directory
-passed with `--find-links`.
-
-This is a temporary packaging derivative, not an upstream PyMilvus release.
-The replacement maintainer's support horizon is 31 May 2027; plan a supported
-upstream or JSON-library migration before that date. Full worker images,
-vendor-bundle startup and the supported platform matrix need integration
-validation before rollout. See the
-[primary orjson disclosure](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
+When updating an existing worker venv through the startup installer, obsolete
+orjson and temporary JSON compatibility packages are removed after a successful
+installation. The installer checks the dependency graph and verifies their
+absence before reporting success. Review client/server compatibility and run
+ordinary worker and image integration checks before rollout.

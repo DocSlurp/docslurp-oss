@@ -20,6 +20,7 @@ export interface PageLayoutFacts {
   /** The placements and page raster share the same displayed coordinate frame. */
   rasterCropFrame?: true;
   /** A crop derived independently from validated VM facts when the base layout lacks suitable placements. */
+  tablePreview?: true;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   heightPt?: number | null;
   /** Words of the text layer drawn invisibly (render mode 3: an OCR layer over a scan); absent when unknown. */
@@ -94,6 +95,7 @@ export function parsePageLayoutFacts(payload: unknown, maxPage = 100_000): Map<n
       ...(grids === null && page.gridsUnknown === true ? { gridsUnknown: true as const } : {}),
       ...(size ? { widthPt: size.widthPt, heightPt: size.heightPt } : {}),
       ...(page.rasterCropFrame === true ? { rasterCropFrame: true as const } : {}),
+      ...(page.tablePreview === true ? { tablePreview: true as const } : {}),
       ...(region?.success ? { mixedRasterRegion: region.data } : {}),
       ...(invisibleWords !== null ? { invisibleWords } : {}), ...(textLayer !== null ? { textLayer } : {}),
       ...(largestImageCoverage !== null ? { largestImageCoverage } : {}),

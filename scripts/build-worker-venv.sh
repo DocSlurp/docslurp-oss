@@ -23,30 +23,8 @@ fi
 
 python3 -m venv "${VENV}"
 pip_args=(install --no-cache-dir --disable-pip-version-check --only-binary=:all: --require-hashes -r "${LOCK}")
-if grep -q '^pymilvus==3\.0\.2+security1' "${LOCK}"; then
-  ROOT="${DOCSLURP_ROOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-  source_args=()
-  if [[ -n "${DOCSLURP_PYMILVUS_SOURCE_WHEEL:-}" ]]; then
-    source_args=(--source "${DOCSLURP_PYMILVUS_SOURCE_WHEEL}")
-  fi
-  python3 "${ROOT}/worker/scripts/prepare_pymilvus_wheel.py" \
-    --output-dir "${VENV}/.docslurp-wheels" "${source_args[@]}"
-  pip_args+=(--find-links "${VENV}/.docslurp-wheels")
-fi
 if [[ -n "${CONSTRAINTS}" ]]; then pip_args+=(-c "${CONSTRAINTS}"); fi
 "${VENV}/bin/python" -m pip "${pip_args[@]}"
-if grep -q '^pymilvus==3\.0\.2+security1' "${LOCK}"; then
-  "${VENV}/bin/python" -m pip check
-  "${VENV}/bin/python" - <<'PY'
-import importlib.metadata as metadata
-import meteorjson
-import orjson
-if any(dist.metadata["Name"].lower() == "orjson" for dist in metadata.distributions()):
-    raise RuntimeError("Original orjson distribution remains installed")
-if orjson is not meteorjson:
-    raise RuntimeError("The reviewed JSON compatibility shim is not active")
-PY
-fi
 
 SITE="$("${VENV}/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 # DOCSLURP_VENV_KEEP_PIP=1 keeps pip for images that still allow the deferred

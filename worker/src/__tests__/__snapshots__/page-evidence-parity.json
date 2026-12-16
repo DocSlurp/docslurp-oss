@@ -81,6 +81,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "full-page-raster-scan",
       "ocr-layer-scan",
       "ocr-not-authorized"
      ]
@@ -111,6 +112,7 @@
      "read": false,
      "signals": [
       "dense-prose",
+      "full-page-raster-scan",
       "ocr-layer-scan",
       "ocr-not-authorized"
      ]

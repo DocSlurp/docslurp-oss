@@ -292,6 +292,7 @@ export async function recordFirstPassScanFill(
 
 export async function readFirstPassScanFill(
   state: WorkflowState, document: Document, storage: Pick<ArtifactStore, "getJson" | "getBytes" | "uri">,
+  maxBytes = SANDBOXED_PDF_MAX_MARKDOWN_BYTES,
 ): Promise<{ uri: string; pages: Map<number, string> } | null> {
   const root = runArtifactRoot(state.run, document.userId);
   if (piiPolicyWithholds(state.run.pipeline.piiPolicy)) return null;
@@ -302,7 +303,7 @@ export async function readFirstPassScanFill(
   if (!saved || saved.documentId !== document.id || saved.sourceSha256 !== (document.sourceSha256 ?? null)
       || typeof saved.textKey !== "string" || !saved.textKey.startsWith(`${root}/markdown/${document.id}.`)
       || !saved.textKey.endsWith(".ocr.md") || !Array.isArray(saved.pages)) return null;
-  const text = await storage.getBytes(saved.textKey, { maxBytes: SANDBOXED_PDF_MAX_MARKDOWN_BYTES }).catch(() => null);
+  const text = await storage.getBytes(saved.textKey, { maxBytes }).catch(() => null);
   if (!text || createHash("sha256").update(text).digest("hex") !== saved.sha256) return null;
   const split = splitTextIntoPagesStrict(text.toString("utf8"), document.pageCount);
   if (!split) return null;

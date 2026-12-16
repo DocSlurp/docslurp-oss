@@ -360,6 +360,14 @@ adds none) caps the pages one document adds, in page order. Routing stats count
 them as `ocr-layer-page`; vision-extract records `ocrLayerPageReads`. A failed
 read keeps the layer, and each page bills as the option's page.
 
+`DOCSLURP_SMARTEST_SCAN_VISION_MODEL=gemini-3.1-flash-lite` opts in to
+Gemini 3.1 Flash Lite for already-selected whole-page reads of scanned PDFs
+with the default Smartest vision profile. The existing bounded Vertex US/EU
+route and the same privacy, pricing, and attempt guards apply. The default
+model remains the fallback. Table readers, formula rescues, scoped regions,
+explicit model selections and runs with structured output keep their existing
+routes. Leave the setting unset to keep the current reader for scans.
+
 #### Table escalation
 
 Pages that page routing cannot judge before the read (scans, full-page images,

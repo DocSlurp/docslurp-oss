@@ -120,12 +120,75 @@ export function verifyIntakeFileFacts(
   return { facts, refused, scanDeclaredMimeType: refused ? declared : facts.mimeType };
 }
 
+/** The scan budget known before the inspection exists: the byte count alone (the page count only ever raises it). */
+export function earlyClamScanBudgetMs(bytes: number): number {
+  return clamScanBudgetMs({ bytes });
+}
+
+/**
+ * Runs the bytes' inspection (parser VM) and the upload's raw malware scan (scanner VM) at the same time: the scan needs
+ * only the file, so neither waits for the other. Fail closed and no stray work: when either fails (or the caller aborts) the
+ * other is cancelled through a shared signal and awaited, so nothing runs on or rejects unhandled after this returns, and the
+ * first/triggering error is thrown (never a secondary abort error from the cancelled sibling). Both verdicts are then judged
+ * together by `scanDocumentForQuarantine`.
+ */
+export async function inspectAndScanConcurrently(args: {
+  inspect: (signal: AbortSignal | undefined) => Promise<QuarantineInspection>;
+  scan: (signal: AbortSignal | undefined, budgetMs: number) => Promise<MalwareScanResult>;
+  bytes: number;
+  signal?: AbortSignal;
+}): Promise<{ inspection: QuarantineInspection; earlyMalwareScan: { budgetMs: number; result: MalwareScanResult }; inspectionMs: number; scanMs: number; wallMs: number }> {
+  if (args.signal?.aborted) {
+    throw args.signal.reason instanceof Error ? args.signal.reason : new Error("aborted");
+  }
+  const budgetMs = earlyClamScanBudgetMs(args.bytes);
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(args.signal?.reason);
+  args.signal?.addEventListener("abort", onAbort, { once: true });
+  const started = performance.now();
+  let firstFailure: { reason: unknown } | undefined;
+  const timed = async <T>(run: () => Promise<T>): Promise<{ value: T; ms: number }> => {
+    const begun = performance.now();
+    try { return { value: await run(), ms: performance.now() - begun }; }
+    catch (error) { firstFailure ??= { reason: error }; controller.abort(error); throw error; }
+  };
+  try {
+    const [inspected, scanned] = await Promise.allSettled([
+      timed(() => args.inspect(controller.signal)),
+      timed(() => args.scan(controller.signal, budgetMs))
+    ]);
+    if (args.signal?.aborted) {
+      throw args.signal.reason instanceof Error ? args.signal.reason : (firstFailure?.reason ?? new Error("aborted"));
+    }
+    if (firstFailure) throw firstFailure.reason;
+    if (inspected.status === "rejected") throw inspected.reason;
+    if (scanned.status === "rejected") throw scanned.reason;
+    return {
+      inspection: inspected.value.value,
+      earlyMalwareScan: { budgetMs, result: scanned.value.value },
+      inspectionMs: inspected.value.ms,
+      scanMs: scanned.value.ms,
+      wallMs: performance.now() - started
+    };
+  } finally {
+    args.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+function stripScanTimings(result: MalwareScanResult): MalwareScanResult {
+  if (!("timings" in result)) return result;
+  const { timings: _timings, ...clean } = result;
+  return clean;
+}
+
 export async function scanDocumentForQuarantine(args: {
   documentId: string;
   filename: string;
   declaredMimeType: string;
   hostEncryptName?: boolean;
   bytes: Buffer;
+  /** True file size in bytes when `bytes` is only the leading header slice (under `vmOnlyParsing()`). */
+  sizeBytes?: number;
   tempFile: string;
   runner: CommandRunner;
   policy: QuarantinePolicy;
@@ -142,6 +205,14 @@ export async function scanDocumentForQuarantine(args: {
    * `runner.scanForMalware`. The decrypted copy of an encrypted PDF is always scanned on its own.
    */
   scanForMalware?: (source: string, signal: AbortSignal | undefined, budgetMs: number) => Promise<MalwareScanResult>;
+  /**
+   * The upload's raw malware scan, when the caller already ran it alongside the inspection (`inspectAndScanConcurrently`).
+   * It started before the inspection existed, so its budget came from the byte count alone. It stands only when it is
+   * final (clean or infected: a larger budget cannot change those) or when its budget already covers the budget the
+   * inspection's page count asks for; any other verdict (unscannable, error, unavailable) under a smaller budget is
+   * scanned again with the full one, so a page-heavy PDF is never refused for a budget it was not given.
+   */
+  earlyMalwareScan?: { budgetMs: number; result: MalwareScanResult };
 }): Promise<QuarantineArtifact> {
   const reasons: QuarantineReason[] = [];
   // Production reads the bytes in the parser VM (MIME sniff, ZIP inspection); never in this process. Facts follow from the sniff.
@@ -216,9 +287,25 @@ export async function scanDocumentForQuarantine(args: {
 
   // Issue #842: the scan time budget grows with what we measured (this host's byte count, the guest's page-object count),
   // under a hard ceiling; past it the file is refused as unscanned, as before.
+  const sourceBytes = args.sizeBytes ?? args.bytes.length;
   const scanPages = measuredPdfPageObjects(inspected.pdf);
-  const scanBudgetMs = clamScanBudgetMs({ bytes: args.bytes.length, pages: scanPages });
-  const malwareScan = await (args.scanForMalware ?? ((source, signal, budgetMs) => args.runner.scanForMalware(source, signal, budgetMs)))(args.tempFile, args.signal, scanBudgetMs);
+  const scanBudgetMs = clamScanBudgetMs({ bytes: sourceBytes, pages: scanPages });
+  const early = args.earlyMalwareScan;
+  // Limit alerts (e.g. Heuristics.Limits.Exceeded.MaxScanTime) map to status "infected" but can change under a larger
+  // page-based budget, so they do not stand when the full budget exceeds the early budget. Deterministic encrypted alerts
+  // ("unscannable") cannot change with more time and stand without double-scanning.
+  const earlyFinal = !!early && (
+    early.result.status === "clean"
+    || early.result.status === "unscannable"
+    || isClamEncryptedAlert(early.result.signature)
+    || (early.result.status === "infected" && !isClamLimitAlert(early.result.signature))
+  );
+  const earlyStands = !!early && (earlyFinal || early.budgetMs >= scanBudgetMs);
+  const malwareScan = stripScanTimings(
+    earlyStands
+      ? early.result
+      : await (args.scanForMalware ?? ((source, signal, budgetMs) => args.runner.scanForMalware(source, signal, budgetMs)))(args.tempFile, args.signal, scanBudgetMs)
+  );
   reasons.push(...malwareScanReasons(malwareScan, args.policy));
 
   // libclamav scans an owner-password PDF's unfiltered streams as ciphertext (clam-hostile-matrix.docker.test.ts): a PDF
@@ -237,7 +324,7 @@ export async function scanDocumentForQuarantine(args: {
         // The reason (qpdf's own stderr) stays in details for telemetry; the message is user-safe.
         reasons.push({ code: "malware-scan-pdf-decrypt-failed", severity: "error", message: "encrypted PDF could not be decrypted for a malware scan; remove its encryption and upload again", details: { reason: outcome.reason } });
       } else {
-        const copyScan = await args.runner.scanForMalware(outcome.path, args.signal, clamScanBudgetMs({ bytes: Math.max(args.bytes.length, outcome.bytes ?? 0), pages: scanPages }));
+        const copyScan = stripScanTimings(await args.runner.scanForMalware(outcome.path, args.signal, clamScanBudgetMs({ bytes: Math.max(sourceBytes, outcome.bytes ?? 0), pages: scanPages })));
         pdfDecryption = { status: outcome.status, ms: outcome.ms, bytes: outcome.bytes, encrypted: outcome.encrypted, malwareScan: copyScan, ...(args.scannedCopyDir ? { copyPath: outcome.path } : {}) };
         for (const reason of malwareScanReasons(copyScan, args.policy)) {
           reason.details = { ...reason.details, scanned: "decrypted-copy" };

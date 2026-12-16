@@ -13,6 +13,8 @@
 export interface OrgSlotDemand {
   orgKey: string;
   demand: number;
+  /** Subset of demand already routed to a dedicated queue at admission. */
+  loadtestDemand?: number;
   slots: number;
 }
 
@@ -89,7 +91,7 @@ export function slotDemand(orgs: readonly OrgSlotDemand[], excluded: ReadonlySet
   let total = 0;
   for (const org of orgs) {
     if (excluded.has(org.orgKey)) continue;
-    const demand = Math.max(0, Number(org.demand) || 0);
+    const demand = Math.max(0, (Number(org.demand) || 0) - (org.loadtestDemand ?? 0));
     const slots = Math.max(1, Number(org.slots) || 1);
     total += Math.min(demand, slots);
   }
@@ -116,7 +118,10 @@ export function calculatePoolTargetMachines(
   orgKeys: ReadonlySet<string>,
   config: Pick<WorkerScalerConfig, "slotsPerMachine" | "headroom"> & { maxMachines: number },
 ): number {
-  const demand = slotDemand(orgs.filter((org) => orgKeys.has(org.orgKey)));
+  // A local org rule and a persisted route can describe the same work.
+  const demand = slotDemand(orgs.map(({ orgKey, slots, demand, loadtestDemand }) => ({
+    orgKey, slots, demand: orgKeys.has(orgKey) ? demand : loadtestDemand ?? 0,
+  })));
   if (demand <= 0) return 0;
   return Math.min(config.maxMachines, Math.max(1, Math.ceil((demand / config.slotsPerMachine) * config.headroom - 1e-9)));
 }
@@ -130,7 +135,10 @@ export function parseOrgDemand(value: unknown): OrgSlotDemand[] {
     const record = row as Record<string, unknown>;
     const orgKey = typeof record.org_key === "string" ? record.org_key : typeof record.orgKey === "string" ? record.orgKey : null;
     if (!orgKey) return [];
-    return [{ orgKey, demand: Number(record.demand ?? 0) || 0, slots: Number(record.slots ?? 1) || 1 }];
+    const demand = Number(record.demand ?? 0) || 0;
+    const dedicated = Number(record.loadtest_demand ?? record.loadtestDemand);
+    const loadtestDemand = Number.isSafeInteger(dedicated) && dedicated > 0 && dedicated <= demand ? dedicated : 0;
+    return [{ orgKey, demand, slots: Number(record.slots ?? 1) || 1, ...(loadtestDemand ? { loadtestDemand } : {}) }];
   });
 }
 
@@ -183,6 +191,8 @@ export interface WorkerScalerSnapshot {
   processing_pages: number;
   stale_leases: number;
   worker_active: number;
+  /** Live leases that can still need a default-queue worker. */
+  default_worker_active?: number;
   oldest_queued_run_age_seconds: number | null;
   oldest_queued_run_created_at_seconds: number | null;
   /** [{ org_key, slots, demand }]: see calculateWorkerTargetMachines. */
@@ -229,27 +239,33 @@ export async function queryWorkerScalerSnapshot(sql: ScalerSql, params: WorkerSc
           and coalesce(r.control_state,'') not in ('paused','cancel_requested','cancelled')) as pending_page_tasks,
         (select coalesce(json_agg(d), '[]'::json) from (
           select org_key, max(slots)::int as slots,
-            sum(greatest(1, least(fanout_cap, page_demand), least(slots, shard_demand)))::int as demand
+            sum(needed)::int as demand,
+            coalesce(sum(needed) filter (where dedicated), 0)::int as loadtest_demand
           from (
-            select coalesce(r.org_id, 'project:' || r.project_id) as org_key,
-              coalesce(o.worker_slots, ${params.defaultOrgSlots}) as slots,
-              case when r.status = 'processing' then r.shard_demand else 0 end as shard_demand,
-              least(${params.pageFanout}, coalesce(o.worker_slots, ${params.defaultOrgSlots}), 128) as fanout_cap,
-              -- Only persisted page work is runnable. Future vision pages must not
-              -- start a fleet while this run is still in document-stage barriers.
-              (select count(*) from page_work_tasks p where p.run_id = r.id and p.status in ('queued','processing')) as page_demand
-            from project_runs r
-            left join organizations o on o.id = r.org_id
-            where r.status in ('queued', 'processing')
-              and ((r.status = 'queued' and coalesce(r.control_state,'') not in ('paused','cancelled'))
-              or (r.status = 'processing' and coalesce(r.control_state,'') not in ('paused','cancel_requested','cancelled')
-                and coalesce(r.lease_expires_at, now()) >= now() - (${graceSeconds} * interval '1 second')))
-            union all
-            select p.org_id as org_key, coalesce(o.worker_slots, ${params.defaultOrgSlots}) as slots,
-              0 as shard_demand, 2 as fanout_cap, 1 as page_demand
-            from document_page_renders p left join organizations o on o.id=p.org_id
-            where p.expires_at > now()
-          ) runs
+            select org_key, slots, dedicated,
+              greatest(1, least(fanout_cap, page_demand), least(slots, shard_demand)) as needed
+            from (
+              select coalesce(r.org_id, 'project:' || r.project_id) as org_key,
+                coalesce(o.worker_slots, ${params.defaultOrgSlots}) as slots,
+                nullif(r.loadtest_task_queue, '') is not null as dedicated,
+                case when r.status = 'processing' then r.shard_demand else 0 end as shard_demand,
+                least(${params.pageFanout}, coalesce(o.worker_slots, ${params.defaultOrgSlots}), 128) as fanout_cap,
+                -- Only persisted page work is runnable. Future vision pages must not
+                -- start a fleet while this run is still in document-stage barriers.
+                (select count(*) from page_work_tasks p where p.run_id = r.id and p.status in ('queued','processing')) as page_demand
+              from project_runs r
+              left join organizations o on o.id = r.org_id
+              where r.status in ('queued', 'processing')
+                and ((r.status = 'queued' and coalesce(r.control_state,'') not in ('paused','cancelled'))
+                or (r.status = 'processing' and coalesce(r.control_state,'') not in ('paused','cancel_requested','cancelled')
+                  and coalesce(r.lease_expires_at, now()) >= now() - (${graceSeconds} * interval '1 second')))
+              union all
+              select p.org_id as org_key, coalesce(o.worker_slots, ${params.defaultOrgSlots}) as slots,
+                false as dedicated, 0 as shard_demand, 2 as fanout_cap, 1 as page_demand
+              from document_page_renders p left join organizations o on o.id=p.org_id
+              where p.expires_at > now()
+            ) runs
+          ) demand_rows
           group by org_key
         ) d) as org_demand,
       count(*) filter (
@@ -274,6 +290,11 @@ export async function queryWorkerScalerSnapshot(sql: ScalerSql, params: WorkerSc
           and coalesce(control_state, '') not in ('paused', 'cancel_requested', 'cancelled')
           and coalesce(lease_expires_at, now()) >= now() - (${graceSeconds} * interval '1 second')
       )::int as worker_active,
+      count(*) filter (
+        where status = 'processing' and nullif(loadtest_task_queue, '') is null
+          and coalesce(control_state, '') not in ('paused', 'cancel_requested', 'cancelled')
+          and coalesce(lease_expires_at, now()) >= now() - (${graceSeconds} * interval '1 second')
+      )::int as default_worker_active,
       extract(epoch from (
         now() - min(created_at) filter (
           where status = 'queued'
@@ -308,7 +329,7 @@ export function formatWorkerScalerMetricLines(
   adjustTarget?: (target: number) => number,
 ): string[] {
   const orgs = parseOrgDemand(queue.org_demand);
-  const demandTargetMachines = calculateWorkerTargetMachines({ orgs, workerActive: Number(queue.worker_active ?? 0) }, config);
+  const demandTargetMachines = calculateWorkerTargetMachines({ orgs, workerActive: Number(queue.default_worker_active ?? queue.worker_active ?? 0) }, config);
   const workerTargetMachines = adjustTarget ? Math.max(demandTargetMachines, adjustTarget(demandTargetMachines)) : demandTargetMachines;
   const gauge = (name: string, help: string, value: number) => [`# HELP ${name} ${help}`, `# TYPE ${name} gauge`, metricLine(name, value)];
   return [
@@ -326,11 +347,11 @@ export function formatWorkerScalerMetricLines(
       "Worker Machine target from current demand alone, before any scale-down hold (DOCSLURP_WORKER_SCALE_DOWN_HOLD_SECONDS).",
       demandTargetMachines),
     ...gauge("docslurp_worker_slot_demand", "Runnable work in worker slots, capped per org by plan worker_slots.", slotDemand(orgs, config.excludedOrgKeys)),
-    ...gauge("docslurp_worker_demand_orgs", "Orgs with runnable work.", orgs.filter((org) => org.demand > 0 && !config.excludedOrgKeys.has(org.orgKey)).length),
+    ...gauge("docslurp_worker_demand_orgs", "Orgs with runnable work.", orgs.filter((org) => org.demand > (org.loadtestDemand ?? 0) && !config.excludedOrgKeys.has(org.orgKey)).length),
     ...gauge("docslurp_worker_slots_per_machine", "Configured activity slots per worker Machine.", config.slotsPerMachine),
     ...gauge("docslurp_worker_global_slot_cap", "Fleet-wide slot ceiling (0 = none).", config.globalSlotCap),
     ...gauge("docslurp_worker_max_autoscale_machines", "Configured maximum Fly worker Machine target.", config.maxMachines),
-    ...gauge("docslurp_loadtest_worker_target_machines", "Machine target for the load-test fleet (TEMPORAL_LOADTEST_ORG_IDS only).",
+    ...gauge("docslurp_loadtest_worker_target_machines", "Machine target for the load-test fleet (persisted routes and configured orgs).",
       calculatePoolTargetMachines(orgs, config.excludedOrgKeys, { ...config, maxMachines: params.loadtestMaxMachines })),
     ...gauge("docslurp_oldest_queued_run_created_at_seconds", "Unix timestamp for the oldest queued run.", Number(queue.oldest_queued_run_created_at_seconds ?? 0)),
     ...gauge("docslurp_oldest_queued_run_age_seconds", "Age in seconds of the oldest queued run.", Number(queue.oldest_queued_run_age_seconds ?? 0)),

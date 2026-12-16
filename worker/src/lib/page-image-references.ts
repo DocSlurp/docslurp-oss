@@ -4,6 +4,7 @@ import {
   PAGE_IMAGE_REFERENCE_ADAPTER,
   blankPages,
   isPageImageReferenceBlock,
+  pageImageExportPath,
   pageImageExtension,
   pageImageReferenceMarkdown,
   pageImageReferencePages,
@@ -92,14 +93,15 @@ export function pagesKeptAsImage(args: {
  * Writes Fast page-image references into a document's searchable artifacts: each page in `pages` gets
  * `pageImageReferenceMarkdown(page)` in place of its (empty) text, through the same canonical reconciliation
  * vision uses, and the reconciled canonical document, extraction contract and Markdown replace the ledger
- * entries. Returns the pages actually changed (none when the artifacts are missing).
+ * entries. Table previews instead append one image block, preserving the native blocks and their provenance.
+ * Returns the pages actually changed (none when the artifacts are missing).
  */
 export async function applyPageImageReferences(args: {
   state: WorkflowState;
   document: Document;
   storage: ArtifactStore;
   /** Pages to reference, each with its stored page image's key or URI (its format names the reference). */
-  pages: Array<{ pageNumber: number; artifactUri: string }>;
+  pages: Array<{ pageNumber: number; artifactUri: string; tablePreview?: boolean }>;
   manifestUri: string;
 }): Promise<number[]> {
   const { state, document, storage } = args;
@@ -117,21 +119,26 @@ export async function applyPageImageReferences(args: {
   }
   const contract = extractionContractSchema.parse(await storage.getJson(contractKey));
   const canonicalDocument = canonicalDocumentSchema.parse(await storage.getJson(canonicalKey));
+  const referenced = new Set(canonicalDocument.blocks.filter(isPageImageReferenceBlock).map((block) => block.pageNumber ?? 1));
   const reconciled = reconcileCanonicalArtifacts({
     canonicalDocument,
     extractionContract: contract,
-    replacements: args.pages.map(({ pageNumber, artifactUri }) => ({
-      pageNumber,
-      markdown: pageImageReferenceMarkdown(pageNumber, pageImageExtension(artifactUri)),
-      source: {
-        adapter: PAGE_IMAGE_REFERENCE_ADAPTER,
-        model: "none",
-        confidence: 1,
-        confidenceBasis: "page-triage" as const,
-        reason: "fast-quality-kept-as-image",
-        artifactUri: args.manifestUri,
-      },
-    })),
+    replacements: args.pages.filter((page) => !page.tablePreview || !referenced.has(page.pageNumber))
+      .map(({ pageNumber, artifactUri, tablePreview }) => ({
+        pageNumber,
+        append: tablePreview,
+        markdown: tablePreview
+          ? `![Page ${pageNumber}: view the original table](${pageImageExportPath(pageNumber, pageImageExtension(artifactUri))})`
+          : pageImageReferenceMarkdown(pageNumber, pageImageExtension(artifactUri)),
+        source: {
+          adapter: PAGE_IMAGE_REFERENCE_ADAPTER,
+          model: "none",
+          confidence: 1,
+          confidenceBasis: "page-triage" as const,
+          reason: tablePreview ? "fast-table-preview" : "fast-quality-kept-as-image",
+          artifactUri: args.manifestUri,
+        },
+      })),
   });
   if (reconciled.changedPages.length === 0) return [];
 
