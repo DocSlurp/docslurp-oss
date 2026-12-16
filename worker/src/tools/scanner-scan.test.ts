@@ -122,7 +122,11 @@ describe("malware scans in a scanner session", () => {
             if (context.scanner && !command.tenantKey) throw new SandboxPolicyError("a scanner session command needs its organization and document");
             commands.push(command);
             const answered = answer?.(command);
-            return { exitCode: answered?.exitCode ?? exit, stdout: answered?.stdout ?? stdout, stderr: "", cpuSeconds: 0 };
+            const batched = !command.args.includes("--infected");
+            return {
+              exitCode: answered?.exitCode ?? exit, stdout: answered?.stdout ?? stdout, stderr: "", cpuSeconds: 0,
+              ...(context.scanner && { scannerVmTimings: batched ? { stagingMs: 4, commandMs: 7, controlMs: 3 } : { stagingMs: 2, commandMs: 5, controlMs: 1 } }),
+            };
           },
           close: async () => { closes++; },
         };
@@ -180,7 +184,10 @@ describe("malware scans in a scanner session", () => {
 
   it("opens a scanner session keyed by the staged signature set, and runs clamdscan --fdpass there with the run's organization", async () => {
     const result = await scan();
-    expect(result).toMatchObject({ status: "clean", engine: "clamdscan", databaseStatus: "fresh" });
+    expect(result).toMatchObject({
+      status: "clean", engine: "clamdscan", databaseStatus: "fresh",
+      timings: { vm: { stagingMs: 2, commandMs: 5, controlMs: 1 } },
+    });
     expect(contexts).toHaveLength(1);
     expect(contexts[0]!.scanner).toMatchObject({ expectedVersion: 28180 });
     expect(contexts[0]!.scanner!.signatureSetHash).toMatch(/^[0-9a-f]{64}$/);
@@ -316,6 +323,10 @@ describe("malware scans in a scanner session", () => {
       expect(results.map((result) => result.status)).toEqual(["clean", "clean", "clean", "infected"]);
       // a.pdf settled by the batch; the other three scanned again on their own.
       expect(commands).toHaveLength(4);
+      expect(results.map((result) => result.timings?.vm)).toEqual([
+        { stagingMs: 4, commandMs: 7, controlMs: 3 },
+        ...Array(3).fill({ stagingMs: 6, commandMs: 12, controlMs: 4 }),
+      ]);
       // An exit-2 batch (a scan error) settles nothing.
       commands = [];
       answer = (command) => command.args.includes("--infected") ? { exitCode: 0, stdout: "" } : { exitCode: 2, stdout: `${sources[0]}: OK\n` };

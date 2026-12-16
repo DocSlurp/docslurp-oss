@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { clamdLimitLines } from "../../../tools/clam-limits.js";
 import { clamFoundLines } from "../../../tools/clamd-policy.js";
-import type { ScannerSessionSpec } from "../../types.js";
+import type { ScannerSessionSpec, ScannerVmTimings } from "../../types.js";
 
 /**
  * Malware scanner snapshots (quarantine fast path, Q1).
@@ -743,4 +743,17 @@ export function knownDetectionName(hashes: Float64Array, name: string): boolean 
     if (value < target) lo = mid + 1; else hi = mid - 1;
   }
   return false;
+}
+
+/** Accumulate only measured phases when a scan has to run again. */
+export function addScannerVmTimings(
+  first: ScannerVmTimings | undefined,
+  next: ScannerVmTimings | undefined,
+): ScannerVmTimings | undefined {
+  if (!first || !next) return first ?? next;
+  return {
+    stagingMs: first.stagingMs + next.stagingMs,
+    commandMs: first.commandMs + next.commandMs,
+    controlMs: first.controlMs + next.controlMs,
+  };
 }

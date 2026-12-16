@@ -20,7 +20,7 @@ import {
 } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { quarantineScanSnapshotEnabled, type CommandRunner, type MalwareScanTimings } from "../tools/runner.js";
-import { quarantineScannerReuseEnabled } from "../sandbox/providers/modal/scanner.js";
+import { addScannerVmTimings, quarantineScannerReuseEnabled } from "../sandbox/providers/modal/scanner.js";
 import { MalwareScanBatcher, quarantineBatchMaxFiles, quarantineConcurrency, quarantineScanBatchSettings } from "../lib/scan-batcher.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { sha256Bytes, sha256File, verifyQuarantineUpload } from "../sandbox/source-integrity.js";
@@ -176,7 +176,9 @@ export class QuarantineStage implements Stage {
                   scanTimings = { ...next };
                   return;
                 }
+                const vm = addScannerVmTimings(scanTimings.vm, next.vm);
                 scanTimings = {
+                  ...(vm && { vm }),
                   ...(scanTimings.batchWaitMs !== undefined || next.batchWaitMs !== undefined
                     ? { batchWaitMs: (scanTimings.batchWaitMs ?? 0) + (next.batchWaitMs ?? 0) } : {}),
                   ...(scanTimings.leaseMs !== undefined || next.leaseMs !== undefined
@@ -332,13 +334,19 @@ export class QuarantineStage implements Stage {
   }
 }
 
-/** The upload scan's sub-timings as stats (parts of quarantineScanChecksMs; absent when the scan did not report them). */
+/** Per-document elapsed times inside quarantineScanChecksMs, including retries. A shared batch's
+ * elapsed time is experienced by every member. Never sum these values to infer VM time. */
 export function scanTimingStats(timings: MalwareScanTimings): Record<string, number> {
   const stats: Record<string, number> = {};
   if (timings.batchWaitMs !== undefined) stats.quarantineScanBatchWaitMs = timings.batchWaitMs;
   if (timings.leaseMs !== undefined) stats.quarantineScanLeaseMs = timings.leaseMs;
   if (timings.execMs !== undefined) stats.quarantineScanExecMs = timings.execMs;
   if (timings.batchSize !== undefined) stats.quarantineScanBatchSize = timings.batchSize;
+  if (timings.vm) {
+    stats.quarantineScanVmStagingMs = timings.vm.stagingMs;
+    stats.quarantineScanVmCommandMs = timings.vm.commandMs;
+    stats.quarantineScanVmControlMs = timings.vm.controlMs;
+  }
   return stats;
 }
 

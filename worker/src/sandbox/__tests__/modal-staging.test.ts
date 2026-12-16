@@ -373,6 +373,8 @@ function fakeSdk(
     lockFails?: boolean;
     /** The post-command reset exec throws: Modal's exec deadline (a wipe of millions of files) or a transport error. */
     resetThrows?: "deadline" | "transport";
+    /** Observes a reset in a controlled timing test. */
+    onReset?: () => void;
     /** The job-tree probe before another document's staging finds the tree unusable (council X #1). */
     treeBroken?: boolean | (() => boolean);
     /** The job-tree upload copy (cp as the parser user) exits non-zero, e.g. ENOSPC in the job tree. */
@@ -567,6 +569,7 @@ function fakeSdk(
       if (argv[0] === "python3" && argv[3]?.startsWith("# docslurp-reset")) {
         state.resets.push({ vm, roots: argv.slice(4) });
         state.events.push("reset");
+        opts.onReset?.();
         if (opts.resetThrows === "deadline") throw new Error("Deadline exceeded while waiting for the exec");
         if (opts.resetThrows === "transport") throw new Error("stream reset by peer");
         if (opts.resetFailFrom !== undefined && state.resets.length >= opts.resetFailFrom) return finished("", 5);
@@ -2807,17 +2810,50 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   const withKnown = { knownName: async (name: string) => name === "Eicar-Test-Signature" };
 
   it("r3 M1: before a VM's first scan, a customer-shaped canary runs through the same command path", async () => {
-    const { state, sdk } = fakeSdk({ exec: canaryAware(() => finished("")) });
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { state, sdk } = fakeSdk({ exec: canaryAware(
+      () => { now += 200; return finished(""); },
+      () => { now += 100; return true; },
+    ) });
     const provider = createModalProvider(async () => sdk);
     const session = await provider.openSession({ ...lifecycleConfig, scannerFirstScanCanary: true }, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
     const scan = { ...command, args: ["--fdpass", "/tmp/docslurp-quarantine-abc/upload.pdf"], requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" };
-    expect((await session.run!(scan)).exitCode).toBe(0);
+    const result = await session.run!(scan).finally(() => clock.mockRestore());
+    expect(result.exitCode).toBe(0);
+    expect(result.scannerVmTimings).toEqual({ stagingMs: 0, commandMs: 200, controlMs: 100 });
     // Two commands on one VM: the canary (same binary and flags, a random file of the same extension) then the scan.
     expect(state.commands).toHaveLength(2);
     expect(state.commands[0]![0]).toBe(state.commands[1]![0]);
     expect(state.commands[0]!.at(-1)).toMatch(/\/docslurp-quarantine-[^/]+\/[0-9a-f]{12}\.pdf$/);
     expect(new Set(state.commandVms).size).toBe(1);
     await session.close();
+  });
+
+  it("attributes a reused scanner's pre-scan reset and job tree probe to control, outside input staging", async () => {
+    let now = 0;
+    const { sdk } = fakeSdk({
+      exec: async () => { now += 200; return finished(""); },
+      treeBroken: () => { now += 70; return false; },
+      onReset: () => { now += 50; },
+      mkdirFails: () => { now += 30; return false; },
+    });
+    const provider = createModalProvider(async () => sdk);
+    const context = { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } };
+    const session = await provider.openSession({ ...lifecycleConfig, vmsPerActivity: 1, scannerFirstScanCanary: false }, context);
+    const input = path.join(sigDir, "upload.pdf");
+    await writeFile(input, "%PDF-1.4");
+    const scan = { ...command, inputPaths: [input], args: ["--fdpass", input], requiresScanner: true, tenantKey: "org-a" };
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await session.run!({ ...scan, affinityKey: "doc-a" });
+      const result = await session.run!({ ...scan, affinityKey: "doc-b" });
+      expect(result.exitCode).toBe(0);
+      expect(result.scannerVmTimings).toEqual({ stagingMs: 30, commandMs: 200, controlMs: 170 });
+    } finally {
+      clock.mockRestore();
+      await session.close();
+    }
   });
 
   it("r3 M2: a missed canary recycles only that VM; misses on two VMs retire the snapshot", async () => {
@@ -2868,11 +2904,18 @@ describe("modal scanner sessions (quarantine Q1)", () => {
   it("r4 M-3: a probe that could not run is rescanned once on a fresh VM; the document gets that scan's verdict", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     // VM 2's post-scan probe (its second check) prints garbage; VM 3 is clean.
-    const { state, sdk } = fakeSdk({ exec: async () => finished(""), integrity: (vm, nth) => (vm === 2 && nth === 2 ? "garbage" : integrityJson({})) });
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const { state, sdk } = fakeSdk({
+      exec: async () => { now += 200; return finished(""); },
+      integrity: (vm, nth) => (vm === 2 && nth === 2 ? "garbage" : integrityJson({})),
+    });
     const provider = createModalProvider(async () => sdk);
     const session = await provider.openSession(lifecycleConfig, { activityId: "q", scanner: { definitionsDir: sigDir, signatureSetHash: hash, expectedVersion: 28180, ...withKnown } });
-    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" });
+    const result = await session.run!({ ...command, requiresScanner: true, tenantKey: "org-a", affinityKey: "doc-a" })
+      .finally(() => clock.mockRestore());
     expect(result.exitCode).toBe(0);
+    expect(result.scannerVmTimings?.commandMs).toBe(400);
     expect(new Set(state.commandVms).size).toBe(2);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("scanner_vm_rescan reason=check-malformed"));
     await session.close();

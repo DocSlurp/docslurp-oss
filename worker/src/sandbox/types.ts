@@ -83,11 +83,19 @@ export interface SandboxCommand {
   requiresScanner?: boolean;
 }
 
+/** Scanner VM phase measurements only. No file identifiers or command output. */
+export interface ScannerVmTimings {
+  stagingMs: number;
+  commandMs: number;
+  controlMs: number;
+}
+
 export interface SandboxResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
   peakRssKb?: number;
+  scannerVmTimings?: ScannerVmTimings;
   cpuSeconds?: number;
   cpuSecondsMeasurement?: "provider-estimate";
   /** Provider cost of a remote run; the runner records it in the caller's usage scope. */
