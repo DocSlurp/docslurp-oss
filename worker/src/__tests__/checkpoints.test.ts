@@ -486,6 +486,7 @@ describe("runDocumentStage keeps the Run going when one Document fails", () => {
     const later = vi.fn(async () => ({ artifactUri: "s3://x" }));
 
     await runDocumentStage(state, document, "extract", "doc-1:extract", "x", failing);
+    expect(state.pendingPerformance.filter(event => event.metric === "stage-retry")).toHaveLength(0);
     expect(hasFailedDocumentStage(state, document.id)).toBe(true);
     expect(state.store.failDocumentStage).toHaveBeenCalledTimes(1);
 
@@ -504,8 +505,41 @@ describe("runDocumentStage keeps the Run going when one Document fails", () => {
     await expect(
       runDocumentStage(state, makeDocument(), "extract", "doc-1:extract", "x", async () => {
         throw makeError();
-      }),
+      }, undefined, { retryStrategies: ["unused"] }),
     ).rejects.toThrow();
+    expect(state.pendingPerformance.filter(event => event.metric === "stage-retry")).toHaveLength(0);
+    expect(state.artifacts["doc-1:retryCount"]).toBe("1");
+  });
+
+  it("marks receipt costs on each local strategy without reassigning another document", async () => {
+    const state = makeState();
+    const receipt = (documentId: string) => state.usageLedger.enqueue({
+      provider: "local-compute", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent",
+      costCents: 2, metadata: { documentId, billable: false, providerCostCents: 2 },
+    });
+    const seen: unknown[] = [];
+    await runDocumentStage(state, makeDocument(), "extract", "doc-1:extract", "x", async strategy => {
+      seen.push(receipt("doc-1")?.metadata);
+      if (!strategy) throw new Error("unreadable");
+      seen.push(receipt("doc-2")?.metadata);
+      return { stats: {} };
+    }, undefined, { retryStrategies: ["fallback"] });
+    expect(seen[0]).toMatchObject({ strategyAttempt: 1, strategyStage: "extract", providerCostCents: 2 });
+    expect(seen[1]).toMatchObject({ strategyAttempt: 2, strategyStage: "extract", providerCostCents: 2 });
+    expect(seen[2]).not.toHaveProperty("strategyAttempt");
+    expect(receipt("doc-1")?.metadata).not.toHaveProperty("strategyAttempt");
+    expect(state.usageLedger.pendingBillableCents).toBe(0);
+  });
+
+  it("counts only fallback invocations when every strategy fails", async () => {
+    const state = makeState();
+    const run = vi.fn(failing);
+    await runDocumentStage(state, makeDocument(), "extract", "doc-1:extract", "x", run, undefined, {
+      retryStrategies: ["second", "third"],
+    });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(state.pendingPerformance.filter(event => event.metric === "stage-retry").map(event => event.value)).toEqual([1, 2]);
+    expect(state.documentStage("doc-1", "extract")?.attempts).toBe(3);
   });
 
   it("still fails the stage when the Run was aborted", async () => {

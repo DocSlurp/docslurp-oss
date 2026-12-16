@@ -1,4 +1,5 @@
 import { recordUsageReceipt, usageTraceContext } from "@docslurp/shared/observability";
+import { currentPerfContext } from "../lib/perf-context.js";
 import { randomUUID } from "node:crypto";
 import {
   BILLABLE_UNIT_METRICS,
@@ -446,7 +447,13 @@ export class PipelineUsageEventLedger {
     );
     // What ran: the model as one llm:// URI with its settings, and the level that selected it (model-provenance.ts).
     const named = withModelProvenance(priced, { modelClass: this.modelClass });
-    const stamped = { ...named, id: receiptId(named), metadata: { ...usageTraceContext(), ...named.metadata } };
+    // Attribute a receipt only to the strategy that issued it. Shared work and delayed
+    // receipts outside that context stay unassigned. This never changes the receipt ID or price.
+    const context = currentPerfContext();
+    const strategy = context?.strategyAttempt && context.runId === this.runId && context.documentId &&
+      named.metadata?.documentId === context.documentId
+      ? { strategyAttempt: context.strategyAttempt, strategyStage: context.stageName } : {};
+    const stamped = { ...named, id: receiptId(named), metadata: { ...usageTraceContext(), ...named.metadata, ...strategy } };
     recordUsageReceipt(stamped);
     this.pending.push(stamped);
     if (credit > 0) this.settleCredit.set(stamped, credit * speedBoostMultiplier(this.speedBoost));

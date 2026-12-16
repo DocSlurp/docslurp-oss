@@ -18,7 +18,7 @@ import { hasFailedDocumentStage } from "./document-health.js";
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
 import type { WorkflowState } from "./pipeline.js";
-import { noteDocumentStageComplete, noteRunPageStage, recordDocumentStageFailure, recordDocumentStageRetry } from "./run-milestones.js";
+import { noteDocumentStageComplete, noteRunPageStage, recordDocumentStageFailure, recordStrategyOutcome, runWorkload, recordDocumentStageRetry } from "./run-milestones.js";
 import { OCR_ESCALATION_STAGE_STAT, ocrEscalationStageStats } from "../ocr/escalation-stats.js";
 import {
   buildRunProgressEvent,
@@ -181,7 +181,7 @@ function recordRetryPerformance(
   reason: "low-plausibility" | "error",
   metadata: Record<string, unknown>,
 ): void {
-  recordDocumentStageRetry(stageName, reason);
+  recordDocumentStageRetry(stageName, reason, runWorkload(state.run));
   state.pendingPerformance.push({
     documentId: document.id,
     scope: "document",
@@ -335,7 +335,10 @@ export async function runDocumentStage(
     else state.pendingAssetLedger.delete(document.id);
   };
 
+  let attempts = 0;
+  let retry: { previous: DocumentStageAttempt; reason: "error" | "low-plausibility"; metadata: Record<string, unknown> } | undefined;
   for (const attempt of attemptsToTry) {
+    attempts = attempt.attempt;
     console.log(
       `[checkpoint-debug] document=${document.id} stage=${stageName} ` +
         `attempt=${attempt.attempt}/${attempt.totalAttempts} strategy=${attempt.strategy ?? "default"}`,
@@ -355,9 +358,16 @@ export async function runDocumentStage(
         pageCount: document.pageCount,
         scope: "document",
         stageName,
+        strategyAttempt: attempt.attempt,
         pushPerformance: (event) => state.pendingPerformance.push(event),
         pushUsage: (event) => state.usageLedger.enqueue(event),
-      }, async () => await runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost }, () => run(attempt.strategy))));
+      }, async () => await runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost }, () => {
+        if (retry) {
+          recordRetryPerformance(state, document, stageName, retry.previous, retry.reason, retry.metadata);
+          retry = undefined;
+        }
+        return run(attempt.strategy);
+      })));
       // The sandbox failed under this document (VM creation or hardening, a leftover kill, a control deadline): that is
       // the outcome, even when the stage caught it and fell back or skipped a page. The document neither fails nor
       // completes on it; the activity retries (real-Modal check F1).
@@ -414,10 +424,11 @@ export async function runDocumentStage(
           `[checkpoint-debug] document=${document.id} stage=${stageName} ` +
             `plausibilityScore=${plausibilityDecision.plausibilityScore?.toFixed(3)} below threshold, escalating to next strategy`,
         );
-        recordRetryPerformance(state, document, stageName, attempt, "low-plausibility", {
+        recordStrategyOutcome(stageName, "scheduled", runWorkload(state.run));
+        retry = { previous: attempt, reason: "low-plausibility", metadata: {
           reason: `plausibilityScore < ${PLAUSIBILITY_ESCALATION_THRESHOLD}`,
           plausibilityScore: plausibilityDecision.plausibilityScore,
-        });
+        } };
         recordRetryCount(state, document.id, attempt.attempt);
         dropAttemptLedger();
         // The rejected attempt's output must not be served by dedup, to this document's retry or to a copy of it.
@@ -459,6 +470,7 @@ export async function runDocumentStage(
       if (!(stageName === "extract-markdown" && state.firstPassShard && state.firstPassExtractionDiffers)) await cleanOcrCheckpoint(state, document.id, stageName).catch(error => {
         console.error(`[ocr] checkpoint-cleanup-failed document=${document.id} stage=${stageName} error=${String(error)}`);
       });
+      if (attempt.attempt > 1) recordStrategyOutcome(stageName, "recovered", runWorkload(state.run));
       return;
     } catch (caught) {
       // A teardown failure (thrown or latched) is the worker's, not the Document's: never retried
@@ -476,9 +488,7 @@ export async function runDocumentStage(
           `partialArtifact=${lastFailure.artifactUri ?? "none"} ` +
           `hasMoreStrategies=${hasRemainingAttempts(attempt)}`,
       );
-      recordRetryPerformance(state, document, stageName, attempt, "error", {
-        reason: lastFailure.message,
-      });
+      recordStrategyOutcome(stageName, "attempt_failed", runWorkload(state.run));
       recordRetryCount(state, document.id, attempt.attempt);
 
       // A quarantined source fails the Document at once: another strategy would only try again.
@@ -487,13 +497,14 @@ export async function runDocumentStage(
         || error instanceof SandboxRepeatedFailureError) {
         break;
       }
+      recordStrategyOutcome(stageName, "scheduled", runWorkload(state.run));
+      retry = { previous: attempt, reason: "error", metadata: { reason: lastFailure.message } };
     }
   }
 
   const finalMessage = lastFailure?.message ?? "document stage failed";
   const finalArtifactUri = lastFailure?.artifactUri;
   const finalStats = lastFailure?.stats;
-  const attempts = attemptsToTry.length;
 
   // An interruption (shutdown, activity cancellation, a Run-wide abort), a
   // Run-wide policy stop or an infrastructure error is not a verdict on the
@@ -503,6 +514,7 @@ export async function runDocumentStage(
   // failRunStage's ordinary-attempt budget.
   const cause = lastFailure?.error ?? new Error(finalMessage);
   if (!isDocumentLevelFailure(cause, signal)) {
+    recordStrategyOutcome(stageName, "interrupted", runWorkload(state.run));
     console.warn(
       `[checkpoint-debug] document=${document.id} stage=${stageName} ` +
         `interrupted=true reason=${finalMessage} signalAborted=${signal?.aborted === true}`,
@@ -520,6 +532,7 @@ export async function runDocumentStage(
     throw cause;
   }
 
+  if (attempts > 1 && !retry) recordStrategyOutcome(stageName, "exhausted", runWorkload(state.run));
   // All strategies exhausted on the Document's own input.
   console.error(
     `[checkpoint-error] document=${document.id} stage=${stageName} ` +
@@ -535,7 +548,7 @@ export async function runDocumentStage(
     documentId: document.id,
     stageName,
     status: "failed",
-    attempts: attemptsToTry.length,
+    attempts,
     artifactUri: finalArtifactUri ?? "",
     stats: finalStats ?? {},
     error: finalMessage,
@@ -554,7 +567,7 @@ export async function runDocumentStage(
       finalStats,
       trustedDocumentFailure(cause)
     );
-    recordDocumentStageFailure(stageName, trustedDocumentFailure(cause)?.code);
+    recordDocumentStageFailure(stageName, trustedDocumentFailure(cause)?.code, runWorkload(state.run));
     await state.store.updateProgress(state);
     await state.store.appendEvent(
       buildRunProgressEvent(state, {

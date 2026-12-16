@@ -10,6 +10,8 @@ interface WorkerPerfContext {
   executionGeneration?: string | null;
   scope: string;
   stageName: string;
+  /** Local document strategy ordinal. Independent of Temporal activity retries. */
+  strategyAttempt?: number;
   documentId?: string;
   /** Owner of the run, for attributing command incidents (teardown quarantine). */
   orgId?: string | null;
