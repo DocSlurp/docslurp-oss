@@ -79,6 +79,23 @@ export function pushUsageEvent(event: UsageEvent): void {
 }
 
 /**
+ * Names the document a compute event was measured under (`metadata.documentId`, the key page-level usage already uses), so a
+ * report can total a document's compute without apportioning anything. It only reads the current context: a context whose
+ * scope is `document` ran this one document's stage code, so a command or process it launched is that document's. Nothing is
+ * stamped for a stage-level context (several documents share the time), an event that already names a document keeps it, and
+ * the event's amounts, costs and billing fields are never touched, so provider totals are the same with or without it.
+ * Time that belongs to no single document (a pooled VM's idle tail, a stage over many documents) stays unattributed: a
+ * document-level report adds up to less than the provider total by exactly that remainder.
+ */
+export function attributeToCurrentDocument(event: UsageEvent): UsageEvent {
+  const context = workerPerfStorage.getStore();
+  if (context?.scope !== "document" || !context.documentId) return event;
+  const existing = event.metadata?.documentId;
+  if (typeof existing === "string" && existing !== "") return event;
+  return { ...event, metadata: { ...event.metadata, documentId: context.documentId } };
+}
+
+/**
  * Runs `fn`, pushes a latency metric named `metric` (in ms), then returns the result.
  * No-ops gracefully if there is no perf context.
  */

@@ -5,6 +5,8 @@ import { StaleExecutionError } from "../db/execution-ownership.js";
 import type { GeoFinalSource } from "../db/geo-final-source.js";
 import { recordExtractorFallback } from "../lib/extractor-fallback.js";
 import { reportException, initializeWorkerErrorReporting } from "@docslurp/shared/error-reporting";
+import { isRetryableTransactionError, lockConflictFingerprint } from "../db/transaction-retry.js";
+import { causeChain } from "../lib/transient-errors.js";
 import { createHash } from "node:crypto";
 
 import type { Document } from "../models.js";
@@ -363,7 +365,11 @@ export async function runDocumentStage(
         pushUsage: (event) => state.usageLedger.enqueue(event),
       }, async () => await runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost }, () => {
         if (retry) {
-          recordRetryPerformance(state, document, stageName, retry.previous, retry.reason, retry.metadata);
+          recordRetryPerformance(state, document, stageName, attempt, retry.reason, {
+            ...retry.metadata,
+            previousStrategy: retry.previous.strategy ?? "default",
+            previousAttempt: retry.previous.attempt,
+          });
           retry = undefined;
         }
         return run(attempt.strategy);
@@ -480,6 +486,13 @@ export async function runDocumentStage(
       if (stageName === "summary-tree" && error instanceof StaleExecutionError) throw error;
       initializeWorkerErrorReporting();
       reportException(error, { runId: state.run.id, documentId: document.id, stage: stageName });
+      // Some operations are outside retryTransaction. Report the SQLSTATE at the
+      // strategy boundary without retrying a parser or a paid call to repeat a write.
+      for (const cause of causeChain(error)) {
+        if (!isRetryableTransactionError(cause)) continue;
+        console.warn(`[db-conflict] stage=${stageName} code=${(cause as { code: string }).code} ${lockConflictFingerprint(cause)}`);
+        break;
+      }
       lastFailure = documentStageFailure(error);
       recordArtifact(state, artifactSlot, lastFailure.artifactUri);
       console.warn(
