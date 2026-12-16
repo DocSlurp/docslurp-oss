@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from score import benchmark
+from scorer_v5 import ID_ERROR, LEADING_ZEROS, cell_credit, parse_number
 
 TABLE = "| Item | Units |\n| --- | --- |\n| GPUs | 24 |\n| Jackets | 8 |"
 MATH = r"$\frac{24}{8}=3$"
@@ -11,6 +12,19 @@ PAGE = "# MVIDIA shipping manifest\n\nExport review applies.\n\n" + TABLE + "\n\
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_numeric_ranges_and_identifier_precision(self):
+        self.assertIsNone(parse_number("1e309"))
+        self.assertIsNone(parse_number("1e-400"))
+        self.assertEqual(parse_number("1.2e3"), ({1200.0}, False, ""))
+        self.assertEqual(cell_credit("1000000000000000000", "1000000000000000001", "Order ID")[0], ID_ERROR)
+        self.assertEqual(cell_credit("1 000 000 000 000 000 000", "1 000 000 000 000 000 001", "Order ID")[0], ID_ERROR)
+        self.assertEqual(cell_credit("1000000000000000000", "1 000 000 000 000 000 000", "Order ID")[0], 1.0)
+        self.assertEqual(cell_credit("1000000000000000000", "1,000,000,000,000,000,001", "Order ID")[0], ID_ERROR)
+        self.assertEqual(cell_credit("1000000000000000000", "1000000000000000001.0", "Order ID")[0], ID_ERROR)
+        self.assertEqual(cell_credit("1000000000000000000", "1000000000000000001 kg", "Order ID kg")[0], ID_ERROR)
+        self.assertEqual(cell_credit("00123", "123", "Order ID")[0], LEADING_ZEROS)
+
+
     def test_missing_alignment_and_component_denominators(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

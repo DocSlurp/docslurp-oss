@@ -17,14 +17,19 @@ The runner reads a flat directory of PDFs, submits one file at a time using
 [Extract mode](../../docs/extract.md), and saves the original Markdown in a new
 output directory. Each PDF must fit the multipart upload limit
 (25 MB by default). Normal extraction charges apply. Keep the directory private
-if it contains sensitive documents. The runner uses the default project unless
-you pass `--project`. For another deployment, set `DOCSLURP_URL` to its API
-origin. Use `--quality fastest`, `auto`, or `smartest` to freeze the quality mode.
+if it contains sensitive documents. The runner and scorer create their output
+directories with owner-only permissions on POSIX systems. The runner uses the
+default project unless you pass `--project`. For another deployment, set
+`DOCSLURP_URL` to its API origin. Use `--quality fastest`, `auto`, or `smartest` to freeze the quality mode.
 
 `settings.json` records the input names and settings. `run.jsonl` records file
-hashes, accepted run IDs, wall time and failures. Exit status 2 means at least
-one file failed. A timeout (default 600 seconds per file, adjustable with
-`--timeout-seconds`) ends the local wait. The run may still complete on the
+hashes, accepted run IDs, effective extraction settings, wall time and failures.
+Exit status 2 means at least one file failed or the service reported a different
+or unverified quality. The runner keeps any downloaded Markdown for inspection.
+Check each completed entry's `extraction` before attributing its score to a tier.
+
+A timeout (default 600 seconds per file, adjustable with `--timeout-seconds`)
+ends the local wait. The run may still complete on the
 service. Consult the recorded IDs before submitting again. Extracts expire
 according to the service's default retention policy.
 
@@ -43,7 +48,8 @@ and pipe or HTML tables. Use HTML `rowspan` and `colspan` for merged cells.
 
 For a page with only verified table or formula labels, use an object like
 `{"scope":"math","markdown":"$G = 24 + 8$"}`. The allowed scopes are `tables`
-and `math`. Keep the PDF bytes, labels, page selection and scoring version the
+and `math`. A table-only reference should label every table on the page.
+Keep the PDF bytes, labels, page selection and scoring version the
 same for every parser. Include a manifest record for every PDF you submit so
 failed documents remain in the comparison.
 

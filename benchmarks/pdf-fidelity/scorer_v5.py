@@ -25,6 +25,7 @@ computed with page furniture (running headers, footers, page numbers) stripped f
 """
 import html
 import json
+from math import isfinite
 import re
 import unicodedata
 from collections import Counter
@@ -71,6 +72,7 @@ MEANING = set('=+<>/\u00b1\u00d7*%#@&~^')
 CONFUSABLE = str.maketrans({'b': '8', 'o': '0', 'q': '0', 'l': '1', 'i': '1', '|': '1', 's': '5', 'z': '2', 'g': '6'})
 BANG_MAP = str.maketrans({'!': '1', 'l': '1', 'i': '1', '|': '1'})
 NUM_RE = re.compile(r'\d[\d.,]*\d|\d')
+DIGIT_GROUP_SPACE = re.compile(r'(?<=\d)[\u00a0\u202f\u2009 \'\u2019](?=\d{3}(?!\d))')
 CURRENCY = '$\u20ac\u00a3\u00a5\u20b9\u20a9\u20bd'
 CURRENCY_CODES = {'usd', 'eur', 'gbp', 'chf', 'jpy', 'cad', 'aud', 'inr', 'cny', 'us', 'ca', 'a', 'c', 'rs', 'rs.', 'r'}
 # scale words; `mm` is millimetres, never "million" (v5.0 read it as a scale, so 5 mm = 5 cm scored 1.0)
@@ -226,10 +228,14 @@ def parse_number(s, locale='.'):
         return None
     if LINE_CODE.fullmatch(t) and t[-1] not in 'kKMB':
         return None
-    t = re.sub(r'(?<=\d)[\u00a0\u202f\u2009 \'\u2019](?=\d{3}(?!\d))', '', t)
+    t = DIGIT_GROUP_SPACE.sub('', t)
     m = re.fullmatch(r'([-+\u2212]?\d+(?:\.\d+)?)\s*(?:[eE]([-+\u2212]?\d+)|[x\u00d7]\s*10\^?\(?([-+\u2212]?\d+)\)?)', t)
     if m:   # scientific notation: 1.2e-5, 1.2 x 10^-5 (NFKC turns a superscript exponent into digits)
-        v = float(m.group(1).replace('\u2212', '-')) * 10 ** int((m.group(2) or m.group(3)).replace('\u2212', '-'))
+        mantissa = m.group(1).replace('\u2212', '-')
+        exponent = (m.group(2) or m.group(3)).replace('\u2212', '-')
+        v = float(f'{mantissa}e{exponent}')
+        if not isfinite(v) or (v == 0 and float(mantissa) != 0):
+            return None
         return frozenset({abs(v)}), v < 0, ''
     found = NUM_RE.findall(t)
     if len(found) != 1:
@@ -328,12 +334,14 @@ def numeric_credit(g, p, ctx='', ident=False):
     Identifiers and years have no near misses: any other value is ID_ERROR."""
     gc, pc = _sides(ctx)
     ge, pe = _effective(g, gc), _effective(p, pc)
+    if not all(isfinite(value) for value in (*ge, *pe)):
+        return 0.0, 'wrong'
+    if ident:
+        return (1.0, 'equal') if any(a == b for a in ge for b in pe) else (ID_ERROR, 'id_error')
     if any(abs(a - b) <= 1e-9 * max(1.0, abs(a)) for a in ge for b in pe):
         return 1.0, 'equal'
     if any(abs(a + b) <= 1e-9 * max(1.0, abs(a)) and a for a in ge for b in pe):
         return SIGN_FLIP, 'sign_flip'
-    if ident:
-        return ID_ERROR, 'id_error'
     a, b = ge[0], pe[0]
     rel = abs(a - b) / max(abs(a), 1e-9)
     return WRONG_NUMBER_MAX / (1 + rel / REL_SCALE), 'digit_error'
@@ -374,6 +382,22 @@ def token_credit(g, p, ident=False):
     return (0.5 * r, 'fuzzy') if r >= FUZZY_FLOOR else (0.0, 'wrong')
 
 
+def identifier_credit(gold, pred):
+    def canonical(text):
+        text = text.replace('\u2212', '-')
+        # Allow conventional integer digit groups without rounding the identifier.
+        if re.fullmatch(r'[+-]?\d{1,3}(?P<sep>[,.])\d{3}(?:(?P=sep)\d{3})*', text):
+            text = text.replace(',', '').replace('.', '')
+        return text
+
+    g, p = canonical(gold), canonical(pred)
+    if g == p:
+        return 1.0, 'equal', None
+    if g.isdecimal() and p.isdecimal() and g.lstrip('0') == p.lstrip('0'):
+        return LEADING_ZEROS, 'id_error', None
+    return ID_ERROR, 'id_error', None
+
+
 def cell_credit(g, p, ctx='', locale='.'):
     """(credit, kind, unit_ok) for a gold cell against a predicted cell. `ctx` is the header context of the gold
     cell (its column headers, the header rows and its row labels) where a stated unit or scale lives: a string shared
@@ -400,11 +424,12 @@ def cell_credit(g, p, ctx='', locale='.'):
             graw = NUM_RE.search(g).group(0) if NUM_RE.search(g) else ''
             praw = NUM_RE.search(p).group(0) if NUM_RE.search(p) else ''
             year = is_year(next(iter(ng[0])), graw) and is_year(next(iter(np_[0])), praw) and not ng[2] and not np_[2]
-            lead0 = re.fullmatch(r'0\d+', graw or '-') is not None   # 00123: amounts never carry leading zeros
-            idlike = (ident or year or lead0) and not ng[2] and re.fullmatch(r'\d+', graw or '-') is not None
-            if idlike and graw != praw and graw.lstrip('0') == praw.lstrip('0'):
-                return LEADING_ZEROS, 'id_error', None
-            credit, kind = numeric_credit(ng, np_, ctx, ident=idlike)
+            gold_id = DIGIT_GROUP_SPACE.sub('', g)
+            pred_id = DIGIT_GROUP_SPACE.sub('', p)
+            lead0 = re.fullmatch(r'0\d+', gold_id) is not None
+            if ident or ((year or lead0) and not ng[2] and not np_[2]):
+                return identifier_credit(gold_id, pred_id)
+            credit, kind = numeric_credit(ng, np_, ctx)
             gs, gu = split_unit(ng[2])
             ps, pu = split_unit(np_[2])
             if not ng[2] and not np_[2]:

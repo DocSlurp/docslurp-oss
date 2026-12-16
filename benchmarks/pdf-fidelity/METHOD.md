@@ -19,7 +19,9 @@ Each summary mean weights its applicable pages equally. Null components do
 not contribute to the mean or its denominator. Missing outputs contribute
 their empty-output scores. Partial references contribute only the requested
 component (and applicable table diagnostics) and use that component as
-`quality`. The `hallucGate` mean is the fraction of applicable pages that pass.
+`quality`. A table-only reference needs every table on the page because
+unlabeled tables can reduce precision. The `hallucGate` mean is the fraction
+of applicable pages that pass.
 Inspect failure counts alongside it, since an empty prediction invents no words.
 
 ## Page components

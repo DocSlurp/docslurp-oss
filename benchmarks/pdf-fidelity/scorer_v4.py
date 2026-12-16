@@ -41,6 +41,8 @@ PLAIN_SCRIPTS = contextvars.ContextVar('plain_scripts', default=False)
 # `<sup>` written with an invisible character or an escape so it shows as text: `<\u200bsup>`, `\<sup\>`, `&lt;sup&gt;`
 SCRIPT_TAG = re.compile(r'(?:<|\\<|&lt;)[\u200b-\u200d\u2060\ufeff]*(?P<close>/)?[\u200b-\u200d\u2060\ufeff]*(?P<tag>su[bp])\b[^<>&]*?(?:\\?>|&gt;)', re.I)
 PH_MATH, PH_TABLE, PH_CLOSE = '\ue010', '\ue011', '\ue012'
+# Reserve these three parser markers in source text, including HTML numeric entities.
+SOURCE_PLACEHOLDERS = re.compile(f'[{PH_MATH}{PH_TABLE}{PH_CLOSE}]' + r'|&#(?:0*5736[012](?![0-9])|x0*e01[012](?![0-9a-f]));?', re.I)
 QUALITY = ['content', 'order', 'paragraphs', 'tables', 'math', 'headings']
 EVIDENCE_FULL = {'paragraphs': 3, 'headings': 2, 'tables': 12, 'math': 4}
 GATE_RATE, GATE_RUN = 0.05, 8   # hallucination gate: token rate and longest invented run (words)
@@ -341,6 +343,7 @@ class Doc:
         return ' '.join(fold(text).split())
 
     def _parse(self, md):
+        md = SOURCE_PLACEHOLDERS.sub(' ', md)
         md = md.replace('\r\n', '\n').replace('\r', '\n').replace('\f', '\n\n')
         md = strip_leaders_outside_math(md)   # v3.5 dot-leader handling, both sides
         md = re.sub(r'<!--[\s\S]*?-->', ' ', md)

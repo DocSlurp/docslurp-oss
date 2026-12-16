@@ -5,6 +5,19 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 
+const qualities = ["fastest", "auto", "smartest"];
+const visuals = ["none", "figures", "charts", "charts-ai"];
+
+function extractionSettings(extraction) {
+  if (!qualities.includes(extraction?.quality)) return null;
+  return {
+    quality: extraction.quality,
+    visuals: visuals.includes(extraction.visuals) ? extraction.visuals : null,
+    readsPages: typeof extraction.readsPages === "boolean" ? extraction.readsPages : null,
+    legacy: extraction.legacy === true,
+  };
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -21,7 +34,7 @@ async function main() {
   }
   const [input, output] = positionals;
   const timeout = Number(values["timeout-seconds"]);
-  if (positionals.length !== 2 || !["fastest", "auto", "smartest"].includes(values.quality) ||
+  if (positionals.length !== 2 || !qualities.includes(values.quality) ||
       !Number.isInteger(timeout) || timeout < 1 || timeout > 86_400) {
     throw new Error("Invalid arguments. See --help.");
   }
@@ -41,7 +54,7 @@ async function main() {
   if (new Set(targets.map(name => name.toLowerCase())).size !== targets.length) {
     throw new Error("PDF names produce conflicting Markdown filenames.");
   }
-  await mkdir(output);
+  await mkdir(output, { mode: 0o700 });
   const journal = join(output, "run.jsonl");
   await writeFile(join(output, "settings.json"), JSON.stringify({
     quality: values.quality, project: values.project ?? null, apiOrigin: base.origin,
@@ -81,12 +94,14 @@ async function main() {
       record.runId = accepted.run?.id;
       record.extractId = accepted.extract?.id;
       record.documentId = accepted.documents?.[0]?.id;
+      record.extraction = extractionSettings(accepted.run?.extraction);
       await log({ ...record, status: "accepted" });
       if (!record.runId || !record.documentId) throw new Error("Response did not identify the run and document.");
 
       stage = "poll";
       for (;;) {
         const { run } = await api(`/v1/runs/${encodeURIComponent(record.runId)}/progress`, signal);
+        record.extraction = extractionSettings(run.extraction) ?? record.extraction;
         const terminalFailures = ["failed", "paused", "cancelled", "dead-letter"];
         if (terminalFailures.includes(run.status) || terminalFailures.includes(run.controlState)) {
           throw new Error("Run stopped before completion.");
@@ -101,15 +116,22 @@ async function main() {
       const link = detail.artifacts?.find(artifact => artifact.slot === `${record.documentId}:markdown`)?.url;
       if (!link) throw new Error("No Markdown artifact was returned.");
       const url = new URL(link, base);
-      const sameOrigin = url.origin === base.origin;
-      if (!sameOrigin && url.protocol !== "https:") throw new Error("Invalid artifact URL.");
-      const response = await fetch(url, { signal, headers: sameOrigin ? headers : undefined });
+      if (url.origin !== base.origin || url.protocol !== base.protocol ||
+          url.username || url.password || !url.pathname.startsWith("/v1/files/")) {
+        throw new Error("Expected a Markdown artifact on the configured API's file proxy.");
+      }
+      const response = await fetch(url, { signal, headers, redirect: "error" });
       if (!response.ok) throw new Error(`Artifact HTTP ${response.status}`);
       const markdown = new TextDecoder("utf-8", { fatal: true }).decode(await response.arrayBuffer());
       stage = "save";
       await writeFile(join(output, targets[index]), markdown, { flag: "wx" });
       await log({ ...record, status: "completed", output: targets[index], elapsedMs: Math.round(performance.now() - started) });
       console.log(`Saved ${JSON.stringify(name)}`);
+      const effectiveQuality = record.extraction?.legacy ? null : record.extraction?.quality;
+      if (effectiveQuality !== values.quality) {
+        failures++;
+        console.error(`${JSON.stringify(name)} ran with quality ${effectiveQuality ?? "unverified"} (requested ${values.quality}).`);
+      }
     } catch (error) {
       failures++;
       const reason = signal.aborted ? "timeout" : error.message.replace(/https?:\/\/\S+/g, "[URL]");

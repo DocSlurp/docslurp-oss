@@ -87,7 +87,7 @@ def benchmark(reference_path, predictions, output):
     unlisted = found - {target for _, target, _ in references}
     if unlisted:
         raise ValueError("Markdown outputs without manifest entries: " + ", ".join(sorted(unlisted)))
-    output.mkdir()
+    output.mkdir(mode=0o700)
     values = {key: [] for key in METRICS}
     counts = Counter()
     ungraded = 0
