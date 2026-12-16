@@ -9,7 +9,7 @@ import type { Config } from "../config.js";
 import { MemoryVisionAttemptBackend, VisionGuardStopError, VisionRunGuard, type VisionGuardConfig } from "../lib/vision-attempt-guard.js";
 import { fetchWithProviderRetry, ProviderConcurrencyLimiter, ProviderRetryableError } from "../lib/provider-retry.js";
 import { CommandRunner } from "../tools/runner.js";
-import { executeVisionRuntime } from "../tools/vision-runtime.js";
+import { executeVisionRuntime, resolveVisionPromptTemplate } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, resetStreamingSupportForTest } from "../tools/vision-stream.js";
 
 /**
@@ -39,15 +39,15 @@ afterEach(() => {
 });
 
 /** One page read through a gate of the run's guard, settled afterwards like the stage does. */
-async function read(pageNumber = 1) {
+async function read(pageNumber = 1, prompt?: string, options: { boundedTablePdf?: true; promptText?: string } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
   const gate = guard.call({ documentId: "doc", pageNumber, purpose: "page" });
   try {
     return await executeVisionRuntime({
-      imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ profile: "open-weights-hosted" }),
-      cfg, runner: new CommandRunner(), privacyMode: "standard", gate,
+      imagePath, outputPath: `${imagePath}.json`, vision: visionConfigSchema.parse({ profile: "open-weights-hosted", prompt }),
+      cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...options,
     });
   } finally {
     await gate.finish();
@@ -82,6 +82,41 @@ function stubFetch(responses: Array<() => Response>) {
 }
 
 describe("vision request admission", () => {
+  it.each([
+    ["ocr", "table-region", "on", true],
+    ["ocr", "scan-tables", "on", true],
+    ["ocr", "table-region", undefined, false],
+    ["ocr", "scan-tables", "off", false],
+    ["ocr", "mixed-raster-region", "on", false],
+    ["rich", "table-region", "on", false],
+    ["fast", "scan-tables", "on", false],
+    [null, "scan-tables", "on", false],
+  ] as const)("scopes compact tables to Auto (%s, %s, %s)", async (pageClass, prompt, flag, compact) => {
+    vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", flag);
+    guard = new VisionRunGuard({ id: "run-1", orgId: "org-1", pageClass: () => pageClass }, config, backend);
+    let sent: string | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      sent = JSON.parse(String(init.body)).messages[1].content[0].text;
+      return plain();
+    }));
+    await read(1, prompt, { boundedTablePdf: true });
+    const base = resolveVisionPromptTemplate(prompt);
+    expect(sent).toBe(compact ? "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. " + base : base);
+  });
+
+  it("keeps custom prompts and ordinary Auto page requests outside the compact region path", async () => {
+    vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", "on");
+    guard = new VisionRunGuard({ id: "run-1", orgId: "org-1", pageClass: () => "ocr" }, config, backend);
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(String(init.body)).messages[1].content[0].text);
+      return plain();
+    }));
+    await read(1, "table-region");
+    await read(2, "scan-tables", { boundedTablePdf: true, promptText: "Use my custom instructions." });
+    expect(sent).toEqual([resolveVisionPromptTemplate("table-region"), "Use my custom instructions."]);
+  });
+
   it("an interrupted stream consumes its admission and keeps its streamed output in the billed usage", async () => {
     const streamed = "# Heading\n\n" + "Readable streamed paragraph text. ".repeat(40);
     stubFetch([() => sse([delta(streamed.slice(0, 600)), delta(streamed.slice(600))], "error")]);
