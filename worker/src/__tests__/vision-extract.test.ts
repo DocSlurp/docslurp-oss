@@ -1351,3 +1351,58 @@ it("limits additive table reads to detected mixed visual tables on eligible PDFs
   for (const source of ["scan", "text", undefined]) expect(isCaptionTableRegion({ kind: "table", source })).toBe(false);
   expect(isCaptionTableRegion({ kind: "figure", source: "grid" })).toBe(false);
 });
+
+it("caps optional additive caption table crops at CAPTION_TABLE_REGION_ORG_SHARE while reserving headroom for requested captions", async () => {
+  const { CAPTION_TABLE_REGION_ORG_SHARE } = await import("../stages/caption-policy.js");
+  const { decideVisionAdmission, resolveVisionGuardConfig } = await import("../lib/vision-attempt-guard.js");
+
+  const config = { ...resolveVisionGuardConfig({}), orgLimitCents: 100 };
+  const snapshot = (orgCents: number) => ({
+    scoped: true, pageAttempts: 0, ownPageAttempts: 0, runAttempts: 0, runFailures: 0,
+    orgCents, orgSettledCents: orgCents, routeOverruns: 0, routeCorrection: 1,
+  });
+  const tableCrop = { documentId: "d1", pageNumber: 2, purpose: "region" as const, orgShare: CAPTION_TABLE_REGION_ORG_SHARE };
+  const requestedCaption = { documentId: "d1", pageNumber: 3, purpose: "page" as const };
+
+  // Below the share cap, optional caption table crops are admitted.
+  expect(decideVisionAdmission(snapshot(70), tableCrop, config, 4)).toBeNull();
+  // Crossing the share cap refuses optional caption table crops with non-sticky org-share-limit.
+  expect(decideVisionAdmission(snapshot(73), tableCrop, config, 4)).toMatchObject({ reason: "org-share-limit", sticky: false });
+  // Requested captions still use the reserved 25% headroom up to orgLimitCents.
+  expect(decideVisionAdmission(snapshot(73), requestedCaption, config, 4)).toBeNull();
+  expect(decideVisionAdmission(snapshot(95), requestedCaption, config, 4)).toBeNull();
+  expect(decideVisionAdmission(snapshot(97), requestedCaption, config, 4)).toMatchObject({ reason: "org-attempt-limit", sticky: true });
+
+  // Verify readTableRegion forwards orgShare only for additive caption table crops, not transcription table reads.
+  const calls: Array<{ purpose?: string; limits?: Record<string, unknown> }> = [];
+  const stage = new VisionExtractStage({} as never, {} as never, {} as never, {} as never);
+  (stage as unknown as { callVisionOnImage: (...args: unknown[]) => Promise<unknown> }).callVisionOnImage = async (
+    _state, _doc, _vision, _img, _sig, _sink, purpose, limits,
+  ) => {
+    calls.push({ purpose: purpose as string, limits: limits as Record<string, unknown> });
+    return { pageNumber: 2, text: "", runtime: "remote", provider: "p", model: "m", prompt: "table-region", baseUrl: "", latencyMs: 1, inputTokens: 1, outputTokens: 1, costCents: 0 };
+  };
+
+  const doc = { id: "doc-1", mimeType: "application/pdf", filename: "a.pdf" } as never;
+  const region = { kind: "table" as const, source: "raster" as const, x: 0, y: 0, width: 1, height: 1 };
+  const image = { imagePath: "/tmp/p2.png", mimeType: "image/png", pageNumber: 2 };
+  const readTableRegion = (stage as unknown as {
+    readTableRegion: (...args: unknown[]) => Promise<unknown>;
+  }).readTableRegion.bind(stage);
+
+  const captionPipeline = normalizePipelineFeatures({
+    visionFallback: true, ladder: { maxRung: "intelligent" },
+    vision: { prompt: "image-label", captionVariant: "optimized" },
+  });
+  await readTableRegion(WorkflowState.create({ id: "r-cap", orgId: "org-1", pipeline: captionPipeline } as never, []), doc, { model: "m" }, region, image, async () => new Map());
+
+  const transcribePipeline = normalizePipelineFeatures({
+    visionFallback: true, ladder: { maxRung: "intelligent" },
+  });
+  await readTableRegion(WorkflowState.create({ id: "r-tx", orgId: "org-1", pipeline: transcribePipeline } as never, []), doc, { model: "m" }, region, image, async () => new Map());
+
+  expect(calls).toEqual([
+    { purpose: "region", limits: { orgShare: CAPTION_TABLE_REGION_ORG_SHARE } },
+    { purpose: "region", limits: {} },
+  ]);
+});
