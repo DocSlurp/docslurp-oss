@@ -62,7 +62,7 @@ import {
   defaultPythonPoolEnvAllowlist,
   vectorBackendEnvAllowlist,
 } from "./process-env.js";
-import { currentPerfContext, pushPerfMetric, pushUsageEvent } from "../lib/perf-context.js";
+import { attributeToCurrentDocument, currentPerfContext, pushPerfMetric, pushUsageEvent } from "../lib/perf-context.js";
 import { HungWorkError } from "../lib/hung-work.js";
 import type { UsageEvent } from "../models.js";
 import { noteWorkProgress, resolveCommandTimeoutMs } from "../lib/work-progress.js";
@@ -2294,7 +2294,9 @@ export class CommandRunner {
         let onStart!: () => void;
         const started = new Promise<void>((resolve) => (onStart = resolve));
         // Bound to this stage's context: a pooled VM's idle time is recorded in this stage's ledger when the VM is reaped.
-        const recordUsage = AsyncResource.bind((event: UsageEvent) => recordRemoteUsage(event));
+        // That time follows the VM, not this document: the time after a pooled VM's last command is stage-level, so it is
+        // recorded without naming a document (recordRemoteUsage `stageLevel`).
+        const recordUsage = AsyncResource.bind((event: UsageEvent) => recordRemoteUsage(event, { stageLevel: true }));
         // The run's organization travels with every remote command: a scanner session runs only its own organization's.
         const orgId = currentPerfContext()?.orgId;
         const remote = session.run({ ...command, ...(documentId ? { affinityKey: documentId } : {}), ...(orgId ? { tenantKey: orgId } : {}) }, signal, { onStart, recordUsage });
@@ -2534,7 +2536,7 @@ export class CommandRunner {
           },
         });
         pushUsageEvent(
-          buildLocalComputeUsageEvent({
+          attributeToCurrentDocument(buildLocalComputeUsageEvent({
             metric: "parser-process",
             profile: deploymentProfile,
             costRollup: "included",
@@ -2552,7 +2554,7 @@ export class CommandRunner {
               memoryMeasurement:
                 sampledMemoryGbSeconds > 0 ? "sampled" : "peak-rss-proxy",
             },
-          }),
+          })),
         );
         if (peakCpuPercent > 0) {
           pushPerfMetric({
@@ -3182,8 +3184,13 @@ export function buildSandboxCommand(args: {
  * Record a remote provider's cost in the enclosing stage's usage ledger, tagged with its scope. Without a stage context
  * there is no ledger to hold it: the cost would vanish from `usage_events`, so it is logged loudly and counted
  * (`docslurp.usage.unrecorded`) for the provider-cost loss alert.
+ *
+ * The event also names the document whose stage code issued the command (`metadata.documentId`, attributeToCurrentDocument)
+ * when the context is a single document's; that is a label on the measured event, never a split of it. `stageLevel` marks
+ * cost that belongs to no one command (a pooled VM's idle and terminate time, delivered later through
+ * `SandboxRunHooks.recordUsage`): it stays unattributed rather than land on whichever document ran last.
  */
-export function recordRemoteUsage(usage: UsageEvent): void {
+export function recordRemoteUsage(usage: UsageEvent, options: { stageLevel?: boolean } = {}): void {
   const context = currentPerfContext();
   // A context without a usage ledger (an isolation-only context of a deferred activity) is as unrecorded as none.
   if (!context?.pushUsage) {
@@ -3194,7 +3201,8 @@ export function recordRemoteUsage(usage: UsageEvent): void {
     recordUnrecordedUsageTelemetry({ provider: usage.provider, model: usage.model, metric: usage.metric, costCents: Number(usage.costCents) || 0, reason: "no-perf-context" });
     return;
   }
-  pushUsageEvent({ ...usage, metadata: { ...usage.metadata, scope: context.scope, stage: context.stageName } });
+  const scoped = { ...usage, metadata: { ...usage.metadata, scope: context.scope, stage: context.stageName } };
+  pushUsageEvent(options.stageLevel ? scoped : attributeToCurrentDocument(scoped));
 }
 
 export function isVectorBackendCommand(commandArgs: string[], scriptsDir: string): boolean {

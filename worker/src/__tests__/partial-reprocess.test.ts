@@ -201,10 +201,12 @@ describe("partial reprocess", () => {
 
     // Only executed stages are billed: no usage copied from the source run, and
     // local compute only for embed and index.
-    const usage = await sql<{ metric: string; stage: string | null }[]>`
-      select metric, metadata->>'stage' as stage from usage_events where run_id = 'run-re' order by metric, stage
+    const usage = await sql<{ metric: string; stage: string | null; document: string | null }[]>`
+      select metric, metadata->>'stage' as stage, metadata->>'documentId' as document from usage_events where run_id = 'run-re' order by metric, stage
     `;
     expect(usage.filter((row) => row.metric === "worker-stage").map((row) => row.stage).sort()).toEqual(["embed", "index", "quarantine"]);
+    // A stage over one document measured that document's time: its compute events name it, and bill nothing more.
+    expect(usage.filter((row) => row.metric === "worker-stage").map((row) => row.document)).toEqual(["re", "re", "re"]);
     expect(usage.map((row) => row.metric)).not.toContain("vision-tokens");
     expect(usage.filter((row) => row.metric === "embedding-tokens")).toHaveLength(1);
 

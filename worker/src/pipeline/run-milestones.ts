@@ -137,11 +137,25 @@ export function resetRunMilestoneMemory(): void {
   finalStages.clear();
 }
 
+type WorkloadSource = Partial<Pick<WorkflowState["run"], "projectId" | "stats">>;
+type Workload = "benchmark" | "other" | "unclassified";
+
+/** Only operator-selected project and API key IDs classify traffic. Emit no identifiers. */
+export function runWorkload(run: WorkloadSource): Workload {
+  const list = (raw?: string) => (raw ?? "").split(",").map(value => value.trim()).filter(Boolean);
+  const projects = list(process.env.DOCSLURP_BENCHMARK_PROJECT_IDS);
+  const keys = list(process.env.DOCSLURP_BENCHMARK_API_KEY_IDS);
+  if (!projects.length && !keys.length) return "unclassified";
+  const key = run.stats?.apiKeyId;
+  return (run.projectId && projects.includes(run.projectId)) || (typeof key === "string" && keys.includes(key))
+    ? "benchmark" : "other";
+}
+
 /**
  * Records a run's terminal outcome once: the `outcome_recorded_at` stamp makes a retried terminal activity, or a late
  * one that the store ignored, record nothing. Cancelled runs are not counted.
  */
-export async function noteRunOutcome(store: RunMilestoneStore | undefined, run: { id: string; createdAt: Date; pagesTotal: number },
+export async function noteRunOutcome(store: RunMilestoneStore | undefined, run: WorkloadSource & { id: string; createdAt: Date; pagesTotal: number },
   outcome: "completed" | "completed_with_failures" | "failed", failedStage?: string): Promise<void> {
   if (!store) return;
   try {
@@ -173,10 +187,11 @@ export function noteRunEtaActual(runId: string, hit: RunMilestoneHit, outcome: s
  * A run reached a terminal state: `docslurp.run.outcomes` (count), `docslurp.run.duration` (seconds since acceptance)
  * and, for a run that completed, `docslurp.run.pages_per_minute` over the same window.
  */
-export function recordRunOutcome(run: { createdAt: Date; pagesTotal: number }, outcome: "completed" | "completed_with_failures" | "failed",
+export function recordRunOutcome(run: WorkloadSource & { createdAt: Date; pagesTotal: number }, outcome: "completed" | "completed_with_failures" | "failed",
   failedStage?: string): void {
+  const workload = runWorkload(run);
   const pages = pageCountBucket(run.pagesTotal);
-  recordPipelineTelemetry("run.outcomes", 1, { outcome, pages, ...(failedStage ? { stage: metricStage(failedStage) } : {}) });
+  recordPipelineTelemetry("run.outcomes", 1, { outcome, pages, workload, ...(failedStage ? { stage: metricStage(failedStage) } : {}) });
   emitTelemetryLog({
     severityText: "info",
     body: "Worker rollout terminal run",
@@ -185,20 +200,25 @@ export function recordRunOutcome(run: { createdAt: Date; pagesTotal: number }, o
   });
   const seconds = secondsSinceAccepted(run);
   if (seconds === null) return;
-  recordPipelineTelemetry("run.duration", seconds, { outcome, pages }, "duration");
+  recordPipelineTelemetry("run.duration", seconds, { outcome, pages, workload }, "duration");
   if (outcome !== "failed" && run.pagesTotal > 0 && seconds > 0) {
-    recordPipelineTelemetry("run.pages_per_minute", run.pagesTotal / (seconds / 60), { pages }, "rate");
+    recordPipelineTelemetry("run.pages_per_minute", run.pagesTotal / (seconds / 60), { pages, workload }, "rate");
   }
 }
 
 /** `docslurp.document.stage.failures`: a document's stage failed for good, by stage and reviewed public failure code. */
-export function recordDocumentStageFailure(stage: string, code: string | undefined): void {
-  recordPipelineTelemetry("document.stage.failures", 1, { stage: metricStage(stage), code: code ?? "processing_failed" });
+export function recordDocumentStageFailure(stage: string, code: string | undefined, workload: Workload): void {
+  recordPipelineTelemetry("document.stage.failures", 1, { stage: metricStage(stage), workload, code: code ?? "processing_failed" });
+}
+
+/** Local strategy transitions only. Activity redelivery is tracked by Temporal. */
+export function recordStrategyOutcome(stage: string, outcome: "attempt_failed" | "scheduled" | "recovered" | "exhausted" | "interrupted", workload: Workload): void {
+  recordPipelineTelemetry("document.stage.strategy", 1, { stage: metricStage(stage), outcome, workload });
 }
 
 /** `docslurp.document.stage.retries`: a document's stage is being retried, by stage and reason. */
-export function recordDocumentStageRetry(stage: string, reason: string): void {
-  recordPipelineTelemetry("document.stage.retries", 1, { stage: metricStage(stage), reason });
+export function recordDocumentStageRetry(stage: string, reason: string, workload: Workload): void {
+  recordPipelineTelemetry("document.stage.retries", 1, { stage: metricStage(stage), reason, workload });
   emitTelemetryLog({
     severityText: "info",
     body: "Worker rollout stage retry",

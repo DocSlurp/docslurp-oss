@@ -25,11 +25,11 @@
  * cover the memory store everywhere and the Lua script when Redis is reachable.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync } from "node:fs";
 import { setOpenRouterProviderPolicyResolver } from "@docslurp/shared";
 
 import { pushPerfMetric } from "./perf-context.js";
 import { ProviderRetryableError, backoffDelayMs } from "./provider-retry.js";
+import { redisTcpSender, rewriteDockerRedisHostname, upstashSender, type SendCommand } from "./shared-redis.js";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -353,8 +353,6 @@ redis.call('PEXPIRE', KEYS[1], 3600000)
 return { tostring(factor), tostring(pause) }
 `;
 
-type SendCommand = (command: string[]) => Promise<unknown>;
-
 /** Redis-backed store over any transport that can send a raw command. */
 export class RedisProviderRateStore implements ProviderRateStore {
   readonly kind: string;
@@ -459,72 +457,6 @@ export class FallbackProviderRateStore implements ProviderRateStore {
   penalize(input: PenalizeInput): Promise<{ factor: number; pauseUntil: number }> {
     return this.attempt((store) => store.penalize(input));
   }
-}
-
-function upstashSender(url: string, token: string): SendCommand {
-  return async (command) => {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: JSON.stringify(command),
-      signal: AbortSignal.timeout(2_000),
-    });
-    const payload = (await response.json().catch(() => ({}))) as { result?: unknown; error?: string };
-    if (payload.error) throw new Error(payload.error);
-    if (!response.ok) throw new Error(`Upstash Redis returned ${response.status}`);
-    return payload.result;
-  };
-}
-
-function redisTcpSender(rawUrl: string): SendCommand {
-  type Client = { isOpen: boolean; connect(): Promise<unknown>; sendCommand(args: string[]): Promise<unknown>; on(event: string, cb: (error: unknown) => void): unknown };
-  let client: Client | null = null;
-  let connecting: Promise<Client> | null = null;
-  const connect = async (): Promise<Client> => {
-    if (client?.isOpen) return client;
-    if (!connecting) {
-      connecting = (async () => {
-        const { createClient } = await import("redis");
-        const created = createClient({
-          url: rawUrl,
-          socket: { connectTimeout: 2_000, reconnectStrategy: (retries: number) => Math.min(retries * 500, 5_000) },
-        }) as unknown as Client;
-        created.on("error", () => { /* surfaced through command failures */ });
-        await created.connect();
-        client = created;
-        return created;
-      })().finally(() => {
-        connecting = null;
-      });
-    }
-    return await connecting;
-  };
-  return async (command) => {
-    // The initial connect keeps retrying in the background; never let a caller wait on it.
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([
-        connect().then((active) => active.sendCommand(command)),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("redis command timed out")), 2_000); }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-}
-
-function rewriteDockerRedisHostname(rawUrl: string): string {
-  if (existsSync("/.dockerenv")) return rawUrl;
-  try {
-    const url = new URL(rawUrl);
-    if (url.hostname === "redis") {
-      url.hostname = "localhost";
-      return url.toString();
-    }
-  } catch {
-    return rawUrl;
-  }
-  return rawUrl;
 }
 
 /** Shared store from env (REST first, then TCP), wrapped with a local fallback. */

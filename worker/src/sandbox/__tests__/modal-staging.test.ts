@@ -11,6 +11,7 @@ import { resolveScriptsDir } from "../../tools/scripts-dir.js";
 import { buildModalUsageEvent, buildScannerSnapshot, modalResources, createModalProvider, modalVmIdleSeconds, modalVmParkSeconds, modalVmsPerActivity, modalVmsPerWorker, type ModalSdk } from "../providers/modal/index.js";
 import { CLAM_VOLUME_MOUNT } from "../providers/modal/clam-definition-volume.js";
 import { jobRootsChanged, jobRootsListingDigest, modalScannerRegions, registerScannerDrain, ScannerSnapshotCache, scannerRegistryPartition, scannerRegistryRecord, scannerSnapshotKey } from "../providers/modal/scanner.js";
+import { ModalWorkspaceAdmission } from "../providers/modal/workspace-admission.js";
 import { SessionStaging, type RemoteFs } from "../providers/modal/staging.js";
 import { SandboxConfigError, SandboxInfrastructureError, SandboxOutputError, SandboxRunError } from "../types.js";
 
@@ -420,6 +421,7 @@ function fakeSdk(
   const state = {
     terminate: 0,
     lateTerminate: 0,
+    terminateWaits: [] as unknown[],
     hardened: 0,
     readsAsUser: 0,
     leftoverKills: 0,
@@ -468,7 +470,8 @@ function fakeSdk(
   });
   const sandbox = {
     sandboxId: "sb-test",
-    terminate: async () => {
+    terminate: async (options?: { wait?: boolean }) => {
+      state.terminateWaits.push(options);
       state.terminate++;
       if (opts.terminateHangs) await new Promise(() => {});
       await opts.terminateGate;
@@ -628,7 +631,7 @@ function fakeSdk(
           const vm = Number(id.slice(3));
           return {
             ...sandbox, sandboxId: id,
-            terminate: async () => { await sandbox.terminate(); state.terminatedAt[vm - 1] = Date.now(); },
+            terminate: async (options?: { wait?: boolean }) => { await sandbox.terminate(options); state.terminatedAt[vm - 1] = Date.now(); },
             exec: (argv: string[], params?: { timeoutMs?: number }) => sandbox.exec(argv, params, vm),
           };
         },
@@ -645,7 +648,7 @@ function fakeSdk(
           if ((options as { experimentalEnableSnapshot?: boolean }).experimentalEnableSnapshot) state.scannerEvents.push(`build-create:${vm}`);
           return {
             ...sandbox, sandboxId: `sb-${vm}`,
-            terminate: async () => { await sandbox.terminate(); state.terminatedAt[vm - 1] = Date.now(); state.scannerEvents.push(`terminate:${vm}`); },
+            terminate: async (options?: { wait?: boolean }) => { await sandbox.terminate(options); state.terminatedAt[vm - 1] = Date.now(); state.scannerEvents.push(`terminate:${vm}`); },
             exec: (argv: string[], params?: { timeoutMs?: number }) => sandbox.exec(argv, params, vm),
             experimentalSnapshot: async () => { state.snapshots++; state.scannerEvents.push(`snapshot:${vm}`); return { snapshotId: `sn-${vm}`, vm }; },
           };
@@ -657,7 +660,7 @@ function fakeSdk(
           state.restoredVms.push(vm);
           state.createdAt[vm - 1] = Date.now();
           state.scannerEvents.push(`restore:${vm}:${snapshot.snapshotId}`);
-          return { ...sandbox, sandboxId: `sb-${vm}`, terminate: async () => { await sandbox.terminate(); state.terminatedAt[vm - 1] = Date.now(); state.scannerEvents.push(`terminate:${vm}`); }, exec: (argv: string[], params?: { timeoutMs?: number }) => sandbox.exec(argv, params, vm) };
+          return { ...sandbox, sandboxId: `sb-${vm}`, terminate: async (options?: { wait?: boolean }) => { await sandbox.terminate(options); state.terminatedAt[vm - 1] = Date.now(); state.scannerEvents.push(`terminate:${vm}`); }, exec: (argv: string[], params?: { timeoutMs?: number }) => sandbox.exec(argv, params, vm) };
         },
       };
       close() {
@@ -1416,7 +1419,11 @@ describe("modal provider session lifecycle", () => {
       const provider = createModalProvider(async () => sdk);
       const opened = await provider.openSession({ ...config, vmsPerActivity: 2, vmIdleSeconds: 0.15 }, { activityId: "a" });
       const recorded: number[] = [];
-      const hooks = { recordUsage: (event: { metadata?: Record<string, unknown> }) => recorded.push(Number(event.metadata?.wallSeconds)) };
+      const gaps: number[] = [];
+      const hooks = { recordUsage: (event: { metadata?: Record<string, unknown> }) => {
+        recorded.push(Number(event.metadata?.wallSeconds));
+        if (event.metadata?.sharedIdle) gaps.push(Number(event.metadata.wallSeconds));
+      } };
       const metered: number[] = [];
       const run = async (key: string) => metered.push(Number((await opened.run!({ ...command, affinityKey: key }, undefined, hooks)).usage?.metadata?.wallSeconds));
       await new Promise((resolve) => setTimeout(resolve, 80)); // idle before the first command
@@ -1427,7 +1434,11 @@ describe("modal provider session lifecycle", () => {
       expect(state.terminate).toBe(2);
       const lifetime = state.createdAt.reduce((total, created, index) => total + (state.terminatedAt[index]! - created), 0) / 1000;
       const billed = [...metered, ...recorded].reduce((total, seconds) => total + seconds, 0);
-      expect(recorded).toHaveLength(2); // one tail per VM
+      // The eager VM waits before its first command. The second VM starts on demand.
+      expect(gaps).toHaveLength(2);
+      expect(gaps[0]).toBeGreaterThanOrEqual(0.07);
+      expect(gaps[1]).toBeGreaterThanOrEqual(0.05);
+      expect(recorded).toHaveLength(4); // prewarm, inter-command gap, two tails
       expect(Math.abs(billed - lifetime)).toBeLessThan(0.05);
       await opened.close();
     });
@@ -1454,7 +1465,9 @@ describe("modal provider session lifecycle", () => {
       const provider = createModalProvider(async () => sdk);
       const opened = await provider.openSession({ ...config, vmsPerActivity: 2, vmIdleSeconds: 60 }, { activityId: "a" });
       const recorded: unknown[] = [];
-      await opened.run!(command, undefined, { recordUsage: (event) => recorded.push(event) });
+      await opened.run!(command, undefined, { recordUsage: (event) => {
+        if (!event.metadata?.sharedIdle) recorded.push(event);
+      } });
       await opened.settle!();
       expect(state.terminate).toBe(1);
       expect(recorded).toHaveLength(1);
@@ -1493,7 +1506,9 @@ describe("modal provider session lifecycle", () => {
       const pooled = { ...config, vmsPerActivity: 1, vmsPerWorker: 1, vmIdleSeconds: 60 };
       const a = await provider.openSession(pooled, { activityId: "a" });
       const tails: number[] = [];
-      await a.run!(command, undefined, { recordUsage: (event) => tails.push(Number(event.metadata?.wallSeconds)) });
+      await a.run!(command, undefined, { recordUsage: (event) => {
+        if (!event.metadata?.sharedIdle) tails.push(Number(event.metadata?.wallSeconds));
+      } });
       const settling = a.settle!(); // terminate requested, not yet acknowledged
       const opening = provider.openSession(pooled, { activityId: "b" });
       await new Promise((resolve) => setTimeout(resolve, 120));
@@ -1516,7 +1531,9 @@ describe("modal provider session lifecycle", () => {
       const pooled = { ...config, vmsPerActivity: 1, vmsPerWorker: 1, vmIdleSeconds: 60, sessionTimeoutSeconds: 0.4 };
       const a = await provider.openSession(pooled, { activityId: "a" });
       const tails: number[] = [];
-      await a.run!(command, undefined, { recordUsage: (event) => tails.push(Number(event.metadata?.wallSeconds)) });
+      await a.run!(command, undefined, { recordUsage: (event) => {
+        if (!event.metadata?.sharedIdle) tails.push(Number(event.metadata?.wallSeconds));
+      } });
       await a.settle!();
       expect(state.lateTerminate).toBe(1); // retried on a fresh client, refused too
       expect(tails).toHaveLength(1);
@@ -2165,6 +2182,41 @@ describe("modal provider session lifecycle", () => {
       }
     });
 
+    it("carries a workspace slot through parking, adoption and a confirmed drain", async () => {
+      const { sdk, state } = fakeSdk();
+      const provider = createModalProvider(async () => sdk);
+      const operations: string[] = [];
+      const workspaceAdmission = new ModalWorkspaceAdmission("test", async (command) => {
+        operations.push(command[5]!);
+        return [1, 1, 0];
+      });
+      const options = { ...parkConfig, workspaceAdmission };
+      const a = await provider.openSession(options, { activityId: "a" });
+      await a.close();
+      expect(operations).toEqual(["claim", "started"]);
+      const b = await provider.openSession(options, { activityId: "b" });
+      await b.close();
+      expect(operations).toEqual(["claim", "started"]);
+      expect(state.createOptions).toHaveLength(1);
+      await provider.drain!();
+      expect(operations).toEqual(["claim", "started", "remove"]);
+    });
+
+    it("keeps the workspace slot when both provider termination attempts fail", async () => {
+      const { sdk, state } = fakeSdk({ terminateFails: true });
+      const provider = createModalProvider(async () => sdk);
+      const operations: string[] = [];
+      const workspaceAdmission = new ModalWorkspaceAdmission("test", async (command) => {
+        operations.push(command[5]!);
+        return [1, 1, 0];
+      });
+      const session = await provider.openSession({ ...config, workspaceAdmission }, { activityId: "a" });
+      await expect(session.close()).rejects.toThrow("terminate failed");
+      expect(state.terminateWaits).toEqual([{ wait: true }]);
+      expect(state.lateTerminate).toBe(1);
+      expect(operations).toEqual(["claim", "started"]);
+    });
+
     it("terminates a parked VM after its park window, and a later session creates a fresh one", async () => {
       const { sdk, state } = fakeSdk({ exec: async () => finished() });
       const provider = createModalProvider(async () => sdk);
@@ -2523,6 +2575,22 @@ describe("modal scanner sessions (quarantine Q1)", () => {
     // Every restored VM was terminated with its session.
     const restored = state.scannerEvents.filter((event) => event.startsWith("restore:")).map((event) => event.split(":")[1]);
     for (const vm of restored) expect(state.scannerEvents).toContain(`terminate:${vm}`);
+  });
+
+  it("takes separate workspace slots for building and restoring scanner VMs", async () => {
+    const { state, scanner } = open();
+    const operations: string[] = [];
+    const workspaceAdmission = new ModalWorkspaceAdmission("test", async (command) => {
+      operations.push(command[5]!);
+      return [1, 1, 0];
+    });
+    const options = { ...lifecycleConfig, workspaceAdmission };
+    const session = await scanner(undefined, options);
+    expect(state.snapshots).toBe(1);
+    expect(state.restores).toBe(1);
+    expect(operations).toEqual(["claim", "started", "remove", "claim", "started"]);
+    await session.close();
+    expect(operations.at(-1)).toBe("remove");
   });
 
   it("rebuilds scanner snapshots when the resource limits change", async () => {

@@ -649,6 +649,11 @@ export function createStageExecution(deps: {
             measurement: "allocated-capacity",
             processCpuSeconds: cpuSeconds,
             processPeakRssDeltaBytes: Math.max(0, peakRssDelta),
+            // A stage that ran one document spent its time on that document. With several, the time is shared and stays
+            // stage-level: no document gets a share we did not measure (the count lets a report say how many shared it).
+            ...(documents.length === 1 && documents[0] && (localObservation.pages ?? 0) > 0
+              ? { documentId: documents[0].id }
+              : { documents: documents.length }),
           },
         }));
         state.pendingPerformance.push(...buildLocalComputePerformanceEvents({

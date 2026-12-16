@@ -30,6 +30,7 @@ import { isPlainChildPath, SessionStaging, type RemoteEntry, type RemoteFs, type
 import { vmOnlyParsing } from "../../../lib/vm-only-parsing.js";
 import { defaultDocConcurrency, resolveActivityConcurrency } from "../../../concurrency.js";
 import { VmBudget } from "./vm-budget.js";
+import { createWorkspaceAdmissionReader, modalCreateFailure, workspaceCreateMiddleware, type ModalWorkspaceAdmission, type ModalWorkspaceLease } from "./workspace-admission.js";
 import {
   CLAMD_SELF_TEST_ARGV,
   clamdSelfTestArgv,
@@ -107,6 +108,8 @@ export interface ModalConfig {
   /** Memory a sandbox may grow to in MiB; defaults to `memoryMb`. */
   memoryLimitMb?: number;
   sessionTimeoutSeconds: number;
+  /** Shared workspace capacity. Unset keeps the self-hosted worker's process-local limits. */
+  workspaceAdmission?: ModalWorkspaceAdmission;
   /** Parser VMs one activity may run at once (modalVmsPerActivity); each runs one command at a time. */
   vmsPerActivity?: number;
   /** Parser VMs one worker process may run at once across its activities (modalVmsPerWorker). */
@@ -238,6 +241,7 @@ const PARKED_WIPE = "\u0000parked";
 /** A warm parser VM between sessions (createModalProvider, `parked`). */
 interface ParkedVm {
   sandboxId: string;
+  workspaceLease?: ModalWorkspaceLease;
   shape: string;
   lifetimeStart: number;
   createRequestedAt: number;
@@ -777,8 +781,10 @@ export async function buildScannerSnapshot(
   let abandoned = false;
   let createRequest: Promise<import("modal").Sandbox> | undefined;
   const resources = modalResources(config);
+  let workspaceLease: ModalWorkspaceLease | undefined;
   try {
-    createRequest = client.sandboxes.create(app, image, {
+    workspaceLease = await config.workspaceAdmission?.acquire("scanner-build", config.sessionTimeoutSeconds * 1000);
+    const create = () => client.sandboxes.create(app, image, {
       name,
       runtime: "vm",
       command: [...PARSER_VM_IDLE_COMMAND],
@@ -791,14 +797,16 @@ export async function buildScannerSnapshot(
       regions: config.scannerRegions ?? ["us"],
       experimentalEnableSnapshot: true,
     });
+    createRequest = workspaceLease ? workspaceLease.runCreate(create) : create();
     createRequest.then((late) => {
-      if (abandoned) void stopLateBuildVm(sdk, config, late, onUsage);
+      if (abandoned) void stopLateBuildVm(sdk, config, late, onUsage, workspaceLease);
     }, () => {});
     vm = await withDeadline(createRequest, CREATE_DEADLINE_MS);
     createdAt = Date.now();
     mark("created");
     const jobRoots = parserJobRoots();
     if ((await rootExec(vm, HARDEN_LINKS_ARGV, 10_000)).code !== 0) throw new Error("scanner VM kernel link protections could not be turned on");
+    void workspaceLease?.started();
     await rootExecChecked(vm, lockImageArgv(jobRoots), "scanner VM image paths are writable by the parser user", 120_000);
     await withDeadline(vm.filesystem.makeDirectory(CONTROL_DIR), 30_000);
     await rootExecChecked(vm, ["/bin/chmod", "0711", "--", CONTROL_DIR], "scanner VM control directory setup failed");
@@ -849,28 +857,41 @@ export async function buildScannerSnapshot(
     return { snapshot, listing: jobRootsListingDigest(after) };
   } catch (error) {
     console.error(`[parser-sandbox] provider=modal status=scanner-snapshot-failed signature_set=${spec.signatureSetHash.slice(0, 16)} ${steps.join(" ")}: ${safeMessage(config, error)}`);
-    if (!vm) {
-      // The create may still resolve (a deadline, not a refusal): its VM is stopped and metered when it does.
+    if (!vm && createRequest) {
+      // A transport failure can hide a VM Modal made. Both late arrival and
+      // lookup try to stop it, and a missing name leaves its lease held.
       abandoned = true;
-      // A transport failure can hide a VM Modal made: find it by name and stop it (council W #6), best effort.
-      await withDeadline(client.sandboxes.fromName(config.app, name), 10_000).then((orphan) => withDeadline(orphan.terminate(), TERMINATE_REQUEST_MS)).catch(() => {});
+      if (workspaceLease?.mayReleaseRejectedCreate(error)) await workspaceLease.release();
+      else {
+        const orphan = await withDeadline(client.sandboxes.fromName(config.app, name), 10_000).catch(() => undefined);
+        if (orphan && await terminateBuildVm(sdk, config, orphan)) await workspaceLease?.release();
+      }
     }
+    const failure = modalCreateFailure("scanner-build", error);
+    if (failure instanceof SandboxInfrastructureError) throw failure;
     throw new SandboxInfrastructureError(`modal scanner snapshot build failed: ${safeMessage(config, error)}`, undefined, { cause: error });
   } finally {
     if (vm) {
-      await terminateBuildVm(sdk, config, vm);
+      const stopped = await terminateBuildVm(sdk, config, vm);
       if (createdAt !== undefined) meterBuildVm(config, onUsage, (Date.now() - createdAt) / 1000);
+      if (stopped) await workspaceLease?.release();
     }
   }
 }
 
+/** A leased VM occupies its workspace slot until Modal observes its exit. */
+async function stopVm(vm: import("modal").Sandbox, waitForExit: boolean): Promise<void> {
+  if (waitForExit) await withDeadline(vm.terminate({ wait: true }), TERMINATE_REQUEST_MS);
+  else await withDeadline(vm.terminate(), TERMINATE_REQUEST_MS);
+}
+
 /** Stop a build VM: on the build's client, then once more on a fresh one (the session that owned the client may be gone). */
 async function terminateBuildVm(sdk: ModalSdk, config: ModalConfig, vm: import("modal").Sandbox): Promise<boolean> {
-  try { await withDeadline(vm.terminate(), TERMINATE_REQUEST_MS); return true; } catch { /* retried below */ }
+  try { await stopVm(vm, !!config.workspaceAdmission); return true; } catch { /* retried below */ }
   let fresh: InstanceType<ModalSdk["ModalClient"]> | undefined;
   try {
     fresh = new sdk.ModalClient({ tokenId: config.tokenId, tokenSecret: config.tokenSecret });
-    await withDeadline(new sdk.Sandbox(fresh, vm.sandboxId).terminate(), TERMINATE_REQUEST_MS);
+    await stopVm(new sdk.Sandbox(fresh, vm.sandboxId), !!config.workspaceAdmission);
     return true;
   } catch (error) {
     console.error(`[parser-sandbox] provider=modal status=scanner-build-terminate-unconfirmed: ${safeMessage(config, error)}; its lifetime bound still applies`);
@@ -889,16 +910,24 @@ function meterBuildVm(config: ModalConfig, onUsage: (event: UsageEvent | undefin
  * A build VM whose create resolved after the build stopped waiting for it (deadline, or a failed name lookup): it never
  * ran anything, but it is a billed VM. Stop it and meter it from its arrival (correctness council Medium).
  */
-async function stopLateBuildVm(sdk: ModalSdk, config: ModalConfig, late: import("modal").Sandbox, onUsage: (event: UsageEvent | undefined) => void): Promise<void> {
+async function stopLateBuildVm(sdk: ModalSdk, config: ModalConfig, late: import("modal").Sandbox, onUsage: (event: UsageEvent | undefined) => void, workspaceLease?: ModalWorkspaceLease): Promise<void> {
   const arrived = Date.now();
   console.error(`[parser-sandbox] provider=modal status=scanner-build-late-vm: stopping a build VM that arrived after its deadline`);
-  await terminateBuildVm(sdk, config, late);
+  const stopped = await terminateBuildVm(sdk, config, late);
   meterBuildVm(config, onUsage, (Date.now() - arrived) / 1000);
+  if (stopped) await workspaceLease?.release();
 }
 
 export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSandboxProvider<ModalConfig> {
+  const admissions = new Set<ModalWorkspaceAdmission>();
+  const readWorkspaceAdmission = createWorkspaceAdmissionReader();
+
   async function loadClient(config: ModalConfig) {
     assertCredentials(config);
+    if (config.workspaceAdmission) {
+      if (draining) throw new SandboxInfrastructureError("modal workspace admission is shutting down", undefined, { sessionLevel: true });
+      admissions.add(config.workspaceAdmission);
+    }
     let sdk: ModalSdk;
     try {
       sdk = await loadSdk();
@@ -906,7 +935,11 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       throw new Error("modal package not installed");
     }
     try {
-      return { sdk, client: new sdk.ModalClient({ tokenId: config.tokenId, tokenSecret: config.tokenSecret }) };
+      return { sdk, client: new sdk.ModalClient({
+        tokenId: config.tokenId,
+        tokenSecret: config.tokenSecret,
+        ...(config.workspaceAdmission && { grpcMiddleware: [workspaceCreateMiddleware] }),
+      }) };
     } catch (error) {
       throw new Error(`modal client rejected configuration: ${safeMessage(config, error)}`);
     }
@@ -979,7 +1012,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
    * key at a time in this process (ScannerSnapshotCache).
    */
   function scannerSnapshotFor(sdk: ModalSdk, client: InstanceType<ModalSdk["ModalClient"]>, config: ModalConfig, scanner: ScannerSessionSpec): { key: string; snapshot: Promise<BuiltScannerSnapshot> } {
-    const key = scannerSnapshotKey(config, modalResources(config), config.scannerRegions ?? ["us"], scanner);
+    const snapshotKey = scannerSnapshotKey(config, modalResources(config), config.scannerRegions ?? ["us"], scanner);
+    // Restores inherit the source VM's timeout. Leased restores only use a
+    // snapshot whose source lifetime is the one reserved for the restored VM.
+    const key = config.workspaceAdmission ? `${snapshotKey}|timeout=${config.sessionTimeoutSeconds}` : snapshotKey;
     // The build serves every later organization's scans, so its VM time is platform cost, logged for SigNoz, never
     // recorded against the organization whose scan happened to trigger it (council L3).
     const snapshot = scannerSnapshots.get(key, async () => {
@@ -1018,7 +1054,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     const { cpuLimit, memoryLimitMiB } = modalResources(config);
     // Limits join the shape only when they differ from the request, so request == limit keeps today's shape.
     const limits = cpuLimit !== config.cpu || memoryLimitMiB !== config.memoryMb ? [cpuLimit, memoryLimitMiB] : [];
-    return JSON.stringify([config.app, config.imageId ?? config.image, config.cpu, config.memoryMb, ...limits, config.sessionTimeoutSeconds, config.tokenId, config.clamDefinitionsVolume]);
+    return JSON.stringify([config.app, config.imageId ?? config.image, config.cpu, config.memoryMb, ...limits, config.sessionTimeoutSeconds, config.tokenId, config.clamDefinitionsVolume, config.workspaceAdmission?.scope]);
   }
 
   /** A parked VM is adopted only while at least this much of its Modal lifetime remains. */
@@ -1074,7 +1110,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     const fresh = new entry.sdk.ModalClient({ tokenId: entry.config.tokenId, tokenSecret: entry.config.tokenSecret });
     let stopped = false;
     try {
-      await withDeadline(new entry.sdk.Sandbox(fresh, entry.sandboxId).terminate(), TERMINATE_REQUEST_MS);
+      await stopVm(new entry.sdk.Sandbox(fresh, entry.sandboxId), !!entry.workspaceLease);
       stopped = true;
     } catch (error) {
       console.warn(`[parser-sandbox] provider=modal status=parked-vm-terminate-unconfirmed reason=${reason}: ${safeMessage(entry.config, error)}`);
@@ -1084,7 +1120,11 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     const { cpuLimit, memoryLimitMiB } = modalResources(entry.config);
     const wallSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
     console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} basis=limit`);
-    if (stopped) { vmBudget.release(); return; }
+    if (stopped) {
+      vmBudget.release();
+      await entry.workspaceLease?.release();
+      return;
+    }
     // Unconfirmed: Modal's own lifetime limit stops it; its capacity stays taken until then (as an unconfirmed terminate).
     const lifetimeMs = entry.config.sessionTimeoutSeconds * 1000;
     setTimeout(() => vmBudget.release(), Math.max(0, entry.lifetimeStart + lifetimeMs + Math.min(LIFETIME_MARGIN_MS, lifetimeMs * 0.1) - Date.now())).unref();
@@ -1100,6 +1140,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         Omit<ModalConfig, "image"> & { image?: string; imageDigest?: string }
       >(configSchema, env);
       const image = resolveModalImage(config.image ?? defaultModalImage(env), imageDigest);
+      const workspaceAdmission = readWorkspaceAdmission(env);
+      if (workspaceAdmission && (!Number.isSafeInteger(config.sessionTimeoutSeconds) || config.sessionTimeoutSeconds < 1 || config.sessionTimeoutSeconds > 86_400)) {
+        throw new SandboxConfigError("DOCSLURP_MODAL_SESSION_TIMEOUT_SECONDS must be an integer between 1 and 86400 when Modal workspace admission is enabled");
+      }
       if (vmOnlyParsing(env) && !/@sha256:[a-f0-9]{64}$/i.test(image)) {
         throw new SandboxConfigError("production parser VM images must be pinned by sha256 digest");
       }
@@ -1112,7 +1156,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         console.warn("[parser-sandbox] provider=modal DOCSLURP_MODAL_MEMORY_LIMIT_MB is below DOCSLURP_MODAL_MEMORY_MB; using the request as the limit");
       }
       console.log(`[parser-sandbox] provider=modal status=resource-config cpu_request=${cpu} cpu_limit=${cpuLimit} memory_request_mib=${memoryMiB} memory_limit_mib=${memoryLimitMiB}`);
-      return { ...config, image, vmsPerActivity: modalVmsPerActivity(env), vmsPerWorker: modalVmsPerWorker(env), vmIdleSeconds: modalVmIdleSeconds(env), vmParkSeconds: modalVmParkSeconds(env), scannerRegions: modalScannerRegions(env),
+      return { ...config, image, workspaceAdmission, vmsPerActivity: modalVmsPerActivity(env), vmsPerWorker: modalVmsPerWorker(env), vmIdleSeconds: modalVmIdleSeconds(env), vmParkSeconds: modalVmParkSeconds(env), scannerRegions: modalScannerRegions(env),
         ...(quarantineScanSnapshotEnabled(env) ? { scannerVmMaxScans: quarantineScannerVmMaxScans(env), scannerCanaryRate: quarantineScannerCanaryRate(env), scannerMaxWaiters: quarantineScannerMaxWaiters(env), ...scannerRegistryConfig(env) } : {}) };
     },
     async probe(config) {
@@ -1164,6 +1208,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     async drain() {
       // Worker shutdown: every parked VM is stopped now rather than left to its idle timer (which a process exit loses).
       draining = true;
+      for (const admission of admissions) admission.stop();
       // The worker's shared scanner sessions (warm reuse) close here too, so the host's drain() call covers them.
       await drainScannerHooks();
       const vmBudget = budget;
@@ -1197,6 +1242,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       const vmBudget = (budget ??= new VmBudget(Math.max(1, Math.floor(config.vmsPerWorker ?? Number.MAX_SAFE_INTEGER))));
       let closed = false;
       let clientClosed = false;
+      const sessionClose = new AbortController();
+      const kind = scanner ? "scanner-restore" : context.unmetered ? "probe" : "parser";
       /** Whether the worker's parked pool holds a VM this session may adopt (never for scanner or unmetered sessions). */
       const shape = parkedShape(config);
       const hasParked = () => !scanner && !context.unmetered &&
@@ -1204,14 +1251,17 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
 
       async function terminateLate(created: import("modal").Sandbox, freshClient = clientClosed): Promise<boolean> {
         const cleanupClient = freshClient ? new sdk.ModalClient({ tokenId: config.tokenId, tokenSecret: config.tokenSecret }) : client;
-        try { await withDeadline(new sdk.Sandbox(cleanupClient, created.sandboxId).terminate(), TERMINATE_REQUEST_MS); return true; }
+        try {
+          await stopVm(new sdk.Sandbox(cleanupClient, created.sandboxId), !!config.workspaceAdmission);
+          return true;
+        }
         catch { console.warn("[parser-sandbox] late VM cleanup failed; provider lifetime limit remains enforced"); return false; }
         finally { if (cleanupClient !== client) cleanupClient.close(); }
       }
 
       /**
-       * Meter a VM's time since it was last metered (VM pool follow-up): its start-up and any idle time before a command
-       * are billed with that command, and the time after its last command with its termination (meterTail). The events
+       * Meter a VM's time since it was last metered. A cold start on demand belongs to the first command. A stage recorder
+       * receives separate intervals for prewarming, idle gaps and termination after the last command. The events
        * of one VM tile its life from creation to terminate, which is what Modal bills. Logged, and returned as a
        * provider-cost usage event (none for an unmetered session).
        */
@@ -1249,7 +1299,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         idleTimer: NodeJS.Timeout | undefined;
         /** Take this lane's worker VM token before the command is admitted (abortable; a no-op once it holds one). */
         reserve(signal?: AbortSignal): Promise<void>;
-        ensureSandbox(): Promise<void>;
+        ensureSandbox(signal?: AbortSignal): Promise<void>;
         execute(command: SandboxCommand, started: number, signal?: AbortSignal): Promise<SandboxResult>;
         terminate(): Promise<void>;
         /** Hand an idle, healthy VM to the worker's parked pool for the next session (true), instead of terminating it. */
@@ -1366,6 +1416,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         let terminating: Promise<void> | undefined;
         const lane: Lane = { id: ++laneCount, busy: false, dead: false, lastKey: undefined, previousKey: undefined, accountedAt: undefined, recorder: undefined, idleTimer: undefined, reserve, ensureSandbox, execute, terminate, park, remainingMs, scannerIntegrity, forgetUploads: () => staging?.forgetUploads() };
         let holdsToken = false;
+        let workspaceLease: ModalWorkspaceLease | undefined;
         /** The VM was created and hardened (or adopted warm): it may be parked for another session. */
         let vmReady = false;
         /** Handed to the parked pool: this lane is done with it and must never terminate it. */
@@ -1444,6 +1495,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           if (!wiped || sandbox || creating || lane.dead || closed) { void terminateParked(entry, wiped ? "adopt-abandoned" : "wipe-failed", vmBudget); return false; }
           if (holdsToken) vmBudget.release(); // the parked VM brings its own token
           holdsToken = true;
+          workspaceLease = entry.workspaceLease;
           sandbox = adopted;
           staging = new SessionStaging(buildRemoteFs(sdk, adopted));
           lifetimeStart = entry.lifetimeStart;
@@ -1490,7 +1542,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           const now = Date.now();
           recordTail(now);
           holdsToken = false;
-          parkVm({ sandboxId: sandbox.sandboxId, shape: parkedShape(config), lifetimeStart: lifetimeStart!, createRequestedAt: createRequestedAt ?? lifetimeStart!,
+          parkVm({ sandboxId: sandbox.sandboxId, workspaceLease, shape: parkedShape(config), lifetimeStart: lifetimeStart!, createRequestedAt: createRequestedAt ?? lifetimeStart!,
             commandCount, assetDirs: new Map(stagedAssets), mountedClamHash, parkedAt: now, sdk, config }, vmBudget, parkMs);
           console.log(`[parser-sandbox] provider=modal status=vm-parked activity=${context.activityId} lane=${lane.id}`);
           return true;
@@ -1518,7 +1570,11 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         async function reapOrphan(name: string, createError: unknown): Promise<void> {
           try {
             const orphan = await withDeadline(client.sandboxes.fromName(config.app, name), 10_000);
-            await withDeadline(orphan.terminate(), TERMINATE_REQUEST_MS);
+            try { await stopVm(orphan, !!workspaceLease); }
+            catch (error) {
+              if (!workspaceLease || !(await terminateLate(orphan, true))) throw error;
+            }
+            await workspaceLease?.release();
             console.error(`[parser-sandbox] provider=modal status=orphan-vm-terminated activity=${context.activityId} after a failed create: ${safeMessage(config, createError)}`);
           } catch (lookup) {
             if (typeof sdk.NotFoundError === "function" && lookup instanceof sdk.NotFoundError) return;
@@ -1577,9 +1633,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               }
               if (sandbox) {
                 try {
-                  // Ask Modal to stop the VM; waiting for its exit is not needed (and an image process that ignores signals
-                  // could hold a wait for tens of seconds).
-                  await withDeadline(sandbox.terminate(), TERMINATE_REQUEST_MS);
+                  // A shared slot is reusable only after confirmed exit. The deadline
+                  // still bounds close, and an unconfirmed stop leaves the lease held.
+                  await stopVm(sandbox, !!workspaceLease);
                 } catch (failure) {
                   // Retry once on a fresh client so a stuck connection cannot leave the VM running.
                   if (!(await terminateLate(sandbox, true))) {
@@ -1590,6 +1646,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               }
               recordTail(Date.now());
               releaseToken();
+              if (sandbox) await workspaceLease?.release();
             } finally {
               terminateDone = true;
             }
@@ -1597,7 +1654,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           return terminating;
         }
 
-        function createVm(): Promise<void> {
+        function createVm(signal?: AbortSignal): Promise<void> {
           creating ??= (async () => {
             if (!holdsToken) { await vmBudget.acquire(() => closed || lane.dead); holdsToken = true; }
             if (closed || lane.dead) throw new Error("parser VM session closed during creation");
@@ -1629,7 +1686,16 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 console.warn(`[parser-sandbox] provider=modal status=clam-volume-unavailable; staging signatures per VM: ${safeMessage(config, error)}`);
               }
             }
+            const ownSnapshot = scanner
+              ? await withDeadline(client.sandboxSnapshots.fromId((await scannerSnapshot!).snapshot.snapshotId), 10_000)
+              : undefined;
             if (closed || lane.dead) throw new Error("parser VM session closed during creation");
+            const admissionSignal = signal ? AbortSignal.any([signal, sessionClose.signal]) : sessionClose.signal;
+            workspaceLease = await config.workspaceAdmission?.acquire(kind, config.sessionTimeoutSeconds * 1000, admissionSignal);
+            if (closed || lane.dead || (workspaceLease && admissionSignal.aborted)) {
+              await workspaceLease?.release();
+              throw new SandboxRunError("modal sandbox creation cancelled before dispatch");
+            }
             createRequestedAt = Date.now();
             const createPlainVm = () => client.sandboxes.create(app!, image!, {
               name,
@@ -1641,8 +1707,8 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               timeoutMs: config.sessionTimeoutSeconds * 1000,
               blockNetwork: true,
             });
-            const create = (scanner
-              ? withDeadline(client.sandboxSnapshots.fromId((await scannerSnapshot!).snapshot.snapshotId), 10_000).then((own) => client.sandboxes.experimentalFromSnapshot(own, { name })).catch(async (error: unknown) => {
+            const start = async () => scanner
+              ? client.sandboxes.experimentalFromSnapshot(ownSnapshot!, { name }).catch(async (error: unknown) => {
                 // A snapshot Modal no longer has (expired, region gone) is rebuilt by the next scan, never looked up again. A
                 // transient failure (deadline, capacity, network) keeps it (council #602 r2 M-B).
                 if (typeof sdk.NotFoundError === "function" && error instanceof sdk.NotFoundError) markUnrestorable(scannerKey!, scannerSnapshot!);
@@ -1655,7 +1721,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 clamMount = undefined;
                 console.warn("[parser-sandbox] provider=modal status=clam-volume-mount-missing; staging signatures per VM");
                 return createPlainVm();
-              })).then(async (created) => {
+              });
+            const createRequest = workspaceLease ? workspaceLease.runCreate(start) : start();
+            const create = createRequest.then(async (created) => {
               lifetimeStart = Date.now();
               // Billing starts when Modal's create returns, as Modal bills it (real-Modal M1: metering from the request
               // overstated 4-9 s VMs by about a second each). Capacity accounting is unchanged: the token is held from the
@@ -1664,18 +1732,23 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               // A VM that arrives after this lane's terminate finished is stopped here (its capacity was held for it); any
               // other is the lane's own, and terminate() stops it (it waits for this call first).
               if (terminateDone) {
-                if (await terminateLate(created)) { recordTail(Date.now()); releaseToken(); }
-                else quarantine("late-vm-terminate-unconfirmed");
+                if (await terminateLate(created)) {
+                  recordTail(Date.now());
+                  releaseToken();
+                  await workspaceLease?.release();
+                } else quarantine("late-vm-terminate-unconfirmed");
                 throw new Error("parser VM session closed during creation");
               }
               sandbox = created;
               return created;
             }, async (error: unknown) => {
               // The create failed, but a transport failure can hide a VM Modal made: look it up by name and stop it
-              // (council W #6), best effort. Then no VM is assumed, and a capacity held for an unconfirmed creation is free.
-              await reapOrphan(name, error);
+              // (council W #6), best effort. The fleet lease remains held if
+              // Modal cannot confirm that the VM was stopped.
+              if (workspaceLease?.mayReleaseRejectedCreate(error)) await workspaceLease.release();
+              else await reapOrphan(name, error);
               if (terminateDone) { recordTail(Date.now()); releaseToken(); }
-              throw error;
+              throw modalCreateFailure(kind, error);
             });
             rawCreate = create.catch(() => {});
             const opened = await withDeadline(create, CREATE_DEADLINE_MS);
@@ -1685,6 +1758,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             // A restored scanner VM was hardened before its snapshot; this re-applies and reads the settings back all the same.
             const hardened = await withDeadline(opened.exec(HARDEN_LINKS_ARGV, { timeoutMs: 10_000 }).then((proc) => proc.wait()), 15_000);
             if (hardened !== 0) throw new Error("parser VM kernel link protections could not be turned on");
+            void workspaceLease?.started();
             if (scanner) {
               try {
                 // A restored VM's isolation comes from the snapshot through an experimental API that takes no network
@@ -1757,10 +1831,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
 
         /** A parked VM when one fits (adoptParked), else a new one (createVm). */
         let adopting: Promise<void> | undefined;
-        function ensureSandbox(): Promise<void> {
+        function ensureSandbox(signal?: AbortSignal): Promise<void> {
           if (creating) return creating;
-          if (sandbox || scanner || context.unmetered || !hasParked()) return createVm();
-          adopting ??= adoptParked().then((adopted) => (adopted ? creating! : createVm()));
+          if (sandbox || scanner || context.unmetered || !hasParked()) return createVm(signal);
+          adopting ??= adoptParked().then((adopted) => (adopted ? creating! : createVm(signal)));
           return adopting;
         }
 
@@ -2259,6 +2333,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         await first.terminate().catch(() => {});
         clientClosed = true;
         client.close();
+        if (error instanceof SandboxRunError) throw error;
         throw new SandboxInfrastructureError(`modal sandbox creation failed: ${safeMessage(config, error)}`, undefined, { cause: error });
       });
 
@@ -2305,11 +2380,19 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 if (hooks?.recordUsage) lane.recorder = hooks.recordUsage;
               }
             }
+            // A reused VM has a meter before ensureSandbox. Split its idle gap out
+            // before the next document starts. Without a stage sink keep one receipt
+            // so a standalone caller still accounts for the entire VM lifetime.
+            if (hooks?.recordUsage && lane.accountedAt !== undefined && Date.now() > lane.accountedAt) {
+              const gap = meterLane(lane, "idle");
+              if (gap) hooks.recordUsage({ ...gap, metadata: { ...gap.metadata, sharedIdle: true } });
+            }
             // The VM is created and hardened before admission too (recheck S #4): its start-up never spends the command's
             // time limit, and a VM that cannot be created is the sandbox's failure.
             try {
-              await lane.ensureSandbox();
+              await lane.ensureSandbox(signal);
             } catch (error) {
+              if (error instanceof SandboxRunError) throw error;
               throw new SandboxInfrastructureError(`modal sandbox creation failed: ${safeMessage(config, error)}`, undefined, { cause: error });
             }
             hooks?.onStart?.();
@@ -2423,6 +2506,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         close() {
           closing ??= (async () => {
             closed = true;
+            sessionClose.abort(new SandboxInfrastructureError("modal sandbox session is closed", undefined, { sessionLevel: true }));
             unregisterReaper();
             while (waiting.length > 0) waiting.shift()!();
             // Idle, healthy VMs are parked for the worker's next session; the rest (busy, unhealthy, old) are terminated.
