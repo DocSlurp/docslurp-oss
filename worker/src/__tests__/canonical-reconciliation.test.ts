@@ -26,6 +26,22 @@ function baseline() {
 }
 
 describe("Canonical Reconciliation Module", () => {
+  it("keeps the linked preview and prose exactly once when replaying a table read", () => {
+    const source = { adapter: "page-image-reference", model: "none", confidence: 1,
+      confidenceBasis: "page-triage" as const, reason: "fast-table-preview" };
+    const preview = reconcileCanonicalArtifacts({ ...baseline(), replacements: [{
+      pageNumber: 2, markdown: "![Page 2](images/p2.png)", append: true, source,
+    }] });
+    const replacements = [{ pageNumber: 2, append: "table" as const, source: { ...source, adapter: "vision" },
+      markdown: "<table><tr><td>12.4</td></tr></table>\n\n**Image description:** A table." }];
+    const first = reconcileCanonicalArtifacts({ ...preview, replacements });
+    const replay = reconcileCanonicalArtifacts({ ...first, replacements });
+    expect(replay.markdown).toEqual(first.markdown);
+    for (const value of ["keep this", "images/p2.png", "12.4", "Image description"]) {
+      expect(replay.markdown.split(value)).toHaveLength(2);
+    }
+  });
+
   it("appends a scoped read while retaining native block IDs and prose", () => {
     const existing = baseline();
     const result = reconcileCanonicalArtifacts({

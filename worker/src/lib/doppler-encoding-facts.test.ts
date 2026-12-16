@@ -403,6 +403,19 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect(outlines.ocrDecision?.signals).toContain("ocr-authorized:encoding-table-outlines");
   });
 
+  it("scopes an outline-only caption request to its table without scheduling a whole-page read", () => {
+    const region = { bbox: { x: 140, y: 120, width: 300, height: 96 }, widthPt: 612, heightPt: 792,
+      kind: "table" as const, source: "outlined" as const };
+    const layout = walkerPage({ encodings: route([], ["outlined-text-grid"]), mixedRasterRegion: region });
+    expect(surface(layout, true).ocrDecision?.authorized).toBe(true);
+    const page = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc", filename: "doc.pdf", text: prose, pageCount: 1, evidence: { source: "canonical-document", artifactUri: "s3://x" },
+      pageLayout: new Map([[1, layout]]), routingV2: true, encodingRouting: true, tableRegions: "caption",
+    }).pages[0]!;
+    expect(page.ocrDecision?.authorized).toBe(false);
+    expect(page.mixedRasterRegion).toEqual(region);
+  });
+
   it("never reads for a raster table shape, text math or a source alone", () => {
     for (const encodings of [route([], ["raster-table-like"]), route(["text-math", "stacked-math"], []), route(["actualtext-tex"], []), route(["math-font-no-unicode"], [], true, 15), route(["math-font-no-unicode"], [], false, 2)]) {
       const page = surface(walkerPage({ encodings }), true);
