@@ -328,16 +328,13 @@ def _effective(num, side_ctx):
     return [v * hs, v] if hs != 1.0 else [v]
 
 
-def numeric_credit(g, p, ctx='', ident=False):
+def numeric_credit(g, p, ctx=''):
     """(credit, kind) for two parsed numbers, after each side's scale (unit, else header). Equal values score 1; a
-    sign flip 0.1; otherwise credit falls with the relative error, so a 1000x scale or a moved decimal point earns ~0.
-    Identifiers and years have no near misses: any other value is ID_ERROR."""
+    sign flip 0.1; otherwise credit falls with the relative error, so a 1000x scale or a moved decimal point earns ~0."""
     gc, pc = _sides(ctx)
     ge, pe = _effective(g, gc), _effective(p, pc)
     if not all(isfinite(value) for value in (*ge, *pe)):
         return 0.0, 'wrong'
-    if ident:
-        return (1.0, 'equal') if any(a == b for a in ge for b in pe) else (ID_ERROR, 'id_error')
     if any(abs(a - b) <= 1e-9 * max(1.0, abs(a)) for a in ge for b in pe):
         return 1.0, 'equal'
     if any(abs(a + b) <= 1e-9 * max(1.0, abs(a)) and a for a in ge for b in pe):
@@ -360,7 +357,10 @@ def token_credit(g, p, ident=False):
         return COSMETIC, 'cosmetic'
     ng, np_ = parse_number(g), parse_number(p)
     if ng and np_:
-        return numeric_credit(ng, np_, ident=ident)
+        if ident:
+            credit, kind, _ = identifier_credit(g, p)
+            return credit, kind
+        return numeric_credit(ng, np_)
     if '!' in cp + cg and len(cg) == len(cp) and cg.translate(BANG_MAP) == cp.translate(BANG_MAP):
         return BANG, 'broken_number' if ng else 'bang'
     if ng and not np_ and NUM_RE.search(cg) and cg.translate(CONFUSABLE) == cp.translate(CONFUSABLE):

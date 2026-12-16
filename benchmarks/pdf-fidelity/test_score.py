@@ -22,6 +22,7 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(cell_credit("1000000000000000000", "1,000,000,000,000,000,001", "Order ID")[0], ID_ERROR)
         self.assertEqual(cell_credit("1000000000000000000", "1000000000000000001.0", "Order ID")[0], ID_ERROR)
         self.assertEqual(cell_credit("1000000000000000000", "1000000000000000001 kg", "Order ID kg")[0], ID_ERROR)
+        self.assertLess(cell_credit("MVIDIA 1000000000000000000", "MVIDIA 1000000000000000001", "Order ID")[0], 1.0)
         self.assertEqual(cell_credit("00123", "123", "Order ID")[0], LEADING_ZEROS)
 
 
