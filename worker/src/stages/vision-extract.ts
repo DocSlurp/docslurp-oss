@@ -1,4 +1,4 @@
-import { captionTableReads, isCaptionTableRegion, additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES } from "./caption-policy.js";
+import { captionTableReads, isCaptionTableRegion, additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES, CAPTION_TABLE_REGION_ORG_SHARE } from "./caption-policy.js";
 import { createCaptionExecution, captionVisionRoutes } from "./caption-execution.js";
 import { prepareCaptionImage, type CaptionVisualKind } from "./caption-image.js";
 import { loadChartFacts } from "../chart-export/facts-candidates.js";
@@ -1300,8 +1300,14 @@ export class VisionExtractStage implements Stage {
       }
       return kept.join("\n\n");
     };
-    const limits = options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit };
     const prompt = region.source === "scan" && isWholeFrameRegion(region) ? "scan-tables" : "table-region";
+    const captionTable = prompt === "table-region" && captionTableReads(state, document.mimeType) && isCaptionTableRegion(region);
+    const limits: Pick<VisionAttemptTarget, "documentAttemptLimit" | "orgShare"> = {
+      ...(options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit }),
+      // Cap optional additive caption table crops at a share of the org's rolling uncharged budget so requested
+      // captions keep reserved headroom even when rejected crops accumulate uncharged weight.
+      ...(captionTable ? { orgShare: CAPTION_TABLE_REGION_ORG_SHARE } : {}),
+    };
     const read = (reader: VisionReaderChoice = {}) => {
       const labels = { source: region.source ?? "unknown", prompt, attempt: reader.avoidProvider ? "retry" : "first" };
       return withObservation({

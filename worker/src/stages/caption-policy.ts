@@ -25,6 +25,13 @@ export function isCaptionTableRegion(region?: { kind?: string; source?: string }
   return region?.kind === "table" && (region.source === "raster" || region.source === "outlined" || region.source === "grid");
 }
 
+/**
+ * Share of the organization's rolling 24-hour uncharged vision attempt budget (`VISION_ORG_UNCHARGED_LIMIT_CENTS`)
+ * that optional additive caption table crops may consume. Leaves 25% reserved headroom for explicitly requested
+ * captions and required page reads (refused with non-sticky `org-share-limit`).
+ */
+export const CAPTION_TABLE_REGION_ORG_SHARE = 0.75;
+
 export const CAPTION_SOURCE_SCAN_PAGES = "caption-source-scan-pages";
 
 /** OCR can make a scan look like a text-only page. Keep its original routing
