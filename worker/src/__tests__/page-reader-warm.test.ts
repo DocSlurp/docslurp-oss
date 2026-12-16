@@ -340,6 +340,49 @@ describe("vision transcription", () => {
     expect(slow.starts).toHaveLength(PAGE_READER_WARM_MAX_LAUNCHES);
   });
 
+  it("a provider can gate a cold start on concurrent queues without counting past or single-pass work", async () => {
+    const slow = slowBootingReader();
+    const shouldStart = vi.fn((_scope, pages: readonly number[]) => pages.length > 1);
+    slow.provider.warm!.shouldStart = shouldStart;
+    const ctx = { state: runState([]), logTag: "t", minPages: 5, orgDailyMaxCostCents: 100_000, rechecksReady: true };
+    expect(await pageReaderWarmGate(slow.provider, { ...ctx, rechecksReady: false }, 100)).toBe("below-threshold");
+    expect(await pageReaderWarmGate(slow.provider, ctx, 7)).toBe("below-threshold");
+    expect(await pageReaderWarmGate(slow.provider, ctx, 2)).toBe("below-threshold");
+    expect(shouldStart.mock.calls.map(([, pages]) => pages)).toEqual([[7]]);
+    expect(slow.starts).toHaveLength(0);
+    expect(await Promise.all([3, 4].map(count => pageReaderWarmGate(slow.provider, ctx, count)))).toEqual(["warming", "warming"]);
+    expect(shouldStart.mock.calls[1]?.[1]).toEqual([3, 4]);
+    expect(slow.starts).toHaveLength(1);
+    slow.becomeReady();
+    expect(await pageReaderWarmGate(slow.provider, ctx, 1)).toBe("ready");
+    expect(shouldStart).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps concurrent runs separate and takes the other route when the decision hook throws", async () => {
+    const slow = slowBootingReader();
+    slow.provider.warm!.shouldStart = () => { throw new Error("unavailable"); };
+    const ctx = { state: runState([]), logTag: "t", minPages: 5, orgDailyMaxCostCents: 100_000, rechecksReady: true };
+    const other = { ...ctx, state: runState([], { id: "run-2" }) };
+    expect(await Promise.all([ctx, other].map(c => pageReaderWarmGate(slow.provider, c, 4)))).toEqual(["below-threshold", "below-threshold"]);
+    expect(await pageReaderWarmGate(slow.provider, ctx, 5)).toBe("unavailable");
+    expect(slow.starts).toHaveLength(0);
+  });
+
+  it("lets a small document use an already ready reader without starting one at planning time", async () => {
+    enableVision("10");
+    const slow = slowBootingReader();
+    slow.provider.warm!.shouldStart = () => false;
+    register(slow.provider);
+    const h = harness();
+    const document = pdf(6);
+    const state = runState([document]);
+    const plan = () => h.internals.plannedReaderPages(state, document, state.run.pipeline.vision, range(1, 6), NO_HINTS);
+    expect(await plan()).toEqual([]);
+    slow.becomeReady();
+    expect(await plan()).toEqual(range(1, 6));
+    expect(slow.starts).toHaveLength(0);
+  });
+
   it("concurrent documents of one run start one reader", async () => {
     const slow = slowBootingReader();
     const state = runState([]);

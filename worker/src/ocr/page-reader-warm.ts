@@ -74,6 +74,7 @@ interface RunWarm {
   /** Starts the provider refused (nothing started): not launches, but bounded too. */
   refusals: number;
   launching: boolean;
+  cohort?: { provider: PageImageReaderProvider; pages: number[]; gate: Promise<PageReaderWarmGate> };
   /** The start-up reservation on the organization's daily reader budget, until the run's first reader job. */
   reservation: { ticket: string; budget: PageReaderOrgBudget; provider: PageImageReaderProvider } | null;
   state: PageReaderWarmStatus["state"];
@@ -106,7 +107,7 @@ function entryFor(scope: Scope, minPages = DEFAULT_PAGE_READER_WARM_MIN_PAGES): 
     for (const [candidate, value] of runs) {
       if (runs.size <= MAX_TRACKED_RUNS) break;
       if (candidate === key) continue;
-      if ((value.launching || value.reservation) && runs.size <= 2 * MAX_TRACKED_RUNS) continue;
+      if ((value.cohort || value.launching || value.reservation) && runs.size <= 2 * MAX_TRACKED_RUNS) continue;
       runs.delete(candidate);
     }
   }
@@ -175,6 +176,8 @@ function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWar
 export type PageReaderWarmGate = "ready" | "warming" | "below-threshold" | "unavailable";
 
 export interface PageReaderWarmContext {
+  /** This queue will poll readiness between batches until its pending pages run out. */
+  rechecksReady?: boolean;
   state: { run?: { id?: string; orgId?: string | null }; pageReaderBudget?: PageReaderOrgBudget | null };
   logTag: string;
   minPages: number;
@@ -198,7 +201,37 @@ export async function pageReaderWarmGate(provider: PageImageReaderProvider, ctx:
   const state = statusOf(provider, scope, entry, ctx.logTag);
   if (state === "ready") return "ready";
   if (state === "booting" || entry.launching) return "warming";
+  if (provider.warm.shouldStart) {
+    if (!ctx.rechecksReady || !Number.isSafeInteger(pages) || pages <= 0) return "below-threshold";
+    // Coalesce only callers arriving before the next microtask on this run and provider. No lookback window:
+    // a gate that has already returned may have sent every page to another reader.
+    if (entry.cohort) {
+      if (entry.cohort.provider !== provider) return "below-threshold";
+      entry.cohort.pages.push(pages);
+      return entry.cohort.gate;
+    }
+    const pending = [pages];
+    const gate = Promise.resolve().then((): PageReaderWarmGate | Promise<PageReaderWarmGate> => {
+      delete entry.cohort;
+      if (runs.get(keyOf(scope)) !== entry) return "unavailable";
+      if (pending.reduce((sum, count) => sum + count, 0) < ctx.minPages) return "below-threshold";
+      try {
+        if (provider.warm?.shouldStart?.({ ...scope }, pending) !== true) return "below-threshold";
+      } catch {
+        return "unavailable";
+      }
+      return startReader(provider, ctx, entry);
+    });
+    entry.cohort = { provider, pages: pending, gate };
+    return gate;
+  }
   if (entry.demand < ctx.minPages) return "below-threshold";
+  return startReader(provider, ctx, entry);
+}
+
+async function startReader(provider: PageImageReaderProvider, ctx: PageReaderWarmContext, entry: RunWarm): Promise<PageReaderWarmGate> {
+  if (!provider.warm) return "unavailable";
+  const scope = entry.scope;
   if (entry.launches >= PAGE_READER_WARM_MAX_LAUNCHES || (entry.launches > 0 && entry.pages.reader === 0) || entry.refusals >= PAGE_READER_WARM_MAX_REFUSALS) return "unavailable";
   entry.launching = true; // set before any await: concurrent documents of the run start one reader
   try {

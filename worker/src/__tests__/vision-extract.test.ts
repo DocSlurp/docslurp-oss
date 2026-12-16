@@ -950,6 +950,71 @@ describe("facts-routed table regions through final page assembly", () => {
     };
   }
 
+  it.each(["same", "legacy", "content", "prompt", "pixels", "fallback", "rejected", "unscoped", "other-run", "partial"])(
+    "only shares a completed whole-page PDF table with identical placement evidence (%s)", async (kind) => {
+      installTestPricing(DISTINCT_TEST_PRICING);
+      vi.stubEnv("DOCSLURP_IMAGE_ORIENTATION", "false");
+      const document = { id: "doc", runId: kind === "other-run" ? "other" : "run", userId: "user", filename: "source.pdf",
+        mimeType: "application/pdf", pageCount: 2, sourceKey: "source.pdf", parseSourceDecision: "original" } as Document;
+      const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "ocr" } });
+      const state = WorkflowState.create({ id: "run", orgId: kind === "unscoped" ? null : "org", userId: "user", pipeline } as never, [document]);
+      state.usageLedger.optionPageClass = () => kind === "legacy" ? null : "ocr";
+      const storage = {
+        downloadToTempFile: async (key: string) => {
+          const dir = await mkdtemp(join(tmpdir(), "vision-repeated-table-"));
+          const path = join(dir, "page.png");
+          const background = kind === "pixels" && key === "2" ? "black" : "white";
+          await sharpForTest({ create: { width: 612, height: 792, channels: 3, background } }).png().toFile(path);
+          return path;
+        },
+      };
+      const stage = new VisionExtractStage({} as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {
+        pageSizeForCrop: async () => ({ widthPt: 612, heightPt: 792, rotate: 0 }),
+        renderSelectedPages: async ({ pageNumbers }: { pageNumbers: number[] }) => [{ artifactKey: String(pageNumbers[0]), mimeType: "image/png" }],
+      } as never);
+      const pages = new Map([[1, flattened], [2, kind === "content" ? native : flattened]]);
+      stage["canonicalPageTexts"] = async () => pages;
+      const calls: number[] = [];
+      const paths: string[] = [];
+      stage["readTableRegion"] = async (_state, _document, _selection, region, image, texts) => {
+        await texts();
+        calls.push(image.pageNumber);
+        paths.push(image.imagePath);
+        if (kind === "rejected" && image.pageNumber === 1) return null;
+        state.usageLedger.chargeRichPage({ documentId: document.id, pageNumber: image.pageNumber,
+          model: "fixture", readBy: "page-analysis", outputTokens: 2_400 });
+        return { ...output(image.pageNumber, scanTable), outputTokens: 2_400, mixedRasterRegion: region, regionTableRebuilt: true,
+          finishReason: "stop", fallbackUsed: kind === "fallback" };
+      };
+      const first = { bbox: { x: 0, y: 0, width: kind === "partial" ? 300 : 612, height: 792 },
+        widthPt: 612, heightPt: 792, kind: "table" as const, source: "scan" as const };
+      const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>([
+        [1, first], [2, { ...first, source: kind === "prompt" ? "text" : "scan" }],
+      ]);
+      try {
+        const outputs = await stage["readMixedRasterRegions"](state, document, pipeline.vision, regions, new Map());
+        expect(calls).toEqual(kind === "same" ? [1] : [1, 2]);
+        expect(paths.every(path => path.endsWith(kind === "partial" ? "page.png.region.png" : "page.png"))).toBe(true);
+        if (kind === "same") {
+          expect(outputs[1]).toMatchObject({ pageNumber: 2, text: scanTable, usageSource: "table-region-cache",
+            costCents: 0, inputTokens: 0, outputTokens: 0, latencyMs: 0 });
+          expect(state.usageLedger.richPagesOf("doc")).toEqual(new Set([1, 2]));
+          const charges = state.usageLedger.snapshot().filter(isUnitChargeEvent);
+          expect(charges).toHaveLength(2);
+          expect(charges[1]?.metadata).toMatchObject({ pageNumber: 2, optionClass: "ocr", outputTokens: 0 });
+          expect(state.usageLedger.snapshot().filter(event => !isUnitChargeEvent(event))).toHaveLength(0);
+        } else if (kind === "legacy") {
+          // Each of the two actual reads costs three units under the test provider's legacy policy.
+          expect(outputs.map(page => page.usageSource)).toEqual(["provider", "provider"]);
+          expect(state.usageLedger.snapshot().filter(isUnitChargeEvent)).toHaveLength(6);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        resetPricingProviderForTests();
+      }
+    },
+  );
+
   // scan-ragged: the read's header row is one cell short of its body rows. scan-second: the first host answers that there is
   // no table, the second host (the first one avoided) reads it; scan-second-off: DOCSLURP_TABLE_REGION_SECOND_READ=off.
   it.each(["fastest", "smartest", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
