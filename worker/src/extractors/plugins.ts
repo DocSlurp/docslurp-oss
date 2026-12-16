@@ -40,6 +40,7 @@ import { settleUnknownGrids, withEncodingRoutes } from "../lib/page-evidence-dop
 import { dopplerPageFactsMode, type DopplerPageFactsFamily } from "../lib/doppler-page-facts.js";
 import { planPageShards, type ShardCostProfile } from "../temporal/page-shards.js";
 import { registerShardProfile } from "../temporal/page-shard-profiles.js";
+import { modalWorkspace } from "../sandbox/providers/modal/workspace-admission.js";
 import { resolveModalImage, type ModalSdk } from "../sandbox/providers/modal/index.js";
 import { validBatchProvider, type SandboxedPdfBatchProvider } from "./sandboxed-pdf-batch.js";
 import { createTextPoolProvider } from "./text-pool.js";
@@ -690,6 +691,7 @@ export function providerCostEvidence(facts: unknown, text: ReadonlyMap<number, s
 export interface ExtractorPluginHost {
   apiVersion: typeof EXTRACTOR_PLUGIN_API_VERSION;
   SandboxRunError: typeof SandboxRunError;
+  modalWorkspace?: typeof modalWorkspace;
   loadModalSdk(): Promise<ModalSdk>;
   supportsVisionPageImageReader: true;
   /** The worker reads `autoScanPageImageReader` registrations (older workers ignore them). */
@@ -774,6 +776,7 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
   return {
     apiVersion: EXTRACTOR_PLUGIN_API_VERSION,
     SandboxRunError,
+    modalWorkspace,
     loadModalSdk: () => import("modal"),
     supportsVisionPageImageReader: true,
     supportsAutoScanPageImageReader: true,

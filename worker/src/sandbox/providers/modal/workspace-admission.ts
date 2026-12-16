@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 import type { ModalClientParams } from "modal";
 
-import { pushPerfMetric } from "../../../lib/perf-context.js";
+import { currentPerfContext, pushPerfMetric } from "../../../lib/perf-context.js";
 import { redisTcpSender, rewriteDockerRedisHostname, upstashSender, type SendCommand } from "../../../lib/shared-redis.js";
 import { SandboxConfigError, SandboxInfrastructureError, SandboxRunError } from "../../types.js";
 
@@ -17,7 +17,7 @@ const CREATE_SEND_WINDOW_MS = 30_000;
 const SCHEDULING_BACKSTOP_MS = 25 * 60_000;
 const LIFETIME_MARGIN_MS = 60_000;
 
-type VmKind = "parser" | "probe" | "scanner-build" | "scanner-restore";
+type VmKind = "document" | "document-batch" | "reader" | "parser" | "probe" | "scanner-build" | "scanner-restore";
 type AdmissionOutcome = "queue-full" | "queue-timeout" | "store-unavailable" | "provider-capacity";
 
 export class ModalAdmissionError extends SandboxInfrastructureError {
@@ -82,7 +82,8 @@ if used < cap and ((rank and rank < cap - used) or (not rank and queued < cap - 
 end
 if rank then return {0, used, queued} end
 if queued >= queueCap then return {-1, used, queued} end
-redis.call('ZADD', queue, now, id)
+-- A bounded handicap lets interactive jobs pass recent background arrivals.
+redis.call('ZADD', queue, now + tonumber(ARGV[7]), id)
 redis.call('PEXPIRE', queue, queueMs)
 return {0, used, queued + 1}
 `;
@@ -113,11 +114,15 @@ export interface ModalWorkspaceLease {
   runCreate<T>(create: () => Promise<T>): Promise<T>;
   /** An explicit denial is safe to release only if no SDK attempt could have created a VM. */
   mayReleaseRejectedCreate(error: unknown): boolean;
+  /** True from the first possible send until an explicit refusal. */
+  possiblyCreated(): boolean;
 }
 
 interface CreateDispatch {
   deadline: number;
   possiblyCreated: boolean;
+  quotaRefused: boolean;
+  signal?: AbortSignal;
 }
 
 const createDispatch = new AsyncLocalStorage<CreateDispatch>();
@@ -128,15 +133,23 @@ export const workspaceCreateMiddleware: NonNullable<ModalClientParams["grpcMiddl
   }
   const dispatch = createDispatch.getStore();
   const remaining = Math.floor((dispatch?.deadline ?? 0) - performance.now());
-  if (!dispatch || remaining <= 0) throw new Error("modal sandbox create dispatch deadline elapsed");
+  if (!dispatch || remaining <= 0 || dispatch.signal?.aborted) throw new Error("modal sandbox create dispatch deadline elapsed");
   const deadline = AbortSignal.timeout(remaining);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
   const previousAttemptUncertain = dispatch.possiblyCreated;
+  dispatch.quotaRefused = false;
   dispatch.possiblyCreated = true;
   try {
-    return yield* call.next(call.request, { ...options, signal });
+    // Modal 0.11.1 installs its retry loop inside custom middleware. A
+    // transport loss followed by a quota denial must never look definitive.
+    const once = { ...options, signal, retries: 0 };
+    return yield* call.next(call.request, once);
   } catch (error) {
-    if (isWorkspaceQuotaRejection(error)) dispatch.possiblyCreated = previousAttemptUncertain;
+    dispatch.quotaRefused = isWorkspaceQuotaRejection(error);
+    // gRPC ALREADY_EXISTS also proves that this named create did not win.
+    if (dispatch.quotaRefused || (error instanceof Error && "code" in error && error.code === 6)) {
+      dispatch.possiblyCreated = previousAttemptUncertain;
+    }
     throw error;
   }
 };
@@ -146,7 +159,7 @@ export class ModalWorkspaceAdmission {
   private readonly limits: AdmissionLimits;
   private readonly shutdown = new AbortController();
 
-  constructor(readonly scope: string, private readonly send: SendCommand, limits?: Partial<AdmissionLimits>) {
+  constructor(readonly scope: string, private readonly send: SendCommand, limits?: Partial<AdmissionLimits>, private readonly backgroundOrgs: ReadonlySet<string> = new Set()) {
     const prefix = `docslurp:modal-workspace:{${scope}}`;
     this.keys = [`${prefix}:leases`, `${prefix}:queue`];
     this.limits = { ...LIMITS, ...limits };
@@ -157,6 +170,8 @@ export class ModalWorkspaceAdmission {
   }
 
   async acquire(kind: VmKind, lifetimeMs: number, signal?: AbortSignal): Promise<ModalWorkspaceLease> {
+    const org = currentPerfContext()?.orgId;
+    const handicap = org && this.backgroundOrgs.has(org) ? 5000 : 0;
     const id = randomUUID();
     const started = performance.now();
     const { limit, queueLimit, maxWaitMs, schedulingBackstopMs, lifetimeMarginMs } = this.limits;
@@ -171,7 +186,7 @@ export class ModalWorkspaceAdmission {
         stop.throwIfAborted();
         const requested = performance.now();
         if (requested - started >= maxWaitMs) throw new ModalAdmissionError("queue-timeout");
-        const result = await this.evaluate("claim", id, [ttl, limit, queueLimit, maxWaitMs], stop);
+        const result = await this.evaluate("claim", id, [ttl, limit, queueLimit, maxWaitMs, handicap], stop);
         stop.throwIfAborted();
         if (performance.now() - started >= maxWaitMs) throw new ModalAdmissionError("queue-timeout");
         if (!Array.isArray(result) || result.length !== 3 || ![-1, 0, 1].includes(Number(result[0]))) {
@@ -182,12 +197,32 @@ export class ModalWorkspaceAdmission {
         queued = inQueue!;
         if (status === 1) {
           recordWait(kind, "admitted", Math.round(performance.now() - started), used, queued);
-          const dispatch = { deadline: requested + CREATE_SEND_WINDOW_MS, possiblyCreated: false };
+          pushPerfMetric({ metric: "modal-workspace-used", value: used, unit: "count", tags: [kind, handicap ? "background" : "normal"], metadata: { queued, limit } });
+          const dispatch = { deadline: requested + CREATE_SEND_WINDOW_MS, possiblyCreated: false, quotaRefused: false, signal };
           return {
             started: () => this.update("started", id, lifetimeMs + lifetimeMarginMs),
-            release: () => this.update("remove", id),
-            runCreate: (create) => createDispatch.run(dispatch, create),
-            mayReleaseRejectedCreate: (error) => !dispatch.possiblyCreated && isWorkspaceQuotaRejection(error),
+            release: () => {
+              dispatch.deadline = 0;
+              return this.update("remove", id);
+            },
+            possiblyCreated: () => dispatch.possiblyCreated,
+            runCreate: (create) => createDispatch.run(dispatch, async () => {
+              for (let attempt = 0; ; attempt++) {
+                try {
+                  return await create();
+                } catch (error) {
+                  // Only replay a refused allocation. An earlier ambiguous RPC
+                  // anywhere in this SDK call permanently disqualifies it.
+                  const delay = (250 + Math.random() * 250) * 2 ** attempt;
+                  if (attempt >= 3 || !dispatch.quotaRefused || dispatch.possiblyCreated || !isWorkspaceQuotaRejection(error) ||
+                      performance.now() + delay >= dispatch.deadline) throw error;
+                  recordPipelineTelemetry("modal.admission", 1, { kind, outcome: "quota-retry" });
+                  await sleep(delay, undefined, { signal }).catch(() => { throw error; });
+                  if (signal?.aborted || this.shutdown.signal.aborted || performance.now() >= dispatch.deadline) throw error;
+                }
+              }
+            }),
+            mayReleaseRejectedCreate: (error) => !dispatch.possiblyCreated && (isWorkspaceQuotaRejection(error) || (error instanceof Error && error.name === "AlreadyExistsError")),
           };
         }
         if (status === -1) throw new ModalAdmissionError("queue-full");
@@ -233,13 +268,14 @@ export function createWorkspaceAdmissionReader(): (env: NodeJS.ProcessEnv) => Mo
   return (env) => {
     const configured = workspaceAdmissionSettings(env);
     if (!configured) return undefined;
-    const settings = JSON.stringify(configured);
+    const background = env.DOCSLURP_MODAL_BACKGROUND_ORGS?.split(",").map(id => id.trim()).filter(Boolean);
+    const settings = JSON.stringify([configured, background]);
     if (last?.settings !== settings) {
       const { scope, restUrl, restToken, tcpUrl } = configured;
       const send = restUrl && restToken
         ? upstashSender(restUrl, restToken)
         : redisTcpSender(rewriteDockerRedisHostname(tcpUrl!), true);
-      last = { settings, admission: new ModalWorkspaceAdmission(scope, send) };
+      last = { settings, admission: new ModalWorkspaceAdmission(scope, send, undefined, new Set(background)) };
     }
     return last.admission;
   };
@@ -257,4 +293,26 @@ function workspaceAdmissionSettings(env: NodeJS.ProcessEnv) {
   const tcpUrl = (env.API_RATE_LIMIT_REDIS_URL || env.REDIS_URL)?.trim();
   if (tcpUrl) return { scope, tcpUrl };
   throw new SandboxConfigError("Modal workspace admission needs shared Redis (API_RATE_LIMIT_REDIS_URL or REST URL and token)");
+}
+
+const pluginAdmission = createWorkspaceAdmissionReader();
+
+/** Use the host's dispatch context and Redis scope across plugin bundles. */
+export function modalWorkspace(): {
+  grpcMiddleware: NonNullable<ModalClientParams["grpcMiddleware"]>;
+  capacityError(): ModalAdmissionError;
+  acquire(kind: "document" | "document-batch" | "reader", lifetimeMs: number, signal?: AbortSignal): Promise<ModalWorkspaceLease>;
+} | undefined {
+  const admission = pluginAdmission(process.env);
+  if (!admission) return undefined;
+  return {
+    grpcMiddleware: [workspaceCreateMiddleware],
+    capacityError: () => new ModalAdmissionError("provider-capacity"),
+    acquire(kind: "document" | "document-batch" | "reader", lifetimeMs: number, signal?: AbortSignal) {
+      if (!Number.isFinite(lifetimeMs) || lifetimeMs <= 0 || lifetimeMs > 86_400_000) {
+        throw new SandboxConfigError("Invalid Modal plugin sandbox lifetime");
+      }
+      return admission.acquire(kind, Math.ceil(lifetimeMs), signal);
+    },
+  };
 }
