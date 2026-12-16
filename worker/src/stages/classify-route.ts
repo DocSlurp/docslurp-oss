@@ -1,3 +1,4 @@
+import { captionTableReads, isCaptionTableRegion } from "./caption-policy.js";
 import { FULL_PAGE_SCAN_SIGNAL } from "../lib/scan-vision-model.js";
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_PREVIEW_SIGNAL, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
@@ -198,7 +199,8 @@ export class ClassifyRouteStage implements Stage {
             // Facts-routed table regions (lib/table-region.ts): Smartest, and Fastest when DOCSLURP_TABLE_REGION_READS is on.
             tableRegions: tableRegionReadsAllowed(state.run.pipeline) && tableRegionDocument(document.mimeType)
               && state.run.pipeline.visionFallback && effectivePageRouterMode(state, this.cfg) !== "active"
-              && isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema }),
+              && (captionTableReads(state, document.mimeType) ? "caption"
+                : isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })),
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
             encodingRouting: !ladderForbidsVision(state.run.pipeline) && readEncodingFactsRouting(),
             tableRescue: !ladderForbidsVision(state.run.pipeline),
@@ -487,7 +489,7 @@ export function buildAdaptiveRoutingDecisionSurface(args: {
   encodingRouting?: boolean;
   mixedRasterRegions?: boolean;
   /** Read the facts-routed table regions extraction attached to pages (`pageLayout` regions of kind `table`). */
-  tableRegions?: boolean;
+  tableRegions?: boolean | "caption";
   /** Native table repair can request a model read only when the pipeline permits vision. */
   tableRescue?: boolean;
   /**
@@ -638,8 +640,9 @@ function buildEvidencePages(
     const pageWithoutEncodings = encodings ? marked(classify(null)) : page;
     const complexity = args.structuredComplexity?.get(pageNumber);
     // A table region alone (extraction attaches it under fewer gates than this stage reads it) never makes the layout known.
+    const allowTable = args.tableRegions === "caption" ? isCaptionTableRegion(layout?.mixedRasterRegion) : args.tableRegions;
     const layoutKnown = layout !== undefined && (layout.images !== null ||
-      (layout.mixedRasterRegion !== undefined && (layout.mixedRasterRegion.kind !== "table" || args.tableRegions === true)));
+      (layout.mixedRasterRegion !== undefined && (layout.mixedRasterRegion.kind !== "table" || allowTable)));
     if (!complexity && !imageEvidence && !layoutKnown) return aligned ? page : { ...page, signals: [...page.signals, "page-text-unknown"] };
     const nativeText = aligned ? text : "";
     const words = imageEvidence?.wordCount ?? (complexity || layoutKnown ? (layout?.words ?? pageEvidenceWordCount(nativeText)) : null);
@@ -663,7 +666,7 @@ function buildEvidencePages(
     });
     // A facts-routed table region (extraction attached it): a text page whose route would drop the table, or a scanned page
     // whose OCR text flattened one. Never with a whole-page read of the page (that read has the table already).
-    const tableRegion = args.tableRegions && aligned !== null && nativeText.trim() && layout?.mixedRasterRegion?.kind === "table"
+    const tableRegion = allowTable && aligned !== null && nativeText.trim() && layout?.mixedRasterRegion?.kind === "table"
       ? layout.mixedRasterRegion : null;
     // A table region extraction attached is never a mixed raster region: without table reads (or past their cap) the page
     // keeps the mixed region its layout holds, as it would have without table regions.
@@ -692,7 +695,11 @@ function buildEvidencePages(
     const mathText = region || tableRegion || layout?.mixedRasterRegion || page.route === "table-heavy" ? "" : nativeText;
     const withEncoding = encodingReadDecision(baseDecision, encodings, mathText);
     const finished = finishEvidencePage(page, withEncoding);
-    if (tableRegion && (tableRegion.source === "scan" || !finished.ocrDecision?.authorized)) {
+    // A caption requested solely because of outlined table cells cannot transcribe them.
+    // Preserve independent whole-page reads (e.g. a scan or figure) and the ordinary encoding cap.
+    const captionOutline = args.tableRegions === "caption" && remainingTableRegions > 0 &&
+      finished.ocrDecision?.signals.includes(ENCODING_TABLE_READ_SIGNAL);
+    if (tableRegion && (captionOutline || tableRegion.source === "scan" || !finished.ocrDecision?.authorized)) {
       // The scan's whole-page read was its OCR during extraction: the region is the only further read, never a second page read.
       const ocrDecision = { authorized: false, confidence: 0.9, signals: ["ocr-not-authorized:scoped-raster"] };
       if (remainingTableRegions > 0) {

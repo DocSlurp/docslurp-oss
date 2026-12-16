@@ -59,12 +59,12 @@ async function fixture(extra: Document[] = []) {
   const runner = {
     scanForMalware: vi.fn(async (p: string) => {
       current.getStore()?.scanned.push(p);
-      return { ...(await verdict(p)), timings: { leaseMs: 3, execMs: 5, batchSize: 1 } };
+      return { ...(await verdict(p)), timings: { leaseMs: 3, execMs: 5, batchSize: 1, vm: { stagingMs: 1, commandMs: 3, controlMs: 1 } } };
     }),
     // One command for the batch, one verdict per file in order (the real mapping is tested in scanner-scan.test.ts).
     scanForMalwareBatch: vi.fn(async (items: Array<{ source: string }>) => {
       batches.push(items.map((item) => item.source));
-      return await Promise.all(items.map(async (item) => ({ ...(await verdict(item.source)), timings: { leaseMs: 7, execMs: 11, batchSize: items.length } })));
+      return await Promise.all(items.map(async (item) => ({ ...(await verdict(item.source)), timings: { leaseMs: 7, execMs: 11, batchSize: items.length, vm: { stagingMs: 3, commandMs: 5, controlMs: 2 } } })));
     }),
     withMalwareScanner: vi.fn(async (fn: () => Promise<unknown>) => {
       const session = { scanned: [] as string[] };
@@ -148,7 +148,10 @@ describe("quarantine scanner flags", () => {
     batched.state.docConcurrency = 4;
     await batched.stage.run(batched.state);
     const stats = batched.state.documentStage("x0.txt", "quarantine")?.stats as Record<string, number>;
-    expect(stats).toMatchObject({ quarantineScanLeaseMs: 7, quarantineScanExecMs: 11, quarantineScanBatchSize: 4 });
+    expect(stats).toMatchObject({
+      quarantineScanLeaseMs: 7, quarantineScanExecMs: 11, quarantineScanBatchSize: 4,
+      quarantineScanVmStagingMs: 3, quarantineScanVmCommandMs: 5, quarantineScanVmControlMs: 2,
+    });
     expect(stats.quarantineScanBatchWaitMs).toBeGreaterThanOrEqual(0);
     expect(stats.quarantineScanChecksMs).toBeGreaterThanOrEqual(0);
     expect(stats.quarantineParallelOverlapMs).toBeGreaterThanOrEqual(0);
@@ -159,7 +162,10 @@ describe("quarantine scanner flags", () => {
     vi.stubEnv("DOCSLURP_QUARANTINE_SCAN_BATCH", "off");
     const single = await fixture();
     await single.stage.run(single.state);
-    expect(single.state.documentStage("report.txt", "quarantine")?.stats).toMatchObject({ quarantineScanLeaseMs: 3, quarantineScanExecMs: 5, quarantineScanBatchSize: 1 });
+    expect(single.state.documentStage("report.txt", "quarantine")?.stats).toMatchObject({
+      quarantineScanLeaseMs: 3, quarantineScanExecMs: 5, quarantineScanBatchSize: 1,
+      quarantineScanVmStagingMs: 1, quarantineScanVmCommandMs: 3, quarantineScanVmControlMs: 1,
+    });
     expect(single.state.documentStage("report.txt", "quarantine")?.stats).not.toHaveProperty("quarantineScanBatchWaitMs");
     for (const artifact of single.artifacts.values()) {
       expect("timings" in (artifact.malwareScan as Record<string, unknown>)).toBe(false);

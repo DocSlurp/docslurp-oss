@@ -32,6 +32,7 @@ import { defaultDocConcurrency, resolveActivityConcurrency } from "../../../conc
 import { VmBudget } from "./vm-budget.js";
 import { createWorkspaceAdmissionReader, modalCreateFailure, workspaceCreateMiddleware, type ModalWorkspaceAdmission, type ModalWorkspaceLease } from "./workspace-admission.js";
 import {
+  addScannerVmTimings,
   CLAMD_SELF_TEST_ARGV,
   clamdSelfTestArgv,
   CLAMD_START_ARGV,
@@ -2101,7 +2102,6 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           try {
             await ensureSandbox();
             throwIfAborted(signal);
-            const ready = performance.now();
             command = await withAssets(command);
             // On a VM another document used last, check its job roots first (council X #1): missing-and-uncreatable,
             // replaced (not a directory, a link) or owned by someone else is the previous document's doing.
@@ -2110,6 +2110,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             if (lane.previousKey !== undefined && lane.previousKey !== command.affinityKey) await probeJobTree(lane.previousKey);
             // Only the command's inputs travel; the parser runtime comes from the image. From here a failure the VM itself
             // reports (no space, the document's own staging timing out) is this document's doing (council W #2).
+            const stagingStarted = performance.now();
             ownStaging = true;
             await staging!.ensureUploaded(command.inputPaths);
             throwIfAborted(signal);
@@ -2123,12 +2124,14 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             throwIfAborted(signal);
             const staged = performance.now();
             let outcome: RemoteOutcome;
+            let scannerVmTimings: SandboxResult["scannerVmTimings"];
             try {
               ran = true;
               commandRan = true;
               outcome = await runRemote(command, control, signal);
               if (scanner) {
-                console.log(`[parser-sandbox] metric=scanner_command_ms setup_ms=${Math.round(ready - setupStart)} staging_ms=${Math.round(staged - ready)} execution_ms=${Math.round(performance.now() - staged)}`);
+                scannerVmTimings = { stagingMs: Math.round(staged - stagingStarted), commandMs: Math.round(performance.now() - staged), controlMs: 0 };
+                console.log(`[parser-sandbox] metric=scanner_command_ms setup_ms=${Math.round(stagingStarted - setupStart)} staging_ms=${scannerVmTimings.stagingMs} execution_ms=${scannerVmTimings.commandMs}`);
               }
             } catch (error) {
               if (!(error instanceof SandboxOutputError)) logResourceFailure(command.binary, null, false);
@@ -2152,7 +2155,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               await staging!.download(snapshot, { maxBytes: command.limits.maxOutputBytes });
               const usage = meterLane(lane);
               // This is an upper bound at the configured limit. The SDK reports no actual CPU time.
-              return { ...outcome.output, cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), cpuSecondsMeasurement: "provider-estimate", usage };
+              return { ...outcome.output, ...(scannerVmTimings && { scannerVmTimings }), cpuSeconds: cpuLimit * ((Date.now() - started) / 1000), cpuSecondsMeasurement: "provider-estimate", usage };
             }
             // Aborted or timed out: its outputs may be partial. Never download them, and remove
             // them remotely so no later command's download copies them back.
@@ -2164,6 +2167,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               stdout: "",
               stderr: "command exceeded its time limit",
               exitCode: null,
+              ...(scannerVmTimings && { scannerVmTimings }),
               cpuSeconds: cpuLimit * ((Date.now() - started) / 1000),
               cpuSecondsMeasurement: "provider-estimate",
               usage,
@@ -2402,6 +2406,14 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             // A restored scanner VM is replaced on any failure (a thrown error, a timeout, a scan that is neither clean nor
             // a detection) and after its scan budget: the next command restores a fresh one from the snapshot.
             let recycle: string | undefined = "error";
+            const scanStarted = performance.now();
+            const timed = (result: SandboxResult): SandboxResult => {
+              const phases = result.scannerVmTimings;
+              if (!phases) return result;
+              // This is time outside the command and staging, including canaries, the reset and integrity checks.
+              const controlMs = Math.max(0, Math.round(performance.now() - scanStarted) - phases.stagingMs - phases.commandMs);
+              return { ...result, scannerVmTimings: { ...phases, controlMs } };
+            };
             try {
               // A VM's first customer scan is preceded by a customer-like canary (council #602 r2 H1 b, r3 M1).
               if (command.requiresScanner && !scannerScans.get(lane) && config.scannerFirstScanCanary !== false) {
@@ -2443,7 +2455,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                   else {
                     recycle = undefined;
                     console.error(`[parser-sandbox] provider=modal status=scanner-vm-integrity metric=scanner_vm_integrity_failed reason=signature-name-capped lane=${lane.id} activity=${context.activityId}`);
-                    return { result: { ...result, exitCode: 2, stdout: "", stderr: "scanner returned a detection name outside the loaded signatures" } };
+                    return { result: timed({ ...result, exitCode: 2, stdout: "", stderr: "scanner returned a detection name outside the loaded signatures" }) };
                   }
                 }
                 else recycle = (await lane.scannerIntegrity())
@@ -2455,7 +2467,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 if (recycle && recycle !== "max-scans" && recycle !== "scan-error") {
                   console.error(`[parser-sandbox] provider=modal status=scanner-vm-integrity metric=scanner_vm_integrity_failed reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
                   // The verdict of a VM that failed its checks is never returned as clean or a detection.
-                  const failed = { ...result, exitCode: 2, stdout: "", stderr: `scanner VM failed its integrity check (${recycle})` };
+                  const failed = timed({ ...result, exitCode: 2, stdout: "", stderr: `scanner VM failed its integrity check (${recycle})` });
                   if (!retried && !signal?.aborted && PROBE_CLASS.has(recycle)) return { result: failed, rescan: recycle };
                   return { result: failed };
                 }
@@ -2463,7 +2475,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 // Any other command in a scanner session handled customer bytes: that VM never scans again (council #602 M3).
                 recycle = "non-scan-command";
               }
-              return { result };
+              return { result: timed(result) };
             } finally {
               if (recycle && !lane.dead) {
                 console.log(`[parser-sandbox] provider=modal status=scanner-vm-recycled metric=scanner_vm_recycled reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
@@ -2494,7 +2506,9 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           // A probe that could not run (not a mismatch) says nothing about the document: scan it once more on a fresh VM
           // (council #602 r4 M-3), never more than once.
           console.error(`[parser-sandbox] provider=modal status=scanner-rescan metric=scanner_vm_rescan reason=${first.rescan} activity=${context.activityId}`);
-          return (await runOnce(command, signal, hooks, true)).result;
+          const retried = (await runOnce(command, signal, hooks, true)).result;
+          const scannerVmTimings = addScannerVmTimings(first.result.scannerVmTimings, retried.scannerVmTimings);
+          return { ...retried, ...(scannerVmTimings && { scannerVmTimings }) };
         },
         async settle() {
           // The stage is done with the pool (VM pool follow-up): terminate idle VMs now, so their time after the last

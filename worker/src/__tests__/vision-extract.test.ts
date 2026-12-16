@@ -1017,7 +1017,7 @@ describe("facts-routed table regions through final page assembly", () => {
 
   // scan-ragged: the read's header row is one cell short of its body rows. scan-second: the first host answers that there is
   // no table, the second host (the first one avoided) reads it; scan-second-off: DOCSLURP_TABLE_REGION_SECOND_READ=off.
-  it.each(["fastest", "smartest", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1028,6 +1028,7 @@ describe("facts-routed table regions through final page assembly", () => {
     // Fastest reads table regions only when they are turned on for it (the default is Smartest only).
     else if (kind !== "fastest-default" && kind !== "smartest") vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
     if (kind === "scan-second-off") vi.stubEnv("DOCSLURP_TABLE_REGION_SECOND_READ", "off");
+    const caption = kind.startsWith("caption");
     const scan = kind.startsWith("scan");
     const compact = kind.startsWith("scan-compact");
     vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", compact ? "on" : "off");
@@ -1045,6 +1046,7 @@ describe("facts-routed table regions through final page assembly", () => {
         sourceKey: "source.pdf", sourceSha256: "a".repeat(64), parseSourceDecision: "original",
       } as Document;
       const pipeline = normalizePipelineFeatures(kind === "fast" ? { quality: "fast", visionFallback: true }
+        : caption ? { visionFallback: true, vision: { prompt: "image-label", captionVariant: "optimized" }, ladder: { maxRung: "intelligent" } }
         : { visionFallback: true, ladder: { maxRung: kind === "smartest" ? "intelligent" : "ocr" } });
       const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
@@ -1055,10 +1057,10 @@ describe("facts-routed table regions through final page assembly", () => {
       const region = image ? imageScanTableRegion(flattened)!
         : scan || kind === "text"
         ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: scan ? "scan" as const : "text" as const }
-        : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: "raster" as const };
+        : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: kind === "caption-outlined" ? "outlined" as const : kind === "caption-grid" ? "grid" as const : "raster" as const };
       const classification = buildAdaptiveRoutingDecisionSurface({
         documentId: document.id, filename: document.filename, pageCount: 1, text: markdown, routingV2: true,
-        tableRegions: true, evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
+        tableRegions: caption ? "caption" : true, evidence: { source: "canonical-document", artifactUri: "s3://b/canonical" },
         pageLayout: image ? imageTableRegionLayout(state, document, flattened)!
           : new Map([[1, { images: [], tables: [], grids: [], words: 15, tableCoverage: 0, mixedRasterRegion: region }]]),
       });
@@ -1109,7 +1111,7 @@ describe("facts-routed table regions through final page assembly", () => {
         const read = output(1, kind === "figure" ? "Empty response." : kind.startsWith("scan-second") && first ? "" : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
           : kind === "scan-multiple" ? `${scanTable}\n\n${secondScanTable}`
           : kind === "scan-compact-empty" ? ""
-          : kind === "scan-compact-refused" ? '<table><tbody><tr><td rowspan="99999">West</tbody></table>'
+          : kind === "scan-compact-refused" || kind === "caption-refused" ? '<table><tbody><tr><td rowspan="99999">West</tbody></table>'
           : kind === "scan-incomplete" ? scanTable.replace(/<\/t(?:[hdr]|able)>/g, "")
           : kind === "scan-ragged" ? scanTable.replace("<th>Rank</th>", "")
           : scan || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
@@ -1139,7 +1141,7 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(asked.maxLongEdgePx).toBe(scan || kind === "text" || kind.startsWith("image") ? (capped ? 1_200 : 1_400) : undefined);
       }
       // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
-      expect(discarded).toBe(kind === "scan-incomplete" ? 2 : Number(compact || ["figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
+      expect(discarded).toBe(kind === "scan-incomplete" ? 2 : Number(compact || ["caption-refused", "figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (kind === "scan-multiple") {
@@ -1147,7 +1149,13 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(page.match(/<table>/g)).toHaveLength(2);
         expect(page.indexOf("<th>Station</th>")).toBeLessThan(page.indexOf("<th>Depot</th>"));
       }
-      if (kind === "fastest" || kind === "smartest") {
+      if (kind === "caption-refused") {
+        expect(page).toBe(markdown);
+      } else if (caption) {
+        expect(page).toContain(native);
+        expect(page).toContain("<td>12.4</td>");
+        expect(page).toContain(String.raw`**Image description:** Table with 3 rows\. Headings include Station\, Reading\.`);
+      } else if (kind === "fastest" || kind === "smartest") {
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page.indexOf(native)).toBeLessThan(page.indexOf("<table"));
@@ -1241,6 +1249,33 @@ describe("additive image descriptions", () => {
 
 describe("caption admission and per-page accounting", () => {
   afterEach(() => { vi.restoreAllMocks(); resetPricingProviderForTests(); });
+  it.each(["stop", "length", "empty"])("permits one table attempt and meters only accepted, complete crops (%s)", async (kind) => {
+    installTestPricing(DISTINCT_TEST_PRICING);
+    const document = { id: "d", mimeType: "application/pdf", filename: "file.pdf", pageCount: 2 } as Document;
+    const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" },
+      vision: { prompt: "image-label", captionVariant: "optimized" } });
+    const state = WorkflowState.create({ id: "r", orgId: "org", pipeline } as never, [document]);
+    state.usageLedger.runId = "r";
+    const runtime = vi.spyOn(await import("../tools/vision-runtime.js"), "executeVisionRuntime").mockResolvedValue({
+      model: "fixture", route: { provider: "openrouter", billing: "openrouter" }, runtime: "openai-compatible", baseUrl: null,
+      text: kind === "empty" ? "" : "<table><tr><td>2</td></tr></table>", prompt: "table-region", costCents: 0.12, finishReason: kind === "length" ? "length" : "stop",
+      usageSource: "provider", inputTokens: 100, outputTokens: 4, latencyMs: 1, fallbackUsed: false, fallbackReason: null,
+    } as never);
+    const stage = new VisionExtractStage({} as CommandRunner, {} as ArtifactStore, {} as Config, {} as never);
+    const accept = vi.fn(async (text: string) => text);
+    const result = await stage["callVisionOnImage"](state, document, { ...pipeline.vision, prompt: "table-region" },
+      { imagePath: "crop.png", pageNumber: 1, mimeType: "image/png" }, undefined, undefined, "region", {}, accept);
+    expect(runtime).toHaveBeenCalledOnce();
+    expect(runtime.mock.calls[0]?.[0]).toMatchObject({ captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 2048 });
+    expect(accept).toHaveBeenCalledTimes(kind === "stop" ? 1 : 0);
+    expect(Boolean(result.text)).toBe(kind === "stop");
+    const events = state.usageLedger.checkpoint().events;
+    expect(events.filter((event) => event.metric === BILLABLE_UNIT_METRICS.richPage)).toHaveLength(kind === "stop" ? 1 : 0);
+    expect(events.find((event) => event.metric === "page-analysis")?.metadata).toMatchObject({
+      providerCostCents: 0.12, outcome: kind === "stop" ? "completed" : "discarded",
+    });
+  });
+
   it.each(["stop", "length", "empty"])("keeps provider receipts and meters only completed descriptions (%s)", async (kind) => {
     installTestPricing(DISTINCT_TEST_PRICING);
     const document = { id: "d", mimeType: "application/pdf", filename: "file.pdf", pageCount: 2 } as Document;
@@ -1298,4 +1333,21 @@ it("keeps unversioned caption histories and structured output on the original pa
   expect(additiveCaption(WorkflowState.create({ id: "structured", pipeline: structured } as never, []))).toBeUndefined();
   expect(captionSourcePages("[1,0,5,2.5]", 4)).toEqual([1]);
   expect(captionSourcePages("malformed", 4)).toEqual([]);
+});
+
+it("limits additive table reads to detected mixed visual tables on eligible PDFs", async () => {
+  const { captionTableReads, isCaptionTableRegion } = await import("../stages/caption-policy.js");
+  const pipeline = normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "intelligent" },
+    vision: { prompt: "image-label", captionVariant: "optimized" } });
+  const eligible = (changes: object, mime = "application/pdf") =>
+    captionTableReads(WorkflowState.create({ id: "r", pipeline: { ...pipeline, ...changes } } as never, []), mime);
+  expect(eligible({})).toBe(true);
+  expect(eligible({}, "image/png")).toBe(false);
+  expect(eligible({ visionFallback: false })).toBe(false);
+  expect(eligible({ ladder: { maxRung: "ocr" } })).toBe(false);
+  expect(eligible({ vision: { prompt: "image-label" } })).toBe(false);
+  expect(eligible({ vision: { prompt: "custom", captionVariant: "optimized" } })).toBe(false);
+  expect(eligible({ outputSchema: { type: "object" } })).toBe(false);
+  for (const source of ["scan", "text", undefined]) expect(isCaptionTableRegion({ kind: "table", source })).toBe(false);
+  expect(isCaptionTableRegion({ kind: "figure", source: "grid" })).toBe(false);
 });

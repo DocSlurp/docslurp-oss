@@ -1,4 +1,4 @@
-import { additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES } from "./caption-policy.js";
+import { captionTableReads, isCaptionTableRegion, additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES } from "./caption-policy.js";
 import { createCaptionExecution, captionVisionRoutes } from "./caption-execution.js";
 import { prepareCaptionImage, type CaptionVisualKind } from "./caption-image.js";
 import { loadChartFacts } from "../chart-export/facts-candidates.js";
@@ -165,6 +165,7 @@ export interface VisionPageOutput {
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
   regionTableRebuilt?: true;
+  tableDescription?: string;
   runtime: string;
   model: string;
   prompt: string;
@@ -934,11 +935,15 @@ export class VisionExtractStage implements Stage {
             );
 
             const variant = additiveCaption(state);
+            const descriptions = outputs.filter((page) => page.caption);
             const caption = variant && {
               variant, cacheHits: outputs.filter((p) => p.caption?.cacheHit).length,
               cropped: outputs.filter((p) => p.caption?.cropped).length, resized: outputs.filter((p) => p.caption?.resized).length,
               skipped: skippedDecorations, escalations: outputs.filter((p) => p.caption?.escalated).length,
-              inputTokens, outputTokens, costCents,
+              tableDescriptions: outputs.filter((page) => page.tableDescription).length,
+              inputTokens: descriptions.reduce((sum, page) => sum + page.inputTokens, 0),
+              outputTokens: descriptions.reduce((sum, page) => sum + page.outputTokens, 0),
+              costCents: descriptions.reduce((sum, page) => sum + page.costCents, 0),
             };
             await this.storage.putJson(key, {
               documentId: document.id,
@@ -972,6 +977,7 @@ export class VisionExtractStage implements Stage {
                 baseUrl: page.baseUrl,
                 prompt: page.prompt,
                 ...(page.caption ? { caption: page.caption } : {}),
+                ...(page.tableDescription ? { tableDescription: page.tableDescription } : {}),
                 latencyMs: page.latencyMs,
                 inputTokens: page.inputTokens,
                 outputTokens: page.outputTokens,
@@ -1237,8 +1243,10 @@ export class VisionExtractStage implements Stage {
     const pageNumber = image.pageNumber;
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
     let missed: { reason: "no-table" | "refused"; existing: string } | null = null;
+    let tableDescription: string | undefined;
     const accept = async (text: string): Promise<string | null> => {
       missed = null;
+      tableDescription = undefined;
       // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
       const texts = await pageTexts();
       // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
@@ -1258,8 +1266,16 @@ export class VisionExtractStage implements Stage {
         // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup. A
         // read with short rows is kept closed with empty cells, except on a born-digital page (source `text`), whose own
         // text-layer table it would replace: a scan's or an image's alternative is its rows flattened into lines.
-        const markup = (await readVisionRegionTable(table, this.runner, signal, { padShortRows: region.source !== "text" }))?.markup;
-        if (markup) kept.push(markup);
+        const rebuilt = await readVisionRegionTable(table, this.runner, signal, { padShortRows: region.source !== "text" });
+        if (!rebuilt) continue;
+        kept.push(rebuilt.markup);
+        // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
+        if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {
+          const headers = rebuilt.rows.find((row) => row.head)?.cells.slice(0, 6)
+            .map((cell) => cell.t.replace(/\s+/gu, " ").trim().slice(0, 64)).filter(Boolean);
+          tableDescription = kept.length > 1 ? "The image contains " + kept.length + " tables."
+            : "Table with " + rebuilt.rows.length + " rows." + (headers?.length ? " Headings include " + headers.join(", ") + "." : "");
+        }
       }
       if (!kept.length) {
         // Why the read kept nothing, for the rejection rate: no table in the answer (the figure guard's empty response), or
@@ -1323,7 +1339,7 @@ export class VisionExtractStage implements Stage {
       output = await read({ avoidProvider: output.servedProvider });
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read kept=${output.text.trim() ? "table" : "none"}`);
     }
-    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true } : null;
+    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, tableDescription } : null;
   }
 
   /** Each page's text in the document's canonical document, or null when it is unavailable (placement then decides alone). */
@@ -1481,7 +1497,7 @@ export class VisionExtractStage implements Stage {
     if (additiveCaption(state) && !ladderForbidsVision(state.run.pipeline)) {
       const scans = captionSourcePages(state.artifactLedger.readDocument(document.id, CAPTION_SOURCE_SCAN_PAGES), pageCount);
       const images = document.mimeType.startsWith("image/") ? [1] : [];
-      const mixed = (routing?.pages ?? []).filter((page) => page.mixedRasterRegion && page.pageNumber <= pageCount)
+      const mixed = (routing?.pages ?? []).filter((page) => page.mixedRasterRegion && page.mixedRasterRegion.kind !== "table" && page.pageNumber <= pageCount)
         .map((page) => page.pageNumber);
       selectedPages = [...new Set([...selectedPages, ...scans, ...images, ...mixed])];
       if (selectedPages.length && !needed) reason = "caption-source-image";
@@ -1518,7 +1534,8 @@ export class VisionExtractStage implements Stage {
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
     // Fastest, where they are the one model read the ladder allows besides OCR escalation: never planned as page reads.
-    const tableRegions = routingV2 && routing !== null && tableRegionDocument(document.mimeType) && transcription && tableRegionReadsAllowed(state.run.pipeline);
+    const tableRegions = routingV2 && routing !== null && tableRegionDocument(document.mimeType) &&
+      (transcription || captionTableReads(state, document.mimeType)) && tableRegionReadsAllowed(state.run.pipeline);
     if (mixedRegions || tableRegions) {
       const wholePages = new Set(selectedPages);
       let mixed = 0;
@@ -1527,6 +1544,7 @@ export class VisionExtractStage implements Stage {
       for (const page of routing!.pages) {
         const region = page.mixedRasterRegion;
         if (!region || page.pageNumber > pageCount || wholePages.has(page.pageNumber)) continue;
+        if (!transcription && !isCaptionTableRegion(region)) continue;
         if (region.kind === "table" ? tableRegions && tables < tableLimit : mixedRegions && mixed < MAX_MIXED_RASTER_REGIONS) {
           regions.set(page.pageNumber, region);
           if (region.kind === "table") tables += 1;
@@ -3045,6 +3063,7 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
     const readerMetadata = visionReaderMetadata(reader);
+    const captionTable = vision.prompt === "table-region" && captionTableReads(state, document.mimeType);
     const pageRef = { documentId: document.id, pageNumber: page.pageNumber };
     try {
       let result: Awaited<ReturnType<typeof executeVisionRuntime>>;
@@ -3064,6 +3083,8 @@ export class VisionExtractStage implements Stage {
           // A page read of the vision capability: region-checked routes, pool serves and the pool default fallback.
           pageRead: true,
           ...(reader.optimizeCaption ? { captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 256 } : {}),
+          // A captioned table gets one attempt. Allow room for cell markup, with no model ladder or length retry.
+          ...(captionTable ? { captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 2048 } : {}),
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
           // model, then OCR in extractVisionPagesFromCache), never an empty page.
           ...(!reader.caption && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
@@ -3116,9 +3137,9 @@ export class VisionExtractStage implements Stage {
       let acceptError: unknown;
       // An incomplete description is never a page read for billing. Keep the
       // provider receipt even when the page retains only its source content.
-      let discarded = reader.caption === true && (!result.text.trim() || result.finishReason === "length");
+      let discarded = (reader.caption === true || captionTable) && (!result.text.trim() || result.finishReason === "length");
       if (discarded) output.text = "";
-      if (accept) {
+      if (accept && !discarded) {
         try {
           const kept = await accept(result.text);
           discarded = kept === null;
@@ -3692,10 +3713,12 @@ export class VisionExtractStage implements Stage {
           append = false;
         }
       }
+      if (output.tableDescription) markdown += "\n\n**Image description:** " + escapeMarkdownText(output.tableDescription);
       const replacement: CanonicalPageReplacement = {
         pageNumber: output.pageNumber,
         markdown,
-        ...(caption ? { append: "caption" as const } : append ? { append: true } : {}),
+        // A table and the page preview both append. Give them distinct replay keys.
+        append: caption ? "caption" : output.tableDescription ? "table" : append,
         source: {
           adapter: "vision",
           model: output.model,
@@ -3772,7 +3795,7 @@ export class VisionExtractStage implements Stage {
     // Always a string: the contract schema requires one, and this reconciled contract is what a retried attempt, render-images
     // and chart export parse next. VisionConfig names no model of its own (it was `selection.model`, always undefined,
     // which JSON dropped, so every retry after a reconciliation failed schema validation).
-    if (outputs.some((output) => !output.caption)) reconciled.extractionContract.metadata.ocrStats = {
+    if (outputs.some((output) => !output.caption && !output.tableDescription)) reconciled.extractionContract.metadata.ocrStats = {
       method: "vision",
       confidence:
         acceptedConfidence.length > 0

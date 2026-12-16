@@ -22,7 +22,7 @@ export interface CanonicalPageReplacement {
   pageNumber: number;
   markdown: string;
   /** Add specialist blocks while keeping the page’s existing blocks and provenance. */
-  append?: boolean | "caption";
+  append?: boolean | "caption" | "table";
   source: CanonicalReplacementSource;
 }
 
@@ -248,7 +248,7 @@ function reconcileBlocks(
     }
 
     const existingBlocks = blocksByPage.get(pageNumber) ?? [];
-    const prefix = `${document.documentId}:${replacement.append === "caption" ? "caption" : replacement.append ? "region" : "reconciled"}:${pageNumber.toString().padStart(4, "0")}:`;
+    const prefix = `${document.documentId}:${typeof replacement.append === "string" ? replacement.append : replacement.append ? "region" : "reconciled"}:${pageNumber.toString().padStart(4, "0")}:`;
     if (replacement.append) reconciled.push(...existingBlocks.filter((block) => !block.id.startsWith(prefix)));
     const replacedBlocks = replacement.append ? [] : existingBlocks;
     const specialistDocument = buildCanonicalDocumentFromMarkdown({

@@ -37,13 +37,13 @@ import type { Writable } from "node:stream";
 
 import { interpreterRoots, resolveCommandPaths } from "../sandbox/paths.js";
 import { closeSandboxQuietly, latchedTeardownError, noteSandboxInfrastructureError, runWithSandboxScope, SandboxSessionScope, sandboxScopeStorage } from "../sandbox/session-context.js";
-import { CLAM_MAX_RECORDS, clamOutputNames, clamOutputNamesValid, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
+import { addScannerVmTimings, CLAM_MAX_RECORDS, clamOutputNames, clamOutputNamesValid, knownDetectionName, signatureNameHashes, quarantineScanSnapshotEnabled, quarantineScannerReuseEnabled, registerScannerDrain, quarantineScannerSessionMaxAgeMs, quarantineScannerVms, SCANNER_CONFIG_FILE } from "../sandbox/providers/modal/scanner.js";
 import { LeasedScannerScope, ScannerSessionPool, type ScannerLease } from "./scanner-pool.js";
 import { admitCommandSource } from "../sandbox/source-quarantine.js";
 import { assertTeardownBreakerClosed } from "../sandbox/teardown-breaker.js";
 import { assertSandboxPolicy } from "../sandbox/policy.js";
 import { defaultParserSandbox, registeredParserSandbox } from "../sandbox/startup.js";
-import { findSandboxInfrastructureError, SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession } from "../sandbox/types.js";
+import { findSandboxInfrastructureError, SandboxInfrastructureError, SandboxPolicyError, SandboxRunError, type SandboxCommand, type SandboxResult, type SandboxSession, type ScannerVmTimings } from "../sandbox/types.js";
 import {
   CommandTeardownError,
   containmentOf,
@@ -328,6 +328,8 @@ export interface MalwareScanTimings {
   leaseMs?: number;
   /** Staging, the clamdscan command and verdict mapping, inside the lease. */
   execMs?: number;
+  /** Measured parts of execMs, available when the scanner VM reports them. */
+  vm?: ScannerVmTimings;
   /** Files scanned by the one command this file's verdict came from (1 when scanned alone). */
   batchSize?: number;
 }
@@ -1675,7 +1677,7 @@ export class CommandRunner {
     }
     const started = performance.now();
     let settled: Array<MalwareScanResult | null> = items.map(() => null);
-    const timing = { admittedAt: null as number | null };
+    const timing: { admittedAt: number | null; vm?: ScannerVmTimings } = { admittedAt: null };
     const lease = await store.pool();
     const leased = new LeasedScannerScope(lease.entry);
     const parent = sandboxScopeStorage.getStore();
@@ -1703,15 +1705,17 @@ export class CommandRunner {
     }
     const rescans = settled.filter((result) => result === null).length;
     console.log(`[quarantine] status=scan-batch metric=quarantine_scan_batch files=${items.length} settled=${items.length - rescans} rescans=${rescans} ms=${Math.max(0, Math.round(performance.now() - started))}`);
-    const timings: MalwareScanTimings = { leaseMs, execMs, batchSize: items.length };
+    const timings: MalwareScanTimings = { leaseMs, execMs, batchSize: items.length, ...(timing.vm && { vm: timing.vm }) };
     return await Promise.all(settled.map(async (result, index) => {
       if (result) return { ...result, timings };
       const fallback = await alone(index);
+      const vm = addScannerVmTimings(timing.vm, fallback.timings?.vm);
       return {
         ...fallback,
         timings: {
           leaseMs: leaseMs + (fallback.timings?.leaseMs ?? 0),
           execMs: execMs + (fallback.timings?.execMs ?? 0),
+          ...(vm && { vm }),
           batchSize: 1
         }
       };
@@ -1719,7 +1723,7 @@ export class CommandRunner {
   }
 
   /** The verdicts of one batched scan, in `sources` order; null for every file the batch did not settle exactly. */
-  private async scanManyOnScannerSession(sources: string[], definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal?: AbortSignal, timing?: { admittedAt: number | null }): Promise<Array<MalwareScanResult | null>> {
+  private async scanManyOnScannerSession(sources: string[], definitions: ClamDefinitionsHeader, knownName: (name: string) => Promise<boolean>, signal: AbortSignal | undefined, timing: { admittedAt: number | null; vm?: ScannerVmTimings }): Promise<Array<MalwareScanResult | null>> {
     const none = sources.map(() => null);
     const prepared = this.scannerScanBase(definitions);
     if ("refused" in prepared) return sources.map(() => prepared.refused);
@@ -1731,10 +1735,8 @@ export class CommandRunner {
     plan.requiresScanner = true;
     plan.timeoutMs = CLAM_DAEMON_COMMAND_TIMEOUT_MS;
     const launched = await this.launch(plan, signal);
-    if (timing) {
-      if ("remote" in launched && launched.started) void launched.started.then(() => { timing.admittedAt = performance.now(); });
-      else timing.admittedAt = performance.now();
-    }
+    if ("remote" in launched && launched.started) void launched.started.then(() => { timing.admittedAt = performance.now(); });
+    else timing.admittedAt = performance.now();
     let outcome: SandboxResult;
     try {
       outcome = "remote" in launched
@@ -1743,6 +1745,7 @@ export class CommandRunner {
     } finally {
       await launched.release();
     }
+    if (outcome.scannerVmTimings) timing.vm = outcome.scannerVmTimings;
     const { exitCode: code, stdout, stderr } = outcome;
     if (code !== 0 && code !== 1) return none;
     const lines = batchScanLines(stdout, sources);
@@ -1822,6 +1825,7 @@ export class CommandRunner {
     const timings: MalwareScanTimings = {
       leaseMs: Math.max(0, Math.round(leaseEnd - startedAt)),
       execMs: admittedAt !== null ? Math.max(0, Math.round(finishedAt - admittedAt)) : 0,
+      ...(outcome.scannerVmTimings && { vm: outcome.scannerVmTimings }),
       batchSize: 1
     };
     const { exitCode: code, stdout, stderr } = outcome;
