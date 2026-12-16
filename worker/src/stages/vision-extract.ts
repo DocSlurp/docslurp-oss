@@ -12,6 +12,7 @@ import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayer
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import { sha256File } from "../sandbox/source-integrity.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
@@ -33,6 +34,7 @@ import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrien
 import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
+  orgScopedCacheKey,
   adaptiveRoutingDecisionSurfaceSchema,
   canonicalDocumentSchema,
   documentLadderPolicy,
@@ -1103,6 +1105,15 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput[]> {
     const outputs: VisionPageOutput[] = [];
     let pageTexts: Promise<Map<number, string> | null> | undefined;
+    // One document pass, with one immutable vision selection and policy. Only references to outputs already
+    // retained by this pass are indexed, bounded by the document's table region limit.
+    const tableReads = new Map<string, VisionPageOutput>();
+    // Legacy per-read pricing depends on the tokens each provider call actually produced.
+    // A reused answer has no such call, so only runs pinned to flat per-page units may reuse it.
+    const pageClass = state.usageLedger.optionPageClass();
+    const scope = pageClass && regions.size > 1 && state.run.orgId?.trim() && state.run.id && document.runId === state.run.id
+      ? orgScopedCacheKey(state.run.orgId, "table-region", state.run.id, document.id, pageClass, selection,
+        state.run.pipeline.privacyMode, state.run.pipeline.visionModelFromProfile) : null;
     // Auto's whole-page table reads render the page smaller (autoTableReadLongEdge): fewer image tokens per read.
     const autoLongEdge = ladderForbidsVision(state.run.pipeline) ? autoTableReadLongEdge() : undefined;
     // Sequential within the document so each read observes the latest spend and attempt state.
@@ -1155,17 +1166,37 @@ export class VisionExtractStage implements Stage {
             skip("unverified-render");
             continue;
           }
-          await chartSharp(image).extract(pixels).png().toFile(crop);
-          const cropImage = { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
+          // A whole-frame crop of the VM-rendered PDF is the same image. Keep the isolated crop for
+          // every partial region and when re-encoding may bring an oversized PNG under the send limit.
+          const wholePdf = wholePageTableRegion(region) && sniffedPdf(document) && isWholeFrameRegion(region)
+            && pixels.left === 0 && pixels.top === 0 && pixels.width === facts.widthPx && pixels.height === facts.heightPx;
+          const direct = wholePdf && facts.sizeBytes <= visionImageMaxBytes();
+          if (!direct) await chartSharp(image).extract(pixels).png().toFile(crop);
+          const cropImage = { imagePath: direct ? image : crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
-            const output = await this.readTableRegion(state, document, selection, region, cropImage,
-              () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal, {
-                // The configured cap alone cannot attest a cached render. Verify both the input and
-                // the actual region sent, excluding raw uploads, partial crops and oversized pages.
-                boundedTablePdf: longEdge !== undefined && longEdge <= 1_200 && sniffedPdf(document)
-                  && isWholeFrameRegion(region) && pixels.width === facts?.widthPx && pixels.height === facts.heightPx
-                  && Math.max(pixels.width, pixels.height) <= 1_200,
-              });
+            const boundedTablePdf = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
+            const texts = () => (pageTexts ??= this.canonicalPageTexts(state, document));
+            // Source selects the prompt and padding rule. Never reuse across different placement evidence,
+            // even for byte-identical renders. The accepted markup has already passed the VM table reader.
+            const key = direct && scope
+              ? orgScopedCacheKey(state.run.orgId, "table-region-input", scope, region.source, boundedTablePdf, await sha256File(image))
+              : null;
+            signal?.throwIfAborted();
+            const previous = key ? tableReads.get(key) : undefined;
+            if (previous) {
+              const pages = await texts();
+              if (pages && pages.get(previous.pageNumber) === pages.get(pageNumber) && state.usageLedger.optionPageClass() === pageClass) {
+                state.usageLedger.chargeRichPage({ documentId: document.id, pageNumber, readBy: "page-analysis",
+                  model: previous.model, outputTokens: 0 });
+                outputs.push({ ...previous, pageNumber, mixedRasterRegion: region, latencyMs: 0, inputTokens: 0, outputTokens: 0,
+                  costCents: 0, usageSource: "table-region-cache" });
+                recordPipelineTelemetry("vision.table_region.read", 1, { source: region.source ?? "unknown", outcome: "reused" });
+                continue;
+              }
+            }
+            const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTablePdf });
+            if (key && output?.regionTableRebuilt && output.finishReason === "stop" && !output.fallbackUsed && !output.modelSwap
+                && (!imageOrientationEnabled() || output.orientation?.status === "upright")) tableReads.set(key, output);
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
             // read that keeps no table has no mixed read to fall back to.
             if (output) outputs.push(output);
@@ -2603,11 +2634,14 @@ export class VisionExtractStage implements Stage {
     }
     if (!(await pageReaderOrgHasHeadroom(state, state.run.orgId, capCents))) return [];
     const held = candidates.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
-    // Warm start: only a document with at least the threshold of reader pages is held back from fan-out. run() (often in
-    // another worker) sees exactly these pages and so reaches the same threshold, starting the reader there and reading
-    // hosted while it boots. A smaller document fans out to the hosted route and never starts a reader.
-    const warm = pageReaderWarmPolicy(visionPageReaderFor(state, vision));
-    if (warm && held.length < warm.minPages) return [];
+    // Keep small documents on normal hosted fan-out unless a queue-aware reader already has room.
+    const provider = visionPageReaderFor(state, vision);
+    const warm = pageReaderWarmPolicy(provider);
+    if (warm && held.length < warm.minPages) {
+      // A small document can use spare capacity now. The execution worker checks again
+      // and never launches on the strength of this planning observation.
+      if (!provider?.warm?.shouldStart || pageReaderWarmState(provider, { orgId: state.run.orgId, runId: state.run.id }, "[vision-extract] page-reader") !== "ready") return [];
+    }
     return held;
   }
 
@@ -2647,7 +2681,7 @@ export class VisionExtractStage implements Stage {
     const warm = pageReaderWarmPolicy(provider);
     const scope = state.run.orgId ? { orgId: state.run.orgId, runId: state.run.id } : null;
     if (warm && scope && sendable.length) {
-      const gate = await pageReaderWarmGate(provider, { state, logTag: "[vision-extract] page-reader", minPages: warm.minPages, orgDailyMaxCostCents }, sendable.length);
+      const gate = await pageReaderWarmGate(provider, { state, logTag: "[vision-extract] page-reader", minPages: warm.minPages, orgDailyMaxCostCents, rechecksReady: !!readHosted }, sendable.length);
       if (gate === "below-threshold" || gate === "unavailable") {
         recordPageReaderWarmRouting(scope, gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", sendable.length);
         logPageReaderWarmSummary(scope, "vision", document.id, "[vision-extract] page-reader");
@@ -2663,6 +2697,9 @@ export class VisionExtractStage implements Stage {
     let failure: { error: unknown } | null = null;
     let readerJobs = 0;
     let readersInFlight = 0;
+    let drainStart = 0;
+    let drainEnd = 0;
+    let drained = 0;
     const work = async () => {
       while (queue.length && !failure && !stopped) {
         try {
@@ -2683,7 +2720,11 @@ export class VisionExtractStage implements Stage {
             const chunk = queue.splice(0, VISION_READER_WARMING_HOSTED_CHUNK);
             for (const page of chunk) handled.add(page);
             recordPageReaderWarmRouting(scope!, "hostedWhileWarming", chunk.length);
-            outputs.push(...await readHosted(chunk, batchSignal));
+            drainStart ||= Date.now();
+            const completed = await readHosted(chunk, batchSignal);
+            outputs.push(...completed);
+            drained += completed.length;
+            drainEnd = Date.now();
           } else {
             // The start failed or was refused (or the reader went away): the rest go hosted after this call.
             return;
@@ -2767,6 +2808,9 @@ export class VisionExtractStage implements Stage {
     // Two lanes; with warm start four, so pages read hosted while the reader boots keep eight in flight (two per lane).
     await Promise.all(Array.from({ length: warm ? VISION_READER_WARMING_LANES : 2 }, () => work()));
     if (failure) throw (failure as { error: unknown }).error;
+    if (drained && drainEnd > drainStart) {
+      try { provider.warm?.observeDrain?.(drained, drainEnd - drainStart); } catch { /* observations cannot fail a read */ }
+    }
     // Every page not settled here goes hosted after this call, once.
     if (warm && scope) recordPageReaderWarmRouting(scope, "hostedUnavailable", sendable.length - handled.size);
     const byReader = outputs.filter((output) => output.runtime === "page-reader").length;

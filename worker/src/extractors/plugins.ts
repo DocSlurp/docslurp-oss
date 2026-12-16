@@ -514,6 +514,11 @@ export interface PageImageReaderWarm {
    * DOCSLURP_PAGE_READER_WARM_MIN_PAGES.
    */
   minPages?: number;
+  /** Optional additional cold-start gate. Each count is a concurrent queue in this run that
+   * will check readiness again while draining. Completed and single-pass reads are excluded. */
+  shouldStart?(scope: { orgId: string; runId: string }, pendingPages: readonly number[]): boolean;
+  /** Completed alternate-route pages and elapsed wall time across all parallel lanes while starting. */
+  observeDrain?(pages: number, elapsedMs: number): void;
   /** Begin making a reader ready for `scope` (no-op when one is booting or ready), within the provider's own caps. */
   start(scope: { orgId: string; runId: string }): PageReaderWarmStatus;
   /** A reader's state for `scope` (any warm VM that would take the job), answered from memory. */
@@ -891,6 +896,8 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
     if (reader.warm !== undefined) {
       const warm = reader.warm;
       if (!warm || typeof warm.start !== "function" || typeof warm.status !== "function") throw new Error("Page image reader provider's warm needs start() and status()");
+      if (warm.observeDrain !== undefined && typeof warm.observeDrain !== "function") throw new Error("Page image reader warm.observeDrain must be a function");
+      if (warm.shouldStart !== undefined && typeof warm.shouldStart !== "function") throw new Error("Page image reader warm.shouldStart must be a function");
       if (warm.minPages !== undefined && !(Number.isSafeInteger(warm.minPages) && warm.minPages >= 1)) throw new Error("Page image reader provider's warm.minPages must be a positive integer");
     }
   }
