@@ -1,3 +1,4 @@
+import { runWithPerfContext } from "../../../lib/perf-context.js";
 import { randomUUID } from "node:crypto";
 import { isDocumentLevelFailure } from "../../../lib/document-failure.js";
 import { createClient } from "redis";
@@ -43,7 +44,19 @@ describe("Modal workspace admission configuration", () => {
     const admission = new ModalWorkspaceAdmission("test", async () => [1, 1, 0]);
     const lease = await admission.acquire("parser", 900_000);
     await expect(lease.runCreate(() => workspaceCreateMiddleware(call, {}).next())).resolves.toMatchObject({ value: "sent" });
-    expect(call.next).toHaveBeenCalledOnce();
+    expect(call.next).toHaveBeenCalledWith(call.request, expect.objectContaining({ retries: 0 }));
+  });
+
+  it("never retries a lookalike outside the allocation RPC or dispatches after release", async () => {
+    const admission = new ModalWorkspaceAdmission("test", async () => [1, 1, 0]);
+    const lease = await admission.acquire("reader", 60_000);
+    const fail = vi.fn(async () => { throw new Error("Concurrent sandbox limit (250) exceeded for the workspace"); });
+    await expect(lease.runCreate(fail)).rejects.toThrow("Concurrent");
+    expect(fail).toHaveBeenCalledOnce();
+    await lease.release();
+    const call = { method: { path: "/modal.client.ModalClient/SandboxCreateV2" }, next: vi.fn() } as unknown as Parameters<typeof workspaceCreateMiddleware>[0];
+    await expect(lease.runCreate(() => workspaceCreateMiddleware(call, {}).next())).rejects.toThrow("deadline");
+    expect(call.next).not.toHaveBeenCalled();
   });
 
   it("only releases an explicit workspace-cap rejection when no SDK retry could have created a VM", async () => {
@@ -56,6 +69,10 @@ describe("Modal workspace admission configuration", () => {
     }
     const attempt = (error: Error) => workspaceCreateMiddleware(rpc(error), {}).next();
     const admission = new ModalWorkspaceAdmission("test", async () => [1, 1, 0]);
+    const recovered = await admission.acquire("document", 900_000);
+    const retry = vi.fn().mockImplementationOnce(() => attempt(rejection)).mockResolvedValue("created");
+    await expect(recovered.runCreate(retry)).resolves.toBe("created");
+    expect(retry).toHaveBeenCalledTimes(2);
     const denied = await admission.acquire("parser", 900_000);
     await expect(denied.runCreate(() => attempt(rejection))).rejects.toBe(rejection);
     expect(denied.mayReleaseRejectedCreate(rejection)).toBe(true);
@@ -91,7 +108,7 @@ describe.skipIf(!redisUrl)("Modal workspace admission over shared Redis", () => 
     const queue = `${prefix}:queue`;
     testKeys.push(leases, queue);
     const workers = clients.map((client) => new ModalWorkspaceAdmission(scope, (command, signal) =>
-      client.sendCommand(command, signal && { abortSignal: signal }), { limit: 1, ...limits }));
+      client.sendCommand(command, signal && { abortSignal: signal }), { limit: 1, ...limits }, new Set(["benchmark"])));
     return { a: workers[0]!, b: workers[1]!, leases, queue };
   }
 
@@ -105,6 +122,22 @@ describe.skipIf(!redisUrl)("Modal workspace admission over shared Redis", () => 
     await (await waiting).release();
     expect(await clients[0]!.zCard(leases)).toBe(0);
     expect(await clients[0]!.zCard(queue)).toBe(0);
+  });
+
+  it("lets background readers borrow idle slots and prioritizes recent customer demand across plugins", async () => {
+    const { a, b, queue } = fleet();
+    const background = () => runWithPerfContext({ runId: "r", orgId: "benchmark", scope: "document", stageName: "read", pushPerformance() {} },
+      () => a.acquire("reader", 60_000));
+    const active = await background();
+    const next = background();
+    await vi.waitFor(async () => expect(await clients[0]!.zCard(queue)).toBe(1));
+    const customer = b.acquire("document-batch", 60_000);
+    await vi.waitFor(async () => expect(await clients[0]!.zCard(queue)).toBe(2));
+    await active.release();
+    const winner = await Promise.race([customer.then(() => "customer"), next.then(() => "background")]);
+    expect(winner).toBe("customer");
+    await (await customer).release();
+    await (await next).release();
   });
 
   it("refuses excess waiters and drops timed-out, aborted, and shutting-down work without releasing another VM", async () => {

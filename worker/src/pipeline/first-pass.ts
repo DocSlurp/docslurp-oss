@@ -581,7 +581,10 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     if (files.length > 0) {
       let run: { usage: UsageEvent[] };
       try {
-        run = await provider.run(job, onEvent, batch.signal);
+        run = await runWithPerfContext({
+          runId: state.run.id, orgId: state.run.orgId, scope: "batch", stageName: "first-pass",
+          pushPerformance: event => state.pendingPerformance.push(event),
+        }, () => provider.run(job, onEvent, batch.signal));
       } catch (error) {
         // Bill every VM the batch ran, whatever ended it.
         for (const event of batchUsageOf(error)) state.usageLedger.enqueue(event);
