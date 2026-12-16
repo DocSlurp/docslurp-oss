@@ -170,6 +170,9 @@ export type AutomaticCallValueInput = {
    * rules), and the provider values the call as before.
    */
   pageClass?: PageMode;
+  /** Expected-use hook only. The worker verified a whole-page PDF table render at most 1,200 px
+   * on the long edge and selected the corresponding compact prompt for this read. */
+  readProfile?: "compact-table-region-1200" | "compact-scan-tables-1200";
 };
 
 /** The expected size of one automatic call and the ratio it must reach on it (PricingProvider.automaticCallExpectedUse). */

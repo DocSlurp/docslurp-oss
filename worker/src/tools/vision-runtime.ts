@@ -171,6 +171,13 @@ import type { Config } from "../config.js";
 import { readJsonFile } from "./storage.js";
 import type { CommandRunner } from "./runner.js";
 
+/** Shared by region retry admission and prompt selection for a bounded Auto PDF read. */
+export function compactTableReadEnabled(boundedTablePdf: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
+  return boundedTablePdf === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
+}
+
+const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
+
 export const visionPromptTemplates = {
   "<OCR>":
     "Extract visible document text faithfully. Preserve reading order, tables, headings, formulas, and code when visible." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
@@ -401,6 +408,8 @@ export async function executeVisionRuntime(args: {
   captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
+  /** Set only by the region reader on a verified whole-page PDF render at most 1,200 px. */
+  boundedTablePdf?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -470,7 +479,14 @@ export async function executeVisionRuntime(args: {
   avoidProvider?: string;
 }): Promise<VisionExecutionResult> {
   const normalized = normalizeVisionConfig(args.vision, args.cfg, args.outputSchema);
-  const selected = args.promptText !== undefined ? { ...normalized, prompt: args.promptText } : normalized;
+  // The same prompt and profile follow every fallback. Only the region reader can attest the render.
+  const template = args.vision.prompt?.trim();
+  const compact = args.promptText === undefined && (template === "table-region" || template === "scan-tables")
+    && compactTableReadEnabled(args.boundedTablePdf, args.gate?.pageClass);
+  const profile = compact ? { readProfile: template === "scan-tables"
+    ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
+  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);
+  const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));
   // Inside a run every vision model is automatic selection: a denied, Pro/Ultra or over-cap model is refused here,
   // whatever wrote the config. Benchmarks (gate null) name their candidates explicitly.
@@ -567,7 +583,7 @@ export async function executeVisionRuntime(args: {
       const route = primaryCeiling ? cappedVisionAutomaticRoute(selected.modelUri, primaryCeiling) : visionAutomaticRoute(selected.modelUri);
       if (scanCeiling) await prepareAutomaticCallPrices("page-transcription", [route]);
       primaryDecision = assertAutomaticModelCallAllowed(selected.modelUri, primaryLabel, {
-        kind: "page-transcription", pageClass: marginPageClass(args.gate.pageClass), route,
+        kind: "page-transcription", pageClass: marginPageClass(args.gate.pageClass), route, ...profile,
       });
     }
     preparingPrimary = true;
@@ -690,7 +706,7 @@ export async function executeVisionRuntime(args: {
           const route = step.member ? poolMemberAutomaticRoute(step.member, candidate) : cappedVisionAutomaticRoute(step.uri, candidate);
           await prepareAutomaticCallPrices("page-transcription", [route]);
           const options = { role: "fallback" as const, primaryBilled, billsPage: pageRead,
-            pageClass: marginPageClass(args.gate.pageClass) };
+            pageClass: marginPageClass(args.gate.pageClass), ...profile };
           const candidateDecision = at < ceilings.length - 1
             ? automaticCallMarginDecision("page-transcription", route, options)
             : admitAutomaticCall("page-transcription", route, "vision fallback model", options);

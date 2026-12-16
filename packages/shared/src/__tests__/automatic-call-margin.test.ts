@@ -316,6 +316,18 @@ describe("automatic call margin gate", () => {
       installTestPricing({ automaticCallValueUsd: () => value, automaticCallExpectedUse: expected as never });
     };
 
+    it("passes a verified table profile only to the Auto expected-use hook and keeps planning when it declines", () => {
+      const seen: unknown[] = [];
+      install((call) => { seen.push(call); return null; });
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      const options = { at: OFF_PEAK, now: NOW, env: {}, readProfile: "compact-table-region-1200" } as const;
+      const decision = automaticCallMarginDecision("page-transcription", glm(), { ...options, pageClass: "ocr" });
+      expect(decision.costBasis).toBe("planning");
+      expect(seen[0]).toMatchObject({ readProfile: options.readProfile, pageClass: "ocr" });
+      automaticCallMarginDecision("page-transcription", glm(), { ...options, pageClass: "rich" });
+      expect(seen[1]).not.toHaveProperty("readProfile");
+    });
+
     it("prices a page read at the stated size, not the planning size or the page image, and holds it to the stated ratio", () => {
       const seen: Array<{ priceSource: string; pageClass?: string }> = [];
       install((call) => { seen.push(call); return EXPECTED; });

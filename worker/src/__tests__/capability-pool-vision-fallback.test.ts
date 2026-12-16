@@ -92,13 +92,14 @@ afterEach(() => {
   resetPricingProviderForTests();
 });
 
-async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; automaticScanPage?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
+async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; automaticScanPage?: true; boundedTablePdf?: true; auto?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
-  const { onPrepareImage, ...routeOptions } = options;
+  const { onPrepareImage, auto, ...routeOptions } = options;
   const prepareImage = onPrepareImage && (async () => { await onPrepareImage(); return { imagePath }; });
-  const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend() };
+  const host = { run: { id: "run-1", orgId: "org-a" }, visionAttempts: new MemoryVisionAttemptBackend(),
+    ...(auto ? { usageLedger: { optionPageClass: () => "ocr" as const } } : {}) };
   const result = await guardedVisionCall({
     host, vision, cfg, target: { documentId: "doc", pageNumber: 1, purpose: "page" }, record: () => null,
     call: (gate) => executeVisionRuntime({ imagePath, outputPath: `${imagePath}.json`, vision, cfg, runner: new CommandRunner(), privacyMode: "standard", gate, ...routeOptions, prepareImage }),
@@ -152,6 +153,26 @@ describe("automatic scan vision route", () => {
 });
 
 describe("vision capability pool: the deployment's default fallback", () => {
+  it.each(["table-region", "scan-tables"])("prices and sends the same compact %s prompt on the default route and its fallback", async (prompt) => {
+    glmOutage = true;
+    vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", "on");
+    const calls: unknown[] = [];
+    installTestPricing({
+      automaticCallValueUsd: () => 1,
+      automaticCallExpectedUse: (call) => { calls.push(call); return null; },
+    });
+    const vision = visionConfigSchema.parse({ ...defaultVisionConfig, prompt });
+    const { result } = await readPage({ auto: true, boundedTablePdf: true, pageRead: true, visionModelFromProfile: true }, vision);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
+    const readProfile = `compact-${prompt}-1200`;
+    expect(calls).toEqual([
+      expect.objectContaining({ role: "pick", pageClass: "ocr", readProfile }),
+      expect.objectContaining({ role: "fallback", pageClass: "ocr", readProfile }),
+    ]);
+    const sent = bodies.map((body) => body.messages[1].content[0].text);
+    expect(sent).toEqual([expect.stringContaining("Use only HTML start tags"), sent[0]]);
+  });
+
   it("steps down the ladder on a routing outage: GLM over every measured host, then Luna on its US hosts", async () => {
     glmOutage = true;
     const calls: unknown[] = [];

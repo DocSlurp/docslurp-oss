@@ -74,7 +74,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -425,6 +425,7 @@ const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
+  boundedTablePdf?: true;
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
@@ -1158,7 +1159,13 @@ export class VisionExtractStage implements Stage {
           const cropImage = { imagePath: crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
             const output = await this.readTableRegion(state, document, selection, region, cropImage,
-              () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal);
+              () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal, {
+                // The configured cap alone cannot attest a cached render. Verify both the input and
+                // the actual region sent, excluding raw uploads, partial crops and oversized pages.
+                boundedTablePdf: longEdge !== undefined && longEdge <= 1_200 && sniffedPdf(document)
+                  && isWholeFrameRegion(region) && pixels.width === facts?.widthPx && pixels.height === facts.heightPx
+                  && Math.max(pixels.width, pixels.height) <= 1_200,
+              });
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
             // read that keeps no table has no mixed read to fall back to.
             if (output) outputs.push(output);
@@ -1194,7 +1201,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTablePdf?: boolean } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
@@ -1258,7 +1265,8 @@ export class VisionExtractStage implements Stage {
         }),
       }, async () => {
         try {
-          const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept, reader);
+          const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept,
+            options.boundedTablePdf ? { ...reader, boundedTablePdf: true } : reader);
           const tablesKept = htmlTables(output.text).length;
           const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
           recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
@@ -1271,12 +1279,14 @@ export class VisionExtractStage implements Stage {
         }
       }).then(({ output }) => output);
     };
+    // A compact read budgets one attempt. Even a discarded response can have been billed by the host.
+    const compact = compactTableReadEnabled(options.boundedTablePdf, visionGuardFor(state).pageClass);
     let output = await read();
     // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
     // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
     // and as its table on the next, 2026-12-09), and a read that keeps nothing charges the customer nothing.
     const first = missed as { reason: "no-table" | "refused"; existing: string } | null;
-    if (!output.text.trim() && first && output.servedProvider && region.source === "scan" &&
+    if (!compact && !output.text.trim() && first && output.servedProvider && region.source === "scan" &&
         tableRegionRetryEnabled() && ocrTextHasTableRun(first.existing) && !isCostCapExceeded(state) && !visionGuardFor(state).stop) {
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read after=${first.reason}`);
       output = await read({ avoidProvider: output.servedProvider });
@@ -3013,6 +3023,7 @@ export class VisionExtractStage implements Stage {
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
+          ...(reader.boundedTablePdf ? { boundedTablePdf: true } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A

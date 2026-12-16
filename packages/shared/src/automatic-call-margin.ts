@@ -394,7 +394,7 @@ function automaticCallExpectedUse(
   model: string,
   tokens: { inputTokens: number; outputTokens: number },
   role: AutomaticCallRole,
-  extra: { primaryBilled?: boolean; billsPage?: boolean; pageClass?: PageMode | null },
+  extra: { primaryBilled?: boolean; billsPage?: boolean; pageClass?: PageMode | null; readProfile?: AutomaticCallValueInput["readProfile"] },
   priceSource: string,
 ): AutomaticCallExpectedUse | null {
   if (kind !== "page-transcription") return null;
@@ -406,6 +406,7 @@ function automaticCallExpectedUse(
       ...(role === "fallback" && extra.primaryBilled !== undefined ? { primaryBilled: extra.primaryBilled } : {}),
       ...(role === "fallback" && extra.billsPage !== undefined ? { billsPage: extra.billsPage } : {}),
       ...(extra.pageClass ? { pageClass: extra.pageClass } : {}),
+      ...(extra.pageClass === "ocr" && extra.readProfile ? { readProfile: extra.readProfile } : {}),
     });
     if (stated === null || stated === undefined) return null;
     const use = stated as Partial<AutomaticCallExpectedUse>;
@@ -455,6 +456,7 @@ export function automaticCallMarginDecision(
      * provider values it at that page's list price. Omitted for reads valued as before (table and region reads, escalations).
      */
     pageClass?: PageMode | null;
+    readProfile?: AutomaticCallValueInput["readProfile"];
   } = {},
 ): AutomaticCallDecision {
   const now = options.now ?? Date.now();
@@ -480,7 +482,7 @@ export function automaticCallMarginDecision(
     return { ...base, allowed: true, reason: "private-route", valueUsd: null, worstCostUsd: null, ratio: null, price: null, priceSource: null };
   }
   const role = options.role ?? "pick";
-  const extra = { primaryBilled: options.primaryBilled, billsPage: options.billsPage, pageClass: options.pageClass };
+  const extra = { primaryBilled: options.primaryBilled, billsPage: options.billsPage, pageClass: options.pageClass, readProfile: options.readProfile };
   const value = automaticCallValue(kind, model, tokens, role, extra);
   if ("error" in value) return refuse(value.error);
   if (value.value === null) {
