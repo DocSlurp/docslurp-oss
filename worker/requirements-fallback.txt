@@ -4,4 +4,5 @@ unstructured[pdf]
 
 # Optional vector backends are installed at startup, not baked into images.
 lancedb>=0.41.0,<0.42
-pymilvus>=2.5.0
+pymilvus>=3.0.5  # 3.0.5 drops orjson (no fixed orjson release)
+dnspython>=2.9.2  # pymilvus 3.0.5 dependency; GHSA-45c3-73f7-pv4m, GHSA-vvf4-9x63-8xvv
