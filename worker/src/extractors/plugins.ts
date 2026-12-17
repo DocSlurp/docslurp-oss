@@ -268,7 +268,11 @@ export interface ImageOrientationProvider {
   id: string;
   /** Conservative cost of one call in cents, admitted before it runs. */
   maxCostCents: number;
-  /** Turn one image upright in isolation and write the PNG to `output`. Errors carry usage when compute was spent. */
+  /**
+   * Turn one image upright in isolation and write the PNG to `output`. When nothing changed (no turn, no EXIF transform)
+   * and the input is a JPEG or PNG, a provider may leave `output` absent or empty: the host then reads the input.
+   * Errors carry usage when compute was spent.
+   */
   orient(input: string, output: string, signal?: AbortSignal): Promise<{ result: OrientationResult; usage?: UsageEvent }>;
 }
 

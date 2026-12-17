@@ -1,5 +1,5 @@
 """Offline CPU orientation for document rasters. Called only inside the confined VM.
-Originals are immutable; output is a lossless PNG derivative. Model policy is CPU,
+Originals are immutable; output is a lossless PNG derivative (optional when nothing changed). Model policy is CPU,
 not calibrated for arbitrary photographs/diagrams. No OCR or arbitrary-angle deskew.
 """
 import hashlib
@@ -98,7 +98,9 @@ def load_document_orientation(model_path=MODEL_PATH, *, expected_digest=None, si
     return _build_document_orientation(model_path, sideways_only=sideways_only), digest
 
 
-def normalize(source, output, model_path=MODEL_PATH):
+def normalize(source, output, model_path=MODEL_PATH, *, write_unchanged=True):
+    """Write the upright PNG to output and return the decision. With write_unchanged=False, a JPEG or PNG whose pixels
+    did not change (no turn, no EXIF transform) writes nothing: the caller reads the source. WebP is always written."""
     # Set before loading BLAS/runtime; keep model inference at one CPU thread.
     os.environ['OPENBLAS_NUM_THREADS'] = '1'
     os.environ['OMP_NUM_THREADS'] = '1'
@@ -122,9 +124,11 @@ def normalize(source, output, model_path=MODEL_PATH):
         width, height = image.size
         correct = _build_document_orientation(model_path)
         image, status, angle, confidence, margin = correct(image)
-        image.save(output, format='PNG')
-        if Path(output).stat().st_size > 64 * 1024 * 1024:
-            raise ValueError('orientation output exceeds limit')
+        changed = status == 'corrected' or exif != 1
+        if changed or write_unchanged or input_image.format == 'WEBP':
+            image.save(output, format='PNG')
+            if Path(output).stat().st_size > 64 * 1024 * 1024:
+                raise ValueError('orientation output exceeds limit')
         return {'model': MODEL_ID, 'modelSha256': digest, 'status': status,
                 'inputClockwiseDegrees': angle, 'correctionClockwiseDegrees': (360-angle)%360,
                 'confidence': confidence, 'margin': margin, 'width': image.width, 'height': image.height,

@@ -27,7 +27,22 @@ function requireOrientationProvider(): ImageOrientationProvider {
   return provider;
 }
 
-/** Shared for page scans and extracted image assets; no local parsing/fallback. */
+/** Whether orientation changed the pixels: a rotation, or an applied EXIF turn. */
+export function orientationChangedPixels(metadata: Pick<OrientationResult, 'status' | 'exifApplied'>): boolean {
+  return metadata.status === 'corrected' || metadata.exifApplied;
+}
+
+async function hasOutput(file: string): Promise<boolean> {
+  try { return (await stat(file)).size > 0; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/**
+ * Shared for page scans and extracted image assets; no local parsing/fallback. `written` is false when the provider left
+ * `path` absent or empty because nothing changed: read the input instead. A changed image without output is refused.
+ */
 export async function normalizeImageOrientation(input: string, recordUsage: (event: UsageEvent) => void, signal?: AbortSignal) {
   const provider = requireOrientationProvider();
   const output = `${input}.${randomUUID()}.upright.png`;
@@ -35,7 +50,9 @@ export async function normalizeImageOrientation(input: string, recordUsage: (eve
     const { result, usage } = await provider.orient(input, output, signal);
     if (usage) recordUsage(usage);
     const metadata: OrientationResult = validateOrientationResult(result, provider.id);
-    return { path:output, metadata, release:() => rm(output,{force:true}) };
+    const written = await hasOutput(output);
+    if (!written && orientationChangedPixels(metadata)) throw new Error('Image orientation provider reported a changed image but wrote no output');
+    return { path:output, written, metadata, release:() => rm(output,{force:true}) };
   } catch (error) {
     if (error instanceof SandboxRunError && error.usage) recordUsage(error.usage);
     await rm(output,{force:true});
@@ -103,7 +120,7 @@ export function reserveOrientationAttempt(state: { run: { stats: Record<string, 
  */
 export async function useOrientedImage(oriented: { path: string; metadata: Pick<OrientationResult, "status" | "exifApplied"> }, original: string,
   budgetBytes: number): Promise<boolean> {
-  if (oriented.metadata.status !== "corrected" && !oriented.metadata.exifApplied) return false;
+  if (!orientationChangedPixels(oriented.metadata)) return false;
   const [orientedSize, originalSize] = await Promise.all([stat(oriented.path), stat(original)]).then((s) => s.map((x) => x.size));
   return orientedSize! <= Math.max(budgetBytes, originalSize!);
 }
