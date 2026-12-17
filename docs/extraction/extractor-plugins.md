@@ -114,7 +114,8 @@ export function register(host: ExtractorPluginHost): ExtractorPlugin {
   (`@docslurp/shared`): strict fields, bounded numbers, a status enum, a 64-hex `modelSha256`, and `model` equal to
   the provider's `id` (it becomes the derived artifact's producer id). A failing record refuses the image.
   It writes an upright PNG to `output`. For a JPEG or PNG it did not change (no turn, no EXIF transform) it may leave
-  `output` absent or empty, and the host reads the input; a changed image without output is refused.
+  `output` absent or empty, and the host reads the input; a changed image without output is refused. For a vision page of
+  any other type, missing output counts as a failed orientation: the page is read as uploaded and no decision is recorded.
 - `imageDownscale.downscale(input, output, { maxLongEdgePx, maxBytes })` fits one uploaded raster for a vision read: it
   decodes the upload in isolation under its own pixel, byte and memory caps (core's `worker/scripts/image_fit.py` is the
   reference fitter) and writes a baseline JPEG whose long edge is at most `maxLongEdgePx` and whose size is at most
