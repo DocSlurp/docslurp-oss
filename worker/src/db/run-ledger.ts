@@ -584,11 +584,17 @@ export class PostgresRunLedger implements CheckpointStore {
     if (init) {
       // Init has no paid usage to settle. Refuse the entire write when obsolete,
       // terminal, or cancelled, rather than allowing a late snapshot to revive it.
+      // Existing artifacts win: a delayed/retried init must never wipe keys
+      // (e.g. format-detect's normalizedFormat) written by later stages.
       const [row] = await this.sql<{ id: string }[]>`
         update project_runs set status = 'processing',
-          stats = ${this.toJson(state.run.stats ?? {})}::jsonb,
-          artifacts = ${this.toJson(state.artifacts)}::jsonb,
-          shard_demand = coalesce(${init.shardDemand ?? null}, shard_demand),
+          stats = case when project_runs.status = 'processing'
+            then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
+            else ${this.toJson(state.run.stats ?? {})}::jsonb end,
+          artifacts = ${this.toJson(state.artifacts)}::jsonb || coalesce(project_runs.artifacts, '{}'::jsonb),
+          shard_demand = case when project_runs.status = 'processing'
+            then shard_demand
+            else coalesce(${init.shardDemand ?? null}, shard_demand) end,
           updated_at = now()
         where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
           and project_id = ${state.run.projectId ?? null}
@@ -834,7 +840,7 @@ export class PostgresRunLedger implements CheckpointStore {
             processed_documents = ${state.run.processedDocuments},
             pages_total = ${pagesTotal},
             stats = ${this.toJson(state.run.stats ?? {})}::jsonb,
-            artifacts = ${this.toJson(state.run.artifacts ?? {})}::jsonb`;
+            artifacts = coalesce(project_runs.artifacts, '{}'::jsonb) || ${this.toJson(state.run.artifacts ?? {})}::jsonb`;
         // A row no reporting release has written yet (null) starts from what is already indexed: one aggregate, once per
         // run, so a run adopted from an older release mid-way does not under-report. After that the row only takes deltas.
         const progressAssignments = progressColumns

@@ -98,4 +98,56 @@ describe("initialization execution fence", () => {
       expect(row).toMatchObject({ status: "queued", shard_demand: 4 });
     });
   });
+
+  it("preserves later stage artifacts, stats and shard demand when a delayed init retries", async () => {
+    const id = "init-late-artifacts";
+    await db.exec(`insert into project_runs (monthly_reservation_cents,id,org_id,user_id,project_id,kind,status,stage,pipeline,total_documents)
+      values (100, 'init-late-artifacts','terminal-o','terminal-u','terminal-w','upload','queued','queued','{}',1)`);
+    const token = (await db.query<{ execution_generation: string }>("select execution_generation from project_runs where id=$1", [id])).rows[0]!.execution_generation;
+    await withStore(async store => {
+      const delayedInit = await loadRunState(store, id);
+      delayedInit.artifactLedger.record("visionRoutingVersion", "v3");
+      delayedInit.artifactLedger.record("lateOnlyPin", "1");
+
+      // Winning init + format-detect advance the run to processing and record normalizedFormat.
+      const winner = await loadRunState(store, id);
+      winner.artifactLedger.record("visionRoutingVersion", "v3");
+      await store.updateProgress(winner, { executionGeneration: token, shardDemand: 4 });
+      winner.run.status = "processing";
+      winner.stage = "format-detect";
+      winner.run.stats = { stage: "format-detect", docs: 1 };
+      winner.artifactLedger.recordDocument("doc-1", "normalizedFormat", "pdf");
+      await store.updateProgress(winner);
+      await db.query("update project_runs set shard_demand = 6 where id = $1", [id]);
+
+      // Delayed init attempt finally writes: existing DB artifacts, stats and shard_demand must survive.
+      await store.updateProgress(delayedInit, { executionGeneration: token, shardDemand: 2 });
+
+      const row = (await db.query<{
+        status: string;
+        shard_demand: number;
+        stats: Record<string, unknown>;
+        artifacts: Record<string, string>;
+      }>("select status, shard_demand, stats, artifacts from project_runs where id=$1", [id])).rows[0]!;
+      expect(row.status).toBe("processing");
+      expect(row.shard_demand).toBe(6);
+      expect(row.stats).toEqual({ stage: "format-detect", docs: 1 });
+      expect(row.artifacts).toMatchObject({
+        visionRoutingVersion: "v3",
+        lateOnlyPin: "1",
+        "doc-1:normalizedFormat": "pdf",
+      });
+
+      // A non-shard stage write with a stale snapshot also merges rather than dropping concurrent keys.
+      await db.query("update project_runs set artifacts = artifacts || '{\"doc-2:normalizedFormat\":\"pdf\"}'::jsonb where id = $1", [id]);
+      winner.artifactLedger.recordDocument("doc-1", "canonical", "s3://bucket/doc-1");
+      await store.updateProgress(winner);
+      const afterStage = (await db.query<{ artifacts: Record<string, string> }>("select artifacts from project_runs where id=$1", [id])).rows[0]!;
+      expect(afterStage.artifacts).toMatchObject({
+        "doc-1:normalizedFormat": "pdf",
+        "doc-2:normalizedFormat": "pdf",
+        "doc-1:canonical": "s3://bucket/doc-1",
+      });
+    });
+  });
 });
