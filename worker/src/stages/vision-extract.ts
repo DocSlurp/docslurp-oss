@@ -30,7 +30,7 @@ import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
-import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, useOrientedImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, orientationChangedPixels, useOrientedImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
@@ -3030,16 +3030,17 @@ export class VisionExtractStage implements Stage {
         const normalized = orientation.normalized;
         // For a JPEG, the oriented PNG replaces the image only when it changed the pixels (a rotation or an applied EXIF turn),
         // and never when it would undo a fitted upload's byte budget: an upright fitted JPEG is sent as fitted, not as a PNG.
-        const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
+        const changed = !!normalized && orientationChangedPixels(normalized.metadata);
         // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
-        // oriented PNG as before (it may be the only form a model accepts).
-        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes()));
+        // oriented PNG as before (it may be the only form a model accepts), unless the provider wrote none: an unchanged PNG
+        // is sent as it is, with its decision still recorded.
+        const useOriented = !!normalized && normalized.written && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes()));
         if (changed && !useOriented) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
           // Record what the model was sent: the correction it never received is not reported as applied.
           skippedBudget = true;
         }
-        if (!useOriented && normalized) {
+        if (!useOriented && normalized && (normalized.written || page.mimeType === "image/jpeg")) {
           orientation.normalized = null;
           await normalized.release();
         }

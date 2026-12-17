@@ -118,3 +118,28 @@ it('sends the oriented PNG only when it changed the pixels and stays within the 
     expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(true);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it('reads the input when an unchanged image has no output, and refuses a changed image without one', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'orient-unwritten-'));
+  try {
+    const input = path.join(dir, 'page-1.png'); await writeFile(input, 'original');
+    const upright = { inputClockwiseDegrees: 0, correctionClockwiseDegrees: 0, width: 10, height: 20 } as const;
+    const usage = { provider: 'modal', model: 'vm', metric: 'sandbox_compute', amount: 1, unit: 'cent', costCents: 1 };
+    for (const bytes of [null, '', 'png']) {
+      for (const status of ['upright', 'uncertain'] as const) {
+        orient.mockImplementationOnce(async (_input, output) => { if (bytes !== null) await writeFile(output, bytes); return { result: valid({ status, ...upright }) }; });
+        const result = await normalizeImageOrientation(input, vi.fn());
+        expect(result.written).toBe(bytes === 'png');
+        await result.release();
+      }
+      if (bytes === 'png') continue;
+      for (const changed of [valid(), valid({ status: 'upright', ...upright, exifOrientation: 3, exifApplied: true })]) {
+        orient.mockImplementationOnce(async (_input, output) => { if (bytes !== null) await writeFile(output, bytes); return { result: changed, usage: usage as any }; });
+        const record = vi.fn();
+        await expect(normalizeImageOrientation(input, record)).rejects.toThrow('wrote no output');
+        expect(record).toHaveBeenCalledExactlyOnceWith(usage);
+      }
+    }
+    await expect(access(input)).resolves.toBeUndefined();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
