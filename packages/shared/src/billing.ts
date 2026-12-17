@@ -610,16 +610,24 @@ export const pageClassSchema = z.enum(["text", "complex", "scanned"]);
 /**
  * Estimator (pricing) profiles: how a run reads its pages, which is what a page costs.
  *
- * - `fast`: the text layer only (Fastest with Read scans off): every page bills Text.
- * - `fastest`: the text layer, OCR for scans and image pages (never a vision model): Text to Scan.
- * - `smartest`: the text layer, the vision model for every page it cannot carry: Text to Vision.
+ * - `fast` (canonical tier `native`): native file and vector parsers only (digital text, tables, Office/vector charts): every page bills Native.
+ * - `fastest` (canonical tier `ocr`): native readers first, OCR for scanned and image pages (never a vision model): every page bills OCR.
+ * - `smartest` (canonical tier `vision`): native readers first, a vision model for handwriting, stylized fonts, infographics, raster charts and complex layouts: every page bills Vision.
  * - `visual`: every page read by a model (visual indexing embeds every page image): Vision.
  *
- * The retired words are read as their profile: `auto` and `balanced` as `fastest`, `good` and `smart` as `smartest`.
+ * Canonical (`native`, `ocr`, `vision`) and retired words (`auto`, `balanced`, `good`, `smart`) map onto their profile.
  */
 export const PIPELINE_PROFILE_IDS = ["fast", "fastest", "smartest", "visual"] as const;
 export type PipelineProfileId = (typeof PIPELINE_PROFILE_IDS)[number];
-const RETIRED_PROFILE_WORDS: Readonly<Record<string, PipelineProfileId>> = { auto: "fastest", balanced: "fastest", good: "smartest", smart: "smartest" };
+const RETIRED_PROFILE_WORDS: Readonly<Record<string, PipelineProfileId>> = {
+  native: "fast",
+  ocr: "fastest",
+  vision: "smartest",
+  auto: "fastest",
+  balanced: "fastest",
+  good: "smartest",
+  smart: "smartest",
+};
 export const pipelineProfileIdSchema = z.preprocess(
   (value) => (typeof value === "string" && value in RETIRED_PROFILE_WORDS ? RETIRED_PROFILE_WORDS[value] : value),
   z.enum(PIPELINE_PROFILE_IDS),

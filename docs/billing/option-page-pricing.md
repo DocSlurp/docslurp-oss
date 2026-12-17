@@ -4,12 +4,12 @@ Every page of a job bills at its processing option's list price, once, whatever 
 price; how DocSlurp reads a page (its text layer, OCR, a vision model, a second read of a table, an escalation) changes
 the quality and our cost, never the customer's bill.
 
-| Option | Pipeline | Page class it bills |
-| --- | --- | --- |
-| Text | Fastest with Read scans off (`fast` profile) | `fast` |
-| Auto | Fastest with Read scans on (`fastest` profile) | `ocr` |
-| Smartest | `smartest` profile | `rich` |
-| Visual indexing | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
+| Option | Canonical API value | Pipeline | Page class it bills |
+| --- | --- | --- | --- |
+| Native | `native` | Native file & vector parsers only (`fast` profile; legacy `fastest` with Read scans off) | `fast` |
+| OCR / Scans | `ocr` | Auto-routed native parsers + OCR for scans (`fastest` profile; legacy `auto`) | `ocr` |
+| Vision | `vision` | Auto-routed native parsers + vision model for hard pages (`smartest` profile) | `rich` |
+| Visual indexing | — | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
 
 The pricing provider prices each class (`pageCredits(mode, pages)`, [pricing-provider.md](pricing-provider.md)); core
 decides which class a page bills at. `optionPageClass` in `packages/shared/src/billing.ts` maps a pipeline to its class.

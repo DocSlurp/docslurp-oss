@@ -958,7 +958,7 @@ export const CHART_EXPORT_OVERRIDE_DESCRIPTION =
 
 /** One description for a per-request `quality` on every machine surface (MCP tools, SDK and CLI docs). No prices: estimates quote them. */
 export const QUALITY_OVERRIDE_DESCRIPTION =
-  "Processing quality for this request: fastest (the default) reads native text. auto also OCRs scanned pages and images, with vision disabled. smartest uses vision for scans, images and hard pages. Omit for the project's setting. balanced, smart, fast and good are deprecated aliases. smartest above the project's quality needs project editor rights (or an API key with the pipeline:billed-features scope); a quality the project's privacy mode or the deployment rules out is refused with 400 quality_unavailable.";
+  "Processing tier (auto-routing ceiling) for this request: native (the default) extracts born-digital text, tables, Office charts and PDF vector charts directly from the file with no pixel reading. ocr auto-routes digital pages to native parsers and scanned or image pages to OCR (printed text; blind to raster charts and weak on handwriting or stylized graphics). vision auto-routes easy pages cheaply and escalates handwriting, stylized fonts, infographics, raster charts and complex layouts to a vision model. Omit for the project's setting. fastest, auto, smartest, balanced, smart, fast and good remain accepted as aliases. vision (or smartest) above the project's tier needs project editor rights (or an API key with the pipeline:billed-features scope); a tier the project's privacy mode or the deployment rules out is refused with 400 quality_unavailable.";
 
 /** One description for a per-request `visuals` on every machine surface. */
 export const VISUALS_OVERRIDE_DESCRIPTION =
@@ -974,11 +974,14 @@ export const reprocessRunSchema = z
   .object({
     speedBoost: z.boolean().optional(),
     /**
-     * Quality for this reprocess (`fastest` | `auto` | `smartest`; `balanced` / `smart` deprecated). Omitted: the source run's
-     * quality, capped at the project's now. `smartest` above the project's quality needs editor rights (or an API key
-     * with pipeline:billed-features).
+     * Processing tier for this reprocess (`native` | `ocr` | `vision`; legacy `fastest` | `auto` | `smartest` | `balanced` | `smart`
+     * accepted). Omitted: the source run's tier, capped at the project's now. `vision` above the project's tier needs editor
+     * rights (or an API key with pipeline:billed-features).
      */
-    quality: z.preprocess((value) => value === "balanced" ? "auto" : normalizeQualityLevel(value) ?? value, qualityPresetSchema).optional(),
+    quality: z.preprocess((value) => {
+      if (value === "native" || value === "ocr" || value === "vision") return value;
+      return value === "balanced" ? "auto" : normalizeQualityLevel(value) ?? value;
+    }, qualityPresetSchema).optional(),
     /** Visuals for this reprocess (`none` | `figures` | `charts` | `charts-ai`); replaces the deprecated `chartExport`. */
     visuals: visualsLevelSchema.optional(),
     /** @deprecated Use `visuals`. */

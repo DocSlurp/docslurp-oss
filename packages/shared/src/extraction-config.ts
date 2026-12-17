@@ -14,8 +14,10 @@ import { migrateLegacyQualitySettings, type QualityMode, type RetiredQualityMode
 /**
  * Extraction configuration, release R0 of the simplification (docs/extraction/quality-and-visuals.md):
  *
- * - `quality`: `fastest` (native only), `auto` (OCR for scans and images), or `smartest` (vision for pages
- *   the native reader cannot carry). Fastest is the default. Legacy clients can enable OCR with `readScans: true`.
+ * - `quality`: canonical tiers `native` (digital text, tables and vector charts only), `ocr` (auto-routes digital pages
+ *   to native parsers and scanned/image pages to OCR), or `vision` (auto-routes easy pages cheaply and sends handwriting,
+ *   stylized fonts, infographics, raster charts and complex layouts to a vision model). Legacy names (`fastest`, `auto`,
+ *   `smartest`, `fast`, `balanced`, `smart`, `good`) and `readScans` remain accepted for compatibility.
  * - `visuals`: `none` | `figures` | `charts` | `charts-ai`, an ordered ladder over the PDF figure pass and chart export;
  *   unset means the run origin's default.
  *
@@ -32,30 +34,52 @@ type Env = Readonly<Record<string, string | undefined>>;
 export const QUALITY_LEVELS = ["fastest", "smartest"] as const;
 export const qualityLevelSchema = z.enum(QUALITY_LEVELS);
 export type QualityLevel = z.infer<typeof qualityLevelSchema>;
-export const qualityPresetSchema = z.enum(["fastest", "auto", "smartest"]);
+/** Canonical customer-facing processing tiers (auto-routing ceiling). */
+export const CANONICAL_QUALITY_PRESETS = ["native", "ocr", "vision"] as const;
+export const canonicalQualityPresetSchema = z.enum(CANONICAL_QUALITY_PRESETS);
+export type CanonicalQualityPreset = z.infer<typeof canonicalQualityPresetSchema>;
+/** All accepted preset words: canonical (`native` | `ocr` | `vision`) plus legacy (`fastest` | `auto` | `smartest`). */
+export const qualityPresetSchema = z.enum(["native", "ocr", "vision", "fastest", "auto", "smartest"]);
 export type QualityPreset = z.infer<typeof qualityPresetSchema>;
 export const DEFAULT_QUALITY_LEVEL: QualityLevel = "fastest";
 export const QUALITY_LEVEL_RANK: Readonly<Record<QualityLevel, number>> = { fastest: 0, smartest: 1 };
 
-/** Deprecated input words for a level (the three-level vocabulary): `balanced` is Fastest, `smart` is Smartest. */
+/** Deprecated input words for a level (the three-level vocabulary): `balanced` is OCR, `smart` is Vision. */
 export const QUALITY_LEVEL_ALIASES = { balanced: "fastest", smart: "smartest" } as const satisfies Record<string, QualityLevel>;
 export type QualityLevelAlias = keyof typeof QUALITY_LEVEL_ALIASES;
-/** A request's `quality`: a level or a deprecated alias (converted on input, never stored). */
+/** Canonical tier words mapped to their internal two-level resolution class (`native`/`ocr` -> `fastest`, `vision` -> `smartest`). */
+const CANONICAL_TO_QUALITY_LEVEL: Readonly<Record<CanonicalQualityPreset, QualityLevel>> = { native: "fastest", ocr: "fastest", vision: "smartest" };
+/** A request's `quality`: a canonical or legacy preset, or a deprecated alias (converted on input, never stored). */
 export const qualityLevelInputSchema = z.enum([...qualityPresetSchema.options, "balanced", "smart"]);
 export type QualityLevelInput = z.infer<typeof qualityLevelInputSchema>;
 
+export function isCanonicalQualityPreset(value: unknown): value is CanonicalQualityPreset {
+  return typeof value === "string" && (CANONICAL_QUALITY_PRESETS as readonly string[]).includes(value);
+}
 export function isQualityLevelAlias(value: unknown): value is QualityLevelAlias {
   return value === "balanced" || value === "smart";
 }
-/** A level from a level or a deprecated alias; null for anything else. */
+/** A level from a canonical tier, internal level, or deprecated alias; null for anything else. */
 export function normalizeQualityLevel(value: unknown): QualityLevel | null {
   if (isQualityLevel(value)) return value;
+  if (isCanonicalQualityPreset(value)) return CANONICAL_TO_QUALITY_LEVEL[value];
   return isQualityLevelAlias(value) ? QUALITY_LEVEL_ALIASES[value] : null;
 }
+/** Maps any canonical or legacy quality word (and optional `readScans`) to its canonical preset (`native` | `ocr` | `vision`). */
+export function canonicalQualityPresetOf(value: unknown, readScans?: boolean): CanonicalQualityPreset | null {
+  if (value === "native" || value === "fast") return "native";
+  if (value === "ocr" || value === "auto" || value === "balanced") return "ocr";
+  if (value === "vision" || value === "smartest" || value === "smart" || value === "good") return "vision";
+  if (value === "fastest") return readScans ? "ocr" : "native";
+  return null;
+}
 
-/** The ladder rung a level stores: Smartest `intelligent`; Fastest `fast`, or `ocr` with Read scans on. */
-export function ladderRungForQuality(level: QualityPreset, readScans = level === "auto"): LadderRung {
-  return level === "smartest" ? "intelligent" : readScans ? "ocr" : "fast";
+/** The ladder rung a tier stores: Vision/Smartest `intelligent`; OCR/Auto `ocr`; Native `fast`; legacy Fastest follows `readScans`. */
+export function ladderRungForQuality(level: QualityPreset, readScans?: boolean): LadderRung {
+  if (level === "vision" || level === "smartest") return "intelligent";
+  if (level === "ocr" || level === "auto") return readScans === false ? "fast" : "ocr";
+  if (level === "native") return readScans === true ? "ocr" : "fast";
+  return readScans ? "ocr" : "fast";
 }
 
 /**
@@ -131,10 +155,11 @@ export function pipelineFieldsForQuality(
   options: { readScans?: boolean; ladder?: unknown } = {},
 ): { quality: QualityMode; ladder: { maxRung: LadderRung } & Record<string, unknown>; visionFallback?: true } {
   const ladder = isRecord(options.ladder) ? options.ladder : {};
+  const isVision = level === "vision" || level === "smartest";
   return {
     quality: "auto",
     ladder: { ...ladder, maxRung: ladderRungForQuality(level, options.readScans) },
-    ...(level === "smartest" ? { visionFallback: true as const } : {}),
+    ...(isVision ? { visionFallback: true as const } : {}),
   };
 }
 
@@ -216,7 +241,10 @@ export function mapLegacyExtractionSettings(
   const rawQuality = record.quality;
   const stored = qualityLevelOfPipeline(record);
   let quality: QualityLevel = normalizeQualityLevel(rawQuality) ?? stored.quality;
-  const readScans = quality === "smartest" ? true : rawQuality === "fastest" ? record.readScans === true
+  const readScans = quality === "smartest" ? true
+    : rawQuality === "native" ? false
+    : rawQuality === "ocr" ? true
+    : rawQuality === "fastest" ? record.readScans === true
     : normalizeQualityLevel(rawQuality) ? record.readScans !== false : stored.readScans;
   const restricted = privacyRestricts(record.privacyMode);
   if (quality === "smartest" && restricted && !visionReaderIsLocal(record.vision)) {
@@ -315,24 +343,35 @@ export function convertExtractionConfigInput<T>(source: T, options: { preferNew?
   }
   const readScans = hasReadScans ? source.readScans as boolean : undefined;
   if (level === "smartest" && readScans === false) {
-    throw new ExtractionConfigConflictError("readScans", "Smartest always reads scans; send readScans with quality 'fastest'");
+    throw new ExtractionConfigConflictError("readScans", source.quality === "vision"
+      ? "Vision always reads scans; use quality 'native' to skip scans"
+      : "Smartest always reads scans; send readScans with quality 'fastest'");
+  }
+  if (source.quality === "native" && readScans === true) {
+    throw new ExtractionConfigConflictError("readScans", "Native does not read scans; use quality 'ocr' instead");
+  }
+  if (source.quality === "ocr" && readScans === false) {
+    throw new ExtractionConfigConflictError("readScans", "OCR reads scans; use quality 'native' to skip scans");
   }
   if (level || explicitAuto || hasReadScans) {
     const sourceLadder = isRecord(source.ladder) ? source.ladder : {};
     // Without a level, readScans sets Fastest's rung unless the input already holds Smartest (an `intelligent` rung).
     const target: QualityLevel = level ?? (sourceLadder.maxRung === "intelligent" && readScans !== false ? "smartest" : "fastest");
+    const effectiveReadScans = readScans ?? (explicitAuto || source.quality === "ocr" || source.quality === "balanced");
     // The level wins over a `ladder.maxRung` sent beside it (a whole pipeline read back carries its stored rung); the
     // ladder's share caps are kept.
-    const fields = pipelineFieldsForQuality(target, { readScans: readScans ?? (explicitAuto || source.quality === "balanced"), ladder: sourceLadder });
+    const fields = pipelineFieldsForQuality(target, { readScans: effectiveReadScans, ladder: sourceLadder });
     next.quality = fields.quality;
     next.ladder = fields.ladder;
     if (fields.visionFallback) next.visionFallback = true;
-    if (source.quality === "fastest" || explicitAuto || target === "smartest") {
-      const semanticSearch = target === "smartest" || explicitAuto || readScans === true;
+    const isNativeInput = source.quality === "fastest" || source.quality === "native";
+    const isOcrInput = explicitAuto || source.quality === "ocr";
+    if (isNativeInput || isOcrInput || target === "smartest") {
+      const semanticSearch = target === "smartest" || isOcrInput || readScans === true;
       next.embed ??= source.indexVectors === true || semanticSearch;
       next.indexVectors ??= source.embed === false ? false : semanticSearch;
-      // Native text remains available to keyword search when Fastest skips embeddings.
-      if (source.quality === "fastest" && source.markdownExtraction !== false) next.pageIndex ??= true;
+      // Native text remains available to keyword search when Native/Fastest skips embeddings.
+      if (isNativeInput && source.markdownExtraction !== false) next.pageIndex ??= true;
     }
   }
   let tierUnset = false;
