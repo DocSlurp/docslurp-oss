@@ -1,17 +1,14 @@
--- The run policy fence (0180) checked inserts only: a retry rewrote a run's pipeline, and resume or recover moved a run
--- back to queued, without it. It now also checks an update that changes the pipeline or moves the run into queued or
--- processing. Inserts lock the project row as before. An update reads it without a lock: the run row already exists,
--- so a policy publication, which refuses to tighten a project that holds runs, cannot race it, and the worker's status
--- updates take no new lock on projects.
+-- The run policy fence (0180) checked inserts only: a retry rewrote a run's pipeline, and resume, recover or a spend
+-- resume made a run runnable again, without it. Two update triggers now check the run against its project's policy:
+-- one when the pipeline changes, one when the run moves to another project or organization or becomes runnable (status
+-- queued or processing with no pause, cancel or dead-letter hold, entered by a status or control state change). Their
+-- WHEN clauses keep every other update (progress flushes, terminal states) out of PL/pgSQL. Inserts lock the project
+-- row FOR UPDATE as before; a checked update takes FOR SHARE.
 CREATE OR REPLACE FUNCTION docslurp_check_run_policy_admission() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE required_policy jsonb;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    IF NEW.pipeline IS NOT DISTINCT FROM OLD.pipeline
-       AND (NEW.status IS NOT DISTINCT FROM OLD.status OR NEW.status NOT IN ('queued', 'processing')) THEN
-      RETURN NEW;
-    END IF;
-    SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id;
+    SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id FOR SHARE;
   ELSE
     SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id FOR UPDATE;
   END IF;
@@ -22,5 +19,22 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
-CREATE OR REPLACE TRIGGER project_runs_policy_admission BEFORE INSERT OR UPDATE OF pipeline, status ON project_runs
+CREATE OR REPLACE TRIGGER project_runs_policy_admission BEFORE INSERT ON project_runs
 FOR EACH ROW EXECUTE FUNCTION docslurp_check_run_policy_admission();
+--> statement-breakpoint
+CREATE OR REPLACE TRIGGER project_runs_policy_admission_pipeline BEFORE UPDATE OF pipeline ON project_runs
+FOR EACH ROW WHEN (NEW.pipeline IS DISTINCT FROM OLD.pipeline)
+EXECUTE FUNCTION docslurp_check_run_policy_admission();
+--> statement-breakpoint
+CREATE OR REPLACE TRIGGER project_runs_policy_admission_runnable
+BEFORE UPDATE OF status, control_state, project_id, org_id ON project_runs
+FOR EACH ROW WHEN (
+  NEW.project_id IS DISTINCT FROM OLD.project_id
+  OR NEW.org_id IS DISTINCT FROM OLD.org_id
+  OR (
+    NEW.status IN ('queued', 'processing')
+    AND coalesce(NEW.control_state, '') NOT IN ('paused', 'pause_requested', 'cancelled', 'cancel_requested', 'dead-letter')
+    AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.control_state IS DISTINCT FROM OLD.control_state)
+  )
+)
+EXECUTE FUNCTION docslurp_check_run_policy_admission();

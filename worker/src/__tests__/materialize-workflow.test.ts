@@ -523,6 +523,22 @@ describe("runMaterializeRange activity", () => {
     }
   });
 
+  it("a materialize run falling back to its source run's pipeline runs under the project's stricter PII policy (#1332)", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-raise', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update project_runs set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review"}}'::jsonb where id = 'up';
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      const run = await withSourcePipeline(sql as never, { id: "m-raise", kind: "materialize", pipeline: {} as never }, "d1");
+      expect((run.pipeline as { piiPolicy: { action: string } }).piiPolicy.action).toBe("block_document");
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
+        update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-raise'`);
+    }
+  });
+
   it("charges a page's base fee once across query materialization and a later full index (I6)", async () => {
     process.env.DOCSLURP_DEFERRED_PROFILES = "1";
     await db.exec(`

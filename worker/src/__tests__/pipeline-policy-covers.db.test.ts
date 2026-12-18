@@ -138,3 +138,26 @@ it("the fence also checks a pipeline rewrite and a move back into queued or proc
   // A covering pipeline may be written and the run requeued.
   await db.query(`UPDATE project_runs SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}', status = 'queued' WHERE id = 'fence-r'`);
 });
+
+it("the fence checks a run becoming runnable by its control state, and a move to another project", async () => {
+  await db.exec(`
+    INSERT INTO projects (id, org_id, user_id, name, pipeline) VALUES ('fence-open', 'fence-o', 'fence-u', 'Open', '{}');
+    INSERT INTO project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, control_state, pause_reason, monthly_reservation_cents)
+      VALUES ('fence-paused', 'fence-o', 'fence-u', 'fence-open', 'upload', 'processing', 'embed', '{"piiPolicy":{"enabled":true,"action":"flag_for_review"}}', 'paused', 'credit_exhausted', 1),
+             ('fence-moved', 'fence-o', 'fence-u', 'fence-open', 'upload', 'failed', 'embed', '{"piiPolicy":{"enabled":false}}', null, null, 1);
+  `);
+  const refused = /Run policy no longer satisfies the project policy/;
+  // Moving a weak run onto a strict project is refused, whatever its status.
+  await expect(db.query(`UPDATE project_runs SET project_id = 'fence-p' WHERE id = 'fence-moved'`)).rejects.toThrow(refused);
+  // A spend-paused or operator-paused run in a project tightened since: clearing the hold is refused (spend resume, resume).
+  await expect(db.query(`UPDATE project_runs SET project_id = 'fence-p' WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
+  await db.exec(`UPDATE projects SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}' WHERE id = 'fence-open'`);
+  await expect(db.query(`UPDATE project_runs SET control_state = null, pause_reason = null WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
+  await expect(db.query(`UPDATE project_runs SET control_state = null, status = 'processing' WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
+  await db.exec(`UPDATE project_runs SET control_state = 'pause_requested' WHERE id = 'fence-paused'`);
+  await expect(db.query(`UPDATE project_runs SET control_state = null WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
+  // Progress flushes (status rewritten to itself), cancel and terminal moves are not fenced.
+  await db.exec(`UPDATE project_runs SET status = 'processing', stats = '{"done":1}' WHERE id = 'fence-paused'`);
+  await db.exec(`UPDATE project_runs SET control_state = 'cancel_requested' WHERE id = 'fence-paused'`);
+  await db.exec(`UPDATE project_runs SET status = 'failed', control_state = 'cancelled' WHERE id = 'fence-paused'`);
+});

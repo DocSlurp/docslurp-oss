@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { PII_ACTION_RANK, pipelinePolicyCovers, raisePipelinePolicy } from "../policy-admission.js";
+import { isRunPolicyAdmissionRefusal, PII_ACTION_RANK, pipelinePolicyCovers, projectPolicyReadable, raisePipelinePolicy } from "../policy-admission.js";
+import { publicApiErrorMessage } from "../api-error.js";
 import { piiPolicyActionSchema } from "../pii.js";
 
 const policy = (action: string, extra: Record<string, unknown> = {}) => ({ piiPolicy: { enabled: true, action, ...extra } });
@@ -101,5 +102,28 @@ describe("an unreadable stored detector list", () => {
       const invalid = readStoredPipelineSettings({ piiPolicy: { enabled: "yes", action: "block_document" } }, "test");
       expect(invalid.features.piiPolicy).toMatchObject({ enabled: true, action: "block_document" });
     } finally { console.error = log; }
+  });
+});
+
+describe("projectPolicyReadable", () => {
+  it("is true for every readable stored policy, false for one no run can cover", () => {
+    for (const readable of [undefined, null, {}, { privacyMode: "strict-privacy" }, { piiPolicy: { enabled: true, action: "block_document" } }, { piiPolicy: { enabled: false, action: "nonsense" } }]) {
+      expect(projectPolicyReadable(readable)).toBe(true);
+    }
+    for (const unreadable of ["garbage", [], { privacyMode: "Local-Only" }, { piiPolicy: { enabled: "yes", action: "block" } }, { piiPolicy: { enabled: true, patterns: ["retired-detector"] } }, { piiPolicy: "corrupted" }]) {
+      expect(projectPolicyReadable(unreadable)).toBe(false);
+    }
+  });
+
+  it("recognises the run admission fence's refusal only", () => {
+    expect(isRunPolicyAdmissionRefusal({ code: "23514", message: "Run policy no longer satisfies the project policy; reload before retrying" })).toBe(true);
+    expect(isRunPolicyAdmissionRefusal({ code: "23514", message: "Invalid monthly capacity" })).toBe(false);
+    expect(isRunPolicyAdmissionRefusal(null)).toBe(false);
+  });
+
+  it("the capability check's 503 has its own copy", () => {
+    expect(publicApiErrorMessage("pii_action_unavailable", { policy: "check_unavailable" })).toMatch(/could not be checked/);
+    expect(publicApiErrorMessage("pii_action_unavailable")).not.toMatch(/could not be checked/);
+    expect(publicApiErrorMessage("project_policy_unreadable")).toMatch(/save them again/);
   });
 });

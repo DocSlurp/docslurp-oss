@@ -337,6 +337,38 @@ describe("partial reprocess", () => {
     expect(await sql`select id from document_pages where document_id = 're'`).toEqual([]);
   }, 60_000);
 
+  it("never reuses outputs of a source run whose privacy or PII policy does not cover this run's: the start fails and copies nothing", async () => {
+    // The source ran under flag_for_review; the partial run carries the project's block_document (#1332).
+    await seedSourceRun({ ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" } });
+    const pipeline = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "block_document" as const }, restartFromStage: "embed" };
+    await seedPartialRun(pipeline);
+    const { stages, executed } = recordingStages();
+    const execution = createStageExecution({ store, stages, config });
+
+    await expect(execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }))
+      .rejects.toThrow(/less strict privacy or PII policy.*Reprocess every stage instead/);
+    expect(executed).toEqual([]);
+    expect(await sql`select stage_name from document_run_stage_states where run_id = 'run-re'`).toEqual([]);
+    expect(await sql`select id from document_chunks where document_id = 're'`).toEqual([]);
+  }, 60_000);
+
+  it("a queued run whose policy no longer covers its project's fails at start, not retried (#1332)", async () => {
+    const weak = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" as const } };
+    await seedPartialRun(weak, null);
+    const before = await sql<{ pipeline: unknown }[]>`select pipeline from projects where id = 'w'`;
+    await sql`update projects set pipeline = ${sql.json({ piiPolicy: { enabled: true, action: "block_document" } })} where id = 'w'`;
+    try {
+      const { stages, executed } = recordingStages();
+      const execution = createStageExecution({ store, stages, config });
+      const error = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }).then(() => null, (caught: unknown) => caught);
+      expect(error).toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      expect(String((error as Error).message)).toMatch(/less strict than its project's/);
+      expect(executed).toEqual([]);
+    } finally {
+      await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
+    }
+  }, 60_000);
+
   it("fails the run start instead of running everything when no source document is linked", async () => {
     await seedSourceRun(defaultPipelineFeatures);
     const pipeline = { ...defaultPipelineFeatures, restartFromStage: "embed" };

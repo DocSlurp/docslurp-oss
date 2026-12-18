@@ -2211,8 +2211,10 @@ export class PostgresRunLedger implements CheckpointStore {
    * (re-keyed to the new document), its completed stage checkpoints for the
    * reused stages, and the derived rows those stages write. Runs in one
    * transaction and is idempotent, so a retried run start re-seeds nothing.
-   * Documents whose source is gone, purged, or lost its run artifacts to
-   * retention are returned and nothing is seeded.
+   * Documents whose source is gone, purged, lost its run artifacts to
+   * retention, or was processed under a privacy or PII policy this run's does
+   * not cover are returned and nothing is seeded: the run fails and its
+   * documents are reprocessed in full.
    */
   async seedReusedStageOutputs(
     runId: string,
@@ -2236,11 +2238,16 @@ export class PostgresRunLedger implements CheckpointStore {
         source_run_id: string | null;
         source_purged: boolean | null;
         source_artifacts_purged: boolean | null;
+        source_policy_covers: boolean | null;
       }[]>`
         select d.id, d.reused_from_document_id, source.id as source_id, source.run_id as source_run_id,
           source.purged_at is not null as source_purged,
-          source_run.artifacts_purged_at is not null as source_artifacts_purged
+          source_run.artifacts_purged_at is not null as source_artifacts_purged,
+          -- Reused outputs (pii-detect's verdict, extracted text) carry the source run's privacy and PII policy: a source
+          -- run whose policy does not cover this run's is no source (the same ranking as the run admission fence).
+          docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers
         from documents d
+        join project_runs target_run on target_run.id = d.run_id
         -- The source must be the same organization's document: another organization's is no source at all.
         left join documents source on source.id = d.reused_from_document_id and source.org_id = d.org_id
         left join project_runs source_run on source_run.id = source.run_id
@@ -2256,7 +2263,9 @@ export class PostgresRunLedger implements CheckpointStore {
             ? `reuses ${doc.source_id}, whose derived data was purged`
             : doc.source_artifacts_purged
               ? `reuses ${doc.source_id}, whose run artifacts were purged by retention`
-              : null;
+              : !doc.source_policy_covers
+                ? `reuses ${doc.source_id}, which was processed under a less strict privacy or PII policy`
+                : null;
         return reason ? [{ documentId: doc.id, reason }] : [];
       });
       if (unavailable.length > 0) return { seededDocuments: 0, unavailable };

@@ -6,7 +6,7 @@ import { firstPassExtractionDiffers } from "./first-pass-pipeline.js";
 import { reportException, initializeWorkerErrorReporting } from "@docslurp/shared/error-reporting";
 import type { PreloadedRunState } from "../db/run-ledger.js";
 import { extendDbTraceLabel } from "../lib/db-trace.js";
-import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, requireMarkdownExtraction } from "@docslurp/shared";
+import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, isRunPolicyAdmissionRefusal, requireMarkdownExtraction } from "@docslurp/shared";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { noteRunMilestone, noteRunOutcome, workerStartKind } from "./run-milestones.js";
 import { withObservation, flushObservability } from "@docslurp/shared/observability";
@@ -315,6 +315,16 @@ export function createStageExecution(deps: {
     await store.updateProgress(state, {
       executionGeneration: input.executionGeneration,
       ...(initialQuarantineDemand > 1 ? { shardDemand: initialQuarantineDemand } : {}),
+    }).catch((error: unknown) => {
+      // The run admission fence refused to start it: its privacy or PII policy no longer covers the project's. Retrying
+      // cannot change that; the run fails now and its documents are reprocessed in full under the project's policy.
+      if (isRunPolicyAdmissionRefusal(error)) {
+        throw ApplicationFailure.nonRetryable(
+          `run ${input.runId} was admitted under a privacy or PII policy less strict than its project's. Reprocess its documents in full.`,
+          "RunPolicyRefused",
+        );
+      }
+      throw error;
     });
 
     // Log cost forecast

@@ -61,6 +61,7 @@ export const API_ERROR_CODES = [
   "pii_action_unavailable",
   "policy_override_weaker",
   "policy_full_reprocess_required",
+  "project_policy_unreadable",
   "settings_idempotency_conflict",
   "settings_reprocess_consent_required",
   "reindex_required",
@@ -197,6 +198,7 @@ export const API_ERROR_PUBLIC_MESSAGES: Record<ApiErrorCode, string> = {
   policy_publication_unavailable: "Tightening privacy or PII policy over existing documents requires artifact fencing that this publication surface does not yet support. No settings or jobs were saved.",
   policy_override_weaker: "This request's privacy or PII settings are less strict than the project's. Leave them out to use the project's settings, or send settings at least as strict. No job was started.",
   policy_full_reprocess_required: "This run was processed under a less strict privacy or PII policy than the project's now. Reprocess its documents in full to apply the project's policy. No job was started.",
+  project_policy_unreadable: "This project's privacy or PII settings could not be read. Open the project's settings and save them again before starting new jobs. No job was started.",
   pii_action_unavailable: "Blocking whole documents is not available right now: it turns on once every worker supports it. Choose another PII action, or try again shortly. No settings or jobs were saved.",
   settings_stale: "Project or search settings changed. Reload settings before saving.",
   project_settings_unreadable: "This project's settings were saved by a newer version and cannot be changed here. Try again shortly.",
@@ -351,6 +353,10 @@ export function publicApiErrorMessage(code: ApiErrorCode, details?: ApiErrorDeta
   // A bulk upload body that did not arrive in time (slow links included): point at the direct-upload path.
   if (code === "invalid_request" && details?.directUpload) {
     return "The upload did not arrive in time. Upload large files, or files over slow connections, with a direct upload session (POST /v1/uploads/direct/sessions); the SDK and CLI do this automatically.";
+  }
+  // The fleet check behind pii_action_unavailable could not be answered (503, retryable), not a refusal.
+  if (code === "pii_action_unavailable" && details?.policy === "check_unavailable") {
+    return "Whether blocking whole documents is available could not be checked right now. Try again shortly. No settings or jobs were saved.";
   }
   if (code === "project_not_found" && typeof details?.projectSlug === "string") {
     return `No project matching "${details.projectSlug}" was found. Pass a project ID, slug or name from this organization, or omit project to use the default project.`;

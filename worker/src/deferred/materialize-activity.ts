@@ -1,5 +1,5 @@
 import { ApplicationFailure } from "@temporalio/common";
-import { PAGE_CHARGE_METRICS, QUALITY_RANK, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
+import { PAGE_CHARGE_METRICS, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
@@ -83,9 +83,9 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
     select (pipeline = '{}'::jsonb) as empty from project_runs where id = ${run.id}
   `;
   if (own && !own.empty) return tighten(run);
-  const [source] = await sql<{ pipeline: Record<string, unknown> | null; managed: unknown }[]>`
+  const [source] = await sql<{ pipeline: Record<string, unknown> | null; managed: unknown; project_pipeline: unknown }[]>`
     select coalesce(nullif(r.pipeline, '{}'::jsonb), nullif(w.pipeline, '{}'::jsonb)) as pipeline,
-      w.managed_models -> 'pipeline' as managed
+      w.managed_models -> 'pipeline' as managed, w.pipeline as project_pipeline
     from documents d
     left join project_runs r on r.id = d.run_id
     left join projects w on w.id = d.project_id
@@ -103,7 +103,9 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
     label,
   );
   // The Auto ladder's limits apply to query-time reads as to ingest (db/run-ledger.ts).
-  return tighten({ ...run, pipeline: applyPrivateModelMode({ ...applyDefaultVisionOverride(managed.pipeline), ...runModelModeStamp(source.pipeline) }) });
+  // The source run may predate a stricter project privacy or PII policy: run under the stricter of the two.
+  const raised = raisePipelinePolicy(managed.pipeline, source.project_pipeline);
+  return tighten({ ...run, pipeline: applyPrivateModelMode({ ...applyDefaultVisionOverride(raised), ...runModelModeStamp(source.pipeline) }) });
 }
 
 /**

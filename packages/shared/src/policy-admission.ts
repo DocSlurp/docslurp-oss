@@ -1,4 +1,4 @@
-import { piiPolicySchema } from "./pii.js";
+import { piiPatternTypeSchema, piiPolicySchema } from "./pii.js";
 
 /**
  * Strictness of each PII action, weakest first. The single ranking for every policy comparison: config-change impact,
@@ -133,4 +133,25 @@ export function raisePipelinePolicy<T extends PolicyFields>(snapshot: T, require
       allowlistPatterns: own.allowlistPatterns.filter((pattern) => requiredAllowlist.includes(pattern)),
     },
   } as T;
+}
+
+/** The strictest policy a run can ask for: what any readable project policy is covered by. */
+const STRICTEST_RUN_POLICY = {
+  privacyMode: "strict-privacy",
+  piiPolicy: { enabled: true, action: "block_document", patterns: [...piiPatternTypeSchema.options], allowlistPatterns: [] as string[] },
+} as const;
+
+/**
+ * Whether a project's stored privacy and PII policy can be ranked at all. One that even the strictest run cannot cover
+ * (an unknown privacy mode, action or detector, a non-object policy) admits no run: callers refuse it up front with
+ * `project_policy_unreadable` (save the settings again) rather than as a weaker request.
+ */
+export function projectPolicyReadable(required: unknown): boolean {
+  return pipelinePolicyCovers(STRICTEST_RUN_POLICY, required);
+}
+
+/** The error the run admission fence raises (SQLSTATE 23514) when a run's policy does not cover its project's. */
+export function isRunPolicyAdmissionRefusal(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  return e?.code === "23514" && typeof e.message === "string" && e.message.includes("Run policy no longer satisfies the project policy");
 }
