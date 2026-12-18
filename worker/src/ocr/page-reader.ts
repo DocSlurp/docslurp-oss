@@ -19,6 +19,7 @@ import { randomUUID } from "node:crypto";
 import { ladderForbidsVision, poolMemberForBackend, priceAiUsageEvent } from "@docslurp/shared";
 
 import {
+  autoScanPageImageReaderProvider,
   PAGE_IMAGE_READ_FAILURES,
   pageImageReaderProvider,
   pageReaderGaveWayBeforeCompute,
@@ -37,7 +38,8 @@ import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
 import type { OcrPageRead, OcrReadOutcome } from "./engine.js";
 import { processPageReaderOrgBudget, type PageReaderOrgBudget } from "./page-reader-budget.js";
 import { logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation } from "./page-reader-warm.js";
-import { ocrPageReaderMaxPages, ocrPageReaderMode, ocrPageReaderOrgDailyMaxCostCents, OCR_PAGE_READER_METRIC, pageReaderAllowedForPrivacy, type OcrPageReaderMode } from "./page-reader-mode.js";
+import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
+import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReadSetAside, autoScanReaderAllows, ocrPageReaderMaxPages, ocrPageReaderMode, ocrPageReaderOrgDailyMaxCostCents, OCR_PAGE_READER_METRIC, pageReaderAllowedForPrivacy, type OcrPageReaderMode } from "./page-reader-mode.js";
 
 export * from "./page-reader-mode.js";
 
@@ -514,6 +516,7 @@ export async function readPageImagesWithProvider(
   return logSummary(summary, ctx, use);
 }
 
+type OcrReadOptions = Pick<PageImageReadUse, "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
 const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reader" } as const;
 
 /**
@@ -521,7 +524,7 @@ const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reade
  * (in `outcome.pages`) when the reader returned Markdown. Replaced pages leave hosted escalation candidacy; every other
  * page is left as the recogniser read it.
  */
-export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, options: { requireReady?: boolean } = {}): Promise<PageReaderSummary> {
+export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, options: OcrReadOptions = {}): Promise<PageReaderSummary> {
   const byInput = new Map<PageImageInput, OcrPageRead>();
   const inputs: PageImageInput[] = [];
   for (const page of outcome.pages) {
@@ -532,7 +535,7 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
   }
   return await readPageImagesWithProvider(inputs, provider, ctx, {
     ...OCR_READ_USE,
-    ...(options.requireReady ? { requireReady: true } : {}),
+    ...options,
     onRead(input, read) {
       const page = byInput.get(input)!;
       page.text = read.text;
@@ -635,17 +638,26 @@ function readerAllowedForRun(provider: PageImageReaderProvider, run: PageReaderC
   return pageReaderAllowedForPrivacy(provider, pipeline ? (pipeline.privacyMode ?? "standard") : "unknown");
 }
 
+/** Auto uses its scan reader only on explicitly enabled VM image uploads. Never retain frames for an ineligible run. */
+export function autoImageReaderFor(run: PageReaderContext["state"]["run"], env: NodeJS.ProcessEnv): PageImageReaderProvider | null {
+  if (!run?.id || !run.orgId || !run.pipeline || !autoScanReaderAllows(run.pipeline, run.orgId, env, "image")) return null;
+  const provider = autoScanPageImageReaderProvider();
+  return provider && visionPageReaderRegionAllowed(provider) && readerAllowedForRun(provider, run) ? provider : null;
+}
+
 /** Run the configured reader over an OCR outcome, when DOCSLURP_OCR_PAGE_READER is on; null when off. */
 export async function readOcrPagesWithConfiguredReader(
   outcome: OcrReadOutcome,
-  ctx: Omit<PageReaderContext, "mode" | "maxPages">,
+  ctx: Omit<PageReaderContext, "mode" | "maxPages"> & { autoImage?: boolean },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<PageReaderSummary | null> {
-  // Fastest never reads a page with a model, the page image reader included.
-  if (ctx.state.run?.pipeline && ladderForbidsVision(ctx.state.run.pipeline)) return null;
+  // A capped run never takes the general reader or hosted escalation. Its one opt-in is the Auto image route.
+  const capped = ctx.state.run?.pipeline && ladderForbidsVision(ctx.state.run.pipeline);
+  const autoImage = capped && ctx.autoImage && outcome.mode === "vm" ? autoImageReaderFor(ctx.state.run, env) : null;
+  if (capped && !autoImage) return null;
   const mode = ocrPageReaderMode(env);
   if (mode === "off") return null;
-  const provider = pageImageReaderProvider();
+  const provider = autoImage ?? pageImageReaderProvider();
   if (!provider) {
     // Startup refuses this configuration; a worker that got here anyway keeps the recogniser's reads (never another reader).
     console.error(`[ocr] page-reader mode=${mode} has no provider; document=${ctx.documentId} keeps the recogniser read`);
@@ -659,8 +671,20 @@ export async function readOcrPagesWithConfiguredReader(
   try {
     const readerCtx = { ...ctx, mode, maxPages: ocrPageReaderMaxPages(env), orgDailyMaxCostCents: ocrPageReaderOrgDailyMaxCostCents(env) };
     const warm = pageReaderWarmPolicy(provider, env);
-    if (!warm) return await readPagesWithProvider(outcome, provider, readerCtx);
-    return await readOcrPagesWarm(outcome, provider, readerCtx, warm.minPages);
+    if (autoImage && (!ctx.state.run?.orgId || !pageReaderPagesRemaining(ctx.state.usageLedger, ctx.documentId, readerCtx.maxPages)
+      || !(await pageReaderOrgHasHeadroom(ctx.state, ctx.state.run.orgId, readerCtx.orgDailyMaxCostCents)))) {
+      console.warn(`[ocr] auto-image reader budget unavailable document=${ctx.documentId}, keeping OCR`);
+      return null;
+    }
+    const tables = autoImage ? autoScanPageReaderTableMode(env) : undefined;
+    const options = tables ? {
+      requireCostEstimate: true,
+      ...(tables === "ocr" ? { declineTables: true } : {}),
+      acceptsText: (text: string) => autoScanReadSetAside(text, tables) === null,
+    } : {};
+    if (!warm) return await readPagesWithProvider(outcome, provider, readerCtx, options);
+    const threshold = autoImage ? autoScanPageReaderWarmMinPages(env) ?? warm.minPages : warm.minPages;
+    return await readOcrPagesWarm(outcome, provider, readerCtx, threshold, options);
   } catch (error) {
     // The reader never fails a page or document: anything it throws (a ledger write, a file check) is telemetry, and the
     // pages keep the recogniser's text (or a reader text already validated and applied). Only an abort propagates.
@@ -675,20 +699,20 @@ export async function readOcrPagesWithConfiguredReader(
  * this process. Otherwise they keep the recogniser's text and stay hosted escalation candidates, and the run's demand may
  * start a reader for its later pages. Nothing here waits for a reader to boot.
  */
-async function readOcrPagesWarm(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, minPages: number): Promise<PageReaderSummary> {
+async function readOcrPagesWarm(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, minPages: number, options: OcrReadOptions): Promise<PageReaderSummary> {
   const candidates = outcome.pages.filter((page) => page.image).length;
   const run = ctx.state.run;
   const summary: PageReaderSummary = { mode: ctx.mode, provider: provider.id, ...(poolMemberForBackend("ocr", provider.id) ? { poolMemberId: poolMemberForBackend("ocr", provider.id)!.id } : {}), attempted: 0, replaced: 0, empty: 0, failed: {}, skipped: {}, jobs: 0, inputTokens: 0, outputTokens: 0 };
-  if (!candidates || !run?.id || typeof run.orgId !== "string" || !run.orgId) return await readPagesWithProvider(outcome, provider, ctx, { requireReady: true });
+  if (!candidates || !run?.id || typeof run.orgId !== "string" || !run.orgId) return await readPagesWithProvider(outcome, provider, ctx, { ...options, requireReady: true });
   const scope = { orgId: run.orgId, runId: run.id };
   const gate = await pageReaderWarmGate(provider, {
     state: ctx.state, logTag: OCR_READ_USE.logTag, minPages, orgDailyMaxCostCents: ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents(),
   }, candidates);
   let result = summary;
   if (gate === "ready") {
-    result = await readPagesWithProvider(outcome, provider, ctx, { requireReady: true });
+    result = await readPagesWithProvider(outcome, provider, ctx, { ...options, requireReady: true });
     // A job the reader answered ran on the warmed VM and recorded its boot: the start-up reservation goes back.
-    if (result.replaced + result.empty > 0) await releasePageReaderWarmReservation(scope);
+    if (result.replaced + result.empty + (result.declined ?? 0) > 0) await releasePageReaderWarmReservation(scope);
     recordPageReaderWarmRouting(scope, "reader", result.replaced);
     // Sent but not read (a failed job, a VM gone between the check and the job): the recogniser's text and escalation.
     recordPageReaderWarmRouting(scope, "hostedUnavailable", candidates - result.replaced);

@@ -1106,11 +1106,9 @@ export class ExtractMarkdownStage implements Stage {
                   // Layout facts (image placement, tables) for evidence routing: collected in the parser sandbox for host-probed
                   // PDFs, or returned by the PDF VM from the same job that wrote the winning Markdown. Never host-probed otherwise.
                   const vmLayoutFacts = factsEvidence?.layoutFacts ?? winningCandidate.layoutFacts;
-                  // An uploaded image the OCR engine read has no page facts: its table region (the whole frame, when the OCR
-                  // text reads like a flattened table) is its only layout fact, so its table gets the region read a scanned
-                  // PDF page gets.
+                  // An image has no PDF page facts. Its OCR text and VM ruling counts can still identify a table.
                   const imageLayoutFacts = format === "image" && winningCandidate.ocrCharged && resolveRunRoutingV2(state)
-                    ? imageTableRegionLayout(state, document, winningText) : null;
+                    ? imageTableRegionLayout(state, document, winningText, winningCandidate.imageRulings) : null;
                   const pageLayoutFactsUri = imageLayoutFacts ? await this.storePageLayoutFacts(document, state, imageLayoutFacts, "image-ocr")
                     : !isPdf || !resolveRunRoutingV2(state) ? null
                     : hostPdfProbes === "ran" ? await this.recordPageLayoutFacts(document, tempFile, winningText, state, signal)
@@ -2325,7 +2323,8 @@ export class ExtractMarkdownStage implements Stage {
     try {
       await writeFile(outputPath, markdown, "utf8");
       const candidate = await this.uploadMarkdownFileCandidate(extractor, textKey, outputPath);
-      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true };
+      const imageRulings = result.pages.length === 1 ? result.pages[0]?.rulings : undefined;
+      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true, ...(imageRulings ? { imageRulings } : {}) };
     } catch (error) {
       await rm(scratchDir, { recursive: true, force: true });
       throw error;
@@ -4240,7 +4239,7 @@ export function withoutPageBreaks(text: string): string {
 }
 
 /**
- * The layout facts of an uploaded single-frame image the OCR engine read, when its OCR text reads like a flattened table:
+ * The layout facts of an uploaded single-frame image the OCR engine read, when its text or ruling counts suggest a table:
  * one whole-frame table region (lib/table-region.ts imageScanTableRegion), under the gates a scanned PDF page's region has
  * (table region reads allowed, vision fallback on, a run that reads no page with a vision model). Null otherwise.
  */
@@ -4248,12 +4247,13 @@ export function imageTableRegionLayout(
   state: Pick<import("../pipeline/pipeline.js").WorkflowState, "run">,
   document: Pick<import("../models.js").Document, "id" | "pageCount">,
   ocrText: string,
+  rulings?: OcrPageRulings,
 ): Map<number, import("../lib/page-layout-facts.js").PageLayoutFacts> | null {
   const pipeline = state.run.pipeline;
   if (!tableRegionReadsAllowed(pipeline) || !pipeline.visionFallback || !ladderForbidsVision(pipeline)) return null;
   // A multi-frame image (TIFF) has no single frame to read whole.
   if (Math.max(1, document.pageCount) !== 1 || ocrText.includes("\f")) return null;
-  const region = imageScanTableRegion(ocrText);
+  const region = imageScanTableRegion(ocrText, rulings);
   if (!region) return null;
   console.log(`[table-region] document=${document.id} regions={"image-scan":1}`);
   return new Map([[1, { images: null, tables: null, words: null, grids: null, tableCoverage: null, mixedRasterRegion: region }]]);
