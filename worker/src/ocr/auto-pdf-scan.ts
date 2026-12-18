@@ -111,8 +111,8 @@ export async function readAutoPdfScanBatch(args: {
       // Pages the reader could not take yet keep VM OCR; counted and logged so reader coverage is measurable (a run whose
       // demand stays below the warm threshold never reaches the reader).
       const scope = { orgId: orgId!, runId };
-      recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", readerPages.length);
-      logPageReaderWarmSummary(scope, "auto-scan", document.id, logTag);
+      recordPageReaderWarmRouting(provider!, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", readerPages.length);
+      logPageReaderWarmSummary(provider!, scope, "auto-scan", document.id, logTag);
     }
     // Reader-first Auto runs are capped at OCR. They can recover previously completed work on retry.
     const durable = ocrEscalationEnabled() ? state.store?.ocrEscalation : undefined;
@@ -199,10 +199,10 @@ export async function readAutoPdfScanBatch(args: {
             result.pages.push({ pageNumber, text, reader: `page-reader:${provider!.id}` });
           },
         });
-        if (warm && summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation({ orgId: orgId!, runId });
+        if (warm && summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider!, { orgId: orgId!, runId });
         if (warm) {
-          recordPageReaderWarmRouting({ orgId: orgId!, runId }, "reader", summary.replaced);
-          logPageReaderWarmSummary({ orgId: orgId!, runId }, "auto-scan", document.id, logTag);
+          recordPageReaderWarmRouting(provider!, { orgId: orgId!, runId }, "reader", summary.replaced);
+          logPageReaderWarmSummary(provider!, { orgId: orgId!, runId }, "auto-scan", document.id, logTag);
         }
         recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
         if (setAside.table + setAside["figure-only"] > 0) {

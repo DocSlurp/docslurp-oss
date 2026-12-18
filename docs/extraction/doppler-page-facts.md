@@ -280,7 +280,8 @@ evidence against a table. Exactly what they can change:
   math glyphs when the run did not read math, the page has no TeX or MathML source (today only `actualtext-tex`; the other
   source bits are reserved) and at least 16 glyphs are unreadable
   (`encodingCounts` bucket 5). A text-math page with dense operators and repeated relations but no math markup
-  can also use a remaining slot when the text layer has flattened the formulas (`encoding-math-read:flattened`).
+  can also use a remaining slot when the text layer has flattened the formulas (`encoding-math-read:flattened`). A registered math page reader reads the math pages first when `DOCSLURP_MATH_PAGE_READER` is on
+  ([OCR, math page reader](ocr.md#math-page-reader)); the rest stay on the hosted vision route.
   This requires aligned page text and skips known tables and pages with embedded formula sources. Other encoding
   reads have priority. Read reason `encoding`.
 - **Cap those reads:** at most `encodingReadPageCap(pages)` pages a document (the table-leak cap's shape: 3 plus 5% of the
