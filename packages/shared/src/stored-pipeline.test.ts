@@ -58,6 +58,22 @@ describe("stored PII policies with patterns that no longer exist", () => {
     expect(view.dropped).toEqual(["piiPolicy.patterns[mvidia-badge-id]"]);
   });
 
+  it("the settings-view narrowing has exactly one caller in core: readStoredPipelineSettings", async () => {
+    const { readdirSync, readFileSync, statSync } = await import("node:fs");
+    const { dirname, join, relative } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const walk = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+      if (name === "node_modules" || name === "dist" || name === "__tests__") return [];
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? walk(path) : /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
+    });
+    const files = [join(root, "packages"), join(root, "worker", "src")].flatMap(walk);
+    const calls = files.flatMap((path) => (readFileSync(path, "utf8").match(/withoutUnknownPiiDetectorsForSettingsView\(/g) ?? []).map(() => relative(root, path)));
+    // The definition and the one call inside readStoredPipelineSettings, both in pipeline.ts.
+    expect(calls.map((path) => path.split("\\").join("/"))).toEqual(["packages/shared/src/pipeline.ts", "packages/shared/src/pipeline.ts"]);
+  });
+
   it("does not drop anything from a policy whose patterns all exist, and does not log", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const input = stored(["ssn", "private-key"]);

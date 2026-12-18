@@ -28,7 +28,7 @@ const RECOVERY_MESSAGES: Record<string, string> = {
   unavailable: "The service is temporarily unavailable. Try again later.",
   policy_override_weaker: "This request's privacy or PII settings are less strict than the project's. Leave them out to use the project's settings, or send settings at least as strict.",
   policy_full_reprocess_required: "This run used a less strict privacy or PII policy than the project's now. Reprocess its documents in full.",
-  project_policy_unreadable: "This project's privacy or PII settings could not be read. Save the project's settings again, then retry.",
+  project_policy_unreadable: "This project's privacy or PII settings include values this version of DocSlurp can't read. They were left unchanged; try again in a few minutes, and contact support if this keeps happening.",
   pii_action_unavailable: "Blocking whole documents is not available right now. Choose another PII action, or try again shortly.",
   upload_object_missing: "No stored object was found for this file. Upload its bytes again, then complete it.",
   upload_parts_incomplete: "Some of this file's parts are missing or have the wrong size. Upload them again, then complete it.",

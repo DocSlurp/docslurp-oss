@@ -135,7 +135,7 @@ describe("projectPolicyReadable", () => {
   it("the capability check's 503 has its own copy", () => {
     expect(publicApiErrorMessage("pii_action_unavailable", { policy: "check_unavailable" })).toMatch(/could not be checked/);
     expect(publicApiErrorMessage("pii_action_unavailable")).not.toMatch(/could not be checked/);
-    expect(publicApiErrorMessage("project_policy_unreadable")).toMatch(/save them again/);
+    expect(publicApiErrorMessage("project_policy_unreadable")).toMatch(/left unchanged and no job was started/);
   });
 
   it("a full re-run waiting for workers keeps its own copy through the public envelope", () => {

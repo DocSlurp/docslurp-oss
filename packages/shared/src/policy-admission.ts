@@ -144,7 +144,7 @@ const STRICTEST_RUN_POLICY = {
 /**
  * Whether a stored privacy and PII policy can be ranked by this build. One that even the strictest run this build can
  * produce cannot cover (an unknown privacy mode, action or detector, a non-object policy, a malformed list) admits no
- * run here: callers refuse it up front with `project_policy_unreadable` (save the settings again) rather than as a weaker
+ * run here: callers refuse it up front with `project_policy_unreadable` (the stored policy is left unchanged) rather than as a weaker
  * request, and a worker retries the run for a build that reads it (an older worker never runs or drops a detector it
  * does not know: that would index text nobody scanned for it).
  */

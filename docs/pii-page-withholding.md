@@ -35,7 +35,7 @@ A request that would start or restart a run under a policy weaker than the proje
 - creating a run with a weaker override: `409 policy_override_weaker`;
 - retrying, resuming or recovering a run admitted under a weaker policy, or a partial reprocess that would reuse its
   outputs: `409 policy_full_reprocess_required`;
-- a project whose stored policy this build cannot rank: `409 project_policy_unreadable` (save the settings again).
+- a project whose stored policy this build cannot rank: `409 project_policy_unreadable`. Such a policy (usually saved by a newer version) is kept exactly as stored: a save that leaves it as shown keeps it, and an edit of the privacy mode or PII policy itself is refused with the same error.
 
 A run that reaches one of these points with a policy weaker than the project's fails, with an error saying it was
 admitted under a less strict policy than its project's, and does no further work:

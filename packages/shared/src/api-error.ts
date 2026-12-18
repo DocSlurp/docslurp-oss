@@ -198,7 +198,7 @@ export const API_ERROR_PUBLIC_MESSAGES: Record<ApiErrorCode, string> = {
   policy_publication_unavailable: "Tightening privacy or PII policy over existing documents requires artifact fencing that this publication surface does not yet support. No settings or jobs were saved.",
   policy_override_weaker: "This request's privacy or PII settings are less strict than the project's. Leave them out to use the project's settings, or send settings at least as strict. No job was started.",
   policy_full_reprocess_required: "This run was processed under a less strict privacy or PII policy than the project's now. Reprocess its documents in full to apply the project's policy. No job was started.",
-  project_policy_unreadable: "This project's privacy or PII settings could not be read. Open the project's settings and save them again before starting new jobs. No job was started.",
+  project_policy_unreadable: "This project's privacy or PII settings include values this version of DocSlurp can't read, usually because a newer version saved them. They were left unchanged and no job was started. Try again in a few minutes; if this keeps happening, contact support.",
   pii_action_unavailable: "Blocking whole documents is not available right now: it turns on once every worker supports it. Choose another PII action, or try again shortly. No settings or jobs were saved.",
   settings_stale: "Project or search settings changed. Reload settings before saving.",
   project_settings_unreadable: "This project's settings were saved by a newer version and cannot be changed here. Try again shortly.",

@@ -673,13 +673,13 @@ describe("runMaterializeRange activity", () => {
       const failure = await runMaterializeRange(deps() as never, input("m-wait", [1])).then(() => null, (error: unknown) => error as Error & { type?: string; nonRetryable?: boolean });
       expect(failure).toMatchObject({ type: "RunPolicyUnrankable", nonRetryable: true });
       // The workflow's wait ran out: it reports the range's pages with this reason, which fails the run even though
-      // another range indexed, and the stored error reads as "save the settings again", not "try again".
+      // another range indexed, and the stored error says the settings cannot be read, not a generic failure.
       expect(failure!.message).toContain(DOCUMENT_FAILURE_MARKERS.policyUnrankable);
       await completeMaterializeRun(sql, "m-wait", { indexed: [1], blocked: [], failed: [{ page: 2, reason: failure!.message }], costCredits: 0 });
       const [row] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-wait'`)).rows;
       expect(row).toEqual({ status: "failed", error: failure!.message });
       const { publicDocumentError } = await import("@docslurp/shared");
-      expect(publicDocumentError(row!.error)).toMatch(/Save the project's settings again/);
+      expect(publicDocumentError(row!.error)).toMatch(/can't read, so the run stopped/);
     } finally {
       await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-wait'`);
     }

@@ -73,7 +73,7 @@ export async function checkRunPolicyLocked(
 /** The project's policy cannot be ranked by this build: a retryable refusal (see assertRunPolicyCoversProject). */
 export class RunPolicyUnrankableError extends Error {
   constructor(runId: string) {
-    super(`run ${runId}: its ${DOCUMENT_FAILURE_MARKERS.policyUnrankable}. Save the project's settings again, then reprocess.`);
+    super(`run ${runId}: its ${DOCUMENT_FAILURE_MARKERS.policyUnrankable}. Reprocess once a build that reads it runs.`);
     this.name = "RunPolicyUnrankableError";
     // Visible each time: rollout skew clears within a drain, a damaged project row does not.
     console.warn(`[run-policy] metric=run_policy_unrankable run=${runId}`);
