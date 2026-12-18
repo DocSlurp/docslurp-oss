@@ -1963,9 +1963,10 @@ export class PostgresRunLedger implements CheckpointStore {
               // Under that lock (the locking InitPlan runs first; a deleted run still reaches the guard through coalesce): a
               // run that ended publishes nothing, a cancelled document is not revived, and under a requested cancel only a
               // stage already in flight completes (migration 0205), in the same statement.
-              client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage})`,
-              // The execution fence, read under that lock: false when this execution is superseded (checked below, rolled back).
-              client`select ${fence(client)} as current`,
+              // The execution fence beside it, read under that lock (no extra statement): false when this execution is
+              // superseded (checked below, rolled back).
+              client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage}) as live,
+                ${fence(client)} as current`,
               ...this.vectorIndexStatements(state.run.id, vectors, client),
               stageStateUpdate(client, fence(client)),
               client`
@@ -2000,7 +2001,7 @@ export class PostgresRunLedger implements CheckpointStore {
             if (statement) statements.push(statement);
             return statements;
           }, async (client, rows) => {
-            if ((rows[1] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
+            if ((rows[0] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
             // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
             readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
             if (readCredits > 0) {
