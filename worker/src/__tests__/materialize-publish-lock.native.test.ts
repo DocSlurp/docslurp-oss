@@ -32,14 +32,24 @@ beforeAll(async () => {
   sql = (store as unknown as { sql: Sql }).sql;
 }, 60_000);
 
+const seeded: Array<{ user: string; org: string; project: string }> = [];
+
 afterAll(async () => {
   await store?.close();
+  // Leave nothing behind for the other files sharing this database (their plans and counts see every row).
+  for (const ids of seeded) {
+    await pg`delete from usage_events where project_id = ${ids.project} or org_id = ${ids.org}`;
+    await pg`delete from projects where id = ${ids.project}`;
+    await pg`delete from organizations where id = ${ids.org}`;
+    await pg`delete from "user" where id = ${ids.user}`;
+  }
   await pg?.end();
 });
 
 async function seed() {
   const p = randomUUID();
   const ids = { user: `${p}-u`, org: `${p}-o`, project: `${p}-w`, upload: `${p}-up`, run: `${p}-m`, doc: `${p}-d` };
+  seeded.push(ids);
   await pg`insert into "user" (id, name, email) values (${ids.user}, 'MVIDIA ops', ${`${ids.user}@example.com`})`;
   await pg`insert into organizations (id, name, slug, created_by_user_id) values (${ids.org}, 'MVIDIA', ${ids.org}, ${ids.user})`;
   await pg`insert into projects (id, org_id, user_id, name, pipeline)
