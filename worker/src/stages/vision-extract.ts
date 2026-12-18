@@ -3191,7 +3191,7 @@ export class VisionExtractStage implements Stage {
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
           // model, then OCR in extractVisionPagesFromCache), never an empty page. Not an image's compact table read: its
           // empty answer means "no table", and the page keeps its OCR text.
-          ...(!reader.caption && !reader.boundImage && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
+          ...(!reader.caption && !reader.boundImage && !sniffedPdf(document) ? { rejectEmptyOutput: true, uploadedImagePage: true } : {}),
           // An image's compact table read is one billed request: no resend on an empty or cut-off answer, output capped.
           ...(reader.boundImage ? { singleAttempt: true, billedRetries: 0, maxOutputTokens: IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS, imageTableRead: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,

@@ -22,7 +22,7 @@ afterEach(() => {
   setEndpointPricesForTests(null);
 });
 
-async function requestBody(model: string, prompt?: string, extra: { priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
+async function requestBody(model: string, prompt?: string, extra: { uploadedImagePage?: true; priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
   const bodies: Array<Record<string, any>> = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(String(init.body)));
@@ -39,6 +39,7 @@ async function requestBody(model: string, prompt?: string, extra: { priceCeiling
     cfg,
     runner: new CommandRunner(),
     privacyMode: "standard",
+    ...(extra.uploadedImagePage ? { uploadedImagePage: true } : {}),
     ...(extra.priceCeiling ? { priceCeiling: extra.priceCeiling } : {}),
     ...(extra.avoidProvider ? { avoidProvider: extra.avoidProvider } : {}),
   }));
@@ -97,6 +98,16 @@ describe("GLM 5.3 Flash vision profile", () => {
     const text = "| a | b |\n| c | d |";
     expect(postProcessVisionText(GLM, text)).toBe("| a | b |\n| --- | --- |\n| c | d |");
     expect(postProcessVisionText("google/gemini-3.1-flash-lite", text)).toBe(text);
+  });
+
+  it("keeps independent grids separate on image pages without changing PDF or specialized requests", async () => {
+    const prompt = (body: Awaited<ReturnType<typeof requestBody>>) => body.messages[1].content[0].text;
+    const image = prompt(await requestBody(GLM, undefined, { uploadedImagePage: true }));
+    expect(image).toContain("independent headers in separate <table> elements");
+    expect(image).toContain("both rowspan and colspan");
+    expect(image).toContain("Never insert blank cells in slots it covers");
+    expect(prompt(await requestBody(GLM))).toBe(visionPromptTemplates["page-table-grid"]);
+    expect(prompt(await requestBody(GLM, "scan-tables", { uploadedImagePage: true }))).toBe(visionPromptTemplates["scan-tables"]);
   });
 
   it("matches the golden default-prompt request body", async () => {
