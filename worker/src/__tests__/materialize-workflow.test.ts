@@ -321,6 +321,8 @@ describe("runMaterializeRange activity", () => {
       expect((error as { type?: string }).type).toBe("StaleExecution");
       expect(writes).not.toHaveBeenCalled();
       expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+      // Nor is its price pinned: the pin runs only once the run is known live.
+      expect((await db.query<{ pinned: boolean }>(`select coalesce(artifacts ? 'run:page-billing-option-class', false) as pinned from project_runs where id = 'm-dead'`)).rows[0]!.pinned).toBe(false);
       await completeMaterializeRun(sql, "m-dead", { indexed: [], blocked: [], failed: [1, 2].map((page) => ({ page, reason: "stale" })), costCredits: 0 });
       await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
       expect(await runRow()).toEqual({ status, control_state: control });
