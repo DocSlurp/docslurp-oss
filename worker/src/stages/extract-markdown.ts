@@ -138,6 +138,7 @@ import { dopplerPageFactsJsonl } from "../lib/doppler-page-facts.js";
 import { pageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { dopplerFurnitureJsonl } from "../lib/doppler-furniture.js";
 import { sandboxedPdfFurniture } from "../extractors/sandboxed-pdf-furniture.js";
+import { furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitMarkdownPageFurniture } from "../lib/page-furniture-split.js";
 import { sandboxedPdfPageFacts } from "../extractors/sandboxed-pdf-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts, withEncodingRoutes, withTableTrust } from "../lib/page-evidence-doppler.js";
 import { sandboxedPdfPageFactsMathRead } from "../extractors/sandboxed-pdf-page-facts.js";
@@ -830,6 +831,53 @@ export class ExtractMarkdownStage implements Stage {
                         `reviewed=${critique.reviewedPages.length} correctedUri=${critique.correctedTextUri ?? "none"}`,
                     );
                   }
+                  // Page furniture (printed page numbers, running headers and footers, publisher lines) out of the body
+                  // Markdown and into the document's furniture file beside it (lib/page-furniture-split.ts), so it does not
+                  // repeat in every page, chunk and search hit while structured extraction, citations and the inspector
+                  // still have it. Opt-in (DOCSLURP_PAGE_FURNITURE_SPLIT=on). Every reader's text, OCR included; Doppler's own
+                  // removals are kept first. The file is written before the body changes: if it cannot be stored, would
+                  // exceed its line or byte caps, or the body cannot be written, the body keeps its furniture. Under a PII
+                  // policy nothing moves, since pii-detect scans the body and never the furniture file.
+                  // The text the reader stages produced, before any furniture moved: the first pass's scan OCR recovery
+                  // keys on it, not on the published body.
+                  const preFurnitureUri = critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
+                  let furnitureSplit: { textUri: string; furniture: import("../lib/doppler-furniture.js").DopplerFurnitureDocument; stored: { uri: string } } | null = null;
+                  if (isPdf && !state.run.pipeline.piiPolicy?.enabled && pageFurnitureSplitEnabled()) {
+                    const base = winningCandidate.furniture;
+                    const split = splitMarkdownPageFurniture(winningText, document.pageCount, {
+                      maxLinesPerPage: furnitureBudgetByPage(base), maxLines: furnitureBudgetTotal(base),
+                    });
+                    const furniture = split ? mergeSplitFurniture(base, split.lines, document.pageCount) : null;
+                    if (split && !furniture) {
+                      console.log(`[extract-debug] document=${document.id} pageFurniture declined=over-budget lines=${split.lines.length}`);
+                    }
+                    const stored = split && furniture ? await this.storeDopplerFurnitureFile(document, state.run.id, furniture) : null;
+                    if (split && furniture && stored) {
+                      const textKey = `${runArtifactRoot(state.run, document.userId)}/markdown/${document.id}.body.md`;
+                      try {
+                        await this.storage.streamText(textKey, split.markdown, "text/markdown; charset=utf-8");
+                        furnitureSplit = { textUri: this.storage.uri(textKey), furniture, stored };
+                      } catch (error) {
+                        rethrowIfTeardown(error);
+                        console.warn(`[extract-markdown] furniture body not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+                        // The body keeps its furniture: put the furniture file back to what the reader alone returned.
+                        await this.storeDopplerFurnitureFile(document, state.run.id, base ?? { lines: [], truncated: false, linesDropped: 0, complete: true });
+                      }
+                    }
+                    if (split && furnitureSplit) {
+                      winningText = split.markdown;
+                      exactlyStored = { uri: furnitureSplit.textUri, text: split.markdown };
+                      strategy = `${strategy}+furniture`;
+                      plausibilityScore = scoreExtractionPlausibility(winningText, document.pageCount).plausibilityScore;
+                      heatmapPages = undefined;
+                      partialArtifactUri = furnitureSplit.textUri;
+                      const kinds: Record<string, number> = {};
+                      const pagesMoved = new Set<number>();
+                      for (const line of split.lines) { kinds[line.kind] = (kinds[line.kind] ?? 0) + 1; pagesMoved.add(line.page); }
+                      console.log(`[extract-debug] document=${document.id} pageFurniture moved=${split.lines.length} ` +
+                        `pages=${pagesMoved.size} kinds=${JSON.stringify(kinds)}`);
+                    }
+                  }
                   const normalizedWinningText = normalizeExtractedMarkdown({
                     markdown: winningText,
                     preserveTables: state.run.pipeline.preserveTables,
@@ -897,7 +945,7 @@ export class ExtractMarkdownStage implements Stage {
                     }
                   }
                   const sourceArtifactUri =
-                    critique?.correctedTextUri ?? winningCandidate.textUri;
+                    furnitureSplit?.textUri ?? critique?.correctedTextUri ?? winningCandidate.textUri;
                   const canonicalDocument = buildCanonicalDocumentFromMarkdown({
                     documentId: document.id,
                     text: winningText,
@@ -1046,7 +1094,7 @@ export class ExtractMarkdownStage implements Stage {
                   await this.storage.putJson(contractKey, contract);
 
                   const artifactUri =
-                    critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
+                    furnitureSplit?.textUri ?? critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
                   if (state.run.pipeline.summarize) {
                     const evidenceKey = `${runArtifactRoot(state.run, document.userId)}/summary-evidence/${document.id}.json`;
                     await this.storage.putJson(evidenceKey, buildSummaryEvidence({
@@ -1090,7 +1138,9 @@ export class ExtractMarkdownStage implements Stage {
                     format, isPdf, winningText, candidate: winningCandidate, sourcePath: tempFile,
                     sandboxedRoute: hostPdfProbes === "skipped-sandboxed-route",
                   }, signal);
-                  registerHash(state, contentHash, artifactUri, document.id);
+                  // A body whose furniture moved is only whole with this document's own furniture file, which structured extraction
+                  // reads at this document's key alone: a copy with the same bytes extracts again rather than reuse the Markdown.
+                  if (!furnitureSplit) registerHash(state, contentHash, artifactUri, document.id);
 
                   for (const parserArtifact of parserArtifacts) {
                     state.artifactLedger.recordDocument(
@@ -1106,11 +1156,9 @@ export class ExtractMarkdownStage implements Stage {
                   // Layout facts (image placement, tables) for evidence routing: collected in the parser sandbox for host-probed
                   // PDFs, or returned by the PDF VM from the same job that wrote the winning Markdown. Never host-probed otherwise.
                   const vmLayoutFacts = factsEvidence?.layoutFacts ?? winningCandidate.layoutFacts;
-                  // An uploaded image the OCR engine read has no page facts: its table region (the whole frame, when the OCR
-                  // text reads like a flattened table) is its only layout fact, so its table gets the region read a scanned
-                  // PDF page gets.
+                  // An image has no PDF page facts. Its OCR text and VM ruling counts can still identify a table.
                   const imageLayoutFacts = format === "image" && winningCandidate.ocrCharged && resolveRunRoutingV2(state)
-                    ? imageTableRegionLayout(state, document, winningText) : null;
+                    ? imageTableRegionLayout(state, document, winningText, winningCandidate.imageRulings) : null;
                   const pageLayoutFactsUri = imageLayoutFacts ? await this.storePageLayoutFacts(document, state, imageLayoutFacts, "image-ocr")
                     : !isPdf || !resolveRunRoutingV2(state) ? null
                     : hostPdfProbes === "ran" ? await this.recordPageLayoutFacts(document, tempFile, winningText, state, signal)
@@ -1136,12 +1184,14 @@ export class ExtractMarkdownStage implements Stage {
                   if (storedPageFacts) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_PAGE_FACTS_SLOT, storedPageFacts.uri);
                   }
-                  // The running headers and footers Doppler removed (`furniture.jsonl` beside `document.md`), as canonical lines
+                  // The running headers and footers Doppler removed and the page furniture the host split out of the body
+                  // (`furniture.jsonl` beside `document.md`), as canonical lines
                   // from what the strict reader kept, for structured extraction's hint context. Document text the PII stage never
                   // scans, so a run with a PII policy stores none.
-                  const storedFurniture = isPdf && winningCandidate.furniture?.lines.length && !state.run.pipeline.piiPolicy?.enabled
-                    ? await this.storeDopplerFurnitureFile(document, state.run.id, winningCandidate.furniture)
-                    : null;
+                  const storedFurniture = furnitureSplit?.stored
+                    ?? (isPdf && winningCandidate.furniture?.lines.length && !state.run.pipeline.piiPolicy?.enabled
+                      ? await this.storeDopplerFurnitureFile(document, state.run.id, winningCandidate.furniture)
+                      : null);
                   if (storedFurniture) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, storedFurniture.uri);
                   } else if (state.artifactLedger.readDocument(document.id, DOPPLER_FURNITURE_SLOT)) {
@@ -1348,8 +1398,9 @@ export class ExtractMarkdownStage implements Stage {
                       // What later stages read: a first-pass checkpoint after this one runs again only if it changed (C1).
                       markdownSha256: createHash("sha256").update(winningText).digest("hex"),
                       ...(state.firstPassShard && state.firstPassExtractionDiffers && ladderSkipsOcr(state.run.pipeline)
-                        && scanFill && artifactUri === scanFill.textUri ? {
-                          firstPassScanFill: { pages: scanFill.pages, sha256: createHash("sha256").update(scanFill.text).digest("hex") },
+                        && scanFill && preFurnitureUri === scanFill.textUri ? {
+                          // The scan OCR text as stored (its own URI, pages and digest), whatever body the furniture split published.
+                          firstPassScanFill: { textUri: scanFill.textUri, pages: scanFill.pages, sha256: createHash("sha256").update(scanFill.text).digest("hex") },
                         } : {}),
                       strategy,
                       similarity,
@@ -2325,7 +2376,8 @@ export class ExtractMarkdownStage implements Stage {
     try {
       await writeFile(outputPath, markdown, "utf8");
       const candidate = await this.uploadMarkdownFileCandidate(extractor, textKey, outputPath);
-      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true };
+      const imageRulings = result.pages.length === 1 ? result.pages[0]?.rulings : undefined;
+      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true, ...(imageRulings ? { imageRulings } : {}) };
     } catch (error) {
       await rm(scratchDir, { recursive: true, force: true });
       throw error;
@@ -4240,7 +4292,7 @@ export function withoutPageBreaks(text: string): string {
 }
 
 /**
- * The layout facts of an uploaded single-frame image the OCR engine read, when its OCR text reads like a flattened table:
+ * The layout facts of an uploaded single-frame image the OCR engine read, when its text or ruling counts suggest a table:
  * one whole-frame table region (lib/table-region.ts imageScanTableRegion), under the gates a scanned PDF page's region has
  * (table region reads allowed, vision fallback on, a run that reads no page with a vision model). Null otherwise.
  */
@@ -4248,12 +4300,13 @@ export function imageTableRegionLayout(
   state: Pick<import("../pipeline/pipeline.js").WorkflowState, "run">,
   document: Pick<import("../models.js").Document, "id" | "pageCount">,
   ocrText: string,
+  rulings?: OcrPageRulings,
 ): Map<number, import("../lib/page-layout-facts.js").PageLayoutFacts> | null {
   const pipeline = state.run.pipeline;
   if (!tableRegionReadsAllowed(pipeline) || !pipeline.visionFallback || !ladderForbidsVision(pipeline)) return null;
   // A multi-frame image (TIFF) has no single frame to read whole.
   if (Math.max(1, document.pageCount) !== 1 || ocrText.includes("\f")) return null;
-  const region = imageScanTableRegion(ocrText);
+  const region = imageScanTableRegion(ocrText, rulings);
   if (!region) return null;
   console.log(`[table-region] document=${document.id} regions={"image-scan":1}`);
   return new Map([[1, { images: null, tables: null, words: null, grids: null, tableCoverage: null, mixedRasterRegion: region }]]);

@@ -158,6 +158,23 @@ reuses it instead of a second read (`[ocr] auto-pdf-scan reused`). A record is r
 matches, never by its image digest alone. A reused kept page makes the same per-run page charge as a fresh read, so it
 is charged once. `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE=off` turns this off.
 
+`DOCSLURP_AUTO_IMAGE_PAGE_READER=on` separately opts uploaded images into the Auto scan reader.
+It requires VM OCR and `DOCSLURP_OCR_PAGE_READER=all`. For both images and PDF scans,
+`autoScanPageImageReaderProvider()` selects the dedicated `autoScanPageImageReader` when registered
+and falls back to the general `pageImageReader` otherwise. With either provider, the Auto image read
+shares the frame’s OCR charge and adds no Rich charge. The run’s [OCR billing rule](#rollout-and-rollback-of-the-ocr-page-class)
+still applies.
+
+The OCR VM reads each frame first. Only its checked
+PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. An unavailable reader, an
+oversized frame or an unusable answer leaves that frame’s OCR in place. The organization list, warm threshold,
+privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.
+
+To keep the reader’s HTML tables alongside headings and LaTeX, set `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`
+(shared with PDF scans). The default `ocr` keeps the recogniser’s text on table pages for the separate table
+region route. Only single-frame PNG and JPEG support that route. Their table evidence includes ruling counts
+from the OCR VM as well as rows of figures. Each frame still counts as one OCR page.
+
 A deployment can give OCR'd pages a second read by a page image reader: an extractor plugin's `pageImageReader`
 provider ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)) that reads the PNGs the OCR
 boundary wrote, inside its own isolated VM, and returns Markdown per page. It runs after the recogniser's read and
@@ -254,7 +271,8 @@ every eligible run, whatever vision model a project configured.
   of a document with page triage. Schema and task-prompt reads, pages triage routed as `chart-or-figure` or `image-heavy`,
   drawn-content and table-rescue pages, page-router groups and cascade legs, raster uploads, documents without triage,
   `local-only` and `strict-privacy` projects keep the hosted route. A run without an organization sends nothing. So does
-  a cost-capped run (`maxCostCents`), which reads one page per admission on the hosted route.
+  a cost-capped run (`maxCostCents`), which reads one page per admission on the hosted route, and a run whose ladder
+  forbids vision (Fastest, or quality `fast`): no reader stands in for a vision read such a run never makes.
 - The reader must declare where it processes pages (`hostCountry`) and the country of the company that operates its VMs
   by ownership and jurisdiction (`operatorCountry`), both ISO 3166-1 alpha-2, and the organization's provider-region
   policy must admit both: China (`CN`, `HK`, `MO`) needs `allowChinaProviders`, and a reader missing either is never used
@@ -280,13 +298,60 @@ every eligible run, whatever vision model a project configured.
 - The reader's Markdown passes through vision-extract's own post-processing: HTML tables are rebuilt in the parser VM and
   `$...$` / `$$...$$` math is kept, the conventions the hosted transcription prompts ask for.
 
+## Math page reader
+
+Pages that evidence routing reads only because their math encodings say a read recovers formulas the text layer lost
+(`ocr-authorized:encoding-math-unreadable`: raster strips, glyph outlines, Type 3 bitmap fonts, unmapped math glyphs, or
+dense formulas the text layer flattened; see [Doppler page facts](doppler-page-facts.md#math-and-table-encodings)) can go
+to a dedicated reader before the run's hosted vision route (`DOCSLURP_MATH_PAGE_READER`, off by default). A formula
+specialist reads these pages to LaTeX for a fraction of a general vision model's cost.
+
+- `warm` marks every math job `requireReady`: the reader takes it only on a VM it already has serving, and never starts
+  or waits for one for math pages alone. A document has few math reads (its encoding-read cap), too few to repay a
+  GPU cold start, so this mode lets them ride a reader other routes keep warm and sends them hosted otherwise. With a
+  reader that implements `warm`, math pages never count toward its start threshold and never call `warm.start`: the
+  route only asks `warm.status` whether the reader is ready now, and planning holds math pages back from fan-out only
+  while it is. A reader without `warm` can answer the same question through its non-launching `isReady(scope)` probe;
+  with neither, math jobs are still sent `requireReady` but no pages are held back for them. `on` leaves starts to the
+  reader's own rules.
+
+- An extractor plugin registers it as `mathPageImageReader`, with the same provider validation and pool registration as
+  the other reader slots. Only one may be registered, and the general page reader is never used in its place. One reader
+  object may fill several slots (one pool serving several routes), but two distinct readers with the same `id` are
+  refused at registration, in any slots of any plugins. With the
+  flag `warm` or `on` and no math reader registered (or one that is not ready, or does not implement `estimateJobCostCents`), the
+  worker refuses to start. The host advertises the slot as `supportsMathPageImageReader`.
+- `DOCSLURP_MATH_PAGE_READER_ORG_IDS` limits it to the listed organizations (comma-separated ids) while it is measured;
+  unset, it serves every organization. A malformed id stops the worker even with the reader off.
+- The run conditions are the [vision page reader](#vision-page-reader)'s: plain transcription, a `standard` privacy
+  project, no cost cap, an organization scope, a hosted configured vision route, and a provider-region policy that
+  admits the reader's declared host and operator countries. Only the legacy whole-document read of a PDF with page
+  triage uses it; drawn-content, figure and table-reader pages, page-router groups and page tasks keep the hosted route.
+- Before anything is rendered or sent, each page is admitted against the document's durable `encoding-read` budget
+  (`encodingReadPageCap` distinct pages per document and run, counted in the vision attempt ledger), the budget the
+  hosted reads of those pages draw on. Reads by either route together never pass the cap, across activity retries,
+  worker restarts and re-routed facts that nominate other pages; a page the run already admitted is read again on a
+  retry, and a page past the cap is not sent (its hosted read meets the same refusal). The readers' per-document page
+  budget and organization daily cost cap apply as well. Planning holds these pages back from fan-out, before the vision
+  reader's, so they are read in batched jobs.
+- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it: its
+  reader admission is handed back first (it leaves the page's attempt count and the organization's uncharged count), so
+  the hosted read keeps its whole page bound, in the same call and on every activity retry. Only a page the reader read
+  keeps its admission, which counts it toward the document's distinct-page cap.
+  Provider cost is recorded at 0 credits under `math-page-reader`, and each page it read is charged one Rich page, as a
+  hosted read of that page would be.
+
+Encoding reads happen only with `DOCSLURP_DOPPLER_PAGE_FACTS=use` and `DOCSLURP_ENCODING_FACTS_ROUTING` on; with routing
+off, no page is a math read and the reader receives nothing.
+
 ## Warm start
 
 A reader VM can take many minutes to boot. When the registered reader implements the optional `warm` capability
 ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)), neither reader route ever waits for it:
 
-- Each run counts its reader-eligible pages per worker process (the provider leases VMs per process): the OCR candidates
-  of each document, or vision-extract's plain-transcription pages. Until the count reaches the threshold
+- Each run counts its reader-eligible pages per worker process (the provider leases VMs per process). OCR counts only
+  frames that pass the reader’s image checks, up to the document’s remaining reader page budget.
+  Vision extraction counts plain-transcription pages. Until the count reaches the threshold
   (`DOCSLURP_PAGE_READER_WARM_MIN_PAGES`), the run never starts a reader and its pages take their other route: the
   hosted vision route, or the recogniser's text and hosted escalation. With page fan-out, planning holds back only a
   document with at least the threshold of reader pages (so the activity that reads it, in whatever worker, reaches the
@@ -313,10 +378,14 @@ A reader VM can take many minutes to boot. When the registered reader implements
   for nothing still counts against the organization's cap. A start the provider reports `refused` (its caps; nothing
   started) gives the reservation back. Wasted boots are visible in the provider's own telemetry and in the cap, not as
   usage events.
+- Warm state is kept per run and provider (`provider.id`): in a run that uses two readers, each counts its own demand,
+  launches and start-up reservation, and a job one provider answers never gives back another provider's reservation
+  while that reader boots. A provider registered for several routes (one id) keeps one state for the run, as it keeps one
+  pool of readers.
 - Telemetry per run and process: `warm-start` (demand, threshold, reservation), `warm-ready` (`bootSeconds`,
   `bootCostCents`), `warm-failed` or `warm-refused`, and after each document a cumulative `warm-summary` line with
-  `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold` and `hostedUnavailable`, under the
-  `[vision-extract] page-reader` or `[ocr] page-reader` tag.
+  `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold`, `hostedUnavailable` and `provider`, under
+  the `[vision-extract] page-reader`, `[vision-extract] math-page-reader` or `[ocr] page-reader` tag.
 
 `DOCSLURP_PAGE_READER_WARM_MIN_PAGES` unset uses the provider's `warm.minPages` (its own cost model: start-up and idle
 cost against the per-page saving over the hosted route), else 500. `off` sends jobs as before, waiting for whatever
@@ -485,6 +554,8 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_PAGE_READER_MAX_PAGES` | `2000` | Most pages one document sends to the page reader (0 to 20000). |
 | `DOCSLURP_PAGE_READER_WARM_MIN_PAGES` | provider's `warm.minPages`, else `500` | Reader pages a run needs in one worker before a reader with `warm` is started; pages go to it only once ready (1 to 1000000, or `off` to wait for the reader as before; see [Warm start](#warm-start)). |
 | `DOCSLURP_VISION_PAGE_READER` | `off` | `all` to read vision-extract's plain page transcription with the page image reader plugin, or a tier word (`fastest`, `balanced`, `smart`); see [Vision page reader](#vision-page-reader). |
+| `DOCSLURP_MATH_PAGE_READER` | `off` | `warm` (only a reader already serving) or `on` to read math encoding reads with the registered `mathPageImageReader` before the hosted vision route; see [Math page reader](#math-page-reader). |
+| `DOCSLURP_MATH_PAGE_READER_ORG_IDS` | unset (every organization) | Comma-separated organization ids the math page reader serves while it is measured. |
 | `DOCSLURP_OCR_MAX_ATTEMPTS` | `3` | Recogniser attempts per page under `auto` (1 to 7). |
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |
