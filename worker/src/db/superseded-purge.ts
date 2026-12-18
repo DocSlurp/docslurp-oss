@@ -953,6 +953,55 @@ async function recordDocumentCleanupFailure(sql: Sql<Record<string, unknown>>, d
   console.warn(`[document-cleanup] failed documents=${documentIds.join(",") || "?"} error=${message}`);
 }
 
+/**
+ * The deleted documents queued with keep_shared_artifacts whose own files no other document holds any more: no live
+ * copy by either link and no active reference (document_artifact_refs) from another document of the same organization
+ * to any of their files (its stage outputs and the files under its run's prefix). Only for organizations whose runs
+ * all have their references recorded (artifact_refs_backfilled_at): before that a missing reference proves nothing,
+ * and the flag stands.
+ */
+async function releasedSharedArtifacts(client: Sql<Record<string, unknown>>, storage: PurgeStorage, rows: CleanupRow[]): Promise<Set<string>> {
+  const candidates = rows.filter((row) => row.keep_shared_artifacts);
+  if (candidates.length === 0) return new Set();
+  const pending = new Set((await client<{ org_id: string }[]>`
+    select distinct org_id from project_runs
+    where org_id = any(${client.array([...new Set(candidates.map((row) => row.org_id))])}) and artifact_refs_backfilled_at is null
+  `).map((row) => row.org_id));
+  const runIds = [...new Set(candidates.flatMap((row) => (row.run_id && !pending.has(row.org_id) ? [row.run_id] : [])))];
+  if (runIds.length === 0) return new Set();
+  const liveRuns = new Set((await client<{ id: string }[]>`
+    select id from project_runs where id = any(${client.array(runIds)})`).map((row) => row.id));
+  // Only a document whose run still exists: its files are listed under the run's prefix. A deleted run's prefix is
+  // queued for later (storage_cleanup_queue, deferred while a copy may read it) and the flag stands.
+  const checked = candidates.filter((row) => !pending.has(row.org_id) && row.run_id && liveRuns.has(row.run_id));
+  if (checked.length === 0) return new Set();
+  const listings = new Map<string, string[]>();
+  const pairs: { documentId: string; orgId: string; uri: string }[] = [];
+  for (const row of checked) {
+    const uris = new Set(row.artifact_uris.filter((uri) => {
+      const key = keyFromStorageUri(uri, storage.bucket);
+      return key !== null && belongsToDocument(key, row.document_id);
+    }));
+    const prefix = `${row.user_id}/${row.run_id}/`;
+    if (!listings.has(prefix)) listings.set(prefix, (await storage.listKeys({ prefix, maxKeys: 100_000 })).keys);
+    for (const key of listings.get(prefix)!) if (belongsToDocument(key, row.document_id)) uris.add(`s3://${storage.bucket}/${key}`);
+    for (const uri of uris) pairs.push({ documentId: row.document_id, orgId: row.org_id, uri });
+  }
+  const ids = checked.map((row) => row.document_id);
+  const held = new Set((await client<{ document_id: string }[]>`
+    select distinct pair.document_id
+    from unnest(${client.array(pairs.map((pair) => pair.documentId))}::text[], ${client.array(pairs.map((pair) => pair.orgId))}::text[],
+      ${client.array(pairs.map((pair) => pair.uri))}::text[]) as pair(document_id, org_id, uri)
+    join document_artifact_refs other on other.uri = pair.uri and other.active and other.document_id <> pair.document_id
+    join documents other_doc on other_doc.id = other.document_id and other_doc.org_id = pair.org_id
+    union
+    select deleted.id from unnest(${client.array(ids)}::text[]) as deleted(id)
+    where exists (select 1 from documents copy where copy.deduped_from_document_id = deleted.id and copy.id <> deleted.id)
+      or exists (select 1 from documents copy where copy.reused_from_document_id = deleted.id and copy.id <> deleted.id)
+  `).map((row) => row.document_id));
+  return new Set(ids.filter((id) => !held.has(id)));
+}
+
 async function cleanDeletedDocuments(
   client: Sql<Record<string, unknown>>,
   rawStorage: PurgeStorage,
@@ -970,7 +1019,11 @@ async function cleanDeletedDocuments(
   // Dedup copies share artifacts, and in the same project vectors too; a
   // partial reprocess shares only artifacts (its vectors are its own).
   const vectorOwners = rows.filter((row) => !row.shares_vectors);
-  const owned = rows.filter((row) => !row.keep_shared_artifacts);
+  // keep_shared_artifacts was decided when the document was deleted; a copy deleted after it (or in the same
+  // statement) may have released its files since. Re-checked here, so the files go once nothing holds them.
+  const released = await releasedSharedArtifacts(client, storage, rows);
+  const keepsShared = (row: CleanupRow) => row.keep_shared_artifacts && !released.has(row.document_id);
+  const owned = rows.filter((row) => !keepsShared(row));
 
   // Tables queued for a whole drop (org deletion) need no row deletes.
   const orgIds = [...new Set(rows.map((row) => row.org_id))];
@@ -1028,7 +1081,7 @@ async function cleanDeletedDocuments(
       const key = keyFromStorageUri(uri, storage.bucket);
       if (!key) continue;
       if (!belongsToDocument(key, row.document_id)) foreignUris.add(uri);
-      else if (!row.keep_shared_artifacts) keys.add(key);
+      else if (!keepsShared(row)) keys.add(key);
     }
   }
   // Artifacts live under `${userId}/${runId}/<kind>/${documentId}...`. List

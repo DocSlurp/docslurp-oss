@@ -187,6 +187,14 @@ describe("partial reprocess", () => {
     expect(inputs.indexEmbeddings).toBe("s3://b/u1/run-re/embeddings/re.json");
     expect(artifacts["re:normalizedFormat"]).toBe("pdf");
     expect(Object.keys(artifacts).some((key) => key.startsWith("other:"))).toBe(false);
+    // The seeded slots' file references are recorded for the new document (one batched seed, the delta writer).
+    const refs = await sql<{ slot: string; uri: string; active: boolean }[]>`
+      select slot, uri, active from document_artifact_refs where document_id = 're' and slot like 're:%' order by slot`;
+    expect(refs.filter((ref) => ref.slot === "re:markdown" || ref.slot === "re:canonical-document")).toEqual([
+      { slot: "re:canonical-document", uri: "s3://b/u1/run-src/canonical/src.json", active: true },
+      { slot: "re:markdown", uri: "s3://b/u1/run-src/markdown/src.md", active: true },
+    ]);
+    expect(refs.some((ref) => ref.slot === "re:normalizedFormat")).toBe(false);
 
     // Skipped stages are checkpointed as reused; executed ones as this run's work.
     const states = await sql<{ stage_name: string; reused: boolean }[]>`

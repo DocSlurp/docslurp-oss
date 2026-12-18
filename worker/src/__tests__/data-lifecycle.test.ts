@@ -487,6 +487,39 @@ describe("cleanup sweep", () => {
     expect(projectVectorPrefixTarget("gs://b/lancedb/o1/w", "b")).toEqual({ kind: "unsupported" });
   });
 
+  it("re-checks shared files at sweep time: a copy deleted in the same statement releases its original's files (MED-3)", async () => {
+    await seedRun("r-bulk");
+    await seedDocument("d-orig", "r-bulk");
+    await seedDocument("d-dup", "r-bulk");
+    await seedDocument("d-keep", "r-bulk");
+    // The duplicate and a third document record the original's file under their own slots.
+    const file = "u1/r-bulk/markdown/d-orig.md";
+    await sql`update project_runs set artifacts = artifacts || ${sql.json({ "d-orig:markdown": `s3://b/${file}`, "d-dup:markdown": `s3://b/${file}` })} where id = 'r-bulk'`;
+    const stores = fakeExternalStores([file, "u1/r-bulk/images/d-orig/page-1.png", "u1/r-bulk/markdown/d-keep.md"], { [`${TABLE_URI}#chunks`]: ["d-orig", "d-dup", "d-keep"] });
+    // One statement deletes both: the original's row still saw the duplicate's reference when it was queued.
+    await sql`delete from documents where id in ('d-orig', 'd-dup')`;
+    expect((await sql`select keep_shared_artifacts from document_cleanup_queue where document_id = 'd-orig'`)[0]).toEqual({ keep_shared_artifacts: true });
+    // Until every run of the organization has its references recorded, the flag stands.
+    await sql`update project_runs set artifact_refs_backfilled_at = null where id = 'r-bulk'`;
+    await drainDocumentCleanupQueue(sql, stores.storage, stores.options);
+    expect([...stores.objects].sort()).toEqual(["u1/r-bulk/images/d-orig/page-1.png", "u1/r-bulk/markdown/d-keep.md", file]);
+    // Re-queued as it was (the sweep is done with the rows): with the references complete, nothing holds the files.
+    await sql`update project_runs set artifact_refs_backfilled_at = now() where id = 'r-bulk'`;
+    await sql`insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key, delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids)
+      values ('d-orig', 'o1', 'u1', 'w', 'r-bulk', null, false, true, true, '[]'::jsonb, '{}', '{}')`;
+    await drainDocumentCleanupQueue(sql, stores.storage, stores.options);
+    expect([...stores.objects].sort()).toEqual(["u1/r-bulk/markdown/d-keep.md"]);
+
+    // A live document's active reference still holds them.
+    await seedDocument("d-orig2", "r-bulk");
+    const file2 = "u1/r-bulk/markdown/d-orig2.md";
+    stores.objects.add(file2);
+    await sql`update project_runs set artifacts = artifacts || ${sql.json({ "d-orig2:markdown": `s3://b/${file2}`, "d-keep:copy": `s3://b/${file2}` })} where id = 'r-bulk'`;
+    await sql`delete from documents where id = 'd-orig2'`;
+    await drainDocumentCleanupQueue(sql, stores.storage, stores.options);
+    expect(stores.objects.has(file2)).toBe(true);
+  });
+
   it("keeps artifacts a partial reprocess still reuses, then reclaims them with the last reference", async () => {
     await seedRun("r-old");
     await seedRun("r-new");

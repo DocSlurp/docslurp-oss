@@ -100,7 +100,18 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     // Rechecked under the lock: a rescan that withheld this page between the read and the write wins.
     if (!live[0] || pageRenderWithheld(live[0], input.pageNumber)) throw new Error("Document page is unavailable");
     signal?.throwIfAborted();
-    await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json({ [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) })}::jsonb where id=${input.runId}`;
+    const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
+    // The new slots' file references are recorded from the slots themselves (record_run_artifact_ref_delta), not by
+    // the fallback trigger comparing the run's whole map.
+    // (A database still before that migration leaves it to the trigger.)
+    const [writer] = await client<{ present: boolean }[]>`select set_config('docslurp.refs_recorded', '1', true) = '1'
+      and to_regprocedure('public.record_run_artifact_ref_delta(text,jsonb)') is not null as present`;
+    if (!writer?.present) await client`select set_config('docslurp.refs_recorded', '', true)`;
+    await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
+    if (writer?.present) {
+      await client`select record_run_artifact_ref_delta(${input.runId}::text, ${client.json(slots)}::jsonb)`;
+      await client`select set_config('docslurp.refs_recorded', '', true)`;
+    }
     await client`delete from document_page_renders where document_id=${document.id} and run_id=${input.runId} and page_number=${input.pageNumber} and quality=${quality} and dpi=${dpi}`;
     await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
   });

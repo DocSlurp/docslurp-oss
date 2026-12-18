@@ -44,7 +44,7 @@ export const WORKER_TABLES = Object.freeze({
   credit_ledger: { privileges: ["insert"], evidence: "apply_pending_org_debits() -> debit_org_credits() -> append_credit_ledger() (usage-event-store.ts flush)" },
   document_assets: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger (org-scoped upsert and prune)" },
   document_chunks: { privileges: DML, evidence: "worker/src/db/store.ts chunk writes; superseded-purge.ts" },
-  document_artifact_refs: { privileges: ["select", "insert"], evidence: "project_runs and document_run_stage_states triggers record a document's file references when the worker writes run artifacts or stage outputs; the documents delete trigger (enqueue_document_cleanup) reads them; rows go with their document by cascade" },
+  document_artifact_refs: { privileges: ["select", "insert"], columns: { update: ["active", "run_id"] }, evidence: "worker/src/db/run-ledger.ts progress checkpoints call record_run_artifact_ref_delta (records the changed slots' file references, marks overwritten ones inactive); the project_runs and document_run_stage_states triggers do the same for other writers; the documents delete trigger (enqueue_document_cleanup) and the cleanup sweep read them; rows go with their document by cascade" },
   document_cleanup_queue: { privileges: DML, evidence: "worker/src/db/superseded-purge.ts drainDocumentCleanupQueue; documents delete trigger" },
   document_exports: { privileges: ["select", "update"], evidence: "worker/src/exports/build-document-export.ts claims and finishes zip exports" },
   document_extraction_levels: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger and listResumableDocuments" },

@@ -29,6 +29,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { directDatabaseUrl, INDEX_NAME } from "./folded-search-index.mjs";
+import { FILE_PROXY_INDEXES } from "./artifact-refs-backfill.mjs";
 import { legacyAppliedFiles, listMigrationFiles, pendingMigrationFiles } from "./migration-runner.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -575,7 +576,55 @@ export async function collectReport(client, { migrationFiles, acceptedPiiPattern
     sections.push(section("PII page findings: operator-only", problems.length ? "blocker" : "ok",
       problems.length ? ["Run the role reconciliation (migrate.mjs):", ...problems] : ["The API role has no access; the worker may select, insert and delete."]));
   }
+
+  // File-proxy owner lookup (20261217T2100-2106): its indexes on existing tables are built concurrently beforehand.
+  sections.push(await fileProxySection(q));
   return sections;
+}
+
+/** Tables past this many rows must have the file proxy's indexes built (concurrently) before the migration runs. */
+export const FILE_PROXY_PREBUILD_ROWS = 50_000;
+
+/** Pure: the file proxy's index plan from each index's state and its table's estimated rows. */
+export function fileProxyIndexPlan(indexes, tableRows, prebuildRows = FILE_PROXY_PREBUILD_ROWS) {
+  const lines = [];
+  let blocker = false;
+  for (const index of indexes) {
+    const rows = tableRows[index.table] ?? -1;
+    if (index.state === "valid") {
+      lines.push(`${index.name}: valid`);
+      continue;
+    }
+    const large = rows < 0 || rows > prebuildRows;
+    blocker ||= large;
+    lines.push(`${index.name}: ${index.state}${large ? ` on ${index.table} (${rows < 0 ? "row count unknown" : `~${rows.toLocaleString("en-US")} rows`}): build it first` : " (small table: the migration builds it)"}`);
+  }
+  if (blocker) lines.push("Run node server/db/artifact-refs-backfill.mjs --indexes (CREATE INDEX CONCURRENTLY, no blocking), then deploy.");
+  return { level: blocker ? "blocker" : "ok", lines };
+}
+
+async function fileProxySection(q) {
+  const states = await q(
+    `select want.name, want.tbl as table, i.indexrelid is not null as present, coalesce(i.indisvalid and i.indisready, false) as valid
+     from unnest($1::text[], $2::text[]) as want(name, tbl) left join pg_index i on i.indexrelid = to_regclass('public.' || want.name)`,
+    [FILE_PROXY_INDEXES.map((index) => index.name), FILE_PROXY_INDEXES.map((index) => index.table)],
+  );
+  const counts = await q(
+    "select c.relname as table, c.reltuples::bigint as rows from pg_class c where c.oid in ('public.documents'::regclass, 'public.project_runs'::regclass)");
+  const tableRows = Object.fromEntries(counts.map((row) => [row.table, Number(row.rows)]));
+  const plan = fileProxyIndexPlan(states.map((row) => ({ name: row.name, table: row.table, state: !row.present ? "missing" : row.valid ? "valid" : "invalid" })), tableRows);
+  const [marker] = await q(
+    `select exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'project_runs'
+       and column_name = 'artifact_refs_backfilled_at') as present`);
+  let level = plan.level;
+  if (marker.present) {
+    const [{ pending }] = await q("select count(*)::bigint as pending from project_runs where artifact_refs_backfilled_at is null");
+    if (Number(pending) > 0) {
+      plan.lines.push(`${Number(pending).toLocaleString("en-US")} runs still to backfill: run node server/db/artifact-refs-backfill.mjs (online, resumable). Until then the file proxy also reads those runs' slots, and cleanup keeps their shared files.`);
+      if (level === "ok") level = "warn";
+    } else plan.lines.push("Every run's file references are recorded.");
+  } else plan.lines.push("Not migrated yet: after the migration, run node server/db/artifact-refs-backfill.mjs to record older runs' file references.");
+  return section("File proxy owner lookup (20261217T2100)", level, plan.lines);
 }
 
 /** Pure: grants on pii_page_findings that break its operator-only rule. */

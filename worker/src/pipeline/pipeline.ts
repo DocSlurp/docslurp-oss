@@ -207,6 +207,12 @@ export class WorkflowState {
    * checkpoints write only this shard's additions (see PostgresRunLedger.writeProgress).
    */
   shard: { artifacts: Record<string, string> } | null = null;
+  /**
+   * The artifact map as the run row last held it from this state (load, hydrate or a committed checkpoint): an
+   * unsharded checkpoint writes only the slots that differ from it, and records their file references from that
+   * delta (PostgresRunLedger.writeProgress).
+   */
+  flushedArtifacts: Record<string, string>;
 
   constructor(run: ProjectRun, documents: Document[]) {
     this.usageLedger = new PipelineUsageEventLedger(run.pipeline.speedBoost === true);
@@ -218,6 +224,7 @@ export class WorkflowState {
     this.documents = documents;
     this.stage = run.stage;
     this.artifacts = this.run.artifacts;
+    this.flushedArtifacts = { ...this.artifacts };
     this.artifactLedger = DocumentArtifactLedger.create(
       this.artifacts,
       this.run.artifacts,
@@ -269,6 +276,7 @@ export class WorkflowState {
   replaceArtifacts(artifacts: Record<string, string>): void {
     this.artifacts = artifacts;
     this.run.artifacts = artifacts;
+    this.flushedArtifacts = { ...artifacts };
     this.artifactLedger.replace(this.artifacts, this.run.artifacts);
   }
 

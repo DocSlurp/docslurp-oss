@@ -1,70 +1,148 @@
--- Write path for document_artifact_refs, installed before the backfill (next files) so no artifact written or document
--- deleted while it runs is missed (the backfill inserts with ON CONFLICT DO NOTHING).
+-- Write path for document_artifact_refs.
 --
--- - project_runs: after an insert, or an update that changes artifacts, each slot `<document>:<name>` whose value is
---   new or changed and is a stored file (s3://) adds a row for its document, if that document exists. Only the slots
---   that differ from the old map are inserted; the old map is read once per row. An update that leaves the map as it
---   was (a progress write that re-sends it) does no work. Slots are written only for documents that exist (the
---   worker processes existing documents; a partial reprocess seeds its copies after inserting them).
--- - document_run_stage_states: a stage output URI adds a row named `stage:<stage>`.
--- - enqueue_document_cleanup (live definition, as 0082 and 0132 left it): keep_shared_artifacts is also true while any
---   other document references one of the deleted document's own files. No row outlives its document, so a file whose
---   every user is gone is cleaned up.
+-- - record_run_artifact_ref_delta(run, delta): the worker's path. Each progress checkpoint already holds the slots it
+--   changed (`<document>:<name>` -> file); it calls this in the checkpoint's transaction, before its project_runs
+--   update, with only those slots. Each stored file (s3://) adds or reactivates a row for its document, if that
+--   document exists and the run belongs to its organization and project (a document with no organization is still
+--   recorded, and the file proxy refuses it); the run's row for the slot's previous file is marked inactive. O(delta),
+--   never the size of the run's map. It sets docslurp.refs_recorded for the rest of the transaction, which turns the
+--   fallback trigger below off for the run update that follows (the worker clears it again after that update).
+-- - project_runs triggers (fallback): any other writer (a release before this one during the rollout, an operator's
+--   SQL, a removal such as an expired figure resume) still records its changes: after an insert, or an update that
+--   changes artifacts while docslurp.refs_recorded is not set, the slots that differ between the old and the new map
+--   are recorded and the overwritten or removed ones marked inactive (each map read once per row).
+-- - document_run_stage_states: a stage output URI adds a row named `stage:<stage>` under the same organization and
+--   project check (only when the URI is new or changed: WHEN clauses); an output rewritten to another URI marks the
+--   old row inactive.
+-- - Deleting a run leaves its rows as they are: the documents still decide the files they used.
+-- - enqueue_document_cleanup (live definition, as 0082 and 0132 left it): keep_shared_artifacts is also true while
+--   another live document of the same organization holds an active reference to one of the deleted document's own
+--   files. No row outlives its document. The cleanup sweep re-checks it before deleting (superseded-purge.ts).
 SET LOCAL lock_timeout = '5s';
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION record_run_artifact_ref_delta(p_run_id text, p_delta jsonb) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+  run_org text;
+  run_project text;
+BEGIN
+  PERFORM set_config('docslurp.refs_recorded', '1', true);
+  IF jsonb_typeof(p_delta) IS DISTINCT FROM 'object' OR p_delta = '{}'::jsonb THEN
+    RETURN;
+  END IF;
+  SELECT r.org_id, r.project_id INTO run_org, run_project FROM project_runs r WHERE r.id = p_run_id;
+  -- The run's row for each changed slot's previous file no longer grants access.
+  UPDATE document_artifact_refs r SET active = false
+  FROM jsonb_each_text(p_delta) AS delta(key, value)
+  WHERE strpos(delta.key, ':') > 1 AND r.document_id = split_part(delta.key, ':', 1) AND r.slot = delta.key
+    AND r.run_id = p_run_id AND r.active AND r.uri IS DISTINCT FROM delta.value;
+  INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id)
+  SELECT d.id, delta.key, delta.value, p_run_id
+  FROM jsonb_each_text(p_delta) AS delta(key, value)
+  JOIN documents d ON d.id = split_part(delta.key, ':', 1)
+    AND (d.org_id IS NULL OR (d.org_id = run_org AND d.project_id = run_project))
+  WHERE strpos(delta.key, ':') > 1 AND left(delta.value, 5) = 's3://'
+  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = excluded.run_id
+    WHERE NOT r.active OR r.run_id IS DISTINCT FROM excluded.run_id;
+END;
+$$;
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION record_run_artifact_refs() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
   previous jsonb := '{}'::jsonb;
+  current jsonb := '{}'::jsonb;
 BEGIN
-  IF jsonb_typeof(NEW.artifacts) IS DISTINCT FROM 'object' THEN
-    RETURN NULL;
+  -- Fresh in-memory copies: looking each slot up in OLD.artifacts or NEW.artifacts itself would read the stored
+  -- (TOAST) value again for every slot. A map that is not an object counts as empty.
+  IF jsonb_typeof(NEW.artifacts) = 'object' THEN
+    current := NEW.artifacts || '{}'::jsonb;
   END IF;
   IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.artifacts) = 'object' THEN
-    -- A fresh in-memory copy: looking each slot up in OLD.artifacts itself would read the stored (TOAST) value again
-    -- for every slot.
     previous := OLD.artifacts || '{}'::jsonb;
   END IF;
-  -- The changed slots first (materialized), then one document lookup per changed slot, never per slot of the map.
+  IF TG_OP = 'UPDATE' THEN
+    -- Slots this update overwrote or removed: this run's row for the old file no longer grants access.
+    WITH gone AS MATERIALIZED (
+      SELECT artifact.key, artifact.value
+      FROM jsonb_each_text(previous) AS artifact(key, value)
+      WHERE (current ->> artifact.key) IS DISTINCT FROM artifact.value
+        AND strpos(artifact.key, ':') > 1 AND left(artifact.value, 5) = 's3://'
+    )
+    UPDATE document_artifact_refs r SET active = false
+    FROM gone
+    WHERE r.document_id = split_part(gone.key, ':', 1) AND r.slot = gone.key AND r.uri = gone.value
+      AND r.run_id = NEW.id AND r.active;
+  END IF;
   WITH changed AS MATERIALIZED (
     SELECT artifact.key, artifact.value
-    FROM jsonb_each_text(NEW.artifacts) AS artifact(key, value)
+    FROM jsonb_each_text(current) AS artifact(key, value)
     WHERE (previous ->> artifact.key) IS DISTINCT FROM artifact.value
       AND strpos(artifact.key, ':') > 1 AND left(artifact.value, 5) = 's3://'
   )
-  INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
+  INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id)
   SELECT d.id, changed.key, changed.value, NEW.id
-  FROM changed JOIN documents d ON d.id = split_part(changed.key, ':', 1)
-  ON CONFLICT DO NOTHING;
+  FROM changed
+  JOIN documents d ON d.id = split_part(changed.key, ':', 1)
+    AND (d.org_id IS NULL OR (d.org_id = NEW.org_id AND d.project_id = NEW.project_id))
+  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = excluded.run_id
+    WHERE NOT r.active OR r.run_id IS DISTINCT FROM excluded.run_id;
   RETURN NULL;
 END;
 $$;
 --> statement-breakpoint
-CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_insert
-  AFTER INSERT ON project_runs
-  FOR EACH ROW EXECUTE FUNCTION record_run_artifact_refs();
+DROP TRIGGER IF EXISTS project_runs_record_artifact_refs_insert ON project_runs;
 --> statement-breakpoint
-CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_update
+CREATE TRIGGER project_runs_record_artifact_refs_insert
+  AFTER INSERT ON project_runs
+  FOR EACH ROW WHEN (NEW.artifacts IS NOT NULL AND NEW.artifacts <> '{}'::jsonb)
+  EXECUTE FUNCTION record_run_artifact_refs();
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS project_runs_record_artifact_refs_update ON project_runs;
+--> statement-breakpoint
+-- The setting first: when the worker recorded the delta itself, the (large) maps are never compared.
+CREATE TRIGGER project_runs_record_artifact_refs_update
   AFTER UPDATE OF artifacts ON project_runs
-  FOR EACH ROW WHEN (NEW.artifacts IS DISTINCT FROM OLD.artifacts)
+  FOR EACH ROW WHEN (current_setting('docslurp.refs_recorded', true) IS DISTINCT FROM '1' AND NEW.artifacts IS DISTINCT FROM OLD.artifacts)
   EXECUTE FUNCTION record_run_artifact_refs();
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION record_stage_artifact_refs() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'UPDATE' AND OLD.artifact_uri IS NOT NULL THEN
+    UPDATE document_artifact_refs SET active = false
+    WHERE document_id = OLD.document_id AND slot = 'stage:' || OLD.stage_name AND uri = OLD.artifact_uri
+      AND run_id = OLD.run_id AND active;
+  END IF;
   IF NEW.artifact_uri IS NULL OR left(NEW.artifact_uri, 5) <> 's3://' THEN
     RETURN NULL;
   END IF;
-  INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
-  SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id FROM documents d WHERE d.id = NEW.document_id
-  ON CONFLICT DO NOTHING;
+  INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id)
+  SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id
+  FROM documents d JOIN project_runs runs ON runs.id = NEW.run_id
+  WHERE d.id = NEW.document_id
+    AND (d.org_id IS NULL OR (d.org_id = runs.org_id AND d.project_id = runs.project_id))
+  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = excluded.run_id
+    WHERE NOT r.active OR r.run_id IS DISTINCT FROM excluded.run_id;
   RETURN NULL;
 END;
 $$;
 --> statement-breakpoint
-CREATE OR REPLACE TRIGGER document_run_stage_states_record_artifact_refs
-  AFTER INSERT OR UPDATE OF artifact_uri ON document_run_stage_states
-  FOR EACH ROW EXECUTE FUNCTION record_stage_artifact_refs();
+DROP TRIGGER IF EXISTS document_run_stage_states_record_artifact_refs ON document_run_stage_states;
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS document_run_stage_states_record_artifact_refs_insert ON document_run_stage_states;
+--> statement-breakpoint
+CREATE TRIGGER document_run_stage_states_record_artifact_refs_insert
+  AFTER INSERT ON document_run_stage_states
+  FOR EACH ROW WHEN (NEW.artifact_uri IS NOT NULL AND left(NEW.artifact_uri, 5) = 's3://')
+  EXECUTE FUNCTION record_stage_artifact_refs();
+--> statement-breakpoint
+DROP TRIGGER IF EXISTS document_run_stage_states_record_artifact_refs_update ON document_run_stage_states;
+--> statement-breakpoint
+CREATE TRIGGER document_run_stage_states_record_artifact_refs_update
+  AFTER UPDATE OF artifact_uri ON document_run_stage_states
+  FOR EACH ROW WHEN (NEW.artifact_uri IS DISTINCT FROM OLD.artifact_uri)
+  EXECUTE FUNCTION record_stage_artifact_refs();
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enqueue_document_cleanup()
  RETURNS trigger
@@ -85,14 +163,16 @@ BEGIN
     -- The sweep re-checks that no remaining document shares the source.
     true,
     -- Another document still uses this document's own files: a live copy by either link (two EXISTS, so each uses its
-    -- partial index), or any document with a reference to one of them (document_artifact_refs, by uri). Only this
-    -- document's own files count (`/<id>.` or `/<id>/` in the key, as the sweep's ownership test): the files it reused
-    -- from another document are reclaimed by the sweep once unreferenced.
+    -- partial index), or another document of the same organization with an active reference to one of them
+    -- (document_artifact_refs, by uri; an overwritten or removed slot does not count). Only this document's own files
+    -- count (`/<id>.` or `/<id>/` in the key, as the sweep's ownership test): the files it reused from another
+    -- document are reclaimed by the sweep once unreferenced.
     EXISTS (SELECT 1 FROM documents copy WHERE copy.deduped_from_document_id = OLD.id AND copy.id <> OLD.id)
       OR EXISTS (SELECT 1 FROM documents copy WHERE copy.reused_from_document_id = OLD.id AND copy.id <> OLD.id)
       OR EXISTS (
         SELECT 1 FROM document_artifact_refs mine
-        JOIN document_artifact_refs other ON other.uri = mine.uri AND other.document_id <> OLD.id
+        JOIN document_artifact_refs other ON other.uri = mine.uri AND other.document_id <> OLD.id AND other.active
+        JOIN documents other_doc ON other_doc.id = other.document_id AND other_doc.org_id = OLD.org_id
         WHERE mine.document_id = OLD.id
           AND (strpos(mine.uri, '/' || OLD.id || '.') > 0 OR strpos(mine.uri, '/' || OLD.id || '/') > 0)
       ),
