@@ -44,6 +44,7 @@ import { findingsStatement } from "../lib/pii-deferred-outcome.js";
 import { extractTextForEmbedding } from "./embedding-runtime.js";
 import { refreshSummaryEvidence } from "./summary-evidence-refresh.js";
 import { withdrawSummaryTreeForPii } from "../summary-tree/state-store.js";
+import { StaleExecutionError } from "../db/execution-ownership.js";
 
 export interface PiiDetectionArtifact {
   documentId: string;
@@ -75,8 +76,13 @@ export type PiiTextSource = "canonical-document" | "markdown" | "html" | "extrac
 
 /** Database writes the stage makes; injectable so tests can run it against PGlite. */
 export interface PiiDetectionSink {
-  recordDetections(documentId: string, runId: string, matches: PiiMatch[], redacted: boolean): Promise<void>;
-  setDocumentOutcome(documentId: string, outcome: PiiDocumentOutcome): Promise<void>;
+  /**
+   * `attemptToken`: the pii-detect attempt that scanned (its stage row's token, migration 20261217T2107). When given, the
+   * write lands only while that attempt still holds the document's pii-detect row in flight (StaleExecutionError
+   * otherwise): an attempt another one took the stage from never moves the document's outcome back to what it read.
+   */
+  recordDetections(documentId: string, runId: string, matches: PiiMatch[], redacted: boolean, attemptToken?: string | null): Promise<void>;
+  setDocumentOutcome(documentId: string, outcome: PiiDocumentOutcome, attemptToken?: string | null): Promise<void>;
   /**
    * Titles and the document map were built before the scan: clear the titles and drop the map's nodes and terms that
    * match or come from a withheld page, and rebuild its search text (pii-document-map.ts). Optional for test sinks.
@@ -197,10 +203,11 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
     connect_timeout: 10,
   }), databaseUrl, { onStatement: dbTraceStatementHook() });
   return {
-    async recordDetections(documentId, runId, matches, redacted) {
+    async recordDetections(documentId, runId, matches, redacted, attemptToken) {
       // A rescan of the same run replaces its detections instead of duplicating them.
       await db.begin(async (tx) => {
         const client = tx as unknown as typeof db;
+        if (attemptToken !== undefined) await assertScanHeld(client, documentId, runId, attemptToken);
         await client`delete from pii_detections where document_id = ${documentId} and run_id = ${runId}`;
         if (matches.length === 0) return;
         await client`
@@ -225,7 +232,7 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
         `;
       });
     },
-    async setDocumentOutcome(documentId, outcome) {
+    async setDocumentOutcome(documentId, outcome, attemptToken) {
       const pii = outcome.matchCount > 0 || outcome.scope !== "none" || outcome.redacted
         ? {
             scope: outcome.scope,
@@ -252,6 +259,7 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
       // carries what the rewritten artifacts already show (placeholders, redaction markers).
       await db.begin(async (transaction) => {
         const tx = transaction as unknown as typeof db;
+        if (attemptToken !== undefined) await assertScanHeld(tx, documentId, outcome.runId, attemptToken);
         // A summary tree the document already has was written from the text this outcome withholds: it stops being
         // served now and its rows and artifact are queued for strict removal (summary-tree/state-store.ts).
         if (outcome.blocked || outcome.redacted || outcome.scope === "pages" || outcome.scope === "sections") await withdrawSummaryTreeForPii(tx as never, documentId);
@@ -324,6 +332,21 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
       await db.end();
     },
   };
+}
+
+/**
+ * The document row locked first (FOR NO KEY UPDATE: a stage start takes it before the stage row, so no takeover commits
+ * between this check and the write), then the pii-detect row of the run still in flight with this attempt's token.
+ */
+async function assertScanHeld(client: postgres.Sql, documentId: string, runId: string, attemptToken: string | null): Promise<void> {
+  const [row] = await client<{ held: boolean }[]>`
+    select exists (
+      select 1 from document_run_stage_states s
+      where s.run_id = ${runId} and s.document_id = d.id and s.stage_name = 'pii-detect' and s.status = 'processing'
+        and s.attempt_token is not distinct from ${attemptToken}::text
+    ) as held
+    from (select id from documents where id = ${documentId} for no key update) d`;
+  if (row?.held !== true) throw new StaleExecutionError();
 }
 
 type TextArtifact = { slot: string; key: string; text: string; contentType: string };
@@ -657,7 +680,10 @@ export class PiiDetectStage implements Stage {
           ? `PII policy withheld ${plan.sectionCount} section${plan.sectionCount === 1 ? "" : "s"}`
           : carriedRedaction ? "PII policy redacted matches (carried from an earlier scan)" : null;
 
-    await this.sink.recordDetections(document.id, state.run.id, primary, redacted);
+    // Only while this attempt still holds the scan (run-ledger.ts startDocumentStage): a zombie attempt never writes the
+    // outcome of the text it read over a later attempt's.
+    const attemptToken = state.stageAttemptToken(document.id, this.name);
+    await this.sink.recordDetections(document.id, state.run.id, primary, redacted, attemptToken);
     await this.sink.setDocumentOutcome(document.id, {
       runId: state.run.id,
       scope: plan.scope,
@@ -675,7 +701,7 @@ export class PiiDetectStage implements Stage {
       redactedPages,
       reason,
       withheldArtifactUris,
-    });
+    }, attemptToken);
     if (blocked) document.status = PII_BLOCKED_DOCUMENT_STATUS;
     if (policy.action !== "flag_for_review" && (anyMatch || plan.scope !== "none" || carriedRedaction)) {
       const withheldForMap: WithheldPagesForMap = plan.scope === "pages" ? new Set(plan.pages) : plan.scope === "none" ? new Set() : "all";

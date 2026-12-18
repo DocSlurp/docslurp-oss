@@ -225,8 +225,13 @@ describe("run progress columns on a database that predates them", () => {
     served = await serve(await createMigratedDatabase({ stopBefore: MIGRATION }));
     // Migrations deploy before workers: this worker's stage writes need the run-liveness guard (0205) whatever else the
     // database predates, and the stage-write fences (attempt tokens, 20261217T2107).
+    // Of the fences, only the statements that do not build on the reference table (20261217T2100), which this database
+    // may predate.
     for (const file of ["20261217T2107_stage_write_fences.sql", "20261218T0205_assert_run_live.sql"]) {
-      await served.db.exec(readFileSync(fileURLToPath(new URL(`../../../server/db/migrations/${file}`, import.meta.url)), "utf8"));
+      const statements = readFileSync(fileURLToPath(new URL(`../../../server/db/migrations/${file}`, import.meta.url)), "utf8")
+        .split("--> statement-breakpoint")
+        .filter((statement) => !/document_artifact_refs|write_run_artifacts|record_stage_artifact_refs/.test(statement.replace(/^--.*$/gm, "")));
+      for (const statement of statements) await served.db.exec(statement);
     }
   }, 120_000);
 

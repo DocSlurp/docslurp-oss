@@ -170,8 +170,8 @@ export class WorkflowState {
   stageAttemptTokens: Map<string, string | null> = new Map();
   /**
    * The token of the latest document stage this state started for each document (never read from the database). A
-   * checkpoint writes a document's file slots only while a stage row of that document still carries it
-   * (docslurp_attempt_slots, migration 20261217T2107): a delayed attempt's files never replace a later attempt's.
+   * checkpoint names it to write_run_artifacts (migration 20261217T2107), which writes the document's file slots only while
+   * a stage row still carries it and stamps them with the PII epoch that stage ran under.
    */
   documentAttempts: Map<string, string> = new Map();
   /** Every attempt token this state's startDocumentStage wrote: a restart of its own attempt takes its row back. */

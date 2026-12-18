@@ -1,0 +1,267 @@
+import { MockActivityEnvironment } from "@temporalio/testing";
+import postgres from "postgres";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+import { StaleExecutionError } from "../db/execution-ownership.js";
+import { Store } from "../db/store.js";
+import type { WorkflowState } from "../pipeline/pipeline.js";
+import { loadRunState } from "../pipeline/stage-execution.js";
+import { createPostgresPiiDetectionSink, type PiiDocumentOutcome } from "../stages/pii-detect.js";
+
+type Sql = postgres.Sql<Record<string, unknown>>;
+
+// Real Postgres (row locks across sessions): OSS CI's native job runs this with NATIVE_PG_TESTS=1 and a migrated DATABASE_URL.
+const url = process.env.NATIVE_PG_TESTS === "1" ? process.env.DATABASE_URL : undefined;
+
+const outcome = (write: () => Promise<unknown>) =>
+  write().then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String((error as { code?: string })?.code ?? error));
+/** Deadlocks Postgres resolved in this database (the worker retries a victim, so a passing write can still hide one). */
+const deadlocks = async (pg: postgres.Sql<Record<string, unknown>>) => {
+  await pg`select pg_stat_clear_snapshot()`;
+  return Number((await pg<{ deadlocks: string }[]>`select deadlocks from pg_stat_database where datname = current_database()`)[0]!.deadlocks);
+};
+const waitingOr = (pending: Promise<string>, ms = 500) =>
+  Promise.race([pending, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), ms))]);
+
+/** Runs `fn` inside a Temporal activity attempt that Temporal scheduled at `scheduledMs`. */
+const inActivity = <T>(activityId: string, scheduledMs: number, fn: () => Promise<T>, attempt = 1): Promise<T> =>
+  new MockActivityEnvironment({ activityId, attempt, currentAttemptScheduledTimestampMs: scheduledMs, workflowExecution: { workflowId: "wf", runId: "wf-run" } } as never).run(fn);
+
+/**
+ * The PII epoch (migration 20261217T2107, round 20): a document's files are servable under a withholding policy only when
+ * vetted under its current completed pii-detect scan, and a slot vetted so is never replaced by a file that was not,
+ * whoever writes it; a stage in flight is never taken over by an attempt Temporal scheduled earlier; and every writer takes
+ * run, documents, stage rows, then vector rows.
+ */
+describe.skipIf(!url)("PII epoch fences", () => {
+  const prefix = "r20epoch";
+  const org = `${prefix}-org`;
+  const project = `${prefix}-ws`;
+  const run = `${prefix}-run`;
+  const doc = `${prefix}-doc`;
+  const file = (name: string) => `s3://b/${prefix}/${name}`;
+  let pg: Sql;
+  let store: Store;
+
+  const wipe = async () => {
+    await pg`delete from vector_indexes where document_id = ${doc}`;
+    await pg`delete from documents where id = ${doc}`;
+    await pg`delete from project_runs where id = ${run}`;
+    await pg`delete from projects where id = ${project}`;
+    await pg`delete from organizations where id = ${org}`;
+  };
+  const load = () => loadRunState(store, run, { hydrate: true, executionGeneration: "g" });
+  const runArtifacts = async () => (await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${run}`)[0]!.artifacts;
+  /** What the file proxy serves under a withholding policy: an active reference, and one vetted under the current epoch. */
+  const servable = async (uri: string) => (await pg<{ ok: boolean }[]>`
+    select exists (select 1 from document_artifact_refs where document_id = ${doc} and uri = ${uri} and active)
+      and exists (select 1 from document_artifact_refs where document_id = ${doc} and uri = ${uri}
+        and coalesce(pii_token, '') = docslurp_pii_epoch(${doc})) as ok`)[0]!.ok;
+  const scan = async (state: WorkflowState, files: Record<string, string>) => {
+    await store.startDocumentStage(state, doc, "pii-detect");
+    for (const [slot, uri] of Object.entries(files)) state.artifactLedger.record(`${doc}:${slot}`, uri);
+    await store.updateProgress(state);
+    await store.completeDocumentStage(state, doc, "pii-detect", file("pii-detections.json"), {});
+  };
+  const cleanOutcome = (): PiiDocumentOutcome => ({
+    runId: run, scope: "none", withheldPages: [], withheldSectionCount: 0, pageCount: 1, action: "redact_artifacts", matchCount: 0,
+    patternTypes: [], withheldPageTypes: {}, findings: [], blocked: false, reviewRequired: false, redacted: false, reason: null,
+    withheldArtifactUris: [],
+  });
+  const redactedOutcome = (): PiiDocumentOutcome => ({
+    ...cleanOutcome(), matchCount: 1, patternTypes: ["ssn"], redacted: true, redactedPages: [1], reason: "PII policy redacted matches",
+  });
+
+  beforeAll(async () => {
+    pg = postgres(url!, { max: 6, prepare: false, onnotice: () => undefined }) as unknown as Sql;
+    store = new Store(url!, 60_000, { poolMax: 6 });
+  });
+
+  afterAll(async () => {
+    await wipe().catch(() => undefined);
+    await store?.close();
+    await pg?.end();
+  });
+
+  beforeEach(async () => {
+    await wipe();
+    await pg`insert into "user" (id, name, email) values ('r20epoch-u1', 'U', 'r20epoch-u1@example.com') on conflict do nothing`;
+    await pg`insert into organizations (id, name, slug, created_by_user_id, credit_balance_cents) values (${org}, 'F', ${org}, 'r20epoch-u1', 1000000)`;
+    await pg`insert into projects (id, org_id, user_id, name) values (${project}, ${org}, 'r20epoch-u1', 'W')`;
+    await pg`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts)
+      values (100, ${run}, ${org}, 'r20epoch-u1', ${project}, 'bulk-upload', 'processing', 'extract-markdown', '{}', '{}')`;
+    await pg`update project_runs set execution_generation = 'g' where id = ${run}`;
+    await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values (${doc}, ${org}, 'r20epoch-u1', ${project}, ${run}, 'manifest.pdf', 'application/pdf', 'k/r20epoch', 'processing', 1)`;
+  });
+
+  it("a completed earlier stage's delayed checkpoint after the scan neither replaces the scanned files nor serves its own (R20 HIGH-1)", async () => {
+    // Extraction attempt 1 completes the document (its stage row commits first) and stalls before its throttled checkpoint:
+    // its pre-scan files stay in its ledger, among them a parser candidate.
+    const stalled = await inActivity("extract-1", 1_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "extract-markdown");
+      await store.completeDocumentStage(state, doc, "extract-markdown", file("v1-unredacted.md"), {});
+      return state;
+    });
+    const pre = {
+      "summary-evidence": file("ev1-unredacted.json"), "canonical-document": file("c1-unredacted.json"),
+      "extraction-contract": file("k1-unredacted.json"), heatmap: file("h1-unredacted.json"),
+      "parser-candidate:doppler": file("p1-unredacted.md"), markdown: file("v1-unredacted.md"),
+    };
+    for (const [slot, uri] of Object.entries(pre)) stalled.artifactLedger.record(`${doc}:${slot}`, uri);
+    // The scan runs (another activity, scheduled later) and writes the redacted text and evidence.
+    await inActivity("pii", 2_000, async () => scan(await load(), { markdown: file("v2-redacted.md"), "summary-evidence": file("ev2-redacted.json") }));
+    expect(await servable(file("v2-redacted.md"))).toBe(true);
+    expect(await servable(file("ev2-redacted.json"))).toBe(true);
+
+    // The stalled attempt's token is still on its completed stage row: the attempt fence lets its checkpoint through.
+    expect(await outcome(() => store.updateProgress(stalled))).toBe("wrote");
+    expect(await runArtifacts()).toMatchObject({ [`${doc}:markdown`]: file("v2-redacted.md"), [`${doc}:summary-evidence`]: file("ev2-redacted.json") });
+    for (const uri of Object.values(pre).filter((uri) => uri !== file("v1-unredacted.md"))) expect(await servable(uri), uri).toBe(false);
+    expect(await servable(file("v2-redacted.md"))).toBe(true);
+    expect(await servable(file("ev2-redacted.json"))).toBe(true);
+    // Settled: the dropped slots are not retried by a later checkpoint.
+    expect(stalled.artifactLedger.changedSince(stalled.flushedArtifacts)).toEqual({});
+  }, 30_000);
+
+  it("files written with no attempt for the document (a skipped completed stage, a hydrated state) never serve or displace scanned files (R20 HIGH-2)", async () => {
+    // The first extraction completes its stage row and stalls before its checkpoint (its slot never reaches the run).
+    await inActivity("extract-1", 1_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "extract-markdown");
+      await store.completeDocumentStage(state, doc, "extract-markdown", file("v1-unredacted.md"), {});
+    });
+    // A state hydrated now (any later stage activity) carries the extraction's output under the stage's name, unflushed.
+    const hydrated = await load();
+    expect(hydrated.artifactLedger.changedSince(hydrated.flushedArtifacts)).toEqual({ [`${doc}:extract-markdown`]: file("v1-unredacted.md") });
+    // A pass that skips the completed stage records the stage's output into the document's slot (checkpoints.ts
+    // already-completed branch), with no attempt of its own for the document.
+    const skipped = await load();
+    skipped.artifactLedger.record(`${doc}:markdown`, file("v1-unredacted.md"));
+    // The extraction reruns (a later pass) to v2, and the scan vets what it read.
+    await inActivity("extract-2", 2_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "extract-markdown", { reopenCompleted: true });
+      state.artifactLedger.record(`${doc}:markdown`, file("v2.md"));
+      await store.completeDocumentStage(state, doc, "extract-markdown", file("v2.md"), {});
+      await store.updateProgress(state);
+    });
+    await inActivity("pii", 3_000, async () => scan(await load(), { markdown: file("v2-redacted.md") }));
+    expect(hydrated.documentAttempts.size + skipped.documentAttempts.size).toBe(0);
+
+    expect(await outcome(() => store.updateProgress(hydrated))).toBe("wrote");
+    expect(await outcome(() => store.updateProgress(skipped))).toBe("wrote");
+    expect(await runArtifacts()).toMatchObject({ [`${doc}:markdown`]: file("v2-redacted.md") });
+    expect(await servable(file("v1-unredacted.md"))).toBe(false);
+    expect(await servable(file("v2-redacted.md"))).toBe(true);
+  }, 30_000);
+
+  for (const [label, zombieActivity, stage] of [
+    ["a timed-out first pass", "first-pass-batch-0", "pii-detect"],
+    ["a timed-out shard", "pipeline-stage-shard-0", "extract-markdown"],
+  ] as const) {
+    it(`${label} never takes a stage over from the pass the workflow ran after it, nor completes it (R20 HIGH-3)`, async () => {
+      // The workflow gave up on the zombie (scheduled at 1s) and ran the ordinary pass (scheduled at 5s), which started the
+      // stage. The zombie wakes up and starts the same stage: refused, and the live pass completes it.
+      const live = await inActivity(`ordinary-${stage}`, 5_000, async () => {
+        const state = await load();
+        await store.startDocumentStage(state, doc, stage);
+        return state;
+      });
+      expect(await inActivity(zombieActivity, 1_000, () => outcome(async () => {
+        const state = await load();
+        await store.startDocumentStage(state, doc, stage);
+        await store.completeDocumentStage(state, doc, stage, file("zombie.json"), {});
+      }))).toBe("stale");
+      expect(await outcome(() => store.completeDocumentStage(live, doc, stage, file("live.json"), {}))).toBe("wrote");
+      expect((await pg`select artifact_uri from document_run_stage_states where run_id = ${run} and document_id = ${doc} and stage_name = ${stage}`)[0])
+        .toEqual({ artifact_uri: file("live.json") });
+    }, 30_000);
+  }
+
+  it("a scan another attempt took over never writes its outcome over the live scan's (R20 HIGH-3)", async () => {
+    const sink = createPostgresPiiDetectionSink(url!);
+    try {
+      // The first pass held the scan, then timed out; the ordinary pass took it over and found the SSN.
+      const zombie = await inActivity("first-pass-batch-0", 1_000, async () => {
+        const state = await load();
+        await store.startDocumentStage(state, doc, "pii-detect");
+        return state;
+      });
+      const live = await inActivity("ordinary-pii-detect", 5_000, async () => {
+        const state = await load();
+        await store.startDocumentStage(state, doc, "pii-detect");
+        return state;
+      });
+      expect(await outcome(() => sink.setDocumentOutcome(doc, redactedOutcome(), live.stageAttemptToken(doc, "pii-detect")))).toBe("wrote");
+      await store.completeDocumentStage(live, doc, "pii-detect", file("live-detections.json"), {});
+      // The zombie's clean outcome of the text it read, and its completion, write nothing.
+      expect(await outcome(() => sink.recordDetections(doc, run, [], false, zombie.stageAttemptToken(doc, "pii-detect")))).toBe("stale");
+      expect(await outcome(() => sink.setDocumentOutcome(doc, cleanOutcome(), zombie.stageAttemptToken(doc, "pii-detect")))).toBe("stale");
+      expect(await outcome(() => store.completeDocumentStage(zombie, doc, "pii-detect", file("zombie.json"), {}))).toBe("stale");
+      const [row] = await pg<{ pii: { redacted?: boolean } | null }[]>`select metadata->'pii' as pii from documents where id = ${doc}`;
+      expect(row!.pii?.redacted).toBe(true);
+    } finally {
+      await sink.close();
+    }
+  }, 30_000);
+
+  it("an index completion waits for a document cancel in flight and then publishes nothing (R20 MED-1)", async () => {
+    const state = await load();
+    await store.startDocumentStage(state, doc, "index");
+    state.vectorIndexes.push({ documentId: doc, backend: "lancedb", bucket: "b", path: `vectors/${doc}`, embeddingModel: "m", dimension: 4, indexConfigHash: "h" });
+    const cancel = await pg.reserve();
+    try {
+      await cancel`begin`;
+      await cancel`update documents set status = 'cancelled' where id = ${doc}`;
+      const completion = outcome(() => store.completeDocumentStage(state, doc, "index", "", {}));
+      expect(await waitingOr(completion)).toBe("waiting");
+      await cancel`commit`;
+      expect(await completion).toBe("stale");
+    } finally {
+      cancel.release();
+    }
+    expect(await pg`select status from document_run_stage_states where run_id = ${run} and document_id = ${doc} and stage_name = 'index'`).toEqual([{ status: "processing" }]);
+    expect(await pg`select 1 from vector_indexes where document_id = ${doc}`).toEqual([]);
+    expect((await pg`select status from documents where id = ${doc}`)[0]).toEqual({ status: "cancelled" });
+  }, 30_000);
+
+  for (const [label, holdThenWrite] of [
+    ["a stage write that holds the document (stageWriteGuard's order)", async (other: postgres.ReservedSql) => {
+      await other`select 1 from project_runs where id = ${run} for key share`;
+      await other`select 1 from documents where id = ${doc} for no key update`;
+      return () => other`update document_run_stage_states set updated_at = now() where run_id = ${run} and document_id = ${doc} and stage_name = 'index'`;
+    }],
+    ["the document's delete", async (other: postgres.ReservedSql) => {
+      await other`select 1 from documents where id = ${doc} for update`;
+      return () => other`delete from documents where id = ${doc}`;
+    }],
+  ] as const) {
+    it(`an index completion never deadlocks with ${label} (R20 MED-1)`, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "index");
+      state.vectorIndexes.push({ documentId: doc, backend: "lancedb", bucket: "b", path: `vectors/${doc}`, embeddingModel: "m", dimension: 4, indexConfigHash: "h" });
+      const before = await deadlocks(pg);
+      const other = await pg.reserve();
+      let otherResult = "pending";
+      try {
+        await other`begin`;
+        const write = await holdThenWrite(other);
+        const completion = outcome(() => store.completeDocumentStage(state, doc, "index", "", {}));
+        expect(await waitingOr(completion)).toBe("waiting");
+        otherResult = await write().then(() => "ok", (error: { code?: string }) => error.code ?? String(error));
+        await other`commit`;
+        const done = await completion;
+        expect(["wrote", "stale"]).toContain(done);
+      } finally {
+        await other`rollback`.catch(() => undefined);
+        other.release();
+      }
+      expect(otherResult).toBe("ok");
+      // Stats are flushed at transaction end with a short delay.
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect(await deadlocks(pg) - before).toBe(0);
+    }, 30_000);
+  }
+});

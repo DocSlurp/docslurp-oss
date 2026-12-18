@@ -139,6 +139,24 @@ type StageStateRow = {
  */
 type StageStateRowWithToken = StageStateRow & { attempt_token?: string | null };
 
+/*
+ * LOCK ORDER. Every writer here takes rows in one global order: the run row (project_runs), then document rows (in id
+ * order when several), then stage rows (document_run_stage_states), then vector rows (vector_indexes) and file references
+ * (document_artifact_refs). A document's delete takes the document, then its children by cascade; a run's terminal
+ * transition takes the run first. Writers that need a later lock never take an earlier one after it:
+ * - stageWriteGuard (stage starts, completions, failures): run, then the document, then the stage row; pii-detect's
+ *   completion takes the run FOR NO KEY UPDATE (as write_run_artifacts does) and then vets reference rows.
+ * - completeDocumentStage("index"): run, document, stage row, vector rows, then the document update (already held).
+ * - checkpoints (writeProgressNow): run, the documents whose vectors they register (vectorIndexStatements, id order), then
+ *   vector rows; write_run_artifacts: run, documents (FOR KEY SHARE, id order), references.
+ * - failProcessingDocumentStages: documents, then stage rows.
+ * The one writer outside it: a deferred page publication (deferred/materialize-pages.ts) holds its document from the start
+ * and takes the claiming run's row FOR NO KEY UPDATE only after its LanceDB write, so that parallel ranges of one run do
+ * not serialize on the run row across that write. It waits for a run-first writer of the same run that already locks the
+ * document; the reverse wait needs such a writer to start on the same document mid-publication, and Postgres then aborts
+ * one of the two (the worker's writers retry, retryTransaction; the publication's activity is retried by Temporal).
+ */
+
 type HistoricalStagePerformanceRow = {
   stage_name: string;
   samples: number;
@@ -900,10 +918,12 @@ export class PostgresRunLedger implements CheckpointStore {
     const artifactDelta = ownGeneration === undefined ? {} : shardDelta ? shardDelta.artifacts : state.artifactLedger.changedSince(state.flushedArtifacts);
     const artifactsChanged = Object.keys(artifactDelta).length > 0;
     const recordRefs = artifactsChanged && (await this.hasArtifactWriter(transaction?.client));
-    // The documents whose file slots this checkpoint writes and that this state started a stage of: each slot of theirs is
-    // written only while a stage row of the document still carries this state's latest token for it (migration
-    // 20261217T2107, docslurp_attempt_slots), checked after the run lock below. A delayed attempt's checkpoint (same
-    // execution, run still live) therefore never puts its files back over a later attempt's.
+    // The attempt this state holds for each document whose file slots this checkpoint writes (its latest started stage).
+    // write_run_artifacts (migration 20261217T2107) reads it per document, after the run lock below: a slot of a document
+    // whose named attempt no stage row carries any more is dropped (a delayed attempt's checkpoint), and every file is
+    // stamped with the PII epoch that attempt ran under. Files of a document this state holds no attempt for (a skipped
+    // completed stage, a hydrated state) carry no epoch: the file proxy never serves them under a withholding policy, and
+    // they never replace a file vetted under the document's current epoch. Enforced in that one function.
     const slotAttempts: Record<string, string> = {};
     for (const key of Object.keys(artifactDelta)) {
       const separator = key.indexOf(":");
@@ -911,7 +931,6 @@ export class PostgresRunLedger implements CheckpointStore {
       const token = state.documentAttempts.get(key.slice(0, separator));
       if (token !== undefined) slotAttempts[key.slice(0, separator)] = token;
     }
-    const fenceSlots = Object.keys(slotAttempts).length > 0;
     let droppedSlots: string[] = [];
     // Progress columns (migration 20261125T2042), written only for a run whose row was read with them. Pages indexed
     // since the last committed checkpoint are added, never assigned, so shards and retried checkpoints stay additive.
@@ -1050,25 +1069,20 @@ export class PostgresRunLedger implements CheckpointStore {
         // its update, and this update leaves artifacts alone.
         if (recordRefs) {
           artifactWriteIndex = statements.length;
-          statements.push(fenceSlots
-            // The attempt check runs per locked run row (a lateral call after the lock, reading the stage rows as committed
-            // then): a later attempt's start either committed before it (the stale slots are dropped) or writes its own
-            // files after this transaction (its checkpoint waits for the run row).
-            ? client`
-            select write_run_artifacts(current_run.id, held.slots, false, true, ${executionGeneration}::text), held.dropped
+          // The attempts go in a transaction-local setting the writer reads and clears; the dropped slots come back the same
+          // way, read after the call (offset 0 keeps the call in its own subquery, evaluated first).
+          statements.push(client`
+            select w.wrote as write_run_artifacts, current_setting('docslurp.artifact_dropped', true) as dropped
             from (
-              select id from project_runs
-              where id = ${state.run.id} and execution_generation is not distinct from ${executionGeneration}::text
-              for no key update
-            ) current_run
-            cross join lateral docslurp_attempt_slots(current_run.id, ${this.toJson(artifactDelta)}::jsonb, ${this.toJson(slotAttempts)}::jsonb) held`
-            : client`
-            select write_run_artifacts(current_run.id, ${this.toJson(artifactDelta)}::jsonb, false, true, ${executionGeneration}::text)
-            from (
-              select id from project_runs
-              where id = ${state.run.id} and execution_generation is not distinct from ${executionGeneration}::text
-              for no key update
-            ) current_run`);
+              select write_run_artifacts(current_run.id, ${this.toJson(artifactDelta)}::jsonb, false, true, ${executionGeneration}::text) as wrote
+              from (
+                select id, set_config('docslurp.artifact_attempts', ${JSON.stringify(slotAttempts)}::text, true)
+                from project_runs
+                where id = ${state.run.id} and execution_generation is not distinct from ${executionGeneration}::text
+                for no key update
+              ) current_run
+              offset 0
+            ) w`);
         }
         statements.push(runUpdate);
         runUpdateIndex = statements.length - 1;
@@ -1123,9 +1137,9 @@ export class PostgresRunLedger implements CheckpointStore {
       }
       if (artifactWriteIndex >= 0) {
         // Flushed only once written: a skipped or refused write leaves the slots pending for a later checkpoint.
-        const written = (results[artifactWriteIndex] as Array<{ write_run_artifacts?: boolean; dropped?: string[] }>)[0];
+        const written = (results[artifactWriteIndex] as Array<{ write_run_artifacts?: boolean; dropped?: string | null }>)[0];
         artifactsWritten = written?.write_run_artifacts === true;
-        droppedSlots = written?.dropped ?? [];
+        droppedSlots = droppedSlotList(written?.dropped);
       }
       if (artifactWriteIndex >= 0 && (results[artifactWriteIndex] as unknown[]).length === 0) {
         // Not this run's execution (superseded, or a caller without one): its slots stay out, loudly.
@@ -1150,9 +1164,9 @@ export class PostgresRunLedger implements CheckpointStore {
       Object.assign(state.flushedArtifacts, artifactDelta);
     }
     if (droppedSlots.length > 0) {
-      // Another attempt holds these documents' stages now: their slots are this attempt's stale files, never written. Settled
-      // as flushed so no later checkpoint retries them.
-      console.warn(`[run-ledger] run=${state.run.id} checkpoint dropped ${droppedSlots.length} file slot(s) of documents a later attempt holds: ${droppedSlots.slice(0, 10).join(",")}`);
+      // Another attempt holds these documents' stages now, or the slot holds a file vetted under the document's current PII
+      // epoch that this attempt's file was not: never written. Settled as flushed so no later checkpoint retries them.
+      console.warn(`[run-ledger] run=${state.run.id} checkpoint dropped ${droppedSlots.length} file slot(s) a later attempt or the current PII scan holds: ${droppedSlots.slice(0, 10).join(",")}`);
       const dropped = Object.fromEntries(droppedSlots.map((key) => [key, artifactDelta[key]!]));
       if (shard) Object.assign(shard.artifacts, dropped);
       Object.assign(state.flushedArtifacts, dropped);
@@ -1911,11 +1925,15 @@ export class PostgresRunLedger implements CheckpointStore {
     // a delayed attempt of the same execution (a Temporal retry: same generation, run still live) writes nothing once a later
     // attempt started. A completed stage is never reopened, except by a deliberate rerun (reopenCompleted) of the completion
     // this state read (compare-and-set on its token): a delayed start would refuse the document's files and lift pii_blocked.
-    // '<activity>|<attempt>|<uuid>': a row another attempt of the same Temporal activity holds is taken over only by a later
-    // attempt (a retry after a heartbeat timeout or a crash), never by a delayed earlier one, which would make the live
-    // retry's completion stale (compare-and-set below). Another activity (a later pass, the next workflow run) takes it.
+    // '<scheduled ms>|<attempt>|<activity>|<uuid>': a row in flight is taken over only by an attempt Temporal scheduled no
+    // earlier than the holder (a retry after a heartbeat timeout or a crash, or the pass the workflow ran after giving up on
+    // a timed-out first pass or shard), never by a delayed earlier one, whichever activity it belongs to: that would make
+    // the live attempt's completion stale and let the zombie complete the stage from what it read (compare-and-set below).
+    // A timed-out activity cannot be stopped from the workflow (it may never see a cancellation), so the order is the fence.
     const identity = stageAttemptIdentity();
-    const token = `${identity.activity}|${identity.attempt}|${randomUUID()}`;
+    const token = identity.order === ""
+      ? `${"0".repeat(15)}|${"0".repeat(10)}||${randomUUID()}`
+      : `${identity.order}|${identity.activity}|${randomUUID()}`;
     const held = state.stageAttemptToken(documentId, stage);
     const ownToken = held !== null && state.mintedAttemptTokens.has(held) ? held : null;
     const reopenToken = options.reopenCompleted === true ? state.stageAttemptToken(documentId, stage) : null;
@@ -1928,8 +1946,12 @@ export class PostgresRunLedger implements CheckpointStore {
     const [written] = await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
       with execution as (select ${guard(this.sql)} as current),
       checkpoint as (
-        insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token)
-        select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now(), ${token}
+        insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token, pii_basis)
+        select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now(), ${token},
+          -- The document's PII epoch as this attempt starts (its completed pii-detect row's token; null before the scan): the
+          -- epoch its files are stamped with (write_run_artifacts, the stage trigger).
+          (select coalesce(p.attempt_token, '') from document_run_stage_states p
+            where p.run_id = ${state.run.id} and p.document_id = ${documentId} and p.stage_name = 'pii-detect' and p.status = 'completed')
         where (select current from execution)
         on conflict (run_id, document_id, stage_name) do update
         set status = 'processing',
@@ -1939,16 +1961,17 @@ export class PostgresRunLedger implements CheckpointStore {
             started_at = now(),
             completed_at = null,
             updated_at = now(),
-            attempt_token = excluded.attempt_token
+            attempt_token = excluded.attempt_token,
+            pii_basis = excluded.pii_basis
         where (document_run_stage_states.status <> 'completed' and (
             document_run_stage_states.attempt_token is null
             -- This state's own attempt (it started the stage and restarts it).
             or document_run_stage_states.attempt_token = ${ownToken}::text
-            -- Another activity's attempt; or, outside any Temporal activity (tools, tests), another such caller's.
-            or split_part(document_run_stage_states.attempt_token, '|', 1) <> ${identity.activity}
-            or ${identity.activity} = ''
-            -- An earlier attempt of this activity.
-            or split_part(document_run_stage_states.attempt_token, '|', 2) < ${identity.attempt}))
+            -- Outside any Temporal activity (tools, tests).
+            or ${identity.order} = ''
+            -- An attempt scheduled no later than this one (fixed-width digits: text order is numeric order).
+            or split_part(document_run_stage_states.attempt_token, '|', 1) || '|' || split_part(document_run_stage_states.attempt_token, '|', 2)
+              <= ${identity.order}))
           or (${options.reopenCompleted === true} and document_run_stage_states.attempt_token is not distinct from ${reopenToken}::text)
         returning 1
       ),
@@ -2037,7 +2060,10 @@ export class PostgresRunLedger implements CheckpointStore {
     // Only the run's current execution writes its stage rows (their artifact_uri grants file access through
     // document_artifact_refs): a superseded attempt's late completion writes nothing and is a StaleExecutionError.
     const fence = currentExecutionPredicate(state);
-    const guard = stageWriteGuard(state, documentId, stage, false);
+    // pii-detect's completion vets the document's files (below) under the run row's FOR NO KEY UPDATE, the lock
+    // write_run_artifacts takes: a checkpoint's slot write and the vetting never interleave.
+    const vetsFiles = stage === "pii-detect";
+    const guard = stageWriteGuard(state, documentId, stage, false, vetsFiles ? "no key update" : "key share");
     // Only the attempt that started the stage completes it, while it is still in flight (migration 20261217T2107): a delayed
     // attempt of the same execution never overwrites a later attempt's output, nor a completed stage's.
     const attemptToken = state.stageAttemptToken(documentId, stage);
@@ -2090,15 +2116,19 @@ export class PostgresRunLedger implements CheckpointStore {
               // stage already in flight completes (migration 0205), in the same statement.
               // The execution fence beside it, read under that lock (no extra statement): false when this execution is
               // superseded (checked below, rolled back).
-              // Not the document row here (unlike stageWriteGuard): a checkpoint locks vector_indexes rows before documents
-              // rows, and this transaction writes both in that order too. The index completion grants no file.
-              client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage}) as live,
-                ${fence(client)} as current`,
-              ...this.vectorIndexStatements(state.run.id, vectors, client),
+              // Then the document row (FOR NO KEY UPDATE, as stageWriteGuard takes it), before the liveness check reads it: a
+              // concurrent cancel of the document alone is waited for and read, and the global lock order holds (run,
+              // documents, stage rows, vector rows; see LOCK ORDER at the top of this file): the stage row, then the
+              // vectors, then the document update below, which already holds its row.
+              client`select docslurp_assert_stage_write(coalesce(run.id, ${state.run.id}), false, ${documentId}, ${stage}) as live,
+                ${fence(client)} as current
+                from (select (select id from project_runs where id = ${state.run.id} for no key update) as id) run
+                left join lateral (select id from documents where id = ${documentId} and run.id is not null for no key update) document on true`,
             ];
             checkpointIndex = statements.length;
+            statements.push(stageStateUpdate(client, fence(client)));
+            statements.push(...this.vectorIndexStatements(state.run.id, vectors, client));
             statements.push(
-              stageStateUpdate(client, fence(client)),
               client`
               update documents d
               set status = case
@@ -2186,6 +2216,13 @@ export class PostgresRunLedger implements CheckpointStore {
               updated_at = now()
           where id = ${documentId} and exists (select 1 from checkpoint)
           returning 1
+          ),
+          -- pii-detect: every file it scanned, rewrote or kept (its state's view of the document) is vetted under its own
+          -- token, the document's PII epoch once this commits. A file it never saw (a stale attempt's) is not.
+          vet as (
+            update document_artifact_refs set pii_token = ${attemptToken ?? ""}::text
+            where ${vetsFiles} and document_id = ${documentId} and uri = any(${vetsFiles ? piiVettedUris(state, documentId, artifactUri) : []}::text[])
+              and pii_token is distinct from ${attemptToken ?? ""}::text and exists (select 1 from checkpoint)
           )
           -- A document deleted mid-stage took its stage rows with it (cascade): nothing to complete, and no ref written.
           select current and (exists (select 1 from checkpoint) or not exists (select 1 from documents where id = ${documentId})) as current
@@ -2436,7 +2473,15 @@ export class PostgresRunLedger implements CheckpointStore {
       select 1 from project_runs r where r.id = ${runId}
         and r.status in ('queued', 'processing') and coalesce(r.control_state, '') not in ('cancelled', 'dead-letter')
     )`;
-    const statements: PendingQuery<any>[] = batchedRows(rows).map((batch) => client`
+    // The documents first, in id order (FOR NO KEY UPDATE, the lock the index_config_hash update below and a stage
+    // completion take): the global order is documents before vector rows (LOCK ORDER at the top of this file), so a
+    // checkpoint of another run registering these documents' vectors never holds a vector row an index completion of the
+    // document waits for while it waits for that document.
+    const documentIds = [...new Set(ordered.map((vector) => vector.documentId))].sort();
+    const statements: PendingQuery<any>[] = [client`
+      select 1 from documents where id = any(${documentIds}::text[]) order by id for no key update
+    `];
+    statements.push(...batchedRows(rows).map((batch) => client`
       insert into vector_indexes (
         id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class
       )
@@ -2449,19 +2494,17 @@ export class PostgresRunLedger implements CheckpointStore {
         ${batch.map((row) => row.embedding_model_class)}::text[]
       ) with ordinality as v(id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class, n)
       where ${liveRun()}
-        and not exists (select 1 from documents d where d.id = v.document_id and d.status = 'cancelled')
+        -- A document deleted before its lock above (or cancelled) registers nothing.
+        and exists (select 1 from documents d where d.id = v.document_id and d.status is distinct from 'cancelled')
       order by v.n
       on conflict (document_id, backend, embedding_model, dimension)
       do update set bucket = excluded.bucket, path = excluded.path,
         embedding_model_uri = excluded.embedding_model_uri, embedding_model_class = excluded.embedding_model_class
-    `);
-    // Search serves each document from the index config it was built with (projects.index_configs).
+    `));
+    // Search serves each document from the index config it was built with (projects.index_configs). Its rows are locked
+    // above (UPDATE ... FROM unnest() would lock them in plan order).
     const hashes = documentIndexConfigHashes(vectors);
     if (hashes.length > 0) {
-      // UPDATE ... FROM unnest() locks rows in plan order (a hash join follows heap order), so lock them in id order first.
-      statements.push(client`
-        select 1 from documents where id = any(${hashes.map(([id]) => id)}::text[]) order by id for no key update
-      `);
       statements.push(client`
         update documents d set index_config_hash = v.hash
         from unnest(${hashes.map(([id]) => id)}::text[], ${hashes.map(([, hash]) => hash)}::text[]) as v(id, hash)
@@ -2657,7 +2700,7 @@ export class PostgresRunLedger implements CheckpointStore {
       await client`
         insert into document_run_stage_states (
           run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
-          started_at, completed_at, updated_at
+          started_at, completed_at, updated_at, attempt_token
         )
         select ${runId}, m.target_id, states.stage_name, 'completed', greatest(states.attempts, 1),
           states.artifact_uri,
@@ -2666,13 +2709,24 @@ export class PostgresRunLedger implements CheckpointStore {
             'reusedFromDocumentId', m.source_id,
             'reusedFromRunId', m.source_run_id
           ),
-          null, now(), now(), now()
+          null, now(), now(), now(),
+          -- A reused scan is the copy's own PII epoch (its own token, ordered before any attempt).
+          case when states.stage_name = 'pii-detect' then ${"0".repeat(15)} || '|' || ${"0".repeat(10)} || '|reuse|' || gen_random_uuid()::text end
         from ${pairs}
         join document_run_stage_states states on states.document_id = m.source_id
         where states.status = 'completed'
           and states.stage_name = any(${reused})
         on conflict (run_id, document_id, stage_name) do nothing
       `;
+      if (reused.includes("pii-detect")) {
+        // The reused files were vetted by the source's scan, which the copy reuses: vetted under the copy's epoch (the files
+        // this start seeded, its stage outputs included). Run row, documents, then references, as write_run_artifacts.
+        await client`
+          update document_artifact_refs r set pii_token = coalesce(s.attempt_token, '')
+          from document_run_stage_states s
+          where s.run_id = ${runId} and s.document_id = any(${targetIds}::text[]) and s.stage_name = 'pii-detect' and s.status = 'completed'
+            and r.document_id = s.document_id and r.run_id = ${runId} and r.pii_token is distinct from coalesce(s.attempt_token, '')`;
+      }
       if (reused.includes("page-index")) {
         await client`
           insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
@@ -2917,12 +2971,51 @@ class DocumentDeletedMidStage extends Error {}
  * activity id, and the attempt number zero-padded so tokens compare as text. Outside an activity (tools, tests) both are
  * empty, and such starts take over one another's rows as before.
  */
-function stageAttemptIdentity(): { activity: string; attempt: string } {
+/**
+ * The calling attempt's place in the order Temporal scheduled attempts in: `<scheduled ms, 15 digits>|<attempt, 10 digits>`
+ * (the current attempt's scheduled time: later for a retry, and later for an activity the workflow scheduled after giving up
+ * on another, such as the ordinary pass after a timed-out first pass or shard). Outside any activity (tools, tests) the
+ * order is empty and takes any row over.
+ */
+function stageAttemptIdentity(): { order: string; activity: string } {
   try {
     const info = Context.current().info;
-    return { activity: `${info.workflowExecution?.runId ?? ""}/${info.activityId}`.replaceAll("|", "_"), attempt: String(info.attempt).padStart(10, "0") };
+    const scheduled = Math.max(0, Math.trunc(Number(info.currentAttemptScheduledTimestampMs) || 0));
+    return {
+      order: `${String(scheduled).padStart(15, "0")}|${String(info.attempt).padStart(10, "0")}`,
+      activity: `${info.workflowExecution?.runId ?? ""}/${info.activityId}`.replaceAll("|", "_"),
+    };
   } catch {
-    return { activity: "", attempt: "0".padStart(10, "0") };
+    return { order: "", activity: "" };
+  }
+}
+
+/**
+ * The files pii-detect's completion vets for a document: every file its state records for the document (its slots, the
+ * outputs of its stages) and the stage's own output. What it scanned clean, redacted or rewrote in place is servable;
+ * what it withheld is refused by the withheld list either way.
+ */
+function piiVettedUris(state: WorkflowState, documentId: string, artifactUri: string): string[] {
+  const uris = new Set<string>();
+  const prefix = `${documentId}:`;
+  for (const [slot, uri] of Object.entries(state.artifactLedger.all())) {
+    if (slot.startsWith(prefix) && typeof uri === "string" && uri.startsWith("s3://")) uris.add(uri);
+  }
+  for (const stage of state.documentStages.get(documentId)?.values() ?? []) {
+    if (stage.artifactUri && stage.artifactUri.startsWith("s3://")) uris.add(stage.artifactUri);
+  }
+  if (artifactUri.startsWith("s3://")) uris.add(artifactUri);
+  return [...uris].sort();
+}
+
+/** The slots write_run_artifacts dropped (docslurp.artifact_dropped: a JSON array of slot keys; anything else is none). */
+function droppedSlotList(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((key): key is string => typeof key === "string") : [];
+  } catch {
+    return [];
   }
 }
 
@@ -2954,7 +3047,7 @@ function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<st
  * The lock comes first: the guard function runs on the row the locked subquery returns, so it reads the run after any
  * rotation or terminal transition (each holds the row FOR UPDATE) has committed.
  */
-function stageWriteGuard(state: WorkflowState, documentId: string, stage: string, starting: boolean): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
+function stageWriteGuard(state: WorkflowState, documentId: string, stage: string, starting: boolean, runLock: "key share" | "no key update" = "key share"): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
   const generation = writerGeneration(state);
   // The document row next (FOR NO KEY UPDATE, the lock these writes' document update takes anyway): a concurrent update of
   // the document alone (a cancel) is waited for and read by the liveness check, and the document is locked before its
@@ -2962,7 +3055,7 @@ function stageWriteGuard(state: WorkflowState, documentId: string, stage: string
   return (client) => client`coalesce((
     select docslurp_assert_stage_write(run.id, ${starting}, ${documentId}, ${stage})
     from (select id from project_runs where id = ${state.run.id}
-      and execution_generation is not distinct from ${generation}::text for key share) run
+      and execution_generation is not distinct from ${generation}::text ${runLock === "no key update" ? client`for no key update` : client`for key share`}) run
     -- References run: a lateral that runs after the run row is locked.
     left join lateral (select id from documents where id = ${documentId} and run.id is not null for no key update) document on true
   ), 0) = 1`;

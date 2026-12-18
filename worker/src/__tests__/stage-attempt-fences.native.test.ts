@@ -17,9 +17,10 @@ const outcome = (write: () => Promise<unknown>) =>
 const waitingOr = (pending: Promise<string>, ms = 500) =>
   Promise.race([pending, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), ms))]);
 
-/** Runs `fn` inside a Temporal activity attempt (its identity names the stage attempts it starts). */
-const inActivity = <T>(activityId: string, attempt: number, fn: () => Promise<T>): Promise<T> =>
-  new MockActivityEnvironment({ activityId, attempt, workflowExecution: { workflowId: "wf", runId: "wf-run" } } as never).run(fn);
+/** Runs `fn` inside a Temporal activity attempt (its identity names the stage attempts it starts): one Temporal scheduled
+ * at `scheduledMs` (by default, later for a later attempt). */
+const inActivity = <T>(activityId: string, attempt: number, fn: () => Promise<T>, scheduledMs = attempt * 1_000): Promise<T> =>
+  new MockActivityEnvironment({ activityId, attempt, currentAttemptScheduledTimestampMs: scheduledMs, workflowExecution: { workflowId: "wf", runId: "wf-run" } } as never).run(fn);
 
 /**
  * Attempt fences on everything a document-stage attempt writes (migration 20261217T2107, round 19): its file slots in the
@@ -139,13 +140,14 @@ describe.skipIf(!url)("stage attempt fences", () => {
     expect(await inActivity("stage-a", 1, () => outcome(() => store.startDocumentStage(crashed, doc, "extract-markdown")))).toBe("stale");
     expect(await outcome(() => store.completeDocumentStage(live, doc, "extract-markdown", "s3://b/fence19/live.md", {}))).toBe("wrote");
 
-    // Another activity (a later pass of the stage, the next workflow run) takes over a row an earlier one left processing.
+    // Another activity scheduled later (a later pass of the stage, the next workflow run) takes over a row an earlier one
+    // left processing.
     await inActivity("stage-b", 3, async () => store.startDocumentStage(await load(), doc, "pii-detect"));
     expect(await inActivity("stage-c", 1, () => outcome(async () => {
       const state = await load();
       await store.startDocumentStage(state, doc, "pii-detect");
       await store.completeDocumentStage(state, doc, "pii-detect", "", {});
-    }))).toBe("wrote");
+    }), 5_000)).toBe("wrote");
   }, 30_000);
 
   it("a delayed failure with no stage row to fail records nothing and grants no file (R19 MED-2)", async () => {
