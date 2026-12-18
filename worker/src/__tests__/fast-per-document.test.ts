@@ -72,7 +72,8 @@ const sqlOf = (store: Store) => (store as unknown as { sql: Parameters<typeof pe
 const owner = (runId: string, generation: string, org = "o1") => ({ runId, orgId: org, projectId: org === "o1" ? "w" : "w2", executionGeneration: generation });
 
 /** The index stage completing one document (the transaction that makes it searchable). `reads`: page reads its ledger holds. */
-async function indexDocument(runId: string, documentId: string, options: { reads?: number[]; persistReads?: number[]; firstPassShard?: { differs: boolean }; crashBeforeCheckpoint?: boolean } = {}) {
+/** `cancelInFlight`: the cancel is requested while the stage is in flight (a cancel_requested run starts no new stage). */
+async function indexDocument(runId: string, documentId: string, options: { reads?: number[]; persistReads?: number[]; firstPassShard?: { differs: boolean }; crashBeforeCheckpoint?: boolean; cancelInFlight?: boolean } = {}) {
   return withStore(async (store) => {
     const state = await loadRunState(store, runId);
     if (options.firstPassShard) {
@@ -87,6 +88,7 @@ async function indexDocument(runId: string, documentId: string, options: { reads
     }
     for (const page of options.reads ?? []) state.usageLedger.chargeRichPage({ documentId, pageNumber: page, readBy: "page-analysis" });
     await store.startDocumentStage(state, documentId, "index");
+    if (options.cancelInFlight) await db.query(`update project_runs set control_state = 'cancel_requested' where id = $1`, [runId]);
     await store.completeDocumentStage(state, documentId, "index", "", {});
     // The worker dies right after the completing transaction: no checkpoint follows.
     if (options.crashBeforeCheckpoint) return state;
@@ -260,8 +262,8 @@ describe("every way a run can end leaves each searchable document charged exactl
   });
 
   it("a worker cancel bills nothing more, and a resume bills the documents it completes once", { timeout: 60_000 }, async () => {
-    await seedRun("cancel", [{ id: "cancel-a", pages: 3 }, { id: "cancel-b", pages: 2 }], { control: "cancel_requested" });
-    await indexDocument("cancel", "cancel-a");
+    await seedRun("cancel", [{ id: "cancel-a", pages: 3 }, { id: "cancel-b", pages: 2 }]);
+    await indexDocument("cancel", "cancel-a", { cancelInFlight: true });
     await fail("cancel");
     await fail("cancel");
     expect(await fastCharges("cancel")).toEqual([{ id: "fast:cancel:cancel-a", pages: 3, org: "o1" }]);
@@ -273,8 +275,8 @@ describe("every way a run can end leaves each searchable document charged exactl
   });
 
   it("deleting a charged document lets no later document ride free (F2)", { timeout: 60_000 }, async () => {
-    await seedRun("del", [{ id: "del-a", pages: 1000 }, { id: "del-b", pages: 1000 }], { control: "cancel_requested" });
-    await indexDocument("del", "del-a");
+    await seedRun("del", [{ id: "del-a", pages: 1000 }, { id: "del-b", pages: 1000 }]);
+    await indexDocument("del", "del-a", { cancelInFlight: true });
     await fail("del");
     // Export, then hard-delete the charged document; its charge (and debit) stays.
     await db.query(`delete from documents where id = 'del-a'`);
@@ -352,8 +354,8 @@ describe("deploy transition: no run is billed under both rules", () => {
   });
 
   it("new cancel, then old completion (F3): the older worker is refused, a new worker completes and bills the remainder", { timeout: 60_000 }, async () => {
-    await seedRun("f3", [{ id: "f3-a", pages: 4 }, { id: "f3-b", pages: 6 }], { control: "cancel_requested" });
-    await indexDocument("f3", "f3-a");
+    await seedRun("f3", [{ id: "f3-a", pages: 4 }, { id: "f3-b", pages: 6 }]);
+    await indexDocument("f3", "f3-a", { cancelInFlight: true });
     await fail("f3");
     await resume("f3", "g2");
     await expect(olderWorkerCharge("f3", "fast:f3", 10)).rejects.toThrow(/bills Fast per document/);
@@ -408,8 +410,8 @@ describe("deploy transition: no run is billed under both rules", () => {
 
 describe("run-wide runs (pinned 0) are unchanged", () => {
   it("bill once at completion and never at a cancel", { timeout: 60_000 }, async () => {
-    await seedRun("wide", [{ id: "wide-a", pages: 3 }, { id: "wide-b", pages: 2 }], { perDocument: false, control: "cancel_requested" });
-    await indexDocument("wide", "wide-a");
+    await seedRun("wide", [{ id: "wide-a", pages: 3 }, { id: "wide-b", pages: 2 }], { perDocument: false });
+    await indexDocument("wide", "wide-a", { cancelInFlight: true });
     await fail("wide");
     expect(await fastCharges("wide")).toEqual([]);
     await resume("wide", "g2");
