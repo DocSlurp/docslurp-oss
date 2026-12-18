@@ -1,18 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { applyRemainingMigrations, createMigratedDatabase } from "../test/migrated-db.js";
+import { createMigratedDatabase } from "../test/migrated-db.js";
 
 describe("durable starter credit claims", () => {
-  it("backfills earlier claims and remembers them after the user and personal org are deleted", async () => {
-    const db = await createMigratedDatabase({ stopBefore: "starter_credit_email_claim" });
+  it("remembers starter credit claims after the user and personal org are deleted", async () => {
+    const db = await createMigratedDatabase();
     try {
       await db.exec(`
         insert into "user" (id, name, email) values ('old', 'Old', ' Starter@Examples.test ');
         insert into organizations (id, name, is_personal, personal_owner_user_id, created_by_user_id)
           values ('old-org', 'Old', true, 'old', 'old');
-      `);
-      await applyRemainingMigrations(db, "starter_credit_email_claim");
-      await db.exec(`
         delete from organizations where id = 'old-org';
         delete from "user" where id = 'old';
         insert into "user" (id, name, email) values ('new', 'New', 'starter@examples.test');

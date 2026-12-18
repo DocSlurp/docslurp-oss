@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  createOpenRouterRoutingFetch, currentOpenRouterProviderPolicy, openRouterProviderPreferences, ProviderRegionRefusedError,
+  createOpenRouterRoutingFetch, currentOpenRouterProviderPolicy, openRouterProviderPreferences, OUTPUT_PRICE_CEILING_USD_PER_MTOK, ProviderRegionRefusedError,
   restrictToNonChinaProviders, setOpenRouterProviderPolicyResolver, withOpenRouterProviderPreferences,
 } from "../openrouter-routing.js";
+import { createOpenRouterPromptCacheFetch, needsExplicitPromptCache, withOpenRouterClaudeChatShape, withPromptCacheBreakpoints } from "../openrouter-prompt-cache.js";
 import { CHINA_PROVIDER_SLUGS, NON_CHINA_PROVIDER_SLUGS, providerRegion } from "../provider-regions.js";
 
 afterEach(() => setOpenRouterProviderPolicyResolver(undefined));
@@ -115,5 +116,86 @@ describe("OpenRouter provider routing", () => {
     })).rejects.toThrow(ProviderRegionRefusedError);
     expect(base).toHaveBeenCalledTimes(1);
   });
+});
 
+describe("OpenRouter output-price ceiling", () => {
+  async function sentBody(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    let sent: Record<string, unknown> = {};
+    const upstream = async (_input: unknown, init?: RequestInit) => {
+      sent = JSON.parse(String(init?.body));
+      return new Response("{}", { status: 200 });
+    };
+    await createOpenRouterRoutingFetch(upstream as unknown as typeof fetch)(`https://openrouter.ai${path}`, { method: "POST", body: JSON.stringify(body) });
+    return sent;
+  }
+
+  it("applies to generation, embeddings and any other endpoint, including ones added later", async () => {
+    for (const path of ["/api/v1/chat/completions", "/api/v1/responses", "/api/v1/embeddings", "/api/v1/rerank", "/api/v1/images/generations"]) {
+      const body = await sentBody(path, { model: "acme/model", input: "x" });
+      expect({ path, ceiling: (body.provider as { max_price?: { completion?: number } } | undefined)?.max_price?.completion })
+        .toEqual({ path, ceiling: OUTPUT_PRICE_CEILING_USD_PER_MTOK });
+    }
+  });
+
+  it("is left off audio transcription only (billed per audio input, no output tokens)", async () => {
+    const body = await sentBody("/api/v1/audio/transcriptions", { model: "acme/transcribe", input_audio: { data: "", format: "wav" } });
+    expect(body).not.toHaveProperty("provider");
+  });
+});
+
+describe("prompt-cache breakpoints", () => {
+  const MARK = { type: "ephemeral" };
+
+  it("applies only to models that cache at explicit markers", () => {
+    expect(needsExplicitPromptCache("anthropic/claude-haiku-5.5")).toBe(true);
+    expect(needsExplicitPromptCache("openai/gpt-6-luna")).toBe(false);
+    expect(needsExplicitPromptCache("z-ai/glm-5.3-flash")).toBe(false);
+    const body = { model: "openai/gpt-6-luna", messages: [{ role: "system", content: "rules" }, { role: "user", content: "q" }] };
+    expect(withPromptCacheBreakpoints(body)).toBe(body);
+  });
+
+  it("marks only the system prompt, never per-request content", () => {
+    const body = { model: "anthropic/claude-haiku-5.5", messages: [
+      { role: "system", content: "rules" },
+      { role: "user", content: [{ type: "text", text: "evidence" }, { type: "text", text: "question" }] },
+    ] };
+    const marked = withPromptCacheBreakpoints(body) as any;
+    expect(marked.messages[0].content).toEqual([{ type: "text", text: "rules", cache_control: MARK }]);
+    expect(marked.messages[1].content[0]).toEqual({ type: "text", text: "evidence" });
+    expect(marked.messages[1].content[1]).toEqual({ type: "text", text: "question" });
+    expect(body.messages[0].content).toBe("rules");
+  });
+
+  it("leaves a one-part question unmarked and respects markers the caller placed", () => {
+    const single = withPromptCacheBreakpoints({ model: "anthropic/claude-haiku-5.5", messages: [{ role: "system", content: "rules" }, { role: "user", content: "q" }] }) as any;
+    expect(single.messages[1].content).toBe("q");
+    const own = { model: "anthropic/claude-haiku-5.5", messages: [{ role: "system", content: [{ type: "text", text: "r", cache_control: MARK }] }, { role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }] };
+    expect(withPromptCacheBreakpoints(own)).toBe(own);
+    const topLevel = { model: "anthropic/claude-haiku-5.5", cache_control: MARK, messages: [{ role: "system", content: "r" }] };
+    expect(withPromptCacheBreakpoints(topLevel)).toBe(topLevel);
+  });
+
+  it("rewrites only Chat Completions bodies", async () => {
+    const base = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => new Response(String(init?.body)));
+    const cached = createOpenRouterPromptCacheFetch(base as unknown as typeof fetch);
+    const body = JSON.stringify({ model: "anthropic/claude-haiku-5.5", messages: [{ role: "system", content: "rules" }] });
+    const cc = await (await cached("https://openrouter.ai/api/v1/chat/completions", { method: "POST", body })).json();
+    expect(cc.messages[0].content[0].cache_control).toEqual(MARK);
+    const responses = await (await cached("https://openrouter.ai/api/v1/responses", { method: "POST", body })).text();
+    expect(responses).toBe(body);
+  });
+
+  it("marks a developer-role system prompt (reasoning requests) and maps Claude's reasoning and cap to OpenRouter's fields", () => {
+    const body = { model: "anthropic/claude-haiku-5.5", reasoning_effort: "low", max_completion_tokens: 900,
+      messages: [{ role: "developer", content: "rules" }, { role: "user", content: [{ type: "text", text: "evidence" }, { type: "text", text: "q" }] }] };
+    const shaped = withPromptCacheBreakpoints(withOpenRouterClaudeChatShape(body)) as any;
+    expect(shaped.reasoning).toEqual({ effort: "low" });
+    expect(shaped.reasoning_effort).toBeUndefined();
+    expect(shaped.max_tokens).toBe(900);
+    expect(shaped.max_completion_tokens).toBeUndefined();
+    expect(shaped.messages[0].content).toEqual([{ type: "text", text: "rules", cache_control: MARK }]);
+    expect(shaped.messages[1].content[0].cache_control).toBeUndefined();
+    const luna = { model: "openai/gpt-6-luna", reasoning_effort: "low", max_completion_tokens: 900, messages: [] };
+    expect(withOpenRouterClaudeChatShape(luna)).toBe(luna);
+  });
 });
