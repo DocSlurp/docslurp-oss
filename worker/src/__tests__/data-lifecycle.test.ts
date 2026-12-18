@@ -195,16 +195,16 @@ describe("delete triggers enqueue external cleanup", () => {
   });
 
   it("cleans originals whose file names contain '..' but still refuses a '..' path segment", async () => {
-    const original = "u1/upload/raw/0462c98f-9a44-4fac-8129-f844a2048bd7-Analysis.-.Elias.M..Stein_page_051.png";
-    const sealed = "u1/upload/raw/sealed-f1-0123456789abcdef-Analysis.-.Elias.M..Stein_page_051.png";
+    const original = "u1/upload/raw/00000000-0000-4000-8000-000000000001-MVIDIA..Leather.Jacket.Manifest_page_051.png";
+    const sealed = "u1/upload/raw/sealed-f1-0123456789abcdef-MVIDIA..Leather.Jacket.Manifest_page_051.png";
     const traversal = "u1/upload/raw/../raw/original.pdf";
     const traversalSealed = "u1/upload/raw/../raw/sealed-x.pdf";
-    const skipped = "u1/s3/raw/Report..final.pdf";
+    const skipped = "u1/s3/raw/GPU.Export..Controls.pdf";
     await sql`insert into upload_cleanup_owners (original_key, sealed_key, org_id) values
       (${original}, ${sealed}, 'o1'), (${traversal}, ${traversalSealed}, 'o1')`;
     await sql`insert into upload_sessions (id, user_id, org_id, status) values ('s3', 'u1', 'o1', 'confirmed')`;
     await sql`insert into upload_session_files (id, session_id, filename, mime_type, source_key, upload_mode, status)
-      values ('f-dots', 's3', 'Report..final.pdf', 'application/pdf', ${skipped}, 'single', 'aborted')`;
+      values ('f-dots', 's3', 'GPU.Export..Controls.pdf', 'application/pdf', ${skipped}, 'single', 'aborted')`;
     const stores = fakeExternalStores([original, sealed, traversal, skipped], {});
     await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before) values
       ('upload_original', 'o1', ${original}, ${sql.json({sealedKey: sealed})}, 'sealed_upload', now()),

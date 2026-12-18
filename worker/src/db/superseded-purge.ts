@@ -1376,7 +1376,7 @@ const pruneLanceDbHistory = async ({ uri, table }: { uri: string; table: string 
 
 /**
  * A `.` or `..` path segment. Object keys are not paths, but a key with one could address another location once
- * normalized. Only whole segments count: file names such as `Elias.M..Stein.pdf` are ordinary.
+ * normalized. Only whole segments count: file names such as `MVIDIA..Manifest.pdf` are ordinary.
  */
 const hasDotSegment = (key: string): boolean => key.split("/").some((segment) => segment === "." || segment === "..");
 
