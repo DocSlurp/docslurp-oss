@@ -117,6 +117,12 @@ export const RUNTIME_SECURITY_DEFINER_ALLOWLIST: readonly string[] = Object.free
   "public.realtime_search_session_changed()",
   "public.realtime_materialization_changed()",
   "public.realtime_compact_revisions(pg_catalog.text)",
+  // document_artifact_refs writers (a later migration): the worker executes write_run_artifacts; the other two fire as
+  // triggers. Listed a release ahead of the migration, so the fleet running during that deploy (and a rollback to it)
+  // accepts them; until then they do not exist and match nothing.
+  "public.write_run_artifacts(pg_catalog.text, pg_catalog.jsonb, pg_catalog.bool, pg_catalog.bool)",
+  "public.record_run_artifact_refs()",
+  "public.record_stage_artifact_refs()",
   // Trigger-only deploy fence: EXECUTE and its private schema remain revoked from runtime roles.
   "docslurp_deploy.check_ingest_admission()",
 ]);
