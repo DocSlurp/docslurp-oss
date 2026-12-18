@@ -41,7 +41,7 @@ import {
 } from "./local-compute-cost.js";
 import { hasFailedDocumentStage } from "./document-health.js";
 import { WorkflowState, type Stage } from "./pipeline.js";
-import { runSpentCents } from "./checkpoints.js";
+import { runSpentCents, settleUsageAfterStaleExecution } from "./checkpoints.js";
 import { PageBasis } from "./page-basis.js";
 import { pageRangeExecutorIsolated, pagesInRanges, resolveShardPageRanges } from "./page-ranges.js";
 import { recordShardTiming } from "./shard-calibration.js";
@@ -796,7 +796,11 @@ export function createStageExecution(deps: {
         ...(completion?.preloaded ? { preloaded: completion.preloaded } : {}),
       };
     } catch (caught) {
-      if (caught instanceof StaleExecutionError) throw caught;
+      if (caught instanceof StaleExecutionError) {
+        // Nothing more is written for a stale run, but the provider calls it already made are charged once.
+        await settleUsageAfterStaleExecution(state, `run=${runId} stage=${stageName}`);
+        throw caught;
+      }
       // A stall abort surfaces as whatever the stage threw on abort; report the hang itself. A
       // command teardown failure (thrown, or latched on this activity and swallowed by the stage)
       // wins over both: it must end the activity as a non-retryable teardown, never a retry.

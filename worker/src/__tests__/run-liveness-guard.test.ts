@@ -4,6 +4,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 import { StaleExecutionError } from "../db/execution-ownership.js";
 import { Store } from "../db/store.js";
+import { runDocumentStage } from "../pipeline/checkpoints.js";
 import { loadRunState } from "../pipeline/stage-execution.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -183,4 +184,72 @@ it("a document stage failure never turns a cancelled document into a failed one"
     await store.failDocumentStage(live, "d-gone", "embed", "embedding host refused the batch").catch(() => undefined);
   });
   expect((await state()).doc).toBe("cancelled");
+});
+
+const buffered = (hash: string) => ({ documentId: "d-gone", backend: "lancedb", bucket: "b", path: "p/d-gone/m", embeddingModel: "m", dimension: 4, indexConfigHash: hash } as never);
+const indexHash = async () => (await db.query<{ h: string | null }>(`select index_config_hash as h from documents where id = 'd-gone'`)).rows[0]?.h ?? null;
+
+it.each([
+  // An index stage interrupted (activity cancelled, storage error) after buffering its registration, on a run refused on
+  // policy, a run that was never admitted, or a live run whose document was cancelled: the progress flush publishes nothing.
+  ["failed", "cancel_requested", "cancelled"],
+  ["blocked", null, "cancelled"],
+  ["blocked", null, "processing"],
+  ["processing", null, "cancelled"],
+] as const)("a progress flush on a %s run (control %s) with a %s document publishes no vector and no index hash", async (status, control, doc) => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    live.vectorIndexes.push(buffered("h-flush"));
+    await db.exec(`update project_runs set status = '${status}', control_state = ${control === null ? "null" : `'${control}'`} where id = 'run-gone';
+      update documents set status = '${doc}' where id = 'd-gone';`);
+    await store.updateProgress(live).catch(() => undefined);
+  });
+  expect(await state()).toMatchObject({ doc, vectors: 0 });
+  expect(await indexHash()).toBeNull();
+  // Nor does the flush revive the run.
+  expect((await db.query<{ status: string }>(`select status from project_runs where id = 'run-gone'`)).rows[0]?.status).toBe(status);
+});
+
+it("a progress flush on a live run still publishes a live document's vectors and hash", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    live.vectorIndexes.push(buffered("h-live"));
+    await store.updateProgress(live);
+  });
+  expect(await state()).toMatchObject({ doc: "processing", vectors: 1 });
+  expect(await indexHash()).toBe("h-live");
+});
+
+it("a document stage failure on a run that is no longer live is stale and records nothing", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await db.exec(`update project_runs set status = 'blocked' where id = 'run-gone'`);
+    await expect(store.failDocumentStage(live, "d-gone", "embed", "embedding host refused the batch")).rejects.toBeInstanceOf(StaleExecutionError);
+  });
+  expect(await state()).toMatchObject({ doc: "processing", docStages: 0 });
+});
+
+it("a stage refused as stale still settles the usage it already spent, once, and publishes nothing", async () => {
+  await db.exec(`delete from usage_events where run_id = 'run-gone'`);
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    // The stage name only keys the checkpoint rows here (quarantine reads no parse decision).
+    await store.startRunStage(live, "quarantine");
+    await store.startDocumentStage(live, "d-gone", "quarantine");
+    const document = live.documents.find((candidate) => candidate.id === "d-gone")!;
+    await expect(runDocumentStage(live, document, "quarantine", "quarantine", "scanning", async () => {
+      // The stage made a paid call and buffered its registration; meanwhile a second settings edit superseded the run
+      // (cancelInFlightReindexRuns: cancel requested, unfinished documents cancelled).
+      live.usageLedger.enqueue({ provider: "docslurp", model: "local-compute", metric: "worker-stage", amount: 1, unit: "stage", costCents: 0.25, metadata: { documentId: "d-gone" } } as never);
+      live.vectorIndexes.push(buffered("h-superseded"));
+      await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
+        update documents set status = 'cancelled' where id = 'd-gone';`);
+      return {};
+    })).rejects.toBeInstanceOf(StaleExecutionError);
+    expect(live.usageLedger.pendingCount).toBe(0);
+  });
+  const usage = (await db.query<{ n: number }>(`select count(*)::int as n from usage_events where run_id = 'run-gone'`)).rows[0]?.n;
+  expect(usage).toBe(1);
+  expect(await state()).toMatchObject({ doc: "cancelled", vectors: 0 });
+  expect(await indexHash()).toBeNull();
 });

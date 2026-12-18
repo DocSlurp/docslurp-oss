@@ -868,7 +868,9 @@ export class PostgresRunLedger implements CheckpointStore {
         // page index replaces it at its stage boundary with its count of the indexed pages.
         const pagesTotal = !shard && state.stage === "split-pages" && options.stageBoundary
           ? client`${state.run.pagesTotal}::bigint` : client`project_runs.pages_total`;
-        const keepStage = client`project_runs.status in ('completed', 'failed') or project_runs.control_state = 'cancel_requested'`;
+        // A run that is not queued or processing (completed, failed, cancelled, or blocked: never admitted) keeps its status:
+        // a late flush must not revive it as processing (migration 0205's liveness rule).
+        const keepStage = client`project_runs.status not in ('queued', 'processing') or project_runs.control_state = 'cancel_requested'`;
         const runAssignments = shardDelta
           ? client`
             stage = case when ${keepStage} then project_runs.stage else ${state.stage} end,
@@ -948,7 +950,7 @@ export class PostgresRunLedger implements CheckpointStore {
         // After the run row, sorted by key (lock-order.ts): every writer of a run's documents takes the run row first
         // (completeDocumentStage locks it at its head, finalizeRun with FOR UPDATE), so checkpoints, completions and
         // terminal writes queue on the run row instead of crossing on vector_indexes or documents rows (2026-12-05).
-        statements.push(...this.vectorIndexStatements(vectors, client));
+        statements.push(...this.vectorIndexStatements(state.run.id, vectors, client));
         statements.push(...this.performanceRowStatements(client, state, performance));
         statements.push(...this.parserEvaluationStatements(client, parserEvaluations));
         statements.push(...pageExtractStatements(client, pageExtracts, pageExtractTags));
@@ -1878,7 +1880,7 @@ export class PostgresRunLedger implements CheckpointStore {
               // run that ended publishes nothing, a cancelled document is not revived, and under a requested cancel only a
               // stage already in flight completes (migration 0205), in the same statement.
               client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage})`,
-              ...this.vectorIndexStatements(vectors, client),
+              ...this.vectorIndexStatements(state.run.id, vectors, client),
               stageStateUpdate(client),
               client`
               update documents d
@@ -2084,7 +2086,9 @@ export class PostgresRunLedger implements CheckpointStore {
         started_at,
         updated_at
       )
-      values (
+      -- Migration 0205: a run that is no longer live, or a cancelled document, records no failure (55000, read as a
+      -- stale execution); under a requested cancel only a stage already in flight may fail.
+      select
         ${state.run.id},
         ${documentId},
         ${stage},
@@ -2096,7 +2100,7 @@ export class PostgresRunLedger implements CheckpointStore {
         ${this.toJson(failure ?? null)}::jsonb,
         now(),
         now()
-      )
+      where docslurp_assert_stage_write(${state.run.id}, false, ${documentId}, ${stage}) = 1
       on conflict (run_id, document_id, stage_name) do update
       set status = 'failed',
           artifact_uri = ${artifactUri || null},
@@ -2112,7 +2116,7 @@ export class PostgresRunLedger implements CheckpointStore {
       where id = ${documentId}
         -- A cancelled document stays cancelled (a superseded or user-cancelled document is never revived as failed).
         and status not in ('completed', 'failed', 'pii_blocked', 'cancelled')
-    `;
+    `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
 
     state.setDocumentStage({
       runId: state.run.id,
@@ -2159,7 +2163,14 @@ export class PostgresRunLedger implements CheckpointStore {
     await this.runEvents.flush();
   }
 
+  /**
+   * Vector registrations and index config hashes, written only while the run is live (queued or processing, not
+   * cancelled or dead-lettered) and only for documents not cancelled: the same rule as migration 0205, as a filter in
+   * the statements themselves, so a progress flush of a refused, ended or blocked run, or of a cancelled document,
+   * publishes no vectors and no hash. completeDocumentStage asserts the same rule first and raises.
+   */
   private vectorIndexStatements(
+    runId: string,
     vectors: VectorIndex[],
     client: Sql<Record<string, unknown>> = this.sql,
   ): PendingQuery<any>[] {
@@ -2182,19 +2193,25 @@ export class PostgresRunLedger implements CheckpointStore {
       embedding_model_class: vector.embeddingModelClass ?? null,
     }));
 
+    const liveRun = () => client`exists (
+      select 1 from project_runs r where r.id = ${runId}
+        and r.status in ('queued', 'processing') and coalesce(r.control_state, '') not in ('cancelled', 'dead-letter')
+    )`;
     const statements: PendingQuery<any>[] = batchedRows(rows).map((batch) => client`
-      insert into vector_indexes ${client(
-        batch,
-        "id",
-        "document_id",
-        "backend",
-        "bucket",
-        "path",
-        "embedding_model",
-        "dimension",
-        "embedding_model_uri",
-        "embedding_model_class",
-      )}
+      insert into vector_indexes (
+        id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class
+      )
+      select v.id, v.document_id, v.backend, v.bucket, v.path, v.embedding_model, v.dimension, v.embedding_model_uri, v.embedding_model_class
+      from unnest(
+        ${batch.map((row) => row.id)}::text[], ${batch.map((row) => row.document_id)}::text[],
+        ${batch.map((row) => row.backend)}::text[], ${batch.map((row) => row.bucket)}::text[],
+        ${batch.map((row) => row.path)}::text[], ${batch.map((row) => row.embedding_model)}::text[],
+        ${batch.map((row) => row.dimension)}::int[], ${batch.map((row) => row.embedding_model_uri)}::text[],
+        ${batch.map((row) => row.embedding_model_class)}::text[]
+      ) with ordinality as v(id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class, n)
+      where ${liveRun()}
+        and not exists (select 1 from documents d where d.id = v.document_id and d.status = 'cancelled')
+      order by v.n
       on conflict (document_id, backend, embedding_model, dimension)
       do update set bucket = excluded.bucket, path = excluded.path,
         embedding_model_uri = excluded.embedding_model_uri, embedding_model_class = excluded.embedding_model_class
@@ -2209,7 +2226,7 @@ export class PostgresRunLedger implements CheckpointStore {
       statements.push(client`
         update documents d set index_config_hash = v.hash
         from unnest(${hashes.map(([id]) => id)}::text[], ${hashes.map(([, hash]) => hash)}::text[]) as v(id, hash)
-        where d.id = v.id
+        where d.id = v.id and d.status is distinct from 'cancelled' and ${liveRun()}
       `);
     }
     return statements;
