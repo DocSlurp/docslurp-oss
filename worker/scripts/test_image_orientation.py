@@ -47,4 +47,16 @@ class Raster(unittest.TestCase):
             self.assertEqual(r['status'],'uncertain');self.assertEqual(source.read_bytes(),before)
             with Image.open(out) as image:self.assertEqual(image.size,(200,300));self.assertEqual(image.getpixel((0,0)),(255,255,255))
 
+    def test_unchanged_jpeg_and_png_can_skip_the_output(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as tmp:
+            model=Path(os.environ['ORIENTATION_TEST_MODEL']);blank=Image.new('RGB',(200,300),'white')
+            turned=Image.Exif();turned[274]=6
+            for name,options,written in [('JPEG',{},False),('PNG',{},False),('WEBP',{},True),('JPEG',{'exif':turned},True)]:
+                with self.subTest(format=name,exif=bool(options)):
+                    source=Path(tmp)/'input';out=Path(tmp)/'output.png';out.unlink(missing_ok=True)
+                    blank.save(source,format=name,**options)
+                    skipped=m.normalize(source,out,model,write_unchanged=False);self.assertEqual(out.exists(),written)
+                    self.assertEqual(m.normalize(source,out,model),skipped);self.assertTrue(out.exists())
+
 if __name__=='__main__':unittest.main()

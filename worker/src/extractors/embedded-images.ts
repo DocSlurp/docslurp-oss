@@ -13,7 +13,7 @@ import {
   type ArtifactPlacement, type DocumentExtractionConfig, type EmbeddedImageFacts, type ExtractionArtifactRef, type MediaMap, type MediaMapImage,
 } from "@docslurp/shared";
 
-import { imageOrientationEnabled, normalizeImageOrientation } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, orientationChangedPixels } from "../lib/image-orientation.js";
 import type { UsageEvent } from "../models.js";
 import type { LocalPdfGraphOutput } from "./local-graph-runner.js";
 import { VM_PDF_EXTRACTOR_ID, sandboxedPdfProvider, type EmbeddedImageSet } from "./plugins.js";
@@ -224,7 +224,7 @@ export async function embeddedImageGraph(args: {
       }
       const prepared = await normalizeImageOrientation(ref.uri, args.recordUsage!, args.signal);
       try {
-        if (prepared.metadata.status === "corrected" || prepared.metadata.exifApplied) {
+        if (orientationChangedPixels(prepared.metadata)) {
           const bytes = await readFile(prepared.path);
           const derived = await emit("page/embedded-image", `${asset.sha256}.upright.png`, bytes, "image/png", placements.map(artifactPlacement));
           derived.derivedFrom = [ref.id];

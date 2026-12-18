@@ -27,7 +27,22 @@ function requireOrientationProvider(): ImageOrientationProvider {
   return provider;
 }
 
-/** Shared for page scans and extracted image assets; no local parsing/fallback. */
+/** Whether orientation changed the pixels: a rotation, or an applied EXIF turn. */
+export function orientationChangedPixels(metadata: Pick<OrientationResult, 'status' | 'exifApplied'>): boolean {
+  return metadata.status === 'corrected' || metadata.exifApplied;
+}
+
+async function hasOutput(file: string): Promise<boolean> {
+  try { return (await stat(file)).size > 0; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/**
+ * Shared for page scans and extracted image assets; no local parsing/fallback. `written` is false when the provider left
+ * `path` absent or empty because nothing changed: read the input instead. A changed image without output is refused.
+ */
 export async function normalizeImageOrientation(input: string, recordUsage: (event: UsageEvent) => void, signal?: AbortSignal) {
   const provider = requireOrientationProvider();
   const output = `${input}.${randomUUID()}.upright.png`;
@@ -35,7 +50,9 @@ export async function normalizeImageOrientation(input: string, recordUsage: (eve
     const { result, usage } = await provider.orient(input, output, signal);
     if (usage) recordUsage(usage);
     const metadata: OrientationResult = validateOrientationResult(result, provider.id);
-    return { path:output, metadata, release:() => rm(output,{force:true}) };
+    const written = await hasOutput(output);
+    if (!written && orientationChangedPixels(metadata)) throw new Error('Image orientation provider reported a changed image but wrote no output');
+    return { path:output, written, metadata, release:() => rm(output,{force:true}) };
   } catch (error) {
     if (error instanceof SandboxRunError && error.usage) recordUsage(error.usage);
     await rm(output,{force:true});
@@ -96,6 +113,37 @@ export function reserveOrientationAttempt(state: { run: { stats: Record<string, 
   return true;
 }
 
+/** What a vision read does with an orientation result: which image it sends and whether the decision is recorded. */
+export interface OrientedVisionChoice {
+  /** Send the oriented PNG instead of the page image. */
+  useOriented: boolean;
+  /** Keep the result (its file and its decision) for the page record; otherwise release it. */
+  keepRecord: boolean;
+  /** The pixels changed, but the oriented PNG would undo the fitted upload's byte budget. */
+  budgetSkipped: boolean;
+  /** The provider wrote no image for a page that is not a JPEG or PNG: treated as a failed orientation. */
+  unwrittenRefused: boolean;
+}
+
+/**
+ * Chooses what a vision read sends. Only an unchanged JPEG or PNG may come back without an image (the provider contract);
+ * for any other page type a missing image counts as a failed orientation, so the page is read as uploaded with no decision
+ * recorded. An unchanged PNG without an image is sent as uploaded with its decision kept; a JPEG keeps its fitted bytes.
+ */
+export async function chooseOrientedVisionImage(
+  normalized: { path: string; written: boolean; metadata: Pick<OrientationResult, "status" | "exifApplied"> } | null,
+  original: string, mimeType: string, budgetBytes: number,
+): Promise<OrientedVisionChoice> {
+  const none = { useOriented: false, keepRecord: false, budgetSkipped: false, unwrittenRefused: false };
+  if (!normalized) return none;
+  if (!normalized.written) {
+    if (mimeType !== "image/jpeg" && mimeType !== "image/png") return { ...none, unwrittenRefused: true };
+    return { ...none, keepRecord: mimeType === "image/png" };
+  }
+  const useOriented = mimeType !== "image/jpeg" || await useOrientedImage(normalized, original, budgetBytes);
+  return { ...none, useOriented, keepRecord: useOriented, budgetSkipped: orientationChangedPixels(normalized.metadata) && !useOriented };
+}
+
 /**
  * Whether a vision read sends the oriented PNG instead of the image it was given: only when orientation changed the pixels
  * (a rotation or an applied EXIF turn), and only within the byte budget, so an upright fitted upload is sent as fitted and a
@@ -103,7 +151,7 @@ export function reserveOrientationAttempt(state: { run: { stats: Record<string, 
  */
 export async function useOrientedImage(oriented: { path: string; metadata: Pick<OrientationResult, "status" | "exifApplied"> }, original: string,
   budgetBytes: number): Promise<boolean> {
-  if (oriented.metadata.status !== "corrected" && !oriented.metadata.exifApplied) return false;
+  if (!orientationChangedPixels(oriented.metadata)) return false;
   const [orientedSize, originalSize] = await Promise.all([stat(oriented.path), stat(original)]).then((s) => s.map((x) => x.size));
   return orientedSize! <= Math.max(budgetBytes, originalSize!);
 }

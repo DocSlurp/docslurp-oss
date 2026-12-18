@@ -2,7 +2,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {mkdtemp,writeFile,access,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {imageOrientationEnabled,normalizeImageOrientation,normalizeImageOrientationOrKeep,withOrientationAdmission,reserveOrientationAttempt,useOrientedImage} from './image-orientation.js';
+import {imageOrientationEnabled,normalizeImageOrientation,normalizeImageOrientationOrKeep,withOrientationAdmission,reserveOrientationAttempt,chooseOrientedVisionImage,useOrientedImage} from './image-orientation.js';
 import {registerExtractorPlugin,resetExtractorPluginsForTest,type OrientationResult} from '../extractors/plugins.js';
 import {SandboxRunError} from '../sandbox/types.js';
 
@@ -116,5 +116,52 @@ it('sends the oriented PNG only when it changed the pixels and stays within the 
     expect(await useOrientedImage({ path: oriented, metadata: { status: 'upright', exifApplied: true } }, fitted, budget)).toBe(true);
     await writeFile(fitted, Buffer.alloc(9000)); await writeFile(oriented, Buffer.alloc(8000));
     expect(await useOrientedImage({ path: oriented, metadata: { status: 'corrected', exifApplied: false } }, fitted, budget)).toBe(true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('reads the input when an unchanged image has no output, and refuses a changed image without one', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'orient-unwritten-'));
+  try {
+    const input = path.join(dir, 'page-1.png'); await writeFile(input, 'original');
+    const upright = { inputClockwiseDegrees: 0, correctionClockwiseDegrees: 0, width: 10, height: 20 } as const;
+    const usage = { provider: 'modal', model: 'vm', metric: 'sandbox_compute', amount: 1, unit: 'cent', costCents: 1 };
+    for (const bytes of [null, '', 'png']) {
+      for (const status of ['upright', 'uncertain'] as const) {
+        orient.mockImplementationOnce(async (_input, output) => { if (bytes !== null) await writeFile(output, bytes); return { result: valid({ status, ...upright }) }; });
+        const result = await normalizeImageOrientation(input, vi.fn());
+        expect(result.written).toBe(bytes === 'png');
+        await result.release();
+      }
+      if (bytes === 'png') continue;
+      for (const changed of [valid(), valid({ status: 'upright', ...upright, exifOrientation: 3, exifApplied: true })]) {
+        orient.mockImplementationOnce(async (_input, output) => { if (bytes !== null) await writeFile(output, bytes); return { result: changed, usage: usage as any }; });
+        const record = vi.fn();
+        await expect(normalizeImageOrientation(input, record)).rejects.toThrow('wrote no output');
+        expect(record).toHaveBeenCalledExactlyOnceWith(usage);
+      }
+    }
+    await expect(access(input)).resolves.toBeUndefined();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('chooses what a vision read sends, allowing a missing image only for an unchanged JPEG or PNG', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'orient-vision-'));
+  try {
+    const page = path.join(dir, 'page-1'); const oriented = path.join(dir, 'page-1.upright.png');
+    await writeFile(page, Buffer.alloc(1000)); await writeFile(oriented, Buffer.alloc(3000));
+    const upright = { status: 'upright', exifApplied: false } as const, turned = { status: 'corrected', exifApplied: false } as const;
+    const choose = (written: boolean, metadata: typeof upright | typeof turned, mime: string, budget = 4000) =>
+      chooseOrientedVisionImage({ path: oriented, written, metadata }, page, mime, budget);
+    const none = { useOriented: false, keepRecord: false, budgetSkipped: false, unwrittenRefused: false };
+    expect(await chooseOrientedVisionImage(null, page, 'image/webp', 4000)).toEqual(none);
+    // No image: an unchanged PNG is sent as uploaded with its decision; a JPEG as fitted; any other type is a failed orientation.
+    expect(await choose(false, upright, 'image/png')).toEqual({ ...none, keepRecord: true });
+    expect(await choose(false, upright, 'image/jpeg')).toEqual(none);
+    for (const mime of ['image/webp', 'image/gif', 'image/tiff', '']) expect(await choose(false, upright, mime)).toEqual({ ...none, unwrittenRefused: true });
+    // With an image: unchanged behaviour.
+    expect(await choose(true, upright, 'image/webp')).toEqual({ ...none, useOriented: true, keepRecord: true });
+    expect(await choose(true, upright, 'image/jpeg')).toEqual(none);
+    expect(await choose(true, turned, 'image/jpeg')).toEqual({ ...none, useOriented: true, keepRecord: true });
+    expect(await choose(true, turned, 'image/jpeg', 2000)).toEqual({ ...none, budgetSkipped: true });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

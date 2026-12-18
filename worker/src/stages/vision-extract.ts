@@ -30,7 +30,7 @@ import { sniffedPdf } from "../lib/sniffed-pdf.js";
 import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
-import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, useOrientedImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
+import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, chooseOrientedVisionImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
 import { rm, stat } from "node:fs/promises";
 import {
   privacyModeAllowsHosted,
@@ -3028,22 +3028,22 @@ export class VisionExtractStage implements Stage {
           return prepared.normalized;
         });
         const normalized = orientation.normalized;
-        // For a JPEG, the oriented PNG replaces the image only when it changed the pixels (a rotation or an applied EXIF turn),
-        // and never when it would undo a fitted upload's byte budget: an upright fitted JPEG is sent as fitted, not as a PNG.
-        const changed = !!normalized && (normalized.metadata.status === "corrected" || normalized.metadata.exifApplied);
-        // A JPEG (a fitted upload, or one sent as uploaded) is already a format every model takes; any other format keeps the
-        // oriented PNG as before (it may be the only form a model accepts).
-        const useOriented = !!normalized && (page.mimeType !== "image/jpeg" || await useOrientedImage(normalized, imagePath, visionImageMaxBytes()));
-        if (changed && !useOriented) {
+        // A JPEG keeps its fitted bytes unless orientation changed the pixels within the byte budget; another format is sent
+        // as the oriented PNG (it may be the only form a model accepts). Only an unchanged JPEG or PNG may come back without one.
+        const choice = await chooseOrientedVisionImage(normalized, imagePath, page.mimeType, visionImageMaxBytes());
+        if (choice.unwrittenRefused) {
+          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} returned no image for a ${page.mimeType.slice(0, 40)} page; reading the image as uploaded`);
+        }
+        if (choice.budgetSkipped) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
           // Record what the model was sent: the correction it never received is not reported as applied.
           skippedBudget = true;
         }
-        if (!useOriented && normalized) {
+        if (normalized && !choice.keepRecord) {
           orientation.normalized = null;
           await normalized.release();
         }
-        return { imagePath: useOriented ? normalized!.path : imagePath, mimeType: useOriented ? "image/png" : page.mimeType };
+        return { imagePath: choice.useOriented ? normalized!.path : imagePath, mimeType: choice.useOriented ? "image/png" : page.mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
