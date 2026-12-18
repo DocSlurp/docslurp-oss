@@ -80,7 +80,7 @@ jobs:
       # CI runs only the .nvmrc LTS; this release-time step is the Node 20 floor check.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: '20.20.2'
           package-manager-cache: false
       - name: Test and import public packages on Node 20
         run: |
