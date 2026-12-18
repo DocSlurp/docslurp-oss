@@ -11,6 +11,7 @@ import {
 import { operationErrorAttributes, operationErrorSummary } from "@docslurp/shared/observability";
 import { generateOpenRouterText, type TextGenerationUsage } from "../lib/ai.js";
 import { runBounded } from "../lib/bounded-concurrency.js";
+import { kgSearchBestEffort, type KgSearchIndex } from "../stages/lancedb-kg-search.js";
 import { lockProjectGraph } from "./graph-store.js";
 
 type Client = Sql<Record<string, unknown>>;
@@ -228,6 +229,11 @@ export async function refreshProjectCommunities(args: {
   userId: string;
   runId: string | null;
   context: CommunitySummaryContext;
+  /**
+   * The project's `kg_search` index: after the swap commits, its `community:` rows are replaced with the new
+   * communities (a community's id changes on every refresh, so every old row goes). A failure is logged, not thrown.
+   */
+  kgSearch?: { orgId: string; index: KgSearchIndex };
 }): Promise<CommunityRefreshResult> {
   const { sql, projectId } = args;
   const nodes = await sql<{ id: string; name: string; type: string; mentions: number }[]>`
@@ -417,5 +423,9 @@ export async function refreshProjectCommunities(args: {
       `;
     }
   });
+  if (args.kgSearch) {
+    const { orgId, index } = args.kgSearch;
+    await kgSearchBestEffort("community replace", { projectId }, () => index.replaceCommunities({ orgId, projectId }));
+  }
   return result;
 }

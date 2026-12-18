@@ -313,18 +313,28 @@ export type UpdateProjectInput = JsonObject & {
 export const INDEX_IDENTITY_SETTINGS = ["embedding", "chunkOverlap", "contextualChunkPreambles", "chunkPreamble", "vectorBackends"] as const;
 export type IndexIdentitySetting = (typeof INDEX_IDENTITY_SETTINGS)[number];
 /**
- * Every setting the reindex command takes and a `reindex_required` refusal may name: the index settings plus the vector
- * switches (`embed`, `indexVectors`), which are locked while vectors were built under another index config.
+ * Every setting the reindex command takes and a `reindex_required` refusal may name: the index settings plus the
+ * search-index switches (`embed`, `indexVectors`, `indexKeyword`). The vector switches are locked while vectors were
+ * built under another index config.
  */
-export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, "embed", "indexVectors"] as const;
+export const REINDEX_SETTINGS = [...INDEX_IDENTITY_SETTINGS, "embed", "indexVectors", "indexKeyword"] as const;
 export type ReindexSetting = (typeof REINDEX_SETTINGS)[number];
+
+/**
+ * How a project's documents are searchable: `none` (Extract only), `keyword` (full-text rows, no embeddings), `hybrid`
+ * (keyword and vector search) or `deep` (hybrid; graph and summary features are separate settings). Sent as
+ * `searchIndex`, it is written onto `embed`, `indexVectors` and `indexKeyword` and never stored.
+ */
+export const SEARCH_INDEX_LEVELS = ["none", "keyword", "hybrid", "deep"] as const;
+export type SearchIndexLevel = (typeof SEARCH_INDEX_LEVELS)[number];
 
 /**
  * `POST /v1/projects/:id/reindex` body. `pipeline` takes only {@link REINDEX_SETTINGS}; omitted, the index is rebuilt
  * as is, which re-embeds every live document (billed).
  */
 export type ReindexProjectInput = {
-  pipeline?: Partial<Record<ReindexSetting, unknown>>;
+  /** {@link REINDEX_SETTINGS}, or `searchIndex` in place of the switches it sets. */
+  pipeline?: Partial<Record<ReindexSetting, unknown>> & { searchIndex?: SearchIndexLevel };
   /** Explicit opt-in to speed-boosted processing for the re-index runs. */
   speedBoost?: boolean;
   /** The `signature` from {@link DocSlurpClient.reindexProjectEstimate} (or a `reindex_required` refusal); stale is 409 `estimate_stale`. */

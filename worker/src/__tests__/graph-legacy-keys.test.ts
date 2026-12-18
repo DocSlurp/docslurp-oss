@@ -93,12 +93,12 @@ describe("legacy graph keys", () => {
     await legacyEdge("e1", "n-acme", "n-mueller", "d1");
     await state("d1", "g3-deadbeef");
 
-    expect(await healLegacyGraphKeys(sql, "w")).toEqual({ renamed: 1, merged: 0, removed: 0 });
+    expect(await healLegacyGraphKeys(sql, "w")).toEqual({ renamed: 1, merged: 0, removed: 0, affectedNodeIds: ["n-mueller"] });
     expect(await keys()).toEqual(["acme|org", "müller|person"]);
     expect(await sql`select source_node_id, target_node_id from kg_edges`).toEqual([{ source_node_id: "n-acme", target_node_id: "n-mueller" }]);
     expect(await sql`select count(*)::int as n from chunk_entities`).toEqual([{ n: 2 }]);
     // Idempotent.
-    expect(await healLegacyGraphKeys(sql, "w")).toEqual({ renamed: 0, merged: 0, removed: 0 });
+    expect(await healLegacyGraphKeys(sql, "w")).toEqual({ renamed: 0, merged: 0, removed: 0, affectedNodeIds: [] });
   });
 
   it("removes the empty-key super-nodes that merged every non-ASCII name, and the edges on them", async () => {

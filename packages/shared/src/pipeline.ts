@@ -38,7 +38,7 @@ import {
 import { isPrivateModelUri, parsePrivateModelUri } from "./private-endpoints.js";
 import { normalizeHostedModelRef } from "./model-uri.js";
 import { chartExportConfigSchema, defaultChartExportConfig, upgradeStoredPipelineChartExport } from "./chart-export.js";
-import { convertExtractionConfigInput, ExtractionConfigConflictError, isVisualsLevel, normalizeQualityLevel, qualityLevelOfPipeline, UnsupportedConfigVersionError } from "./extraction-config.js";
+import { convertExtractionConfigInput, ExtractionConfigConflictError, isVisualsLevel, normalizeQualityLevel, qualityLevelOfPipeline, UnsupportedConfigVersionError, type SearchIndexLevel } from "./extraction-config.js";
 import {
   defaultSummaryTreePipelineConfig,
   summaryTreeEnabled,
@@ -569,6 +569,9 @@ const pipelineFeaturesObjectSchema = z
     markdownExtraction: z.boolean().default(true),
     embed: z.boolean().default(true),
     indexVectors: z.boolean().default(true),
+    // Keyword search without embeddings: the embed stage chunks the text and writes text-only index rows (no vector, no
+    // embedding call). Off by default, so every stored pipeline keeps its meaning; `embed` already implies keyword rows.
+    indexKeyword: z.boolean().default(false),
     embedding: embeddingConfigSchema.default(defaultEmbeddingConfig),
     vectorBackends: z.array(vectorBackendSchema).min(1).default(["lancedb"]),
     preserveTables: z.boolean().default(true),
@@ -730,13 +733,13 @@ const pipelineFeaturesObjectSchema = z
 
     if (
       (value.graphRag || value.graphCommunitySummaries || value.entityIndex) &&
-      !value.embed
+      !value.embed && !value.indexKeyword
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["embed"],
         message:
-          "GraphRAG, graph communities, and entity indexing require embed to stay enabled",
+          "GraphRAG, graph communities, and entity indexing require embed or indexKeyword to stay enabled",
       });
     }
 
@@ -804,6 +807,33 @@ export const pipelineFeaturesSchema = z.preprocess((value, ctx) => {
 export const pipelineFeaturesShape = pipelineFeaturesObjectSchema.shape;
 export type PipelineFeatures = z.infer<typeof pipelineFeaturesSchema>;
 
+/**
+ * The search-index level a pipeline stores, read from its switches: `none` (no chunks or index rows), `keyword` (text-only
+ * rows, no embeddings), `hybrid` (embeddings and vectors), `deep` (hybrid plus graph, entity, community or summary-tree
+ * features). A pipeline that embeds without indexing vectors, or indexes vectors without embedding, is `none`: nothing
+ * is searchable from it.
+ */
+export function searchIndexLevelOfPipeline(
+  pipeline: Pick<PipelineFeatures, "embed" | "indexVectors"> & Partial<Pick<PipelineFeatures, "indexKeyword" | "graphRag" | "entityIndex" | "graphCommunitySummaries" | "summaryTree">>,
+): SearchIndexLevel {
+  if (pipeline.embed && pipeline.indexVectors) {
+    return pipeline.graphRag || pipeline.entityIndex || pipeline.graphCommunitySummaries || summaryTreeEnabled(pipeline) ? "deep" : "hybrid";
+  }
+  if (pipeline.indexKeyword && !pipeline.embed) return "keyword";
+  return "none";
+}
+
+/**
+ * The stage whose per-document checkpoint publishes a document to search: it completes the document, charges its Fast
+ * pages and counts its pages searchable. `embed` for keyword-only search (text-only rows, no `index` stage in the plan),
+ * `index` otherwise (an extract-only plan has neither stage, so no stage completes a document early).
+ */
+export function documentSearchableStage(
+  pipeline: (Pick<PipelineFeatures, "embed" | "indexVectors"> & Partial<Pick<PipelineFeatures, "indexKeyword">>) | null | undefined,
+): "index" | "embed" {
+  return pipeline && !pipeline.embed && !pipeline.indexVectors && pipeline.indexKeyword ? "embed" : "index";
+}
+
 export const defaultPipelineFeatures: PipelineFeatures = {
   speedBoost: false,
   firstPass: "auto",
@@ -825,6 +855,7 @@ export const defaultPipelineFeatures: PipelineFeatures = {
   markdownExtraction: true,
   embed: true,
   indexVectors: true,
+  indexKeyword: false,
   embedding: defaultEmbeddingConfig,
   vectorBackends: ["lancedb"],
   preserveTables: true,
@@ -1014,7 +1045,8 @@ const basePipelineStagePlan: readonly PipelineStagePlanItem[] = [
     label: "Embed",
     phase: "index",
     phaseLabel: "Index",
-    isEnabled: (features) => features.embed,
+    // Chunks the text; embeds it only with `embed` (keyword-only runs write text-only index rows).
+    isEnabled: (features) => features.embed || features.indexKeyword,
   },
   {
     stage: "graph-enrich",
@@ -1164,7 +1196,7 @@ export function normalizePipelineFeatures(
     && vision.modelUri === defaultVisionConfig.modelUri
     && (suppliedBuiltInVision || source?.vision?.modelUri === undefined || source.visionModelFromProfile);
   const { visionModelFromProfile: _storedVisionModelSource, ...settings } = source ?? {};
-  return withChunkPreambleInStep(pipelineFeaturesSchema.parse({
+  return withSearchSwitchesInStep(withChunkPreambleInStep(pipelineFeaturesSchema.parse({
     ...defaultPipelineFeatures,
     ...settings,
     visionModelFromProfile: visionModelFromProfile || undefined,
@@ -1243,7 +1275,16 @@ export function normalizePipelineFeatures(
     ...(source && qualityLevelOfPipeline(source).quality === "smartest" ? { visionFallback: true } : {}),
     // Smartest always keeps page images: the reader and cited-page previews show what the vision model read.
     ...(source && smartestLocksPageImages(source) ? { pageImages: true } : {}),
-  }));
+  })));
+}
+
+/**
+ * `embed` already writes keyword rows (with vectors), so `indexKeyword` is dropped beside it: a pipeline upgraded from
+ * keyword to hybrid then means Extract only again after a later `embed: false`, instead of silently landing on keyword.
+ */
+function withSearchSwitchesInStep(features: PipelineFeatures): PipelineFeatures {
+  if (features.embed && features.indexKeyword) features.indexKeyword = false;
+  return features;
 }
 
 /** A stored `chunkPreamble` wins (the retired `contextual` is stored as `structural`); the boolean mirrors it. */
@@ -2353,6 +2394,7 @@ const FIELD_SEED_STAGES: Record<keyof PipelineFeatures, readonly PipelineRunStag
   markdownExtraction: ["extract-markdown"],
   embed: ["embed"],
   indexVectors: ["index"],
+  indexKeyword: ["embed"],
   embedding: ["embed"],
   vectorBackends: ["index"],
   preserveTables: ["extract-markdown"],

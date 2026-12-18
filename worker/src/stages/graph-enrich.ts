@@ -18,6 +18,9 @@ import { textFallbackCost, textModelApiKey, textUsageLabels } from "../lib/text-
 import { chargeFeatureForTextRead, textReadPages } from "../pipeline/feature-charges.js";
 import { runBounded } from "../lib/bounded-concurrency.js";
 
+/** Touched graph nodes are written to the project's keyword index once this many have accumulated. */
+const KG_SEARCH_FLUSH_NODES = 2_000;
+
 /**
  * Builds the project knowledge graph progressively: each document is
  * extracted and merged into the project graph as soon as it is read, so the
@@ -68,6 +71,16 @@ export class GraphEnrichStage implements Stage {
     let nodes = 0;
     let edges = 0;
     const projectId = state.run.projectId;
+    // The project's keyword index of graph entities: nodes the run's writes touched, reconciled in batches (one
+    // table commit per batch, not per document) and once more after the last document.
+    const kgScope = { orgId: state.run.orgId ?? null, projectId };
+    const affectedNodes = new Set<string>();
+    const flushKgSearch = async (force: boolean): Promise<void> => {
+      if (!graphStore?.syncKgSearchNodes || affectedNodes.size === 0 || (!force && affectedNodes.size < KG_SEARCH_FLUSH_NODES)) return;
+      const batch = [...affectedNodes];
+      affectedNodes.clear();
+      await graphStore.syncKgSearchNodes(kgScope, batch);
+    };
 
     // A failed model extraction records a fallback hash, so it is not skipped here.
     const alreadyExtracted = graphStore
@@ -155,6 +168,8 @@ export class GraphEnrichStage implements Stage {
         : { nodes: graph.nodes.length, edges: graph.edges.length };
       nodes += written.nodes;
       edges += written.edges;
+      for (const id of ("affectedNodeIds" in written ? written.affectedNodeIds : undefined) ?? []) affectedNodes.add(id);
+      await flushKgSearch(false);
       documents.push({
         documentId: document.id,
         filename: document.filename,
@@ -177,12 +192,19 @@ export class GraphEnrichStage implements Stage {
       console.warn(`[graph-enrich] run=${state.run.id} model=${graphModel} llm_fallback documents=${fallbackDocuments}/${pending.length}`);
     }
 
+    await flushKgSearch(true);
+    // A retry skipped documents an interrupted attempt may have written without indexing their nodes.
+    if (graphStore?.syncKgSearchDocuments && alreadyExtracted.size > 0) {
+      await graphStore.syncKgSearchDocuments(kgScope, [...alreadyExtracted]);
+    }
+
     const includeCommunities = pipeline.graphRag || pipeline.graphCommunitySummaries;
     const communities = includeCommunities && graphStore
       ? await graphStore.refreshProjectCommunities({
           projectId: state.run.projectId,
           userId: state.run.userId,
           runId: state.run.id,
+          orgId: state.run.orgId ?? null,
           context: {
             scope,
             model: communityModel,

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { defaultPipelineFeatures, normalizeStoredPipelineFeatures } from "@docslurp/shared";
+import { defaultPipelineFeatures, normalizeStoredPipelineFeatures, resolveLanceDbConfig } from "@docslurp/shared";
 import type { Sql } from "postgres";
 
 import { lockProjectGraph } from "../graph/graph-store.js";
@@ -14,7 +14,10 @@ import {
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
   purgeSupersededDocuments,
+  applyKgSearchFollowUp,
+  flushHistoryPrunes,
   refreshKnowledgeGraphNodes,
+  type KgSearchTarget,
   type PurgeStorage,
   type SupersededPurgeOptions,
   type SupersededPurgeResult,
@@ -416,6 +419,7 @@ export class Maintenance {
    */
   private async removeRunGraphContributions(projectId: string, runId: string): Promise<void> {
     if (!(await this.tableExists("kg_nodes"))) return;
+    let kgTargets: KgSearchTarget[] = [];
     await this.sql.begin(async (tx) => {
       const client = tx as unknown as Sql<Record<string, unknown>>;
       await lockProjectGraph(client, projectId);
@@ -451,8 +455,18 @@ export class Maintenance {
       await client`
         delete from kg_document_state where document_id in (select id from documents where run_id = ${runId})
       `;
-      await refreshKnowledgeGraphNodes(client, affected.map((row) => row.node_id));
+      // The project's keyword index of graph entities (`kg_search`) follows under the project's organization.
+      const [project] = await client<{ org_id: string }[]>`select org_id from projects where id = ${projectId}`;
+      kgTargets = await refreshKnowledgeGraphNodes(
+        client,
+        affected.map((row) => row.node_id),
+        project ? { lancedbRoot: resolveLanceDbConfig().root, orgId: project.org_id, projectId } : undefined,
+      );
     });
+    // After commit, with no transaction or graph lock held. Best effort: a failure is logged and the retention
+    // cleanup above stands (`reconcileProjectKgSearch` repairs the table).
+    await applyKgSearchFollowUp(this.sql, kgTargets);
+    await flushHistoryPrunes(this.sql);
   }
 
   private async loadStorageIntegrityReferences(
@@ -1224,7 +1238,7 @@ export function buildStorageIntegrityReport(args: {
     }
 
     const pipeline = normalizeStoredPipelineFeatures(run.pipeline ?? defaultPipelineFeatures, `run ${run.runId}`);
-    if ((pipeline.embed || pipeline.indexVectors) && run.chunkCount === 0) {
+    if ((pipeline.embed || pipeline.indexVectors || pipeline.indexKeyword) && run.chunkCount === 0) {
       findings.push({
         kind: "missing-index-rows",
         severity: "error",
@@ -1233,7 +1247,7 @@ export function buildStorageIntegrityReport(args: {
         orgId: run.orgId,
         userId: run.userId,
         message:
-          "Completed run is missing document chunk rows even though vector indexing was enabled.",
+          "Completed run is missing document chunk rows even though search indexing was enabled.",
         metadata: {
           documentCount: run.documentCount,
           chunkCount: run.chunkCount,

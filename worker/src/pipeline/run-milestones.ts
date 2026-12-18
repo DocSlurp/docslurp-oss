@@ -1,4 +1,4 @@
-import { compilePipelinePlan } from "@docslurp/shared";
+import { compilePipelinePlan, documentSearchableStage } from "@docslurp/shared";
 import { emitTelemetryLog, pageCountBucket, recordPipelineTelemetry } from "@docslurp/shared/observability";
 import type { WorkflowState } from "./pipeline.js";
 
@@ -120,7 +120,8 @@ export async function noteDocumentStageComplete(state: Pick<WorkflowState, "run"
   const milestone = stage === "embed" ? "embedded" : stage === "index" ? "indexed" : null;
   if (!milestone) return;
   recordDocumentMilestone(state.run, milestone, pageCount);
-  if (stage !== "index") return;
+  // Keyword-only search publishes the document at `embed` (there is no `index` stage).
+  if (stage !== documentSearchableStage(state.run.pipeline)) return;
   const store = state.store;
   await noteRunMilestone(store, state.run.id, "first_page_extracted");
   await noteRunMilestone(store, state.run.id, "first_page_completed");

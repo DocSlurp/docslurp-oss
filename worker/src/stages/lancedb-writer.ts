@@ -258,6 +258,27 @@ export async function ensureLanceScalarIndex(
  * inTableQueue). For rows whose chunk is gone: search serves hydrated rows
  * without re-reading Postgres, so a row must not outlive its chunk.
  */
+/**
+ * Ids of one document's rows that carry a vector (`documentId` is checked against a strict alphabet before it is
+ * quoted). Empty when the table does not exist.
+ */
+export async function lanceDbDocumentVectorRowIds(uri: string, collection: string, documentId: string): Promise<string[]> {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(documentId)) throw new Error("Unsafe document id for a LanceDB filter");
+  const db = await connectLanceDb(uri);
+  try {
+    if (!(await db.tableNames()).includes(collection)) return [];
+    const table = await db.openTable(collection);
+    try {
+      const rows = await table.query().where(`"documentId" = '${documentId}' AND vector IS NOT NULL`).select(["id"]).toArray();
+      return rows.map((row) => String((row as { id: unknown }).id));
+    } finally {
+      table.close();
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export async function deleteLanceDbRecords(
   uri: string,
   collection: string,

@@ -9,6 +9,9 @@ import {
 } from "./pipeline.js";
 import { calculateAiUsageCostCents, type AiUsagePricing } from "./usage.js";
 
+// The per-project `kg_search` table's row contract (entity and community text for keyword search).
+export * from "./kg-search.js";
+
 /**
  * What each graph depth buys. `windows` caps extraction calls per document;
  * when a document has more text than fits, windows are sampled evenly across
