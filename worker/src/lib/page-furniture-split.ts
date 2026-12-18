@@ -83,6 +83,8 @@ const RUNNING_MAX_CHARS = 100;
 const MAX_ADVANCING_OFFSET = 10;
 /** As many lines a page as structured extraction's furniture context shows: a moved line it could not show is lost. */
 const DEFAULT_MAX_LINES_PER_PAGE = MAX_FURNITURE_CONTEXT_LINES_PER_PAGE;
+/** A single page's body may hold this many form feeds (read as line breaks); more, and the split declines. */
+const MAX_SINGLE_PAGE_FORM_FEEDS = 16;
 /** Body-evidence scans read the kept text in chunks this long and stop once they have seen enough. */
 const EVIDENCE_CHUNK_CHARS = 4096;
 
@@ -195,8 +197,6 @@ function edgeCandidates(text: string, edge: DopplerFurnitureEdge): Candidate[] {
 const STRUCTURAL_START = /^(?:#{1,6}(?:\s|$)|[|<>]|!\[|\$\$|\\\[|\\\(|```|~~~)/u;
 const LIST_ITEM = /^(?:[-*+•]|\d{1,9}[.)])(?:\s|$)/u;
 const INLINE_MATH = /\$[^$]{1,200}\$/u;
-/** A Setext heading's underline: the line above it is a heading. */
-const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/u;
 
 /** Body content that never moves, whatever its text: checked before any furniture rule. */
 function isStructural(candidate: Candidate): boolean {
@@ -212,13 +212,30 @@ function isStructural(candidate: Candidate): boolean {
   return LIST_ITEM.test(line) && !DASHED_NUMBER.test(line);
 }
 
+/**
+ * Whether `text[span]` is a Setext underline (up to three spaces, a run of `=` or `-`, trailing spaces or tabs), however
+ * long: read character by character, never sliced, so a 201-character rule still underlines its heading.
+ */
+function isSetextUnderline(text: string, span: Span): boolean {
+  let at = span.start;
+  while (at < span.end && at - span.start < 4 && text.charCodeAt(at) === 0x20) at++;
+  if (at - span.start > 3 || at >= span.end) return false;
+  const mark = text.charCodeAt(at);
+  if (mark !== 0x3d && mark !== 0x2d) return false;
+  while (at < span.end && text.charCodeAt(at) === mark) at++;
+  for (; at < span.end; at++) {
+    const code = text.charCodeAt(at);
+    if (code !== 0x20 && code !== 0x09) return false;
+  }
+  return true;
+}
+
 /** Whether the next non-blank line below the candidate underlines it as a Setext heading ("Page 1" over "------"). */
 function isSetextHeading(text: string, candidate: Candidate): boolean {
   if (candidate.end >= text.length) return false;
   for (const span of linesFrom(text, candidate.end + 1, 1)) {
     if (isBlank(text, span)) continue;
-    const line = candidateOf(text, span);
-    return line.raw !== null && !line.indented && SETEXT_UNDERLINE.test(line.raw);
+    return isSetextUnderline(text, span);
   }
   return false;
 }
@@ -355,7 +372,8 @@ function openBlockAfterLine(text: string, start: number, end: number, open: numb
 
 /**
  * Per page, whether a code fence or a display-math block is open at its top and at its bottom (bit 1 and bit 2). Scans
- * line by line with indexOf: no match arrays and no per-line strings, however many fence lines a page holds.
+ * line by line with indexOf (LF, CRLF and CR-only line endings alike): no match arrays and no per-line strings, however
+ * many fence lines a page holds.
  */
 function openBlockState(pages: readonly string[]): Uint8Array {
   const state = new Uint8Array(pages.length);
@@ -363,12 +381,16 @@ function openBlockState(pages: readonly string[]): Uint8Array {
   pages.forEach((text, index) => {
     const startOpen = open !== 0;
     if (open !== 0 || text.includes("```") || text.includes("~~~") || text.includes("$$")) {
+      // "\n", "\r\n" and a lone "\r" each end a line. The next of each is cached, so every character is read once.
+      let nextLf = text.indexOf("\n");
+      let nextCr = text.indexOf("\r");
       for (let start = 0; ;) {
-        const nl = text.indexOf("\n", start);
-        const end = nl === -1 ? text.length : nl;
+        if (nextLf !== -1 && nextLf < start) nextLf = text.indexOf("\n", start);
+        if (nextCr !== -1 && nextCr < start) nextCr = text.indexOf("\r", start);
+        const end = nextLf === -1 ? (nextCr === -1 ? text.length : nextCr) : nextCr === -1 ? nextLf : Math.min(nextLf, nextCr);
         open = openBlockAfterLine(text, start, end, open);
-        if (nl === -1) break;
-        start = nl + 1;
+        if (end >= text.length) break;
+        start = end + (text.charCodeAt(end) === 0x0d && text.charCodeAt(end + 1) === 0x0a ? 2 : 1);
       }
     }
     state[index] = (startOpen ? 1 : 0) | (open !== 0 ? 2 : 0);
@@ -400,7 +422,7 @@ function runningKeys(pages: readonly string[], fences: Uint8Array): RunningKeys 
       for (const candidate of edgeCandidates(text, edge)) {
         if (isBodyLine(text, candidate)) continue;
         const plain = plainOf(candidate.raw!);
-        if (plain.length > RUNNING_MAX_CHARS) continue;
+        if (plain.length > RUNNING_MAX_CHARS || repeatsAsBody(plain)) continue;
         const key = furnitureKey(plain);
         if (key.length < RUNNING_MIN_KEY_CHARS || seen.has(key)) continue;
         seen.add(key);
@@ -431,9 +453,27 @@ function runningKeys(pages: readonly string[], fences: Uint8Array): RunningKeys 
   return result;
 }
 
+/** An enumerated clause opener: "(c) ", "(12) ", "(iv) ". */
+const ENUMERATED_CLAUSE = /^\([a-z0-9]{1,6}\)\s/iu;
+/** A sentence: it ends in sentence punctuation and carries several lowercase words. */
+const SENTENCE_END = /[.!?;]["'’”)]?$/u;
+
+/**
+ * Whether a line is body text even when it repeats at the same edge: an enumerated clause ("(c) By signing, ..."), a bare
+ * fraction ("125/250") or a sentence. Forms and batches repeat their clauses and figures page after page; a running header
+ * or footer is a title, never a clause.
+ */
+function repeatsAsBody(plain: string): boolean {
+  if (ENUMERATED_CLAUSE.test(plain) || FRACTION.test(plain)) return true;
+  if (!SENTENCE_END.test(plain)) return false;
+  let lowercaseWords = 0;
+  for (const word of plain.split(" ", 40)) if (/^\p{Ll}{3,}/u.test(word) && ++lowercaseWords >= 3) return true;
+  return false;
+}
+
 function isRunning(plain: string, edge: DopplerFurnitureEdge, page: number, running: RunningKeys): boolean {
   const set = running.keys[edge];
-  if (!set.size || plain.length > RUNNING_MAX_CHARS) return false;
+  if (!set.size || plain.length > RUNNING_MAX_CHARS || repeatsAsBody(plain)) return false;
   const exactKey = furnitureKey(plain);
   if (set.has(`=${exactKey}`)) return running.firstPage[edge].get(exactKey) !== page;
   const parts = runningKey(plain);
@@ -618,7 +658,21 @@ export function splitMarkdownPageFurniture(
   const pages: string[] = [];
   let tail = "";
   if (pageCount === 1) {
-    pages.push(unified.replace(/\f/gu, "\n"));
+    if (!unified.includes("\f")) {
+      pages.push(unified);
+    } else {
+      // Trailing blank text (form feeds included) is kept as it was, like the blank pages past a multi-page count.
+      let end = unified.length;
+      while (end > 0 && isSpaceCode(unified.charCodeAt(end - 1))) end--;
+      tail = unified.slice(end);
+      const body = unified.slice(0, end);
+      // A form feed inside the one page reads as a line break; past a few of them the page count is not to be trusted.
+      let feeds = 0;
+      for (let at = body.indexOf("\f"); at !== -1; at = body.indexOf("\f", at + 1)) {
+        if (++feeds > MAX_SINGLE_PAGE_FORM_FEEDS) return null;
+      }
+      pages.push(feeds ? body.replace(/\f/gu, "\n") : body);
+    }
   } else {
     let start = 0;
     while (pages.length < pageCount) {

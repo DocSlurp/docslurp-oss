@@ -469,6 +469,53 @@ describe("bounded work on hostile pages", () => {
     }
   });
 
+  it("reads a single page's form feeds without a global replace: 1 MiB of them is no copy of the page", () => {
+    const replaceSpy = vi.spyOn(String.prototype, "replace");
+    try {
+      const feeds = "\f".repeat(1 << 20);
+      const started = performance.now();
+      // Trailing form feeds are kept as they were; the page number still moves.
+      const trailing = splitMarkdownPageFurniture(`${BODY}\n\nPage 1 of 1${feeds}`, 1)!;
+      expect(trailing.markdown).toBe(`${BODY}${feeds}`);
+      expect(trailing.lines.map((line) => line.text)).toEqual(["Page 1 of 1"]);
+      // Leading or inner form feeds past a few: the page count is not to be trusted, nothing moves.
+      expect(splitMarkdownPageFurniture(`${feeds}${BODY}\n\nPage 1 of 1`, 1)).toBeNull();
+      expect(splitMarkdownPageFurniture(`${BODY}${feeds}\n\nPage 1 of 1`, 1)).toBeNull();
+      expect(splitMarkdownPageFurniture(feeds, 1)).toBeNull();
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(replaceSpy.mock.calls.filter(([pattern]) => pattern instanceof RegExp && pattern.source.includes("\\f"))).toEqual([]);
+      // A form feed or two inside the page still reads as a line break, as before.
+      expect(splitMarkdownPageFurniture(`MVIDIA Export Desk\f${BODY}\n\nPage 1 of 1`, 1)!.markdown).toBe(`MVIDIA Export Desk\n${BODY}`);
+    } finally {
+      replaceSpy.mockRestore();
+    }
+  });
+
+  it("never calls a repeated enumerated clause or a bare fraction running furniture", () => {
+    const clause = "(c) By signing, MVIDIA agrees to ship 2,000 jackets.";
+    const clauses = [1, 2, 3].map(() => `${BODY}\n\n${clause}`);
+    expect(splitPageFurniture(clauses).lines).toEqual([]);
+    const fractions = [1, 2, 3].map(() => `${BODY}\n\n125/250`);
+    expect(splitPageFurniture(fractions).lines).toEqual([]);
+    const sentence = "MVIDIA ships every leather jacket with a signed export form.";
+    expect(splitPageFurniture([1, 2, 3].map(() => `${sentence}\n\n${BODY}`)).lines).toEqual([]);
+    // A running title still moves.
+    expect(splitPageFurniture([1, 2, 3].map(() => `MVIDIA Export Desk Bulletin\n\n${BODY}`)).lines).toHaveLength(2);
+  });
+
+  it("reads CR-only line endings in the fence and math scan, and Setext underlines past 200 characters", () => {
+    // A display-math block open across a CR-only page break: "42" at page 2's top is math.
+    const math = splitPageFurniture([`${BODY}\r\r$$\rx =`, `42\r$$\r\r${BODY}`]);
+    expect(math.lines.map((line) => line.text)).not.toContain("42");
+    // A four-backtick fence open across a CR-only page break: "Page 2" at page 2's top is code.
+    const fence = splitPageFurniture([`${BODY}\r\r\`\`\`\`\rshipment log`, `Page 2\r\`\`\`\`\r\r${BODY}`]);
+    expect(fence.lines.map((line) => line.text)).not.toContain("Page 2");
+    // A 201-character underline still makes "Page 1" a Setext heading.
+    for (const mark of ["-", "="]) {
+      expect(splitPageFurniture([`Page 1\n${mark.repeat(201)}\n\n${BODY}`]).lines, mark).toEqual([]);
+    }
+  });
+
   it("reads only each page's edges in pass one and stops counting body text once it has enough", () => {
     // 2,000 pages of 40 KB of body each (80 MB of text), a running header and a page number on each.
     const body = `${BODY}\n`.repeat(250);
