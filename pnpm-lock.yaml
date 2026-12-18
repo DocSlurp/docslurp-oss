@@ -5,6 +5,8 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@langfuse/otel@6.1.1>@langfuse/core': 6.1.1
+  '@langfuse/tracing@6.1.1>@langfuse/core': 6.1.1
   cross-spawn: 7.1.2
   mongodb: 7.8.0
   '@hono/node-server': ^2.1.13
@@ -163,11 +165,11 @@ importers:
         specifier: ^3.1192.0
         version: 3.1192.0
       '@langfuse/otel':
-        specifier: ^6.1.0
-        version: 6.1.0(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/otlp-exporter-base@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.2(@opentelemetry/api@1.9.1))
+        specifier: 6.1.1
+        version: 6.1.1(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/otlp-exporter-base@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.2(@opentelemetry/api@1.9.1))
       '@langfuse/tracing':
-        specifier: ^6.1.0
-        version: 6.1.0(@opentelemetry/api@1.9.1)
+        specifier: 6.1.1
+        version: 6.1.1(@opentelemetry/api@1.9.1)
       '@opentelemetry/api':
         specifier: 1.9.1
         version: 1.9.1
@@ -1418,14 +1420,14 @@ packages:
       '@types/node':
         optional: true
 
-  '@langfuse/core@6.1.0':
-    resolution: {integrity: sha512-/laX8F0h53z0bl9RetkH40aoVYQ4GPHyA0uCMIZOxsmAAyt+YiRpdiVn8XTDfn8K4pDrA8nmRtZTHqKknG2dAA==}
+  '@langfuse/core@6.1.1':
+    resolution: {integrity: sha512-vIZBxzbN06P865d8CQHkVOGaFASwoNjX/pQndAQxnX1uUrxGSw1b0oqYlRlirzWzCXhKqBLYjwd68iIv3pfGeg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@opentelemetry/api': 1.9.1
 
-  '@langfuse/otel@6.1.0':
-    resolution: {integrity: sha512-zEIAvW5BxGUquGsH5Nww1vpTOFupiOz8uLzud68Rg1aF2fxyesE0fxSoi8cfxqgukIehPJPXkTqYzO8aYW5Dqw==}
+  '@langfuse/otel@6.1.1':
+    resolution: {integrity: sha512-6sX7yFL4rTpBSAJi3WdbOuz2wzJUK3wLbUI14v4nWBEeEXOEJyM5j/Y9MJlfT467KNfLxCvNVF4UCf9zzPZjNg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@opentelemetry/api': 1.9.1
@@ -1434,8 +1436,8 @@ packages:
       '@opentelemetry/otlp-exporter-base': 0.223.0
       '@opentelemetry/sdk-trace-base': ^2.0.1
 
-  '@langfuse/tracing@6.1.0':
-    resolution: {integrity: sha512-2FNcMrYFH7nT0siqWFD/4pgQV/rDgSgIaXhNWxq/BR4toFvZMkPZ+IpP5qrtdJmQTMhcW8G5kRBpi/PhTGPfgg==}
+  '@langfuse/tracing@6.1.1':
+    resolution: {integrity: sha512-+pYnZLGwsET/gG2kmsg/kFyoRE3k2Sd8lUKCPkXo6oWyWyyAdhHEVhk6ix7nZ97ehqkV5VO/9X99Tm3aayYc+Q==}
     engines: {node: '>=22'}
     peerDependencies:
       '@opentelemetry/api': 1.9.1
@@ -5204,22 +5206,22 @@ snapshots:
     transitivePeerDependencies:
       - encoding
 
-  '@langfuse/core@6.1.0(@opentelemetry/api@1.9.1)':
+  '@langfuse/core@6.1.1(@opentelemetry/api@1.9.1)':
     dependencies:
       '@opentelemetry/api': 1.9.1
 
-  '@langfuse/otel@6.1.0(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/otlp-exporter-base@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.2(@opentelemetry/api@1.9.1))':
+  '@langfuse/otel@6.1.1(@opentelemetry/api@1.9.1)(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/otlp-exporter-base@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.2(@opentelemetry/api@1.9.1))':
     dependencies:
-      '@langfuse/core': 6.1.0(@opentelemetry/api@1.9.1)
+      '@langfuse/core': 6.1.1(@opentelemetry/api@1.9.1)
       '@opentelemetry/api': 1.9.1
       '@opentelemetry/core': 2.12.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/exporter-trace-otlp-http': 0.223.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/otlp-exporter-base': 0.223.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/sdk-trace-base': 2.12.2(@opentelemetry/api@1.9.1)
 
-  '@langfuse/tracing@6.1.0(@opentelemetry/api@1.9.1)':
+  '@langfuse/tracing@6.1.1(@opentelemetry/api@1.9.1)':
     dependencies:
-      '@langfuse/core': 6.1.0(@opentelemetry/api@1.9.1)
+      '@langfuse/core': 6.1.1(@opentelemetry/api@1.9.1)
       '@opentelemetry/api': 1.9.1
 
   '@mrleebo/prisma-ast@0.13.1':

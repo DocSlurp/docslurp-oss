@@ -39,6 +39,8 @@
   },
   "pnpm": {
     "overrides": {
+      "@langfuse/otel@6.1.1>@langfuse/core": "6.1.1",
+      "@langfuse/tracing@6.1.1>@langfuse/core": "6.1.1",
       "cross-spawn": "7.1.2",
       "mongodb": "7.8.0",
       "@hono/node-server": "^2.1.13",
