@@ -483,7 +483,9 @@ export async function runDocumentStage(
       // with another strategy, never persisted as a Document failure, rethrown below.
       const error = latchedTeardownError() ?? caught;
       dropAttemptLedger();
-      if (stageName === "summary-tree" && error instanceof StaleExecutionError) throw error;
+      // A stale execution (the run ended, the document was cancelled, or a cancel stops new work: migration 0205) writes
+      // nothing more for this document, not even the progress flush below, which would publish buffered index outputs.
+      if (error instanceof StaleExecutionError) throw error;
       initializeWorkerErrorReporting();
       reportException(error, { runId: state.run.id, documentId: document.id, stage: stageName });
       // Some operations are outside retryTransaction. Report the SQLSTATE at the

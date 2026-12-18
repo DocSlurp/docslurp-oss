@@ -42,7 +42,7 @@ beforeEach(async () => {
   await db.exec(`update project_runs set status = 'processing', control_state = null where id = 'run-gone';
     update documents set status = 'processing' where id = 'd-gone';
     delete from document_run_stage_states where run_id = 'run-gone'; delete from project_run_stage_states where run_id = 'run-gone';
-    delete from vector_indexes where document_id = 'd-gone';`);
+    delete from vector_indexes where document_id = 'd-gone'; update documents set index_config_hash = null where id = 'd-gone';`);
 });
 
 async function withStore<T>(fn: (store: Store) => Promise<T>): Promise<T> {
@@ -68,6 +68,8 @@ it.each([
   ["completed", null],
   ["processing", "cancelled"],
   ["processing", "dead-letter"],
+  // Saved but never admitted (no credits or budget): only queued and processing runs take stage writes.
+  ["blocked", null],
 ] as const)("a run %s with control state %s takes no stage or document write: stale, nothing written", async (status, control) => {
   await withStore(async (store) => {
     const live = await loadRunState(store, "run-gone");
@@ -153,4 +155,32 @@ it("a delayed user cancel: the stage in flight completes, nothing new starts", a
     await expect(store.completeDocumentStage(live, "d-gone", "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
   });
   expect(await state()).toEqual({ doc: "embed", docStages: 1, runStages: 1, vectors: 0 });
+});
+
+it("a refused index completion leaves no buffered vectors behind: a later progress flush publishes nothing", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await store.startRunStage(live, "index");
+    await store.startDocumentStage(live, "d-gone", "index");
+    // The index stage buffered its registration (index-vectors), then the run was refused on policy and the document
+    // cancelled before the completion committed.
+    live.vectorIndexes.push({ documentId: "d-gone", backend: "lancedb", bucket: "b", path: "p/d-gone/m", embeddingModel: "m", dimension: 4, indexConfigHash: "h-refused" } as never);
+    await db.exec(`update project_runs set status = 'failed', control_state = 'cancel_requested' where id = 'run-gone';
+      update documents set status = 'cancelled' where id = 'd-gone';`);
+    await expect(store.completeDocumentStage(live, "d-gone", "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+    expect(live.vectorIndexes).toEqual([]);
+    await store.updateProgress(live).catch(() => undefined);
+  });
+  expect(await state()).toMatchObject({ doc: "cancelled", vectors: 0 });
+  expect((await db.query<{ h: string | null }>(`select index_config_hash as h from documents where id = 'd-gone'`)).rows[0]?.h).toBeNull();
+});
+
+it("a document stage failure never turns a cancelled document into a failed one", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
+      update documents set status = 'cancelled' where id = 'd-gone';`);
+    await store.failDocumentStage(live, "d-gone", "embed", "embedding host refused the batch").catch(() => undefined);
+  });
+  expect((await state()).doc).toBe("cancelled");
 });

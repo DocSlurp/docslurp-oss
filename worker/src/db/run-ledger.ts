@@ -1954,7 +1954,13 @@ export class PostgresRunLedger implements CheckpointStore {
         `.then(() => undefined));
       }
     } catch (error) {
-      throw staleIfRunNotLive(error);
+      const stale = staleIfRunNotLive(error);
+      // A refused completion publishes nothing later either: the document's buffered vector registrations (and the
+      // index_config_hash they carry) are dropped, so no checkpoint flushes them after the refusal.
+      if (stale instanceof StaleExecutionError && vectors.length > 0) {
+        state.vectorIndexes = state.vectorIndexes.filter((vector) => !vectors.includes(vector));
+      }
+      throw stale;
     }
     if (vectors.length > 0) {
       state.vectorIndexes = state.vectorIndexes.filter((vector) => !vectors.includes(vector));
@@ -2104,7 +2110,8 @@ export class PostgresRunLedger implements CheckpointStore {
       set status = 'failed',
           updated_at = now()
       where id = ${documentId}
-        and status not in ('completed', 'failed', 'pii_blocked')
+        -- A cancelled document stays cancelled (a superseded or user-cancelled document is never revived as failed).
+        and status not in ('completed', 'failed', 'pii_blocked', 'cancelled')
     `;
 
     state.setDocumentStage({
