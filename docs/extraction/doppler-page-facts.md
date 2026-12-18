@@ -323,6 +323,23 @@ cache). Structured extraction reads that file only at the document's own key, bo
 the lines a page's final text does not contain whole, as untrusted context between run-derived markers; evidence cites a
 furniture page only when its line was in a read. `DOCSLURP_DOPPLER_FURNITURE=off` also stops that read. They are never billed, routed on or written to the Markdown.
 
+With `DOCSLURP_PAGE_FURNITURE_SPLIT=on` (off by default while it is validated on the evaluation corpora), the same file also
+holds the page furniture the host moves out of any reader's page text (`worker/src/lib/page-furniture-split.ts`): a printed
+page label alone on an edge line ("12", "- 12 -", "Page 3 of 40"), an edge line repeated at the same edge across pages
+(exactly, keeping its first occurrence in the body, or with a number that advances with the page beside a page word), and
+explicit publisher lines at an edge (a download stamp, "Please cite this article as", an ISSN or ISBN line, and at the bottom
+edge a copyright notice, a volume and issue line or a bare DOI). Only lines peeled from a page's edges move. Structural
+Markdown never does: headings, table rows with or without outer pipes, list items, quotes, HTML, images, links, math and
+code (a fence open across a page break included). Order, invoice and other identifier numbers that advance with the page stay;
+a bare number or an "N/M" label stays when the page has little body or the number reads as a value (under a label, beside
+another figure, a year, a fraction with no plausible page total); and a page is never emptied. Doppler's lines come first, a
+page gives up at most as many lines as structured extraction's furniture context shows (four), and the split is declined
+whole when the merged file would pass its line caps or its byte budget. The file is written before the body Markdown
+(`markdown/<document>.body.md`); if the body cannot be written the file goes back to the reader's lines and the body keeps
+its furniture, so a line never leaves the body without being stored. A document whose furniture moved is not reused for a
+copy with the same bytes (the copy extracts again, with its own furniture file), and the first pass's scan OCR recovery keeps
+the OCR text's own location. Nothing moves on a run with a PII policy.
+
 ## Page router
 
 With `DOCSLURP_DOPPLER_PAGE_FACTS=use` and the v2 page router in `shadow` or `active`, the router reads its page features

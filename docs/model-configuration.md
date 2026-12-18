@@ -173,9 +173,16 @@ invoice reference) is still found. An image-only page with no text before vision
 uses the first pass's OCR text instead. Text-layer reads lose a header repeated on
 every page the same way, without any vision read: when the VM PDF provider returns
 the lines Doppler removed (`DOCSLURP_DOPPLER_FURNITURE`, on by default), those that
-the final page does not still carry are added as the same context. The Markdown,
-chunks and search are unchanged, and a run with a PII policy gets none of this
-context.
+the final page does not still carry are added as the same context. With
+`DOCSLURP_PAGE_FURNITURE_SPLIT=on` (off by default while it is validated), the host
+also moves the furniture any reader left in a PDF's page text (printed page numbers,
+running headers and footers repeated across pages, explicit publisher lines such as
+a download stamp or a copyright notice at a page edge) out of the body Markdown
+into the same furniture file, so it no longer repeats in every page, chunk and
+search hit; structured extraction reads it as page context and citations keep their
+pages. Only plain lines at a page's edges move (never headings, tables, lists,
+links, math or code), a page is never emptied, and a run with a PII policy keeps its
+furniture in the body and gets none of this context.
 
 API search and helper calls use `DOCSLURP_SEARCH_MODEL`, falling back to the
 project chat catalog's default. The environment override must be one of the
