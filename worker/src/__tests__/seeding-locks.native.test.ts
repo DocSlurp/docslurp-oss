@@ -147,6 +147,79 @@ it.skipIf(!enabled)("the init transition (project before run) never deadlocks wi
   }
 }, 60_000);
 
+/** A real settings save that tightens the project's PII policy to Block document. */
+const tightenProject = (pg: postgres.Sql, project: string) => pg.begin(async (tx) => {
+  await tx`set local lock_timeout = '30s'`;
+  await tx`update projects set pipeline = coalesce(pipeline, '{}'::jsonb) || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = ${project}`;
+}).then(() => "tightened", (error: { code?: string }) => `tighten ${error.code}`);
+
+async function seededRows(pg: postgres.Sql, run: string) {
+  const [row] = await pg<{ states: number; chunks: number; status: string }[]>`
+    select (select count(*)::int from document_run_stage_states where run_id = ${run}) as states,
+      (select count(*)::int from document_chunks where run_id = ${run}) as chunks,
+      (select status from project_runs where id = ${run}) as status`;
+  return row!;
+}
+
+it.skipIf(!enabled)("a partial run tightened against before admission is refused at the transition and nothing is seeded", async () => {
+  const pg = postgres(url, { max: 4, onnotice: () => {} });
+  const store = newStore();
+  try {
+    const ids = await seedPartialRun(pg, 5);
+    expect(await tightenProject(pg, ids.project)).toBe("tightened");
+    const state = WorkflowState.create(await store.loadRun(ids.run), []);
+    const admitted = await store.admitRun(state, { executionGeneration: "g" }).then(String, (error: { code?: string }) => error.code);
+    expect(admitted).toBe("23514");
+    expect(await seededRows(pg, ids.run)).toEqual({ states: 0, chunks: 0, status: "queued" });
+  } finally {
+    await store.close();
+    await pg.end();
+  }
+}, 60_000);
+
+it.skipIf(!enabled)("a tightening raced against seeding rolls every copy back; a refused run never holds seeded rows", async () => {
+  const pg = postgres(url, { max: 4, onnotice: () => {} });
+  const store = newStore();
+  try {
+    const ids = await seedPartialRun(pg, 3000);
+    const state = WorkflowState.create(await store.loadRun(ids.run), []);
+    expect(await store.admitRun(state, { executionGeneration: "g" })).toBe(true);
+    const seeding = store.seedReusedStageOutputs(ids.run, plan.reusedStages, owner(ids))
+      .then(() => "seeded", (error: { code?: string; name?: string }) => error.name ?? error.code);
+    // The save lands while the copies run (the seeding holds the project FOR KEY SHARE only, which a pipeline update
+    // does not wait for).
+    await sleep(50);
+    const tightened = await tightenProject(pg, ids.project);
+    expect([tightened, await seeding]).toEqual(["tightened", "RunPolicyRefusedError"]);
+    expect(await seededRows(pg, ids.run)).toEqual({ states: 0, chunks: 0, status: "processing" });
+  } finally {
+    await store.close();
+    await pg.end();
+  }
+}, 120_000);
+
+it.skipIf(!enabled)("a tightening after the copies commit lands mid-run: the admitted run keeps its seeded rows and its first-start write", async () => {
+  const pg = postgres(url, { max: 4, onnotice: () => {} });
+  const store = newStore();
+  try {
+    const ids = await seedPartialRun(pg, 5);
+    const state = WorkflowState.create(await store.loadRun(ids.run), []);
+    expect(await store.admitRun(state, { executionGeneration: "g", shardDemand: 3 })).toBe(true);
+    expect(await store.seedReusedStageOutputs(ids.run, plan.reusedStages, owner(ids))).toEqual({ seededDocuments: 5, unavailable: [] });
+    expect(await tightenProject(pg, ids.project)).toBe("tightened");
+    // The same activity's init write is not a transition, so the fence does not fire; it still replaces the stats.
+    state.run.stats = { ...(state.run.stats ?? {}), marker: 1 } as never;
+    await store.updateProgress(state, { executionGeneration: "g", admitted: true });
+    const [run] = await pg<{ status: string; shard_demand: number | null; marker: number | null }[]>`
+      select status, shard_demand, (stats->>'marker')::int as marker from project_runs where id = ${ids.run}`;
+    expect(run).toEqual({ status: "processing", shard_demand: 3, marker: 1 });
+    expect((await seededRows(pg, ids.run)).states).toBe(5 * plan.reusedStages.filter((stage) => stage !== "quarantine").length);
+  } finally {
+    await store.close();
+    await pg.end();
+  }
+}, 60_000);
+
 // Registered only when asked (NATIVE_PG_BENCH=1): CI's native job fails on any skipped test.
 if (process.env.NATIVE_PG_BENCH === "1" && url !== "") it("benchmark: seeding BENCH_DOCS documents", async () => {
   const pg = postgres(url, { max: 4, onnotice: () => {} });

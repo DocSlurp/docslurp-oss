@@ -126,6 +126,8 @@ describe("PII-blocked documents in the run lifecycle", () => {
   });
 
   it("a clean rescan lifts an earlier block and clears the PII metadata", async () => {
+    // A rescan in a live run (the first test completed run-1; a finished run takes no more stage writes).
+    await db.exec(`update project_runs set status = 'processing' where id = 'run-1'`);
     await db.exec(`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata)
         values ('d-rescan', 'o1', 'u1', 'w', 'run-1', 'r.pdf', 'application/pdf', 'k3', 'pii_blocked', 1, '{"pii": {"blocked": true}, "keep": 1}');
@@ -149,6 +151,8 @@ describe("PII-blocked documents in the run lifecycle", () => {
   });
 
   it("page-scoped withholding: a blocked document rescanned with one PII page becomes processable, its pages recorded", async () => {
+    // A rescan in a live run (the first test completed run-1; a finished run takes no more stage writes).
+    await db.exec(`update project_runs set status = 'processing' where id = 'run-1'`);
     await db.exec(`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata)
         values ('d-pages', 'o1', 'u1', 'w', 'run-1', 'p.pdf', 'application/pdf', 'k5', 'pii_blocked', 5, '{"pii": {"blocked": true}}');
@@ -225,6 +229,8 @@ describe("PII-blocked documents in the run lifecycle", () => {
   });
 
   it("a PII rescan withdraws early keyword search until embed rewrites the chunks", async () => {
+    // A rescan in a live run (the first test completed run-1; a finished run takes no more stage writes).
+    await db.exec(`update project_runs set status = 'processing' where id = 'run-1'`);
     await db.exec(`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, lexical_searchable_at)
         values ('d-early', 'o1', 'u1', 'w', 'run-1', 'e.pdf', 'application/pdf', 'k4', 'graph-enrich', 1, now());

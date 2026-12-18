@@ -14,6 +14,21 @@ export class StaleExecutionError extends Error {
   }
 }
 
+/**
+ * The run ended (failed, completed or cancelled) or has a cancel requested or is dead-lettered: raised by
+ * docslurp_assert_run_live (migration 0205) inside a stage or document write. The same thing as a stale execution: the
+ * workflow that sent it no longer owns any write to the run.
+ */
+export function isRunNotLiveError(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  return e?.code === "55000" && typeof e.message === "string" && e.message.includes("is no longer running; its execution is stale");
+}
+
+/** Rethrows a run-not-live refusal as a StaleExecutionError; any other error unchanged. */
+export function staleIfRunNotLive(error: unknown): unknown {
+  return isRunNotLiveError(error) ? new StaleExecutionError({ cause: error }) : error;
+}
+
 /** Lock before init/terminal writes, in the SAME transaction as those writes.
  * Never claims ownership: only the server's creation/restart intent may do that.
  * Null matches only null, preserving old histories without granting them owned runs.

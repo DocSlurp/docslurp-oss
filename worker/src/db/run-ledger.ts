@@ -1,12 +1,12 @@
 import { pageCountsFinal, RUN_MILESTONE_COLUMNS, type RunMilestone, type RunMilestoneExtra, type RunMilestoneHit } from "../pipeline/run-milestones.js";
 import { buildRunCompletedEvent } from "../pipeline/run-ledger.js";
 import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
-import { assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
+import { assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError, staleIfRunNotLive } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
-import { assertRunPolicyCoversProject, checkRunPolicyLocked, keepUnknownPiiDetectors, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
+import { assertRunPolicyCoversProject, checkRunPolicyLocked, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
@@ -581,8 +581,40 @@ export class PostgresRunLedger implements CheckpointStore {
     `;
   }
 
-  async updateProgress(state: WorkflowState, init?: { executionGeneration?: string; shardDemand?: number }): Promise<void> {
+  /**
+   * A partial run's queued-to-processing transition, taken before any reused output is seeded: the run admission fence
+   * (0203, the project locked FOR SHARE) decides first, so a settings change can never land between a committed copy and
+   * the transition and leave a refused run holding seeded rows. A tightening after this lands mid-run (the seeding's own
+   * checks still refuse it before commit). Returns whether this call made the transition, so the init progress write
+   * that follows still treats the start as the first one. Throws StaleExecutionError for an obsolete or held run.
+   */
+  async admitRun(state: WorkflowState, init: { executionGeneration?: string; shardDemand?: number }): Promise<boolean> {
+    const [row] = await this.sql<{ admitted: boolean }[]>`
+      with project as (
+        select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share
+      ),
+      prior as (select status from project_runs where id = ${state.run.id})
+      update project_runs set status = 'processing',
+        shard_demand = case when project_runs.status = 'processing'
+          then shard_demand
+          else coalesce(${init.shardDemand ?? null}, shard_demand) end,
+        updated_at = now()
+      where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
+        and project_id = ${state.run.projectId ?? null}
+        and execution_generation is not distinct from ${init.executionGeneration ?? null}
+        and status in ('queued', 'processing')
+        and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
+        and exists (select 1 from project)
+      returning (select status from prior) = 'queued' as admitted
+    `;
+    if (!row) throw new StaleExecutionError();
+    return row.admitted === true;
+  }
+
+  async updateProgress(state: WorkflowState, init?: { executionGeneration?: string; shardDemand?: number; admitted?: boolean }): Promise<void> {
     if (init) {
+      // admitRun made the transition in this start: the write below is still the first start's (stats replaced).
+      const resumed = init.admitted === true ? this.sql`false` : this.sql`project_runs.status = 'processing'`;
       // Init has no paid usage to settle. Refuse the entire write when obsolete,
       // terminal, or cancelled, rather than allowing a late snapshot to revive it.
       // Existing artifacts win: a delayed/retried init must never wipe keys
@@ -595,11 +627,11 @@ export class PostgresRunLedger implements CheckpointStore {
           select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share
         )
         update project_runs set status = 'processing',
-          stats = case when project_runs.status = 'processing'
+          stats = case when ${resumed}
             then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
             else ${this.toJson(state.run.stats ?? {})}::jsonb end,
           artifacts = ${this.toJson(state.artifacts)}::jsonb || coalesce(project_runs.artifacts, '{}'::jsonb),
-          shard_demand = case when project_runs.status = 'processing'
+          shard_demand = case when ${resumed}
             then shard_demand
             else coalesce(${init.shardDemand ?? null}, shard_demand) end,
           updated_at = now()
@@ -1483,6 +1515,8 @@ export class PostgresRunLedger implements CheckpointStore {
     state.refreshStats();
 
     const prelude = (client: Sql<Record<string, unknown>>) => [
+      // A run that ended or is being cancelled starts no stage (migration 0205): a workflow that outlived its run stops here.
+      client`select docslurp_assert_run_live(${state.run.id})`,
       client`
         insert into project_run_stage_states (run_id, stage_name, status, attempts, stats, started_at, updated_at)
         values (${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now())
@@ -1507,7 +1541,8 @@ export class PostgresRunLedger implements CheckpointStore {
           await assertPlanningOwnership(tx, owner);
           await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit });
         });
-      } catch (error) {
+      } catch (caught) {
+        const error = staleIfRunNotLive(caught);
         if (error instanceof StaleExecutionError) {
           await this.settleLateUsage(state, owner);
         }
@@ -1515,7 +1550,7 @@ export class PostgresRunLedger implements CheckpointStore {
       }
       for (const commit of afterCommit) commit();
     } else {
-      await this.writeProgress(state, prelude);
+      await this.writeProgress(state, prelude).catch((error: unknown) => { throw staleIfRunNotLive(error); });
     }
 
     await this.appendEvent({
@@ -1740,8 +1775,9 @@ export class PostgresRunLedger implements CheckpointStore {
           -- Its LanceDB text rows are that attempt's too (documents.lexical_index_key, migration 20261127T2148).
           ${lexicalKey ? this.sql`lexical_index_key = case when ${stage} in ('pii-detect', 'embed') then null else lexical_index_key end,` : this.sql``}
           updated_at = now()
-      where id = ${documentId}
-    `.then(() => undefined));
+      -- A run that ended or is being cancelled revives no document (migration 0205; evaluated once, an InitPlan).
+      where id = ${documentId} and (select docslurp_assert_run_live(${state.run.id})) = 1
+    `.then(() => undefined)).catch((error: unknown) => { throw staleIfRunNotLive(error); });
 
     state.setDocumentStage({
       runId: state.run.id,
@@ -1810,103 +1846,111 @@ export class PostgresRunLedger implements CheckpointStore {
             updated_at = now()
         where run_id = ${state.run.id} and document_id = ${documentId} and stage_name = ${stage}`;
     let cutover: CanonicalReplacement[] = [];
-    if (completesDocument) {
-      // A per-document run charges the document's Fast pages in the transaction that makes it searchable, first-pass shards
-      // included: once the document is completed it is served, so its charge cannot wait for a later stage the run may never
-      // reach (cancelled, failed, paused). The id is `fast:<run>:<document>`, so the ordinary loop indexing it again charges nothing.
-      // The document's buffered OCR and Rich read charges are persisted first, in the same transaction (their own ids, on conflict
-      // do nothing), so the Fast statement sees only persisted reads and a crash after commit leaves no page uncharged.
-      // A run has an organization (chargeDocumentsFastStatement logs and charges nothing without one).
-      const chargesFast = runChargesFastPerDocument(state.artifactLedger);
-      cutover = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
-        let fastCharge = false;
-        const readBatch = chargesFast ? state.usageLedger.takeRichPageCharges(documentId) : null;
-        let readFrom = 0;
-        let readTo = 0;
-        let readCost: (results: readonly unknown[][]) => number = () => 0;
-        let readCredits = 0;
-        let supersedeIndex = 0;
-        const results = await pipelineTransaction(this.sql, (client) => {
-          const statements: PendingQuery<any>[] = [
-            // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
-            // and documents rows that a sibling document's checkpoint (same state) writes after the run row too, and it
-            // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
-            // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
-            // FOR KEY SHARE locks foreign-key checks take.
-            client`select 1 from project_runs where id = ${state.run.id} for no key update`,
-            ...this.vectorIndexStatements(vectors, client),
-            stageStateUpdate(client),
-            client`
-            update documents d
-            set status = case
-                  when status = 'pii_blocked' then status
-                  when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
-                  else 'completed'
-                end,
-                updated_at = now()
-                ${runStampsIngestVersion(state.run.kind)
-                  ? completingDocumentStamp(client, state.run.id, runReusesExtraction(state.run.pipeline) ? "inherited" : "extracted")
-                  : client``}
-            where d.id = ${documentId}`,
-            // The document's page extract records get their one final row per page, in the transaction that publishes it
-            // (after the documents UPDATE above, which holds the document's row lock: documents first, then extract rows).
-            ...(state.run.orgId ? finalizePageExtracts(client, { orgId: state.run.orgId, runId: state.run.id, documentIds: [documentId] }) : []),
-            supersededInThisTransactionQuery(client, [documentId]),
-          ];
-          supersedeIndex = statements.length - 1;
-          if (readBatch && readBatch.events.length > 0) {
-            const usage = runUsageEventStatements({ client, state, usageEvents: readBatch.events });
-            readFrom = statements.length;
-            statements.push(...usage.statements);
-            readTo = statements.length;
-            readCost = usage.cost;
-          }
-          // After the documents UPDATE (which completes the document and holds its row lock); the usage insert's statement
-          // trigger then takes the run row (0056), the order every checkpoint and charge keeps.
-          const statement = chargesFast ? chargeDocumentsFastStatement(client, state, { documentId }, { accrue: true }) : null;
-          fastCharge = statement !== null;
-          if (statement) statements.push(statement);
-          return statements;
-        }, async (client, rows) => {
-          // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
-          readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
-          if (readCredits > 0) {
-            await client`update project_runs set spend_unchecked_credits = spend_unchecked_credits + ${readCredits} where id = ${state.run.id}`;
-            if (state.run.orgId) await client`update credit_leases set consumed = consumed + ${readCredits}, updated_at = now()
-              where holder_kind = 'run' and holder_id = ${state.run.id} and org_id = ${state.run.orgId}`;
-          }
+    // A run that ended or is being cancelled completes nothing (docslurp_assert_run_live, migration 0205): stale.
+    try {
+      if (completesDocument) {
+        // A per-document run charges the document's Fast pages in the transaction that makes it searchable, first-pass shards
+        // included: once the document is completed it is served, so its charge cannot wait for a later stage the run may never
+        // reach (cancelled, failed, paused). The id is `fast:<run>:<document>`, so the ordinary loop indexing it again charges nothing.
+        // The document's buffered OCR and Rich read charges are persisted first, in the same transaction (their own ids, on conflict
+        // do nothing), so the Fast statement sees only persisted reads and a crash after commit leaves no page uncharged.
+        // A run has an organization (chargeDocumentsFastStatement logs and charges nothing without one).
+        const chargesFast = runChargesFastPerDocument(state.artifactLedger);
+        cutover = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
+          let fastCharge = false;
+          const readBatch = chargesFast ? state.usageLedger.takeRichPageCharges(documentId) : null;
+          let readFrom = 0;
+          let readTo = 0;
+          let readCost: (results: readonly unknown[][]) => number = () => 0;
+          let readCredits = 0;
+          let supersedeIndex = 0;
+          const results = await pipelineTransaction(this.sql, (client) => {
+            const statements: PendingQuery<any>[] = [
+              // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
+              // and documents rows that a sibling document's checkpoint (same state) writes after the run row too, and it
+              // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
+              // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
+              // FOR KEY SHARE locks foreign-key checks take.
+              client`select 1 from project_runs where id = ${state.run.id} for no key update`,
+              // Under that lock: a run that ended or is being cancelled publishes nothing (migration 0205).
+              client`select docslurp_assert_run_live(${state.run.id})`,
+              ...this.vectorIndexStatements(vectors, client),
+              stageStateUpdate(client),
+              client`
+              update documents d
+              set status = case
+                    when status = 'pii_blocked' then status
+                    when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
+                    else 'completed'
+                  end,
+                  updated_at = now()
+                  ${runStampsIngestVersion(state.run.kind)
+                    ? completingDocumentStamp(client, state.run.id, runReusesExtraction(state.run.pipeline) ? "inherited" : "extracted")
+                    : client``}
+              where d.id = ${documentId}`,
+              // The document's page extract records get their one final row per page, in the transaction that publishes it
+              // (after the documents UPDATE above, which holds the document's row lock: documents first, then extract rows).
+              ...(state.run.orgId ? finalizePageExtracts(client, { orgId: state.run.orgId, runId: state.run.id, documentIds: [documentId] }) : []),
+              supersededInThisTransactionQuery(client, [documentId]),
+            ];
+            supersedeIndex = statements.length - 1;
+            if (readBatch && readBatch.events.length > 0) {
+              const usage = runUsageEventStatements({ client, state, usageEvents: readBatch.events });
+              readFrom = statements.length;
+              statements.push(...usage.statements);
+              readTo = statements.length;
+              readCost = usage.cost;
+            }
+            // After the documents UPDATE (which completes the document and holds its row lock); the usage insert's statement
+            // trigger then takes the run row (0056), the order every checkpoint and charge keeps.
+            const statement = chargesFast ? chargeDocumentsFastStatement(client, state, { documentId }, { accrue: true }) : null;
+            fastCharge = statement !== null;
+            if (statement) statements.push(statement);
+            return statements;
+          }, async (client, rows) => {
+            // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
+            readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
+            if (readCredits > 0) {
+              await client`update project_runs set spend_unchecked_credits = spend_unchecked_credits + ${readCredits} where id = ${state.run.id}`;
+              if (state.run.orgId) await client`update credit_leases set consumed = consumed + ${readCredits}, updated_at = now()
+                where holder_kind = 'run' and holder_id = ${state.run.id} and org_id = ${state.run.orgId}`;
+            }
+          });
+          readBatch?.commit();
+          const tail = supersedeIndex;
+          if (fastCharge) noteDocumentsFastCharge(state, results.at(-1) as DocumentFastChargeRow[]);
+          if (state.run.orgId) logFinalizeOutcome(results.at(tail - 1) as Array<{ run_found: number; changed: number }>, { runId: state.run.id, documentIds: [documentId] });
+          return mapSuperseded(results.at(tail) as Parameters<typeof mapSuperseded>[0]);
         });
-        readBatch?.commit();
-        const tail = supersedeIndex;
-        if (fastCharge) noteDocumentsFastCharge(state, results.at(-1) as DocumentFastChargeRow[]);
-        if (state.run.orgId) logFinalizeOutcome(results.at(tail - 1) as Array<{ run_found: number; changed: number }>, { runId: state.run.id, documentIds: [documentId] });
-        return mapSuperseded(results.at(tail) as Parameters<typeof mapSuperseded>[0]);
-      });
-    } else if (geoFinalSource) {
-      const source = geoFinalSource;
-      await retryTransaction(`complete-geo-stage run=${state.run.id}`, () => pipelineTransaction(this.sql, client => [
-        client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
-          ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
-          ${this.toJson(source.features)}::jsonb)`,
-        stageStateUpdate(client),
-      ]).then(() => undefined));
-    } else {
-      // Another stage's checkpoint row cannot change what `indexedInRun` reads (the 'index' row),
-      // so the stage state and the document status land in one statement: one commit, one round trip.
-      await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, () => this.sql`
-        with checkpoint as (
-          ${stageStateUpdate(this.sql)}
-          returning 1
-        )
-        update documents
-        set status = case
-              when status = 'pii_blocked' then status
-              when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
-              else ${stage}
-            end,
-            updated_at = now()
-        where id = ${documentId}
-      `.then(() => undefined));
+      } else if (geoFinalSource) {
+        const source = geoFinalSource;
+        await retryTransaction(`complete-geo-stage run=${state.run.id}`, () => pipelineTransaction(this.sql, client => [
+          client`select docslurp_assert_run_live(${state.run.id})`,
+          client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
+            ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
+            ${this.toJson(source.features)}::jsonb)`,
+          stageStateUpdate(client),
+        ]).then(() => undefined));
+      } else {
+        // Another stage's checkpoint row cannot change what `indexedInRun` reads (the 'index' row),
+        // so the stage state and the document status land in one statement: one commit, one round trip.
+        await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, () => this.sql`
+          with checkpoint as (
+            ${stageStateUpdate(this.sql)}
+            returning 1
+          )
+          update documents
+          set status = case
+                when status = 'pii_blocked' then status
+                when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
+                else ${stage}
+              end,
+              updated_at = now()
+          where id = ${documentId} and (select docslurp_assert_run_live(${state.run.id})) = 1
+        `.then(() => undefined));
+      }
+    } catch (error) {
+      throw staleIfRunNotLive(error);
     }
     if (vectors.length > 0) {
       state.vectorIndexes = state.vectorIndexes.filter((vector) => !vectors.includes(vector));
@@ -2255,7 +2299,9 @@ export class PostgresRunLedger implements CheckpointStore {
       const client = tx as unknown as typeof this.sql;
       // Nothing is seeded for a run whose own policy no longer covers its project's: checked locked above, now (unlocked,
       // to fail before any copy) and again right before commit (unlocked), so a tightening committed during the copies
-      // rolls them all back. One committing after that read lands mid-run: the run finishes under its admitted policy.
+      // rolls them all back. The run was already admitted (startRun's admitRun, the 0203 fence, runs before seeding), so
+      // one committing after that last read lands mid-run: the run finishes under its admitted policy, and no refused
+      // run is ever left holding seeded rows.
       await assertRunPolicyCoversProject(client as never, runId);
       const docs = await client<{
         id: string;
@@ -2449,7 +2495,8 @@ function mapRun(row: ProjectRunRow): ProjectRun {
     // chart export below the intelligent rung keeps its free tier. Every stage reads this pipeline. DOCSLURP_DISABLE
     // lowers it last (`ai`: smart runs as balanced without rescue reads; `ai-rescue`; `charts`/`charts-ai`).
     // Detectors this build does not know stay in the list, so the PII scan refuses to run without them (run-policy.ts).
-    pipeline: keepUnknownPiiDetectors(row.pipeline, applyKillSwitchesToPipeline(applyLadderLimits(applyPrivateModelMode({ ...applyDefaultVisionOverride(normalizeStoredPipelineFeatures(row.pipeline ?? defaultPipelineFeatures, `run ${row.id}`)), ...runModelModeStamp(row.pipeline) })), process.env)),
+    // normalizeStoredPipelineFeatures keeps an enabled policy's unknown detectors, so pii-detect refuses to scan a subset.
+    pipeline: applyKillSwitchesToPipeline(applyLadderLimits(applyPrivateModelMode({ ...applyDefaultVisionOverride(normalizeStoredPipelineFeatures(row.pipeline ?? defaultPipelineFeatures, `run ${row.id}`)), ...runModelModeStamp(row.pipeline) })), process.env),
     error: row.error,
     stats: row.stats ?? {},
     artifacts: row.artifacts ?? {},

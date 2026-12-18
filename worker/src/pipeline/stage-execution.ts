@@ -90,6 +90,8 @@ export type StageExecutionStore = Pick<
   | "markRunMilestone"
 > & {
   admitVisionStageSpend?: Store["admitVisionStageSpend"];
+  /** A partial run's queued-to-processing transition before seeding (RunLedger.admitRun). Test stores may omit it. */
+  admitRun?: Store["admitRun"];
   readonly pageTasks: Pick<Store["pageTasks"], "completed">;
   readonly notifications: Pick<Store["notifications"], "triggerRunEmails">;
   /** Whether every live worker advertises `capability` (Store.fleetAdvertises): a run's billing rules are pinned from it. */
@@ -299,7 +301,27 @@ export function createStageExecution(deps: {
     // at the processing transition below, and seeding re-checks under the project lock.
     await refuseWeakRunPolicy(() => store.assertRunPolicyCoversProject(input.runId));
     const plan = compilePipelinePlan(state.run.pipeline);
+    const documentIds = state.documents.map((document) => document.id);
+    const documentPages = state.documents.map((document) => Math.max(1, document.pageCount || 1));
+    const initialQuarantineDemand = input.initialQuarantineSharding
+      ? planDocumentShards(documentIds, documentPages, quarantineShardOptions(input.initialQuarantineSharding)).length
+      : 0;
+    const shardDemand = initialQuarantineDemand > 1 ? { shardDemand: initialQuarantineDemand } : {};
+    // The admission fence refused the run: its privacy or PII policy no longer covers the project's. Retrying cannot
+    // change that; the run fails now and its documents are reprocessed in full under the project's policy. Classified
+    // again first: a project policy this build cannot rank (changed since the check above) is waited out, and one that
+    // covers again is retried.
+    const classifyAdmissionRefusal = async (error: unknown): Promise<never> => {
+      if (isRunPolicyAdmissionRefusal(error)) await refuseWeakRunPolicy(() => store.assertRunPolicyCoversProject(input.runId));
+      throw error;
+    };
+    let admitted = false;
     if (plan.reusedStages.length > 0) {
+      // A partial run is admitted (queued to processing, through the 0203 fence) before anything is seeded, so a settings
+      // change cannot commit between the copies and the transition and leave a refused run holding them.
+      if (store.admitRun) {
+        admitted = await store.admitRun(state, { executionGeneration: input.executionGeneration, ...shardDemand }).catch(classifyAdmissionRefusal);
+      }
       await refuseWeakRunPolicy(() => seedReusedStages(input.runId, plan, { runId: input.runId, orgId: state.run.orgId!, projectId: state.run.projectId!, executionGeneration: input.executionGeneration }));
       state = await loadRunState(store, input.runId, loadOptions);
       stageStates = undefined;
@@ -331,26 +353,11 @@ export function createStageExecution(deps: {
     state.run.status = "processing";
     state.totalStages = input.totalStages;
     state.refreshStats();
-    const documentIds = documents.map((document) => document.id);
-    const documentPages = documents.map((document) => Math.max(1, document.pageCount || 1));
-    const initialQuarantineDemand = input.initialQuarantineSharding
-      ? planDocumentShards(documentIds, documentPages, quarantineShardOptions(input.initialQuarantineSharding)).length
-      : 0;
     await store.updateProgress(state, {
       executionGeneration: input.executionGeneration,
-      ...(initialQuarantineDemand > 1 ? { shardDemand: initialQuarantineDemand } : {}),
-    }).catch(async (error: unknown) => {
-      // The run admission fence refused to start it: its privacy or PII policy no longer covers the project's. Retrying
-      // cannot change that; the run fails now and its documents are reprocessed in full under the project's policy.
-      // Classified again first: a project policy this build cannot rank (changed since the check above) is waited out,
-      // and one that covers again is retried.
-      if (isRunPolicyAdmissionRefusal(error)) {
-        await refuseWeakRunPolicy(() => store.assertRunPolicyCoversProject(input.runId));
-        // It covers again (the project changed back since): an ordinary retry.
-        throw error;
-      }
-      throw error;
-    });
+      ...shardDemand,
+      ...(admitted ? { admitted } : {}),
+    }).catch(classifyAdmissionRefusal);
 
     // Log cost forecast
     const forecast = forecastRunCost(documents, state.run.pipeline);
