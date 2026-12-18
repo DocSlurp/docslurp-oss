@@ -40,7 +40,7 @@
   "pnpm": {
     "overrides": {
       "cross-spawn": "7.1.2",
-      "mongodb": "7.9.0",
+      "mongodb@>=6.7.0 <7.9.0": "^7.9.0",
       "@hono/node-server": "^2.1.6",
       "fast-xml-parser": "^5.5.11",
       "hono": "^4.13.16",
@@ -66,7 +66,7 @@
       "jose": "^6.2.15",
       "onnxruntime-node@1.19.2": "1.30.0",
       "terser": "^5.51.4",
-      "semver@^7": "^7.8.6"
+      "semver@>=7.0.0 <7.8.6": "^7.8.6"
     },
     "onlyBuiltDependencies": [
       "@prisma/engines",

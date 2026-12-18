@@ -6,7 +6,7 @@ settings:
 
 overrides:
   cross-spawn: 7.1.2
-  mongodb: 7.9.0
+  mongodb@>=6.7.0 <7.9.0: ^7.9.0
   '@hono/node-server': ^2.1.6
   fast-xml-parser: ^5.5.11
   hono: ^4.13.16
@@ -32,7 +32,7 @@ overrides:
   jose: ^6.2.15
   onnxruntime-node@1.19.2: 1.30.0
   terser: ^5.51.4
-  semver@^7: ^7.8.6
+  semver@>=7.0.0 <7.8.6: ^7.8.6
 
 patchedDependencies:
   postgres@3.4.9:
@@ -484,7 +484,7 @@ packages:
     peerDependencies:
       '@better-auth/core': ^1.7.29
       '@better-auth/utils': ^0.4.2 || ^0.5.0
-      mongodb: 7.9.0
+      mongodb: ^7.9.0
     peerDependenciesMeta:
       mongodb:
         optional: true
@@ -2440,7 +2440,7 @@ packages:
       '@tanstack/solid-start': ^1.0.0
       drizzle-kit: '>=0.31.4 || >=1.0.0-beta.1'
       drizzle-orm: ^0.45.2 || >=1.0.0-rc.1 <2.0.0
-      mongodb: 7.9.0
+      mongodb: ^7.9.0
       mysql2: ^3.24.4
       next: ^14.0.0 || ^15.0.0 || ^16.0.0
       pg: ^8.0.0
