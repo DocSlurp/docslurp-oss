@@ -783,7 +783,10 @@ export async function materializePageRange(
       // mistake the missing rows for a lost claim.
       // FOR NO KEY UPDATE, the lock a completion's documents UPDATE takes: this publication (and its page extract finalization)
       // serializes with the document's completion. Lock order: the document row, then its page rows, then extract rows.
-      const [exists] = await client`select materialization_generation, source_materialization_blocked from documents where id = ${documentId} for no key update`;
+      // The run must still be live (migration 0205): a run that was cancelled, blocked, failed or deleted meanwhile publishes no
+      // vector, page or chunk. Checked in the same statement, before any write.
+      const [exists] = await client`select materialization_generation, source_materialization_blocked, docslurp_assert_run_live(${claimedBy}) as live
+        from documents where id = ${documentId} for no key update`;
       if (!exists) throw new DocumentNotFoundError(documentId);
       const sourceInvalidated = exists.source_materialization_blocked || exists.materialization_generation !== sourceVersion.materialization_generation;
       // The revocation is durable even if subsequent page locking/refusal fails.

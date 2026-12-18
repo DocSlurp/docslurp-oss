@@ -557,6 +557,9 @@ export async function runDocumentStage(
     // billed even though the Document reruns, and stage-execution's
     // interruption path rethrows without a flush. Best-effort so a failing
     // store (often the very infrastructure error) never masks the cause.
+    // The document's own vector registrations are not: they publish only with its index completion (completeDocumentStage),
+    // and the rerun registers them again. A flush that carried them would publish an unfinished (or cancelled) document.
+    state.vectorIndexes = state.vectorIndexes.filter((vector) => vector.documentId !== document.id);
     if (state.store) {
       await state.store.updateProgress(state).catch((flushError: unknown) => console.warn(
         `[checkpoint-debug] document=${document.id} stage=${stageName} interrupted progress flush failed: ` +
