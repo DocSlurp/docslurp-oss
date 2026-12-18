@@ -1516,10 +1516,11 @@ export class PostgresRunLedger implements CheckpointStore {
 
     const prelude = (client: Sql<Record<string, unknown>>) => [
       // A run that ended or is being cancelled starts no stage (migration 0205): a workflow that outlived its run stops here.
-      client`select docslurp_assert_run_live(${state.run.id})`,
+      // The guard gates the insert's one row, so it costs no statement of its own.
       client`
         insert into project_run_stage_states (run_id, stage_name, status, attempts, stats, started_at, updated_at)
-        values (${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now())
+        select ${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
+        where docslurp_assert_run_live(${state.run.id}) = 1
         on conflict (run_id, stage_name) do update
         set status = 'processing',
             attempts = project_run_stage_states.attempts + 1,
@@ -1871,9 +1872,9 @@ export class PostgresRunLedger implements CheckpointStore {
               // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
               // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
               // FOR KEY SHARE locks foreign-key checks take.
-              client`select 1 from project_runs where id = ${state.run.id} for no key update`,
-              // Under that lock: a run that ended or is being cancelled publishes nothing (migration 0205).
-              client`select docslurp_assert_run_live(${state.run.id})`,
+              // Under that lock (the locking subquery runs first): a run that ended or is being cancelled publishes nothing
+              // (migration 0205), in the same statement.
+              client`select docslurp_assert_run_live(locked.id) from (select id from project_runs where id = ${state.run.id} for no key update) locked`,
               ...this.vectorIndexStatements(vectors, client),
               stageStateUpdate(client),
               client`
@@ -1925,10 +1926,10 @@ export class PostgresRunLedger implements CheckpointStore {
       } else if (geoFinalSource) {
         const source = geoFinalSource;
         await retryTransaction(`complete-geo-stage run=${state.run.id}`, () => pipelineTransaction(this.sql, client => [
-          client`select docslurp_assert_run_live(${state.run.id})`,
+          // The guard gates the commit (a one-time filter, evaluated first).
           client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
             ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
-            ${this.toJson(source.features)}::jsonb)`,
+            ${this.toJson(source.features)}::jsonb) where docslurp_assert_run_live(${state.run.id}) = 1`,
           stageStateUpdate(client),
         ]).then(() => undefined));
       } else {
