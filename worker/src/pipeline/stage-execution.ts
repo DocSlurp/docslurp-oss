@@ -399,7 +399,9 @@ export function createStageExecution(deps: {
       artifacts,
       preloaded: runtime.preloaded,
     });
-    state.executionGeneration = input.executionGeneration;
+    // The activity's own execution when it names one; otherwise the run's, as loadRunState read it (never undefined,
+    // which would match no owned run and refuse every stage write).
+    if (input.executionGeneration !== undefined) state.executionGeneration = input.executionGeneration;
     if (stageName === "summary-tree" && (state.executionGeneration ?? null) !== (state.run.executionGeneration ?? null)) {
       throw new StaleExecutionError();
     }

@@ -2598,8 +2598,13 @@ function toDate(value: string | Date): Date {
 /**
  * The run's current execution is the state's: `exists`, against the run row (a primary-key read in the caller's own
  * statement). A superseded attempt (another execution generation) writes no stage row.
+ *
+ * FOR KEY SHARE: every rotation of the generation (recover, resumeFailed, resumeCompletedWithFailures) holds the run
+ * row FOR UPDATE, so this waits for it and rechecks the generation on the committed row (READ COMMITTED), instead of
+ * reading the generation from before the rotation and writing into the new execution. It never waits for the FOR NO
+ * KEY UPDATE that checkpoints and stage completions hold.
  */
 function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
   return (client) => client`exists (select 1 from project_runs where id = ${state.run.id}
-    and execution_generation is not distinct from ${state.executionGeneration ?? null}::text)`;
+    and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for key share)`;
 }

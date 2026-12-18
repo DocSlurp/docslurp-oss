@@ -209,6 +209,43 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
     }
   }, 30_000);
 
+  it("a stage completion or failure racing an uncommitted generation rotation waits for it and writes nothing (R17 MED-1)", async () => {
+    const before = await generationOf();
+    const unredacted = "s3://b/refslock/stage/racing-unredacted.md";
+    try {
+      await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
+      const late = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
+      late.executionGeneration = "gen-1";
+      late.stage = "extract-markdown";
+      await store.startDocumentStage(late, refsDoc, "extract-markdown");
+      for (const write of [
+        () => store.completeDocumentStage(late, refsDoc, "extract-markdown", unredacted, {}),
+        () => store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", unredacted),
+      ]) {
+        await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
+        const rotator = await pg.reserve();
+        try {
+          // As recover and resumeFailed do: the run row FOR UPDATE, then a new generation, not yet committed.
+          await rotator`begin`;
+          await rotator`select id from project_runs where id = ${refsRun} for update`;
+          await rotator`update project_runs set execution_generation = 'gen-2' where id = ${refsRun}`;
+          const written = write().then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+          expect(await Promise.race([written, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 500))])).toBe("waiting");
+          await rotator`commit`;
+          expect(await written).toBe("stale");
+        } finally {
+          await rotator`rollback`.catch(() => undefined);
+          rotator.release();
+        }
+      }
+      expect(await pg`select uri from document_artifact_refs where document_id = ${refsDoc}`).toHaveLength(0);
+      expect(await pg`select stage_name, artifact_uri from document_run_stage_states where run_id = ${refsRun}`)
+        .toEqual([{ stage_name: "extract-markdown", artifact_uri: null }]);
+    } finally {
+      await pg`update project_runs set execution_generation = ${before} where id = ${refsRun}`;
+    }
+  }, 30_000);
+
   // A delete of several documents and a write over the same documents: the writer locks them in id order, as the
   // delete below does, so one waits for the other instead of each holding a document the other needs.
   for (const [name, write] of [
