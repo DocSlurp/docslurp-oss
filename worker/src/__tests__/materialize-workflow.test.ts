@@ -35,8 +35,6 @@ const LONG = "Quarterly revenue grew steadily across every region this period, d
 
 beforeAll(async () => {
   db = await createMigratedDatabase();
-  // The tests set project 'w''s policy directly, as the explicit settings edit does (migration 0206): one PGlite session.
-  await db.exec(`select set_config('docslurp.pii_policy_edit', 'w', false)`);
   await db.exec(`
     insert into "user"(id, name, email) values ('u1', 'A', 'a@x');
     insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'Org', 'org', 'u1');

@@ -138,7 +138,6 @@ it("the fence also checks a pipeline rewrite and a move back into queued or proc
     INSERT INTO projects (id, org_id, user_id, name, pipeline) VALUES ('fence-p', 'fence-o', 'fence-u', 'P', '{}');
     INSERT INTO project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, monthly_reservation_cents)
       VALUES ('fence-r', 'fence-o', 'fence-u', 'fence-p', 'upload', 'failed', 'embed', '{"piiPolicy":{"enabled":true,"action":"flag_for_review"}}', 1);
-    SELECT set_config('docslurp.pii_policy_edit', 'fence-p', false);
     UPDATE projects SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}' WHERE id = 'fence-p';
   `);
   const refused = /Run policy no longer satisfies the project policy/;
@@ -163,7 +162,7 @@ it("the fence checks a run becoming runnable by its control state, and a move to
   await expect(db.query(`UPDATE project_runs SET project_id = 'fence-p' WHERE id = 'fence-moved'`)).rejects.toThrow(refused);
   // A spend-paused or operator-paused run in a project tightened since: clearing the hold is refused (spend resume, resume).
   await expect(db.query(`UPDATE project_runs SET project_id = 'fence-p' WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
-  await db.exec(`SELECT set_config('docslurp.pii_policy_edit', 'fence-open', false); UPDATE projects SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}' WHERE id = 'fence-open'`);
+  await db.exec(`UPDATE projects SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}' WHERE id = 'fence-open'`);
   await expect(db.query(`UPDATE project_runs SET control_state = null, pause_reason = null WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
   await expect(db.query(`UPDATE project_runs SET control_state = null, status = 'processing' WHERE id = 'fence-paused'`)).rejects.toThrow(refused);
   await db.exec(`UPDATE project_runs SET control_state = 'pause_requested' WHERE id = 'fence-paused'`);

@@ -51,8 +51,6 @@ beforeAll(async () => {
     workerSlots: { ttlMs: 60_000, globalCap: 0, defaultOrgSlots: 2 },
   });
   sql = (store as unknown as { sql: postgres.Sql<Record<string, unknown>> }).sql;
-  // The tests set project 'w''s policy directly, as the explicit settings edit does (migration 0206): one PGlite session.
-  await sql`select set_config('docslurp.pii_policy_edit', 'w', false)`;
 }, 120_000);
 
 afterAll(async () => {

@@ -68,8 +68,6 @@ beforeAll(async () => {
   const served = await serveOnRandomPort(db);
   server = served.server;
   sql = postgres(`postgres://postgres@127.0.0.1:${served.port}/postgres`, { max: 1, prepare: false, onnotice: () => {} });
-  // The tests set project 'w''s policy directly, as the explicit settings edit does (migration 0206): one PGlite session.
-  await sql`select set_config('docslurp.pii_policy_edit', 'w', false)`;
   await sql`insert into "user"(id, name, email) values ('u1', 'A', 'a@example.com'), ('u2', 'B', 'b@example.com')`;
   await sql`insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'Org', 'org', 'u1'), ('o2', 'Other', 'other', 'u2')`;
 }, 60_000);

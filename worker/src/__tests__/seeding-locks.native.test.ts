@@ -150,8 +150,6 @@ it.skipIf(!enabled)("the init transition (project before run) never deadlocks wi
 /** A real settings save that tightens the project's PII policy to Block document. */
 const tightenProject = (pg: postgres.Sql, project: string) => pg.begin(async (tx) => {
   await tx`set local lock_timeout = '30s'`;
-  // The policy edit names its project (migration 0206 refuses a policy change without it).
-  await tx`select set_config('docslurp.pii_policy_edit', ${project}, true)`;
   await tx`update projects set pipeline = coalesce(pipeline, '{}'::jsonb) || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = ${project}`;
 }).then(() => "tightened", (error: { code?: string }) => `tighten ${error.code}`);
 
