@@ -405,6 +405,9 @@ describe("QUALITY_MODES", () => {
     expect(QUALITY_MODES.fast.description).toMatch(/kept as page images, not read/);
     expect(QUALITY_MODES.fastest).toMatchObject({ label: "OCR" });
     expect(QUALITY_MODES.fastest.description).toMatch(/read by OCR/);
+    // OCR escalation is a second read of table regions on PDF pages, never a whole page sent to the vision reader.
+    expect(QUALITY_MODES.fastest.description).toMatch(/table regions on PDF pages get a second read/);
+    expect(QUALITY_MODES.fastest.description).toMatch(/DOCSLURP_TABLE_REGION_READS/);
     expect(QUALITY_MODES.fastest.description).not.toMatch(/vision/i);
     expect(QUALITY_MODES.smartest).toMatchObject({ label: "Vision" });
     expect(QUALITY_MODES.smartest.description).toMatch(/vision model/);

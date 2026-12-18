@@ -1342,8 +1342,8 @@ Earlier words remain accepted: `fastest` (and `fast`) map to `native` (or `ocr` 
 
 | Option | What it does | How pages bill |
 | --- | --- | --- |
-| `native` (default) | For digital-native files: native readers extract the text layer, structured tables, Office charts and PDF vector charts directly from the file, with no pixel reading. Pages without usable text remain page images when image retention is enabled and have no searchable text. | Every page at the Native price (`fast`) |
-| `ocr` | OCR with smart escalation: native readers for pages with a text layer, OCR for scanned and image pages, and a second read of hard regions such as tables. Suited to printed text and ordinary scans; handwriting, stylized graphics and raster charts read better with `vision`. | Every page at the OCR price (`ocr`) |
+| `native` (default) | For digital-native files: native readers extract the text layer, text-layer tables, Office charts and PDF vector charts directly from the file, with no pixel reading. Pages without usable text remain page images when image retention is enabled and have no searchable text. | Every page at the Native price (`fast`) |
+| `ocr` | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`); born-digital tables get their row and column structure from that second read. Suited to printed text and ordinary scans; image files get plain OCR text, so tables, charts or math in image files, handwriting, stylized graphics and raster charts read better with `vision`. | Every page at the OCR price (`ocr`) |
 | `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, handwriting, stylized fonts, infographics, raster charts, math and complex layouts) goes to a vision model (pages over a `pipeline.ladder` share cap are read by OCR). If vision cannot read the run, OCR reads its scans. `vision` above the project's option needs project editor rights, or an API key with `pipeline:billed-features` whose owner is an editor (`403 quality_smart_forbidden`); under `local-only`/`strict-privacy` it needs a local vision reader (`400 quality_unavailable`). | Every page at the Vision price (`rich`) |
 
 Pages bill at one flat rate per option (internal classes `fast`, `ocr`, `rich`). Current prices are on [docslurp.io/pricing](https://docslurp.io/pricing) (and `GET /v1/billing/prices`); they are set by the hosted price card and can change.
@@ -1515,7 +1515,7 @@ DocSlurp is prepaid: there are no plans or subscriptions. 1 credit = 1 US cent. 
 | Option (page class) | What a page gets |
 | --- | --- |
 | Native (`fast`) | The text layer and structure: text-layer PDF pages, Office, HTML, Markdown, EPUB and text; scans and images stay unread page images |
-| OCR (`ocr`) | Native reads where a text layer exists, OCR for scans and image frames, and a second read of hard regions such as tables |
+| OCR (`ocr`) | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`) |
 | Vision (`rich`) | A vision model reads every page that needs a read |
 
 The credits per Native, OCR and Vision page are on [docslurp.io/pricing](https://docslurp.io/pricing) and in `GET /v1/billing/prices`.

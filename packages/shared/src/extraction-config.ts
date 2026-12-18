@@ -15,7 +15,8 @@ import { migrateLegacyQualitySettings, type QualityMode, type RetiredQualityMode
  * Extraction configuration, release R0 of the simplification (docs/extraction/quality-and-visuals.md):
  *
  * - `quality`: options `native` (the text layer and structure of digital files only), `ocr` (OCR with smart
- *   escalation for scanned and image pages and hard regions such as tables), or `vision` (a vision model for every page
+ *   escalation: digital pages read natively, scanned PDF pages and image files OCR'd, and table regions on PDF pages read
+ *   again where `DOCSLURP_TABLE_REGION_READS` enables it), or `vision` (a vision model for every page
  *   that needs a read: handwriting, stylized fonts, infographics, raster charts and complex layouts). Legacy names (`fastest`, `auto`,
  *   `smartest`, `fast`, `balanced`, `smart`, `good`) and `readScans` remain accepted for compatibility.
  * - `visuals`: `none` | `figures` | `charts` | `charts-ai`, an ordered ladder over the PDF figure pass and chart export;

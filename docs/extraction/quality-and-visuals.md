@@ -13,12 +13,12 @@ stay accepted during a deprecation window (see [Deprecated names](#deprecated-na
 
 | Option | Reads | Billing |
 |---|---|---|
-| `native` (default) | For digital-native files: native readers extract the existing text layer and document structure. Scans and images without text stay page images, unread. | Every page at the Native price |
-| `ocr` | OCR with smart escalation: native readers for pages with a text layer, OCR for scans and image pages, and a second read of hard regions such as tables. | Every page at the OCR price |
+| `native` (default) | For digital-native files: native readers extract the existing text layer and document structure, text-layer tables included. Scans and images without text stay page images, unread. | Every page at the Native price |
+| `ocr` | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`). The second read also gives born-digital tables their row and column structure. Image files get plain OCR text: for tables, charts or math in image files, use `vision`. | Every page at the OCR price |
 | `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, images, hard math, layouts or fonts) goes to a vision model, with no OCR step. | Every page at the Vision price |
 
 A page bills at its option's list price whatever reader ran on it ([option-page-pricing.md](../billing/option-page-pricing.md)).
-The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision).
+The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision). As a request word, `fastest` without `readScans` is Native for ingest and for estimates alike.
 
 Stored, an option is `quality: "auto"` plus the ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Native,
 `ocr` for OCR, `intelligent` for Vision ([auto-ladder.md](auto-ladder.md)). The retired `good`
@@ -76,27 +76,27 @@ website ingest take them in the request's `pipeline`; reprocess and the estimate
 `quality` and `visuals` changed; `visuals` wins over the deprecated `figures` and `chartExport.tier` it carries:
 
 ```bash
-pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "native", visuals: "charts" }')
-curl -X PATCH "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
+pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/mvidia-shipping-manifests" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "native", visuals: "charts" }')
+curl -X PATCH "$DOCSLURP_URL/v1/projects/mvidia-shipping-manifests" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d "{ \"pipeline\": $pipeline }"
 
 curl -X POST "$DOCSLURP_URL/v1/uploads/url" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" \
-  -d '{ "urls": ["https://example.com/board-update.pdf"], "pipeline": { "quality": "vision", "visuals": "charts-ai" } }'
+  -d '{ "urls": ["https://example.com/mvidia-gpu-pallet-manifest.pdf"], "pipeline": { "quality": "vision", "visuals": "charts-ai" } }'
 
 curl -X POST "$DOCSLURP_URL/v1/runs/$RUN_ID/reprocess" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d '{ "visuals": "charts" }'
 ```
 
 ```ts
-const project = await client.getProject("board-update");
-await client.updateProject("board-update", { pipeline: { ...project.pipeline, quality: "native", visuals: "charts" } });
-await client.upload({ urls: ["https://example.com/board-update.pdf"] }, { quality: "vision", visuals: "charts-ai" });
+const project = await client.getProject("mvidia-shipping-manifests");
+await client.updateProject("mvidia-shipping-manifests", { pipeline: { ...project.pipeline, quality: "native", visuals: "charts" } });
+await client.upload({ urls: ["https://example.com/mvidia-gpu-pallet-manifest.pdf"] }, { quality: "vision", visuals: "charts-ai" });
 await client.reprocessRun(runId, { visuals: "charts" });
 ```
 
 ```bash
-docslurp upload board-update.pdf --quality vision --visuals charts-ai
+docslurp upload mvidia-gpu-pallet-manifest.pdf --quality vision --visuals charts-ai
 docslurp reprocess <runId> --visuals charts --estimate
 ```
 

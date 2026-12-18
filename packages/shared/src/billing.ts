@@ -611,11 +611,14 @@ export const pageClassSchema = z.enum(["text", "complex", "scanned"]);
  * Estimator (pricing) profiles: how a run reads its pages, which is what a page costs.
  *
  * - `fast` (canonical tier `native`): native file and vector parsers only (digital text, tables, Office/vector charts): every page bills Native.
- * - `fastest` (canonical tier `ocr`): native readers first, OCR for scanned and image pages (never a vision model): every page bills OCR.
+ * - `fastest` (canonical tier `ocr`): native readers first, OCR for scanned PDF pages and image files, and a second read of table
+ *   regions on PDF pages where the deployment enables it: every page bills OCR.
  * - `smartest` (canonical tier `vision`): native readers first, a vision model for handwriting, stylized fonts, infographics, raster charts and complex layouts: every page bills Vision.
  * - `visual`: every page read by a model (visual indexing embeds every page image): Vision.
  *
- * Canonical (`native`, `ocr`, `vision`) and retired words (`auto`, `balanced`, `good`, `smart`) map onto their profile.
+ * Canonical (`native`, `ocr`, `vision`) and retired words (`auto`, `balanced`, `good`, `smart`) map onto their profile. The
+ * profile id `fastest` is OCR here; as a request word, `fastest` without `readScans` is Native, so clients quoting OCR send
+ * `fastest` with `readScans: true` (or `ocr`).
  */
 export const PIPELINE_PROFILE_IDS = ["fast", "fastest", "smartest", "visual"] as const;
 export type PipelineProfileId = (typeof PIPELINE_PROFILE_IDS)[number];
@@ -683,8 +686,8 @@ export type QualityModeInfo = {
  * (`qualityModeInfo`).
  */
 export const QUALITY_MODES: Record<PipelineProfileId, Pick<QualityModeInfo, "id" | "label" | "description">> = {
-  fast: { id: "fast", label: "Native", description: "The text layer and structure of digital files. Scanned pages and images are kept as page images, not read." },
-  fastest: { id: "fastest", label: "OCR", description: "OCR with smart escalation: scanned pages and images are read by OCR, and hard regions such as tables get a second read." },
+  fast: { id: "fast", label: "Native", description: "The text layer and structure of digital files, text-layer tables included. Scanned pages and images are kept as page images, not read." },
+  fastest: { id: "fastest", label: "OCR", description: "OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are read by OCR, and table regions on PDF pages get a second read where the deployment enables it (DOCSLURP_TABLE_REGION_READS)." },
   smartest: { id: "smartest", label: "Vision", description: "A vision model reads every page that needs a read: scans, images and hard math, layouts or fonts." },
   visual: { id: "visual", label: "Visual indexing", description: "A model reads every page image for visual search." },
 };

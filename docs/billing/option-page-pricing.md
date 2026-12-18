@@ -7,7 +7,7 @@ the quality and our cost, never the customer's bill.
 | Option | API value | Pipeline | Page class it bills |
 | --- | --- | --- | --- |
 | Native | `native` | Text layer and structure only (`fast` profile; legacy `fastest` with Read scans off) | `fast` |
-| OCR | `ocr` | OCR with smart escalation for scans and hard regions (`fastest` profile; legacy `auto`) | `ocr` |
+| OCR | `ocr` | OCR with smart escalation: OCR for scanned PDF pages and image files, a second read of table regions on PDF pages where `DOCSLURP_TABLE_REGION_READS` enables it (`fastest` profile; legacy `auto`, or `fastest` with `readScans: true`) | `ocr` |
 | Vision | `vision` | A vision model for every page that needs a read (`smartest` profile) | `rich` |
 | Visual indexing | — | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
 
