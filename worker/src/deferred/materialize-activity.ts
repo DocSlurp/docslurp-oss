@@ -141,6 +141,9 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   if (!source?.pipeline) {
     throw new Error(`materialize run ${run.id} has no pipeline and document ${documentId} has no source pipeline; refusing to run on defaults`);
   }
+  // The source run's own policy as stored: one naming an action, privacy mode or detector this build cannot rank (a
+  // newer build's per-run override) is never read under a narrower one, whatever the project's says.
+  if (!projectPolicyReadable(source.pipeline)) throw new RunPolicyUnrankableError(run.id);
   // Like every run the app creates (run-creation.ts), model values in the source snapshot are history, not
   // configuration: they are dropped, and only the project's explicit admin overrides and current defaults apply.
   const label = `document ${documentId} source pipeline`;
@@ -346,7 +349,10 @@ export async function completeMaterializeRun(
     update project_runs
     set status = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,
         stage = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,
-        error = case when ${refusedRange !== undefined} and coalesce(error, '') not like ${refused} then ${refusedRange?.reason ?? null} else error end,
+        error = case when ${refusedRange !== undefined} and coalesce(error, '') not like ${refused} then ${refusedRange?.reason ?? null}
+          -- A run that indexed nothing says why: the first failed range's reason, unless a range already recorded one.
+          when error is null and ${status === "failed"} then ${realFailures[0]?.reason.slice(0, 500) ?? null}
+          else error end,
         pages_total = ${result.indexed.length + result.blocked.length + result.failed.length},
         pages_processed = ${result.indexed.length},
         processed_documents = total_documents,

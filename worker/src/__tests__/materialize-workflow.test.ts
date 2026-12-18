@@ -290,6 +290,20 @@ describe("runMaterializeRange activity", () => {
     await db.exec(`update project_runs set status = 'processing', stage = 'materialize' where id = 'm1'`);
   });
 
+  it("a run that indexed nothing records its first failed range's reason, and keeps an error a range already wrote", async () => {
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }, { page: 7, reason: "later" }], costCredits: 0 });
+    expect((await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm1'`)).rows[0]).toEqual({ status: "failed", error: "range 3-4 timed out" });
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = 'written by a range' where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }], costCredits: 0 });
+    expect((await db.query<{ error: string | null }>(`select error from project_runs where id = 'm1'`)).rows[0]!.error).toBe("written by a range");
+    // A run that indexed something completes and records no error.
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [1], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }], costCredits: 0 });
+    expect((await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm1'`)).rows[0]).toEqual({ status: "completed", error: null });
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
+  });
+
   it("records remote compute (an image fit's VM before a vision read) in the run's ledger, on success and on failure", async () => {
     const { recordRemoteUsage } = await import("../tools/runner.js");
     const fitUsage = (id: string) => ({ id, provider: "image-vm", model: "image-downscale", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1,
@@ -538,6 +552,23 @@ describe("runMaterializeRange activity", () => {
     } finally {
       await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
         update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-raise'`);
+    }
+  });
+
+  it("a materialize run falling back to a source run whose own policy names a newer detector waits, never narrows it", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    // The project's policy is one this build reads; the upload's own override added a detector a newer build knows.
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-newer', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update project_runs set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review","patterns":["ssn","mvidia-badge-id"]}}'::jsonb where id = 'up';
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review","patterns":["ssn"]}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-newer", kind: "materialize", pipeline: {} as never }, "d1"))
+        .rejects.toMatchObject({ name: "RunPolicyUnrankableError" });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
+        update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-newer'`);
     }
   });
 
