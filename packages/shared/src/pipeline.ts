@@ -2309,7 +2309,9 @@ function guardedStoredSettings(stored: Record<string, unknown>): { values: Recor
   // Same reading as the request-time gates: a mode that is not recognized is the strictest one.
   guard("privacyMode", (value) => privacyModeSchema.safeParse(value).success, () => strictest.privacyMode);
   // Unreadable: every detector on, and pages with a match kept out of the index.
-  guard("piiPolicy", (value) => isPlainRecord(value) && validAlone("piiPolicy", value), () => strictest.piiPolicy);
+  // A stored block_document stays block_document: run admission compares runs against the raw row.
+  guard("piiPolicy", (value) => isPlainRecord(value) && validAlone("piiPolicy", value),
+    () => (isPlainRecord(stored.piiPolicy) && stored.piiPolicy.action === "block_document" ? strictestPiiPolicy("block_document") : strictest.piiPolicy));
   guard("webTools", (value) => typeof value === "boolean", () => false);
   // A webhook setting that does not validate delivers nothing (dropping only a bad `events` list would widen it to all).
   guard("webhooks", (value) => isPlainRecord(value) && validAlone("webhooks", value), () => strictest.webhooks);

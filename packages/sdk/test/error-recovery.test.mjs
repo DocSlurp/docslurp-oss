@@ -96,3 +96,12 @@ test("editor_required keeps its code and the reviewed message, and is not retrie
   });
   assert.equal(calls, 1);
 });
+
+test("policy refusals keep their code and reviewed copy, never the server's text", () => {
+  for (const [code, status, pattern] of [["policy_override_weaker", 409, /less strict than the project's/], ["policy_full_reprocess_required", 409, /Reprocess its documents in full/], ["pii_action_unavailable", 409, /Blocking whole documents/]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code, message: "secret internals" } });
+    assert.equal(error.code, code);
+    assert.match(error.message, pattern);
+    assert.doesNotMatch(error.message, /secret/);
+  }
+});

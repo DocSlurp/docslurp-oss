@@ -104,11 +104,37 @@ it("a raised replay snapshot is admitted by the database fence", async () => {
     { privacyMode: "local-only", piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "credit-card"], allowlistPatterns: ["a"] } },
     { piiPolicy: { enabled: true, action: "block_indexing" } },
     { privacyMode: "strict-privacy" },
-    { piiPolicy: { enabled: true, action: "quarantine" } },
   ]) {
     for (const piiPolicy of [snapshot, { ...snapshot, enabled: false }]) {
       const raised = raisePipelinePolicy({ privacyMode: "standard" as const, piiPolicy }, project);
       expect(await sqlCovers(raised, project)).toBe(true);
     }
   }
+});
+
+it("fails closed on an unknown or malformed project policy", async () => {
+  const strictest = { privacyMode: "strict-privacy", ...pii("block_document") };
+  for (const required of [pii("quarantine"), { privacyMode: "airgapped" }, "garbage", [], { piiPolicy: "corrupted" }, { piiPolicy: [true] }]) {
+    expect(await sqlCovers(strictest, required)).toBe(false);
+    expect(pipelinePolicyCovers(strictest, required)).toBe(false);
+  }
+});
+
+it("the fence also checks a pipeline rewrite and a move back into queued or processing", async () => {
+  await db.exec(`
+    INSERT INTO "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") VALUES ('fence-u', 'U', 'fence@example.com', true, now(), now());
+    INSERT INTO organizations (id, name, slug, created_by_user_id) VALUES ('fence-o', 'O', 'fence-o', 'fence-u');
+    INSERT INTO projects (id, org_id, user_id, name, pipeline) VALUES ('fence-p', 'fence-o', 'fence-u', 'P', '{}');
+    INSERT INTO project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, monthly_reservation_cents)
+      VALUES ('fence-r', 'fence-o', 'fence-u', 'fence-p', 'upload', 'failed', 'embed', '{"piiPolicy":{"enabled":true,"action":"flag_for_review"}}', 1);
+    UPDATE projects SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}' WHERE id = 'fence-p';
+  `);
+  const refused = /Run policy no longer satisfies the project policy/;
+  await expect(db.query(`UPDATE project_runs SET status = 'queued' WHERE id = 'fence-r'`)).rejects.toThrow(refused);
+  await expect(db.query(`UPDATE project_runs SET status = 'processing' WHERE id = 'fence-r'`)).rejects.toThrow(refused);
+  await expect(db.query(`UPDATE project_runs SET pipeline = '{"piiPolicy":{"enabled":false}}' WHERE id = 'fence-r'`)).rejects.toThrow(refused);
+  // Other updates of a retained run are not fenced: it can still finish, fail or be cancelled.
+  await db.query(`UPDATE project_runs SET status = 'completed', stage = 'index' WHERE id = 'fence-r'`);
+  // A covering pipeline may be written and the run requeued.
+  await db.query(`UPDATE project_runs SET pipeline = '{"piiPolicy":{"enabled":true,"action":"block_document"}}', status = 'queued' WHERE id = 'fence-r'`);
 });

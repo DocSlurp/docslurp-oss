@@ -20,11 +20,10 @@ describe("pipelinePolicyCovers", () => {
     expect(pipelinePolicyCovers({}, required)).toBe(false);
   });
 
-  it("treats unknown actions as weakest on the run and strictest on the project", () => {
+  it("treats unknown actions as weakest on the run and above every known action on the project", () => {
     for (const action of ["BLOCK_DOCUMENT", "block-document", "quarantine", ""]) {
       expect(pipelinePolicyCovers(policy(action), policy("flag_for_review"))).toBe(false);
-      expect(pipelinePolicyCovers(policy("block_indexing"), policy(action))).toBe(false);
-      expect(pipelinePolicyCovers(policy("block_document"), policy(action))).toBe(true);
+      expect(pipelinePolicyCovers(policy("block_document"), policy(action))).toBe(false);
     }
     // A missing action is the schema default.
     expect(pipelinePolicyCovers({ piiPolicy: { enabled: true } }, policy("flag_for_review"))).toBe(true);
@@ -40,6 +39,17 @@ describe("pipelinePolicyCovers", () => {
     expect(pipelinePolicyCovers({ ...required, ...policy("block_indexing", { patterns: ["ssn"], allowlistPatterns: ["ok", "more"] }) }, required)).toBe(false);
     expect(pipelinePolicyCovers({ ...required, ...policy("block_indexing", { patterns: ["ssn"], allowlistPatterns: null }) }, required)).toBe(false);
     expect(pipelinePolicyCovers({ privacyMode: "standard" }, { privacyMode: "unknown-mode" })).toBe(false);
+    expect(pipelinePolicyCovers({ privacyMode: "strict-privacy" }, { privacyMode: "airgapped" })).toBe(false);
+  });
+
+  it("admits nothing against a project pipeline or PII policy that is not an object", () => {
+    const strictest = { privacyMode: "strict-privacy", ...policy("block_document") };
+    for (const required of ["garbage", [], 1, true, { piiPolicy: "corrupted" }, { piiPolicy: [true] }, { piiPolicy: 1 }]) {
+      expect(pipelinePolicyCovers(strictest, required)).toBe(false);
+    }
+    // Missing or null reads as no requirement.
+    expect(pipelinePolicyCovers({}, { piiPolicy: null })).toBe(true);
+    expect(pipelinePolicyCovers({}, undefined)).toBe(true);
   });
 
   it("admits anything when the project policy is off", () => {
@@ -62,9 +72,11 @@ describe("raisePipelinePolicy", () => {
     expect(raisePipelinePolicy(strict, { piiPolicy: { enabled: true, action: "redact_artifacts", patterns: ["ssn"], allowlistPatterns: ["a", "b"] } })).toBe(strict);
   });
 
-  it("turns a disabled snapshot policy on, and reads an unknown project action as block_document", () => {
-    const raised = raisePipelinePolicy({ ...snapshot, piiPolicy: { ...snapshot.piiPolicy, enabled: false } }, { piiPolicy: { enabled: true, action: "quarantine" } });
-    expect(raised.piiPolicy).toMatchObject({ enabled: true, action: "block_document", allowlistPatterns: [] });
+  it("turns a disabled snapshot policy on; an unknown project action cannot be met", () => {
+    const project = { piiPolicy: { enabled: true, action: "quarantine" } };
+    const raised = raisePipelinePolicy({ ...snapshot, piiPolicy: { ...snapshot.piiPolicy, enabled: false } }, project);
+    expect(raised.piiPolicy).toMatchObject({ enabled: true, action: "flag_for_review", allowlistPatterns: [] });
+    expect(pipelinePolicyCovers(raised, project)).toBe(false);
     expect(raised.piiPolicy.patterns).toEqual(expect.arrayContaining(["ssn", "credit-card", "private-key"]));
   });
 
@@ -85,6 +97,9 @@ describe("an unreadable stored detector list", () => {
         const read = readStoredPipelineSettings({ piiPolicy: { enabled: true, action, patterns: ["ssn", 5] } }, "test");
         expect(read.features.piiPolicy).toMatchObject({ enabled: true, action: expected });
       }
+      // A policy object that does not validate keeps a stored block_document too.
+      const invalid = readStoredPipelineSettings({ piiPolicy: { enabled: "yes", action: "block_document" } }, "test");
+      expect(invalid.features.piiPolicy).toMatchObject({ enabled: true, action: "block_document" });
     } finally { console.error = log; }
   });
 });
