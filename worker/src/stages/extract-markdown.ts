@@ -834,30 +834,48 @@ export class ExtractMarkdownStage implements Stage {
                   // Page furniture (printed page numbers, running headers and footers, publisher lines) out of the body
                   // Markdown and into the document's furniture file beside it (lib/page-furniture-split.ts), so it does not
                   // repeat in every page, chunk and search hit while structured extraction, citations and the inspector
-                  // still have it. Every reader's text, OCR included; Doppler's own removals are kept first. The file is
-                  // written before the body changes: if it cannot be stored, the body keeps its furniture. Under a PII
+                  // still have it. Opt-in (DOCSLURP_PAGE_FURNITURE_SPLIT=on). Every reader's text, OCR included; Doppler's own
+                  // removals are kept first. The file is written before the body changes: if it cannot be stored, would
+                  // exceed its line or byte caps, or the body cannot be written, the body keeps its furniture. Under a PII
                   // policy nothing moves, since pii-detect scans the body and never the furniture file.
+                  // The text the reader stages produced, before any furniture moved: the first pass's scan OCR recovery
+                  // keys on it, not on the published body.
+                  const preFurnitureUri = critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
                   let furnitureSplit: { textUri: string; furniture: import("../lib/doppler-furniture.js").DopplerFurnitureDocument; stored: { uri: string } } | null = null;
                   if (isPdf && !state.run.pipeline.piiPolicy?.enabled && pageFurnitureSplitEnabled()) {
                     const base = winningCandidate.furniture;
                     const split = splitMarkdownPageFurniture(winningText, document.pageCount, {
                       maxLinesPerPage: furnitureBudgetByPage(base), maxLines: furnitureBudgetTotal(base),
                     });
-                    const furniture = split ? mergeSplitFurniture(base, split.lines) : null;
+                    const furniture = split ? mergeSplitFurniture(base, split.lines, document.pageCount) : null;
+                    if (split && !furniture) {
+                      console.log(`[extract-debug] document=${document.id} pageFurniture declined=over-budget lines=${split.lines.length}`);
+                    }
                     const stored = split && furniture ? await this.storeDopplerFurnitureFile(document, state.run.id, furniture) : null;
                     if (split && furniture && stored) {
                       const textKey = `${runArtifactRoot(state.run, document.userId)}/markdown/${document.id}.body.md`;
-                      await this.storage.streamText(textKey, split.markdown, "text/markdown; charset=utf-8");
-                      furnitureSplit = { textUri: this.storage.uri(textKey), furniture, stored };
+                      try {
+                        await this.storage.streamText(textKey, split.markdown, "text/markdown; charset=utf-8");
+                        furnitureSplit = { textUri: this.storage.uri(textKey), furniture, stored };
+                      } catch (error) {
+                        rethrowIfTeardown(error);
+                        console.warn(`[extract-markdown] furniture body not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+                        // The body keeps its furniture: put the furniture file back to what the reader alone returned.
+                        await this.storeDopplerFurnitureFile(document, state.run.id, base ?? { lines: [], truncated: false, linesDropped: 0, complete: true });
+                      }
+                    }
+                    if (split && furnitureSplit) {
                       winningText = split.markdown;
                       exactlyStored = { uri: furnitureSplit.textUri, text: split.markdown };
                       strategy = `${strategy}+furniture`;
                       plausibilityScore = scoreExtractionPlausibility(winningText, document.pageCount).plausibilityScore;
                       heatmapPages = undefined;
                       partialArtifactUri = furnitureSplit.textUri;
-                      const kinds = split.lines.reduce<Record<string, number>>((acc, line) => ({ ...acc, [line.kind]: (acc[line.kind] ?? 0) + 1 }), {});
+                      const kinds: Record<string, number> = {};
+                      const pagesMoved = new Set<number>();
+                      for (const line of split.lines) { kinds[line.kind] = (kinds[line.kind] ?? 0) + 1; pagesMoved.add(line.page); }
                       console.log(`[extract-debug] document=${document.id} pageFurniture moved=${split.lines.length} ` +
-                        `pages=${new Set(split.lines.map((line) => line.page)).size} kinds=${JSON.stringify(kinds)}`);
+                        `pages=${pagesMoved.size} kinds=${JSON.stringify(kinds)}`);
                     }
                   }
                   const normalizedWinningText = normalizeExtractedMarkdown({
@@ -1120,7 +1138,9 @@ export class ExtractMarkdownStage implements Stage {
                     format, isPdf, winningText, candidate: winningCandidate, sourcePath: tempFile,
                     sandboxedRoute: hostPdfProbes === "skipped-sandboxed-route",
                   }, signal);
-                  registerHash(state, contentHash, artifactUri, document.id);
+                  // A body whose furniture moved is only whole with this document's own furniture file, which structured extraction
+                  // reads at this document's key alone: a copy with the same bytes extracts again rather than reuse the Markdown.
+                  if (!furnitureSplit) registerHash(state, contentHash, artifactUri, document.id);
 
                   for (const parserArtifact of parserArtifacts) {
                     state.artifactLedger.recordDocument(
@@ -1380,8 +1400,9 @@ export class ExtractMarkdownStage implements Stage {
                       // What later stages read: a first-pass checkpoint after this one runs again only if it changed (C1).
                       markdownSha256: createHash("sha256").update(winningText).digest("hex"),
                       ...(state.firstPassShard && state.firstPassExtractionDiffers && ladderSkipsOcr(state.run.pipeline)
-                        && scanFill && artifactUri === scanFill.textUri ? {
-                          firstPassScanFill: { pages: scanFill.pages, sha256: createHash("sha256").update(scanFill.text).digest("hex") },
+                        && scanFill && preFurnitureUri === scanFill.textUri ? {
+                          // The scan OCR text as stored (its own URI, pages and digest), whatever body the furniture split published.
+                          firstPassScanFill: { textUri: scanFill.textUri, pages: scanFill.pages, sha256: createHash("sha256").update(scanFill.text).digest("hex") },
                         } : {}),
                       strategy,
                       similarity,

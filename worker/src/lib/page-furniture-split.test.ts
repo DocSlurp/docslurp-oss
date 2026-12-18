@@ -1,12 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { splitTextIntoPagesStrict } from "@docslurp/shared";
 import { buildCanonicalDocumentFromMarkdown } from "./canonical-document.js";
 import { MAX_FURNITURE_LINES_PER_PAGE, dopplerFurnitureJsonl, parseDopplerFurniture, type DopplerFurnitureDocument } from "./doppler-furniture.js";
 import { droppedPageFurniture, furnitureContextForWindow } from "./page-furniture-context.js";
 import {
-  furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitMarkdownPageFurniture,
-  splitPageFurniture,
+  furnitureBudgetByPage, furnitureBudgetTotal, furnitureFitsByteBudget, mergeSplitFurniture, pageFurnitureSplitEnabled,
+  splitMarkdownPageFurniture, splitPageFurniture,
 } from "./page-furniture-split.js";
+
+/** Characters the split asks furnitureKey to read: the bounded-work tests count them. */
+const keyedChars = vi.hoisted(() => ({ total: 0 }));
+vi.mock("./page-furniture-context.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./page-furniture-context.js")>();
+  return { ...actual, furnitureKey: (text: string) => { keyedChars.total += text.length; return actual.furnitureKey(text); } };
+});
 
 const BODY = [
   "MVIDIA ships H-class accelerators to approved distributors only. Each pallet carries a manifest, a commercial invoice",
@@ -30,11 +37,13 @@ describe("splitPageFurniture: running headers and page numbers across pages", ()
     const pages = Array.from({ length: 6 }, (_, i) => handbookPage(i + 1));
     const split = splitPageFurniture(pages);
     for (const [index, page] of split.pages.entries()) {
-      expect(page).not.toContain("Employee Handbook");
+      // The first occurrence stays in the body, so search still finds the running title once.
+      if (index === 0) expect(page).toContain("Employee Handbook");
+      else expect(page).not.toContain("Employee Handbook");
       expect(page.split("\n").at(-1)).toBe(BODY);
       expect(page).toContain(`## Section ${index + 1}`);
     }
-    expect(split.lines.filter((line) => line.kind === "running")).toHaveLength(6);
+    expect(split.lines.filter((line) => line.kind === "running").map((line) => line.page)).toEqual([2, 3, 4, 5, 6]);
     expect(split.lines.filter((line) => line.kind === "page-number").map((line) => line.text)).toEqual(["1", "2", "3", "4", "5", "6"]);
     expect(split.lines.every((line) => (line.kind === "running") === (line.edge === "top"))).toBe(true);
   });
@@ -84,22 +93,40 @@ describe("splitPageFurniture: single pages", () => {
     expect(split.lines.map((line) => [line.edge, line.kind])).toEqual([["top", "attribution"], ["bottom", "page-number"]]);
   });
 
-  it("moves attribution a reader set as a heading or a link, as plain text", () => {
-    const page = [
-      BODY,
-      "",
-      "### Please cite this article as: MVIDIA Compliance, Export Quarterly (2026), [https://doi.org/10.5555/mvidia.42](https://doi.org/10.5555/mvidia.42)",
-    ].join("\n");
-    const split = splitPageFurniture([page]);
-    expect(split.pages).toEqual([BODY]);
-    expect(split.lines[0]?.text).toBe("Please cite this article as: MVIDIA Compliance, Export Quarterly (2026), https://doi.org/10.5555/mvidia.42");
+  it("moves plain attribution wording, but never one a reader set as a heading or a link", () => {
+    const plain = splitPageFurniture([`${BODY}\n\nPlease cite this article as: MVIDIA Compliance, Export Quarterly (2026)`]);
+    expect(plain.pages).toEqual([BODY]);
+    expect(plain.lines[0]?.kind).toBe("attribution");
+    expect(splitPageFurniture([`${BODY}\n\n### Please cite this article as: MVIDIA Compliance, Export Quarterly (2026)`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\nPlease cite this article as [Export Quarterly](https://doi.org/10.5555/mvidia.42)`]).lines).toEqual([]);
   });
 
-  it("moves a copyright footer only from the bottom edge", () => {
-    const bottom = splitPageFurniture([`${BODY}\n\n© 2026 MVIDIA Corporation. All rights reserved.`]);
-    expect(bottom.pages).toEqual([BODY]);
+  it("moves a copyright notice only from the bottom edge", () => {
+    for (const notice of ["© 2026 MVIDIA Corporation. All rights reserved.", "Copyright © 2026 MVIDIA Corporation", "(c) 2026 MVIDIA Corporation", "Copyright 2026 by MVIDIA Export Desk"]) {
+      expect(splitPageFurniture([`${BODY}\n\n${notice}`]).pages, notice).toEqual([BODY]);
+    }
     const top = splitPageFurniture([`© 2026 MVIDIA Corporation\n\n${BODY}`]);
     expect(top.lines).toEqual([]);
+  });
+
+  it("never moves a contract's enumerated (c) clause, a Copyright clause or a Copyright heading", () => {
+    for (const clause of [
+      "(c) The buyer shall not re-export H-class boards or leather jackets without MVIDIA's written consent.",
+      "(c) 2000 units shall ship by sea freight under the export licence.",
+      "(c) Export control classification numbers are listed on the manifest.",
+      "Copyright. The handbook, including its leather-jacket dress code, remains MVIDIA's property.",
+      "## Copyright exceptions",
+    ]) {
+      expect(splitPageFurniture([`${BODY}\n\n${clause}`]).lines, clause).toEqual([]);
+    }
+  });
+
+  it("moves a volume line or a bare DOI only from the bottom edge, and a download stamp only when it opens the line", () => {
+    expect(splitPageFurniture([`${BODY}\n\nVol. 12, No. 3`]).lines.map((line) => line.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`${BODY}\n\ndoi:10.5555/mvidia.42`]).lines.map((line) => line.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`Vol. 12, No. 3\n\n${BODY}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`doi:10.5555/mvidia.42\n\n${BODY}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\nThe pallet list was downloaded from the export portal at 09:14 on Monday`]).lines).toEqual([]);
   });
 
   it("moves a form footer that ends in its page label, but never a reference to another page", () => {
@@ -114,6 +141,34 @@ describe("splitPageFurniture: single pages", () => {
     expect(split.pages).toEqual([BODY]);
     expect(split.lines).toEqual([{ page: 1, edge: "bottom", text: "143", kind: "page-number" }]);
     expect(splitPageFurniture([`xii\n\n${BODY}`]).lines.map((line) => line.text)).toEqual(["xii"]);
+  });
+
+  it("keeps sequential business identifiers that advance with the page: order and invoice numbers", () => {
+    const orders = [901, 902, 903].map((order) => `Order ${order}\n\n${BODY}`);
+    expect(splitPageFurniture(orders).lines).toEqual([]);
+    const invoices = [1001, 1002, 1003].map((invoice) => `${BODY}\n\nInvoice No. ${invoice}`);
+    expect(splitPageFurniture(invoices).lines).toEqual([]);
+    // Even one invoice a page, numbered with the page.
+    const perPage = [1, 2, 3, 4].map((invoice) => `MVIDIA leather jacket invoice ${invoice}\n\n${BODY}`);
+    expect(splitPageFurniture(perPage).lines).toEqual([]);
+  });
+
+  it("keeps the first occurrence of a repeated plain line, so search still finds it", () => {
+    const pages = Array.from({ length: 4 }, (_, i) => `Date Description Amount\n\n${BODY} Pallet ${i + 1}.`);
+    const split = splitPageFurniture(pages);
+    expect(split.pages[0]).toContain("Date Description Amount");
+    expect(split.lines.map((line) => [line.page, line.text])).toEqual([[2, "Date Description Amount"], [3, "Date Description Amount"], [4, "Date Description Amount"]]);
+  });
+
+  it("keeps consecutive numbers and fractions: each protects the other", () => {
+    expect(splitPageFurniture([`${BODY}\n\n42\n\n73`]).lines).toEqual([]);
+    expect(splitPageFurniture([`42\n\n73\n\n${BODY}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\nTotal:\n\n1/2`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\n3/4\n\n12`]).lines).toEqual([]);
+    // A fraction with no plausible page total is never a page label.
+    expect(splitPageFurniture([`${BODY}\n\n7/40`]).lines).toEqual([]);
+    // A real "N/M" page label on a page with a body still moves.
+    expect(splitPageFurniture([`${BODY}\n\n1/1`]).lines.map((line) => line.text)).toEqual(["1/1"]);
   });
 
   it("keeps bare numbers that are values: under a label, in a column of figures, a year, a thin page", () => {
@@ -138,11 +193,24 @@ describe("splitPageFurniture: body content never moves", () => {
     expect(splitPageFurniture([page]).lines).toEqual([]);
   });
 
-  it("never moves table rows, HTML, images, math or code at an edge", () => {
-    for (const edge of ["| 12 |", "<table><tr><td>12</td></tr></table>", "![12](figure.png)", "$$12$$", "```"]) {
-      expect(splitPageFurniture([`${BODY}\n\n${edge}`]).lines).toEqual([]);
-      expect(splitPageFurniture([`${edge}\n\n${BODY}`]).lines).toEqual([]);
+  it("never moves structural Markdown at an edge: tables, lists, headings, HTML, images, links, math or code", () => {
+    for (const edge of [
+      "| 12 |", "Product | Quantity", "H100 | 42", "--- | ---", "<table><tr><td>12</td></tr></table>", "![12](figure.png)",
+      "$$12$$", "$amount = price$", "```", "- 42", "* 42", "1. 42", "> 12", "## 12", "## Copyright exceptions",
+      "[ISBN 978-0-00-000000-2](https://example.com/isbn)", "    12",
+    ]) {
+      expect(splitPageFurniture([`${BODY}\n\n${edge}`]).lines, edge).toEqual([]);
+      expect(splitPageFurniture([`${edge}\n\n${BODY}`]).lines, edge).toEqual([]);
     }
+    // A running line repeated on every page still never moves as a table row or a list.
+    const rows = Array.from({ length: 5 }, () => `${BODY}\n\nProduct | Quantity`);
+    expect(splitPageFurniture(rows).lines).toEqual([]);
+  });
+
+  it("never moves code inside a fence left open across a page break", () => {
+    const pages = [`${BODY}\n\n\`\`\`text\nGPU manifest`, "12\n\nmore manifest lines\n```\n\n" + BODY];
+    const split = splitPageFurniture(pages);
+    expect(split.lines).toEqual([]);
   });
 
   it("never empties a page", () => {
@@ -199,7 +267,8 @@ describe("splitMarkdownPageFurniture", () => {
       expect(pageOf(after, `Section ${page}`)).toEqual(pageOf(before, `Section ${page}`));
       expect(pageOf(after, `Section ${page}`)).toEqual([page]);
     }
-    expect(after.blocks.some((block) => block.text.includes("Employee Handbook"))).toBe(false);
+    // The running title stays once, on the first page it appears on.
+    expect(after.blocks.filter((block) => block.text.includes("Employee Handbook")).map((block) => block.pageNumber)).toEqual([1]);
     expect(split.lines.filter((line) => line.kind === "page-number").map((line) => [line.page, line.text])).toEqual([[1, "1"], [2, "2"], [3, "3"], [4, "4"]]);
   });
 
@@ -226,7 +295,7 @@ describe("furniture metadata round trip", () => {
   it("merges into the furniture file Doppler writes, within its caps, and reads back for structured extraction", () => {
     const pages = Array.from({ length: 3 }, (_, i) => `${BODY}\n\nPage ${i + 1} of 3`);
     const split = splitMarkdownPageFurniture(pages.join("\f"), 3, { maxLinesPerPage: furnitureBudgetByPage(doppler), maxLines: furnitureBudgetTotal(doppler) })!;
-    const merged = mergeSplitFurniture(doppler, split.lines);
+    const merged = mergeSplitFurniture(doppler, split.lines, 3)!;
     expect(merged.lines.map((line) => [line.page, line.text])).toEqual([[1, "Page 1 of 3"], [2, "MVIDIA Export Quarterly"], [2, "Page 2 of 3"], [3, "Page 3 of 3"]]);
     const parsed = parseDopplerFurniture(dopplerFurnitureJsonl(merged), { pageCount: 3 });
     expect(parsed.ok && parsed.furniture.lines).toEqual(merged.lines);
@@ -238,24 +307,85 @@ describe("furniture metadata round trip", () => {
     expect(furnitureContextForWindow(context, [2], "m")).toContain("Page 2: Page 2 of 3");
   });
 
-  it("never removes more than the furniture file can hold for a page", () => {
+  it("never removes more than the furniture context can show for a page", () => {
     const full: DopplerFurnitureDocument = {
       lines: Array.from({ length: MAX_FURNITURE_LINES_PER_PAGE }, (_, i) => ({ page: 1, edge: "top" as const, text: `Header ${i}` })),
       truncated: false, linesDropped: 0, complete: true,
     };
     expect(furnitureBudgetByPage(full)(1)).toBe(0);
+    expect(furnitureBudgetByPage(undefined)(1)).toBe(4);
+    expect(furnitureBudgetByPage({ ...full, lines: full.lines.slice(0, 3) })(1)).toBe(1);
     expect(splitMarkdownPageFurniture(`${BODY}\n\nPage 1 of 1`, 1, { maxLinesPerPage: furnitureBudgetByPage(full) })).toBeNull();
-    const merged = mergeSplitFurniture(full, [{ page: 1, edge: "bottom", text: "Page 1 of 1", kind: "page-number" }]);
-    expect(merged.lines).toHaveLength(MAX_FURNITURE_LINES_PER_PAGE);
-    expect(merged.truncated).toBe(true);
+    // A moved line the file cannot keep declines the whole merge: the caller keeps the body as it was.
+    expect(mergeSplitFurniture(full, [{ page: 1, edge: "bottom", text: "Page 1 of 1", kind: "page-number" }], 1)).toBeNull();
+    // Four lines a page at most, whatever a caller's budget allowed.
+    const five = Array.from({ length: 5 }, (_, i) => ({ page: 1, edge: "bottom" as const, text: `Footer ${i}`, kind: "running" as const }));
+    expect(mergeSplitFurniture(undefined, five, 1)).toBeNull();
+    expect(mergeSplitFurniture(undefined, five.slice(0, 4), 1)?.lines).toHaveLength(4);
+  });
+
+  it("declines a merge whose serialized stream would pass the reader's byte budget", () => {
+    // Doppler's own lines, as long and as non-ASCII as its reader accepts, fill most of the 12 MiB ceiling.
+    const pageCount = 2_000;
+    const wide = "\u00e9".repeat(512);
+    const base: DopplerFurnitureDocument = {
+      lines: Array.from({ length: pageCount * 2 }, (_, i) => ({ page: (i % pageCount) + 1, edge: "top" as const, text: wide })),
+      truncated: false, linesDropped: 0, complete: true,
+    };
+    expect(furnitureFitsByteBudget(base, pageCount)).toBe(true);
+    expect(mergeSplitFurniture(base, [], pageCount)).not.toBeNull();
+    const moved = Array.from({ length: pageCount }, (_, i) => ({
+      page: i + 1, edge: "bottom" as const, text: `${"\u00e8".repeat(60)} Page ${i + 1} of ${pageCount}`, kind: "page-number" as const,
+    }));
+    expect(mergeSplitFurniture(base, moved, pageCount)).toBeNull();
   });
 });
 
 describe("pageFurnitureSplitEnabled", () => {
-  it("is on by default and off when either switch is off", () => {
-    expect(pageFurnitureSplitEnabled({})).toBe(true);
+  it("is off by default, on only when asked, and off whenever furniture context is off", () => {
+    expect(pageFurnitureSplitEnabled({})).toBe(false);
     expect(pageFurnitureSplitEnabled({ DOCSLURP_PAGE_FURNITURE_SPLIT: " OFF " })).toBe(false);
-    expect(pageFurnitureSplitEnabled({ DOCSLURP_DOPPLER_FURNITURE: "off" })).toBe(false);
-    expect(pageFurnitureSplitEnabled({ DOCSLURP_PAGE_FURNITURE_SPLIT: "on" })).toBe(true);
+    expect(pageFurnitureSplitEnabled({ DOCSLURP_PAGE_FURNITURE_SPLIT: " ON " })).toBe(true);
+    expect(pageFurnitureSplitEnabled({ DOCSLURP_PAGE_FURNITURE_SPLIT: "on", DOCSLURP_DOPPLER_FURNITURE: "off" })).toBe(false);
+  });
+});
+
+describe("bounded work on hostile pages", () => {
+  it("handles a 1 MB line of brackets or asterisks at any edge in bounded time", () => {
+    const brackets = "[".repeat(1_000_000);
+    const stars = "*".repeat(1_000_000);
+    const pages = [
+      `${brackets}\n\n${BODY}\n\n12`,
+      `${BODY}\n\n${brackets}\n\n13`,
+      `${stars}\n\n${BODY}\n\n${stars}`,
+      `[${"[(".repeat(400_000)}\n\n${BODY}\n\nPage 4 of 4`,
+    ];
+    const started = performance.now();
+    const split = splitPageFurniture(pages);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(200);
+    // The long lines stay in the body; a page number under one stays too (the line next to it is no label to read).
+    expect(split.pages[1]).toContain(brackets);
+    expect(split.lines.find((line) => line.page === 1)?.text).toBe("12");
+    expect(split.lines.find((line) => line.page === 4)?.text).toBe("Page 4 of 4");
+  });
+
+  it("reads only each page's edges in pass one and stops counting body text once it has enough", () => {
+    // 2,000 pages of 40 KB of body each (80 MB of text), a running header and a page number on each.
+    const body = `${BODY}\n`.repeat(250);
+    const pages = Array.from({ length: 2_000 }, (_, i) => `MVIDIA Export Desk Bulletin\n\n${body}\nPage ${i + 1}`);
+    keyedChars.total = 0;
+    const split = splitPageFurniture(pages);
+    expect(split.lines.filter((line) => line.kind === "page-number")).toHaveLength(2_000);
+    expect(split.lines.filter((line) => line.kind === "running")).toHaveLength(1_999);
+    // Edge lines plus at most one evidence chunk a page: a small share of the text, never every page in full.
+    expect(keyedChars.total).toBeLessThan(pages.length * 10_000);
+  });
+
+  it("stops counting a bare number's body evidence at the first chunk that settles it", () => {
+    const pages = Array.from({ length: 200 }, (_, i) => `${`${BODY}\n`.repeat(2_000)}\n${i + 21}`);
+    keyedChars.total = 0;
+    expect(splitPageFurniture(pages).lines).toHaveLength(200);
+    expect(keyedChars.total).toBeLessThan(pages.length * 10_000);
   });
 });

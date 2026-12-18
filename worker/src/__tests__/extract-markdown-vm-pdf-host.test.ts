@@ -83,7 +83,7 @@ async function harness(providerResult: { ocrPages?: unknown; layoutFacts?: unkno
     uri: (key: string) => `s3://test/${key}`,
     putBytes: async (key: string, data: Uint8Array) => { if (failPutBytes) throw new Error("storage down"); bytes.set(key, Buffer.from(data)); },
     putJson: async (key: string, value: unknown) => { json.set(key, value); },
-    streamText: async () => undefined,
+    streamText: async (_key: string, _text: string, _contentType?: string): Promise<void> => undefined,
     createMultipartUploadStream: () => ({ writable: new Writable({ write(_chunk, _encoding, done) { done(); } }), done: Promise.resolve() }),
   };
   const stage = new ExtractMarkdownStage(runner, storage as never, {} as never);
@@ -377,11 +377,14 @@ describe("the sandboxed PDF route on the worker host", () => {
       { type: "end", lines: 1, truncated: false },
     ].map((line) => JSON.stringify(line)).join("\n") + "\n";
     const furnitureKey = "user-1/run-1/doppler/doc-1/furniture.jsonl";
-    const run = async (options: { env?: string; pii?: boolean; failStore?: boolean } = {}) => {
+    const run = async (options: { env?: string; pii?: boolean; failStore?: boolean; failBody?: boolean } = {}) => {
       if (options.env) vi.stubEnv("DOCSLURP_PAGE_FURNITURE_SPLIT", options.env);
       const h = await harness({ markdown, furniture: doppler });
       const texts = new Map<string, string>();
-      h.storage.streamText = async (key: string, text: string) => { texts.set(key, text); };
+      h.storage.streamText = async (key: string, text: string) => {
+        if (options.failBody && key.endsWith(".body.md")) throw new Error("storage down");
+        texts.set(key, text);
+      };
       if (options.pii) (h.state.run.pipeline as { piiPolicy?: unknown }).piiPolicy = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
       if (options.failStore) {
         const put = h.storage.putBytes;
@@ -392,7 +395,7 @@ describe("the sandboxed PDF route on the worker host", () => {
       return { h, texts, canonical, stage: h.state.documentStage("doc-1", "extract-markdown") };
     };
 
-    const split = await run();
+    const split = await run({ env: "on" });
     try {
       expect(split.stage?.status).toBe("completed");
       const bodyKey = "user-1/run-1/markdown/doc-1.body.md";
@@ -413,18 +416,53 @@ describe("the sandboxed PDF route on the worker host", () => {
       for (const page of [1, 2, 3]) {
         expect(split.canonical.blocks.filter((block) => block.text.includes(`Pallet ${page}`)).map((block) => block.pageNumber)).toEqual([page]);
       }
-    } finally { await split.h.cleanup(); }
+      // A copy with the same bytes never reuses the split body without its furniture file: it extracts again.
+      expect(split.h.state.contentHashes.has("sha-doc-1")).toBe(false);
+    } finally { await split.h.cleanup(); vi.unstubAllEnvs(); vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf"); }
 
-    // Off, under a PII policy, or when the furniture file cannot be stored: the body keeps every line.
-    for (const options of [{ env: "off" }, { pii: true }, { failStore: true }]) {
+    // Off (the default, or set off), under a PII policy, or when the furniture file or the body cannot be stored: the body
+    // keeps every line, and the furniture file holds the reader's lines alone.
+    for (const options of [{}, { env: "off" }, { env: "on", pii: true }, { env: "on", failStore: true }, { env: "on", failBody: true }]) {
       const kept = await run(options);
       try {
         expect(kept.stage?.status, JSON.stringify(options)).toBe("completed");
         expect(kept.stage?.artifactUri ?? "", JSON.stringify(options)).not.toContain(".body.md");
         expect([...kept.texts.keys()].filter((key) => key.endsWith(".body.md"))).toEqual([]);
         expect(kept.canonical.blocks.some((block) => block.text.includes("Page 2 of 3")), JSON.stringify(options)).toBe(true);
+        if ("failBody" in options) {
+          const restored = kept.h.bytes.get(furnitureKey)!.toString("utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+          expect(restored.filter((line) => line.type === "line").map((line) => line.text)).toEqual(["MVIDIA Export Quarterly"]);
+          expect(kept.stage?.stats?.strategy).not.toContain("furniture");
+        }
+        // Only a body that kept its furniture is reused for a copy with the same bytes.
+        expect(kept.h.state.contentHashes.get("sha-doc-1"), JSON.stringify(options)).toBe(kept.stage?.artifactUri);
       } finally { await kept.h.cleanup(); vi.unstubAllEnvs(); vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf"); }
     }
+  });
+
+  it("keeps the first pass's scan OCR recoverable when furniture moves out of the published body", async () => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    vi.stubEnv("DOCSLURP_PAGE_FURNITURE_SPLIT", "on");
+    const body = (page: number) => `MVIDIA ships ${page * 100} H-class boards on pallet ${page}, each listed on the export manifest with its classification.`;
+    const pages = [1, 2, 3].map((page) => `${body(page)}\n\nPage ${page} of 3`);
+    const h = await harness({ markdown: pages.map((page, index) => (index === 1 ? "" : page)).join("\f") });
+    try {
+      // A Smartest run whose vision cannot read this document's pages: the scan OCR fills them (the first pass's recovery case).
+      h.state.run.pipeline = { ...h.state.run.pipeline, quality: "auto", visionFallback: false, ladder: { ...h.state.run.pipeline.ladder, maxRung: "intelligent" } } as typeof h.state.run.pipeline;
+      h.state.firstPassShard = true;
+      h.state.firstPassExtractionDiffers = true;
+      const ocrText = pages.join("\f");
+      const ocrUri = "s3://test/user-1/run-1/markdown/doc-1.ocr.md";
+      let ocrCalls = 0;
+      (h.stage as any).ocrScannedPdfPages = async () => (ocrCalls++, { text: ocrText, textUri: ocrUri, pages: [2], reads: new Map(), rulings: new Map() });
+      await h.stage.run(h.state);
+      const stage = h.state.documentStage("doc-1", "extract-markdown");
+      expect(stage?.status).toBe("completed");
+      expect(ocrCalls).toBe(1);
+      expect(stage?.artifactUri).toBe("s3://test/user-1/run-1/markdown/doc-1.body.md");
+      const { createHash } = await import("node:crypto");
+      expect(stage?.stats?.firstPassScanFill).toEqual({ textUri: ocrUri, pages: [2], sha256: createHash("sha256").update(ocrText).digest("hex") });
+    } finally { await h.cleanup(); }
   });
 
   it("keys the page-facts object under the document's own artifact root, never another tenant's", async () => {
