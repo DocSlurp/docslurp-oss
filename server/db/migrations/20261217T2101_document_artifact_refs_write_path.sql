@@ -82,20 +82,23 @@ BEGIN
   PERFORM set_config('docslurp.refs_recorded', p_run_id, true);
   UPDATE project_runs SET artifacts = previous || written WHERE id = p_run_id;
   PERFORM set_config('docslurp.refs_recorded', coalesce(mark, ''), true);
-  -- The slot's previous file, recorded by this run, no longer grants access.
-  UPDATE document_artifact_refs r SET active = false
-  FROM jsonb_each_text(written) AS slot(key, value)
-  WHERE strpos(slot.key, ':') > 1
-    AND r.document_id = split_part(slot.key, ':', 1) AND r.slot = slot.key
-    AND r.run_id = p_run_id AND r.active AND r.uri IS DISTINCT FROM slot.value;
+  -- Lock order: the documents first (FOR KEY SHARE, every one before any reference row), then their references, as
+  -- a document's delete takes them (the document, then its references by cascade); the other order deadlocks.
   -- The written files: now each slot's current value, so a reference recorded before (and deactivated) is active again.
   INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
   SELECT d.id, slot.key, slot.value, p_run_id
   FROM jsonb_each_text(written) AS slot(key, value)
   JOIN documents d ON d.id = split_part(slot.key, ':', 1) AND d.org_id = run_org AND d.project_id = run_project
   WHERE strpos(slot.key, ':') > 1 AND left(slot.value, 5) = 's3://'
+  FOR KEY SHARE OF d
   ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
     WHERE NOT document_artifact_refs.active;
+  -- The slot's previous file, recorded by this run, no longer grants access.
+  UPDATE document_artifact_refs r SET active = false
+  FROM jsonb_each_text(written) AS slot(key, value)
+  WHERE strpos(slot.key, ':') > 1
+    AND r.document_id = split_part(slot.key, ':', 1) AND r.slot = slot.key
+    AND r.run_id = p_run_id AND r.active AND r.uri IS DISTINCT FROM slot.value;
   RETURN true;
 END;
 $$;
@@ -114,6 +117,21 @@ BEGIN
   IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.artifacts) = 'object' THEN
     previous := OLD.artifacts || '{}'::jsonb;
   END IF;
+  -- The new or changed slots are the row's current values: recorded, or active again. First, with their documents
+  -- locked FOR KEY SHARE before any reference row (a document's delete locks the document, then its references).
+  WITH changed AS MATERIALIZED (
+    SELECT artifact.key, artifact.value
+    FROM jsonb_each_text(current) AS artifact(key, value)
+    WHERE (previous ->> artifact.key) IS DISTINCT FROM artifact.value
+      AND strpos(artifact.key, ':') > 1 AND left(artifact.value, 5) = 's3://'
+  )
+  INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
+  SELECT d.id, changed.key, changed.value, NEW.id
+  FROM changed
+  JOIN documents d ON d.id = split_part(changed.key, ':', 1) AND d.org_id = NEW.org_id AND d.project_id = NEW.project_id
+  FOR KEY SHARE OF d
+  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
+    WHERE NOT document_artifact_refs.active;
   IF TG_OP = 'UPDATE' THEN
     -- Slots this update overwrote or removed: this run's row for the old file no longer grants access.
     WITH gone AS MATERIALIZED (
@@ -127,19 +145,6 @@ BEGIN
     WHERE r.document_id = split_part(gone.key, ':', 1) AND r.slot = gone.key AND r.uri = gone.value
       AND r.run_id = NEW.id AND r.active;
   END IF;
-  -- The new or changed slots are the row's current values: recorded, or active again.
-  WITH changed AS MATERIALIZED (
-    SELECT artifact.key, artifact.value
-    FROM jsonb_each_text(current) AS artifact(key, value)
-    WHERE (previous ->> artifact.key) IS DISTINCT FROM artifact.value
-      AND strpos(artifact.key, ':') > 1 AND left(artifact.value, 5) = 's3://'
-  )
-  INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
-  SELECT d.id, changed.key, changed.value, NEW.id
-  FROM changed
-  JOIN documents d ON d.id = split_part(changed.key, ':', 1) AND d.org_id = NEW.org_id AND d.project_id = NEW.project_id
-  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
-    WHERE NOT document_artifact_refs.active;
   RETURN NULL;
 END;
 $$;
@@ -161,6 +166,18 @@ CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_update
 CREATE OR REPLACE FUNCTION record_stage_artifact_refs() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
+  -- The row's output is its current value: recorded, or active again (a retried stage rewrites its deterministic key).
+  -- First, with the document locked FOR KEY SHARE before any reference row (a document's delete locks the document,
+  -- then its references by cascade; the other order deadlocks).
+  IF TG_OP <> 'DELETE' AND NEW.artifact_uri IS NOT NULL AND left(NEW.artifact_uri, 5) = 's3://' THEN
+    INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
+    SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id
+    FROM documents d JOIN project_runs runs ON runs.id = NEW.run_id
+    WHERE d.id = NEW.document_id AND d.org_id = runs.org_id AND d.project_id = runs.project_id
+    FOR KEY SHARE OF d
+    ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
+      WHERE NOT document_artifact_refs.active;
+  END IF;
   -- An output rewritten, or its stage row deleted while the run exists (a run's delete cascades its stage rows and
   -- keeps their references), no longer grants access.
   IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.artifact_uri IS NOT NULL
@@ -169,16 +186,6 @@ BEGIN
     WHERE document_id = OLD.document_id AND slot = 'stage:' || OLD.stage_name AND uri = OLD.artifact_uri
       AND run_id = OLD.run_id AND active;
   END IF;
-  IF TG_OP = 'DELETE' OR NEW.artifact_uri IS NULL OR left(NEW.artifact_uri, 5) <> 's3://' THEN
-    RETURN NULL;
-  END IF;
-  -- The row's output is its current value: recorded, or active again (a retried stage rewrites its deterministic key).
-  INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
-  SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id
-  FROM documents d JOIN project_runs runs ON runs.id = NEW.run_id
-  WHERE d.id = NEW.document_id AND d.org_id = runs.org_id AND d.project_id = runs.project_id
-  ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
-    WHERE NOT document_artifact_refs.active;
   RETURN NULL;
 END;
 $$;

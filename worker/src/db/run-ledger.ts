@@ -2350,6 +2350,8 @@ export class PostgresRunLedger implements CheckpointStore {
           await client`${copied}
             select write_run_artifacts(${runId}::text, coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb), true, false,
               ${owner.executionGeneration ?? null}::text)`.catch((error: unknown) => { throw asStaleExecution(error); });
+          // As the plain update below does: the run row records the start's write.
+          await client`update project_runs set updated_at = now() where id = ${runId}`;
         } else {
           await client`${copied}
             update project_runs target
