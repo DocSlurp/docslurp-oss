@@ -237,6 +237,8 @@ export interface FleetWorkerView {
   note?: string;
   /** What the worker's registry row advertises about its configuration (posture digest, switches). */
   config?: WorkerAdvertisedConfig | null;
+  /** A recently seen worker (basis `recent`) whose registry row is marked stopped: it polls no task queue now. */
+  stopped?: true;
 }
 
 export interface FleetCapabilitySnapshot {
@@ -346,6 +348,7 @@ export function intersectFleetCapabilities(input: {
     registered: true,
     capabilities: knownCapabilities(record),
     config: record.config ?? null,
+    ...(record.stoppedAt != null ? { stopped: true as const } : {}),
   }));
   return {
     capabilities: intersect(workers.map((worker) => worker.capabilities)),

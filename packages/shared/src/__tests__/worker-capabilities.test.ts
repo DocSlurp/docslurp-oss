@@ -136,6 +136,8 @@ describe("intersectFleetCapabilities", () => {
     });
     expect(idle.basis).toBe("recent");
     expect(idle.capabilities).toEqual([...ALL].sort());
+    // A stopped registry row is marked, so a caller can tell a fleet scaled to zero from one that went quiet.
+    expect(idle.workers.map((worker) => worker.stopped)).toEqual([true]);
 
     const mixed = intersectFleetCapabilities({
       now: NOW,
@@ -143,6 +145,7 @@ describe("intersectFleetCapabilities", () => {
       pollers: [],
     });
     expect(mixed.capabilities).toEqual([]);
+    expect(mixed.workers.map((worker) => worker.stopped)).toEqual([undefined, undefined]);
   });
 
   it("knows nothing about an idle fleet with no recent workers, or with the fallback disabled", () => {
