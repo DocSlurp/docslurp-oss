@@ -193,7 +193,9 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
         .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
       const fail = await store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", "s3://b/refslock/stage/pii.json")
         .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
-      expect({ complete, fail }).toEqual({ complete: "stale", fail: "stale" });
+      const index = await store.completeDocumentStage(late, refsDoc, "index", "", {})
+        .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+      expect({ complete, fail, index }).toEqual({ complete: "stale", fail: "stale", index: "stale" });
       expect(await pg`select stage_name, status, artifact_uri from document_run_stage_states where run_id = ${refsRun}`)
         .toEqual([{ stage_name: "extract-markdown", status: "processing", artifact_uri: null }]);
       expect(await pg`select uri from document_artifact_refs where document_id = ${refsDoc}`).toHaveLength(0);

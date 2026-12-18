@@ -1890,9 +1890,9 @@ export class PostgresRunLedger implements CheckpointStore {
             // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
             // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
             // FOR KEY SHARE locks foreign-key checks take.
-            // The execution fence on the locked row: no row when this execution is superseded (checked below, rolled back).
-            client`select 1 from project_runs where id = ${state.run.id}
-              and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for no key update`,
+            client`select 1 from project_runs where id = ${state.run.id} for no key update`,
+            // The execution fence, read under that lock: false when this execution is superseded (checked below, rolled back).
+            client`select ${fence(client)} as current`,
             ...this.vectorIndexStatements(vectors, client),
             stageStateUpdate(client),
             client`
@@ -1927,7 +1927,7 @@ export class PostgresRunLedger implements CheckpointStore {
           if (statement) statements.push(statement);
           return statements;
         }, async (client, rows) => {
-          if ((rows[0] as unknown[]).length === 0) throw new StaleExecutionError();
+          if ((rows[1] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
           // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
           readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
           if (readCredits > 0) {
