@@ -1463,7 +1463,8 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
 /**
  * For the settings view only (readStoredPipelineSettings): an enabled PII policy naming detectors this build does not
  * know is shown with the detectors it knows (the unknown ones reported as retired), or, with none it knows, as the
- * strictest policy (restricted). Never used to persist or run a pipeline: an execution reads the raw row, refuses it
+ * strictest policy (restricted). Never used to persist or run a pipeline: a project save keeps the stored privacy mode
+ * and PII policy (or refuses to edit them) whenever projectPolicyReadable is false on the raw row, an execution reads the raw row, refuses it
  * where projectPolicyReadable is false (project_policy_unreadable, RunPolicyUnrankable), and normalizeStoredPipelineFeatures
  * keeps the unknown detectors so pii-detect refuses rather than scanning a subset.
  */

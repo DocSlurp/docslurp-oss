@@ -206,6 +206,13 @@ export const projectSchema = z.object({
    * 409 `project_settings_unreadable` rather than overwrite the stored settings.
    */
   settingsUnreadable: z.boolean().optional(),
+  /**
+   * True when the stored privacy mode or PII policy names something this version does not know (a newer build's
+   * detector, action or privacy mode). `pipeline` shows what this version can read; the stored policy itself is kept:
+   * a save that leaves the policy alone keeps it byte for byte, and a save that edits it is refused with 409
+   * `project_policy_unreadable`. Clients can say the policy has settings this version does not know.
+   */
+  hasUnknownPiiSettings: z.boolean().optional(),
   lastActivityAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
