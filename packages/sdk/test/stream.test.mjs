@@ -91,3 +91,20 @@ test("activity stream yields typed events filtered by type and project", async (
     { type: "document.replaced", id: "e2", projectId: "ws-a", documentId: "doc-new", progress: { canonicalId: "/products", replacedDocumentIds: ["doc-old"] } },
   );
 });
+
+test("chat stream preserves empty, geo, and large filters plus speedBoost in POST body", async () => {
+  let seen;
+  const sdk = client(async (input, init) => {
+    seen = { url: new URL(input), init };
+    return streamResponse(['event: done\ndata: {}\n\n']);
+  });
+  const filters = { documentIds: [], geo: { field: "site", op: "radius", center: [0, 0], radiusMeters: 100 } };
+  for await (const _event of sdk.chatStream({ q: "road", filters, speedBoost: true })) {}
+  assert.equal(seen.init.method, "POST");
+  assert.deepEqual(JSON.parse(seen.init.body).filters, filters);
+  assert.equal(JSON.parse(seen.init.body).speedBoost, true);
+  assert.equal(seen.url.search, "");
+
+  for await (const _event of sdk.chatStream({ q: "road", filters: { documentIds: ["x".repeat(17000)] } })) {}
+  assert.equal(JSON.parse(seen.init.body).filters.documentIds[0].length, 17000);
+});

@@ -411,11 +411,14 @@ function automaticCallExpectedUse(
     if (stated === null || stated === undefined) return null;
     const use = stated as Partial<AutomaticCallExpectedUse>;
     const count = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0;
-    if (!count(use.inputTokens) || !count(use.outputTokens) || typeof use.minMargin !== "number" || !Number.isFinite(use.minMargin) || use.minMargin < 1) {
+    const additional = use.additionalCostUsd;
+    if (!count(use.inputTokens) || !count(use.outputTokens) || typeof use.minMargin !== "number" || !Number.isFinite(use.minMargin) || use.minMargin < 1
+      || (additional !== undefined && (typeof additional !== "number" || !Number.isFinite(additional) || additional < 0))) {
       warnExpectedUseOnce("an invalid answer");
       return null;
     }
-    return { inputTokens: Math.ceil(use.inputTokens!), outputTokens: Math.ceil(use.outputTokens!), minMargin: use.minMargin };
+    return { inputTokens: Math.ceil(use.inputTokens!), outputTokens: Math.ceil(use.outputTokens!), minMargin: use.minMargin,
+      ...(additional ? { additionalCostUsd: additional } : {}) };
   } catch (error) {
     warnExpectedUseOnce(`a failure (${error instanceof Error ? error.message.slice(0, 80) : "error"})`);
     return null;
@@ -500,7 +503,7 @@ export function automaticCallMarginDecision(
     ? { inputTokens: priced.inputTokens, outputTokens: priced.outputTokens, costBasis: "expected" as const, minMargin: expected.minMargin }
     : {};
   const cost = (priced.inputTokens * worst.price.inputUsdPerMTok + priced.outputTokens * worst.price.outputUsdPerMTok) / 1e6
-    + worst.requestUsd + worst.imageUsd * Math.max(0, route.images ?? 0);
+    + worst.requestUsd + worst.imageUsd * Math.max(0, route.images ?? 0) + (expected?.additionalCostUsd ?? 0);
   const ratio = cost > 0 ? value.value / cost : Number.POSITIVE_INFINITY;
   const decided = { valueUsd: value.value, worstCostUsd: cost, ratio, price: worst.price, priceSource: worst.source, ...sized };
   if (ratio + 1e-9 < (expected?.minMargin ?? minMargin)) return refuse("below the minimum margin", decided);

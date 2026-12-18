@@ -890,6 +890,26 @@ fallback ladder failed or refused, so it kept only its text layer or OCR text; i
 `report.visionFallback` lists those files and pages with a reviewed message (`visionTextFallbackMessage`); reprocess the
 file to read them again.
 
+A document's `vision-extract` stage stats say why each selected page has no vision output. Each `failedPages[]` entry and
+each `reconciliationDecisions[]` entry carries a stable `reasonCode`, and the public API shows that code as its `reason`
+too (raw provider and policy text stays in operator telemetry). When the whole vision read fails open, the stats
+also carry a document-level `reasonCode` and list every selected page in `failedPages`. The codes are closed lists exported from
+`@docslurp/shared` (`VISION_PAGE_PUBLIC_REASONS`, `VISION_RECONCILIATION_PUBLIC_REASONS`):
+
+| `failedPages[].reasonCode` | Meaning |
+| --- | --- |
+| `admission-refused` | The model call policy does not admit the vision model for this request. |
+| `region` | No host for the model processes pages in an allowed region. |
+| `routing` | No host could take the request (every route excluded, or the fallback ladder ran out). |
+| `limit` | A page, attempt, share, spending or image-size limit stopped the read. |
+| `rejected` | The model answered and its output failed validation. |
+| `not-selected` | The page was skipped on purpose (blank or unconfirmed render, decoration, outside the read plan). |
+| `failed` | Anything else, such as a timeout or provider outage. |
+
+`reconciliationDecisions[].reasonCode` is `accepted`, `ocr-fallback`, `low-confidence`, `empty-output`, `unchanged`,
+`disagrees-with-ocr`, `invalid-page` or `rejected`. Stats recorded before these codes existed still show
+`Diagnostic details withheld.`; treat any code you do not know as `failed` (or `rejected`).
+
 
 ```bash
 curl --fail-with-body --silent --show-error \
@@ -1336,19 +1356,19 @@ A 503 with `error.code` `chat_capacity_unavailable` is not a limit you reached: 
 
 ### Processing quality
 
-`pipeline.quality` (`fastest`, `auto`, or `smartest`) says how pages are read, and `pipeline.visuals` (`none`, `figures`, `charts` or `charts-ai`) what happens to figures and charts; [Quality and visuals](extraction/quality-and-visuals.md) is the full reference, including who may raise them and how runs record what they executed. Set quality on the project (`PATCH /v1/projects/:project` with `{ "pipeline": { "quality": "smartest" } }`) or per upload in the request's `pipeline` overrides (SDK `quality` and `readScans`, CLI `--quality` and `--no-read-scans`, MCP `upload`/`extract` `quality` and `readScans`); reprocess takes a top-level `quality`. `pipeline.pageImages: false` keeps no viewer page images (thumbnails, the reader, cited-page previews) on Fastest; images already stored stay. Smartest always keeps page images (a request asking for both gets a `page_images_forced` warning). Fastest leaves OCR off by default. Auto reads scans with OCR. Indexing mode (`pipeline.indexingMode`, full or on demand) is a separate, advanced setting.
+`pipeline.quality` (`native`, `ocr`, or `vision`) picks the extraction option, and `pipeline.visuals` (`none`, `figures`, `charts` or `charts-ai`) controls figures and chart export; [Quality and visuals](extraction/quality-and-visuals.md) is the full reference, including who may raise them and how runs record what they executed. Set quality on the project (`PATCH /v1/projects/:project` with `{ "pipeline": { "quality": "vision" } }`) or per upload in the request's `pipeline` overrides (SDK `quality`, CLI `--quality`, MCP `upload`/`extract` `quality`); reprocess takes a top-level `quality`. `pipeline.pageImages: false` keeps no viewer page images (thumbnails, the reader, cited-page previews) on Native and OCR; images already stored stay. Vision always keeps page images (a request asking for both gets a `page_images_forced` warning). Indexing mode (`pipeline.indexingMode`, full or on demand) is a separate, advanced setting.
 
-The former words are deprecated aliases: `balanced` is `auto`, `fast` is `fastest`, `smart` and `good` are `smartest`. They are still accepted, answered with a `Deprecation: true` header and a `warnings[]` entry. The stored `pipeline` holds `quality: "auto"` plus `ladder.maxRung` (`ocr`, `fast` or `intelligent`); read `project.extraction` (`quality`, `readScans`, `visuals`) for the current names.
+Earlier words remain accepted: `fastest` (and `fast`) map to `native` (or `ocr` with `readScans: true`), `auto` (and `balanced`) to `ocr`, and `smartest` (and `smart`/`good`) to `vision`. The older aliases (`fast`, `good`, `balanced`, `smart`) emit a `Deprecation: true` header and a `warnings[]` entry. The stored `pipeline` holds `quality: "auto"` plus `ladder.maxRung` (`fast`, `ocr` or `intelligent`); read `project.extraction` (`quality`, `readScans`, `visuals`) for the current settings.
 
-| Quality | What it does | How pages bill |
+| Option | What it does | How pages bill |
 | --- | --- | --- |
-| `fastest` (default) | Native readers extract existing text and document structure. Pages without usable text remain page images when image retention is enabled and have no searchable text. Explicit `readScans: true` selects OCR for compatibility. | Text pages |
-| `auto` | Native readers first. OCR reads scans and images. Page reading uses OCR only. | Text pages, plus Scan pages for pages OCR read |
-| `smartest` | Native readers first; scans, image pages and pages with hard math, layouts or fonts go straight to a vision model, with no OCR step (pages over a `pipeline.ladder` share cap are read by OCR). If vision cannot read the run, OCR reads its scans. `smartest` above the project's quality needs project editor rights, or an API key with `pipeline:billed-features` whose owner is an editor (`403 quality_smart_forbidden`); under `local-only`/`strict-privacy` it needs a local vision reader (`400 quality_unavailable`). | Text pages, plus Vision pages for pages a vision model read |
+| `native` (default) | For digital-native files: native readers extract the text layer, text-layer tables, Office charts and PDF vector charts directly from the file, with no pixel reading. Pages without usable text remain page images when image retention is enabled and have no searchable text. | Every page at the Native price (`fast`) |
+| `ocr` | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`); born-digital tables get their row and column structure from that second read. Suited to printed text and ordinary scans; image files get plain OCR text, so tables, charts or math in image files, handwriting, stylized graphics and raster charts read better with `vision`. | Every page at the OCR price (`ocr`) |
+| `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, handwriting, stylized fonts, infographics, raster charts, math and complex layouts) goes to a vision model (pages over a `pipeline.ladder` share cap are read by OCR). If vision cannot read the run, OCR reads its scans. `vision` above the project's option needs project editor rights, or an API key with `pipeline:billed-features` whose owner is an editor (`403 quality_smart_forbidden`); under `local-only`/`strict-privacy` it needs a local vision reader (`400 quality_unavailable`). | Every page at the Vision price (`rich`) |
 
-Pages bill as Text, Scan or Vision pages (internal ids `fast`, `ocr`, `rich`). Current prices are on [docslurp.io/pricing](https://docslurp.io/pricing) (and `GET /v1/billing/prices`); they are set by the hosted price card and can change.
+Pages bill at one flat rate per option (internal classes `fast`, `ocr`, `rich`). Current prices are on [docslurp.io/pricing](https://docslurp.io/pricing) (and `GET /v1/billing/prices`); they are set by the hosted price card and can change.
 
-`QUALITY_MODES` in `@docslurp/shared` holds the pricing profiles' labels and descriptions (`fast`, `fastest`, `smartest`, `visual`; `QUALITY_MODE_ORDER` is the public choice); prices come from the deployment's pricing provider (`qualityModeInfo`), and `estimateIngest` takes the same ids as its `profile`. The internal parser playbooks are not a setting: requests and stored pipelines that still send the retired `parserPlaybook` or `vision.forceAllPages` are accepted and mapped (`fast` to fast, `forceAllPages: true` to Smartest, and every other playbook, `review-grade` and `agentic` included, to auto: those playbooks never read every page). Run previews (`POST /v1/runs/preview`) return one option per quality.
+`QUALITY_MODES` in `@docslurp/shared` holds the pricing profiles' labels and descriptions (`fast`, `fastest`, `smartest`, `visual`; `QUALITY_MODE_ORDER` is the public choice); prices come from the deployment's pricing provider (`qualityModeInfo`), and `estimateIngest` takes the same ids as its `profile`. The internal parser playbooks are not a setting: requests and stored pipelines that still send the retired `parserPlaybook` or `vision.forceAllPages` are accepted and mapped (`fast` to fast, `forceAllPages: true` to Vision, and every other playbook, `review-grade` and `agentic` included, to auto: those playbooks never read every page). Run previews (`POST /v1/runs/preview`) return one option per quality.
 
 ### Chart and diagram export
 
@@ -1510,15 +1530,15 @@ Ingest records chart and diagram counts per document whatever the tier. That let
 
 ### Credits and budgets
 
-DocSlurp is prepaid: there are no plans or subscriptions. 1 credit = 1 US cent. Buy a credit pack ($25, $50 or $100) or any amount from $10 to $10,000 on the billing page; credits do not expire while the account exists. Every new account starts with 100 free credits ($1), no card needed: enough for 50,000 Text pages, 2,500 Scan pages or 2,000 Vision pages (pages read by a vision model). You pay per unit:
+DocSlurp is prepaid: there are no plans or subscriptions. 1 credit = 1 US cent. Buy a credit pack ($25, $50 or $100) or any amount from $10 to $10,000 on the billing page; credits do not expire while the account exists. Every new account starts with 100 free credits ($1), no card needed. Pages bill once, at the list price of the extraction option the run used, whatever reader ran on each page ([option-page-pricing.md](billing/option-page-pricing.md)):
 
-| Unit | What counts |
+| Option (page class) | What a page gets |
 | --- | --- |
-| Text page (`fast`) | Any page no vision or OCR model read: a text-layer PDF page, Office, HTML, Markdown, EPUB, text, an unread scan or image |
-| Scan page (`ocr`) | A page an OCR engine transcribed: a scanned page or an image frame read by OCR, one flat charge per page however long its text |
-| Vision page (`rich`) | A page a vision model interpreted. A Scan page a vision model then reads (for example the second read of a page OCR read poorly) becomes a Vision page: it pays the Vision charge minus its Scan charge, so it pays Vision once. In `fastest` quality nothing is read, so scans and images bill as Text pages |
+| Native (`fast`) | The text layer and structure: text-layer PDF pages, Office, HTML, Markdown, EPUB and text; scans and images stay unread page images |
+| OCR (`ocr`) | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`) |
+| Vision (`rich`) | A vision model reads every page that needs a read |
 
-The credits per Text, Scan and Vision page are on [docslurp.io/pricing](https://docslurp.io/pricing) and in `GET /v1/billing/prices`.
+The credits per Native, OCR and Vision page are on [docslurp.io/pricing](https://docslurp.io/pricing) and in `GET /v1/billing/prices`.
 
 Audio and video minutes, storage, searches (priced by [search mode](#search-modes)), chat answers, optional document features (summaries, structured fields, knowledge graph, propositions) and web tools are also charged per unit; [docslurp.io/pricing](https://docslurp.io/pricing) and `GET /v1/billing/prices` (no authentication) list the current prices, packs, top-up limits and the tier of each chat model. Optional features are charged when their stage actually runs. `POST /v1/uploads/estimate` estimates an upload before any bytes are sent: pass each file's page count, `durationSeconds` and `type` when known, or the file's profile from the offline profiler (`@docslurp/estimate`), and read `media` for audio and video. An estimate is never a charge: an upload is billed by what the worker measures. A file pays only for what it uses: there is no per-file minimum. A Word, slide, sheet or EPUB file arrives counted as one page; the worker measures its real pages after converting it and bills those. Searches inside a chat answer are part of the answer. An answer that never reaches you because of an error on our side is refunded.
 

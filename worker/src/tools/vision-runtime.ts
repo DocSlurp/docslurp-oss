@@ -1,5 +1,5 @@
 import { GEMINI_SCAN_MODEL } from "../lib/scan-vision-model.js";
-import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
+import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal, type VisionRefusalCause } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
@@ -14,6 +14,7 @@ import {
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
+  IMAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
   liveHostRoute,
   openRouterProviderParams,
@@ -171,9 +172,9 @@ import type { Config } from "../config.js";
 import { readJsonFile } from "./storage.js";
 import type { CommandRunner } from "./runner.js";
 
-/** Shared by region retry admission and prompt selection for a bounded Auto PDF read. */
-export function compactTableReadEnabled(boundedTablePdf: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
-  return boundedTablePdf === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
+/** Shared by region retry admission and prompt selection for a bounded Auto table read (a PDF page render or an uploaded image). */
+export function compactTableReadEnabled(boundedTableRead: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
+  return boundedTableRead === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
 }
 
 const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
@@ -372,6 +373,27 @@ export class VisionLadderExhaustedError extends Error {
   }
 }
 
+/**
+ * The stable public cause of a vision read's refusal (the `failedPages[].reasonCode` of the vision-extract stats), or
+ * undefined for outages and other errors. The most specific refusal anywhere in the cause chain wins, so a ladder that ran
+ * out because every host was outside the allowed regions reads `region`. Never the error's text, and never which pricing
+ * check refused a call.
+ */
+export function visionRefusalCause(error: unknown): VisionRefusalCause | undefined {
+  const names = new Set<string>();
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const name = (current as { name?: unknown }).name;
+    if (typeof name === "string") names.add(name);
+  }
+  if (names.has("VisionRouteRegionError") || names.has("ProviderRegionRefusedError")) return "region";
+  // Every call-policy refusal reads the same publicly; which check refused it stays in operator logs.
+  if (names.has("AutomaticCallRefusedError") || names.has("UnpricedVisionRouteError") || names.has("ModelCallRefusedError")
+    || names.has("TenantModelEndpointRefusedError")) return "admission-refused";
+  if (names.has("VisionImageTooLargeError")) return "limit";
+  if (names.has("VisionLadderExhaustedError") || findProviderRoutingExclusion(error)) return "routing";
+  return undefined;
+}
+
 export function isVisionModelRefusal(error: unknown, { includePolicyDenials = false } = {}): boolean {
   for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
     const name = (current as { name?: unknown }).name;
@@ -408,8 +430,13 @@ export async function executeVisionRuntime(args: {
   captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
-  /** Set only by the region reader on a verified whole-page PDF render at most 1,200 px. */
-  boundedTablePdf?: true;
+  /** Set only by the region reader on a verified whole-frame Auto table read at most 1,200 px: a PDF page it rendered, or an uploaded image the VM fits to that edge. */
+  boundedTableRead?: true;
+  /**
+   * With `boundedTableRead`: the read is of an uploaded image the VM fits in `prepareImage` (after admission), so it is
+   * admitted under the image read profiles (`compact-*-image-1200`), which the pricing provider may size differently.
+   */
+  imageTableRead?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -445,6 +472,8 @@ export async function executeVisionRuntime(args: {
    * OCR fallback). For uploaded images, whose empty read would otherwise complete the document empty.
    */
   rejectEmptyOutput?: boolean;
+  /** A full page from a raster upload, distinct from a rendered PDF or region. */
+  uploadedImagePage?: true;
   /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their backoff. A page read with a fallback ladder sends its
@@ -482,10 +511,13 @@ export async function executeVisionRuntime(args: {
   // The same prompt and profile follow every fallback. Only the region reader can attest the render.
   const template = args.vision.prompt?.trim();
   const compact = args.promptText === undefined && (template === "table-region" || template === "scan-tables")
-    && compactTableReadEnabled(args.boundedTablePdf, args.gate?.pageClass);
-  const profile = compact ? { readProfile: template === "scan-tables"
-    ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
-  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);
+    && compactTableReadEnabled(args.boundedTableRead, args.gate?.pageClass);
+  const profile = compact ? { readProfile: args.imageTableRead
+    ? template === "scan-tables" ? "compact-scan-tables-image-1200" as const : "compact-table-region-image-1200" as const
+    : template === "scan-tables" ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
+  const pagePrompt = args.uploadedImagePage && isPageTranscription(args) && normalized.prompt === PAGE_TABLE_GRID_VISION_PROMPT
+    ? IMAGE_TABLE_GRID_VISION_PROMPT : normalized.prompt;
+  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : pagePrompt);
   const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));
   // Inside a run every vision model is automatic selection: a denied, Pro/Ultra or over-cap model is refused here,
@@ -1371,7 +1403,7 @@ export async function runVisionRequest(args: {
           runtime: args.runtime,
           model: args.model,
           prompt: args.prompt,
-          text: postProcessVisionText(args.model, payload.text?.trim() || ""),
+          text: postProcessVisionText(args.model, payload.text?.trim() || "", args.prompt),
           raw: payload.raw ?? payload,
           latencyMs: payload.latencyMs ?? 0,
           inputTokens:
@@ -1488,7 +1520,7 @@ export async function runVisionRequest(args: {
         gate: args.gate,
         ...(args.lengthRetry && !args.singleAttempt ? { lengthRetry: args.lengthRetry } : {}),
       });
-      const text = postProcessVisionText(args.model, result.text);
+      const text = postProcessVisionText(args.model, result.text, args.prompt);
 
       // Served model and provider come from the (streamed) result: OpenRouter sends them on chunks and the final usage chunk.
       const servedModel = result.model?.trim() || undefined;

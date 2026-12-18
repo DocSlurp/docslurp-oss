@@ -76,3 +76,16 @@ export function normalizeMarkdownMathDelimiters(markdown: string): string {
   }
   return out.join("\n");
 }
+
+/** Keep printed numbers visible even in Markdown renderers without display-tag support.
+ * Only handle a single trailing numeric tag in a standalone display. Leave code,
+ * HTML, multiline environments, symbolic labels and nested commands alone. */
+export function separateDisplayNumbers(markdown: string): string {
+  if (!markdown.includes("\\tag{") || /`|~~~|<(?:pre|code|table)\b/i.test(markdown)) return markdown;
+  return markdown.replace(/^\$\$([^$\r\n]+)\\tag\{(\d+(?:\.\d+)*[a-zA-Z]?)\}[ \t]*\$\$$/gm,
+    (line, body: string, number: string) => {
+      const formula = body.trimEnd();
+      if (!formula || /\\(?:tag|begin|end)\b|\\$/.test(formula)) return line;
+      return "$$" + formula + "$$\n(" + number + ")";
+    });
+}

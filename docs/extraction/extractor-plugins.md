@@ -181,6 +181,10 @@ At load the worker lists the capability as `vm-ocr` (`[extractor-plugins] loaded
 `DOCSLURP_VISION_PAGE_READER=all` reads vision-extract's plain page transcription through it before the hosted vision route. With the
 flag on and no provider (or `assertConfigured()` throwing), the worker refuses to start. Off by default.
 
+A plugin may also register a `mathPageImageReader`, a formula specialist with the same interface and validation, which
+`DOCSLURP_MATH_PAGE_READER=warm|on` uses for math encoding reads only ([OCR, math page reader](ocr.md#math-page-reader)). It is
+never filled by the general reader: with the flag on and no math reader registered, the worker refuses to start.
+
 - The provider receives a `PageImageReadJob` (`worker/src/extractors/plugins.ts`): `scope` (`orgId`, `runId`) and
   `pages`, each an opaque `key` and the absolute path of a PNG the OCR boundary wrote and the host checked by signature
   and size. It never receives the customer's stored file, a document id or credentials.
@@ -201,7 +205,7 @@ flag on and no provider (or `assertConfigured()` throwing), the worker refuses t
 - `maxPagesPerJob`, `maxImageBytes` and `maxMarkdownBytes` bound each job; the host never sends more or larger, and
   rejects a job whose answer is larger. `model` is logged in `[ai-usage]` and stored on usage events; it is never shown
   in the product.
-- The host validates every response and records usage under its own metric (`ocr-page-reader`, or `vision-page-reader`) and scope, at provider
+- The host validates every response and records usage under its own metric (`ocr-page-reader`, `vision-page-reader` or `math-page-reader`) and scope, at provider
   cost and 0 credits.
 - Optional `estimateJobCostCents(pages)`: an upper estimate of one job's provider cost. The host reserves it against the
   organization's daily reader budget (`DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS`, [OCR](ocr.md#page-reader))
@@ -232,6 +236,12 @@ flag on and no provider (or `assertConfigured()` throwing), the worker refuses t
   reject the job at once (a `capacity` failure), never boot one for it. The first job served by a warmed reader records
   its boot as provider cost. Optional `warm.minPages`: the reader pages a run should expect before a start-up pays for
   itself under the provider's own cost model (the host's threshold unless the operator sets one).
+- Optional `isReady(scope)`: a non-launching readiness probe for a reader without `warm`. It answers from memory, at once,
+  whether a reader this worker knows is serving could take a `requireReady` job for the scope now; it never starts, waits
+  for or reserves a VM. Ready-only routes (`DOCSLURP_MATH_PAGE_READER=warm`) hold pages back for the reader only while
+  it returns true. Anything it throws reads as not ready.
+- Each registered reader has its own `id`: one reader object may fill several slots, but registering a distinct reader
+  with an `id` already registered fails.
 
 At load the worker lists the capability as `page-reader`.
 

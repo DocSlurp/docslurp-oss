@@ -135,8 +135,11 @@ export async function readImageHeaderSize(imagePath: string): Promise<{ widthPx:
   }
 }
 
-/** Why an image is fitted; `cached` is a fitted copy found in storage before its reason was known again. */
-export type RasterFitReason = "bytes" | "edge" | "unknown-size" | "cached";
+/**
+ * Why an image is fitted; `cached` is a fitted copy found in storage before its reason was known again; `bound` is a caller
+ * that needs the VM's own attestation of the image's size (PdfRasterCache `rasterFit.boundToEdge`), whatever its header says.
+ */
+export type RasterFitReason = "bytes" | "edge" | "unknown-size" | "cached" | "bound";
 
 /**
  * Why an image must be fitted before a model reads it, or null when it is within bounds: its bytes are over `maxBytes`, its

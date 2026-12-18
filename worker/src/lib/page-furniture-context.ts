@@ -14,6 +14,8 @@ import { splitTextIntoPagesStrict, type CanonicalDocument } from "@docslurp/shar
 const EDGE_LINES = 3;
 const MAX_LINE_CHARS = 200;
 const MAX_LINES_PER_PAGE = 4;
+/** Lines of a page the context ever shows (each source's lines merged): a store that keeps more for a page shows no more. */
+export const MAX_FURNITURE_CONTEXT_LINES_PER_PAGE = MAX_LINES_PER_PAGE;
 /**
  * A line counts as dropped only when most of its words are missing from the final page: a body line read again with
  * different formatting (LaTeX against Unicode math, bold, reflowed punctuation) still shares its words. Measured on 360

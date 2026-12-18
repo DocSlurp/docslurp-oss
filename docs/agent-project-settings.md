@@ -72,10 +72,11 @@ offer it instead: an optional free reindex. A rung the deployment or the project
 mode does not offer is refused, and chat never proposes one: no `charts-ai` under
 `local-only` or `strict-privacy`.
 
-`quality` is `fastest` (the default: native readers, OCR for scanned pages and images, never a
-vision model; Text and Scan pages; with `readScans: false` scans are kept as page images, Text only) or
-`smartest` (native readers, a vision model for scans, images and hard math, layouts or fonts; Text and
-Vision pages); `pageImages: false` keeps no viewer page images; prices come only from the
+`quality` is `native` (the default: native readers only; scans are kept as page images, Native pages),
+`ocr` (OCR with smart escalation: OCR for scanned PDF pages and image files and a second read of table
+regions on PDF pages where the deployment enables it; OCR pages) or `vision` (native readers, a vision
+model for scans, images and hard math, layouts or fonts; Vision pages). The earlier `fastest` (Native,
+or OCR with `readScans: true`), `auto` (OCR) and `smartest` (Vision) are still accepted; `pageImages: false` keeps no viewer page images; prices come only from the
 estimate tools and [docslurp.io/pricing](https://docslurp.io/pricing). Quality is what the
 [ingest report](api-sdk.md#ingest-report) recommends for scanned pages that page triage
 skipped or that `fastest` kept as images, so its `patch` can be proposed as
