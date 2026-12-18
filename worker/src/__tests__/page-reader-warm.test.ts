@@ -651,4 +651,27 @@ describe("warm state per provider (a mixed-reader run)", () => {
     expect(pageReaderWarmSnapshot(scope, shared.provider)!.reserved).toBe(false);
     expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(0, 3);
   });
+
+  it("two distinct instances sharing an id (refused at registration) still never reach each other's reservation", async () => {
+    const a = slowBootingReader({ id: "same-id" });
+    const b = slowBootingReader({ id: "same-id" });
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "collide", autoScanPageImageReader: a.provider, mathPageImageReader: b.provider }))
+      .toThrow(/already registered by a different reader/);
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    expect(await pageReaderWarmGate(a.provider, ctx, 5)).toBe("warming");
+    expect(await pageReaderWarmGate(b.provider, ctx, 5)).toBe("warming");
+    expect(a.starts).toHaveLength(1);
+    expect(b.starts).toHaveLength(1);
+    b.becomeReady();
+    // B's job releases only B's reservation; A (same id, still booting) keeps its own.
+    await releasePageReaderWarmReservation(b.provider, scope);
+    expect(pageReaderWarmSnapshot(scope, b.provider)!.reserved).toBe(false);
+    expect(pageReaderWarmSnapshot(scope, a.provider)!.reserved).toBe(true);
+    expect(pageReaderWarmState(a.provider, scope, "t")).toBe("booting");
+    // A plain `{ id }` naming the same id is a third identity: it reaches neither entry.
+    await releasePageReaderWarmReservation({ id: "same-id" } as never, scope);
+    expect(pageReaderWarmSnapshot(scope, a.provider)!.reserved).toBe(true);
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
+  });
 });

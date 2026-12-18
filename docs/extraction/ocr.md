@@ -294,10 +294,14 @@ specialist reads these pages to LaTeX for a fraction of a general vision model's
   GPU cold start, so this mode lets them ride a reader other routes keep warm and sends them hosted otherwise. With a
   reader that implements `warm`, math pages never count toward its start threshold and never call `warm.start`: the
   route only asks `warm.status` whether the reader is ready now, and planning holds math pages back from fan-out only
-  while it is. `on` leaves starts to the reader's own rules.
+  while it is. A reader without `warm` can answer the same question through its non-launching `isReady(scope)` probe;
+  with neither, math jobs are still sent `requireReady` but no pages are held back for them. `on` leaves starts to the
+  reader's own rules.
 
 - An extractor plugin registers it as `mathPageImageReader`, with the same provider validation and pool registration as
-  the other reader slots. Only one may be registered, and the general page reader is never used in its place: with the
+  the other reader slots. Only one may be registered, and the general page reader is never used in its place. One reader
+  object may fill several slots (one pool serving several routes), but two distinct readers with the same `id` are
+  refused at registration, in any slots of any plugins. With the
   flag `warm` or `on` and no math reader registered (or one that is not ready, or does not implement `estimateJobCostCents`), the
   worker refuses to start. The host advertises the slot as `supportsMathPageImageReader`.
 - `DOCSLURP_MATH_PAGE_READER_ORG_IDS` limits it to the listed organizations (comma-separated ids) while it is measured;
@@ -313,8 +317,10 @@ specialist reads these pages to LaTeX for a fraction of a general vision model's
   retry, and a page past the cap is not sent (its hosted read meets the same refusal). The readers' per-document page
   budget and organization daily cost cap apply as well. Planning holds these pages back from fan-out, before the vision
   reader's, so they are read in batched jobs.
-- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it, with
-  the request its reader admission took given back to its page bound.
+- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it: its
+  reader admission is handed back first (it leaves the page's attempt count and the organization's uncharged count), so
+  the hosted read keeps its whole page bound, in the same call and on every activity retry. Only a page the reader read
+  keeps its admission, which counts it toward the document's distinct-page cap.
   Provider cost is recorded at 0 credits under `math-page-reader`, and each page it read is charged one Rich page, as a
   hosted read of that page would be.
 

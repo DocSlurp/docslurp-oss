@@ -9,10 +9,10 @@ import {
   resetExtractorPluginsForTest, type PageImageReadJob, type PageImageReaderProvider,
 } from "../extractors/plugins.js";
 import type { Document } from "../models.js";
-import { MemoryVisionAttemptBackend, type VisionAttemptBackend } from "../lib/vision-attempt-guard.js";
+import { DEFAULT_VISION_PAGE_ATTEMPTS, findVisionGuardStop, MemoryVisionAttemptBackend, visionGuardFor, type VisionAttemptBackend } from "../lib/vision-attempt-guard.js";
 import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOrgIds } from "../ocr/page-reader-mode.js";
-import { pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
+import { pageReaderReadyNow, pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
 import { isMathEncodingRead, mathPageReaderDecision } from "../stages/math-page-reader.js";
@@ -187,6 +187,28 @@ describe("configuration", () => {
     resetExtractorPluginsForTest();
     registerMath(reader(echo).provider);
     expect(loadedPluginCapabilities()).toContain("page-reader");
+  });
+
+  it("refuses two distinct readers sharing an id across reader slots, but lets one reader object serve several routes", () => {
+    const shared = reader(echo, { id: "shared-reader" }).provider;
+    // The same object on the vision and math routes (one plugin), and again on the Auto scan route (another plugin).
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "one", visionPageImageReader: shared, mathPageImageReader: shared })).not.toThrow();
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "two", autoScanPageImageReader: shared })).not.toThrow();
+    expect(mathPageImageReaderProvider()).toBe(shared);
+    // A distinct reader with the same id fails closed, on another route and another plugin...
+    const impostor = reader(echo, { id: "shared-reader" }).provider;
+    expect(() => registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "three", pageImageReader: impostor })).toThrow(/already registered by a different reader/);
+    resetExtractorPluginsForTest();
+    // ...and within one plugin's slots, whichever slot comes first.
+    expect(() => registerExtractorPlugin({
+      apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "four", visionPageImageReader: shared, mathPageImageReader: reader(echo, { id: "shared-reader" }).provider,
+    })).toThrow(/already registered by a different reader/);
+    // A refused plugin registers nothing.
+    expect(mathPageImageReaderProvider()).toBeNull();
+  });
+
+  it("validates the optional isReady probe", () => {
+    expect(() => registerMath(reader(echo, { isReady: "yes" as never }).provider)).toThrow(/isReady must be a function/);
   });
 
   it("accepts a capability pool member for the math reader's backend", () => {
@@ -393,7 +415,7 @@ describe("the document's durable encoding-read budget", () => {
     expect(attempts.inspect("run-1", ORG).runAttempts).toBe(5);
   });
 
-  it("shares the budget with the hosted route: a page the reader admitted and did not return is read hosted with its full page bound", async () => {
+  it("shares the budget with the hosted route: a page the reader admitted and did not return is read hosted under its own admission", async () => {
     const { provider } = reader(async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: PAGE_IMAGE_READ_FAILURES[0] })), usage: [] }));
     registerMath(provider);
     const document = pdf("doc-1", 6);
@@ -406,7 +428,78 @@ describe("the document's durable encoding-read budget", () => {
     });
     await extract(h, runState(document), document, [2], nominated([2]));
     expect(h.hosted).toEqual([{ page: 2, purpose: "encoding-read" }]);
-    expect(limits).toEqual([{ documentPageLimit: encodingReadPageCap(6), readerAdmissions: 1 }]);
+    expect(limits).toEqual([{ documentPageLimit: encodingReadPageCap(6) }]);
+  });
+
+  it("a reader miss never takes a hosted attempt: a fresh activity retry keeps the page's whole hosted allowance under the document cap", async () => {
+    const { provider, jobs } = reader(async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: PAGE_IMAGE_READ_FAILURES[0] })), usage: [] }));
+    registerMath(provider);
+    const document = pdf("doc-1", 6);
+    expect(encodingReadPageCap(6)).toBe(3);
+    expect(DEFAULT_VISION_PAGE_ATTEMPTS).toBe(2);
+    const attempts = new MemoryVisionAttemptBackend();
+    /**
+     * A harness whose hosted read admits its requests through the run's real guard (the durable ledger) under the purpose
+     * and limits the stage gives it: `perRead` requests each read, each one failing; returns each admission's outcome.
+     */
+    const hostedHarness = (perRead: number) => {
+      const h = harness();
+      const outcomes: Array<{ page: number; refused: string | null }> = [];
+      vi.mocked(h.internals.callVisionOnImage).mockImplementation(async (state: WorkflowState, doc: Document, _vision: unknown, image: { pageNumber: number }, _signal: unknown, _sink: unknown, purpose: "encoding-read", pageLimits: Record<string, unknown>) => {
+        h.hosted.push({ page: image.pageNumber, purpose });
+        const gate = visionGuardFor(state).call({ documentId: doc.id, pageNumber: image.pageNumber, purpose, ...pageLimits });
+        try {
+          for (let n = 0; n < perRead; n += 1) {
+            try {
+              await gate.admit({ weightCents: 1 });
+              gate.failed();
+              outcomes.push({ page: image.pageNumber, refused: null });
+            } catch (error) {
+              outcomes.push({ page: image.pageNumber, refused: findVisionGuardStop(error)?.reason ?? String(error) });
+            }
+          }
+        } finally {
+          await gate.finish();
+        }
+        return { pageNumber: image.pageNumber, runtime: "openai-compatible", model: "hosted", inputTokens: 1, outputTokens: 1, latencyMs: 1, text: `hosted ${image.pageNumber}` };
+      });
+      return { h, outcomes };
+    };
+    // Activity 1: the reader misses page 1, then its hosted read makes one (failed) request.
+    const first = hostedHarness(1);
+    await extract(first.h, runState(document, {}, {}, attempts), document, [1], nominated([1]));
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    expect(first.outcomes).toEqual([{ page: 1, refused: null }]);
+    // Only the hosted request is on the page's durable count: the reader's admission went back.
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(1);
+    // Activity 2 (a fresh state over the same ledger): the reader misses again, and the hosted read still has its
+    // normal allowance (DEFAULT_VISION_PAGE_ATTEMPTS in all): one more request, then the page bound refuses.
+    const second = hostedHarness(2);
+    await extract(second.h, runState(document, {}, {}, attempts), document, [1], nominated([1]));
+    expect(provider.read).toHaveBeenCalledTimes(2);
+    expect(second.outcomes).toEqual([{ page: 1, refused: null }, { page: 1, refused: "page-attempt-limit" }]);
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(DEFAULT_VISION_PAGE_ATTEMPTS);
+    // The document's distinct-page cap (three pages, page 1 among them) still holds: of pages 2-4 the reader is admitted
+    // for two, and after it misses them their hosted reads take the cap's last two pages; page 4 is refused on both routes.
+    const third = hostedHarness(1);
+    await extract(third.h, runState(document, {}, {}, attempts), document, [2, 3, 4], nominated([2, 3, 4]));
+    expect(jobs.at(-1)!.files).toEqual(["run-1-p2.png", "run-1-p3.png"]);
+    expect(third.outcomes.sort((a, b) => a.page - b.page)).toEqual([{ page: 2, refused: null }, { page: 3, refused: null }, { page: 4, refused: "document-page-limit" }]);
+  });
+
+  it("a page the reader returned keeps its admission: it counts toward the document's distinct-page cap", async () => {
+    const { provider } = reader(echo);
+    registerMath(provider);
+    const document = pdf("doc-1", 6);
+    const attempts = new MemoryVisionAttemptBackend();
+    const outputs = await extract(harness(), runState(document, {}, {}, attempts), document, [1, 2, 3], nominated([1, 2, 3]));
+    expect(readBy(outputs, provider.id)).toEqual([1, 2, 3]);
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(3);
+    // Cap of three pages, all read: a fresh activity's other page is not sent to the reader.
+    const h = harness();
+    await extract(h, runState(document, {}, {}, attempts), document, [4], nominated([4]));
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    expect(h.hosted).toEqual([{ page: 4, purpose: "encoding-read" }]);
   });
 });
 
@@ -487,6 +580,62 @@ describe("warm mode never starts a reader", () => {
     cold.becomeReady();
     expect((await h.stage.planPageTasks(state)).map((task) => task.pageNumber)).toEqual([1, 3, 5]);
     expect(cold.starts).toEqual([]);
+  });
+});
+
+describe("ready-only routing with a non-launching isReady probe", () => {
+  beforeEach(() => vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "warm"));
+
+  /** A reader without `warm` whose isReady reports a pool it already knows is serving; nothing here can launch one. */
+  function probed(ready: boolean) {
+    const probes: unknown[] = [];
+    let serving = ready;
+    const made = reader(echo, { isReady: (scope) => { probes.push(scope); return serving; } });
+    return { ...made, probes, setServing: (value: boolean) => { serving = value; } };
+  }
+
+  it("reports a serving reader ready and a cold one not ready, through the probe only", () => {
+    const scope = { orgId: ORG, runId: "run-1" };
+    const warmReader = probed(true);
+    expect(pageReaderReadyNow(warmReader.provider, scope, "t")).toBe(true);
+    const cold = probed(false);
+    expect(pageReaderReadyNow(cold.provider, scope, "t")).toBe(false);
+    expect(warmReader.probes).toEqual([scope]);
+    // A probe that throws reads as not ready; no probe and no warm is unknown.
+    expect(pageReaderReadyNow(reader(echo, { isReady: () => { throw new Error("boom"); } }).provider, scope, "t")).toBe(false);
+    expect(pageReaderReadyNow(reader(echo).provider, scope, "t")).toBeNull();
+    expect(warmReader.provider.read).not.toHaveBeenCalled();
+    expect(cold.provider.read).not.toHaveBeenCalled();
+  });
+
+  it("holds eligible math pages back from hosted fan-out while the probe says ready, and fans them out while cold", async () => {
+    const probe = probed(false);
+    registerMath(probe.provider);
+    const document = pdf();
+    const state = runState(document);
+    const h = harness();
+    vi.spyOn(h.internals, "visionAllowed").mockResolvedValue(true);
+    vi.spyOn(h.internals, "loadRoutedExecution").mockResolvedValue(null);
+    vi.spyOn(h.internals, "checkNeedsVision").mockResolvedValue({ needed: true, selectedPages: [1, 2, 3, 4, 5], hints: MATH_HINTS });
+    expect((await h.stage.planPageTasks(state)).map((task) => task.pageNumber)).toEqual([1, 2, 3, 4, 5]);
+    probe.setServing(true);
+    expect((await h.stage.planPageTasks(state)).map((task) => task.pageNumber)).toEqual([1, 3, 5]);
+    expect(probe.probes.length).toBeGreaterThan(0);
+    expect(probe.provider.read).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing to a cold probed reader (not even a ready-only job) and reads through it once it serves", async () => {
+    const probe = probed(false);
+    registerMath(probe.provider);
+    const document = pdf();
+    const h = harness();
+    await extract(h, runState(document), document, [2, 4]);
+    expect(probe.provider.read).not.toHaveBeenCalled();
+    expect(h.hosted.map((call) => call.page).sort()).toEqual([2, 4]);
+    probe.setServing(true);
+    const outputs = await extract(harness(), runState(pdf("doc-2"), { id: "run-2" }), pdf("doc-2"), [2, 4]);
+    expect(readBy(outputs, probe.provider.id)).toEqual([2, 4]);
+    expect(probe.provider.read.mock.calls.map(([job]) => (job as PageImageReadJob).requireReady)).toEqual([true]);
   });
 });
 

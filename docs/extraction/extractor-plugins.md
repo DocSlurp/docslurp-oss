@@ -236,6 +236,12 @@ never filled by the general reader: with the flag on and no math reader register
   reject the job at once (a `capacity` failure), never boot one for it. The first job served by a warmed reader records
   its boot as provider cost. Optional `warm.minPages`: the reader pages a run should expect before a start-up pays for
   itself under the provider's own cost model (the host's threshold unless the operator sets one).
+- Optional `isReady(scope)`: a non-launching readiness probe for a reader without `warm`. It answers from memory, at once,
+  whether a reader this worker knows is serving could take a `requireReady` job for the scope now; it never starts, waits
+  for or reserves a VM. Ready-only routes (`DOCSLURP_MATH_PAGE_READER=warm`) hold pages back for the reader only while
+  it returns true. Anything it throws reads as not ready.
+- Each registered reader has its own `id`: one reader object may fill several slots, but registering a distinct reader
+  with an `id` already registered fails.
 
 At load the worker lists the capability as `page-reader`.
 

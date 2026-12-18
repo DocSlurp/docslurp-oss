@@ -596,6 +596,14 @@ export interface PageImageReaderProvider {
    */
   warm?: PageImageReaderWarm;
   /**
+   * Optional non-launching readiness probe: whether a reader this worker knows is serving could take a ready-only job
+   * (`requireReady`) for the scope now. It never starts, waits for or reserves a VM and must return quickly. Ready-only
+   * routes (DOCSLURP_MATH_PAGE_READER=warm) hold pages back from hosted fan-out only while it says true; a provider with
+   * `warm` reports readiness through `warm.status` instead. Without either, readiness is unknown: ready-only jobs are still
+   * sent (and refused by a cold reader) but no pages are held back for them.
+   */
+  isReady?(scope: { orgId: string; runId: string }): boolean;
+  /**
    * Read the job's pages. Resolves with one result per page it answers (at most one per key) and the provider cost of
    * every VM or request it ran. A rejection that spent compute carries that cost as `pageReaderUsage` (PAGE_READER_USAGE_PROPERTY,
    * read with pageReaderUsageOf); set `ocrRefused: true` when the reader refused the job's input rather than failing to run.
@@ -886,7 +894,19 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
   if (plugin.visionPageImageReader && visionPageImageReaderProvider()) throw new Error("Only one vision page image reader provider may be registered");
   if (plugin.autoScanPageImageReader && registeredAutoScanPageImageReader()) throw new Error("Only one Auto scan page image reader provider may be registered");
   if (plugin.mathPageImageReader && mathPageImageReaderProvider()) throw new Error("Only one math page image reader provider may be registered");
-  for (const reader of [plugin.pageImageReader, plugin.visionPageImageReader, plugin.autoScanPageImageReader, plugin.mathPageImageReader]) {
+  // One id names one reader: the same object may serve several routes (and plugins), but two distinct readers sharing an
+  // id would share id-keyed state (warm start-up reservations, pool members, telemetry), so registration fails closed.
+  const readersById = new Map<string, PageImageReaderProvider>();
+  for (const registered of plugins) {
+    for (const reader of pageReaderSlots(registered)) if (reader && typeof reader.id === "string") readersById.set(reader.id, reader);
+  }
+  for (const reader of pageReaderSlots(plugin)) {
+    if (!reader) continue;
+    const existing = typeof reader.id === "string" ? readersById.get(reader.id) : undefined;
+    if (existing && existing !== reader) throw new Error(`Page image reader provider id ${JSON.stringify(reader.id)} is already registered by a different reader`);
+    if (typeof reader.id === "string") readersById.set(reader.id, reader);
+  }
+  for (const reader of pageReaderSlots(plugin)) {
     if (!reader) continue;
     if (!PROVIDER_ID.test(reader.id ?? "")) throw new Error("Page image reader provider needs a lowercase id");
     if (typeof reader.model !== "string" || !PAGE_READER_MODEL_ID.test(reader.model)) throw new Error("Page image reader provider needs a model id");
@@ -905,6 +925,7 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
         throw new Error(`Page image reader provider's ${field} must be an ISO 3166-1 alpha-2 code such as US`);
       }
     }
+    if (reader.isReady !== undefined && typeof reader.isReady !== "function") throw new Error("Page image reader provider's isReady must be a function");
     if (reader.estimateJobCostCents !== undefined && typeof reader.estimateJobCostCents !== "function") throw new Error("Page image reader provider's estimateJobCostCents must be a function");
     if (reader.evalScore !== undefined && !(typeof reader.evalScore === "number" && reader.evalScore >= 0 && reader.evalScore <= 1)) throw new Error("Page image reader provider's evalScore must be from 0 to 1");
     if ((reader.evalScore === undefined) !== (reader.evalRef === undefined) || (reader.evalRef !== undefined && (typeof reader.evalRef !== "string" || !reader.evalRef.trim()))) {
@@ -922,6 +943,11 @@ export function registerExtractorPlugin(plugin: ExtractorPlugin): void {
   poolMembers.push(...members);
   composite = null;
   if (pdf?.shardProfile) registerShardProfile(pdf.shardProfile.key, pdf.shardProfile.prior);
+}
+
+/** A plugin's page image reader slots, in route order (absent slots included). */
+function pageReaderSlots(plugin: ExtractorPlugin): Array<PageImageReaderProvider | undefined> {
+  return [plugin.pageImageReader, plugin.visionPageImageReader, plugin.autoScanPageImageReader, plugin.mathPageImageReader];
 }
 
 /** Pool members registered by plugins, in registration order. */

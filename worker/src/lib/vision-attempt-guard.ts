@@ -117,13 +117,6 @@ export interface VisionAttemptTarget {
    */
   afterTablePageRead?: true;
   /**
-   * Requests a specialist page reader (the math page reader, vision-extract admitMathReaderPages) was admitted for this
-   * page under this purpose in the same call, and that did not return the page: the page bound grows by them, so the
-   * run's own read of the page keeps every request it had without the reader. Not stored; a non-integer or negative value
-   * adds nothing.
-   */
-  readerAdmissions?: number;
-  /**
    * Share (0..1] of the org's uncharged budget (`orgLimitCents`) this request may fill: refused, never sticky, when the
    * org's uncharged cents in the window plus this request pass `orgShare * orgLimitCents`. An optional, never-charged read
    * (table escalation) sets it, so it stops while the rest of the budget stays for the reads a page needs.
@@ -446,8 +439,7 @@ export function decideVisionAdmission(
   config: VisionGuardConfig,
   weightCents: number,
 ): VisionGuardStop | null {
-  const readerAdmissions = Number.isSafeInteger(target.readerAdmissions) && target.readerAdmissions! > 0 ? target.readerAdmissions! : 0;
-  const pageLimit = pageAttemptLimit(config, target.purpose, target.scope) + (target.afterTablePageRead ? config.pageAttempts : 0) + readerAdmissions;
+  const pageLimit = pageAttemptLimit(config, target.purpose, target.scope) + (target.afterTablePageRead ? config.pageAttempts : 0);
   const stop = (reason: VisionGuardStopReason, sticky: boolean): VisionGuardStop => ({
     reason, sticky,
     pageAttempts: snapshot.pageAttempts, pageLimit,

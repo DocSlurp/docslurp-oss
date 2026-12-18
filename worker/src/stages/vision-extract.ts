@@ -146,7 +146,7 @@ import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_S
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
 import { MATH_PAGE_READER_METRIC, isMathEncodingRead, mathPageReaderFor, mathPageReaderWarmOnly } from "./math-page-reader.js";
 import {
-  logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
+  logPageReaderWarmSummary, pageReaderReadyNow, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
   releasePageReaderWarmReservation,
 } from "../ocr/page-reader-warm.js";
 
@@ -510,6 +510,22 @@ const MATH_READER_USE: ReaderRouteUse = { metric: MATH_PAGE_READER_METRIC, logTa
  * bounded by the organization's daily reader cost cap and its page is charged Rich.
  */
 const MATH_READER_ADMISSION_WEIGHT_CENTS = 0.0001;
+
+/**
+ * Hand back the math reader's encoding-read admissions of `pages` (admitMathReaderPages): pages the reader did not return
+ * and that now take the hosted route, where their own read admits them. The admission leaves the page's attempt count and
+ * the organization's uncharged count (the reader's spend is bounded by its own daily cap), so the hosted read keeps its
+ * whole page bound across activity retries. Each gate is settled and removed from `gates`; never throws.
+ */
+async function handBackMathReaderAdmissions(gates: Map<number, VisionCallGate>, pages: Iterable<number>): Promise<void> {
+  for (const page of pages) {
+    const gate = gates.get(page);
+    if (!gate) continue;
+    gates.delete(page);
+    await gate.unbilled("cancelled").catch(() => false);
+    await gate.finish();
+  }
+}
 
 export class VisionExtractStage implements Stage {
   readonly name = "vision-extract";
@@ -2369,9 +2385,7 @@ export class VisionExtractStage implements Stage {
     storageKey?: string,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     bypassCache = false,
-    pageOptions: { routed?: boolean; evidence?: ReturnType<VisionExtractStage["captionEvidence"]>; finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean;
-      /** Pages the math page reader was admitted for in this call (admitMathReaderPages): their hosted read keeps its full page bound. */
-      readerAdmitted?: ReadonlySet<number> } = {},
+    pageOptions: { routed?: boolean; evidence?: ReturnType<VisionExtractStage["captionEvidence"]>; finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
     const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"], error?: unknown): VisionPageSkip => {
@@ -2458,18 +2472,25 @@ export class VisionExtractStage implements Stage {
       const candidates = this.mathReaderCandidates(state, document, vision, missing, hints);
       if (candidates.length > 0) {
         // Admitted first against the document's durable encoding-read budget, the one its hosted reads draw on.
-        const gates: VisionCallGate[] = [];
-        let read: { outputs: VisionPageOutput[]; handled: Set<number> };
+        const gates = new Map<number, VisionCallGate>();
+        let read: { outputs: VisionPageOutput[]; handled: Set<number> } | undefined;
         try {
           const mathPages = await this.admitMathReaderPages(state, document, candidates, gates);
-          // The hosted read of an admitted page the reader does not return gets the reader's request back.
-          pageOptions = { ...pageOptions, readerAdmitted: new Set([...(pageOptions.readerAdmitted ?? []), ...mathPages]) };
           const hostedOptions = { ...pageOptions, pageReader: false };
           read = mathPages.length === 0 ? { outputs: [], handled: new Set() } : await this.readPagesWithPageReader(state, document, mathReader, mathPages, signal,
-            (chunk, chunkSignal) => this.extractVisionPagesFromCache(state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, hostedOptions),
+            // A page read hosted while the reader warms gives the reader's admission back first: its hosted read admits it.
+            async (chunk, chunkSignal) => {
+              await handBackMathReaderAdmissions(gates, chunk);
+              return await this.extractVisionPagesFromCache(state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, hostedOptions);
+            },
             { ...MATH_READER_USE, requireReady: mathPageReaderWarmOnly() });
         } finally {
-          for (const gate of gates) await gate.finish();
+          // Only a page whose reader output this call kept stays admitted (it counts toward the document's distinct-page
+          // cap); every other admission goes back before the page takes the hosted route, so the reader never holds one of
+          // the page's hosted requests, in this call or across activity retries.
+          const kept = new Set((read?.outputs ?? []).filter((output) => output.runtime === "page-reader").map((output) => output.pageNumber));
+          await handBackMathReaderAdmissions(gates, [...gates.keys()].filter((page) => !kept.has(page)));
+          for (const gate of gates.values()) await gate.finish();
         }
         completed.push(...read.outputs);
         const rest = missing.filter((page) => !read.handled.has(page));
@@ -2585,10 +2606,7 @@ export class VisionExtractStage implements Stage {
         );
         const pageImage = { imagePath, mimeType: page.mimeType, pageNumber: page.pageNumber, artifactUri: page.artifactUri,
           widthPx: image.widthPx, heightPx: image.heightPx };
-        const [purpose, budgetLimits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
-        // A page the math reader was admitted for and did not return: its hosted read keeps every request it had without it.
-        const limits: Pick<VisionAttemptTarget, "documentPageLimit" | "readerAdmissions"> = pageOptions.readerAdmitted?.has(page.pageNumber)
-          ? { ...budgetLimits, readerAdmissions: 1 } : budgetLimits;
+        const [purpose, limits] = budgetedReadPurpose(hints, page.pageNumber, maxInt(1, document.pageCount));
         let output: VisionPageOutput;
         if (variant) {
           const original = { path: imagePath, mimeType: page.mimeType, customerOriginal: page.customerOriginal || rasterUpload,
@@ -2789,12 +2807,13 @@ export class VisionExtractStage implements Stage {
    * either route together never pass the document's cap, across activity retries, worker restarts and re-routed facts
    * that nominate other pages. Each admission is atomic in the ledger. A page the run already admitted under that budget
    * is not a new page (a retry reads it again); a page past the cap is not sent, and its hosted read meets the same
-   * refusal. Each admission takes one request of the page's whole-page bound (the hosted read of a page the reader does
-   * not return gets it back, readerAdmissions) at a nominal weight: the reader's spend is bounded by the organization's
-   * daily reader cost cap, not the uncharged hosted request budget. Admitted pages' gates are pushed to `gates` for the
-   * caller to finish. Returns the admitted pages in order.
+   * refusal. Each admission is one request at a nominal weight: the reader's spend is bounded by the organization's daily
+   * reader cost cap, not the uncharged hosted request budget. The caller hands the admission of every page the reader does
+   * not return back (handBackMathReaderAdmissions) before that page goes hosted, so only pages the reader read keep one:
+   * the reader never takes a request of a page's hosted bound, and an activity retry finds it whole. Admitted pages' gates
+   * are put in `gates` for the caller to settle. Returns the admitted pages in order.
    */
-  private async admitMathReaderPages(state: WorkflowState, document: import("../models.js").Document, pages: readonly number[], gates: VisionCallGate[]): Promise<number[]> {
+  private async admitMathReaderPages(state: WorkflowState, document: import("../models.js").Document, pages: readonly number[], gates: Map<number, VisionCallGate>): Promise<number[]> {
     const guard = visionGuardFor(state);
     const documentPageLimit = encodingReadPageCap(maxInt(1, document.pageCount));
     const admitted: number[] = [];
@@ -2810,7 +2829,7 @@ export class VisionExtractStage implements Stage {
         if (stop.sticky) break;
         continue;
       }
-      gates.push(gate);
+      gates.set(pageNumber, gate);
       admitted.push(pageNumber);
     }
     if (admitted.length < pages.length) {
@@ -2854,7 +2873,8 @@ export class VisionExtractStage implements Stage {
   private async heldReaderPages(state: WorkflowState, document: import("../models.js").Document, provider: PageImageReaderProvider | null,
     candidates: readonly number[], logTag: string, alreadyHeld = 0, requireReady = false): Promise<number[]> {
     if (!provider || !candidates.length || !state.run.orgId) return [];
-    if (requireReady && pageReaderWarmState(provider, { orgId: state.run.orgId, runId: state.run.id }, logTag) !== "ready") return [];
+    // Non-launching: the reader's warm status, else its isReady probe (unknown readiness holds nothing back).
+    if (requireReady && pageReaderReadyNow(provider, { orgId: state.run.orgId, runId: state.run.id }, logTag) !== true) return [];
     let maxPages: number;
     let capCents: number;
     try {
@@ -2913,22 +2933,23 @@ export class VisionExtractStage implements Stage {
     // Warm start (page-reader-warm.ts): jobs go to the reader only once it is ready for this run; never waited on.
     const warm = pageReaderWarmPolicy(provider);
     const scope = state.run.orgId ? { orgId: state.run.orgId, runId: state.run.id } : null;
-    if (warm && scope && sendable.length) {
-      if (use.requireReady) {
-        // A ready-only route (DOCSLURP_MATH_PAGE_READER=warm) never counts demand toward a start, nor starts a reader: it
-        // asks whether one is ready now, without launching, and its jobs stay `requireReady`.
-        if (pageReaderWarmState(provider, scope, use.logTag) !== "ready") {
+    if (use.requireReady && scope && sendable.length) {
+      // A ready-only route (DOCSLURP_MATH_PAGE_READER=warm) never counts demand toward a start, nor starts a reader: it
+      // asks whether one is serving now, without launching (warm status, else the isReady probe), and its jobs stay
+      // `requireReady`. Unknown readiness (neither) sends the ready-only job, which a cold reader refuses.
+      if (pageReaderReadyNow(provider, scope, use.logTag) === false) {
+        if (warm) {
           recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", sendable.length);
           logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
-          return { outputs, handled };
         }
-      } else {
-        const gate = await pageReaderWarmGate(provider, { state, logTag: use.logTag, minPages: warm.minPages, orgDailyMaxCostCents, rechecksReady: !!readHosted }, sendable.length);
-        if (gate === "below-threshold" || gate === "unavailable") {
-          recordPageReaderWarmRouting(provider, scope, gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", sendable.length);
-          logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
-          return { outputs, handled };
-        }
+        return { outputs, handled };
+      }
+    } else if (warm && scope && sendable.length) {
+      const gate = await pageReaderWarmGate(provider, { state, logTag: use.logTag, minPages: warm.minPages, orgDailyMaxCostCents, rechecksReady: !!readHosted }, sendable.length);
+      if (gate === "below-threshold" || gate === "unavailable") {
+        recordPageReaderWarmRouting(provider, scope, gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", sendable.length);
+        logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
+        return { outputs, handled };
       }
     }
     const queue = [...sendable];
@@ -3083,7 +3104,7 @@ export class VisionExtractStage implements Stage {
     signal: AbortSignal | undefined,
     usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
     purpose: VisionAttemptPurpose,
-    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "readerAdmissions">,
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
   ): Promise<VisionPageOutput> {
     const where = `document=${document.id} page=${image.pageNumber} member=${read.member.id}`;
     // Paused after repeated failures in this process: the page takes the run's own read, untouched.
@@ -3132,7 +3153,7 @@ export class VisionExtractStage implements Stage {
     image: Parameters<VisionExtractStage["callVisionOnImage"]>[3],
     signal: AbortSignal | undefined,
     usageSink: ((event: UsageEvent | null, pageNumber: number) => void) | undefined,
-    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "readerAdmissions">,
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope">,
     escalationCap: number,
     reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
@@ -3213,7 +3234,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     purpose: VisionAttemptPurpose = "page",
-    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "afterTablePageRead" | "readerAdmissions" | "orgShare"> = {},
+    limits: Pick<VisionAttemptTarget, "documentPageLimit" | "documentAttemptLimit" | "scope" | "afterTablePageRead" | "orgShare"> = {},
     /**
      * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
      * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.
