@@ -18,7 +18,7 @@ stay accepted during a deprecation window (see [Deprecated names](#deprecated-na
 | `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, images, hard math, layouts or fonts) goes to a vision model, with no OCR step. | Every page at the Vision price |
 
 A page bills at its option's list price whatever reader ran on it ([option-page-pricing.md](../billing/option-page-pricing.md)).
-The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision). As a request word, `fastest` without `readScans` is Native for ingest and for estimates alike.
+The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision). As an ingest request word, `fastest` without `readScans` is Native. An estimate reads a bare `fastest` as the OCR profile, so a Native upload is never under-quoted (hosted DocSlurp also answers an `ambiguous_quality` warning); send `native` or `ocr` to quote exactly what an upload runs.
 
 Stored, an option is `quality: "auto"` plus the ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Native,
 `ocr` for OCR, `intelligent` for Vision ([auto-ladder.md](auto-ladder.md)). The retired `good`

@@ -32,8 +32,8 @@ export type IndexingMode = "full" | "map" | "visual";
 
 /**
  * Extraction option for a request (`pipeline.quality`): `native` (default) reads the text layer and structure of
- * digital files and keeps scans and images as page images, not read (lowest price); `ocr` adds OCR for scans and
- * images, with smart escalation such as a second read of table regions; `vision` sends every page that needs a read
+ * digital files and keeps scans and images as page images, not read (lowest price); `ocr` adds OCR for scanned PDF
+ * pages and image files, and a second read of table regions on PDF pages (where the deployment enables it); `vision` sends every page that needs a read
  * (scans, images, hard math, layouts or fonts) to a vision model. `vision` above the project's option needs project
  * editor rights or an API key with the `pipeline:billed-features` scope. Prices: https://docslurp.io/pricing
  */

@@ -713,7 +713,7 @@ test("--no-read-scans is deprecated: with ocr or auto it sends native with a not
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("estimate quotes ocr with readScans so a server never reads bare fastest as Native", async () => {
+test("estimate never sends a bare fastest: native quotes fast and ocr quotes fastest with readScans", async () => {
   const dir = await mkdtemp(join(tmpdir(), "docslurp-cli-"));
   try {
     const file = join(dir, "a.txt");

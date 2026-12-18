@@ -617,8 +617,9 @@ export const pageClassSchema = z.enum(["text", "complex", "scanned"]);
  * - `visual`: every page read by a model (visual indexing embeds every page image): Vision.
  *
  * Canonical (`native`, `ocr`, `vision`) and retired words (`auto`, `balanced`, `good`, `smart`) map onto their profile. The
- * profile id `fastest` is OCR here; as a request word, `fastest` without `readScans` is Native, so clients quoting OCR send
- * `fastest` with `readScans: true` (or `ocr`).
+ * profile id `fastest` is OCR here, and a quote reads a bare `fastest` this way. As an ingest request word, `fastest`
+ * without `readScans` is Native, so clients send `native` (or `fast`) and `ocr` (or `fastest` with `readScans: true`) to
+ * quote exactly what an upload runs.
  */
 export const PIPELINE_PROFILE_IDS = ["fast", "fastest", "smartest", "visual"] as const;
 export type PipelineProfileId = (typeof PIPELINE_PROFILE_IDS)[number];

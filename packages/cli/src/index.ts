@@ -107,8 +107,9 @@ const WIRE_QUALITY: Readonly<Record<Quality, { quality: WireQuality; readScans?:
 type WireQuality = "fastest" | "auto" | "smartest";
 
 /**
- * The estimate endpoint uses pricing-profile IDs rather than ingestion presets. OCR is sent as `fastest` with
- * `readScans: true`: servers quote a bare `fastest` as Native, as ingest bills it.
+ * The estimate endpoint uses pricing-profile IDs rather than ingestion presets. Native is sent as `fast` and OCR as
+ * `fastest` with `readScans: true`, never a bare `fastest`: quotes read a bare `fastest` as the OCR profile while an
+ * upload runs it as Native, so the CLI always says which one it means.
  */
 export function resolveQuoteQuality(flags: Record<string, string | boolean>): { quality: "fast" | "fastest" | "smartest"; readScans?: true } | undefined {
   const intake = resolveQualityPipeline(flags).pipeline;
