@@ -159,7 +159,13 @@ matches, never by its image digest alone. A reused kept page makes the same per-
 is charged once. `DOCSLURP_AUTO_SCAN_PAGE_READER_REUSE=off` turns this off.
 
 `DOCSLURP_AUTO_IMAGE_PAGE_READER=on` separately opts uploaded images into the Auto scan reader.
-It requires VM OCR and `DOCSLURP_OCR_PAGE_READER=all`. The OCR VM reads each frame first. Only its checked
+It requires VM OCR and `DOCSLURP_OCR_PAGE_READER=all`. For both images and PDF scans,
+`autoScanPageImageReaderProvider()` selects the dedicated `autoScanPageImageReader` when registered
+and falls back to the general `pageImageReader` otherwise. With either provider, the Auto image read
+shares the frame’s OCR charge and adds no Rich charge. The run’s [OCR billing rule](#rollout-and-rollback-of-the-ocr-page-class)
+still applies.
+
+The OCR VM reads each frame first. Only its checked
 PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. An unavailable reader, an
 oversized frame or an unusable answer leaves that frame’s OCR in place. The organization list, warm threshold,
 privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.
@@ -296,8 +302,9 @@ every eligible run, whatever vision model a project configured.
 A reader VM can take many minutes to boot. When the registered reader implements the optional `warm` capability
 ([Extractor plugins](extractor-plugins.md#page-image-reader-pageimagereader)), neither reader route ever waits for it:
 
-- Each run counts its reader-eligible pages per worker process (the provider leases VMs per process): the OCR candidates
-  of each document, or vision-extract's plain-transcription pages. Until the count reaches the threshold
+- Each run counts its reader-eligible pages per worker process (the provider leases VMs per process). OCR counts only
+  frames that pass the reader’s image checks, up to the document’s remaining reader page budget.
+  Vision extraction counts plain-transcription pages. Until the count reaches the threshold
   (`DOCSLURP_PAGE_READER_WARM_MIN_PAGES`), the run never starts a reader and its pages take their other route: the
   hosted vision route, or the recogniser's text and hosted escalation. With page fan-out, planning holds back only a
   document with at least the threshold of reader pages (so the activity that reads it, in whatever worker, reaches the

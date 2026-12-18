@@ -307,7 +307,7 @@ export interface PageImageInput {
 
 /** What a reader route (OCR or vision transcription) asks of the shared job loop. */
 export interface PageImageReadUse {
-  /** Usage event metric, `purpose`, Rich page `readBy` and `[ai-usage]` metric. */
+  /** Usage event metric, `purpose`, page `readBy` and `[ai-usage]` metric. */
   metric: string;
   /** Log line prefix, e.g. `[ocr] page-reader`. */
   logTag: string;
@@ -317,6 +317,8 @@ export interface PageImageReadUse {
   maxLongEdgePx?: number;
   /** Send jobs marked `requireReady` (warm start, page-reader-warm.ts): the provider never boots or waits for a reader for them. */
   requireReady?: boolean;
+  /** Gate OCR jobs on the run's warm reader after validating their images and reserving the document's pages. */
+  ocrWarmMinPages?: number;
   /** Permit one alternate ready host for pages the first host never received. */
   retryUnsentOnAnotherHost?: boolean;
   /** Reject output that does not transcribe usable text before counting or charging it as a read. */
@@ -327,7 +329,7 @@ export interface PageImageReadUse {
    */
   declineTables?: boolean;
   onDeclined?(page: PageImageInput): void;
-  /** Called for each page the reader returned non-empty, validated text for, before its Rich page charge. */
+  /** Called for each page the reader returned non-empty, validated text for, before its page charge. */
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
 
@@ -335,8 +337,8 @@ export interface PageImageReadUse {
  * Send `pages` to `provider` in jobs of at most `maxPagesPerJob`, all under the run's explicit tenant scope (organization
  * and run): never a job without an organization, never pages of another run. Each PNG is re-checked by signature, byte
  * size and header size (never decoded); the per-document page budget, the run cost cap and the organization's daily reader
- * spend admit each job. Every answer is validated whole; a page with text is handed to `use.onRead` and charged one Rich
- * page. Pages not handed to `onRead` were not read, and the caller keeps its own fallback for them.
+ * spend admit each job. Every answer is validated whole; a page with text is handed to `use.onRead` and charged as an OCR
+ * or Rich page according to the route. Pages not handed to `onRead` were not read, and the caller keeps its own fallback for them.
  */
 export async function readPageImagesWithProvider(
   pages: readonly PageImageInput[],
@@ -388,16 +390,32 @@ export async function readPageImagesWithProvider(
     }
     ready.push(page);
   }
-  const used = sent.get(ctx.documentId) ?? 0;
-  const allowed = Math.max(0, ctx.maxPages - used);
+  const allowed = pageReaderPagesRemaining(ctx.state.usageLedger, ctx.documentId, ctx.maxPages);
   if (ready.length > allowed) {
     bump(summary.skipped, "budget", ready.length - allowed);
     console.warn(`${use.logTag} budget spent document=${ctx.documentId} max=${ctx.maxPages}: ${ready.length - allowed} pages are not sent`);
     ready.length = allowed;
   }
-  // Reserved now, before any await: concurrent calls for the same document can never pass the budget together. Pages
-  // reserved but never sent (a cap or the ledger stopped the loop) stay counted (fail closed).
-  sent.set(ctx.documentId, used + ready.length);
+  if (!ready.length) return logSummary(summary, ctx, use);
+  // Reserve before awaiting the warm gate so concurrent calls cannot pass the document budget together.
+  sent.set(ctx.documentId, (sent.get(ctx.documentId) ?? 0) + ready.length);
+
+  // Only pages this document can actually send may contribute to a paid start. A cold reader leaves the
+  // recogniser's text in place and uses none of the reserved document pages.
+  const requireReady = use.requireReady || use.ocrWarmMinPages !== undefined;
+  if (use.ocrWarmMinPages !== undefined) {
+    const gate = await pageReaderWarmGate(provider, {
+      state: ctx.state, logTag: use.logTag, minPages: use.ocrWarmMinPages,
+      orgDailyMaxCostCents: ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents(),
+    }, ready.length);
+    if (gate !== "ready") {
+      release(sent, ctx.documentId, ready.length);
+      bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", ready.length);
+      recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", ready.length);
+      logPageReaderWarmSummary(scope, "ocr", ctx.documentId, use.logTag);
+      return logSummary(summary, ctx, use);
+    }
+  }
 
   for (let start = 0; start < ready.length; start += provider.maxPagesPerJob) {
     ctx.signal?.throwIfAborted();
@@ -432,7 +450,7 @@ export async function readPageImagesWithProvider(
     let gaveWayBeforeCompute = false;
     try {
       const byKey = new Map<string, PageImageInput>();
-      const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(use.requireReady ? { requireReady: true } : {}),
+      const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(requireReady ? { requireReady: true } : {}),
         ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}), ...(use.declineTables ? { declineTables: true } : {}) };
       for (const page of chunk) {
         const key = randomUUID();
@@ -452,7 +470,7 @@ export async function readPageImagesWithProvider(
         const capacity = pageReaderJobFailureOf(error) === "capacity";
         // A warm-start (requireReady) miss is a momentary race for a ready VM: it never stops the document, and a give-way
         // there runs nothing, so it is released below. Any other capacity failure sends the rest of the document to its fallback.
-        if (capacity && !use.requireReady) stopReaderForCapacity(ctx.state.usageLedger, provider, ctx.documentId);
+        if (capacity && !requireReady) stopReaderForCapacity(ctx.state.usageLedger, provider, ctx.documentId);
         gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
         const reason = capacity ? "capacity" : jobFailureReason(error);
         bump(summary.failed, reason, chunk.length);
@@ -513,10 +531,17 @@ export async function readPageImagesWithProvider(
       }
     }
   }
+  if (use.ocrWarmMinPages !== undefined) {
+    // A job the reader answered recorded its boot, so the start-up reservation goes back.
+    if (summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(scope);
+    recordPageReaderWarmRouting(scope, "reader", summary.replaced);
+    recordPageReaderWarmRouting(scope, "hostedUnavailable", ready.length - summary.replaced);
+    logPageReaderWarmSummary(scope, "ocr", ctx.documentId, use.logTag);
+  }
   return logSummary(summary, ctx, use);
 }
 
-type OcrReadOptions = Pick<PageImageReadUse, "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
+type OcrReadOptions = Pick<PageImageReadUse, "ocrWarmMinPages" | "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
 const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reader" } as const;
 
 /**
@@ -684,7 +709,7 @@ export async function readOcrPagesWithConfiguredReader(
     } : {};
     if (!warm) return await readPagesWithProvider(outcome, provider, readerCtx, options);
     const threshold = autoImage ? autoScanPageReaderWarmMinPages(env) ?? warm.minPages : warm.minPages;
-    return await readOcrPagesWarm(outcome, provider, readerCtx, threshold, options);
+    return await readPagesWithProvider(outcome, provider, readerCtx, { ...options, ocrWarmMinPages: threshold });
   } catch (error) {
     // The reader never fails a page or document: anything it throws (a ledger write, a file check) is telemetry, and the
     // pages keep the recogniser's text (or a reader text already validated and applied). Only an abort propagates.
@@ -692,37 +717,6 @@ export async function readOcrPagesWithConfiguredReader(
     console.error(`[ocr] page-reader error document=${ctx.documentId}; pages keep their reads: ${(error instanceof Error ? error.stack ?? error.message : String(error)).slice(0, 600)}`);
     return null;
   }
-}
-
-/**
- * Warm start (page-reader-warm.ts): the outcome's candidate pages go to the reader only when the run's reader is ready in
- * this process. Otherwise they keep the recogniser's text and stay hosted escalation candidates, and the run's demand may
- * start a reader for its later pages. Nothing here waits for a reader to boot.
- */
-async function readOcrPagesWarm(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, minPages: number, options: OcrReadOptions): Promise<PageReaderSummary> {
-  const candidates = outcome.pages.filter((page) => page.image).length;
-  const run = ctx.state.run;
-  const summary: PageReaderSummary = { mode: ctx.mode, provider: provider.id, ...(poolMemberForBackend("ocr", provider.id) ? { poolMemberId: poolMemberForBackend("ocr", provider.id)!.id } : {}), attempted: 0, replaced: 0, empty: 0, failed: {}, skipped: {}, jobs: 0, inputTokens: 0, outputTokens: 0 };
-  if (!candidates || !run?.id || typeof run.orgId !== "string" || !run.orgId) return await readPagesWithProvider(outcome, provider, ctx, { ...options, requireReady: true });
-  const scope = { orgId: run.orgId, runId: run.id };
-  const gate = await pageReaderWarmGate(provider, {
-    state: ctx.state, logTag: OCR_READ_USE.logTag, minPages, orgDailyMaxCostCents: ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents(),
-  }, candidates);
-  let result = summary;
-  if (gate === "ready") {
-    result = await readPagesWithProvider(outcome, provider, ctx, { ...options, requireReady: true });
-    // A job the reader answered ran on the warmed VM and recorded its boot: the start-up reservation goes back.
-    if (result.replaced + result.empty + (result.declined ?? 0) > 0) await releasePageReaderWarmReservation(scope);
-    recordPageReaderWarmRouting(scope, "reader", result.replaced);
-    // Sent but not read (a failed job, a VM gone between the check and the job): the recogniser's text and escalation.
-    recordPageReaderWarmRouting(scope, "hostedUnavailable", candidates - result.replaced);
-  } else {
-    bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", candidates);
-    recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", candidates);
-    logSummary(summary, ctx, OCR_READ_USE);
-  }
-  logPageReaderWarmSummary(scope, "ocr", ctx.documentId, OCR_READ_USE.logTag);
-  return result;
 }
 
 /**

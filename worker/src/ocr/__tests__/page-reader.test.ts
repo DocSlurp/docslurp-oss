@@ -21,6 +21,7 @@ import {
 } from "../page-reader.js";
 import { autoScanReadSetAside } from "../page-reader-mode.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
+import { pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../page-reader-warm.js";
 import {
   autoScanPageReaderOrgIds, autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReaderAllows, ocrPageReaderOrgDailyMaxCostCents, pageReaderAllowedForPrivacy,
 } from "../page-reader-mode.js";
@@ -867,6 +868,7 @@ describe("ocrDocument with the page reader", () => {
   });
 
   describe("Auto image frames", () => {
+    afterEach(resetPageReaderWarmForTest);
     const env = { DOCSLURP_OCR_MODE: "vm", DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_IMAGE_PAGE_READER: "on",
       DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader", DOCSLURP_OCR_ESCALATION: "on" };
     const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
@@ -902,6 +904,45 @@ describe("ocrDocument with the page reader", () => {
       expect(result.pageReader).toMatchObject({ replaced: n, provider: "scan-reader" });
       expect(state.usageLedger.snapshot().filter(e => e.metric === "ingest-page-ocr")).toHaveLength(n);
       expect(state.usageLedger.snapshot().some(e => e.metric === "ingest-page-rich")).toBe(false);
+    });
+
+    it("uses the general reader without a dedicated scan reader and bills only one OCR page per frame", async () => {
+      const state = runState({ pipeline });
+      const general = reader(echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1 });
+      registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "general", pageImageReader: general });
+      const { runner } = fakeOcrRunner(() => [1, 2].map(frame => ({ frame, text: "MVIDIA GPU 12", image: true })));
+      const result = await ocrDocument({ runner, state, documentId: "doc-1", source, kind: "image", mimeType: "image/tiff",
+        stage: "extract-markdown", env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch } });
+      expect(result.pageReader).toMatchObject({ provider: general.id, replaced: 2 });
+      const events = state.usageLedger.snapshot();
+      expect(events.filter(e => e.metric === "ingest-page-ocr").map(e => e.id)).toEqual(["ocr:run-1:doc-1:1", "ocr:run-1:doc-1:2"]);
+      expect(events.some(e => e.metric === "ingest-page-rich")).toBe(false);
+    });
+
+    it("does not start a reader for a multi-frame TIFF over the one remaining page budget", async () => {
+      const start = vi.fn(() => ({ state: "booting" as const }));
+      const { result, scan, state } = await image("image/tiff", { DOCSLURP_OCR_PAGE_READER_MAX_PAGES: "1" }, {}, {
+        warm: { minPages: 2, start, status: () => ({ state: "none" }) },
+      });
+      expect(start).not.toHaveBeenCalled();
+      expect(scan.read).not.toHaveBeenCalled();
+      expect(pageReaderPagesRemaining(state.usageLedger, "doc-1", 1)).toBe(1);
+      expect(pageReaderWarmSnapshot({ orgId: "org-1", runId: "run-1" })).toMatchObject({ demand: 1, reserved: false });
+      expect(result.pages.map(p => p.text)).toEqual(["MVIDIA GPU 12", "MVIDIA GPU 12"]);
+    });
+
+    it("excludes frames over the provider byte and edge limits from warm demand", async () => {
+      const start = vi.fn(() => ({ state: "booting" as const }));
+      const scan = reader(echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1,
+        maxLongEdgePx: 1024, warm: { minPages: 2, start, status: () => ({ state: "none" }) } });
+      registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "scan", autoScanPageImageReader: scan });
+      const outcome = await outcomeWith([{ pageNumber: 1 }, { pageNumber: 2 }, { pageNumber: 3 }]);
+      outcome.pages[0]!.image = { imagePath: await png("wide.png", 1025), width: 1025, height: 50 };
+      await writeFile(outcome.pages[1]!.image!.imagePath, Buffer.concat([pngHeader(100, 50), Buffer.alloc(scan.maxImageBytes)]));
+      const result = await readOcrPagesWithConfiguredReader(outcome, { state: runState({ pipeline }), documentId: "doc-1", autoImage: true }, env);
+      expect(start).not.toHaveBeenCalled();
+      expect(result?.skipped).toEqual({ "image-refused": 2, "reader-below-threshold": 1 });
+      expect(pageReaderWarmSnapshot({ orgId: "org-1", runId: "run-1" })).toMatchObject({ demand: 1, reserved: false });
     });
 
     it("keeps OCR for the region reader when tables are set aside", async () => {
