@@ -1,5 +1,5 @@
 import { GEMINI_SCAN_MODEL } from "../lib/scan-vision-model.js";
-import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal } from "@docslurp/shared";
+import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal, type VisionRefusalCause } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
 import { assertLocalCliReaderAllowed } from "../lib/vm-only-parsing.js";
@@ -370,6 +370,27 @@ export class VisionLadderExhaustedError extends Error {
   constructor(readonly steps: readonly string[], cause: unknown) {
     super(`vision fallback ladder exhausted: ${steps.join(",").slice(0, 300)}`, { cause });
   }
+}
+
+/**
+ * The stable public cause of a vision read's refusal (the `failedPages[].reasonCode` of the vision-extract stats), or
+ * undefined for outages and other errors. The most specific refusal anywhere in the cause chain wins, so a ladder that ran
+ * out because every host was outside the allowed regions reads `region`. Never the error's text, and never which pricing
+ * check refused a call.
+ */
+export function visionRefusalCause(error: unknown): VisionRefusalCause | undefined {
+  const names = new Set<string>();
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    const name = (current as { name?: unknown }).name;
+    if (typeof name === "string") names.add(name);
+  }
+  if (names.has("VisionRouteRegionError") || names.has("ProviderRegionRefusedError")) return "region";
+  // Every call-policy refusal reads the same publicly; which check refused it stays in operator logs.
+  if (names.has("AutomaticCallRefusedError") || names.has("UnpricedVisionRouteError") || names.has("ModelCallRefusedError")
+    || names.has("TenantModelEndpointRefusedError")) return "admission-refused";
+  if (names.has("VisionImageTooLargeError")) return "limit";
+  if (names.has("VisionLadderExhaustedError") || findProviderRoutingExclusion(error)) return "routing";
+  return undefined;
 }
 
 export function isVisionModelRefusal(error: unknown, { includePolicyDenials = false } = {}): boolean {
@@ -1377,7 +1398,7 @@ export async function runVisionRequest(args: {
           runtime: args.runtime,
           model: args.model,
           prompt: args.prompt,
-          text: postProcessVisionText(args.model, payload.text?.trim() || ""),
+          text: postProcessVisionText(args.model, payload.text?.trim() || "", args.prompt),
           raw: payload.raw ?? payload,
           latencyMs: payload.latencyMs ?? 0,
           inputTokens:
@@ -1494,7 +1515,7 @@ export async function runVisionRequest(args: {
         gate: args.gate,
         ...(args.lengthRetry && !args.singleAttempt ? { lengthRetry: args.lengthRetry } : {}),
       });
-      const text = postProcessVisionText(args.model, result.text);
+      const text = postProcessVisionText(args.model, result.text, args.prompt);
 
       // Served model and provider come from the (streamed) result: OpenRouter sends them on chunks and the final usage chunk.
       const servedModel = result.model?.trim() || undefined;

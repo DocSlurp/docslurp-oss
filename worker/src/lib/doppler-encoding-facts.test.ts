@@ -471,6 +471,21 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect(encodingReadDecision(declined, route(["text-math"], ["booktabs"]), text)).toBe(declined);
   });
 
+  it("recognizes repeated inline algebra even alongside a bracketed Markdown link label", () => {
+    const declined = { authorized: false, confidence: 0.4, signals: [] };
+    const math = route(["text-math"], [], true);
+    const text = "x1 ∈ A, x2 ∈ B, f(x) = x1 + x2, g(x) = x2, h(x) = x1, t = 0.";
+    const read = (value: string) => encodingReadDecision(declined, math, value);
+    expect(read(text).signals).toContain("encoding-math-read:flattened");
+    expect(read("[MVIDIA \\[GPU\\] manifest](#orders)\n" + text).authorized).toBe(true);
+    expect(read("𝑥 = 𝑎 𝑘, 𝑦 = 𝑏 𝑘, 𝑧 = 𝑐 𝑘, 𝑡 = 𝑥 𝑘, 𝑤 = 𝑦, 𝑣 = 𝑡").authorized).toBe(true);
+    expect(read("𝑥 = 𝑎, 𝑦 = 𝑏, 𝑧 = 𝑐, 𝑡 = 𝑥, 𝑤 = 𝑦, 𝑣 = 𝑡")).toBe(declined);
+    for (const keep of ["\\[x\\] " + text, "[See \\[x+y\\]](#eq) " + text, "A1 = 2, B2 = 3, C3 = 4, D4 = 5, E5 = 6, F6 = 7",
+      "x ∈ A, y ∈ B, z ∈ C, t ∈ D, u ∈ A, v ∈ A", "α ≤ β − γ = δ ".repeat(20)]) {
+      expect(read(keep)).toBe(declined);
+    }
+  });
+
   it("keeps the table crop decision even after the region budget is exhausted", () => {
     const count = 40;
     const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
