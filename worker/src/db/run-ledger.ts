@@ -588,10 +588,12 @@ export class PostgresRunLedger implements CheckpointStore {
       // Existing artifacts win: a delayed/retried init must never wipe keys
       // (e.g. format-detect's normalizedFormat) written by later stages.
       // Lock order: the project (FOR SHARE, what the runnable fence's trigger takes) before the run, as a project deletion
-      // takes them; the trigger taking it after the run's row lock could deadlock with that deletion.
-      const [row] = await this.sql.begin(async (tx) => {
-        await tx`select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share`;
-        return await tx<{ id: string }[]>`
+      // takes them; the trigger taking it after the run's row lock could deadlock with that deletion. One statement: the
+      // uncorrelated EXISTS is an init plan, run (and its lock taken) before the scan reaches and locks the run row.
+      const [row] = await this.sql<{ id: string }[]>`
+        with project as (
+          select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share
+        )
         update project_runs set status = 'processing',
           stats = case when project_runs.status = 'processing'
             then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
@@ -606,9 +608,9 @@ export class PostgresRunLedger implements CheckpointStore {
           and execution_generation is not distinct from ${init.executionGeneration ?? null}
           and status in ('queued', 'processing')
           and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
+          and exists (select 1 from project)
         returning id
       `;
-      });
       if (!row) throw new StaleExecutionError();
       return;
     }
