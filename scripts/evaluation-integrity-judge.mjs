@@ -17,19 +17,31 @@ import ts from 'typescript-compiler-api';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const within = (root, path) => { const rel = relative(root, path); return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)); };
 const nonempty = (value) => typeof value === 'string' && value.trim().length > 0;
-const productFile = (path) => !/(^|\/)(docs|research|__tests__|__fixtures__|fixtures|test|tests|gold|goldens)(\/|$)|\.(test|spec)\.[^/]+$|(^|\/)(README|AGENTS|CLAUDE)\.md$/i.test(path);
+// Only exclude evidence trees at the owning repository's root. Product paths
+// such as worker/fixtures and packages/reports can contain shipped data or code.
+function productFile(path) {
+  if (/^(docs|research|evals|performance|reports|\.local|\.agents|__fixtures__|fixtures|gold|goldens)\//i.test(path)) return false;
+  return !/(^|\/)(__tests__|test|tests)\/|\.(test|spec)\.[^/]+$|(^|\/)(README|AGENTS|CLAUDE)\.md$/i.test(path);
+}
 const strings = (value) => typeof value === 'string' ? [value] : Array.isArray(value) ? value.flatMap(strings) : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : typeof value === 'number' ? [String(value)] : [];
 const pattern = (term) => new RegExp(`(?<![\\p{L}\\p{N}_])${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'iu');
 
-// A length threshold alone confuses ordinary predicates with held-out answers.
-// Require a proper multiword value or an identifier-shaped value for a standalone finding.
+function structuredToken(value) {
+  if (value.length < 8) return false;
+  return /[\p{L}\p{N}][_.:/@-][\p{L}\p{N}]/u.test(value)
+    || /\p{L}.*\p{N}|\p{N}.*\p{L}/u.test(value)
+    || (value.length >= 16 && /\p{Ll}\p{Lu}/u.test(value))
+    || /^\d{8,}$/.test(value);
+}
+
+// Short headings, page counters and ordinary code names need supporting labels.
+// Count words containing letters so numbers and punctuation cannot pad a heading.
 function distinctiveAnswer(value) {
   if (value.length < 8) return false;
-  return (/\s/u.test(value) && /\p{Lu}/u.test(value))
-    || /[\p{L}\p{N}][_.:/@-][\p{L}\p{N}]/u.test(value)
-    || /\p{L}.*\p{N}|\p{N}.*\p{L}/u.test(value)
-    || /\p{Ll}\p{Lu}/u.test(value)
-    || /^\d{8,}$/.test(value);
+  if (/^(?:\d{2,}|\d+\.\d+)\s+\p{Ll}+$/u.test(value)) return true;
+  const tokens = value.split(/\s+/u);
+  return tokens.some(structuredToken)
+    || (value.length >= 20 && tokens.filter((word) => /\p{L}/u.test(word)).length >= 3);
 }
 
 // Only proven executable statements may explain an API-shaped answer match.
