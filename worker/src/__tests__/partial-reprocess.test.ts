@@ -11,6 +11,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import type { Config } from "../config.js";
 import { Store } from "../db/store.js";
+import { RunPolicyRefusedError } from "../db/run-policy.js";
 import { Maintenance } from "../db/maintenance.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { runDocumentStage, runDocuments } from "../pipeline/checkpoints.js";
@@ -364,6 +365,31 @@ describe("partial reprocess", () => {
       expect(error).toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
       expect(String((error as Error).message)).toMatch(/less strict than its project's/);
       expect(executed).toEqual([]);
+    } finally {
+      await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
+    }
+  }, 60_000);
+
+  it("a partial run whose project tightened after admission seeds nothing, even with a source under its own policy", async () => {
+    const weak = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" as const } };
+    await seedSourceRun(weak);
+    const pipeline = { ...weak, restartFromStage: "embed" };
+    await seedPartialRun(pipeline);
+    const before = await sql<{ pipeline: unknown }[]>`select pipeline from projects where id = 'w'`;
+    await sql`update projects set pipeline = ${sql.json({ piiPolicy: { enabled: true, action: "block_document" } })} where id = 'w'`;
+    try {
+      const { stages, executed } = recordingStages();
+      const execution = createStageExecution({ store, stages, config });
+      await expect(execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      // The seeding transaction checks too, under the project lock, whoever calls it.
+      await expect(store.seedReusedStageOutputs("run-re", compilePipelinePlan(pipeline).reusedStages,
+        { runId: "run-re", orgId: "o1", projectId: "w", executionGeneration: "test-generation" })).rejects.toBeInstanceOf(RunPolicyRefusedError);
+      expect(executed).toEqual([]);
+      expect(await sql`select id from document_chunks where document_id = 're'`).toEqual([]);
+      expect(await sql`select stage_name from document_run_stage_states where run_id = 'run-re'`).toEqual([]);
+      const [doc] = await sql<{ lexical: boolean }[]>`select lexical_searchable_at is not null as lexical from documents where id = 're'`;
+      expect(doc?.lexical).toBe(false);
     } finally {
       await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
     }

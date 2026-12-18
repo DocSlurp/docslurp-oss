@@ -202,6 +202,7 @@ describe("worker run start", () => {
       loadDocumentsForRun: async () => [],
       hydrateState: async (st: WorkflowState) => { seen = (st.run.pipeline as { indexingMode?: string }).indexingMode; },
       seedReusedStageOutputs: async () => ({ unavailable: [], seededDocuments: 0 }),
+      assertRunPolicyCoversProject: async () => {},
       updateProgress: async () => {},
       appendEvent: async () => {},
     };
@@ -536,6 +537,21 @@ describe("runMaterializeRange activity", () => {
     } finally {
       await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
         update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-raise'`);
+    }
+  });
+
+  it("a materialize run with its own pipeline refuses when the project's policy tightened after it was created", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-weak', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-weak", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-weak'`);
     }
   });
 

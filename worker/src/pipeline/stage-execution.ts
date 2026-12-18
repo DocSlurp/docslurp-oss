@@ -1,3 +1,4 @@
+import { RunPolicyRefusedError } from "../db/run-policy.js";
 import { boundWorkflowArtifacts } from "../temporal/workflow-artifacts.js";
 import { planDocumentShards, quarantineShardOptions } from "../temporal/document-shards.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
@@ -83,6 +84,7 @@ export type StageExecutionStore = Pick<
   | "failRun"
   | "currentRunStage"
   | "seedReusedStageOutputs"
+  | "assertRunPolicyCoversProject"
   | "finishShard"
   | "pageBasisLedger"
   | "markRunMilestone"
@@ -262,6 +264,16 @@ export function createStageExecution(deps: {
     );
   }
 
+  /** RunPolicyRefusedError is final: the run fails without retrying (Temporal non-retryable). */
+  async function refuseWeakRunPolicy<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof RunPolicyRefusedError) throw ApplicationFailure.nonRetryable(error.message, "RunPolicyRefused");
+      throw error;
+    }
+  }
+
   /**
    * Begin a Run: hydrate checkpoints, mark it processing, log the cost
    * forecast and resume state, and emit run.started.
@@ -274,9 +286,13 @@ export function createStageExecution(deps: {
     let stageStates = prefetch?.call(store, input.runId);
     stageStates?.catch(() => undefined);
     let state = await loadRunState(store, input.runId, loadOptions);
+    // The point of effect: before any work (seeding reused outputs included), whatever path queued, retried or resumed
+    // this run, its stored privacy and PII policy must still cover the project's. The admission fence refuses it again
+    // at the processing transition below, and seeding re-checks under the project lock.
+    await refuseWeakRunPolicy(() => store.assertRunPolicyCoversProject(input.runId));
     const plan = compilePipelinePlan(state.run.pipeline);
     if (plan.reusedStages.length > 0) {
-      await seedReusedStages(input.runId, plan, { runId: input.runId, orgId: state.run.orgId!, projectId: state.run.projectId!, executionGeneration: input.executionGeneration });
+      await refuseWeakRunPolicy(() => seedReusedStages(input.runId, plan, { runId: input.runId, orgId: state.run.orgId!, projectId: state.run.projectId!, executionGeneration: input.executionGeneration }));
       state = await loadRunState(store, input.runId, loadOptions);
       stageStates = undefined;
     }

@@ -39,7 +39,10 @@ export async function adoptBackfillDocuments(
           where st.document_id = t.id and st.run_id = t.run_id and st.status = 'failed'
         )) as healthy
     from documents t
+    -- Only a partial backfill's temporary versions (a stage subset): a full re-run (a mode switch over a document
+    -- processed under a weaker privacy or PII policy) is a new version that completes and supersedes its source.
     join project_runs r on r.id = t.run_id and r.kind = 'full-index'
+      and jsonb_typeof(r.pipeline -> 'stageSubset') = 'array' and jsonb_array_length(r.pipeline -> 'stageSubset') > 0
     left join documents s on s.id = t.reused_from_document_id
     where t.run_id = ${runId}
       and t.indexing_mode <> 'full'

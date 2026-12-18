@@ -1,5 +1,5 @@
 import { ApplicationFailure } from "@temporalio/common";
-import { DOCUMENT_FAILURE_MARKERS, PAGE_CHARGE_METRICS, pipelinePolicyCovers, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, PAGE_CHARGE_METRICS, pipelinePolicyCovers, projectPolicyReadable, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
@@ -38,6 +38,13 @@ export interface MaterializeActivityDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+function refuseMaterializePolicy(documentId: string): never {
+  throw ApplicationFailure.nonRetryable(
+    `materialize for document ${documentId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`,
+    "RunPolicyRefused",
+  );
+}
+
 /**
  * A materialize run must apply the pipeline the document was ingested with (PII policy, privacy mode,
  * embedding model). The app copies it into the run row; if that row carries none (an empty pipeline would
@@ -53,11 +60,16 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   // Query-time reads follow the project's Auto ladder as it is now, never looser: a materialize run carries an older
   // snapshot of the pipeline (pipeline.ladder), so the project's current limits tighten it.
   // Quality is capped at the project's while it has a limit (clampRunLadder), so a source run at Good cannot read past it.
-  const [row] = await sql<{ ladder: unknown; quality: string | null; retired_good: boolean }[]>`
+  const [row] = await sql<{ ladder: unknown; quality: string | null; retired_good: boolean; project_pipeline: unknown }[]>`
     select w.pipeline -> 'ladder' as ladder, ${sql.unsafe(runLegacyQualitySql("w"))} as quality,
-      ${sql.unsafe(retiredGoodQualitySql("w"))} as retired_good
-    from documents d join projects w on w.id = d.project_id where d.id = ${documentId}
+      ${sql.unsafe(retiredGoodQualitySql("w"))} as retired_good, w.pipeline as project_pipeline
+    from documents d join projects w on w.id = d.project_id and w.org_id = d.org_id where d.id = ${documentId}
   `;
+  // The point of effect: whatever path created or resumed this run (a materialize run is inserted already processing,
+  // so the admission fence's runnable trigger never sees it), it reads nothing under a policy weaker than the
+  // project's as it is now, nor against a project policy that cannot be ranked. (No row: the document is gone, and
+  // reading it fails as out of scope below.)
+  if (row && !projectPolicyReadable(row.project_pipeline)) refuseMaterializePolicy(documentId);
   // A project row still on the retired `good` (before migration 0199 moved it) is Smartest: the intelligent rung.
   const project = row && row.retired_good
     ? { ...row, ladder: { ...(row.ladder && typeof row.ladder === "object" ? row.ladder : {}), maxRung: "intelligent" } }
@@ -79,10 +91,13 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
       : clamped;
     return { ...value, pipeline: applyKillSwitchesToPipeline(applyLadderLimits(capped), process.env) };
   };
-  const [own] = await sql<{ empty: boolean }[]>`
-    select (pipeline = '{}'::jsonb) as empty from project_runs where id = ${run.id}
+  const [own] = await sql<{ empty: boolean; pipeline: unknown }[]>`
+    select (pipeline = '{}'::jsonb) as empty, pipeline from project_runs where id = ${run.id}
   `;
-  if (own && !own.empty) return tighten(run);
+  if (own && !own.empty) {
+    if (row && !pipelinePolicyCovers(own.pipeline, row.project_pipeline)) refuseMaterializePolicy(documentId);
+    return tighten(run);
+  }
   const [source] = await sql<{ pipeline: Record<string, unknown> | null; managed: unknown; project_pipeline: unknown }[]>`
     select coalesce(nullif(r.pipeline, '{}'::jsonb), nullif(w.pipeline, '{}'::jsonb)) as pipeline,
       w.managed_models -> 'pipeline' as managed, w.pipeline as project_pipeline
@@ -107,12 +122,7 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   const raised = raisePipelinePolicy(managed.pipeline, source.project_pipeline);
   const pipeline = applyPrivateModelMode({ ...applyDefaultVisionOverride(raised), ...runModelModeStamp(source.pipeline) });
   // An unreadable or unknown project policy cannot be raised to: refuse rather than read under a weaker one.
-  if (!pipelinePolicyCovers(pipeline, source.project_pipeline)) {
-    throw ApplicationFailure.nonRetryable(
-      `document ${documentId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`,
-      "RunPolicyRefused",
-    );
-  }
+  if (!pipelinePolicyCovers(pipeline, source.project_pipeline)) refuseMaterializePolicy(documentId);
   return tighten({ ...run, pipeline });
 }
 
