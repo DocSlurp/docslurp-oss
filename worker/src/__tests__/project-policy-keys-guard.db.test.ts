@@ -17,7 +17,8 @@ beforeAll(async () => {
   await db.exec(`
     insert into "user"(id, name, email) values ('u1', 'A', 'a@x');
     insert into organizations(id, name, slug, created_by_user_id) values ('o1', 'MVIDIA', 'mvidia', 'u1');
-    insert into projects(id, org_id, user_id, name, pipeline) values ('p1', 'o1', 'u1', 'Export controls', '{}'), ('p2', 'o1', 'u1', 'Jacket orders', '{}');
+    insert into projects(id, org_id, user_id, name, pipeline) values ('p1', 'o1', 'u1', 'Export controls', '{}'), ('p2', 'o1', 'u1', 'Jacket orders', '{}'),
+      ('p3', 'o1', 'u1', 'Shipping manifests', '[]');
   `);
 }, 120_000);
 afterAll(async () => { await db?.close(); });
@@ -63,4 +64,26 @@ it("the policy edit's setting covers only its own project and its own transactio
   expect((await stored()).piiPolicy).toMatchObject({ action: "block_document" });
   // Transaction-local: the next transaction has no setting.
   expect(isProjectPolicyEditRefusal(await refusal(`update projects set pipeline = '{}' where id = 'p1'`))).toBe(true);
+});
+
+it("a pipeline that is not an object is a policy of its own: replacing it, or turning an object into one, is a policy edit", async () => {
+  for (const [from, to] of [["[]", "{}"], ["null", "{}"], ['"corrupt"', "{}"], ["123", "{}"], ["{}", "[]"], ["{}", "null"]]) {
+    await db.exec(`begin; select set_config('docslurp.pii_policy_edit', 'p3', true); update projects set pipeline = '${from}'::jsonb where id = 'p3'; commit;`);
+    expect(isProjectPolicyEditRefusal(await refusal(`update projects set pipeline = '${to}'::jsonb where id = 'p3'`)), `${from} -> ${to}`).toBe(true);
+    // The explicit settings edit replaces it (the strictest settings take its place).
+    await db.exec(`begin; select set_config('docslurp.pii_policy_edit', 'p3', true); update projects set pipeline = '${to}'::jsonb where id = 'p3'; commit;`);
+  }
+  // Rewriting a non-object pipeline with itself is no change.
+  await db.exec(`begin; select set_config('docslurp.pii_policy_edit', 'p3', true); update projects set pipeline = '[]'::jsonb where id = 'p3'; commit;`);
+  await db.exec(`update projects set pipeline = '[]'::jsonb where id = 'p3'`);
+});
+
+it("the setting names the row's existing id: a write that also changes the id is refused", async () => {
+  expect(isProjectPolicyEditRefusal(await refusal(`begin; select set_config('docslurp.pii_policy_edit', 'p-new', true);
+    update projects set id = 'p-new', pipeline = '{}' where id = 'p1'; commit;`))).toBe(true);
+  await db.exec("rollback").catch(() => undefined);
+  expect(isProjectPolicyEditRefusal(await refusal(`begin; select set_config('docslurp.pii_policy_edit', 'p1', true);
+    update projects set id = 'p-new', pipeline = '{}' where id = 'p1'; commit;`))).toBe(true);
+  await db.exec("rollback").catch(() => undefined);
+  expect(await stored()).toEqual(newer);
 });
