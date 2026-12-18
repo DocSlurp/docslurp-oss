@@ -39,7 +39,7 @@ afterEach(() => {
 });
 
 /** One page read through a gate of the run's guard, settled afterwards like the stage does. */
-async function read(pageNumber = 1, prompt?: string, options: { boundedTablePdf?: true; promptText?: string } = {}) {
+async function read(pageNumber = 1, prompt?: string, options: { boundedTableRead?: true; promptText?: string } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -99,7 +99,7 @@ describe("vision request admission", () => {
       sent = JSON.parse(String(init.body)).messages[1].content[0].text;
       return plain();
     }));
-    await read(1, prompt, { boundedTablePdf: true });
+    await read(1, prompt, { boundedTableRead: true });
     const base = resolveVisionPromptTemplate(prompt);
     expect(sent).toBe(compact ? "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. " + base : base);
   });
@@ -113,7 +113,7 @@ describe("vision request admission", () => {
       return plain();
     }));
     await read(1, "table-region");
-    await read(2, "scan-tables", { boundedTablePdf: true, promptText: "Use my custom instructions." });
+    await read(2, "scan-tables", { boundedTableRead: true, promptText: "Use my custom instructions." });
     expect(sent).toEqual([resolveVisionPromptTemplate("table-region"), "Use my custom instructions."]);
   });
 

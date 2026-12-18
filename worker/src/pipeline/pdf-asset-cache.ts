@@ -371,6 +371,12 @@ export interface RasterPageArtifact {
    * fitted upload (the VM's JPEG of it, rasterFit) is marked too: it is only ever passed on, never decoded here.
    */
   customerOriginal?: boolean;
+  /**
+   * Set only for an image upload a caller asked to bound (`rasterFit.boundToEdge`): the long edge, in pixels, the returned
+   * image is known not to exceed, from the VM fit's validated result or from the bounded header read of an upload already
+   * within it. Absent whenever that is not established (no fit provider in local development, a PDF, no bound asked).
+   */
+  longEdgeBoundPx?: number;
 }
 
 type RasterStorage = Pick<ArtifactStore, "objectSize" | "putBytes" | "uri"> & Partial<Pick<ArtifactStore, "getBytes">>;
@@ -714,7 +720,15 @@ export class PdfRasterCache {
      * The worker never decodes it. `recordUsage` receives the VM's spend; without it the spend goes to the enclosing stage's
      * usage ledger (recordRasterFitUsage). PDF renders are never fitted here.
      */
-    rasterFit?: { recordUsage?: (event: UsageEvent) => void };
+    rasterFit?: {
+      recordUsage?: (event: UsageEvent) => void;
+      /**
+       * Fit an upload whose header's long edge is over `maxLongEdgePx` too (by default only the hard cap triggers a fit), and
+       * report the bound on the result (`longEdgeBoundPx`). For a read priced at a size measured at that edge (Auto's compact
+       * table reads): the VM fits the image, the worker still never decodes it.
+       */
+      boundToEdge?: true;
+    };
     /** Only for published PDF page images. Internal rasters use their existing PNG cache. */
     webpEffort?: 1 | 6;
     /** Look up existing rasters without rendering a cache miss. */
@@ -744,6 +758,9 @@ export class PdfRasterCache {
     const maxBytes = target.maxBytes;
     const fitAvailable = args.rasterFit !== undefined && (imageDownscaleProvider() !== null || vmOnlyParsing());
     const fitEdge = target.targetLongEdgePx;
+    // A caller bounding the image to its own edge triggers the fit at that edge; otherwise only the hard cap does.
+    const boundToEdge = args.rasterFit?.boundToEdge === true && maxLongEdgePx !== undefined;
+    const triggerEdge = boundToEdge ? fitEdge : target.triggerLongEdgePx;
     // Keyed by encoding, target edge and byte budget: a derivative made for other bounds is never served in their place.
     const fitDir = `fit-${target.encoding}-edge${fitEdge}-max${maxBytes}`;
     const fitKey = `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${fitDir}/page-1.jpg`;
@@ -752,10 +769,10 @@ export class PdfRasterCache {
     let fitReason: RasterFitReason | null = null;
     let cachedFit: number | null = null;
     if (!isPdf && fitAvailable) {
-      const memo = this.memoizedFitReason(args.document, target.triggerLongEdgePx, maxBytes);
+      const memo = this.memoizedFitReason(args.document, triggerEdge, maxBytes);
       if (memo !== null) cachedFit = await this.storage.objectSize(fitKey);
       fitReason = memo !== undefined ? memo
-        : cachedFit !== null ? "cached" : await this.rasterUploadFitReason(args.document, target.triggerLongEdgePx, maxBytes);
+        : cachedFit !== null ? "cached" : await this.rasterUploadFitReason(args.document, triggerEdge, maxBytes);
     }
     const fit = fitReason !== null;
     if (fit && !imageDownscaleProvider()) {
@@ -990,6 +1007,8 @@ export class PdfRasterCache {
         sizeBytes: generatedPage?.sizeBytes ?? existing.get(pageNumber) ?? 0,
         cacheHit: existing.get(pageNumber) !== null,
         ...(isPdf ? {} : { customerOriginal: true }),
+        // Fitted in the VM at fitEdge (validated, keyed by it), or sized by its header within it: either way within the bound.
+        ...(!isPdf && boundToEdge && fitAvailable ? { longEdgeBoundPx: fitEdge } : {}),
         mimeType: webpEffort && key.endsWith(".png") ? "image/png" : outputMimeType,
         engine: isPdf ? engineName : undefined,
         // A long-edge cap lowers each page's DPI from its own size: the requested DPI would mis-scale coordinates, so a

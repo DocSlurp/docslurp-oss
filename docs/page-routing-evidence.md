@@ -128,6 +128,16 @@ Auto renders the page image of a whole-page region (scan, text) at a long edge o
 (`DOCSLURP_AUTO_TABLE_READ_LONG_EDGE`, 256-4000, or `off` for the page's default render): fewer image tokens per read
 at a small cost in table fidelity. Other regions keep the default render.
 
+An uploaded single-frame image (PNG or JPEG) that the OCR engine read gets the same `scan` region over its whole frame when
+its OCR text reads like a flattened table. It has no page facts, so OCR rulings and Doppler facts play no part. The read
+takes the image bounded to the same long edge: an upload larger than it is fitted by the image downscale provider in its
+VM (`rasterFit.boundToEdge`, a JPEG under its own cache key), and one already within it is sent as uploaded, sized only by
+the bounded header read. The worker never decodes it. The bound is attested on the raster (`longEdgeBoundPx`) only when the
+fit or the header read established it. A whole-frame read at most 1,200 px, a VM-rendered PDF page or a bounded upload, may
+use the compact table prompt (`DOCSLURP_AUTO_COMPACT_TABLES=on`). That read gets one attempt and no second read on
+another host. Without a downscale provider (local development) an upload is not bounded and keeps the full prompt.
+Multi-frame images (TIFF, GIF) and WebP get no image region.
+
 Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
 its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no
 table or the image is a figure, diagram, chart, chemical structure, illustration or photo. Only HTML tables are kept (up to

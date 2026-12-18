@@ -428,7 +428,7 @@ const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
-  boundedTablePdf?: true;
+  boundedTableRead?: true;
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
@@ -1132,10 +1132,15 @@ export class VisionExtractStage implements Stage {
       }
       try {
         const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
+        // An uploaded image's whole-frame region in Auto is bounded to the same long edge as a scanned PDF page's render: an
+        // upload larger than it is fitted in the image downscale VM (never decoded here), so the read is the size its cost
+        // was measured at.
+        const imageRegion = !sniffedPdf(document) && region.kind === "table" && isWholeFrameRegion(region);
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
-          ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}) });
-        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is, never decoded or
-        // cropped here (the same image a vision page read of it sends).
+          ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}),
+          ...(longEdge !== undefined && imageRegion ? { rasterFit: { boundToEdge: true } } : {}) });
+        // An uploaded image's whole-frame table region: the read takes the customer's own frame (or the VM's fit of it) as it
+        // is, never decoded or cropped here (the same image a vision page read of it sends).
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
           const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
           try {
@@ -1144,9 +1149,12 @@ export class VisionExtractStage implements Stage {
               skip("unverified-render");
               continue;
             }
+            // Bounded like a scanned PDF page's compact read: an Auto table read of a frame known to be at most 1,200 px.
+            const boundedTableRead = longEdge !== undefined && longEdge <= 1_200 && raster.longEdgeBoundPx !== undefined
+              && raster.longEdgeBoundPx <= longEdge;
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placement: "required" });
+              { placement: "required", boundedTableRead });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1180,12 +1188,12 @@ export class VisionExtractStage implements Stage {
           if (!direct) await chartSharp(image).extract(pixels).png().toFile(crop);
           const cropImage = { imagePath: direct ? image : crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
-            const boundedTablePdf = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
+            const boundedTableRead = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
             const texts = () => (pageTexts ??= this.canonicalPageTexts(state, document));
             // Source selects the prompt and padding rule. Never reuse across different placement evidence,
             // even for byte-identical renders. The accepted markup has already passed the VM table reader.
             const key = direct && scope
-              ? orgScopedCacheKey(state.run.orgId, "table-region-input", scope, region.source, boundedTablePdf, await sha256File(image))
+              ? orgScopedCacheKey(state.run.orgId, "table-region-input", scope, region.source, boundedTableRead, await sha256File(image))
               : null;
             signal?.throwIfAborted();
             const previous = key ? tableReads.get(key) : undefined;
@@ -1200,7 +1208,7 @@ export class VisionExtractStage implements Stage {
                 continue;
               }
             }
-            const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTablePdf });
+            const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTableRead });
             if (key && output?.regionTableRebuilt && output.finishReason === "stop" && !output.fallbackUsed && !output.modelSwap
                 && (!imageOrientationEnabled() || output.orientation?.status === "upright")) tableReads.set(key, output);
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
@@ -1238,7 +1246,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTablePdf?: boolean } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTableRead?: boolean } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
@@ -1319,7 +1327,7 @@ export class VisionExtractStage implements Stage {
       }, async () => {
         try {
           const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept,
-            options.boundedTablePdf ? { ...reader, boundedTablePdf: true } : reader);
+            options.boundedTableRead ? { ...reader, boundedTableRead: true } : reader);
           const tablesKept = htmlTables(output.text).length;
           const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
           recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
@@ -1333,7 +1341,7 @@ export class VisionExtractStage implements Stage {
       }).then(({ output }) => output);
     };
     // A compact read budgets one attempt. Even a discarded response can have been billed by the host.
-    const compact = compactTableReadEnabled(options.boundedTablePdf, visionGuardFor(state).pageClass);
+    const compact = compactTableReadEnabled(options.boundedTableRead, visionGuardFor(state).pageClass);
     let output = await read();
     // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
     // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
@@ -3098,7 +3106,7 @@ export class VisionExtractStage implements Stage {
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
-          ...(reader.boundedTablePdf ? { boundedTablePdf: true } : {}),
+          ...(reader.boundedTableRead ? { boundedTableRead: true } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A

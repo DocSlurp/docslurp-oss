@@ -171,9 +171,9 @@ import type { Config } from "../config.js";
 import { readJsonFile } from "./storage.js";
 import type { CommandRunner } from "./runner.js";
 
-/** Shared by region retry admission and prompt selection for a bounded Auto PDF read. */
-export function compactTableReadEnabled(boundedTablePdf: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
-  return boundedTablePdf === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
+/** Shared by region retry admission and prompt selection for a bounded Auto table read (a PDF page render or an uploaded image). */
+export function compactTableReadEnabled(boundedTableRead: boolean | undefined, pageClass: VisionRequestGate["pageClass"]): boolean {
+  return boundedTableRead === true && pageClass === "ocr" && process.env.DOCSLURP_AUTO_COMPACT_TABLES?.trim() === "on";
 }
 
 const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
@@ -408,8 +408,8 @@ export async function executeVisionRuntime(args: {
   captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
-  /** Set only by the region reader on a verified whole-page PDF render at most 1,200 px. */
-  boundedTablePdf?: true;
+  /** Set only by the region reader on a verified whole-frame Auto table read at most 1,200 px: a PDF page it rendered, or an uploaded image the VM fit (or its header) bounds. */
+  boundedTableRead?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -482,7 +482,7 @@ export async function executeVisionRuntime(args: {
   // The same prompt and profile follow every fallback. Only the region reader can attest the render.
   const template = args.vision.prompt?.trim();
   const compact = args.promptText === undefined && (template === "table-region" || template === "scan-tables")
-    && compactTableReadEnabled(args.boundedTablePdf, args.gate?.pageClass);
+    && compactTableReadEnabled(args.boundedTableRead, args.gate?.pageClass);
   const profile = compact ? { readProfile: template === "scan-tables"
     ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
   const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);

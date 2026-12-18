@@ -275,6 +275,56 @@ describe("PdfRasterCache", () => {
     }
   });
 
+  it.each([
+    { name: "over the edge, bounded", width: 2000, height: 1500, bound: true, provider: true, fitted: true },
+    { name: "over the edge, not bounded", width: 2000, height: 1500, bound: false, provider: true, fitted: false },
+    { name: "within the edge, bounded", width: 800, height: 600, bound: true, provider: true, fitted: false },
+    { name: "no provider in development", width: 800, height: 600, bound: true, provider: false, fitted: false },
+  ])("bounds an image upload to a caller's edge only when asked ($name)", async ({ width, height, bound, provider, fitted }) => {
+    const { registerExtractorPlugin, resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
+    const { jpegWithSize } = await import("../test/jpeg-header.js");
+    const source = jpegWithSize(width, height, 4096);
+    const sourceStorage = {
+      async downloadToTempFile(_key: string, pattern: string) {
+        const root = await mkdtemp(path.join(tmpdir(), "raster-bound-"));
+        tempRoots.push(root);
+        const filePath = path.join(root, pattern.replace("*", "fixture"));
+        await writeFile(filePath, source);
+        return filePath;
+      },
+    };
+    const artifacts = new Map<string, { bytes: Uint8Array; mimeType: string }>();
+    const storage = {
+      async objectSize(key: string) { return artifacts.get(key)?.bytes.byteLength ?? null; },
+      async putBytes(key: string, bytes: Uint8Array, mimeType: string) { artifacts.set(key, { bytes, mimeType }); },
+      uri(key: string) { return `s3://test/${key}`; },
+    };
+    const fit = jpegWithSize(1200, 900, 2048);
+    const downscale = vi.fn(async (_input: string, output: string, _options: { maxLongEdgePx: number; maxBytes: number }) => {
+      await writeFile(output, fit);
+      return { result: { mimeType: "image/jpeg" as const, width: 1200, height: 900, sourceWidth: width, sourceHeight: height, bytes: fit.length },
+        usage: { provider: "modal", model: "vm", metric: "sandbox_compute", amount: 1, unit: "cent", costCents: 1 } as never };
+    });
+    resetExtractorPluginsForTest();
+    if (provider) registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: 100 * 1024 * 1024, downscale } } as never);
+    try {
+      const sourceCache = new PdfSourceCache(sourceStorage as any);
+      const cache = new PdfRasterCache({} as any, storage as any, sourceCache);
+      const document = { ...makeDocument(), id: `bound-${width}-${String(bound)}-${String(provider)}`, filename: "photo.jpg", mimeType: "image/jpeg",
+        sourceKey: "sources/photo.jpg", pageCount: 1, sourceBytes: source.length };
+      const [page] = await cache.renderSelectedPages({ document, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 1200,
+        rasterFit: bound ? { boundToEdge: true } : {} });
+      expect(downscale).toHaveBeenCalledTimes(fitted ? 1 : 0);
+      if (fitted) expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 1200 });
+      expect(page).toMatchObject({ customerOriginal: true, mimeType: "image/jpeg", sizeBytes: fitted ? fit.length : source.length });
+      // The bound is reported only when the VM fit or the header read established it.
+      expect(page!.longEdgeBoundPx).toBe(bound && provider ? 1200 : undefined);
+      await sourceCache.clear();
+    } finally {
+      resetExtractorPluginsForTest();
+    }
+  });
+
   it("refuses a large raster upload without a downscale provider outside development instead of decoding it", async () => {
     const { resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
     resetExtractorPluginsForTest();
