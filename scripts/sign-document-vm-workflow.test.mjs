@@ -24,7 +24,7 @@ test('signing is manual, main-only, public-only, fixed-digest and separate from 
   assert.equal(uses.length, 2);
   for (const use of uses) assert.match(use, /^(?:sigstore\/cosign-installer|docker\/login-action)@[a-f0-9]{40} # /);
   assert.ok(workflow.indexOf('name: Verify remote reviewed BuildKit evidence') < workflow.indexOf('name: Sign the existing reviewed image digest'));
-  assert.match(workflow, /cosign-release: v3\.0\.6/);
+  assert.match(workflow, /cosign-release: v3\.1\.6/);
   assert.match(workflow, /timeout 90s cosign sign --yes "\$\{IMAGE\}@\$\{IMAGE_DIGEST\}"/);
   assert.match(workflow, /IDENTITY: https:\/\/github\.com\/DocSlurp\/docslurp-oss\/\.github\/workflows\/sign-document-vm\.yml@refs\/heads\/main/);
   assert.match(workflow, /--certificate-identity "\$\{IDENTITY\}"/);
