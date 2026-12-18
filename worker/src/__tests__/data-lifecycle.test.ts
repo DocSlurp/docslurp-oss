@@ -194,6 +194,30 @@ describe("delete triggers enqueue external cleanup", () => {
     expect((await sql`select last_error from storage_cleanup_queue`)[0]?.last_error).toBeNull();
   });
 
+  it("cleans originals whose file names contain '..' but still refuses a '..' path segment", async () => {
+    const original = "u1/upload/raw/0462c98f-9a44-4fac-8129-f844a2048bd7-Analysis.-.Elias.M..Stein_page_051.png";
+    const sealed = "u1/upload/raw/sealed-f1-0123456789abcdef-Analysis.-.Elias.M..Stein_page_051.png";
+    const traversal = "u1/upload/raw/../raw/original.pdf";
+    const traversalSealed = "u1/upload/raw/../raw/sealed-x.pdf";
+    const skipped = "u1/s3/raw/Report..final.pdf";
+    await sql`insert into upload_cleanup_owners (original_key, sealed_key, org_id) values
+      (${original}, ${sealed}, 'o1'), (${traversal}, ${traversalSealed}, 'o1')`;
+    await sql`insert into upload_sessions (id, user_id, org_id, status) values ('s3', 'u1', 'o1', 'confirmed')`;
+    await sql`insert into upload_session_files (id, session_id, filename, mime_type, source_key, upload_mode, status)
+      values ('f-dots', 's3', 'Report..final.pdf', 'application/pdf', ${skipped}, 'single', 'aborted')`;
+    const stores = fakeExternalStores([original, sealed, traversal, skipped], {});
+    await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before) values
+      ('upload_original', 'o1', ${original}, ${sql.json({sealedKey: sealed})}, 'sealed_upload', now()),
+      ('upload_original', 'o1', ${traversal}, ${sql.json({sealedKey: traversalSealed})}, 'sealed_upload', now()),
+      ('upload_skipped', 'o1', ${skipped}, '{}'::jsonb, 'skipped_upload', now())`;
+    const result = await drainStorageCleanupQueue(sql, stores.storage, stores.options);
+    expect(result.failed).toBe(1);
+    expect([...stores.objects].sort()).toEqual([sealed, traversal].sort());
+    expect((await sql`select last_error from storage_cleanup_queue where target = ${traversal}`)[0]?.last_error)
+      .toBe("Refusing invalid original-upload cleanup target");
+    await sql`delete from upload_sessions where id = 's3'`;
+  });
+
   it("defers old run cleanup while an upload recovers, then protects the recovered run", async () => {
     const source = "u1/upload/raw/source.pdf";
     await sql`insert into upload_sessions (id, user_id, org_id, status) values ('recover', 'u1', 'o1', 'ingesting')`;
