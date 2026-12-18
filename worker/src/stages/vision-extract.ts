@@ -890,8 +890,12 @@ export class VisionExtractStage implements Stage {
                 documentId: document.id, runId: state.run.id, pageCount: pages,
                 selected: needsVision.selectedPages, processed: [],
               }));
+              const failOpenOcrPages = new Set<number>();
               if (hasScanFallback) {
-                await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+                const reconciliation = await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+                for (const decision of reconciliation.decisions) {
+                  if (decision.outcome === "accepted" && decision.source.adapter === "scan-ocr-fallback") failOpenOcrPages.add(decision.pageNumber);
+                }
               }
               return {
                 artifactUri: this.storage.uri(key),
@@ -904,7 +908,7 @@ export class VisionExtractStage implements Stage {
                   reason,
                   reasonCode: failOpenReasonCode,
                   failedPageCount: failOpenPages.length,
-                  failedPages: publicVisionFailedPages(failOpenPages, new Set()),
+                  failedPages: publicVisionFailedPages(failOpenPages, failOpenOcrPages),
                   routingVersion: routingVersion(routingV2),
                 },
               };
@@ -1879,11 +1883,9 @@ export class VisionExtractStage implements Stage {
       const outcome: VisionPageSkip["outcome"] = stop
         ? stop.reason
         : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
-      const cause = stop ? {} : refusalCause(error);
-      const previous = executorOutcomes.get(pageNumber);
-      // A guard stop, rejection or known refusal says more than a generic failure on another region of the page.
-      if (previous && outcome === "failed" && !cause.cause && (previous.outcome !== "failed" || previous.cause)) return;
-      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...cause });
+      executorOutcomes.set(pageNumber, preferExecutorOutcome(executorOutcomes.get(pageNumber), {
+        pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...(stop ? {} : refusalCause(error)),
+      }));
     };
     const deps = routed.execution.requests.length > 0
       ? createProductionExecutorDeps({
@@ -3975,6 +3977,15 @@ export function buildFailedVisionAttemptUsage(args: {
 function refusalCause(error: unknown): { cause?: VisionRefusalCause } {
   const cause = error === undefined ? undefined : visionRefusalCause(error);
   return cause ? { cause } : {};
+}
+
+/**
+ * The outcome a routed page keeps when several of its executor calls fail: a guard stop, rejection or known refusal says
+ * more than a generic failure on another region of the page, so a later generic failure never replaces it.
+ */
+export function preferExecutorOutcome(previous: VisionPageSkip | undefined, next: VisionPageSkip): VisionPageSkip {
+  if (previous && next.outcome === "failed" && !next.cause && (previous.outcome !== "failed" || previous.cause)) return previous;
+  return next;
 }
 
 /** Every selected page of a read that failed open as a whole, with the outcome and refusal cause of that one error. */

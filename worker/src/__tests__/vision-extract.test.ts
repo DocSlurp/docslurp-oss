@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, extractionContractSchema, ModelCallRefusedError, normalizePipelineFeatures, ProviderRegionRefusedError } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, extractionContractSchema, ModelCallRefusedError, normalizePipelineFeatures, ProviderRegionRefusedError, publicDiagnostics, VISION_RECONCILIATION_PUBLIC_REASONS } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -21,7 +21,7 @@ import {
   VisionExtractStage,
 } from "../stages/vision-extract.js";
 import { buildAdaptiveRoutingDecisionSurface } from "../stages/classify-route.js";
-import { resolveVisionPromptTemplate } from "../tools/vision-runtime.js";
+import { resolveVisionPromptTemplate, VisionRouteRegionError } from "../tools/vision-runtime.js";
 import { buildSchemaAwareVisionPrompt } from "../tools/vision-runtime.js";
 import { VisionOutputRejectedError } from "../tools/vision-stream.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
@@ -723,6 +723,62 @@ describe("chart export in vision-extract (real pass, fake model client)", () => 
     for (const [slot, uri] of Object.entries(second.artifactLedger.all())) third.artifactLedger.record(slot, uri);
     await first.stage.run(third);
     expect(first.storage.reads).toEqual([]);
+  });
+
+  describe("receipt reason codes through VisionExtractStage.run", () => {
+    type Internals = {
+      loadRoutedExecution: () => Promise<null>;
+      checkNeedsVision: () => Promise<unknown>;
+      extractVisionPagesFromCache: (...args: any[]) => Promise<VisionPageOutput[]>;
+    };
+    const visionOutput = (pageNumber: number): VisionPageOutput => ({
+      pageNumber, text: "A different reading of the page.", runtime: "openai-compatible", model: "fixture", prompt: "fixture",
+      baseUrl: null, latencyMs: 5, inputTokens: 20, outputTokens: 10, usageSource: "provider", fallbackUsed: false,
+      fallbackReason: null, costCents: 0.01,
+    });
+    async function runWith(read: Internals["extractVisionPagesFromCache"]) {
+      vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      const { stage, state } = await setup({ quality: "smartest" }, { plan: false });
+      const internals = stage as unknown as Internals;
+      internals.loadRoutedExecution = async () => null;
+      internals.checkNeedsVision = async () => ({
+        needed: true, score: 1, selectedPages: [1, 2], reason: "test", routing: null,
+        hints: { inkCheckPages: new Set(), fallbackTextPages: new Set([1, 2]) },
+      });
+      internals.extractVisionPagesFromCache = read;
+      await stage.run(state);
+      const stats = state.documentStage("doc-c", "vision-extract")?.stats as Record<string, unknown>;
+      return { stats, shown: publicDiagnostics(stats) as Record<string, any> };
+    }
+
+    it("records a public code beside each internal reason, and the public view shows only codes", async () => {
+      const { stats, shown } = await runWith(async (_state, _document, _vision, _pages, _signal, _key, _usage, _bypass, options) => {
+        options.skips.set(2, { pageNumber: 2, outcome: "model-refused", fallbackText: true, cause: "region" });
+        return [visionOutput(1)];
+      });
+      expect(stats.failedPages).toEqual([{ pageNumber: 2, reason: "model-refused", reasonCode: "region", fallbackText: true }]);
+      expect(shown.failedPages).toEqual([{ pageNumber: 2, reason: "region", reasonCode: "region", fallbackText: true }]);
+      expect(shown.reconciliationDecisions).toHaveLength(1);
+      const [decision] = shown.reconciliationDecisions;
+      expect(decision.reason).toBe(decision.reasonCode);
+      expect(VISION_RECONCILIATION_PUBLIC_REASONS).toContain(decision.reasonCode);
+      expect(JSON.stringify(shown)).not.toContain("Diagnostic details withheld.");
+    });
+
+    it("gives a read that fails open as a whole a document-level code and every selected page", async () => {
+      const { stats, shown } = await runWith(async () => {
+        throw new VisionRouteRegionError("no US or EU host for provider-x");
+      });
+      expect(stats).toMatchObject({ failOpen: true, reasonCode: "region", failedPageCount: 2 });
+      expect(String(stats.reason)).toContain("provider-x");
+      expect(shown.reason).toBe("region");
+      expect(JSON.stringify(shown)).not.toContain("provider-x");
+      expect(shown.failedPages).toEqual([
+        { pageNumber: 1, reason: "region", reasonCode: "region", fallbackText: true },
+        { pageNumber: 2, reason: "region", reasonCode: "region", fallbackText: true },
+      ]);
+    });
   });
 });
 

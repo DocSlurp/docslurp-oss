@@ -78,10 +78,11 @@ export function publicDiagnostics(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(publicDiagnostics);
   if (!value || typeof value !== "object") return value;
   // A stable public code (vision-public-reasons.ts) recorded beside an internal `reason` is shown in its place. Read once,
-  // from the object's own properties only; any other value of `reasonCode` is withheld whatever its type.
-  const rawReasonCode: unknown = Object.hasOwn(value, "reasonCode") ? (value as Record<string, unknown>).reasonCode : undefined;
+  // from the object's own enumerable properties only; any other value of `reasonCode` is withheld whatever its type.
+  const entries = Object.entries(value);
+  const rawReasonCode: unknown = entries.find(([key]) => key === "reasonCode")?.[1];
   const reasonCode = isPublicReasonCode(rawReasonCode) ? rawReasonCode : null;
-  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+  return Object.fromEntries(entries.flatMap(([key, item]) => {
     if (key === "reasonCode") {
       if (reasonCode) return [[key, reasonCode]];
       return [[key, item === null || item === undefined || item === "" ? item : "Diagnostic details withheld."]];

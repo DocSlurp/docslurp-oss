@@ -107,6 +107,12 @@ describe("publicDiagnostics with vision reason codes", () => {
     });
   });
 
+  it("ignores a non-enumerable reasonCode", () => {
+    const row: Record<string, unknown> = { reason: "private routing detail" };
+    Object.defineProperty(row, "reasonCode", { value: "accepted", enumerable: false });
+    expect(publicDiagnostics(row)).toEqual({ reason: "Diagnostic details withheld." });
+  });
+
   it("ignores an inherited reasonCode", () => {
     const row = Object.create({ reasonCode: "accepted" }) as Record<string, unknown>;
     row.reason = "private routing detail";
@@ -116,7 +122,8 @@ describe("publicDiagnostics with vision reason codes", () => {
   it("reads reasonCode once", () => {
     let reads = 0;
     const row = { reason: "private", get reasonCode() { reads += 1; return reads === 1 ? "failed" : "sk-secret"; } };
-    expect(JSON.stringify(publicDiagnostics(row))).not.toContain("sk-secret");
+    expect(publicDiagnostics(row)).toEqual({ reason: "failed", reasonCode: "failed" });
+    expect(reads).toBe(1);
   });
 
   it("does not let an allowlisted word through other reason fields", () => {

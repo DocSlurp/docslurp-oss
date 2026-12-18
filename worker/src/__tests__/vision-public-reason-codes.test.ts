@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ProviderRetryableError, ProviderRoutingExclusionError } from "../lib/provider-retry.js";
 import { UnpricedVisionRouteError } from "../lib/vision-pricing.js";
 import { VisionImageTooLargeError } from "../lib/vision-image-guard.js";
-import { failOpenVisionSkips, publicVisionFailedPages, publicVisionReconciliationDecisions } from "../stages/vision-extract.js";
+import { failOpenVisionSkips, preferExecutorOutcome, publicVisionFailedPages, publicVisionReconciliationDecisions } from "../stages/vision-extract.js";
 import { VisionLadderExhaustedError, visionRefusalCause, VisionRouteRegionError } from "../tools/vision-runtime.js";
 
 const decision = { kind: "vision", reason: "margin" } as unknown as AutomaticCallDecision;
@@ -74,5 +74,22 @@ describe("a read that fails open as a whole", () => {
     ]);
     expect(publicVisionFailedPages(skips, new Set()).map((page) => page.reasonCode)).toEqual(["region", "region"]);
     expect(failOpenVisionSkips(new Error("sk-secret"), [1])).toEqual([{ pageNumber: 1, outcome: "failed", fallbackText: false }]);
+  });
+});
+
+describe("a routed page with several failed executor calls", () => {
+  const generic = { pageNumber: 3, outcome: "failed" as const, fallbackText: true };
+  it("keeps a specific refusal cause when a later region fails generically", () => {
+    const routing = { ...generic, cause: "routing" as const };
+    expect(preferExecutorOutcome(routing, generic)).toBe(routing);
+    const region = { ...generic, outcome: "model-refused" as const, cause: "region" as const };
+    expect(preferExecutorOutcome(region, generic)).toBe(region);
+  });
+  it("keeps a guard stop or rejection over a generic failure, and lets a specific cause replace a generic one", () => {
+    const rejected = { ...generic, outcome: "rejected" as const };
+    expect(preferExecutorOutcome(rejected, generic)).toBe(rejected);
+    const region = { ...generic, cause: "region" as const };
+    expect(preferExecutorOutcome(generic, region)).toBe(region);
+    expect(preferExecutorOutcome(undefined, generic)).toBe(generic);
   });
 });
