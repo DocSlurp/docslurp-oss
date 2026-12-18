@@ -861,13 +861,27 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
  * from Greek prose, numeric columns or a handful of scientific units alone.
  */
 function flattenedMath(text: string): boolean {
-  if (!text || text.length > PAGE_SCAN_MAX_CHARS ||
-      /[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(text)) return false;
+  if (!text || text.length > PAGE_SCAN_MAX_CHARS) return false;
+  // A Markdown link can escape a bracketed label. It is not an authored display
+  // equation. Ignore only short plain labels inside links for the delimiter check.
+  const guarded = text.includes("\\[") ? text.replace(
+    /(\[[^\[\]\\\n]{0,160})\\\[[a-zA-Z.-]{2,40}\\\](?=[^\[\]\\\n]{0,160}\]\()/g, "$1",
+  ) : text;
+  if (/[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(guarded)) return false;
   const relations = countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g);
   if (relations < 3) return false;
   // A single integral, radical or summation can lose its structure even when
   // the surrounding notation uses mostly ASCII relations.
   if (/[∑∫√∂∇∏]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
+  // A flattened script can appear as an index fused to a variable, or as
+  // adjacent mathematical letters. Require repeated algebra in addition to
+  // relations, so a column of comparisons or Greek prose alone cannot qualify.
+  if (relations >= 6) {
+    if (/[∈∉∥⊥∞]/.test(text) &&
+        countMatches(text, /(?:\b[a-zA-Z]|[α-ωΑ-Ω])(?:\d+\b|\([a-zA-Zα-ωΑ-Ω])/g) >= 4) return true;
+    // Mathematical Alphanumeric Symbols separated by a space can be displaced powers.
+    if (countMatches(text, /[\u{1d400}-\u{1d7cb}] [\u{1d400}-\u{1d7cb}]/gu) >= 4) return true;
+  }
   return relations >= 4 &&
     countMatches(text, /[\u2200-\u22ff]/g) >= 12 &&
     hasDistinctTerms(text, /[\u2200-\u22ff]/g, 2) &&
