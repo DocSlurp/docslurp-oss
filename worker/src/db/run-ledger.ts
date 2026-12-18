@@ -131,9 +131,13 @@ type StageStateRow = {
   started_at: string | Date | null;
   completed_at: string | Date | null;
   updated_at: string | Date;
-  /** Document rows only (migration 20261217T2107): the attempt that started the stage. */
-  attempt_token?: string | null;
 };
+
+/**
+ * A stage row as read, with its attempt token (document rows only, migration 20261217T2107). Kept off StageStateRow, whose
+ * shape is part of the activity contract (PreloadedRunState in StageOutput); the token never crosses an activity boundary.
+ */
+type StageStateRowWithToken = StageStateRow & { attempt_token?: string | null };
 
 type HistoricalStagePerformanceRow = {
   stage_name: string;
@@ -473,7 +477,7 @@ export class PostgresRunLedger implements CheckpointStore {
       const { scope: _scope, ...stageRow } = row;
       const stageState = mapStageState(stageRow);
       state.setDocumentStage(stageState);
-      if (stageState.documentId) state.setStageAttemptToken(stageState.documentId, stageState.stageName, row.attempt_token ?? null);
+      if (stageState.documentId) state.setStageAttemptToken(stageState.documentId, stageState.stageName, (row as StageStateRowWithToken).attempt_token ?? null);
       if (
         stageState.status === "completed" &&
         stageState.documentId &&
