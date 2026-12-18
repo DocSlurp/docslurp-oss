@@ -79,7 +79,7 @@
       "sharp"
     ],
     "patchedDependencies": {
-      "postgres@3.4.9": "patches/postgres@3.4.9.patch"
+      "postgres@3.4.11": "patches/postgres@3.4.11.patch"
     }
   },
   "devDependencies": {
@@ -95,6 +95,6 @@
   },
   "dependencies": {
     "better-auth": "1.7.29",
-    "postgres": "^3.4.9"
+    "postgres": "^3.4.11"
   }
 }

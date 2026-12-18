@@ -8,7 +8,7 @@ import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
 /**
- * Guards patches/postgres@3.4.9.patch. Unpatched, a statement with parameters on an unnamed-statement
+ * Guards patches/postgres@3.4.11.patch. Unpatched, a statement with parameters on an unnamed-statement
  * connection (prepare: false, required behind the PgBouncer transaction pool) costs two serial round
  * trips every time (Parse/Describe/Flush, then Bind/Execute/Sync). Patched, only the first use of a
  * statement text does. A postgres upgrade that drops the patch fails here instead of silently

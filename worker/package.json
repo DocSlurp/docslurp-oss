@@ -68,7 +68,7 @@
     "mammoth": "^1.13.0",
     "parse5": "8.1.0",
     "pdfjs-dist": "^6.5.438",
-    "postgres": "^3.4.9",
+    "postgres": "^3.4.11",
     "redis": "^6.3.1",
     "sharp": "0.35.5"
   },
