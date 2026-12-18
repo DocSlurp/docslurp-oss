@@ -1,6 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import {
+  DOCUMENT_FAILURE_MARKERS,
   compilePipelinePlan,
   defaultPipelineFeatures,
   pipelineStageOrder,
@@ -50,6 +51,8 @@ beforeAll(async () => {
     workerSlots: { ttlMs: 60_000, globalCap: 0, defaultOrgSlots: 2 },
   });
   sql = (store as unknown as { sql: postgres.Sql<Record<string, unknown>> }).sql;
+  // The tests set project 'w''s policy directly, as the explicit settings edit does (migration 0206): one PGlite session.
+  await sql`select set_config('docslurp.pii_policy_edit', 'w', false)`;
 }, 120_000);
 
 afterAll(async () => {
@@ -431,7 +434,9 @@ describe("partial reprocess", () => {
       const error = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }).then(() => null, (caught: unknown) => caught);
       // Not retried by the activity's short window: the workflow waits and starts it again for about a worker drain.
       expect(error).toMatchObject({ type: RUN_POLICY_UNRANKABLE_FAILURE });
-      expect(String((error as Error).message)).not.toMatch(/Reprocess/);
+      // The unrankable marker, never the full-reprocess refusal's.
+      expect(String((error as Error).message)).toContain(DOCUMENT_FAILURE_MARKERS.policyUnrankable);
+      expect(String((error as Error).message)).not.toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
       expect(executed).toEqual([]);
       const [run] = await sql<{ status: string }[]>`select status from project_runs where id = 'run-re'`;
       expect(run?.status).not.toBe("failed");
