@@ -45,6 +45,7 @@ afterAll(async () => {
 
 async function shardState(runId: string, documentIds: string[]): Promise<WorkflowState> {
   const state = WorkflowState.create(await store.loadRun(runId), []);
+  state.executionGeneration = state.run.executionGeneration;
   state.stage = "embed";
   state.beginShard(documentIds);
   return state;
@@ -112,6 +113,7 @@ describe("document shard checkpoints", () => {
 
     // The stage's own pass starts once its shards are done.
     const state = WorkflowState.create(await store.loadRun("run-big"), []);
+    state.executionGeneration = state.run.executionGeneration;
     await store.startRunStage(state, "embed");
     const [row] = await sql<{ shard_demand: number }[]>`select shard_demand from project_runs where id = 'run-big'`;
     expect(row!.shard_demand).toBe(0);

@@ -829,6 +829,7 @@ export class PostgresRunLedger implements CheckpointStore {
       leaseConsumed = false;
       leaseObservation = null;
       let runUpdateIndex = 0;
+      let artifactWriteIndex = -1;
       let usageFrom = 0;
       let usageTo = 0;
       let usageCost: (results: readonly unknown[][]) => number = () => 0;
@@ -935,6 +936,7 @@ export class PostgresRunLedger implements CheckpointStore {
         // live alone (live_only), writes the slots and records exactly the files it wrote; the fallback trigger skips
         // its update, and this update leaves artifacts alone.
         if (recordRefs) {
+          artifactWriteIndex = statements.length;
           statements.push(client`
             select write_run_artifacts(current_run.id, ${this.toJson(artifactDelta)}::jsonb, false, true, ${executionGeneration}::text)
             from (
@@ -993,6 +995,10 @@ export class PostgresRunLedger implements CheckpointStore {
       if (preloadIndex >= 0) {
         const [runRows, documentRows, stageRows] = results.slice(preloadIndex, preloadIndex + 3) as [ProjectRunRow[], DocumentRow[], StageStateRows];
         if (runRows[0]) preloaded = { run: mapRun(runRows[0]), documents: documentRows.map(mapDocument), stageStates: stageRows };
+      }
+      if (artifactWriteIndex >= 0 && (results[artifactWriteIndex] as unknown[]).length === 0) {
+        // Not this run's execution (superseded, or a caller without one): its slots stay out, loudly.
+        console.warn(`[run-ledger] run=${state.run.id} checkpoint from execution generation ${executionGeneration ?? "none"} is not the run's current one; ${Object.keys(artifactDelta).length} artifact slot(s) not written`);
       }
       if (controlIndex >= 0) controlRequested = CONTROL_REQUEST_STATES.includes((results[controlIndex] as { control_state: string | null }[])[0]?.control_state ?? "");
     };

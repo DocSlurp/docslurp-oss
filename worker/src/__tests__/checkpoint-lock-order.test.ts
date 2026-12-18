@@ -183,6 +183,7 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
     const runShard = async (shardIndex: number) => {
       const documentIds = docIds.slice(shardIndex * docsPerShard, (shardIndex + 1) * docsPerShard);
       const state = WorkflowState.create(await store.loadRun(runId), []);
+      state.executionGeneration = state.run.executionGeneration;
       state.stage = "extract-markdown";
       state.beginShard(documentIds);
       // Documents of a shard run concurrently and share its state, as runDocuments does.
@@ -223,6 +224,7 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
 
   it("concurrent checkpoints of one shard state count its cost and usage once", async () => {
     const state = WorkflowState.create(await store.loadRun(runId), []);
+    state.executionGeneration = state.run.executionGeneration;
     state.stage = "extract-markdown";
     state.beginShard(docIds.slice(0, 2));
     state.usageLedger.enqueue(localCompute(3));
@@ -351,7 +353,7 @@ describe.skipIf(!realUrl)("artifact writer under real concurrency", () => {
       await store.updateProgress(late);
       const [run] = await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${refsRun}`;
       expect(run!.artifacts[slot]).toBe(redacted);
-      expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc} and slot = ${slot} order by uri`)
+      expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc} and slot = ${slot} order by active desc`)
         .toEqual([{ uri: redacted, active: true }, { uri: unredacted, active: false }]);
       // The writer itself refuses a stale generation outright (DS001), writing nothing.
       const refused = await pg`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: unredacted })}::jsonb, false, true, 'gen-1')`
