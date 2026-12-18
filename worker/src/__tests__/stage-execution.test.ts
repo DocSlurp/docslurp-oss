@@ -4,6 +4,7 @@ import { setVmIsolatedPageRangeStagesForTest } from "../pipeline/page-ranges.js"
 import { defaultPipelineFeatures, pricingVersion } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
+import { RunPolicyRefusedError } from "../db/run-policy.js";
 import type { Document, StageState, ProjectRun, ProjectRunEvent } from "../models.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import {
@@ -77,6 +78,10 @@ class FakeStore implements StageExecutionStore {
   async failRun(_runId: string, stage: string, message: string) { this.runStatus = "failed"; this.failures.push({ stage, message }); }
   currentStage: string | null = null;
   async currentRunStage() { return this.currentStage; }
+  policyCovers = true;
+  async assertRunPolicyCoversProject(runId: string) {
+    if (!this.policyCovers) throw new RunPolicyRefusedError(runId);
+  }
   seeded: Array<{ runId: string; reusedStages: readonly string[] }> = [];
   async seedReusedStageOutputs(runId: string, reusedStages: readonly string[]) {
     this.seeded.push({ runId, reusedStages });
@@ -224,6 +229,18 @@ describe("Stage Execution", () => {
     expect(store.runStatus).toBe("processing");
     expect(output).toEqual({ documentIds: ["doc-1"], artifacts: { "doc-1:parse": "s3://db/parse", "run:vision-routing-version": "v3", "run:page-billing-rules": pricingVersion(), "run:page-billing-ocr": "0", "run:page-billing-option-class": "0", "run:page-billing-fast-document": "0" }, documentPages: [2], documentMimeTypes: ["application/pdf"] });
     expect(store.events.map((event) => event.eventType)).toEqual(["run.started"]);
+  });
+
+  it("refuses, before any work or write, a Run whose policy no longer covers its project's", async () => {
+    const store = new FakeStore();
+    store.policyCovers = false;
+    const execution = createStageExecution({ store, stages: [], config });
+    await expect(execution.startRun({ runId: "run-1", totalStages: 3 }))
+      .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true, message: expect.stringMatching(/Reprocess its documents in full/) });
+    expect(store.runStatus).not.toBe("processing");
+    expect(store.calls).not.toContain("updateProgress");
+    expect(store.seeded).toEqual([]);
+    expect(store.events).toEqual([]);
   });
 
   it("runs a stage with checkpoints, usage, new artifacts, and a progress event", async () => {

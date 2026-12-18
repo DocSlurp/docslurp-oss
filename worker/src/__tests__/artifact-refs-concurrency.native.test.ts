@@ -209,7 +209,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
     }
   }, 30_000);
 
-  it("a stage completion or failure racing an uncommitted generation rotation waits for it and writes nothing (R17 MED-1)", async () => {
+  it("a stage start, completion or failure racing an uncommitted generation rotation waits for it and writes nothing (R17 MED-1)", async () => {
     const before = await generationOf();
     const unredacted = "s3://b/refslock/stage/racing-unredacted.md";
     try {
@@ -221,6 +221,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       for (const write of [
         () => store.completeDocumentStage(late, refsDoc, "extract-markdown", unredacted, {}),
         () => store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", unredacted),
+        () => store.startDocumentStage(late, refsDoc, "pii-detect"),
       ]) {
         await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
         const rotator = await pg.reserve();
@@ -243,6 +244,57 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
         .toEqual([{ stage_name: "extract-markdown", artifact_uri: null }]);
     } finally {
       await pg`update project_runs set execution_generation = ${before} where id = ${refsRun}`;
+    }
+  }, 30_000);
+
+  // Same generation, run no longer live: migration 0205's rule refuses every stage write (R17 adversarial HIGH-1).
+  for (const [status, control] of [["completed", null], ["failed", null], ["cancelled", null], ["blocked", null], ["processing", "dead-letter"], ["processing", "cancelled"]] as const) {
+    it(`the current execution's stage start, completion and failure write nothing on a ${control ?? status} run (R17 HIGH-1)`, async () => {
+      const generation = await generationOf();
+      const state = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
+      state.executionGeneration = generation;
+      state.stage = "extract-markdown";
+      await store.startDocumentStage(state, refsDoc, "extract-markdown");
+      try {
+        await pg`update project_runs set status = ${status}, control_state = ${control} where id = ${refsRun}`;
+        const outcome = (write: () => Promise<void>) => write().then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+        expect({
+          complete: await outcome(() => store.completeDocumentStage(state, refsDoc, "extract-markdown", "s3://b/refslock/stage/v1.md", {})),
+          fail: await outcome(() => store.failDocumentStage(state, refsDoc, "extract-markdown", "late", undefined)),
+          start: await outcome(() => store.startDocumentStage(state, refsDoc, "pii-detect")),
+        }).toEqual({ complete: "stale", fail: "stale", start: "stale" });
+        expect(await pg`select stage_name, status, artifact_uri from document_run_stage_states where run_id = ${refsRun}`)
+          .toEqual([{ stage_name: "extract-markdown", status: "processing", artifact_uri: null }]);
+        expect(await pg`select uri from document_artifact_refs where document_id = ${refsDoc}`).toHaveLength(0);
+      } finally {
+        await pg`update project_runs set status = 'processing', control_state = null where id = ${refsRun}`;
+      }
+    }, 30_000);
+  }
+
+  it("a delayed pii-detect start on a completed run reopens nothing: the document stays completed and its files stay served (R17 HIGH-2)", async () => {
+    const before = await generationOf();
+    try {
+      await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
+      const late = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
+      late.executionGeneration = "gen-1";
+      late.stage = "pii-detect";
+      await pg`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri, started_at, completed_at, updated_at)
+        values (${refsRun}, ${refsDoc}, 'pii-detect', 'completed', 1, 's3://b/refslock/stage/pii.json', now(), now(), now())`;
+      await pg`update documents set status = 'pii_blocked' where id = ${refsDoc}`;
+      for (const [generation, status] of [["gen-1", "completed"], ["gen-2", "completed"]] as const) {
+        // The same execution after the run completed, then a superseded one after a rotation.
+        await pg`update project_runs set execution_generation = ${generation}, status = ${status}, stage = 'completed' where id = ${refsRun}`;
+        const started = await store.startDocumentStage(late, refsDoc, "pii-detect")
+          .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+        expect(started).toBe("stale");
+      }
+      expect(await pg`select status, artifact_uri from document_run_stage_states where run_id = ${refsRun} and stage_name = 'pii-detect'`)
+        .toEqual([{ status: "completed", artifact_uri: "s3://b/refslock/stage/pii.json" }]);
+      expect(await pg`select status from documents where id = ${refsDoc}`).toEqual([{ status: "pii_blocked" }]);
+      expect(await pg`select active from document_artifact_refs where document_id = ${refsDoc}`).toEqual([{ active: true }]);
+    } finally {
+      await pg`update project_runs set execution_generation = ${before}, status = 'processing', stage = 'extract-markdown' where id = ${refsRun}`;
     }
   }, 30_000);
 

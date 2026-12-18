@@ -72,6 +72,7 @@ export * from "./text-layer-quality.js";
 export { buildProfilerRules, type ProfilerRules } from "./estimate-profiler-rules.js";
 export * from "./upload-quote.js";
 export * from "./config-change.js";
+export * from "./policy-admission.js";
 export * from "./privacy.js";
 export * from "./private-endpoints.js";
 export * from "./private-model-mode.js";

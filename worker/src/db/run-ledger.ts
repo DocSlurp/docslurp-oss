@@ -1,11 +1,12 @@
 import { pageCountsFinal, RUN_MILESTONE_COLUMNS, type RunMilestone, type RunMilestoneExtra, type RunMilestoneHit } from "../pipeline/run-milestones.js";
 import { buildRunCompletedEvent } from "../pipeline/run-ledger.js";
 import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
-import { asStaleExecution, assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
+import { asStaleExecution, assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError, staleIfRunNotLive } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
-import { INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
+import { assertRunPolicyCoversProject, checkRunPolicyLocked, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
@@ -580,8 +581,39 @@ export class PostgresRunLedger implements CheckpointStore {
     `;
   }
 
-  async updateProgress(state: WorkflowState, init?: { executionGeneration?: string; shardDemand?: number }): Promise<void> {
+  /**
+   * A partial run's queued-to-processing transition, taken before any reused output is seeded: the run admission fence
+   * (0203, the project locked FOR SHARE) decides first, so a settings change can never land between a committed copy and
+   * the transition and leave a refused run holding seeded rows. A tightening after this lands mid-run (the seeding's own
+   * checks still refuse it before commit). Returns whether this call made the transition, so the init progress write
+   * that follows still treats the start as the first one. Throws StaleExecutionError for an obsolete or held run.
+   */
+  async admitRun(state: WorkflowState, init: { executionGeneration?: string; shardDemand?: number }): Promise<boolean> {
+    const [row] = await this.sql<{ admitted: boolean }[]>`
+      with project as (
+        select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share
+      ),
+      prior as (select status from project_runs where id = ${state.run.id})
+      update project_runs set status = 'processing',
+        shard_demand = case when project_runs.status = 'processing'
+          then shard_demand
+          else coalesce(${init.shardDemand ?? null}, shard_demand) end,
+        updated_at = now()
+      where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
+        and project_id = ${state.run.projectId ?? null}
+        and execution_generation is not distinct from ${init.executionGeneration ?? null}
+        and status in ('queued', 'processing')
+        and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
+        and exists (select 1 from project)
+      returning (select status from prior) = 'queued' as admitted
+    `;
+    if (!row) throw new StaleExecutionError();
+    return row.admitted === true;
+  }
+
+  async updateProgress(state: WorkflowState, init?: { executionGeneration?: string; shardDemand?: number; admitted?: boolean }): Promise<void> {
     if (init) {
+      // admitRun made the transition in this start: the write below is still the first start's (stats replaced).
       // Init has no paid usage to settle. Refuse the entire write when obsolete,
       // terminal, or cancelled, rather than allowing a late snapshot to revive it.
       // Existing artifacts win: a delayed/retried init must never wipe keys
@@ -593,33 +625,44 @@ export class PostgresRunLedger implements CheckpointStore {
       const delta = state.artifactLedger.changedSince(state.flushedArtifacts);
       const changed = Object.keys(delta).length > 0;
       const recordRefs = changed && (await this.hasArtifactWriter());
+      const resumedIn = (client: Sql<Record<string, unknown>>) => init.admitted === true ? client`false` : client`project_runs.status = 'processing'`;
+      // The run this start may write: its own execution, queued or processing, not cancelled or paused.
+      const startable = (client: Sql<Record<string, unknown>>) => client`id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
+          and project_id = ${state.run.projectId ?? null}
+          and execution_generation is not distinct from ${init.executionGeneration ?? null}
+          and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')`;
+      // Lock order: the project (FOR SHARE, what the runnable fence's trigger takes) before the run, as a project deletion
+      // takes them; the trigger taking it after the run's row lock could deadlock with that deletion. One statement: the
+      // uncorrelated EXISTS is an init plan, run (and its lock taken) before the scan reaches and locks the run row.
       const write = (client: Sql<Record<string, unknown>>) => client<{ id: string | null }[]>`
+        with project as (
+          select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share
+        )
         update project_runs set status = 'processing',
-          stats = case when project_runs.status = 'processing'
+          stats = case when ${resumedIn(client)}
             then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
             else ${this.toJson(state.run.stats ?? {})}::jsonb end,
           ${changed && !recordRefs ? client`artifacts = ${this.toJson(delta)}::jsonb || coalesce(project_runs.artifacts, '{}'::jsonb),` : client``}
-          shard_demand = case when project_runs.status = 'processing'
+          shard_demand = case when ${resumedIn(client)}
             then shard_demand
             else coalesce(${init.shardDemand ?? null}, shard_demand) end,
           updated_at = now()
-        where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
-          and project_id = ${state.run.projectId ?? null}
-          and execution_generation is not distinct from ${init.executionGeneration ?? null}
+        where ${startable(client)}
           and status in ('queued', 'processing')
-          and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
+          and exists (select 1 from project)
         returning id
       `;
+      // With the writer: both statements in one pipelined transaction (one round trip). The writer runs only for the run
+      // the update just took (under its row lock it is now processing, with the same predicate), so a refused start
+      // writes nothing.
       const [row] = recordRefs
-        ? await this.sql.begin(async (tx) => {
-          const client = tx as unknown as Sql<Record<string, unknown>>;
-          const rows = await write(client);
-          if (rows[0]?.id) {
-            await client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, true, false,
-              ${init.executionGeneration ?? null}::text)`;
-          }
-          return rows;
-        }).catch((error: unknown) => { throw asStaleExecution(error); })
+        ? (await pipelineTransaction(this.sql, (client) => [
+          write(client),
+          client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, true, false,
+              ${init.executionGeneration ?? null}::text)
+            from project_runs where ${startable(client)} and status = 'processing'
+              and exists (select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null})`,
+        ] as const).catch((error: unknown) => { throw asStaleExecution(error); }))[0]
         : await write(this.sql);
       if (!row?.id) throw new StaleExecutionError();
       Object.assign(state.flushedArtifacts, delta);
@@ -859,7 +902,9 @@ export class PostgresRunLedger implements CheckpointStore {
         // page index replaces it at its stage boundary with its count of the indexed pages.
         const pagesTotal = !shard && state.stage === "split-pages" && options.stageBoundary
           ? client`${state.run.pagesTotal}::bigint` : client`project_runs.pages_total`;
-        const keepStage = client`project_runs.status in ('completed', 'failed') or project_runs.control_state = 'cancel_requested'`;
+        // A run that is not queued or processing (completed, failed, cancelled, or blocked: never admitted) keeps its status:
+        // a late flush must not revive it as processing (migration 0205's liveness rule).
+        const keepStage = client`project_runs.status not in ('queued', 'processing') or project_runs.control_state = 'cancel_requested'`;
         // Only the run's current execution, while the run is live, writes its map: a terminal, cancelled or
         // dead-lettered run, or a superseded attempt (another execution generation), never puts an overwritten file
         // back. A paused or pause-requested run still takes its in-flight work. With the reference writer the slots go
@@ -965,7 +1010,7 @@ export class PostgresRunLedger implements CheckpointStore {
         // After the run row, sorted by key (lock-order.ts): every writer of a run's documents takes the run row first
         // (completeDocumentStage locks it at its head, finalizeRun with FOR UPDATE), so checkpoints, completions and
         // terminal writes queue on the run row instead of crossing on vector_indexes or documents rows (2026-12-05).
-        statements.push(...this.vectorIndexStatements(vectors, client));
+        statements.push(...this.vectorIndexStatements(state.run.id, vectors, client));
         statements.push(...this.performanceRowStatements(client, state, performance));
         statements.push(...this.parserEvaluationStatements(client, parserEvaluations));
         statements.push(...pageExtractStatements(client, pageExtracts, pageExtractTags));
@@ -1137,6 +1182,11 @@ export class PostgresRunLedger implements CheckpointStore {
 
   async completeRun(state: WorkflowState, owner: ExecutionOwner = { runId: state.run.id, orgId: state.run.orgId!, projectId: state.run.projectId! }): Promise<void> {
     if (owner.runId !== state.run.id || owner.orgId !== state.run.orgId || owner.projectId !== state.run.projectId) throw new StaleExecutionError();
+    // A run already processing finishes under the policy it was admitted with; a project tightened mid-run is only
+    // observed here (metric=run_policy_tightened_mid_run), never a reason to fail the run. Best effort, unlocked.
+    await noteRunPolicyTightenedMidRun(this.sql as never, state.run.id).catch((error) => {
+      console.warn(`[run-policy] mid-run policy observation failed run=${state.run.id}: ${error instanceof Error ? error.message : String(error)}`);
+    });
     // Resolve schema capabilities before reserving the terminal transaction connection.
     await this.creditLeases.active();
     if (state.pendingParserEvaluations.length) await this.tableExists("parser_eval_results");
@@ -1536,9 +1586,12 @@ export class PostgresRunLedger implements CheckpointStore {
     state.refreshStats();
 
     const prelude = (client: Sql<Record<string, unknown>>) => [
+      // A run that ended, or has a cancel requested, starts no stage (migration 0205): a workflow that outlived its run stops
+      // here. The guard gates the insert's one row, so it costs no statement of its own.
       client`
         insert into project_run_stage_states (run_id, stage_name, status, attempts, stats, started_at, updated_at)
-        values (${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now())
+        select ${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
+        where docslurp_assert_stage_write(${state.run.id}, true) = 1
         on conflict (run_id, stage_name) do update
         set status = 'processing',
             attempts = project_run_stage_states.attempts + 1,
@@ -1560,7 +1613,8 @@ export class PostgresRunLedger implements CheckpointStore {
           await assertPlanningOwnership(tx, owner);
           await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit, executionGeneration: owner.executionGeneration ?? null });
         });
-      } catch (error) {
+      } catch (caught) {
+        const error = staleIfRunNotLive(caught);
         if (error instanceof StaleExecutionError) {
           await this.settleLateUsage(state, owner);
         }
@@ -1568,7 +1622,7 @@ export class PostgresRunLedger implements CheckpointStore {
       }
       for (const commit of afterCommit) commit();
     } else {
-      await this.writeProgress(state, prelude);
+      await this.writeProgress(state, prelude).catch((error: unknown) => { throw staleIfRunNotLive(error); });
     }
 
     await this.appendEvent({
@@ -1762,11 +1816,18 @@ export class PostgresRunLedger implements CheckpointStore {
     stage: string,
   ): Promise<void> {
     const lexicalKey = await lexicalIndexKeyColumnPresent(this.sql);
-    // Checkpoint and document status in one statement (one commit).
-    await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, () => this.sql`
-      with checkpoint as (
+    // Checkpoint and document status in one statement (one commit), gated on the guard, read first (the outer select
+    // reads it): this execution's run row, locked, and live under migration 0205 (a run that ended or has a cancel
+    // requested starts nothing, and a cancelled document is never revived; 55000, read as stale). A superseded
+    // execution's late start writes nothing and is a StaleExecutionError: it must not reopen a stage, which would refuse
+    // the document's files and lift its pii_blocked status.
+    const guard = stageWriteGuard(state, documentId, stage, true);
+    const [written] = await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
+      with execution as (select ${guard(this.sql)} as current),
+      checkpoint as (
         insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at)
-        values (${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now())
+        select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
+        where (select current from execution)
         on conflict (run_id, document_id, stage_name) do update
         set status = 'processing',
             attempts = document_run_stage_states.attempts + 1,
@@ -1776,7 +1837,8 @@ export class PostgresRunLedger implements CheckpointStore {
             completed_at = null,
             updated_at = now()
         returning 1
-      )
+      ),
+      document as (
       update documents
       set status = case
             when status = 'pii_blocked' and ${stage} <> 'pii-detect' then status
@@ -1793,8 +1855,12 @@ export class PostgresRunLedger implements CheckpointStore {
           -- Its LanceDB text rows are that attempt's too (documents.lexical_index_key, migration 20261127T2148).
           ${lexicalKey ? this.sql`lexical_index_key = case when ${stage} in ('pii-detect', 'embed') then null else lexical_index_key end,` : this.sql``}
           updated_at = now()
-      where id = ${documentId}
-    `.then(() => undefined));
+      where id = ${documentId} and (select current from execution)
+      returning 1
+      )
+      select current from execution
+    `).catch((error: unknown) => { throw staleIfRunNotLive(error); });
+    if (written?.current !== true) throw new StaleExecutionError();
 
     state.setDocumentStage({
       runId: state.run.id,
@@ -1852,10 +1918,11 @@ export class PostgresRunLedger implements CheckpointStore {
     // Only the run's current execution writes its stage rows (their artifact_uri grants file access through
     // document_artifact_refs): a superseded attempt's late completion writes nothing and is a StaleExecutionError.
     const fence = currentExecutionPredicate(state);
+    const guard = stageWriteGuard(state, documentId, stage, false);
     // One transaction: vectors are registered before the status flips, and the
     // supersede trigger swaps the previous canonical version out atomically, so
     // search always sees exactly one fully indexed version.
-    const stageStateUpdate = (client: Sql<Record<string, unknown>>) => client`
+    const stageStateUpdate = (client: Sql<Record<string, unknown>>, gate: PendingQuery<any>) => client`
         update document_run_stage_states
         set status = 'completed',
             artifact_uri = ${artifactUri || null},
@@ -1865,117 +1932,135 @@ export class PostgresRunLedger implements CheckpointStore {
             completed_at = now(),
             updated_at = now()
         where run_id = ${state.run.id} and document_id = ${documentId} and stage_name = ${stage}
-          and ${fence(client)}`;
+          and ${gate}`;
     let cutover: CanonicalReplacement[] = [];
-    if (completesDocument) {
-      // A per-document run charges the document's Fast pages in the transaction that makes it searchable, first-pass shards
-      // included: once the document is completed it is served, so its charge cannot wait for a later stage the run may never
-      // reach (cancelled, failed, paused). The id is `fast:<run>:<document>`, so the ordinary loop indexing it again charges nothing.
-      // The document's buffered OCR and Rich read charges are persisted first, in the same transaction (their own ids, on conflict
-      // do nothing), so the Fast statement sees only persisted reads and a crash after commit leaves no page uncharged.
-      // A run has an organization (chargeDocumentsFastStatement logs and charges nothing without one).
-      const chargesFast = runChargesFastPerDocument(state.artifactLedger);
-      cutover = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
-        let fastCharge = false;
-        const readBatch = chargesFast ? state.usageLedger.takeRichPageCharges(documentId) : null;
-        let readFrom = 0;
-        let readTo = 0;
-        let readCost: (results: readonly unknown[][]) => number = () => 0;
-        let readCredits = 0;
-        let supersedeIndex = 0;
-        const results = await pipelineTransaction(this.sql, (client) => {
-          const statements: PendingQuery<any>[] = [
-            // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
-            // and documents rows that a sibling document's checkpoint (same state) writes after the run row too, and it
-            // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
-            // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
-            // FOR KEY SHARE locks foreign-key checks take.
-            client`select 1 from project_runs where id = ${state.run.id} for no key update`,
-            // The execution fence, read under that lock: false when this execution is superseded (checked below, rolled back).
-            client`select ${fence(client)} as current`,
-            ...this.vectorIndexStatements(vectors, client),
-            stageStateUpdate(client),
-            client`
-            update documents d
-            set status = case
-                  when status = 'pii_blocked' then status
-                  when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
-                  else 'completed'
-                end,
-                updated_at = now()
-                ${runStampsIngestVersion(state.run.kind)
-                  ? completingDocumentStamp(client, state.run.id, runReusesExtraction(state.run.pipeline) ? "inherited" : "extracted")
-                  : client``}
-            where d.id = ${documentId}`,
-            // The document's page extract records get their one final row per page, in the transaction that publishes it
-            // (after the documents UPDATE above, which holds the document's row lock: documents first, then extract rows).
-            ...(state.run.orgId ? finalizePageExtracts(client, { orgId: state.run.orgId, runId: state.run.id, documentIds: [documentId] }) : []),
-            supersededInThisTransactionQuery(client, [documentId]),
-          ];
-          supersedeIndex = statements.length - 1;
-          if (readBatch && readBatch.events.length > 0) {
-            const usage = runUsageEventStatements({ client, state, usageEvents: readBatch.events });
-            readFrom = statements.length;
-            statements.push(...usage.statements);
-            readTo = statements.length;
-            readCost = usage.cost;
-          }
-          // After the documents UPDATE (which completes the document and holds its row lock); the usage insert's statement
-          // trigger then takes the run row (0056), the order every checkpoint and charge keeps.
-          const statement = chargesFast ? chargeDocumentsFastStatement(client, state, { documentId }, { accrue: true }) : null;
-          fastCharge = statement !== null;
-          if (statement) statements.push(statement);
-          return statements;
-        }, async (client, rows) => {
-          if ((rows[1] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
-          // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
-          readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
-          if (readCredits > 0) {
-            await client`update project_runs set spend_unchecked_credits = spend_unchecked_credits + ${readCredits} where id = ${state.run.id}`;
-            if (state.run.orgId) await client`update credit_leases set consumed = consumed + ${readCredits}, updated_at = now()
-              where holder_kind = 'run' and holder_id = ${state.run.id} and org_id = ${state.run.orgId}`;
-          }
+    // A run that ended, a cancelled document, or (under a requested cancel) a stage not already in flight completes
+    // nothing (docslurp_assert_stage_write, migration 0205): stale.
+    try {
+      if (completesDocument) {
+        // A per-document run charges the document's Fast pages in the transaction that makes it searchable, first-pass shards
+        // included: once the document is completed it is served, so its charge cannot wait for a later stage the run may never
+        // reach (cancelled, failed, paused). The id is `fast:<run>:<document>`, so the ordinary loop indexing it again charges nothing.
+        // The document's buffered OCR and Rich read charges are persisted first, in the same transaction (their own ids, on conflict
+        // do nothing), so the Fast statement sees only persisted reads and a crash after commit leaves no page uncharged.
+        // A run has an organization (chargeDocumentsFastStatement logs and charges nothing without one).
+        const chargesFast = runChargesFastPerDocument(state.artifactLedger);
+        cutover = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
+          let fastCharge = false;
+          const readBatch = chargesFast ? state.usageLedger.takeRichPageCharges(documentId) : null;
+          let readFrom = 0;
+          let readTo = 0;
+          let readCost: (results: readonly unknown[][]) => number = () => 0;
+          let readCredits = 0;
+          let supersedeIndex = 0;
+          const results = await pipelineTransaction(this.sql, (client) => {
+            const statements: PendingQuery<any>[] = [
+              // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
+              // and documents rows that a sibling document's checkpoint (same state) writes after the run row too, and it
+              // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
+              // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
+              // FOR KEY SHARE locks foreign-key checks take.
+              // Under that lock (the locking InitPlan runs first; a deleted run still reaches the guard through coalesce): a
+              // run that ended publishes nothing, a cancelled document is not revived, and under a requested cancel only a
+              // stage already in flight completes (migration 0205), in the same statement.
+              client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage})`,
+              // The execution fence, read under that lock: false when this execution is superseded (checked below, rolled back).
+              client`select ${fence(client)} as current`,
+              ...this.vectorIndexStatements(state.run.id, vectors, client),
+              stageStateUpdate(client, fence(client)),
+              client`
+              update documents d
+              set status = case
+                    when status in ('pii_blocked', 'cancelled') then status
+                    when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
+                    else 'completed'
+                  end,
+                  updated_at = now()
+                  ${runStampsIngestVersion(state.run.kind)
+                    ? completingDocumentStamp(client, state.run.id, runReusesExtraction(state.run.pipeline) ? "inherited" : "extracted")
+                    : client``}
+              where d.id = ${documentId}`,
+              // The document's page extract records get their one final row per page, in the transaction that publishes it
+              // (after the documents UPDATE above, which holds the document's row lock: documents first, then extract rows).
+              ...(state.run.orgId ? finalizePageExtracts(client, { orgId: state.run.orgId, runId: state.run.id, documentIds: [documentId] }) : []),
+              supersededInThisTransactionQuery(client, [documentId]),
+            ];
+            supersedeIndex = statements.length - 1;
+            if (readBatch && readBatch.events.length > 0) {
+              const usage = runUsageEventStatements({ client, state, usageEvents: readBatch.events });
+              readFrom = statements.length;
+              statements.push(...usage.statements);
+              readTo = statements.length;
+              readCost = usage.cost;
+            }
+            // After the documents UPDATE (which completes the document and holds its row lock); the usage insert's statement
+            // trigger then takes the run row (0056), the order every checkpoint and charge keeps.
+            const statement = chargesFast ? chargeDocumentsFastStatement(client, state, { documentId }, { accrue: true }) : null;
+            fastCharge = statement !== null;
+            if (statement) statements.push(statement);
+            return statements;
+          }, async (client, rows) => {
+            if ((rows[1] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
+            // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
+            readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
+            if (readCredits > 0) {
+              await client`update project_runs set spend_unchecked_credits = spend_unchecked_credits + ${readCredits} where id = ${state.run.id}`;
+              if (state.run.orgId) await client`update credit_leases set consumed = consumed + ${readCredits}, updated_at = now()
+                where holder_kind = 'run' and holder_id = ${state.run.id} and org_id = ${state.run.orgId}`;
+            }
+          });
+          readBatch?.commit();
+          const tail = supersedeIndex;
+          if (fastCharge) noteDocumentsFastCharge(state, results.at(-1) as DocumentFastChargeRow[]);
+          if (state.run.orgId) logFinalizeOutcome(results.at(tail - 1) as Array<{ run_found: number; changed: number }>, { runId: state.run.id, documentIds: [documentId] });
+          return mapSuperseded(results.at(tail) as Parameters<typeof mapSuperseded>[0]);
         });
-        readBatch?.commit();
-        const tail = supersedeIndex;
-        if (fastCharge) noteDocumentsFastCharge(state, results.at(-1) as DocumentFastChargeRow[]);
-        if (state.run.orgId) logFinalizeOutcome(results.at(tail - 1) as Array<{ run_found: number; changed: number }>, { runId: state.run.id, documentIds: [documentId] });
-        return mapSuperseded(results.at(tail) as Parameters<typeof mapSuperseded>[0]);
-      });
-    } else if (geoFinalSource) {
-      const source = geoFinalSource;
-      await retryTransaction(`complete-geo-stage run=${state.run.id}`, () => pipelineTransaction(this.sql, client => [
-        client`select ${fence(client)} as current`,
-        client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
-          ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
-          ${this.toJson(source.features)}::jsonb)`,
-        stageStateUpdate(client),
-      ], async (_client, rows) => {
-        if ((rows[0] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
-      }).then(() => undefined));
-    } else {
-      // Another stage's checkpoint row cannot change what `indexedInRun` reads (the 'index' row),
-      // so the stage state and the document status land in one statement: one commit, one round trip.
-      const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
-        with execution as (select ${fence(this.sql)} as current),
-        checkpoint as (
-          ${stageStateUpdate(this.sql)}
-          returning 1
-        ),
-        document as (
+      } else if (geoFinalSource) {
+        const source = geoFinalSource;
+        await retryTransaction(`complete-geo-stage run=${state.run.id}`, () => pipelineTransaction(this.sql, client => [
+          // The guard first: this execution's run row (locked), live (migration 0205), before anything is written.
+          client`select ${guard(client)} as current`,
+          client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
+            ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
+            ${this.toJson(source.features)}::jsonb) where ${fence(client)}`,
+          stageStateUpdate(client, fence(client)),
+        ], async (_client, rows) => {
+          if ((rows[0] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
+        }).then(() => undefined));
+      } else {
+        // Another stage's checkpoint row cannot change what `indexedInRun` reads (the 'index' row),
+        // so the stage state and the document status land in one statement: one commit, one round trip.
+        // The guard is read first (the outer select reads it), before either update runs: this execution's run row,
+        // locked, and live under migration 0205's rule; both updates take its one value.
+        const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
+          with execution as (select ${guard(this.sql)} as current),
+          checkpoint as (
+            ${stageStateUpdate(this.sql, this.sql`(select current from execution)`)}
+            returning 1
+          ),
+          document as (
           update documents
           set status = case
-                when status = 'pii_blocked' then status
+                when status in ('pii_blocked', 'cancelled') then status
                 when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
                 else ${stage}
               end,
               updated_at = now()
           where id = ${documentId} and (select current from execution)
           returning 1
-        )
-        select current from execution
-      `);
-      if (written?.current !== true) throw new StaleExecutionError();
+          )
+          select current from execution
+        `);
+        if (written?.current !== true) throw new StaleExecutionError();
+      }
+    } catch (error) {
+      const stale = staleIfRunNotLive(error);
+      // A refused completion publishes nothing later either: the document's buffered vector registrations (and the
+      // index_config_hash they carry) are dropped, so no checkpoint flushes them after the refusal.
+      if (stale instanceof StaleExecutionError && vectors.length > 0) {
+        state.vectorIndexes = state.vectorIndexes.filter((vector) => !vectors.includes(vector));
+      }
+      throw stale;
     }
     if (vectors.length > 0) {
       state.vectorIndexes = state.vectorIndexes.filter((vector) => !vectors.includes(vector));
@@ -2085,9 +2170,12 @@ export class PostgresRunLedger implements CheckpointStore {
   ): Promise<void> {
     // Checkpoint and document status in one statement (one commit), only for the run's current execution: a superseded
     // attempt's late failure writes nothing (its artifact_uri would grant file access) and is a StaleExecutionError.
-    const fence = currentExecutionPredicate(state);
+    // The guard is read first (the outer select reads it), before either write runs: this execution's run row, locked,
+    // and live under migration 0205's rule (a run that is no longer live, or a cancelled document, records no failure;
+    // under a requested cancel only a stage already in flight may fail).
+    const guard = stageWriteGuard(state, documentId, stage, false);
     const [written] = await this.sql<{ current: boolean }[]>`
-      with execution as (select ${fence(this.sql)} as current),
+      with execution as (select ${guard(this.sql)} as current),
       checkpoint as (
       insert into document_run_stage_states (
         run_id,
@@ -2129,12 +2217,13 @@ export class PostgresRunLedger implements CheckpointStore {
         set status = 'failed',
             updated_at = now()
         where id = ${documentId}
-          and status not in ('completed', 'failed', 'pii_blocked')
+          -- A cancelled document stays cancelled (a superseded or user-cancelled document is never revived as failed).
+          and status not in ('completed', 'failed', 'pii_blocked', 'cancelled')
           and (select current from execution)
         returning 1
       )
       select current from execution
-    `;
+    `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
     if (written?.current !== true) throw new StaleExecutionError();
 
     state.setDocumentStage({
@@ -2182,7 +2271,14 @@ export class PostgresRunLedger implements CheckpointStore {
     await this.runEvents.flush();
   }
 
+  /**
+   * Vector registrations and index config hashes, written only while the run is live (queued or processing, not
+   * cancelled or dead-lettered) and only for documents not cancelled: the same rule as migration 0205, as a filter in
+   * the statements themselves, so a progress flush of a refused, ended or blocked run, or of a cancelled document,
+   * publishes no vectors and no hash. completeDocumentStage asserts the same rule first and raises.
+   */
   private vectorIndexStatements(
+    runId: string,
     vectors: VectorIndex[],
     client: Sql<Record<string, unknown>> = this.sql,
   ): PendingQuery<any>[] {
@@ -2205,19 +2301,25 @@ export class PostgresRunLedger implements CheckpointStore {
       embedding_model_class: vector.embeddingModelClass ?? null,
     }));
 
+    const liveRun = () => client`exists (
+      select 1 from project_runs r where r.id = ${runId}
+        and r.status in ('queued', 'processing') and coalesce(r.control_state, '') not in ('cancelled', 'dead-letter')
+    )`;
     const statements: PendingQuery<any>[] = batchedRows(rows).map((batch) => client`
-      insert into vector_indexes ${client(
-        batch,
-        "id",
-        "document_id",
-        "backend",
-        "bucket",
-        "path",
-        "embedding_model",
-        "dimension",
-        "embedding_model_uri",
-        "embedding_model_class",
-      )}
+      insert into vector_indexes (
+        id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class
+      )
+      select v.id, v.document_id, v.backend, v.bucket, v.path, v.embedding_model, v.dimension, v.embedding_model_uri, v.embedding_model_class
+      from unnest(
+        ${batch.map((row) => row.id)}::text[], ${batch.map((row) => row.document_id)}::text[],
+        ${batch.map((row) => row.backend)}::text[], ${batch.map((row) => row.bucket)}::text[],
+        ${batch.map((row) => row.path)}::text[], ${batch.map((row) => row.embedding_model)}::text[],
+        ${batch.map((row) => row.dimension)}::int[], ${batch.map((row) => row.embedding_model_uri)}::text[],
+        ${batch.map((row) => row.embedding_model_class)}::text[]
+      ) with ordinality as v(id, document_id, backend, bucket, path, embedding_model, dimension, embedding_model_uri, embedding_model_class, n)
+      where ${liveRun()}
+        and not exists (select 1 from documents d where d.id = v.document_id and d.status = 'cancelled')
+      order by v.n
       on conflict (document_id, backend, embedding_model, dimension)
       do update set bucket = excluded.bucket, path = excluded.path,
         embedding_model_uri = excluded.embedding_model_uri, embedding_model_class = excluded.embedding_model_class
@@ -2232,7 +2334,7 @@ export class PostgresRunLedger implements CheckpointStore {
       statements.push(client`
         update documents d set index_config_hash = v.hash
         from unnest(${hashes.map(([id]) => id)}::text[], ${hashes.map(([, hash]) => hash)}::text[]) as v(id, hash)
-        where d.id = v.id
+        where d.id = v.id and d.status is distinct from 'cancelled' and ${liveRun()}
       `);
     }
     return statements;
@@ -2302,17 +2404,28 @@ export class PostgresRunLedger implements CheckpointStore {
    * (re-keyed to the new document), its completed stage checkpoints for the
    * reused stages, and the derived rows those stages write. Runs in one
    * transaction and is idempotent, so a retried run start re-seeds nothing.
-   * Documents whose source is gone, purged, or lost its run artifacts to
-   * retention are returned and nothing is seeded.
+   * Documents whose source is gone, purged, lost its run artifacts to
+   * retention, or was processed under a privacy or PII policy this run's does
+   * not cover are returned and nothing is seeded: the run fails and its
+   * documents are reprocessed in full.
    */
+  /** The point-of-effect policy check (db/run-policy.ts); throws RunPolicyRefusedError. */
+  async assertRunPolicyCoversProject(runId: string): Promise<void> {
+    await assertRunPolicyCoversProject(this.sql as never, runId);
+  }
+
   async seedReusedStageOutputs(
     runId: string,
     reusedStages: readonly string[],
     owner: ExecutionOwner,
   ): Promise<{ seededDocuments: number; unavailable: Array<{ documentId: string; reason: string }> }> {
     if (reusedStages.length === 0) return { seededDocuments: 0, unavailable: [] };
+    // The locked check first, in its own short transaction: it waits for a settings save in flight and holds nothing
+    // while the copies run, so a long save can never roll the copies back (it used to time out at commit).
+    await checkRunPolicyLocked(this.sql as never, runId);
     return await this.sql.begin(async (tx) => {
       if (owner.runId !== runId) throw new StaleExecutionError();
+      await lockRunProjectKeyShare(tx as never, runId);
       await assertExecutionOwnership(tx, owner);
       const [eligible] = await tx<{ id: string }[]>`
         select id from project_runs where id = ${runId}
@@ -2320,6 +2433,12 @@ export class PostgresRunLedger implements CheckpointStore {
           and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')`;
       if (!eligible) throw new StaleExecutionError();
       const client = tx as unknown as typeof this.sql;
+      // Nothing is seeded for a run whose own policy no longer covers its project's: checked locked above, now (unlocked,
+      // to fail before any copy) and again right before commit (unlocked), so a tightening committed during the copies
+      // rolls them all back. The run was already admitted (startRun's admitRun, the 0203 fence, runs before seeding), so
+      // one committing after that last read lands mid-run: the run finishes under its admitted policy, and no refused
+      // run is ever left holding seeded rows.
+      await assertRunPolicyCoversProject(client as never, runId);
       const docs = await client<{
         id: string;
         reused_from_document_id: string | null;
@@ -2327,14 +2446,21 @@ export class PostgresRunLedger implements CheckpointStore {
         source_run_id: string | null;
         source_purged: boolean | null;
         source_artifacts_purged: boolean | null;
+        source_policy_covers: boolean | null;
       }[]>`
-        select d.id, d.reused_from_document_id, source.id as source_id, source.run_id as source_run_id,
+        select d.id, d.reused_from_document_id, source.id as source_id,
+          -- The run as joined (same organization), never the document's raw run_id: an unmatched run is no source.
+          source_run.id as source_run_id,
           source.purged_at is not null as source_purged,
-          source_run.artifacts_purged_at is not null as source_artifacts_purged
+          source_run.artifacts_purged_at is not null as source_artifacts_purged,
+          -- Reused outputs (pii-detect's verdict, extracted text) carry the source run's privacy and PII policy: a source
+          -- run whose policy does not cover this run's is no source (the same ranking as the run admission fence).
+          source_run.id is not null and docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers
         from documents d
+        join project_runs target_run on target_run.id = d.run_id
         -- The source must be the same organization's document: another organization's is no source at all.
         left join documents source on source.id = d.reused_from_document_id and source.org_id = d.org_id
-        left join project_runs source_run on source_run.id = source.run_id
+        left join project_runs source_run on source_run.id = source.run_id and source_run.org_id = d.org_id
         where d.run_id = ${runId}
         order by d.created_at, d.id
       `;
@@ -2347,7 +2473,9 @@ export class PostgresRunLedger implements CheckpointStore {
             ? `reuses ${doc.source_id}, whose derived data was purged`
             : doc.source_artifacts_purged
               ? `reuses ${doc.source_id}, whose run artifacts were purged by retention`
-              : null;
+              : !doc.source_policy_covers
+                ? `reuses ${doc.source_id}, which was ${DOCUMENT_FAILURE_MARKERS.policyWeakerSource}`
+                : null;
         return reason ? [{ documentId: doc.id, reason }] : [];
       });
       if (unavailable.length > 0) return { seededDocuments: 0, unavailable };
@@ -2356,115 +2484,116 @@ export class PostgresRunLedger implements CheckpointStore {
       // and that run's retention purges the copy. Every partial plan re-runs it (stageDataFlow.quarantine.alwaysRerun);
       // an older stored plan that still lists it gets no checkpoint, so this run's quarantine runs.
       const reused = reusedStages.filter((stage) => stage !== "quarantine");
-      // Every document's source slots, re-keyed to the document, in one update of the run row (each source run's map
-      // read once), and their file references recorded from the same slots (the fallback trigger is skipped).
-      // Existing keys win: a retried start must not overwrite artifacts a stage of this run already wrote.
-      const recordRefs = docs.length > 0 && (await this.hasArtifactWriter(client));
-      if (docs.length > 0) {
-        const copied = client`
-          with pairs as (
-            select * from unnest(${client.array(docs.map((doc) => doc.id), 1009)}::text[], ${client.array(docs.map((doc) => doc.source_id!), 1009)}::text[],
-              ${client.array(docs.map((doc) => doc.source_run_id!), 1009)}::text[]) as pair(document_id, source_id, source_run_id)
-          ),
-          copied as materialized (
-            select pair.document_id || substr(artifact.key, length(pair.source_id) + 1) as key, artifact.value
-            from project_runs source
-            cross join lateral jsonb_each(case when jsonb_typeof(source.artifacts) = 'object' then source.artifacts else '{}'::jsonb end) as artifact(key, value)
-            join pairs pair on pair.source_run_id = source.id and split_part(artifact.key, ':', 1) = pair.source_id
-            where source.id = any(${client.array([...new Set(docs.map((doc) => doc.source_run_id!))], 1009)}::text[])
-              and strpos(artifact.key, ':') > 0
-          )`;
-        // One statement, the seeded slots never travelling through the worker. With the reference writer they go
-        // through write_run_artifacts (keep_existing: a slot a stage of this run already wrote keeps its own file),
-        // which locks the run row, reads its map once and records exactly the slots it added.
-        if (recordRefs) {
-          await client`${copied}
-            select write_run_artifacts(${runId}::text, coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb), true, false,
-              ${owner.executionGeneration ?? null}::text)`.catch((error: unknown) => { throw asStaleExecution(error); });
-          // As the plain update below does: the run row records the start's write.
-          await client`update project_runs set updated_at = now() where id = ${runId}`;
-        } else {
-          await client`${copied}
-            update project_runs target
-            set artifacts = coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb)
-                || coalesce(target.artifacts, '{}'::jsonb),
+      // Set-based: one statement per kind of output for every document, not one per document (10,000 documents seeded in
+      // minutes per document; each statement re-read the source run's whole artifact map). `m` pairs each document with its
+      // source document and source run.
+      const targetIds = docs.map((doc) => doc.id);
+      const sourceIds = docs.map((doc) => doc.source_id!);
+      const sourceRunIds = docs.map((doc) => doc.source_run_id!);
+      const pairs = client`unnest(${targetIds}::text[], ${sourceIds}::text[], ${sourceRunIds}::text[]) as m(target_id, source_id, source_run_id)`;
+      // Existing keys win: a retried start must not overwrite artifacts a stage of this run already wrote. A source key is
+      // `<source document id>:<name>`; it is matched by its first segment (a hash join), then exactly by prefix.
+      const sourceArtifacts = client`
+        with m as (select * from ${pairs}),
+        source_artifacts as (
+          select source.id as source_run_id, artifact.key, artifact.value, split_part(artifact.key, ':', 1) as head
+          from project_runs source
+          cross join lateral jsonb_each(case when jsonb_typeof(source.artifacts) = 'object' then source.artifacts else '{}'::jsonb end) as artifact(key, value)
+          where source.id in (select distinct source_run_id from m) and source.org_id = ${owner.orgId}
+        )`;
+      const seededSlots = client`coalesce((
+              select jsonb_object_agg(m.target_id || substr(sa.key, length(m.source_id) + 1), sa.value)
+              from m join source_artifacts sa on sa.source_run_id = m.source_run_id
+                and sa.head = split_part(m.source_id, ':', 1)
+                and left(sa.key, length(m.source_id) + 1) = m.source_id || ':'
+            ), '{}'::jsonb)`;
+      // The seeded slots never travel through the worker. With the reference writer they go through
+      // write_run_artifacts (keep_existing: a slot a stage of this run already wrote keeps its own file), which locks the
+      // run row, reads its map once and records exactly the slots it added (the fallback trigger is skipped).
+      if (await this.hasArtifactWriter(client)) {
+        await client`${sourceArtifacts}
+          select write_run_artifacts(${runId}::text, ${seededSlots}, true, false, ${owner.executionGeneration ?? null}::text)`
+          .catch((error: unknown) => { throw asStaleExecution(error); });
+        // As the plain update below does: the run row records the start's write.
+        await client`update project_runs set updated_at = now() where id = ${runId}`;
+      } else {
+        await client`${sourceArtifacts}
+          update project_runs target
+          set artifacts = ${seededSlots} || coalesce(target.artifacts, '{}'::jsonb),
               updated_at = now()
-            where target.id = ${runId}`;
-        }
+          where target.id = ${runId}`;
       }
-      for (const doc of docs) {
-        const sourceId = doc.source_id!;
+      await client`
+        insert into document_run_stage_states (
+          run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
+          started_at, completed_at, updated_at
+        )
+        select ${runId}, m.target_id, states.stage_name, 'completed', greatest(states.attempts, 1),
+          states.artifact_uri,
+          coalesce(states.stats, '{}'::jsonb) || jsonb_build_object(
+            'reused', true,
+            'reusedFromDocumentId', m.source_id,
+            'reusedFromRunId', m.source_run_id
+          ),
+          null, now(), now(), now()
+        from ${pairs}
+        join document_run_stage_states states on states.document_id = m.source_id
+        where states.status = 'completed'
+          and states.stage_name = any(${reused})
+        on conflict (run_id, document_id, stage_name) do nothing
+      `;
+      if (reused.includes("page-index")) {
         await client`
-          insert into document_run_stage_states (
-            run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
-            started_at, completed_at, updated_at
-          )
-          select ${runId}, ${doc.id}, states.stage_name, 'completed', greatest(states.attempts, 1),
-            states.artifact_uri,
-            coalesce(states.stats, '{}'::jsonb) || jsonb_build_object(
-              'reused', true,
-              'reusedFromDocumentId', ${sourceId}::text,
-              'reusedFromRunId', ${doc.source_run_id}::text
-            ),
-            null, now(), now(), now()
-          from document_run_stage_states states
-          where states.document_id = ${sourceId}
-            and states.status = 'completed'
-            and states.stage_name = any(${reused})
-          on conflict (run_id, document_id, stage_name) do nothing
+          insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+          select gen_random_uuid()::text, m.target_id, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
+          from ${pairs}
+          join document_pages pages on pages.document_id = m.source_id
+          where not exists (select 1 from document_pages existing where existing.document_id = m.target_id)
         `;
-        if (reused.includes("page-index")) {
-          await client`
-            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
-            from document_pages pages
-            where pages.document_id = ${sourceId}
-              and not exists (select 1 from document_pages existing where existing.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("embed")) {
-          await client`
-            insert into document_chunks (
-              id, document_id, run_id, user_id, chunk_index, text, heading_path, page_number,
-              token_estimate, metadata, content_hash, pipeline_version, parent_page_id
-            )
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, chunks.user_id, chunks.chunk_index, chunks.text,
-              chunks.heading_path, chunks.page_number, chunks.token_estimate, chunks.metadata,
-              chunks.content_hash, chunks.pipeline_version, target_pages.id
-            from document_chunks chunks
-            left join document_pages source_pages on source_pages.id = chunks.parent_page_id
-            left join document_pages target_pages
-              on target_pages.document_id = ${doc.id} and target_pages.page_number = source_pages.page_number
-            where chunks.document_id = ${sourceId}
-              and not exists (select 1 from document_chunks existing where existing.document_id = ${doc.id})
-          `;
-          await client`
-            update documents set lexical_searchable_at = coalesce(lexical_searchable_at, now())
-            where id = ${doc.id} and exists (select 1 from document_chunks c where c.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("document-summary")) {
-          await client`
-            insert into document_summaries (id, document_id, run_id, user_id, summary)
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, summaries.user_id, summaries.summary
-            from document_summaries summaries
-            where summaries.document_id = ${sourceId}
-              and not exists (select 1 from document_summaries existing where existing.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("proposition-index")) {
-          await client`
-            insert into document_propositions (
-              id, document_id, run_id, user_id, chunk_index, text, source_paragraph, token_estimate
-            )
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, props.user_id, props.chunk_index, props.text,
-              props.source_paragraph, props.token_estimate
-            from document_propositions props
-            where props.document_id = ${sourceId}
-              and not exists (select 1 from document_propositions existing where existing.document_id = ${doc.id})
-          `;
-        }
       }
+      if (reused.includes("embed")) {
+        await client`
+          insert into document_chunks (
+            id, document_id, run_id, user_id, chunk_index, text, heading_path, page_number,
+            token_estimate, metadata, content_hash, pipeline_version, parent_page_id
+          )
+          select gen_random_uuid()::text, m.target_id, ${runId}, chunks.user_id, chunks.chunk_index, chunks.text,
+            chunks.heading_path, chunks.page_number, chunks.token_estimate, chunks.metadata,
+            chunks.content_hash, chunks.pipeline_version, target_pages.id
+          from ${pairs}
+          join document_chunks chunks on chunks.document_id = m.source_id
+          left join document_pages source_pages on source_pages.id = chunks.parent_page_id
+          left join document_pages target_pages
+            on target_pages.document_id = m.target_id and target_pages.page_number = source_pages.page_number
+          where not exists (select 1 from document_chunks existing where existing.document_id = m.target_id)
+        `;
+        await client`
+          update documents d set lexical_searchable_at = coalesce(d.lexical_searchable_at, now())
+          where d.id = any(${targetIds}::text[]) and exists (select 1 from document_chunks c where c.document_id = d.id)
+        `;
+      }
+      if (reused.includes("document-summary")) {
+        await client`
+          insert into document_summaries (id, document_id, run_id, user_id, summary)
+          select gen_random_uuid()::text, m.target_id, ${runId}, summaries.user_id, summaries.summary
+          from ${pairs}
+          join document_summaries summaries on summaries.document_id = m.source_id
+          where not exists (select 1 from document_summaries existing where existing.document_id = m.target_id)
+        `;
+      }
+      if (reused.includes("proposition-index")) {
+        await client`
+          insert into document_propositions (
+            id, document_id, run_id, user_id, chunk_index, text, source_paragraph, token_estimate
+          )
+          select gen_random_uuid()::text, m.target_id, ${runId}, props.user_id, props.chunk_index, props.text,
+            props.source_paragraph, props.token_estimate
+          from ${pairs}
+          join document_propositions props on props.document_id = m.source_id
+          where not exists (select 1 from document_propositions existing where existing.document_id = m.target_id)
+        `;
+      }
+      await assertRunPolicyCoversProject(client as never, runId);
       return { seededDocuments: docs.length, unavailable: [] };
     });
   }
@@ -2530,6 +2659,8 @@ function mapRun(row: ProjectRunRow): ProjectRun {
     // The Auto ladder's limits (pipeline.ladder) are applied once here: Auto capped at the fast rung reads as Fast, and
     // chart export below the intelligent rung keeps its free tier. Every stage reads this pipeline. DOCSLURP_DISABLE
     // lowers it last (`ai`: smart runs as balanced without rescue reads; `ai-rescue`; `charts`/`charts-ai`).
+    // Detectors this build does not know stay in the list, so the PII scan refuses to run without them (run-policy.ts).
+    // normalizeStoredPipelineFeatures keeps an enabled policy's unknown detectors, so pii-detect refuses to scan a subset.
     pipeline: applyKillSwitchesToPipeline(applyLadderLimits(applyPrivateModelMode({ ...applyDefaultVisionOverride(normalizeStoredPipelineFeatures(row.pipeline ?? defaultPipelineFeatures, `run ${row.id}`)), ...runModelModeStamp(row.pipeline) })), process.env),
     error: row.error,
     stats: row.stats ?? {},
@@ -2607,4 +2738,20 @@ function toDate(value: string | Date): Date {
 function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
   return (client) => client`exists (select 1 from project_runs where id = ${state.run.id}
     and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for key share)`;
+}
+
+/**
+ * A document stage write's guard, true or a raise: the run row of the state's execution, read under FOR KEY SHARE (it
+ * waits for a rotation's FOR UPDATE and rechecks the generation on the committed row), then migration 0205's liveness
+ * rule on it (docslurp_assert_stage_write: SQLSTATE 55000 for a run that ended, a cancelled document, or under a
+ * requested cancel a start or a stage not in flight). False when the execution is superseded, or the run is gone.
+ * The lock comes first: the guard function runs on the row the locked subquery returns, so it reads the run after any
+ * rotation or terminal transition (each holds the row FOR UPDATE) has committed.
+ */
+function stageWriteGuard(state: WorkflowState, documentId: string, stage: string, starting: boolean): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
+  return (client) => client`coalesce((
+    select docslurp_assert_stage_write(run.id, ${starting}, ${documentId}, ${stage})
+    from (select id from project_runs where id = ${state.run.id}
+      and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for key share) run
+  ), 0) = 1`;
 }

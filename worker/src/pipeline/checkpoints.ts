@@ -241,6 +241,21 @@ export const DOCUMENT_PROGRESS_CHECKPOINT_MS = 2_000;
  * the stage-completion checkpoint, moments later, carries the counters; the
  * live view already has the document.completed event.
  */
+/**
+ * A stale execution (migration 0205: the run ended, the document was cancelled, or a cancel stops new work) still pays
+ * for the provider calls it already made: charge each unit once when processed. flushSummaryUsage writes only the
+ * buffered usage events and their credit debit (never progress, documents, vector indexes or the index hash), and
+ * settles even for a run that is no longer live. Best effort: the StaleExecutionError it raises after settling, or a
+ * failing store, never masks the stale execution itself.
+ */
+export async function settleUsageAfterStaleExecution(state: WorkflowState, context: string): Promise<void> {
+  if (!state.store || state.usageLedger.pendingCount === 0) return;
+  await state.store.flushSummaryUsage(state).catch((error: unknown) => {
+    if (error instanceof StaleExecutionError) return;
+    console.warn(`[checkpoint-debug] ${context} late usage settle failed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
+
 export function needsDocumentProgressCheckpoint(state: WorkflowState, now = Date.now()): boolean {
   return state.usageLedger.pendingCount > 0
     || state.vectorIndexes.length > 0
@@ -483,7 +498,13 @@ export async function runDocumentStage(
       // with another strategy, never persisted as a Document failure, rethrown below.
       const error = latchedTeardownError() ?? caught;
       dropAttemptLedger();
-      if (stageName === "summary-tree" && error instanceof StaleExecutionError) throw error;
+      // A stale execution (the run ended, the document was cancelled, or a cancel stops new work: migration 0205) writes
+      // nothing more for this document, not even the progress flush below, which would publish buffered index outputs.
+      // The usage it already spent is still settled (usage events and credits only).
+      if (error instanceof StaleExecutionError) {
+        await settleUsageAfterStaleExecution(state, `document=${document.id} stage=${stageName}`);
+        throw error;
+      }
       initializeWorkerErrorReporting();
       reportException(error, { runId: state.run.id, documentId: document.id, stage: stageName });
       // Some operations are outside retryTransaction. Report the SQLSTATE at the
@@ -571,6 +592,7 @@ export async function runDocumentStage(
   });
   state.refreshStats();
   if (state.store) {
+    // A stale execution records no failure (migration 0205 refuses it); its spent usage is still settled.
     await state.store.failDocumentStage(
       state,
       document.id,
@@ -579,7 +601,10 @@ export async function runDocumentStage(
       finalArtifactUri,
       finalStats,
       trustedDocumentFailure(cause)
-    );
+    ).catch(async (error: unknown) => {
+      if (error instanceof StaleExecutionError) await settleUsageAfterStaleExecution(state, `document=${document.id} stage=${stageName}`);
+      throw error;
+    });
     recordDocumentStageFailure(stageName, trustedDocumentFailure(cause)?.code, runWorkload(state.run));
     await state.store.updateProgress(state);
     await state.store.appendEvent(

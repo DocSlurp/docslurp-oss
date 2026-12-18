@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { completedPagesByStage, compilePipelinePlan, PARSE_SOURCE_SCAN_VERSION } from "@docslurp/shared";
@@ -221,6 +223,9 @@ describe("run progress columns on a database that predates them", () => {
 
   beforeAll(async () => {
     served = await serve(await createMigratedDatabase({ stopBefore: MIGRATION }));
+    // Migrations deploy before workers: this worker's stage writes need the run-liveness guard (0205) whatever else the
+    // database predates.
+    await served.db.exec(readFileSync(fileURLToPath(new URL("../../../server/db/migrations/20261218T0205_assert_run_live.sql", import.meta.url)), "utf8"));
   }, 120_000);
 
   afterAll(async () => {

@@ -53,7 +53,7 @@ const outcome = async (p: Promise<unknown>) => p.then(() => "ok", (error: Error)
 
 describe("document deleted while its run is processing (full pipeline)", () => {
   it("fails the attempt with a foreign-key error when the row vanishes before the document stage starts (retry heals)", async () => {
-    const state = await loadRunState(store, "r1");
+    const state = await loadRunState(store, "r1", { adoptCurrentExecution: true });
     await db.exec(`delete from documents where id = 'gone'`);
     const gone = state.documents.find((d) => d.id === "gone")!;
     const result = await outcome(runDocumentStage(state, gone, "extract", "gone:extract", "x", async () => ({ stats: {} })));
@@ -62,7 +62,7 @@ describe("document deleted while its run is processing (full pipeline)", () => {
   });
 
   it("keeps the AI usage already incurred when the document is deleted during the stage", async () => {
-    const state = await loadRunState(store, "r1");
+    const state = await loadRunState(store, "r1", { adoptCurrentExecution: true });
     const gone = state.documents.find((d) => d.id === "gone")!;
     let runs = 0;
     const result = await outcome(runDocumentStage(state, gone, "extract", "gone:extract", "x", async () => {
@@ -128,7 +128,7 @@ describe("missing-document classifier", () => {
     expect(isMissingDocumentError({ code: "23503", constraint_name: "documents_run_id_fkey" })).toBe(false);
     expect(isMissingDocumentError({ code: "23505", constraint_name: "x_document_id_fkey" })).toBe(false);
     // A real missing run (not document) violation from the database.
-    const state = await loadRunState(store, "r1");
+    const state = await loadRunState(store, "r1", { adoptCurrentExecution: true });
     const doc = state.documents[0]!;
     await db.exec(`delete from project_runs where id = 'r1'`).catch(() => {});
     const err = await db.query(`insert into document_run_stage_states (run_id, document_id, stage_name, status) values ('nope', '${doc.id}', 's', 'processing')`).then(() => null, (e: unknown) => e);

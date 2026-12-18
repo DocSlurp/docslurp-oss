@@ -51,6 +51,30 @@ afterAll(async () => {
 });
 
 describe("mode-switch backfill completion (I7)", () => {
+  it("a mode switch's full re-run (a source under a weaker PII policy) completes and supersedes the old version", async () => {
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, execution_generation, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, null, 'up-weak', 'o1', 'u1', 'w', 'upload', 'completed', 'completed', '{"indexingMode":"visual","piiPolicy":{"enabled":true,"action":"flag_for_review"}}', 1),
+               (100, null, 'fr', 'o1', 'u1', 'w', 'full-index', 'processing', 'document-map', '{"indexingMode":"map"}', 1);
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, canonical_id, version_number, indexing_mode, created_at)
+        values ('old-weak', 'o1', 'u1', 'w', 'up-weak', 'b.pdf', 'application/pdf', 'k2', 'completed', 2, 'c2', 1, 'visual', '2026-01-01');
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, canonical_id, version_number, previous_version_id, reused_from_document_id, indexing_mode, created_at)
+        values ('new-full', 'o1', 'u1', 'w', 'fr', 'b.pdf', 'application/pdf', 'k2', 'processing', 2, 'c2', 2, 'old-weak', null, 'map', '2026-01-02');
+    `);
+    const store = new Store(url, 60_000, { poolMax: 1 });
+    try {
+      await store.completeRun(await loadRunState(store, "fr"));
+    } finally {
+      await store.close();
+    }
+    const rows = (await db.query<{ id: string; status: string; superseded: boolean; canonical_id: string | null }>(
+      `select id, status, superseded_at is not null as superseded, canonical_id from documents where id in ('old-weak', 'new-full') order by id`)).rows;
+    expect(rows).toEqual([
+      { id: "new-full", status: "completed", superseded: false, canonical_id: "c2" },
+      { id: "old-weak", status: "completed", superseded: true, canonical_id: "c2" },
+    ]);
+  });
+
   it("re-keys locator artifacts onto the source and never supersedes it", async () => {
     const store = new Store(url, 60_000, { poolMax: 1 });
     try {
