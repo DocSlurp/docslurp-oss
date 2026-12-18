@@ -1419,7 +1419,9 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
       // A detector list that is not all names, or an enabled policy left with no detector, is not a narrower policy
       // but an unreadable one: every detector, matches kept out of the index (the strictest policy).
       if (patterns.some((pattern) => typeof pattern !== "string") || (stored.piiPolicy.enabled !== false && known.length === 0)) {
-        next = { ...next, piiPolicy: strictestPiiPolicy() };
+        // A stored block_document stays: run admission compares runs against the raw row, so reading it as
+        // block_indexing would refuse every run in a Block-document project.
+        next = { ...next, piiPolicy: strictestPiiPolicy(stored.piiPolicy.action === "block_document" ? "block_document" : "block_indexing") };
         restricted.push("piiPolicy");
         reasons.add("pii-policy-unreadable");
       } else {
@@ -1432,9 +1434,12 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
   return { value: next as T, dropped, restricted, log: `[pipeline] stored pipeline of ${source} has settings the schema rejects; dropped ${dropped.join(", ")} reasons=${[...reasons].join(",")}` };
 }
 
-/** The strictest PII policy: every detector, pages with a match kept out of the index. */
-function strictestPiiPolicy(): Record<string, unknown> {
-  return { enabled: true, action: "block_indexing", patterns: [...piiPatternTypeSchema.options] };
+/**
+ * The strictest PII policy short of blocking whole documents (which not every fleet runs): every detector, pages with a
+ * match kept out of the index. A row that already chose block_document keeps it.
+ */
+function strictestPiiPolicy(action: "block_indexing" | "block_document" = "block_indexing"): Record<string, unknown> {
+  return { enabled: true, action, patterns: [...piiPatternTypeSchema.options] };
 }
 
 /**

@@ -1,11 +1,12 @@
 import type { PGlite } from "@electric-sql/pglite";
-import { PII_ACTION_RANK, PRIVACY_RANK, pipelinePolicyCovers } from "@docslurp/shared";
+import { DEFAULT_PII_POLICY_PATTERNS, PII_ACTION_RANK, PRIVACY_RANK, piiPolicySchema, pipelinePolicyCovers, raisePipelinePolicy } from "@docslurp/shared";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { createMigratedDatabase } from "../test/migrated-db.js";
 
-// The run admission trigger's docslurp_pipeline_policy_covers and the shared pipelinePolicyCovers must agree, so the
-// API's early refusal and the database fence never drift (block_document once ranked like flag_for_review in SQL).
+// The run admission trigger's docslurp_pipeline_policy_covers and the shared pipelinePolicyCovers must agree on every
+// case below (each action and privacy-mode pair, list edge cases and malformed shapes), so the API's early refusal and
+// the database fence do not drift (block_document once ranked like flag_for_review in SQL).
 let db: PGlite;
 beforeAll(async () => { db = await createMigratedDatabase(); }, 120_000);
 afterAll(async () => { await db?.close(); });
@@ -54,6 +55,30 @@ it("agrees with the shared ranks for every pair of actions and privacy modes", a
     { enabled: true, action: "redact_artifacts", patterns: null },
   ]) cases.push([{ piiPolicy }, required], [required, { piiPolicy }]);
   cases.push([{}, {}], [{}, pii("flag_for_review")], [{ piiPolicy: { enabled: true } }, pii(undefined)]);
+  // Malformed shapes: wrong JSON types for every field, on either side.
+  const odd: unknown[] = [null, "true", "false", 1, 0, [], {}, "maybe"];
+  for (const value of odd) {
+    cases.push(
+      [{ piiPolicy: { enabled: value, action: "block_document" } }, pii("flag_for_review")],
+      [pii("block_document"), { piiPolicy: { enabled: value, action: "block_document" } }],
+      [{ piiPolicy: { enabled: true, action: value } }, pii("flag_for_review")],
+      [pii("block_document"), { piiPolicy: { enabled: true, action: value } }],
+      [{ ...pii("block_document"), privacyMode: value }, pii("flag_for_review")],
+      [pii("block_document"), { ...pii("flag_for_review"), privacyMode: value }],
+      [{ piiPolicy: { enabled: true, patterns: value } }, pii(undefined)],
+      [pii(undefined), { piiPolicy: { enabled: true, patterns: value } }],
+      [{ piiPolicy: { enabled: true, allowlistPatterns: value } }, pii(undefined)],
+      [pii(undefined), { piiPolicy: { enabled: true, allowlistPatterns: value } }],
+      [{ piiPolicy: value }, pii("flag_for_review")],
+      [pii("flag_for_review"), { piiPolicy: value }],
+      [value, pii("flag_for_review")],
+      [pii("flag_for_review"), value],
+    );
+  }
+  for (const list of [["ssn", 1], ["ssn", { a: 1 }], ["ssn", ["ssn"]], ["ssn", null]]) {
+    cases.push([{ piiPolicy: { enabled: true, patterns: list } }, { piiPolicy: { enabled: true, patterns: list } }]);
+    cases.push([{ piiPolicy: { enabled: true, allowlistPatterns: list } }, { piiPolicy: { enabled: true, allowlistPatterns: list } }]);
+  }
 
   const disagreements: unknown[] = [];
   for (const [candidate, project] of cases) {
@@ -62,3 +87,28 @@ it("agrees with the shared ranks for every pair of actions and privacy modes", a
   }
   expect(disagreements).toEqual([]);
 }, 60_000);
+
+it("holds the schema's default detector list: an explicit default list and a missing list cover each other", async () => {
+  const defaults = piiPolicySchema.parse({}).patterns;
+  expect([...DEFAULT_PII_POLICY_PATTERNS]).toEqual(defaults);
+  expect(await sqlCovers({ piiPolicy: { enabled: true, patterns: defaults } }, pii(undefined))).toBe(true);
+  expect(await sqlCovers(pii(undefined), { piiPolicy: { enabled: true, patterns: defaults } })).toBe(true);
+  for (const omitted of defaults) {
+    expect(await sqlCovers({ piiPolicy: { enabled: true, patterns: defaults.filter((pattern) => pattern !== omitted) } }, pii(undefined))).toBe(false);
+  }
+});
+
+it("a raised replay snapshot is admitted by the database fence", async () => {
+  const snapshot = piiPolicySchema.parse({ enabled: true, action: "flag_for_review", patterns: ["ssn"], allowlistPatterns: ["a", "b"] });
+  for (const project of [
+    { privacyMode: "local-only", piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "credit-card"], allowlistPatterns: ["a"] } },
+    { piiPolicy: { enabled: true, action: "block_indexing" } },
+    { privacyMode: "strict-privacy" },
+    { piiPolicy: { enabled: true, action: "quarantine" } },
+  ]) {
+    for (const piiPolicy of [snapshot, { ...snapshot, enabled: false }]) {
+      const raised = raisePipelinePolicy({ privacyMode: "standard" as const, piiPolicy }, project);
+      expect(await sqlCovers(raised, project)).toBe(true);
+    }
+  }
+});

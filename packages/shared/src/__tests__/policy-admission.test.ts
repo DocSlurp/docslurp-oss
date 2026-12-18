@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PII_ACTION_RANK, pipelinePolicyCovers } from "../policy-admission.js";
+import { PII_ACTION_RANK, pipelinePolicyCovers, raisePipelinePolicy } from "../policy-admission.js";
 import { piiPolicyActionSchema } from "../pii.js";
 
 const policy = (action: string, extra: Record<string, unknown> = {}) => ({ piiPolicy: { enabled: true, action, ...extra } });
@@ -46,5 +46,45 @@ describe("pipelinePolicyCovers", () => {
     expect(pipelinePolicyCovers({}, {})).toBe(true);
     expect(pipelinePolicyCovers(policy("flag_for_review"), { piiPolicy: { enabled: false, action: "block_document" } })).toBe(true);
     expect(pipelinePolicyCovers(null, null)).toBe(true);
+  });
+});
+
+describe("raisePipelinePolicy", () => {
+  const snapshot = { privacyMode: "standard" as const, piiPolicy: { enabled: true, action: "flag_for_review" as const, patterns: ["ssn" as const], allowlistPatterns: ["a", "b"] } };
+
+  it("raises a replay to the project's policy, keeping what was already stricter", () => {
+    const project = { privacyMode: "local-only", piiPolicy: { enabled: true, action: "block_document", patterns: ["credit-card"], allowlistPatterns: ["a"] } };
+    const raised = raisePipelinePolicy(snapshot, project);
+    expect(raised).toEqual({ privacyMode: "local-only", piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "credit-card"], allowlistPatterns: ["a"] } });
+    expect(pipelinePolicyCovers(raised, project)).toBe(true);
+    // Never weaker than the snapshot.
+    const strict = { privacyMode: "strict-privacy" as const, piiPolicy: { ...snapshot.piiPolicy, action: "block_document" as const } };
+    expect(raisePipelinePolicy(strict, { piiPolicy: { enabled: true, action: "redact_artifacts", patterns: ["ssn"], allowlistPatterns: ["a", "b"] } })).toBe(strict);
+  });
+
+  it("turns a disabled snapshot policy on, and reads an unknown project action as block_document", () => {
+    const raised = raisePipelinePolicy({ ...snapshot, piiPolicy: { ...snapshot.piiPolicy, enabled: false } }, { piiPolicy: { enabled: true, action: "quarantine" } });
+    expect(raised.piiPolicy).toMatchObject({ enabled: true, action: "block_document", allowlistPatterns: [] });
+    expect(raised.piiPolicy.patterns).toEqual(expect.arrayContaining(["ssn", "credit-card", "private-key"]));
+  });
+
+  it("returns a snapshot that already covers the project unchanged", () => {
+    expect(raisePipelinePolicy(snapshot, {})).toBe(snapshot);
+    expect(raisePipelinePolicy(snapshot, { piiPolicy: { enabled: false, action: "block_document" } })).toBe(snapshot);
+    expect(raisePipelinePolicy(snapshot, { piiPolicy: { enabled: true, patterns: ["ssn"], allowlistPatterns: ["a", "b"] } })).toBe(snapshot);
+  });
+});
+
+describe("an unreadable stored detector list", () => {
+  it("reads as every detector, keeping a stored block_document", async () => {
+    const { readStoredPipelineSettings } = await import("../pipeline.js");
+    const log = console.error;
+    console.error = () => {};
+    try {
+      for (const [action, expected] of [["block_document", "block_document"], ["flag_for_review", "block_indexing"]] as const) {
+        const read = readStoredPipelineSettings({ piiPolicy: { enabled: true, action, patterns: ["ssn", 5] } }, "test");
+        expect(read.features.piiPolicy).toMatchObject({ enabled: true, action: expected });
+      }
+    } finally { console.error = log; }
   });
 });
