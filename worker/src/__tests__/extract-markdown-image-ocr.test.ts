@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultPipelineFeatures, pageCredits, pricing, PUBLIC_ERROR_MESSAGES, publicDocumentError, TEST_PAGE_CREDITS } from "@docslurp/shared";
 
 import { SpendCheckUnavailableError, setSpendCheckConfig } from "../db/spend-check.js";
+import { pinRunRoutingVersion } from "../lib/vision-routing-v2.js";
 import { pushUsageEvent } from "../lib/perf-context.js";
 
 import { documentExtractorRegistry } from "../extractors/registry.js";
@@ -213,6 +214,21 @@ describe("image documents are read by the OCR extractor", () => {
       expect(h.text()).toContain("Invoice total 4200");
       expect(h.richIds()).toEqual(["ocr:run-1:doc-1:1"]);
       expect(h.richEvents()[0]?.metadata).toMatchObject({ readBy: "page-ocr" });
+    } finally { await h.cleanup(); }
+  });
+
+  it("routes a ruled image even when the recogniser read no numeric rows", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
+    const h = await harness({ format: "image", pipeline: { visionFallback: true },
+      frames: () => [{ frame: 1, text: "MVIDIA GPU manifest\nPort Status\nOakland Held", rulings: { horizontal: 3, vertical: 2 } }] });
+    try {
+      pinRunRoutingVersion(h.state);
+      await h.stage.run(h.state);
+      expect([...h.manifests.values()]).toContainEqual(expect.objectContaining({
+        source: "image-ocr", pages: [expect.objectContaining({ pageNumber: 1, mixedRasterRegion: expect.objectContaining({ kind: "table", source: "scan" }) })],
+      }));
+      expect(h.richIds()).toEqual(["ocr:run-1:doc-1:1"]);
     } finally { await h.cleanup(); }
   });
 

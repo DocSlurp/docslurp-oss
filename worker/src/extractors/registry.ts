@@ -39,6 +39,8 @@ export interface ExtractedCandidate {
   furniture?: import("../lib/doppler-furniture.js").DopplerFurnitureDocument;
   /** The extractor already charged its OCR reads through the ledger (the OCR engine does); the stage must not again. */
   ocrCharged?: boolean;
+  /** VM ruling counts for a single-frame image, used only as table routing evidence. */
+  imageRulings?: import("../lib/table-region.js").OcrPageRulings;
   /** Doppler figures the sandboxed PDF provider returned from the same VM job: the folder (unvalidated) and the outcome. */
   figures?: { dir: string; outcome: import("./plugins.js").SandboxedPdfFigureOutcome; /** The job asked for charts.json (figures.charts). */ charts?: boolean };
 }

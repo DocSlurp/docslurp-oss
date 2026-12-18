@@ -2,7 +2,8 @@
  * Page reader configuration (page-reader.ts): the operator flag, the per-document page budget and the startup check.
  * Kept apart from the reader so the OCR mode check (mode.ts) can run it without importing the pipeline.
  */
-import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
+import { pageHoldsAnyTable } from "../lib/table-region.js";
+import { ocrPageHasWords, effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
 import { autoScanPageImageReaderProvider, mathPageImageReaderProvider, pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
@@ -13,11 +14,12 @@ export type OcrPageReaderMode = (typeof OCR_PAGE_READER_MODES)[number];
 
 export const OCR_PAGE_READER_METRIC = "ocr-page-reader";
 
-/** Opt in to running the page reader before recognition on Auto PDF scans. */
-export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = env.DOCSLURP_AUTO_SCAN_PAGE_READER?.trim().toLowerCase();
+/** Separate opt-ins for rendered PDF pages and the OCR boundary's image frames. */
+export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env, kind: "pdf" | "image" = "pdf"): boolean {
+  const key = kind === "pdf" ? "DOCSLURP_AUTO_SCAN_PAGE_READER" : "DOCSLURP_AUTO_IMAGE_PAGE_READER";
+  const value = env[key]?.trim().toLowerCase();
   if (!value || value === "off") return false;
-  if (value !== "on") throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER must be on or off");
+  if (value !== "on") throw new Error(`${key} must be on or off`);
   return !switchDisabled(env, "page-reader") && !switchDisabled(env, "ocr");
 }
 
@@ -73,8 +75,22 @@ export function autoScanPageReaderTableMode(env: NodeJS.ProcessEnv = process.env
   return value as AutoScanPageReaderTableMode;
 }
 
-export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!autoScanPageReaderEnabled(env)) return false;
+const FIGURE_BLOCK = /<figure\b[^>]*>[\s\S]*?<\/figure>/gi;
+
+/**
+ * Why a reader read of a scan page is set aside for VM OCR, or null when it stands: no words; only figure descriptions
+ * (the page's words described, not transcribed); or a table, under `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=ocr`, so the
+ * page keeps the route it has with the reader off (OCR, then the hosted table read its OCR table evidence selects).
+ */
+export function autoScanReadSetAside(text: string, tables = autoScanPageReaderTableMode()): "no-words" | "figure-only" | "table" | null {
+  if (!ocrPageHasWords(text)) return "no-words";
+  if (!ocrPageHasWords(text.replace(FIGURE_BLOCK, " "))) return "figure-only";
+  if (tables === "ocr" && pageHoldsAnyTable(text)) return "table";
+  return null;
+}
+
+export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env, kind: "pdf" | "image" = "pdf"): boolean {
+  if (!autoScanPageReaderEnabled(env, kind)) return false;
   const orgs = autoScanPageReaderOrgIds(env);
   if (orgs && !(orgId && orgs.has(orgId.toLowerCase()))) return false;
   return ocrPageReaderMode(env) === "all"
@@ -168,8 +184,10 @@ export function autoScanPageReadReuseEnabled(env: NodeJS.ProcessEnv = process.en
  */
 export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode: OcrMode): OcrPageReaderMode {
   const mode = ocrPageReaderMode(env);
-  if (autoScanPageReaderEnabled(env) && (ocrMode !== "vm" || mode !== "all")) {
-    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs VM OCR and DOCSLURP_OCR_PAGE_READER=all");
+  const pdfReader = autoScanPageReaderEnabled(env);
+  const imageReader = autoScanPageReaderEnabled(env, "image");
+  if ((pdfReader || imageReader) && (ocrMode !== "vm" || mode !== "all")) {
+    throw new Error(`${pdfReader ? "DOCSLURP_AUTO_SCAN_PAGE_READER" : "DOCSLURP_AUTO_IMAGE_PAGE_READER"} needs VM OCR and DOCSLURP_OCR_PAGE_READER=all`);
   }
   autoScanPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
   autoScanPageReaderWarmMinPages(env);
@@ -190,8 +208,8 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   // The Auto scan route may use a dedicated reader (autoScanPageImageReader); it must be as ready as the page reader.
   const autoScan = autoScanPageImageReaderProvider() ?? provider;
   if (autoScan !== provider) autoScan.assertConfigured();
-  if (autoScanPageReaderEnabled(env) && typeof autoScan.estimateJobCostCents !== "function") {
-    throw new Error("DOCSLURP_AUTO_SCAN_PAGE_READER needs a page reader that estimates job cost");
+  if ((pdfReader || imageReader) && typeof autoScan.estimateJobCostCents !== "function") {
+    throw new Error(`${pdfReader ? "DOCSLURP_AUTO_SCAN_PAGE_READER" : "DOCSLURP_AUTO_IMAGE_PAGE_READER"} needs a page reader that estimates job cost`);
   }
   const warmMinPages = pageReaderWarmMinPages(provider, env);
   const raw = env.DOCSLURP_OCR_PAGE_READER?.trim().toLowerCase() ?? "";
