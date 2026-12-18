@@ -264,6 +264,8 @@ describe("runMaterializeRange activity", () => {
 
   beforeEach(async () => {
     await db.exec(`delete from document_chunks; delete from document_pages; delete from document_page_states; delete from usage_events where run_id in ('m1','m2');`);
+    // Each test starts from live runs: a run an earlier test completed takes no more writes (migration 0205).
+    await db.exec(`update project_runs set status = 'processing', control_state = null where id in ('m1', 'm2') and status <> 'processing'`);
     // A deferred match records the PII outcome on the document (status, metadata.pii, findings): reset it so one test's
     // outcome never decides a later one.
     await db.exec(`delete from pii_page_findings where document_id = 'd1'; update documents set status = 'processing', metadata = coalesce(metadata, '{}'::jsonb) - 'pii' - 'piiBlocked' where id = 'd1';`);
@@ -288,6 +290,62 @@ describe("runMaterializeRange activity", () => {
     const [done] = (await db.query<{ lease_expires_at: string | null }>(`select lease_expires_at from project_runs where id = 'm1'`)).rows;
     expect(done!.lease_expires_at).toBeNull();
     await db.exec(`update project_runs set status = 'processing', stage = 'materialize' where id = 'm1'`);
+  });
+
+  describe("a materialize run that is no longer live (migration 0205)", () => {
+    const seedDead = async (status: string, control: string | null) => {
+      await db.exec(`delete from project_runs where id = 'm-dead';
+        insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, control_state, error)
+          values (100, 'm-dead', 'o1', 'u1', 'w', 'materialize', '${status}', 'materialize', '{}', 1, ${control === null ? "null" : `'${control}'`}, null)`);
+    };
+    const published = async () => (await db.query<{ indexed: number; chunks: number; pages: number }>(`select
+      (select count(*)::int from document_page_states where document_id = 'd1' and state = 'indexed') as indexed,
+      (select count(*)::int from document_chunks where document_id = 'd1') as chunks,
+      (select count(*)::int from document_pages where document_id = 'd1') as pages`)).rows[0];
+    const runRow = async () => (await db.query<{ status: string; control_state: string | null }>(`select status, control_state from project_runs where id = 'm-dead'`)).rows[0];
+
+    it.each([
+      ["cancelled", null],
+      ["processing", "cancelled"],
+      ["processing", "dead-letter"],
+      ["blocked", null],
+      ["failed", null],
+      ["completed", null],
+    ] as const)("a run %s with control state %s reads, writes and publishes nothing, and completion never revives it", async (status, control) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead(status, control);
+      const writes = vi.fn(async () => {});
+      const base = deps() as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: { ...ops, writeVectors: writes } } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(writes).not.toHaveBeenCalled();
+      expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+      await completeMaterializeRun(sql, "m-dead", { indexed: [], blocked: [], failed: [1, 2].map((page) => ({ page, reason: "stale" })), costCredits: 0 });
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status, control_state: control });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["deleted", `delete from project_runs where id = 'm-dead'`],
+    ] as const)("a run %s mid-range publishes no vector, page or chunk", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      const writes = vi.fn(async () => {});
+      const ending: Partial<PageMaterializerOps> = {
+        ...ops,
+        async extractText(d, range) { await db.exec(end); return ops.extractText!(d, range); },
+        writeVectors: writes,
+      };
+      const base = deps() as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: ending } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(writes).not.toHaveBeenCalled();
+      expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+    });
   });
 
   it("a run that indexed nothing records its first failed range's reason, and keeps an error a range already wrote", async () => {
@@ -957,7 +1015,8 @@ describe("runMaterializeRange activity", () => {
           update project_runs set status = 'cancelled' where id = 'm1'`);
         await runMaterializeRange(ocrDeps(), input("m2", [4]));
         await runMaterializeRange(ocrDeps(), input("m2", [4]));
-        await runMaterializeRange(ocrDeps(), input("m1", [4]));
+        // The cancelled run itself is refused before it claims or bills anything (migration 0205).
+        await expect(runMaterializeRange(ocrDeps(), input("m1", [4]))).rejects.toMatchObject({ type: "StaleExecution" });
         expect(await charges()).toEqual([{ run_id: "m2", metric: "ingest-page-fast", page: 4, amount: 1 }]);
         const [row] = (await db.query<{ fee_billed_run: string }>(`select fee_billed_run from document_page_states where document_id = 'd1' and page_number = 4`)).rows;
         expect(row!.fee_billed_run).toBe("m2");

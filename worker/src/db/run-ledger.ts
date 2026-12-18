@@ -205,6 +205,17 @@ async function supersededInThisTransaction(
 
 type StageStateRows = (StageStateRow & { scope: "run" | "document" })[];
 
+/** Feature-charge slots (`feature-charge:<feature>:<document>`) the in-memory ledger holds above what the run row stores. */
+export function featureChargeSlotsAhead(memory: Record<string, string>, stored: Record<string, string>): Record<string, string> {
+  const ahead: Record<string, string> = {};
+  for (const [key, value] of Object.entries(memory)) {
+    if (!key.startsWith("feature-charge:")) continue;
+    const next = Number(value);
+    if (Number.isFinite(next) && !(Number(stored[key]) >= next)) ahead[key] = value;
+  }
+  return ahead;
+}
+
 function runRowQuery(client: Sql<Record<string, unknown>>, runId: string) {
   // The org's plan rides along (no extra round trip): it sets the AI credit
   // factor for bonus plans in the usage ledger. A run without an org takes
@@ -684,21 +695,35 @@ export class PostgresRunLedger implements CheckpointStore {
       // Receipt IDs remain stable across attempts, including when a disconnect obscures a commit.
       const result = await retryTransaction("summary usage checkpoint", () => this.sql.begin(async (tx) => {
         const client = tx as unknown as typeof this.sql;
-        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string; live: boolean }[]>`
+        // A run without an org takes its project's, as runRowQuery resolved state.run.orgId, so a legacy run's usage is not dropped.
+        const [run] = await client<{ execution_generation: string | null; spent_cents: number | string; live: boolean; winding_down: boolean; charges: Record<string, string> }[]>`
           select execution_generation, spent_cents,
-            status in ('queued', 'processing') and control_state is distinct from 'dead-letter' as live
+            status in ('queued', 'processing') and coalesce(control_state, '') not in ('cancelled', 'dead-letter') as live,
+            control_state is not distinct from 'cancel_requested' as winding_down,
+            coalesce((select jsonb_object_agg(a.key, a.value) from jsonb_each_text(coalesce(artifacts, '{}'::jsonb)) a
+              where a.key like 'feature-charge:%'), '{}'::jsonb) as charges
           from project_runs
-          where id = ${state.run.id} and org_id = ${state.run.orgId ?? null} and project_id = ${state.run.projectId ?? null}
+          where id = ${state.run.id} and project_id = ${state.run.projectId ?? null}
+            and coalesce(org_id, (select w.org_id from projects w where w.id = project_runs.project_id)) is not distinct from ${state.run.orgId ?? null}
           for no key update
         `;
         // A missing scoped run cannot authorize a customer debit.
         if (!run) throw new StaleExecutionError();
         const stale = !run.live || run.execution_generation !== (state.executionGeneration ?? null);
+        // A run winding down (cancel requested) is charged for what it spent but its lease is not renewed.
+        const renew = !stale && !run.winding_down;
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
         const written = await Promise.all(usage.statements);
         const cost = usage.cost(written);
+        // A feature charge's slot (feature-charges.ts raiseFeatureCharge) commits with its usage events, as a progress checkpoint
+        // does: a retried stage reads what was already billed and tops up only the difference. Only slots this flush raises are
+        // written, never lowered, and nothing else of the run's progress or artifacts.
+        const raised = featureChargeSlotsAhead(state.artifactLedger.all(), run.charges ?? {});
+        if (Object.keys(raised).length > 0) {
+          await client`update project_runs set artifacts = coalesce(artifacts, '{}'::jsonb) || ${this.toJson(raised)}::jsonb where id = ${state.run.id}`;
+        }
         // The lease belongs to the run, so a late charge consumes it too, without renewing it.
-        const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, !stale) : undefined;
+        const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, renew) : undefined;
         let spendCheckDue = false;
         if (!leases && !stale && cost > 0) {
           const counter = spendCounterSql(client, state.run.id, client`0`, cost);
@@ -709,13 +734,14 @@ export class PostgresRunLedger implements CheckpointStore {
           `;
           spendCheckDue = row?.due === true;
         }
-        return { stale, lease, spendCheckDue, spent: Number(run.spent_cents) + cost,
+        return { stale, renew, lease, spendCheckDue, spent: Number(run.spent_cents) + cost,
           observe: () => { void usage.observe(this.sql, written); } };
       }), { retryIf: (error) => isTransientNetworkError(error, { includeTimeouts: false }) });
       batch.commit();
       result.observe();
       if (result.stale) throw new StaleExecutionError();
       state.run.spentCents = result.spent;
+      if (!result.renew) return;
       if (result.spendCheckDue) await enforceRunSpend(this.sql, state.run, "checkpoint-interval");
       if (result.lease !== undefined) await this.creditLeases.afterConsume(state.run, result.lease, "checkpoint-interval");
     });
@@ -904,7 +930,7 @@ export class PostgresRunLedger implements CheckpointStore {
           ? client`${state.run.pagesTotal}::bigint` : client`project_runs.pages_total`;
         // A run that is not queued or processing (completed, failed, cancelled, or blocked: never admitted) keeps its status:
         // a late flush must not revive it as processing (migration 0205's liveness rule).
-        const keepStage = client`project_runs.status not in ('queued', 'processing') or project_runs.control_state = 'cancel_requested'`;
+        const keepStage = client`project_runs.status not in ('queued', 'processing') or coalesce(project_runs.control_state, '') in ('cancel_requested', 'cancelled', 'dead-letter')`;
         // Only the run's current execution, while the run is live, writes its map: a terminal, cancelled or
         // dead-lettered run, or a superseded attempt (another execution generation), never puts an overwritten file
         // back. A paused or pause-requested run still takes its in-flight work. With the reference writer the slots go
@@ -1671,8 +1697,11 @@ export class PostgresRunLedger implements CheckpointStore {
             completed_at = now(),
             updated_at = now()
         where run_id = ${state.run.id} and stage_name = ${stage}
+          -- A run that ended completes no stage (migration 0205); a requested cancel still lets the stage in flight finish.
+          and docslurp_assert_run_live(${state.run.id}) = 1
       `,
-    ], { stageBoundary: true, readControlState: options.readControlState, preloadRunState: options.preloadRunState });
+    ], { stageBoundary: true, readControlState: options.readControlState, preloadRunState: options.preloadRunState })
+      .catch((error: unknown) => { throw staleIfRunNotLive(error); });
     // The index stage's own pass is over and its checkpoint persisted the reads: a per-document run charges every completed
     // document still without its Fast charge (the first pass's documents the loop did not index again).
     if (stage === "index" && !state.shard && !state.firstPassShard) await chargeCompletedDocumentsFast(this.sql, state);
@@ -1721,7 +1750,9 @@ export class PostgresRunLedger implements CheckpointStore {
     const increment = options.countFailure === false ? 0 : 1;
     const [counted] = await this.sql<{ ordinary_failures: number }[]>`
       insert into project_run_stage_states (run_id, stage_name, status, attempts, error, stats, started_at, updated_at)
-      values (${state.run.id}, ${stage}, 'failed', 1, ${message}, jsonb_build_object('ordinaryFailures', ${increment}::int), now(), now())
+      select ${state.run.id}, ${stage}, 'failed', 1, ${message}, jsonb_build_object('ordinaryFailures', ${increment}::int), now(), now()
+      -- A run that ended records no stage failure (migration 0205); it is stale.
+      where docslurp_assert_run_live(${state.run.id}) = 1
       on conflict (run_id, stage_name) do update
       set status = 'failed', error = ${message}, updated_at = now(),
           stats = jsonb_set(
@@ -1730,7 +1761,7 @@ export class PostgresRunLedger implements CheckpointStore {
             to_jsonb(coalesce((project_run_stage_states.stats->>'ordinaryFailures')::int, 0) + ${increment}::int)
           )
       returning coalesce((stats->>'ordinaryFailures')::int, 0) as ordinary_failures
-    `;
+    `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
 
     await this.failProcessingDocumentStages(state.run.id, stage, message);
 
