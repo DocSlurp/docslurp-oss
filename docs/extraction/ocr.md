@@ -280,6 +280,34 @@ every eligible run, whatever vision model a project configured.
 - The reader's Markdown passes through vision-extract's own post-processing: HTML tables are rebuilt in the parser VM and
   `$...$` / `$$...$$` math is kept, the conventions the hosted transcription prompts ask for.
 
+## Math page reader
+
+Pages that evidence routing reads only because their math encodings say a read recovers formulas the text layer lost
+(`ocr-authorized:encoding-math-unreadable`: raster strips, glyph outlines, Type 3 bitmap fonts, unmapped math glyphs, or
+dense formulas the text layer flattened; see [Doppler page facts](doppler-page-facts.md#math-and-table-encodings)) can go
+to a dedicated reader before the run's hosted vision route (`DOCSLURP_MATH_PAGE_READER`, off by default). A formula
+specialist reads these pages to LaTeX for a fraction of a general vision model's cost.
+
+- An extractor plugin registers it as `mathPageImageReader`, with the same provider validation and pool registration as
+  the other reader slots. Only one may be registered, and the general page reader is never used in its place: with the
+  flag `on` and no math reader registered (or one that is not ready, or does not implement `estimateJobCostCents`), the
+  worker refuses to start. The host advertises the slot as `supportsMathPageImageReader`.
+- `DOCSLURP_MATH_PAGE_READER_ORG_IDS` limits it to the listed organizations (comma-separated ids) while it is measured;
+  unset, it serves every organization. A malformed id stops the worker even with the reader off.
+- The run conditions are the [vision page reader](#vision-page-reader)'s: plain transcription, a `standard` privacy
+  project, no cost cap, an organization scope, a hosted configured vision route, and a provider-region policy that
+  admits the reader's declared host and operator countries. Only the legacy whole-document read of a PDF with page
+  triage uses it; drawn-content, figure and table-reader pages, page-router groups and page tasks keep the hosted route.
+- A document sends at most its encoding-read cap (`encodingReadPageCap`, the bound routing already put on these reads),
+  within the readers' shared per-document page budget and organization daily cost cap. Planning holds these pages back
+  from fan-out, before the vision reader's, so they are read in batched jobs.
+- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it.
+  Provider cost is recorded at 0 credits under `math-page-reader`, and each page it read is charged one Rich page, as a
+  hosted read of that page would be.
+
+Encoding reads happen only with `DOCSLURP_DOPPLER_PAGE_FACTS=use` and `DOCSLURP_ENCODING_FACTS_ROUTING` on; with routing
+off, no page is a math read and the reader receives nothing.
+
 ## Warm start
 
 A reader VM can take many minutes to boot. When the registered reader implements the optional `warm` capability
@@ -485,6 +513,8 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_PAGE_READER_MAX_PAGES` | `2000` | Most pages one document sends to the page reader (0 to 20000). |
 | `DOCSLURP_PAGE_READER_WARM_MIN_PAGES` | provider's `warm.minPages`, else `500` | Reader pages a run needs in one worker before a reader with `warm` is started; pages go to it only once ready (1 to 1000000, or `off` to wait for the reader as before; see [Warm start](#warm-start)). |
 | `DOCSLURP_VISION_PAGE_READER` | `off` | `all` to read vision-extract's plain page transcription with the page image reader plugin, or a tier word (`fastest`, `balanced`, `smart`); see [Vision page reader](#vision-page-reader). |
+| `DOCSLURP_MATH_PAGE_READER` | `off` | `on` to read math encoding reads with the registered `mathPageImageReader` before the hosted vision route; see [Math page reader](#math-page-reader). |
+| `DOCSLURP_MATH_PAGE_READER_ORG_IDS` | unset (every organization) | Comma-separated organization ids the math page reader serves while it is measured. |
 | `DOCSLURP_OCR_MAX_ATTEMPTS` | `3` | Recogniser attempts per page under `auto` (1 to 7). |
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |

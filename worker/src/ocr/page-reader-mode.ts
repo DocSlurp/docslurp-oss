@@ -4,7 +4,7 @@
  */
 import { effectiveLadder, isPrivateModelUri, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveProviderTarget, ROUTE_TIERS, type PipelineFeatures, type RouteTier, selectOcrRoute, selectVisionTranscriptionRoute, switchDisabled } from "@docslurp/shared";
 
-import { autoScanPageImageReaderProvider, pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
+import { autoScanPageImageReaderProvider, mathPageImageReaderProvider, pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import type { OcrMode } from "./mode.js";
 import { pageReaderWarmMinPages } from "./page-reader-warm.js";
 
@@ -265,6 +265,64 @@ export function assertVisionPageReaderConfiguration(env: NodeJS.ProcessEnv): Vis
   return mode;
 }
 
+
+
+/*
+ * Math page reader (DOCSLURP_MATH_PAGE_READER): the pages evidence routing reads only because their math encodings say a
+ * read recovers formulas the text layer lost (stages/math-page-reader.ts) go to a dedicated, explicitly registered reader
+ * (`mathPageImageReader`) before the run's hosted vision route. Shares the readers' per-document page budget and
+ * organization daily cost cap; a page it does not return goes hosted as without it.
+ */
+export const MATH_PAGE_READER_MODES = ["off", "on"] as const;
+export type MathPageReaderMode = (typeof MATH_PAGE_READER_MODES)[number];
+export const MATH_PAGE_READER_METRIC = "math-page-reader";
+
+/** `DOCSLURP_MATH_PAGE_READER`: `off` (default, also unset) or `on`. Throws on anything else. */
+export function mathPageReaderMode(env: NodeJS.ProcessEnv = process.env): MathPageReaderMode {
+  const raw = env.DOCSLURP_MATH_PAGE_READER?.trim().toLowerCase();
+  if (!raw || raw === "off") return "off";
+  if (raw !== "on") throw new Error(`DOCSLURP_MATH_PAGE_READER must be on or off; got ${JSON.stringify(raw)}`);
+  // DOCSLURP_DISABLE=page-reader (or `ai`) turns every page reader route off, this one included.
+  return switchDisabled(env, "page-reader") ? "off" : "on";
+}
+
+/**
+ * `DOCSLURP_MATH_PAGE_READER_ORG_IDS`: the organizations the math reader serves, comma-separated ids (an evaluation
+ * organization while the reader is measured). Unset or empty: every organization. Throws on a malformed id.
+ */
+export function mathPageReaderOrgIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> | null {
+  const raw = env.DOCSLURP_MATH_PAGE_READER_ORG_IDS?.trim();
+  if (!raw) return null;
+  const ids = raw.split(",").map((id) => id.trim().toLowerCase());
+  const bad = ids.find((id) => !ORG_ID.test(id));
+  if (bad !== undefined) throw new Error(`DOCSLURP_MATH_PAGE_READER_ORG_IDS must be comma-separated organization ids; got ${JSON.stringify(bad)}`);
+  return new Set(ids);
+}
+
+/**
+ * Startup check, run with the OCR mode check. Throws (the worker does not start) when the math page reader is on but
+ * cannot run: an unknown value, a malformed organization scope, no registered math reader (the general page reader is
+ * never used in its place), a reader that is not ready, or one that cannot estimate its job cost.
+ */
+export function assertMathPageReaderConfiguration(env: NodeJS.ProcessEnv): MathPageReaderMode {
+  const mode = mathPageReaderMode(env);
+  const orgs = mathPageReaderOrgIds(env); // malformed scoping stops the worker even with the reader off
+  if (mode === "off") return mode;
+  const provider = mathPageImageReaderProvider();
+  if (!provider) {
+    throw new Error("DOCSLURP_MATH_PAGE_READER=on needs a math page image reader plugin (mathPageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else");
+  }
+  provider.assertConfigured();
+  if (typeof provider.estimateJobCostCents !== "function") {
+    throw new Error("DOCSLURP_MATH_PAGE_READER=on needs a reader that estimates its job cost (estimateJobCostCents); refusing to start");
+  }
+  console.log(
+    `[vision-extract] math-page-reader mode=on provider=${provider.id} orgs=${orgs ? orgs.size : "all"} maxPages=${ocrPageReaderMaxPages(env)} ` +
+      `orgDailyMaxCostCents=${ocrPageReaderOrgDailyMaxCostCents(env)} maxLongEdgePx=${provider.maxLongEdgePx ?? "default"} ` +
+      `warmMinPages=${pageReaderWarmMinPages(provider, env) ?? "off"}`,
+  );
+  return mode;
+}
 
 /**
  * Whether the page image reader may read this project's pages under its privacy mode (design Q14). `standard` (or
