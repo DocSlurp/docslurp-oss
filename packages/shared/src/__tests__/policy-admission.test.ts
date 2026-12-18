@@ -115,15 +115,15 @@ describe("projectPolicyReadable", () => {
     }
   });
 
-  it("reads a detector this build does not know as the database fence does: a run carrying it covers it", () => {
-    // A newer build's detector: the fence admits a run that lists it, so the project is not unreadable here.
-    const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "passport-number"] } };
-    expect(projectPolicyReadable(project)).toBe(true);
-    expect(pipelinePolicyCovers({ piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "passport-number"] } }, project)).toBe(true);
-    expect(pipelinePolicyCovers({ piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn"] } }, project)).toBe(false);
-    // An unknown action or privacy mode stays unreadable (no run can rank above it).
+  it("a detector this build does not know makes the policy unreadable here, though the database fence admits it", () => {
+    // A newer build's detector: this build can neither scan for it nor rank it, so it starts no run (an older API) and
+    // runs none (an older worker), instead of dropping it and indexing text nobody scanned for it.
+    const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "mvidia-badge-id"] } };
+    expect(projectPolicyReadable(project)).toBe(false);
     expect(projectPolicyReadable({ piiPolicy: { enabled: true, action: "quarantine_forever" } })).toBe(false);
     expect(projectPolicyReadable({ privacyMode: "air-gapped" })).toBe(false);
+    // A disabled policy's list is not used.
+    expect(projectPolicyReadable({ piiPolicy: { enabled: false, patterns: ["mvidia-badge-id"] } })).toBe(true);
   });
 
   it("recognises the run admission fence's refusal only", () => {
@@ -136,5 +136,11 @@ describe("projectPolicyReadable", () => {
     expect(publicApiErrorMessage("pii_action_unavailable", { policy: "check_unavailable" })).toMatch(/could not be checked/);
     expect(publicApiErrorMessage("pii_action_unavailable")).not.toMatch(/could not be checked/);
     expect(publicApiErrorMessage("project_policy_unreadable")).toMatch(/save them again/);
+  });
+
+  it("a full re-run waiting for workers keeps its own copy through the public envelope", () => {
+    expect(publicApiErrorMessage("conflict", { category: "full_rerun_workers_updating" })).toMatch(/every worker has updated/);
+    expect(publicApiErrorMessage("unavailable", { category: "full_rerun_check_unavailable" })).toMatch(/could not be checked/);
+    expect(publicApiErrorMessage("conflict", { category: "full_rerun_workers_updating" })).not.toMatch(/privacy|PII/);
   });
 });

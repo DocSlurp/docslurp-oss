@@ -6,7 +6,7 @@ import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
-import { assertRunPolicyCoversProject, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
+import { assertRunPolicyCoversProject, checkRunPolicyLocked, keepUnknownPiiDetectors, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
@@ -587,7 +587,11 @@ export class PostgresRunLedger implements CheckpointStore {
       // terminal, or cancelled, rather than allowing a late snapshot to revive it.
       // Existing artifacts win: a delayed/retried init must never wipe keys
       // (e.g. format-detect's normalizedFormat) written by later stages.
-      const [row] = await this.sql<{ id: string }[]>`
+      // Lock order: the project (FOR SHARE, what the runnable fence's trigger takes) before the run, as a project deletion
+      // takes them; the trigger taking it after the run's row lock could deadlock with that deletion.
+      const [row] = await this.sql.begin(async (tx) => {
+        await tx`select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null} for share`;
+        return await tx<{ id: string }[]>`
         update project_runs set status = 'processing',
           stats = case when project_runs.status = 'processing'
             then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
@@ -604,6 +608,7 @@ export class PostgresRunLedger implements CheckpointStore {
           and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
         returning id
       `;
+      });
       if (!row) throw new StaleExecutionError();
       return;
     }
@@ -2233,6 +2238,9 @@ export class PostgresRunLedger implements CheckpointStore {
     owner: ExecutionOwner,
   ): Promise<{ seededDocuments: number; unavailable: Array<{ documentId: string; reason: string }> }> {
     if (reusedStages.length === 0) return { seededDocuments: 0, unavailable: [] };
+    // The locked check first, in its own short transaction: it waits for a settings save in flight and holds nothing
+    // while the copies run, so a long save can never roll the copies back (it used to time out at commit).
+    await checkRunPolicyLocked(this.sql as never, runId);
     return await this.sql.begin(async (tx) => {
       if (owner.runId !== runId) throw new StaleExecutionError();
       await lockRunProjectKeyShare(tx as never, runId);
@@ -2243,9 +2251,9 @@ export class PostgresRunLedger implements CheckpointStore {
           and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')`;
       if (!eligible) throw new StaleExecutionError();
       const client = tx as unknown as typeof this.sql;
-      // Nothing is seeded for a run whose own policy no longer covers its project's: checked now (unlocked, to fail
-      // before any copy) and again under the project's share lock right before commit, so a tightening that lands during
-      // the copies rolls them all back, without holding the share lock across them.
+      // Nothing is seeded for a run whose own policy no longer covers its project's: checked locked above, now (unlocked,
+      // to fail before any copy) and again right before commit (unlocked), so a tightening committed during the copies
+      // rolls them all back. One committing after that read lands mid-run: the run finishes under its admitted policy.
       await assertRunPolicyCoversProject(client as never, runId);
       const docs = await client<{
         id: string;
@@ -2290,94 +2298,104 @@ export class PostgresRunLedger implements CheckpointStore {
       // and that run's retention purges the copy. Every partial plan re-runs it (stageDataFlow.quarantine.alwaysRerun);
       // an older stored plan that still lists it gets no checkpoint, so this run's quarantine runs.
       const reused = reusedStages.filter((stage) => stage !== "quarantine");
-      for (const doc of docs) {
-        const sourceId = doc.source_id!;
-        const prefix = `${sourceId}:`;
-        // Existing keys win: a retried start must not overwrite artifacts a
-        // stage of this run already wrote.
+      // Set-based: one statement per kind of output for every document, not one per document (10,000 documents seeded in
+      // minutes per document; each statement re-read the source run's whole artifact map). `m` pairs each document with its
+      // source document and source run.
+      const targetIds = docs.map((doc) => doc.id);
+      const sourceIds = docs.map((doc) => doc.source_id!);
+      const sourceRunIds = docs.map((doc) => doc.source_run_id!);
+      const pairs = client`unnest(${targetIds}::text[], ${sourceIds}::text[], ${sourceRunIds}::text[]) as m(target_id, source_id, source_run_id)`;
+      // Existing keys win: a retried start must not overwrite artifacts a stage of this run already wrote. A source key is
+      // `<source document id>:<name>`; it is matched by its first segment (a hash join), then exactly by prefix.
+      await client`
+        with m as (select * from ${pairs}),
+        source_artifacts as (
+          select source.id as source_run_id, artifact.key, artifact.value, split_part(artifact.key, ':', 1) as head
+          from project_runs source
+          cross join lateral jsonb_each(coalesce(source.artifacts, '{}'::jsonb)) as artifact(key, value)
+          where source.id in (select distinct source_run_id from m)
+        )
+        update project_runs target
+        set artifacts = coalesce((
+              select jsonb_object_agg(m.target_id || substr(sa.key, length(m.source_id) + 1), sa.value)
+              from m join source_artifacts sa on sa.source_run_id = m.source_run_id
+                and sa.head = split_part(m.source_id, ':', 1)
+                and left(sa.key, length(m.source_id) + 1) = m.source_id || ':'
+            ), '{}'::jsonb) || coalesce(target.artifacts, '{}'::jsonb),
+            updated_at = now()
+        where target.id = ${runId}
+      `;
+      await client`
+        insert into document_run_stage_states (
+          run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
+          started_at, completed_at, updated_at
+        )
+        select ${runId}, m.target_id, states.stage_name, 'completed', greatest(states.attempts, 1),
+          states.artifact_uri,
+          coalesce(states.stats, '{}'::jsonb) || jsonb_build_object(
+            'reused', true,
+            'reusedFromDocumentId', m.source_id,
+            'reusedFromRunId', m.source_run_id
+          ),
+          null, now(), now(), now()
+        from ${pairs}
+        join document_run_stage_states states on states.document_id = m.source_id
+        where states.status = 'completed'
+          and states.stage_name = any(${reused})
+        on conflict (run_id, document_id, stage_name) do nothing
+      `;
+      if (reused.includes("page-index")) {
         await client`
-          update project_runs target
-          set artifacts = coalesce((
-                select jsonb_object_agg(${`${doc.id}:`}::text || substr(artifact.key, ${prefix.length + 1}), artifact.value)
-                from project_runs source
-                cross join lateral jsonb_each(coalesce(source.artifacts, '{}'::jsonb)) as artifact(key, value)
-                where source.id = ${doc.source_run_id} and left(artifact.key, ${prefix.length}) = ${prefix}
-              ), '{}'::jsonb) || coalesce(target.artifacts, '{}'::jsonb),
-              updated_at = now()
-          where target.id = ${runId}
+          insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+          select gen_random_uuid()::text, m.target_id, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
+          from ${pairs}
+          join document_pages pages on pages.document_id = m.source_id
+          where not exists (select 1 from document_pages existing where existing.document_id = m.target_id)
         `;
-        await client`
-          insert into document_run_stage_states (
-            run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
-            started_at, completed_at, updated_at
-          )
-          select ${runId}, ${doc.id}, states.stage_name, 'completed', greatest(states.attempts, 1),
-            states.artifact_uri,
-            coalesce(states.stats, '{}'::jsonb) || jsonb_build_object(
-              'reused', true,
-              'reusedFromDocumentId', ${sourceId}::text,
-              'reusedFromRunId', ${doc.source_run_id}::text
-            ),
-            null, now(), now(), now()
-          from document_run_stage_states states
-          where states.document_id = ${sourceId}
-            and states.status = 'completed'
-            and states.stage_name = any(${reused})
-          on conflict (run_id, document_id, stage_name) do nothing
-        `;
-        if (reused.includes("page-index")) {
-          await client`
-            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
-            from document_pages pages
-            where pages.document_id = ${sourceId}
-              and not exists (select 1 from document_pages existing where existing.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("embed")) {
-          await client`
-            insert into document_chunks (
-              id, document_id, run_id, user_id, chunk_index, text, heading_path, page_number,
-              token_estimate, metadata, content_hash, pipeline_version, parent_page_id
-            )
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, chunks.user_id, chunks.chunk_index, chunks.text,
-              chunks.heading_path, chunks.page_number, chunks.token_estimate, chunks.metadata,
-              chunks.content_hash, chunks.pipeline_version, target_pages.id
-            from document_chunks chunks
-            left join document_pages source_pages on source_pages.id = chunks.parent_page_id
-            left join document_pages target_pages
-              on target_pages.document_id = ${doc.id} and target_pages.page_number = source_pages.page_number
-            where chunks.document_id = ${sourceId}
-              and not exists (select 1 from document_chunks existing where existing.document_id = ${doc.id})
-          `;
-          await client`
-            update documents set lexical_searchable_at = coalesce(lexical_searchable_at, now())
-            where id = ${doc.id} and exists (select 1 from document_chunks c where c.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("document-summary")) {
-          await client`
-            insert into document_summaries (id, document_id, run_id, user_id, summary)
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, summaries.user_id, summaries.summary
-            from document_summaries summaries
-            where summaries.document_id = ${sourceId}
-              and not exists (select 1 from document_summaries existing where existing.document_id = ${doc.id})
-          `;
-        }
-        if (reused.includes("proposition-index")) {
-          await client`
-            insert into document_propositions (
-              id, document_id, run_id, user_id, chunk_index, text, source_paragraph, token_estimate
-            )
-            select gen_random_uuid()::text, ${doc.id}, ${runId}, props.user_id, props.chunk_index, props.text,
-              props.source_paragraph, props.token_estimate
-            from document_propositions props
-            where props.document_id = ${sourceId}
-              and not exists (select 1 from document_propositions existing where existing.document_id = ${doc.id})
-          `;
-        }
       }
-      await assertRunPolicyCoversProject(client as never, runId, true);
+      if (reused.includes("embed")) {
+        await client`
+          insert into document_chunks (
+            id, document_id, run_id, user_id, chunk_index, text, heading_path, page_number,
+            token_estimate, metadata, content_hash, pipeline_version, parent_page_id
+          )
+          select gen_random_uuid()::text, m.target_id, ${runId}, chunks.user_id, chunks.chunk_index, chunks.text,
+            chunks.heading_path, chunks.page_number, chunks.token_estimate, chunks.metadata,
+            chunks.content_hash, chunks.pipeline_version, target_pages.id
+          from ${pairs}
+          join document_chunks chunks on chunks.document_id = m.source_id
+          left join document_pages source_pages on source_pages.id = chunks.parent_page_id
+          left join document_pages target_pages
+            on target_pages.document_id = m.target_id and target_pages.page_number = source_pages.page_number
+          where not exists (select 1 from document_chunks existing where existing.document_id = m.target_id)
+        `;
+        await client`
+          update documents d set lexical_searchable_at = coalesce(d.lexical_searchable_at, now())
+          where d.id = any(${targetIds}::text[]) and exists (select 1 from document_chunks c where c.document_id = d.id)
+        `;
+      }
+      if (reused.includes("document-summary")) {
+        await client`
+          insert into document_summaries (id, document_id, run_id, user_id, summary)
+          select gen_random_uuid()::text, m.target_id, ${runId}, summaries.user_id, summaries.summary
+          from ${pairs}
+          join document_summaries summaries on summaries.document_id = m.source_id
+          where not exists (select 1 from document_summaries existing where existing.document_id = m.target_id)
+        `;
+      }
+      if (reused.includes("proposition-index")) {
+        await client`
+          insert into document_propositions (
+            id, document_id, run_id, user_id, chunk_index, text, source_paragraph, token_estimate
+          )
+          select gen_random_uuid()::text, m.target_id, ${runId}, props.user_id, props.chunk_index, props.text,
+            props.source_paragraph, props.token_estimate
+          from ${pairs}
+          join document_propositions props on props.document_id = m.source_id
+          where not exists (select 1 from document_propositions existing where existing.document_id = m.target_id)
+        `;
+      }
+      await assertRunPolicyCoversProject(client as never, runId);
       return { seededDocuments: docs.length, unavailable: [] };
     });
   }
@@ -2426,7 +2444,8 @@ function mapRun(row: ProjectRunRow): ProjectRun {
     // The Auto ladder's limits (pipeline.ladder) are applied once here: Auto capped at the fast rung reads as Fast, and
     // chart export below the intelligent rung keeps its free tier. Every stage reads this pipeline. DOCSLURP_DISABLE
     // lowers it last (`ai`: smart runs as balanced without rescue reads; `ai-rescue`; `charts`/`charts-ai`).
-    pipeline: applyKillSwitchesToPipeline(applyLadderLimits(applyPrivateModelMode({ ...applyDefaultVisionOverride(normalizeStoredPipelineFeatures(row.pipeline ?? defaultPipelineFeatures, `run ${row.id}`)), ...runModelModeStamp(row.pipeline) })), process.env),
+    // Detectors this build does not know stay in the list, so the PII scan refuses to run without them (run-policy.ts).
+    pipeline: keepUnknownPiiDetectors(row.pipeline, applyKillSwitchesToPipeline(applyLadderLimits(applyPrivateModelMode({ ...applyDefaultVisionOverride(normalizeStoredPipelineFeatures(row.pipeline ?? defaultPipelineFeatures, `run ${row.id}`)), ...runModelModeStamp(row.pipeline) })), process.env)),
     error: row.error,
     stats: row.stats ?? {},
     artifacts: row.artifacts ?? {},

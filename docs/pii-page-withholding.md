@@ -21,16 +21,30 @@ Under `block_indexing`, the document is still `pii_blocked` when:
 
 ## When a policy change takes effect
 
-Actions rank from least to most strict: `flag_for_review`, `redact_artifacts`, `block_indexing`, `block_document`.
-Privacy modes are ranked the same way. A run's policy may be stricter than its project's but never weaker, and that
-includes a per-upload, URL-ingest or MCP `pipeline.piiPolicy` override. The API refuses a weaker override with
-`409 policy_override_weaker`.
+PII actions rank from least to most strict: `flag_for_review`, `redact_artifacts`, `block_indexing`,
+`block_document`. Privacy modes rank `standard`, `local-only`, `strict-privacy`. A run's policy may be stricter than its
+project's but never weaker. That includes a `pipeline.privacyMode` or `pipeline.piiPolicy` override on an upload, a URL
+ingest, a direct upload session or an extract request; the API refuses a weaker one with `409 policy_override_weaker`.
+The MCP `upload` tool takes no pipeline override at all and answers `400` to one.
 
 A project's policy applies to new runs and reprocesses. Runs already processing finish under the settings they were
-admitted with. A run is checked against its project's current policy at admission, start, resume, retry, reuse of
-earlier outputs, and each range of query-time materialization. A run that fails one of these checks ends with an error
-saying it was admitted under a less strict policy than its project's, and does no further work. Reprocess its
-documents in full to apply the stricter policy.
+admitted with.
+
+A request that would start or restart a run under a policy weaker than the project's is refused, and nothing changes:
+
+- creating a run with a weaker override: `409 policy_override_weaker`;
+- retrying, resuming or recovering a run admitted under a weaker policy, or a partial reprocess that would reuse its
+  outputs: `409 policy_full_reprocess_required`;
+- a project whose stored policy this build cannot rank: `409 project_policy_unreadable` (save the settings again).
+
+A run that reaches one of these points with a policy weaker than the project's fails, with an error saying it was
+admitted under a less strict policy than its project's, and does no further work:
+
+- the worker starting it, or seeding it from earlier outputs;
+- each range of query-time materialization;
+- a run paused for spending, or blocked waiting for credits, when it would resume.
+
+Reprocess its documents in full to apply the stricter policy.
 
 ## Behaviour change for existing projects
 

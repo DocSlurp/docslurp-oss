@@ -358,6 +358,14 @@ export function publicApiErrorMessage(code: ApiErrorCode, details?: ApiErrorDeta
   if (code === "pii_action_unavailable" && details?.policy === "check_unavailable") {
     return "Whether blocking whole documents is available could not be checked right now. Try again shortly. No settings or jobs were saved.";
   }
+  // A deferred-indexing change whose documents need a full re-run (earlier results can't be reused), refused while the
+  // worker fleet cannot run it as a new version (409), or while that can't be checked (503, retryable).
+  if (details?.category === "full_rerun_workers_updating") {
+    return "Some documents need a full re-run, which can start once every worker has updated. Try again in a few minutes. Nothing was changed.";
+  }
+  if (details?.category === "full_rerun_check_unavailable") {
+    return "Whether the full re-run these documents need can start could not be checked right now. Try again shortly. Nothing was changed.";
+  }
   if (code === "project_not_found" && typeof details?.projectSlug === "string") {
     return `No project matching "${details.projectSlug}" was found. Pass a project ID, slug or name from this organization, or omit project to use the default project.`;
   }

@@ -142,18 +142,14 @@ const STRICTEST_RUN_POLICY = {
 } as const;
 
 /**
- * Whether a project's stored privacy and PII policy can be ranked at all. One that even the strictest run cannot cover
- * (an unknown privacy mode or action, a non-object policy, a malformed list) admits no run: callers refuse it up front
- * with `project_policy_unreadable` (save the settings again) rather than as a weaker request.
- *
- * Detector names are compared as strings, as the database fence compares them: a detector this build does not know (one
- * a newer build added) is matched by a run that carries it, so it never makes the project unreadable here while the
- * fence admits such runs. The strictest run therefore carries the project's own detectors besides this build's.
+ * Whether a stored privacy and PII policy can be ranked by this build. One that even the strictest run this build can
+ * produce cannot cover (an unknown privacy mode, action or detector, a non-object policy, a malformed list) admits no
+ * run here: callers refuse it up front with `project_policy_unreadable` (save the settings again) rather than as a weaker
+ * request, and a worker retries the run for a build that reads it (an older worker never runs or drops a detector it
+ * does not know: that would index text nobody scanned for it).
  */
 export function projectPolicyReadable(required: unknown): boolean {
-  const own = patternList(record(record(required)?.piiPolicy)?.patterns, []) ?? [];
-  const patterns = [...new Set([...STRICTEST_RUN_POLICY.piiPolicy.patterns, ...own])];
-  return pipelinePolicyCovers({ ...STRICTEST_RUN_POLICY, piiPolicy: { ...STRICTEST_RUN_POLICY.piiPolicy, patterns } }, required);
+  return pipelinePolicyCovers(STRICTEST_RUN_POLICY, required);
 }
 
 /** The error the run admission fence raises (SQLSTATE 23514) when a run's policy does not cover its project's. */

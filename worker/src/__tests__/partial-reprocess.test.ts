@@ -11,13 +11,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 
 import type { Config } from "../config.js";
 import { Store } from "../db/store.js";
-import { RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
+import { RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError } from "../db/run-policy.js";
 import { Maintenance } from "../db/maintenance.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { runDocumentStage, runDocuments } from "../pipeline/checkpoints.js";
 import type { Stage } from "../pipeline/pipeline.js";
 import { createStageExecution } from "../pipeline/stage-execution.js";
 import { applyParseSource } from "../lib/parse-source.js";
+import { resolvePolicy } from "../stages/pii-detect.js";
 import { resolvePipelineWorkflowStageOrder } from "../temporal/pipeline-workflow-plan.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -406,14 +407,31 @@ describe("partial reprocess", () => {
       const { stages, executed } = recordingStages();
       const execution = createStageExecution({ store, stages, config });
       const error = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }).then(() => null, (caught: unknown) => caught);
-      expect(error).toBeInstanceOf(RunPolicyUnrankableError);
-      expect(error).not.toMatchObject({ nonRetryable: true });
+      // Not retried by the activity's short window: the workflow waits and starts it again for about a worker drain.
+      expect(error).toMatchObject({ type: RUN_POLICY_UNRANKABLE_FAILURE });
+      expect(String((error as Error).message)).not.toMatch(/Reprocess/);
       expect(executed).toEqual([]);
       const [run] = await sql<{ status: string }[]>`select status from project_runs where id = 'run-re'`;
       expect(run?.status).not.toBe("failed");
     } finally {
       await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
     }
+  }, 60_000);
+
+  it("a run naming a detector this worker does not know is never run, and loading it never drops the detector", async () => {
+    // A newer API admitted it (the fence compares detector names as strings); this worker can't scan for the detector.
+    const newer = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "block_document" as const,
+      patterns: ["ssn", "mvidia-badge-id"] } } as unknown as PipelineFeatures;
+    await seedPartialRun(newer, null);
+    const loaded = await store.loadRun("run-re");
+    expect(loaded.pipeline.piiPolicy.patterns).toContain("mvidia-badge-id");
+    // The scan refuses rather than checking only the detectors it knows.
+    expect(() => resolvePolicy(loaded.pipeline)).toThrow(/cannot detect: mvidia-badge-id/);
+    const { stages, executed } = recordingStages();
+    const execution = createStageExecution({ store, stages, config });
+    const error = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }).then(() => null, (caught: unknown) => caught);
+    expect(error).toMatchObject({ type: RUN_POLICY_UNRANKABLE_FAILURE });
+    expect(executed).toEqual([]);
   }, 60_000);
 
   it("a partial run whose project tightened after admission seeds nothing, even with a source under its own policy", async () => {

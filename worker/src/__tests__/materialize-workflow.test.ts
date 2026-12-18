@@ -594,6 +594,58 @@ describe("runMaterializeRange activity", () => {
     }
   });
 
+  it("a run of another kind never reads a document of another project (scope checked before the kind)", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into projects(id, org_id, user_id, name, pipeline) values ('w-weak', 'o1', 'u1', 'Weak', '{"quality":"auto"}') on conflict do nothing;
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'fi-cross', 'o1', 'u1', 'w-weak', 'full-index', 'processing', 'extract', '{"indexingMode":"full"}', 1);`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "fi-cross", kind: "full-index", pipeline: { indexingMode: "full" } as never }, "d1"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "run" });
+    } finally {
+      await db.exec(`delete from project_runs where id = 'fi-cross'; delete from projects where id = 'w-weak'`);
+    }
+  });
+
+  it("a refusal replaces an earlier error, and a refused range reported by the workflow fails the run", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, error)
+        values (100, 'm-prev', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1, 'previous transient range timeout'),
+               (100, 'm-wf', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1, null);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-prev", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused" });
+      await completeMaterializeRun(sql, "m-prev", { indexed: [1], blocked: [], failed: [{ page: 2, reason: "activity-failed" }], costCredits: 0 });
+      const [prev] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-prev'`)).rows;
+      expect(prev).toMatchObject({ status: "failed" });
+      expect(prev!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+      // Only the workflow's failed pages carry the refusal (the row write was lost): still failed, with its error.
+      const reason = `materialize for document d1 was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`;
+      await completeMaterializeRun(sql, "m-wf", { indexed: [1], blocked: [], failed: [{ page: 2, reason }], costCredits: 0 });
+      const [wf] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-wf'`)).rows;
+      expect(wf).toEqual({ status: "failed", error: reason });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id in ('m-prev', 'm-wf')`);
+    }
+  });
+
+  it("an unrankable project fails a range with the failure type the workflow waits out", async () => {
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-wait', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document","patterns":["mvidia-badge-id"]}}'::jsonb where id = 'w';`);
+    try {
+      await expect(runMaterializeRange(deps() as never, input("m-wait", [1])))
+        .rejects.toMatchObject({ type: "RunPolicyUnrankable", nonRetryable: true });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-wait'`);
+    }
+  });
+
   it("a full-index run's range is checked against the project's policy too", async () => {
     const weak = { indexingMode: "full", piiPolicy: { enabled: true, action: "flag_for_review" } };
     await db.exec(`

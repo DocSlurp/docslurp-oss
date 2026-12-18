@@ -120,17 +120,15 @@ it("fails closed on an unknown or malformed project policy", async () => {
   }
 });
 
-it("a detector this build does not know reads as the database fence ranks it, and the worker admits what SQL admits", async () => {
-  // A newer build added a detector to the project's list; this build's TS reads the project as readable (MED-2 version
-  // skew), so a run the fence admitted is not refused by an older worker.
-  const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia_badge_id"] } };
-  const covering = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia_badge_id"] } };
-  const missing = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email"] } };
+it("a detector this build does not know: the fence may admit it, this build reads the policy as unreadable", async () => {
+  // A newer build added the detector. SQL compares names as strings; this build can't scan for it, so it never runs
+  // (or drops) it: the API answers project_policy_unreadable and a worker retries the run for a newer build.
+  const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia-badge-id"] } };
+  const covering = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia-badge-id"] } };
   expect(await sqlCovers(covering, project)).toBe(true);
-  expect(pipelinePolicyCovers(covering, project)).toBe(true);
-  expect(projectPolicyReadable(project)).toBe(true);
-  expect(await sqlCovers(missing, project)).toBe(false);
-  expect(pipelinePolicyCovers(missing, project)).toBe(false);
+  expect(projectPolicyReadable(project)).toBe(false);
+  expect(projectPolicyReadable(covering)).toBe(false);
+  expect(await sqlCovers({ piiPolicy: { enabled: true, action: "block_document", patterns: ["email"] } }, project)).toBe(false);
 });
 
 it("the fence also checks a pipeline rewrite and a move back into queued or processing", async () => {

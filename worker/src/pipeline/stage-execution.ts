@@ -1,4 +1,4 @@
-import { RunPolicyRefusedError } from "../db/run-policy.js";
+import { RUN_POLICY_LOCK_WAIT_FAILURE, RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
 import { boundWorkflowArtifacts } from "../temporal/workflow-artifacts.js";
 import { planDocumentShards, quarantineShardOptions } from "../temporal/document-shards.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
@@ -264,12 +264,20 @@ export function createStageExecution(deps: {
     );
   }
 
-  /** RunPolicyRefusedError is final: the run fails without retrying (Temporal non-retryable). */
+  /**
+   * RunPolicyRefusedError is final: the run fails without retrying (Temporal non-retryable). RunPolicyUnrankableError is
+   * not retried by the activity either: the workflow waits and starts it again for about a worker drain
+   * (RUN_POLICY_UNRANKABLE_FAILURE), long past the activity's own short retry window.
+   */
   async function refuseWeakRunPolicy<T>(work: () => Promise<T>): Promise<T> {
     try {
       return await work();
     } catch (error) {
       if (error instanceof RunPolicyRefusedError) throw ApplicationFailure.nonRetryable(error.message, "RunPolicyRefused");
+      if (error instanceof RunPolicyUnrankableError) throw ApplicationFailure.nonRetryable(error.message, RUN_POLICY_UNRANKABLE_FAILURE);
+      if ((error as { code?: string } | null)?.code === "55P03") {
+        throw ApplicationFailure.nonRetryable(`run policy check kept waiting for its project: ${error instanceof Error ? error.message : String(error)}`, RUN_POLICY_LOCK_WAIT_FAILURE);
+      }
       throw error;
     }
   }
@@ -331,14 +339,15 @@ export function createStageExecution(deps: {
     await store.updateProgress(state, {
       executionGeneration: input.executionGeneration,
       ...(initialQuarantineDemand > 1 ? { shardDemand: initialQuarantineDemand } : {}),
-    }).catch((error: unknown) => {
+    }).catch(async (error: unknown) => {
       // The run admission fence refused to start it: its privacy or PII policy no longer covers the project's. Retrying
       // cannot change that; the run fails now and its documents are reprocessed in full under the project's policy.
+      // Classified again first: a project policy this build cannot rank (changed since the check above) is waited out,
+      // and one that covers again is retried.
       if (isRunPolicyAdmissionRefusal(error)) {
-        throw ApplicationFailure.nonRetryable(
-          `run ${input.runId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`,
-          "RunPolicyRefused",
-        );
+        await refuseWeakRunPolicy(() => store.assertRunPolicyCoversProject(input.runId));
+        // It covers again (the project changed back since): an ordinary retry.
+        throw error;
       }
       throw error;
     });

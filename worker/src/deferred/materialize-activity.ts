@@ -5,7 +5,7 @@ import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
 
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "../db/missing-document.js";
-import { assertRunPolicyCoversProject, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
+import { assertRunPolicyCoversProject, RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
 import { recordMaterializedPageFee, staleStampSql } from "../db/page-base-fee.js";
 import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
 import type { Store } from "../db/store.js";
@@ -45,7 +45,9 @@ export interface MaterializeActivityDeps {
  */
 async function refuseMaterializePolicy(sql: Sql<Record<string, unknown>>, runId: string, documentId: string): Promise<never> {
   const message = `materialize for document ${documentId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`;
-  await sql`update project_runs set error = coalesce(error, ${message}), updated_at = now() where id = ${runId}`;
+  // Replaces an earlier error (a transient range failure): the refusal is what completeMaterializeRun must see.
+  await sql`update project_runs set error = case when coalesce(error, '') like ${`%${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}%`} then error else ${message} end,
+    updated_at = now() where id = ${runId}`;
   throw ApplicationFailure.nonRetryable(message, "RunPolicyRefused");
 }
 
@@ -70,12 +72,6 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   run: R,
   documentId: string,
 ): Promise<R> {
-  // Every kind that reads through here (query, backfill and full-index runs carry their own stored pipeline): checked
-  // against the project's policy as it is now, at every range.
-  if (run.kind !== "materialize") {
-    await assertMaterializeRunPolicy(sql, run.id, documentId);
-    return run;
-  }
   // Query-time reads follow the project's Auto ladder as it is now, never looser: a materialize run carries an older
   // snapshot of the pipeline (pipeline.ladder), so the project's current limits tighten it.
   // Quality is capped at the project's while it has a limit (clampRunLadder), so a source run at Good cannot read past it.
@@ -87,8 +83,8 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   const [own] = await sql<{ empty: boolean; pipeline: unknown; project_id: string | null; org_id: string | null }[]>`
     select (pipeline = '{}'::jsonb) as empty, pipeline, project_id, org_id from project_runs where id = ${run.id}
   `;
-  // Fail closed: a document with no project in its organization (or gone) is never read under a guessed policy, and a
-  // materialize run reads only its own project's documents.
+  // Fail closed, for every run kind: a document with no project in its organization (or gone) is never read under a
+  // guessed policy, and a run reads only its own project's documents (its policy is checked against that project).
   if (!row) {
     const [exists] = await sql<{ id: string }[]>`select id from documents where id = ${documentId}`;
     if (!exists) throw new DocumentNotFoundError(documentId);
@@ -97,6 +93,12 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   if (!own) throw new Error(`materialize run ${run.id} not found`);
   if (own.org_id !== row.org_id || own.project_id !== row.project_id) {
     throw new DocumentOutOfScopeError(documentId, own.org_id !== row.org_id ? "org" : "run");
+  }
+  // Every kind that reads through here (query, backfill and full-index runs carry their own stored pipeline): checked
+  // against the project's policy as it is now, at every range.
+  if (run.kind !== "materialize") {
+    await assertMaterializeRunPolicy(sql, run.id, documentId);
+    return run;
   }
   // The point of effect: whatever path created or resumed this run (a materialize run is inserted already processing,
   // so the admission fence's runnable trigger never sees it), it reads nothing under a policy weaker than the
@@ -151,7 +153,9 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   // The source run may predate a stricter project privacy or PII policy: run under the stricter of the two.
   const raised = raisePipelinePolicy(managed.pipeline, source.project_pipeline);
   const pipeline = applyPrivateModelMode({ ...applyDefaultVisionOverride(raised), ...runModelModeStamp(source.pipeline) });
-  // An unreadable or unknown project policy cannot be raised to: refuse rather than read under a weaker one.
+  // Re-read since the check above: a policy that became unrankable meanwhile is retried, not refused.
+  if (!projectPolicyReadable(source.project_pipeline)) throw new RunPolicyUnrankableError(run.id);
+  // An unknown project policy cannot be raised to: refuse rather than read under a weaker one.
   if (!pipelinePolicyCovers(pipeline, source.project_pipeline)) await refuseMaterializePolicy(sql, run.id, documentId);
   return tighten({ ...run, pipeline });
 }
@@ -170,6 +174,8 @@ export async function runMaterializeRange(deps: MaterializeActivityDeps, input: 
       scope: "document", stageName: "materialize-pages", pushPerformance: () => {},
     }, () => materializeRange(deps, input, result));
   } catch (error) {
+    // A project policy this build cannot rank: the workflow waits and calls again for about a worker drain.
+    if (error instanceof RunPolicyUnrankableError) throw ApplicationFailure.nonRetryable(error.message, RUN_POLICY_UNRANKABLE_FAILURE);
     // The document was deleted while (or before) its pages were materialized: stop cleanly. Retrying would
     // only repeat the foreign-key error; pages already written were billed as they finished, the rest are not.
     // A document outside the run's organization is not a deletion: fail the run loudly, and do not retry.
@@ -332,10 +338,13 @@ export async function completeMaterializeRun(
   // A range refused under the project's policy recorded it on the run (refuseMaterializePolicy): the run failed, whatever
   // other ranges indexed, and keeps that error.
   const refused = `%${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}%`;
+  // The workflow also reports a refused range's pages as failed with the refusal as their reason.
+  const refusedRange = result.failed.find((failure) => failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyRefusedRun));
   await sql`
     update project_runs
-    set status = case when coalesce(error, '') like ${refused} then 'failed' else ${status} end,
-        stage = case when coalesce(error, '') like ${refused} then 'failed' else ${status} end,
+    set status = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,
+        stage = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,
+        error = case when ${refusedRange !== undefined} and coalesce(error, '') not like ${refused} then ${refusedRange?.reason ?? null} else error end,
         pages_total = ${result.indexed.length + result.blocked.length + result.failed.length},
         pages_processed = ${result.indexed.length},
         processed_documents = total_documents,
