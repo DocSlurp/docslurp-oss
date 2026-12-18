@@ -14,7 +14,7 @@ import {
   tenantPipelineEndpointProblems,
   tenantSuppliedEndpointProblem,
 } from "../model-endpoints.js";
-import { visionProfileCatalog } from "../embedding.js";
+import { assertTenantModelEndpointAllowed as assertEmbeddingTenantModelEndpointAllowed, visionProfileCatalog } from "../embedding.js";
 
 /**
  * DocSlurp/app issue 101: a tenant-set model endpoint never receives a platform key, and tenant-set endpoints are
@@ -342,5 +342,14 @@ describe("refusal messages", () => {
     const message = result.success ? "" : result.error.issues.map((issue) => issue.message).join("\n");
     expect(message).toContain("no user info, query or fragment");
     expect(message).not.toContain("must use a loopback host");
+  });
+
+  it.each(["ollama", "vllm", "lmstudio"])("refuses tenant loopback routes for %s by default via embedding export", (provider) => {
+    vi.stubEnv(FLAG, "false");
+    for (const destination of ["http://127.0.0.1:9000/v1", "http://localhost/v1", "http://[::1]/v1"]) {
+      expect(() => assertEmbeddingTenantModelEndpointAllowed(`llm://${provider}/model?baseUrl=${encodeURIComponent(destination)}`)).toThrow("disabled");
+    }
+    vi.stubEnv(FLAG, "true");
+    expect(() => assertEmbeddingTenantModelEndpointAllowed(`llm://${provider}/model`)).not.toThrow();
   });
 });
