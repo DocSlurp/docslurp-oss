@@ -2110,7 +2110,9 @@ export class PostgresRunLedger implements CheckpointStore {
           where id = ${documentId} and exists (select 1 from checkpoint)
           returning 1
           )
-          select current and exists (select 1 from checkpoint) as current from execution
+          -- A document deleted mid-stage took its stage rows with it (cascade): nothing to complete, and no ref written.
+          select current and (exists (select 1 from checkpoint) or not exists (select 1 from documents where id = ${documentId})) as current
+          from execution
         `);
         // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
         if (written?.current !== true) throw new StaleExecutionError();

@@ -197,7 +197,7 @@ function deps(overrides: { quarantineEnabled?: boolean } = {}) {
     store, storage: storage as never, quarantineEnabled: overrides.quarantineEnabled ?? false, heartbeat: () => {},
     runStage: async (stageName: string, documentIds: string[], signal?: AbortSignal) => (await execution.runStage(
       // As the worker host passes it: the batch's own execution (here, the run's current one).
-      { stageName, runId: "r1", executionGeneration: (await store.loadRun("r1")).executionGeneration ?? undefined, totalStages: 4, artifacts: {} },
+      { stageName, runId: "r1", executionGeneration: (await store.loadRun("r1")).executionGeneration as string /* this fixture run has none: null, matched as such */, totalStages: 4, artifacts: {} },
       { signal: signal ?? new AbortController().signal, heartbeat: () => {}, attempt: 1, documentIds, firstPassRun: true, pipelineOverride: firstPassPipeline, progressFromProcessCpu: false },
     )).usage,
   };
@@ -470,7 +470,8 @@ describe("first pass", () => {
 /** The ordinary stage loop after the first pass: an unsharded stage run of a first-pass run. */
 async function loopStage(stageName: string) {
   const execution = createStageExecution({ store, stages: stages(), config: { workerDocConcurrency: 1, workerAdaptiveTuning: false } as Config });
-  await execution.runStage({ stageName, runId: "r1", totalStages: 6, artifacts: {} },
+  // As the worker host passes it: the loop's own execution (here, the run's current one).
+  await execution.runStage({ stageName, runId: "r1", executionGeneration: (await store.loadRun("r1")).executionGeneration as string /* this fixture run has none: null, matched as such */, totalStages: 6, artifacts: {} },
     { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1, firstPassRun: true, progressFromProcessCpu: false });
 }
 const all3 = async (_job: SandboxedPdfBatchJob, emit: (event: SandboxedPdfBatchEvent | Record<string, unknown>) => Promise<void>) => {
@@ -617,8 +618,9 @@ describe("first pass: council #340 regressions", () => {
     await runFirstPassBatch(deps(), { runId: "r1", documentIds: DOCS });
     // The loop's extract-markdown started on every document (startDocumentStage: 'processing') and its worker was
     // stopped before any completed: nothing in memory survives, only the database rows.
-    const interrupted = await loadRunState(store, "r1");
-    for (const id of DOCS) await store.startDocumentStage(interrupted, id, "extract-markdown");
+    const interrupted = await loadRunState(store, "r1", { adoptCurrentExecution: true });
+    // The loop re-runs the first pass's completed (provisional) checkpoint on purpose: it reopens it.
+    for (const id of DOCS) await store.startDocumentStage(interrupted, id, "extract-markdown", { reopenCompleted: true });
     const statuses = await db.query<{ status: string }>(`select status from document_run_stage_states where run_id = 'r1' and stage_name = 'extract-markdown'`);
     expect(statuses.rows.map((row) => row.status)).toEqual(["processing", "processing", "processing"]);
     seen = [];

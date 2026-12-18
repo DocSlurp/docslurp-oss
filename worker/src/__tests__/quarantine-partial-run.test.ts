@@ -94,7 +94,7 @@ describe("an upload with one quarantine refusal and one good file", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const store = new Store(url, 60_000, { poolMax: 1 });
     try {
-      const state = await loadRunState(store, "run-mixed", { totalStages: 1 });
+      const state = await loadRunState(store, "run-mixed", { totalStages: 1, adoptCurrentExecution: true });
       state.docConcurrency = 2;
       let sequence = 0;
       const storage = {
@@ -129,7 +129,7 @@ describe("an upload with one quarantine refusal and one good file", () => {
       expect(healthyDocuments(state).map((document) => document.id)).toEqual(["doc-good"]);
       expect(scanned).toHaveLength(2);
 
-      const fresh = await loadRunState(store, "run-mixed", { totalStages: 1 });
+      const fresh = await loadRunState(store, "run-mixed", { totalStages: 1, adoptCurrentExecution: true });
       await store.completeRun(fresh);
     } finally {
       await store.close();
@@ -194,7 +194,7 @@ describe("scan what we parse (council round 6, R6-H1)", () => {
     const { storage, runner, downloads, scanned, objects } = harness();
     const copyKey = "u1/run-enc/quarantine/doc-enc.scanned.pdf";
     try {
-      const state = await loadRunState(store, "run-enc", { totalStages: 1 });
+      const state = await loadRunState(store, "run-enc", { totalStages: 1, adoptCurrentExecution: true });
       await new QuarantineStage(runner, storage, config).run(state);
       expect(state.documentStage("doc-enc", "quarantine")?.status).toBe("completed");
       expect(scanned).toEqual([expect.stringContaining("k-enc"), "decrypted.pdf"]);
@@ -204,7 +204,7 @@ describe("scan what we parse (council round 6, R6-H1)", () => {
       expect(state.documentStage("doc-enc", "quarantine")?.stats).toMatchObject({ pdfParseCopy: true, pdfParseCopyBytes: scannedCopy.length });
 
       // Every later stage (and the deferred materializer, which loads by id) gets the copy from the loader.
-      const fresh = await loadRunState(store, "run-enc", { totalStages: 1 });
+      const fresh = await loadRunState(store, "run-enc", { totalStages: 1, adoptCurrentExecution: true });
       const document = fresh.documents[0]!;
       expect(document).toMatchObject({ sourceKey: copyKey, parseSourceDecision: "scanned-copy" });
       expect(JSON.stringify(document)).not.toContain("k-enc");
@@ -215,7 +215,7 @@ describe("scan what we parse (council round 6, R6-H1)", () => {
 
       // A retried quarantine (its checkpoint gone) scans the upload again, never its own copy.
       await db.exec(`delete from document_run_stage_states where document_id = 'doc-enc'`);
-      await new QuarantineStage(runner, storage, config).run(await loadRunState(store, "run-enc", { totalStages: 1 }));
+      await new QuarantineStage(runner, storage, config).run(await loadRunState(store, "run-enc", { totalStages: 1, adoptCurrentExecution: true }));
       expect(downloads).toEqual(["k-enc", "k-enc"]);
     } finally {
       await store.close();
@@ -233,10 +233,10 @@ describe("scan what we parse (council round 6, R6-H1)", () => {
     const store = new Store(url, 60_000, { poolMax: 1 });
     const { storage, runner } = harness({ ...clean, status: "infected", signature: "Docslurp.Test.MatrixMarker" });
     try {
-      const state = await loadRunState(store, "run-enc", { totalStages: 1 });
+      const state = await loadRunState(store, "run-enc", { totalStages: 1, adoptCurrentExecution: true });
       expect(state.documents[0]?.parseSourceDecision).toBe("scanned-copy");
       await db.exec(`delete from document_run_stage_states where document_id = 'doc-enc'`);
-      const retry = await loadRunState(store, "run-enc", { totalStages: 1 });
+      const retry = await loadRunState(store, "run-enc", { totalStages: 1, adoptCurrentExecution: true });
       await new QuarantineStage(runner, storage, config).run(retry);
       expect(retry.documentStage("doc-enc", "quarantine")?.status).toBe("failed");
       // Refused: no decision, and nothing may read the upload.

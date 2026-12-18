@@ -51,7 +51,7 @@ async function withStore<T>(fn: (store: Store) => Promise<T>): Promise<T> {
 describe("PII-blocked documents in the run lifecycle", () => {
   it("stay blocked through stage checkpoints and run completion, with a reason", async () => {
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-block", "pii-detect");
     });
 
@@ -71,7 +71,7 @@ describe("PII-blocked documents in the run lifecycle", () => {
     await sink.close();
 
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       expect(state.documents.find((document) => document.id === "d-block")?.status).toBe("pii_blocked");
       await store.completeDocumentStage(state, "d-block", "pii-detect", "", { blocked: true, matchCount: 1 });
       // A later stage starting (it should not, but if it did) cannot flip the status back.
@@ -82,7 +82,7 @@ describe("PII-blocked documents in the run lifecycle", () => {
     });
 
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.completeRun(state);
       expect(state.documents.find((document) => document.id === "d-block")?.status).toBe("pii_blocked");
     });
@@ -133,7 +133,7 @@ describe("PII-blocked documents in the run lifecycle", () => {
         values ('d-rescan', 'o1', 'u1', 'w', 'run-1', 'r.pdf', 'application/pdf', 'k3', 'pii_blocked', 1, '{"pii": {"blocked": true}, "keep": 1}');
     `);
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-rescan", "pii-detect");
     });
     const sink = createPostgresPiiDetectionSink(url);
@@ -158,7 +158,7 @@ describe("PII-blocked documents in the run lifecycle", () => {
         values ('d-pages', 'o1', 'u1', 'w', 'run-1', 'p.pdf', 'application/pdf', 'k5', 'pii_blocked', 5, '{"pii": {"blocked": true}}');
     `);
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-pages", "pii-detect");
     });
     const sink = createPostgresPiiDetectionSink(url);
@@ -239,7 +239,7 @@ describe("PII-blocked documents in the run lifecycle", () => {
       `select lexical_searchable_at is not null as early from documents where id = 'd-early'`,
     )).rows[0]?.early;
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       // Other stages keep the marker; a (re)scan clears it while the status reads 'processing'.
       await store.startDocumentStage(state, "d-early", "page-index");
       expect(await marker()).toBe(true);

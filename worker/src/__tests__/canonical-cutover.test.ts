@@ -56,6 +56,8 @@ describe("canonical cutover", () => {
       artifactLedger: { read: () => undefined },
       setDocumentStage: () => {},
       refreshStats: () => {},
+      // The stage row was seeded in flight with no attempt token (as an earlier release starts it).
+      stageAttemptToken: () => null,
     } as unknown as WorkflowState;
 
     await store.completeDocumentStage(state, "v2", "index", "", {});

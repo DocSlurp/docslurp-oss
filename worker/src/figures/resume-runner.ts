@@ -1060,11 +1060,11 @@ export async function repairFigureSlots(sql: Client, storage: Pick<FigureResumeS
     for (const row of rows) if (!row.has) missing[`${scope.documentId}:${dopplerFigureSlot(row.asset_id)}`] = storage.uri(row.storage_key);
     if (Object.keys(missing).length === 0) return 0;
     // Through the reference writer (migration 20261217T2101): only the missing slots are added (keep_existing) and recorded,
-    // as the run's own execution, read under its row lock. Not live-only: a completed run's figures are repaired too.
+    // as the run's own execution (the writer locks the run row and checks it). Not live-only: a completed run's figures are
+    // repaired too. No row lock here: the writer updates the row itself, and a locking clause would then skip it.
     const [written] = await tx<{ wrote: boolean }[]>`
       select write_run_artifacts(r.id, ${tx.json(missing)}::jsonb, true, false, r.execution_generation) as wrote
-      from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId} and r.project_id = ${scope.projectId}
-      for no key update`;
+      from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId} and r.project_id = ${scope.projectId}`;
     return written?.wrote === true ? Object.keys(missing).length : 0;
   }) as number;
 }

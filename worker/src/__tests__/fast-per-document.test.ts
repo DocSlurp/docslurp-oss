@@ -87,7 +87,8 @@ async function indexDocument(runId: string, documentId: string, options: { reads
       batch.commit();
     }
     for (const page of options.reads ?? []) state.usageLedger.chargeRichPage({ documentId, pageNumber: page, readBy: "page-analysis" });
-    await store.startDocumentStage(state, documentId, "index");
+    // A re-index (retry, the ordinary loop after a first-pass shard) deliberately reopens the completed stage, as runDocumentStage does.
+    await store.startDocumentStage(state, documentId, "index", { reopenCompleted: true });
     if (options.cancelInFlight) await db.query(`update project_runs set control_state = 'cancel_requested' where id = $1`, [runId]);
     await store.completeDocumentStage(state, documentId, "index", "", {});
     // The worker dies right after the completing transaction: no checkpoint follows.

@@ -365,7 +365,9 @@ async function admitBatchDocument(state: WorkflowState, document: Document): Pro
 async function loadFirstPassShard(store: FirstPassStore, input: FirstPassCountInput): Promise<WorkflowState> {
   const state = await loadRunState(store, input.runId, { hydrate: true });
   if ((input.executionGeneration ?? null) !== (state.run.executionGeneration ?? null)) throw new StaleExecutionError();
-  state.executionGeneration = input.executionGeneration;
+  // The batch's execution, just checked against the run: a run with no generation (one created before generations) is
+  // matched explicitly here, never by a state that has none.
+  state.executionGeneration = input.executionGeneration ?? null;
   state.beginShard(input.documentIds);
   return state;
 }
