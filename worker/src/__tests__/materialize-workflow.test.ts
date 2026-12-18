@@ -321,6 +321,8 @@ describe("runMaterializeRange activity", () => {
       expect((error as { type?: string }).type).toBe("StaleExecution");
       expect(writes).not.toHaveBeenCalled();
       expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+      // Nor is its price pinned: the pin runs only once the run is known live.
+      expect((await db.query<{ pinned: boolean }>(`select coalesce(artifacts ? 'run:page-billing-option-class', false) as pinned from project_runs where id = 'm-dead'`)).rows[0]!.pinned).toBe(false);
       await completeMaterializeRun(sql, "m-dead", { indexed: [], blocked: [], failed: [1, 2].map((page) => ({ page, reason: "stale" })), costCredits: 0 });
       await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
       expect(await runRow()).toEqual({ status, control_state: control });
@@ -345,6 +347,59 @@ describe("runMaterializeRange activity", () => {
       expect((error as { type?: string }).type).toBe("StaleExecution");
       expect(writes).not.toHaveBeenCalled();
       expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled', control_state = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["cancelled while processing", `update project_runs set control_state = 'cancelled' where id = 'm-dead'`],
+    ] as const)("a run %s mid-range keeps no lease or heartbeat: the usage flush after the refusal does not restore them", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      const ending: Partial<PageMaterializerOps> = {
+        ...ops,
+        async extractText(d, range) {
+          await db.exec(`${end}; update project_runs set lease_expires_at = null, last_heartbeat_at = null where id = 'm-dead'`);
+          return ops.extractText!(d, range);
+        },
+      };
+      const base = deps({ heartbeat: () => {}, heartbeatIntervalMs: 1 }) as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: ending } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      await new Promise((resolve) => setTimeout(resolve, 50)); // any fire-and-forget heartbeat renewal lands
+      expect((await db.query<{ lease: string | null; beat: string | null }>(`select lease_expires_at as lease, last_heartbeat_at as beat
+        from project_runs where id = 'm-dead'`)).rows[0]).toEqual({ lease: null, beat: null });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled', control_state = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["failed", `update project_runs set status = 'failed' where id = 'm-dead'`],
+    ] as const)("a run %s while it waits for a peer run's pages neither bills the pages the peer indexed nor claims its expired ones", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      // The peer (m2) holds pages 1 and 2; this run waits for them.
+      await claimPages(sql, { documentId: "d1", pages: [1, 2], runId: "m2", ttlSeconds: 600, reason: "query" });
+      const extracted = vi.fn(ops.extractText!);
+      const base = deps({
+        awaitTimeoutMs: 60_000,
+        sleep: async () => {
+          // During the wait: the peer indexes page 1, its claim on page 2 lapses, and this run ends.
+          await markPages(sql, "d1", [1], "indexed", { costCredits: 0, claimedBy: "m2" });
+          await db.exec(`update document_page_states set materialized_by = 'query', fee_billed_run = null where document_id = 'd1' and page_number = 1;
+            update document_page_states set claim_expires_at = now() - interval '1 second' where document_id = 'd1' and page_number = 2;
+            ${end}`);
+        },
+      }) as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: { ...ops, extractText: extracted } } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(extracted).not.toHaveBeenCalled();
+      const pages = (await db.query<{ page_number: number; claimed_by_run: string | null; fee_billed_run: string | null }>(`select page_number, claimed_by_run, fee_billed_run
+        from document_page_states where document_id = 'd1' and page_number in (1, 2) order by page_number`)).rows;
+      expect(pages.map((p) => [p.page_number, p.claimed_by_run === "m-dead", p.fee_billed_run === "m-dead"])).toEqual([[1, false, false], [2, false, false]]);
+      expect((await db.query<{ n: number }>(`select count(*)::int as n from usage_events where run_id = 'm-dead'`)).rows[0]!.n).toBe(0);
     });
   });
 

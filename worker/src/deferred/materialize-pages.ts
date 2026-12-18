@@ -784,7 +784,8 @@ export async function materializePageRange(
       // FOR NO KEY UPDATE, the lock a completion's documents UPDATE takes: this publication (and its page extract finalization)
       // serializes with the document's completion. Lock order: the document row, then its page rows, then extract rows.
       // The run must still be live (migration 0205): a run that was cancelled, blocked, failed or deleted meanwhile publishes no
-      // vector, page or chunk. Checked in the same statement, before any write.
+      // vector, page or chunk. Checked here, before any write, so a run that already ended does no work; checked again under
+      // the run row lock once the vectors are written (below), which is what holds to commit.
       const [exists] = await client`select materialization_generation, source_materialization_blocked, docslurp_assert_run_live(${claimedBy}) as live
         from documents where id = ${documentId} for no key update`;
       if (!exists) throw new DocumentNotFoundError(documentId);
@@ -832,6 +833,11 @@ export async function materializePageRange(
           publishChunks = [];
         }
       }
+      // The liveness check that holds: the run row FOR NO KEY UPDATE from here to commit, the lock any update of the run takes.
+      // A cancel, block or failure that committed while the vectors were written (the check above saw the run live) is read
+      // here and refuses the publication: the transaction rolls back and the written vectors are deleted (catch below). One
+      // that comes later waits for this publication to commit. The billing below takes the same row FOR UPDATE.
+      await client`select docslurp_assert_run_live(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for no key update), ${claimedBy}))`;
       const publishedPages = [...prepared.values()].filter((p) => held.has(p.page));
       await insertPageRows(client, publishedPages.map((p) => ({
         id: `${documentId}-page-${String(p.page).padStart(4, "0")}`, documentId, runId: document.runId, userId: document.userId,

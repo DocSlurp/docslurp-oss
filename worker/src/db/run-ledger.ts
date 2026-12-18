@@ -694,6 +694,9 @@ export class PostgresRunLedger implements CheckpointStore {
   async flushSummaryUsage(state: WorkflowState): Promise<void> {
     await this.queueProgress(state, async () => {
       const batch = state.usageLedger.checkpoint();
+      // The feature-charge slots taken with the batch, before any await: a charge raised meanwhile enqueues its usage after
+      // this checkpoint, so its slot belongs to the next flush, never to this one (the slot would claim usage not written).
+      const slots = { ...state.artifactLedger.all() };
       if (batch.events.length === 0) return;
       const leases = await this.creditLeases.active();
       // Receipt IDs remain stable across attempts, including when a disconnect obscures a commit.
@@ -722,7 +725,7 @@ export class PostgresRunLedger implements CheckpointStore {
         // A feature charge's slot (feature-charges.ts raiseFeatureCharge) commits with its usage events, as a progress checkpoint
         // does: a retried stage reads what was already billed and tops up only the difference. Only slots this flush raises are
         // written, never lowered, and nothing else of the run's progress or artifacts.
-        const raised = featureChargeSlotsAhead(state.artifactLedger.all(), run.charges ?? {});
+        const raised = featureChargeSlotsAhead(slots, run.charges ?? {});
         if (Object.keys(raised).length > 0) {
           // Through the reference writer when present: it merges only these slots and records only them, so the fallback
           // trigger never compares the run's whole map. They are charge counters, never files, and are kept in step with
@@ -956,6 +959,10 @@ export class PostgresRunLedger implements CheckpointStore {
             artifacts = case when ${keepArtifacts} then project_runs.artifacts
               else coalesce(project_runs.artifacts, '{}'::jsonb) || ${this.toJson(artifactDelta)}::jsonb end`
           : client``;
+        // A run that ended (any status but queued or processing, or cancelled or dead-lettered) keeps its lease and heartbeat:
+        // a late flush (a stale settle, a failed materialize range's usage) never makes it look alive again. A run asked to
+        // cancel is still winding down and keeps heartbeating.
+        const ended = client`project_runs.status not in ('queued', 'processing') or coalesce(project_runs.control_state, '') in ('cancelled', 'dead-letter')`;
         const runAssignments = shardDelta
           ? client`
             stage = case when ${keepStage} then project_runs.stage else ${state.stage} end,
@@ -985,9 +992,9 @@ export class PostgresRunLedger implements CheckpointStore {
               ${runAssignments},
               ${progressAssignments}
               pages_processed = least(${pagesTotal}, greatest(project_runs.pages_processed, ${state.run.pagesProcessed})),
-              last_heartbeat_at = case when project_runs.status in ('completed', 'failed') then project_runs.last_heartbeat_at else now() end,
+              last_heartbeat_at = case when ${ended} then project_runs.last_heartbeat_at else now() end,
               lease_expires_at = case
-                when project_runs.status in ('completed', 'failed') then project_runs.lease_expires_at
+                when ${ended} then project_runs.lease_expires_at
                 when project_runs.kind = 'materialize'
                   then greatest(coalesce(project_runs.lease_expires_at, now()), now() + (${this.leaseTtlMs} * interval '1 millisecond'))
                 else now() + (${this.leaseTtlMs} * interval '1 millisecond') end,
@@ -1004,9 +1011,9 @@ export class PostgresRunLedger implements CheckpointStore {
               ${runAssignments},
               ${progressAssignments}
               pages_processed = least(${pagesTotal}, greatest(project_runs.pages_processed, ${state.run.pagesProcessed})),
-              last_heartbeat_at = case when project_runs.status in ('completed', 'failed') then project_runs.last_heartbeat_at else now() end,
+              last_heartbeat_at = case when ${ended} then project_runs.last_heartbeat_at else now() end,
               lease_expires_at = case
-                when project_runs.status in ('completed', 'failed') then project_runs.lease_expires_at
+                when ${ended} then project_runs.lease_expires_at
                 when project_runs.kind = 'materialize'
                   then greatest(coalesce(project_runs.lease_expires_at, now()), now() + (${this.leaseTtlMs} * interval '1 millisecond'))
                 else now() + (${this.leaseTtlMs} * interval '1 millisecond') end,
@@ -1687,18 +1694,23 @@ export class PostgresRunLedger implements CheckpointStore {
     state.refreshStats();
 
     const progress = await this.writeProgress(state, (client) => [
+      // A run that ended completes no stage (migration 0205); a requested cancel still lets the stage in flight finish. The
+      // check runs in the statement's own select, so it holds even when no stage row matches (a filter on the update's rows
+      // would never be evaluated for zero rows).
       client`
-        update project_run_stage_states
-        set status = 'completed',
-            artifact_uri = ${artifactUri || null},
-            stats = ${this.toJson(stats)}::jsonb,
-            error = null,
-            completed_at = now(),
-            updated_at = now()
-        where run_id = ${state.run.id} and stage_name = ${stage}
-          -- A run that ended completes no stage (migration 0205); a requested cancel still lets the stage in flight finish.
-          -- Only for the run's own execution, read under the run lock (DS001 otherwise).
-          and docslurp_assert_run_live(${fencedRunId(client, state.run.id, generation)}) = 1
+        with live as materialized (select docslurp_assert_run_live(${fencedRunId(client, state.run.id, generation)}) as ok),
+        done as (
+          update project_run_stage_states
+          set status = 'completed',
+              artifact_uri = ${artifactUri || null},
+              stats = ${this.toJson(stats)}::jsonb,
+              error = null,
+              completed_at = now(),
+              updated_at = now()
+          where run_id = ${state.run.id} and stage_name = ${stage} and (select ok from live) = 1
+          returning 1
+        )
+        select (select ok from live) as live, (select count(*) from done) as completed
       `,
     ], { stageBoundary: true, readControlState: options.readControlState, preloadRunState: options.preloadRunState })
       .catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });

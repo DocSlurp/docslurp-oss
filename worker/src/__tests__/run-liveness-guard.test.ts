@@ -349,3 +349,67 @@ it("late usage of a run stored without an org (its project's org) is settled, no
   });
   expect((await db.query<{ n: number }>(`select count(*)::int as n from usage_events where run_id = 'run-legacy'`)).rows[0]?.n).toBe(1);
 });
+
+it("a run that ended completes no run stage even when it has no stage row to complete", async () => {
+  await db.exec(`delete from project_run_events where run_id = 'run-gone'`);
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await db.exec(`update project_runs set status = 'cancelled', control_state = 'cancelled', lease_expires_at = null where id = 'run-gone'`);
+    await expect(store.completeRunStage(live, "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+    await store.flushRunEvents();
+  });
+  expect(await state()).toMatchObject({ runStages: 0 });
+  expect((await db.query<{ n: number }>(`select count(*)::int as n from project_run_events where run_id = 'run-gone' and event_type = 'stage.completed'`)).rows[0]?.n).toBe(0);
+  expect((await db.query<{ lease: string | null }>(`select lease_expires_at as lease from project_runs where id = 'run-gone'`)).rows[0]?.lease).toBeNull();
+});
+
+it("a late progress flush never restores the lease or heartbeat of a run that ended; a run winding down keeps heartbeating", async () => {
+  const lease = async () => (await db.query<{ lease: string | null; beat: string | null }>(`select lease_expires_at as lease, last_heartbeat_at as beat from project_runs where id = 'run-gone'`)).rows[0];
+  for (const [status, control] of [["cancelled", "cancelled"], ["blocked", null], ["processing", "cancelled"], ["processing", "dead-letter"], ["failed", null]] as const) {
+    await db.exec(`update project_runs set status = '${status}', control_state = ${control === null ? "null" : `'${control}'`},
+      lease_expires_at = null, last_heartbeat_at = null where id = 'run-gone'`);
+    await withStore(async (store) => {
+      const live = await loadRunState(store, "run-gone");
+      await store.updateProgress(live);
+    });
+    expect({ status, control, ...(await lease()) }).toEqual({ status, control, lease: null, beat: null });
+  }
+  await db.exec(`update project_runs set status = 'processing', control_state = 'cancel_requested', lease_expires_at = null, last_heartbeat_at = null where id = 'run-gone'`);
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await store.updateProgress(live);
+  });
+  expect(await lease()).toMatchObject({ lease: expect.anything(), beat: expect.anything() });
+});
+
+it("a summary usage flush stores only the feature-charge slots whose usage it writes, even when a charge is raised meanwhile", async () => {
+  await db.exec(`delete from usage_events where run_id = 'run-gone'; update project_runs set artifacts = '{}'::jsonb where id = 'run-gone'`);
+  const manifest = { id: "d-gone", pageCount: 25, pageCountSource: "counted" as const };
+  const stored = async () => (await db.query<{ slots: Record<string, string> | null; cents: number }>(`select
+      (select jsonb_object_agg(key, value) from project_runs, jsonb_each_text(artifacts) where id = 'run-gone' and key like 'feature-charge:%') as slots,
+      (select coalesce(sum(cost_cents), 0)::float8 from usage_events where run_id = 'run-gone' and metric = 'feature-structured-fields') as cents`)).rows[0]!;
+  // The settle path ignores a stale verdict (this state owns no execution); the usage and slots commit either way.
+  const settle = (flush: Promise<void>) => flush.catch((error: unknown) => { if (!(error instanceof StaleExecutionError)) throw error; });
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    chargeDocumentFeature(live, manifest, "structuredFields", { read: 9, total: 25 });
+    // A concurrent window finishes after the flush took its usage batch and before its transaction reads the slots.
+    const leases = store.creditLeases;
+    const active = leases.active.bind(leases);
+    let raised = false;
+    leases.active = async () => {
+      if (!raised) { raised = true; chargeDocumentFeature(live, manifest, "structuredFields", { read: 17, total: 25 }); }
+      return active();
+    };
+    await settle(store.flushSummaryUsage(live));
+    // The worker stops here (a crash before the next flush): the stored slot still matches the usage written.
+    const first = await stored();
+    expect(Object.values(first.slots ?? {}).map(Number)).toEqual([expect.closeTo(featureCredits("structuredFields", 9), 9)]);
+    expect(first.cents).toBeCloseTo(featureCredits("structuredFields", 9), 9);
+    // A retry (or the next flush) bills the rest once.
+    await settle(store.flushSummaryUsage(live));
+    for (const read of [8, 16, 25]) chargeDocumentFeature(live, manifest, "structuredFields", { read, total: 25 });
+    await settle(store.flushSummaryUsage(live));
+  });
+  expect((await stored()).cents).toBeCloseTo(featureCredits("structuredFields", 25), 9);
+});
