@@ -152,6 +152,18 @@ export function projectPolicyReadable(required: unknown): boolean {
   return pipelinePolicyCovers(STRICTEST_RUN_POLICY, required);
 }
 
+/** The setting the explicit project settings edit sets (transaction-local) to the project id (migration 0206). */
+export const PROJECT_POLICY_EDIT_SETTING = "docslurp.pii_policy_edit";
+
+/**
+ * The error migration 0206 raises (SQLSTATE 23514) when a write that is not the explicit settings edit would change a
+ * project's stored privacy mode or PII policy: answered as `project_policy_unreadable` (409), nothing written.
+ */
+export function isProjectPolicyEditRefusal(error: unknown): boolean {
+  const e = error as { code?: unknown; message?: unknown } | null;
+  return e?.code === "23514" && typeof e.message === "string" && e.message.includes("privacy or PII policy changed outside a policy edit");
+}
+
 /** The error the run admission fence raises (SQLSTATE 23514) when a run's policy does not cover its project's. */
 export function isRunPolicyAdmissionRefusal(error: unknown): boolean {
   const e = error as { code?: unknown; message?: unknown } | null;
