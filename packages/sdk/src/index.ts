@@ -31,11 +31,17 @@ export type JsonObject = Record<string, unknown>;
 export type IndexingMode = "full" | "map" | "visual";
 
 /**
- * Processing quality (`pipeline.quality`): `fastest` (default) reads each file with its native reader and sends only
- * scanned pages and images to OCR, never to a vision model (with `readScans: false` they are kept as page images and
- * not read, the lowest price); `smartest` reads each file with its native reader and sends scans, images and hard math,
- * layouts or fonts to a vision model. `smartest` above the project's quality needs project editor rights or an API key
- * with the `pipeline:billed-features` scope. Prices: https://docslurp.io/pricing
+ * Extraction option for a request (`pipeline.quality`): `native` (default) reads the text layer and structure of
+ * digital files and keeps scans and images as page images, not read (lowest price); `ocr` adds OCR for scanned PDF
+ * pages and image files, and a second read of table regions on PDF pages (where the deployment enables it); `vision` sends every page that needs a read
+ * (scans, images, hard math, layouts or fonts) to a vision model. `vision` above the project's option needs project
+ * editor rights or an API key with the `pipeline:billed-features` scope. Prices: https://docslurp.io/pricing
+ */
+export type ExtractionOption = "native" | "ocr" | "vision";
+
+/**
+ * The stored quality level the API reads back (`project.extraction.quality`): `fastest` covers Native and OCR
+ * (`readScans` tells them apart), `smartest` is Vision. Also accepted on input as `native`/`ocr` and `vision`.
  */
 export type Quality = "fastest" | "smartest";
 
@@ -54,8 +60,8 @@ export type Visuals = "none" | "figures" | "charts" | "charts-ai";
  */
 export type LegacyQualityMode = "fast" | "auto" | "good" | "balanced" | "smart";
 
-/** A quality value the API accepts: {@link Quality}, or a deprecated {@link LegacyQualityMode} word. */
-export type QualityMode = Quality | LegacyQualityMode;
+/** A quality value the API accepts: an {@link ExtractionOption}, a stored {@link Quality}, or a deprecated {@link LegacyQualityMode} word. */
+export type QualityMode = ExtractionOption | Quality | LegacyQualityMode;
 
 /** A deprecated request field the server mapped (its `Deprecation: true` response carries these in `warnings`). */
 export type DeprecatedFieldWarning = { code: "deprecated_field"; field: string; replacement: string; message: string };
@@ -701,7 +707,7 @@ export type UploadOptions = RequestOptions & {
   /** Folder path for a single-file or streamed upload. Use UploadFileInput.path for several files. */
   path?: string;
   indexingMode?: IndexingMode;
-  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (fastest by default). */
+  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
   /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;
@@ -748,7 +754,7 @@ export type UploadInput = {
   idempotencyKey?: string;
   /** Stamp these documents with an indexing mode instead of the project's. */
   indexingMode?: IndexingMode;
-  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (fastest by default). */
+  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
   /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;
@@ -834,7 +840,7 @@ export type UploadUrlsInput = {
   tags?: string[];
   idempotencyKey?: string;
   indexingMode?: IndexingMode;
-  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (fastest by default). */
+  /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
   /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;

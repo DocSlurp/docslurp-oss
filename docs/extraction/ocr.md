@@ -329,7 +329,7 @@ supports it) bill every page at their option's class whatever reads it: the read
 is priced at the option class, with no output-token units and no extra charge for an escalation. The rules below describe
 runs on per-read pricing (started earlier, or with `DOCSLURP_OPTION_PAGE_PRICING=off`).
 
-- OCR reads bill as Scan pages (page class `ocr`, `ingest-page-ocr`): one flat Scan page per page and run, however long
+- OCR reads bill as OCR pages (page class `ocr`, `ingest-page-ocr`): one flat OCR page per page and run, however long
   its text. Pages a vision model reads bill as Vision pages (`rich`), pages left to their text layer as Text pages (`fast`).
   OCR reads are those of the OCR route: the engine (`page-ocr`, `pdf-ocr`, the native engine's `ocr-native-pdf`), the
   page reader (`ocr-page-reader`) and `hosted` mode (`hosted-ocr`). A vision model's read of a page bills Vision.

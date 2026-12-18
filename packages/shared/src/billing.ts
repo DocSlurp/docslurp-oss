@@ -610,16 +610,28 @@ export const pageClassSchema = z.enum(["text", "complex", "scanned"]);
 /**
  * Estimator (pricing) profiles: how a run reads its pages, which is what a page costs.
  *
- * - `fast`: the text layer only (Fastest with Read scans off): every page bills Text.
- * - `fastest`: the text layer, OCR for scans and image pages (never a vision model): Text to Scan.
- * - `smartest`: the text layer, the vision model for every page it cannot carry: Text to Vision.
+ * - `fast` (canonical tier `native`): native file and vector parsers only (digital text, tables, Office/vector charts): every page bills Native.
+ * - `fastest` (canonical tier `ocr`): native readers first, OCR for scanned PDF pages and image files, and a second read of table
+ *   regions on PDF pages where the deployment enables it: every page bills OCR.
+ * - `smartest` (canonical tier `vision`): native readers first, a vision model for handwriting, stylized fonts, infographics, raster charts and complex layouts: every page bills Vision.
  * - `visual`: every page read by a model (visual indexing embeds every page image): Vision.
  *
- * The retired words are read as their profile: `auto` and `balanced` as `fastest`, `good` and `smart` as `smartest`.
+ * Canonical (`native`, `ocr`, `vision`) and retired words (`auto`, `balanced`, `good`, `smart`) map onto their profile. The
+ * profile id `fastest` is OCR here, and a quote reads a bare `fastest` this way. As an ingest request word, `fastest`
+ * without `readScans` is Native, so clients send `native` (or `fast`) and `ocr` (or `fastest` with `readScans: true`) to
+ * quote exactly what an upload runs.
  */
 export const PIPELINE_PROFILE_IDS = ["fast", "fastest", "smartest", "visual"] as const;
 export type PipelineProfileId = (typeof PIPELINE_PROFILE_IDS)[number];
-const RETIRED_PROFILE_WORDS: Readonly<Record<string, PipelineProfileId>> = { auto: "fastest", balanced: "fastest", good: "smartest", smart: "smartest" };
+const RETIRED_PROFILE_WORDS: Readonly<Record<string, PipelineProfileId>> = {
+  native: "fast",
+  ocr: "fastest",
+  vision: "smartest",
+  auto: "fastest",
+  balanced: "fastest",
+  good: "smartest",
+  smart: "smartest",
+};
 export const pipelineProfileIdSchema = z.preprocess(
   (value) => (typeof value === "string" && value in RETIRED_PROFILE_WORDS ? RETIRED_PROFILE_WORDS[value] : value),
   z.enum(PIPELINE_PROFILE_IDS),
@@ -670,14 +682,14 @@ export type QualityModeInfo = {
 };
 
 /**
- * What each pricing profile does, in customer words. The public choice is QUALITY_MODE_ORDER (Fastest, Smartest);
- * `fast` is Fastest with Read scans off and `visual` is visual indexing. Prices come from the pricing provider
+ * What each pricing profile does, in customer words: `fast` is Native, `fastest` is OCR, `smartest` is Vision and
+ * `visual` is visual indexing. Prices come from the pricing provider
  * (`qualityModeInfo`).
  */
 export const QUALITY_MODES: Record<PipelineProfileId, Pick<QualityModeInfo, "id" | "label" | "description">> = {
-  fast: { id: "fast", label: "Fastest, scans not read", description: "Native readers only. Scanned pages and images are kept as page images, not read." },
-  fastest: { id: "fastest", label: "Fastest", description: "Native readers first; only scanned pages and images are read, by OCR. No vision model." },
-  smartest: { id: "smartest", label: "Smartest", description: "Native readers first; a vision model reads scans, images and hard math, layouts or fonts." },
+  fast: { id: "fast", label: "Native", description: "The text layer and structure of digital files, text-layer tables included. Scanned pages and images are kept as page images, not read." },
+  fastest: { id: "fastest", label: "OCR", description: "OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are read by OCR, and table regions on PDF pages get a second read where the deployment enables it (DOCSLURP_TABLE_REGION_READS)." },
+  smartest: { id: "smartest", label: "Vision", description: "A vision model reads every page that needs a read: scans, images and hard math, layouts or fonts." },
   visual: { id: "visual", label: "Visual indexing", description: "A model reads every page image for visual search." },
 };
 

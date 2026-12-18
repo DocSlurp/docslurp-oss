@@ -45,7 +45,7 @@ import { fromEnv } from "../config.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import type { Document, ProjectRun } from "../models.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
-import { EmbedStage } from "../stages/embed.js";
+import { EmbedStage, embeddingPageCompletions } from "../stages/embed.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
@@ -213,5 +213,22 @@ describe("EmbedStage chunk preamble modes", () => {
     const off = await embedOnce({}, ["doc"], { contextualChunkPreambles: false });
     expect(off.calls.preamble).toBe(0);
     expect(off.artifact.chunks.some((chunk) => chunk.text.startsWith("Document:"))).toBe(false);
+  });
+});
+
+describe("embedding page completion", () => {
+  it("waits for every chunk of a page, including overlap across windows", () => {
+    expect(embeddingPageCompletions([
+      { pageNumber: 1, pageNumbers: [1, 2] },
+      { pageNumber: 2 },
+      { pageNumbers: [2, 3] },
+      { pageNumber: 4 },
+    ], [{ chunkIndexes: [0, 1] }, { chunkIndexes: [2, 3] }])).toEqual([[1], [2, 3, 4]]);
+  });
+
+  it("does not invent physical pages for unanchored or invalid chunks", () => {
+    expect(embeddingPageCompletions([
+      { pageNumber: null }, { pageNumbers: [0, -1, 1.5, 8, 8] },
+    ], [{ chunkIndexes: [0] }, { chunkIndexes: [1] }])).toEqual([[], [8]]);
   });
 });

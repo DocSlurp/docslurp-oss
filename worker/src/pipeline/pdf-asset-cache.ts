@@ -371,6 +371,12 @@ export interface RasterPageArtifact {
    * fitted upload (the VM's JPEG of it, rasterFit) is marked too: it is only ever passed on, never decoded here.
    */
   customerOriginal?: boolean;
+  /**
+   * Set only for an image upload a caller asked to bound (`rasterFit.boundToEdge`) and the VM fitted: the long edge, in
+   * pixels, the returned image is known not to exceed, from the fit's validated result. Absent whenever no VM fit
+   * established it (no fit provider in local development, a PDF, no bound asked).
+   */
+  longEdgeBoundPx?: number;
 }
 
 type RasterStorage = Pick<ArtifactStore, "objectSize" | "putBytes" | "uri"> & Partial<Pick<ArtifactStore, "getBytes">>;
@@ -714,7 +720,16 @@ export class PdfRasterCache {
      * The worker never decodes it. `recordUsage` receives the VM's spend; without it the spend goes to the enclosing stage's
      * usage ledger (recordRasterFitUsage). PDF renders are never fitted here.
      */
-    rasterFit?: { recordUsage?: (event: UsageEvent) => void };
+    rasterFit?: {
+      recordUsage?: (event: UsageEvent) => void;
+      /**
+       * Always fit the upload to `maxLongEdgePx` in the VM, whatever its header says (by default only the hard cap triggers a
+       * fit), and report the bound on the result (`longEdgeBoundPx`). For a read priced at a size measured at that edge (Auto's
+       * compact image table reads): the bound rests on the VM's validated output, never on the customer's own header, and
+       * the worker still never decodes the image.
+       */
+      boundToEdge?: true;
+    };
     /** Only for published PDF page images. Internal rasters use their existing PNG cache. */
     webpEffort?: 1 | 6;
     /** Look up existing rasters without rendering a cache miss. */
@@ -744,6 +759,8 @@ export class PdfRasterCache {
     const maxBytes = target.maxBytes;
     const fitAvailable = args.rasterFit !== undefined && (imageDownscaleProvider() !== null || vmOnlyParsing());
     const fitEdge = target.targetLongEdgePx;
+    // A caller bounding the image to its own edge always gets the VM's fit at that edge; otherwise only the hard cap fits.
+    const boundToEdge = args.rasterFit?.boundToEdge === true && maxLongEdgePx !== undefined;
     // Keyed by encoding, target edge and byte budget: a derivative made for other bounds is never served in their place.
     const fitDir = `fit-${target.encoding}-edge${fitEdge}-max${maxBytes}`;
     const fitKey = `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${fitDir}/page-1.jpg`;
@@ -751,7 +768,10 @@ export class PdfRasterCache {
     // storage call; a fitted JPEG already cached is reused with no source read; otherwise the bounded header read decides.
     let fitReason: RasterFitReason | null = null;
     let cachedFit: number | null = null;
-    if (!isPdf && fitAvailable) {
+    if (!isPdf && fitAvailable && boundToEdge) {
+      cachedFit = await this.storage.objectSize(fitKey);
+      fitReason = cachedFit !== null ? "cached" : "bound";
+    } else if (!isPdf && fitAvailable) {
       const memo = this.memoizedFitReason(args.document, target.triggerLongEdgePx, maxBytes);
       if (memo !== null) cachedFit = await this.storage.objectSize(fitKey);
       fitReason = memo !== undefined ? memo
@@ -990,6 +1010,8 @@ export class PdfRasterCache {
         sizeBytes: generatedPage?.sizeBytes ?? existing.get(pageNumber) ?? 0,
         cacheHit: existing.get(pageNumber) !== null,
         ...(isPdf ? {} : { customerOriginal: true }),
+        // Fitted in the VM at fitEdge (its output validated, cached under a key that names the edge): never the header's word.
+        ...(!isPdf && boundToEdge && fit ? { longEdgeBoundPx: fitEdge } : {}),
         mimeType: webpEffort && key.endsWith(".png") ? "image/png" : outputMimeType,
         engine: isPdf ? engineName : undefined,
         // A long-edge cap lowers each page's DPI from its own size: the requested DPI would mis-scale coordinates, so a

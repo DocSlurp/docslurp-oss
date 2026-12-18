@@ -194,6 +194,24 @@ export function readAutoTextTableReads(env: NodeJS.ProcessEnv = process.env): bo
   return true;
 }
 
+export const AUTO_IMAGE_TABLE_READS_ENV = "DOCSLURP_AUTO_IMAGE_TABLE_READS";
+
+/**
+ * DOCSLURP_AUTO_IMAGE_TABLE_READS: `on` lets an uploaded PNG or JPEG's whole-frame Auto table region take the compact,
+ * VM-bounded table read (fitted to the Auto long edge, then read once). Default `off`: an uploaded image's table region is
+ * read as before. Scanned PDF pages' compact reads do not depend on it. Anything else is `off`, with one warning.
+ */
+export function autoImageTableReadsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[AUTO_IMAGE_TABLE_READS_ENV]?.trim().toLowerCase();
+  if (!value || value === "off") return false;
+  if (value === "on") return true;
+  if (!warned.has(`auto-image:${value}`)) {
+    warned.add(`auto-image:${value}`);
+    console.warn(`[table-region] unknown ${AUTO_IMAGE_TABLE_READS_ENV}=${value.slice(0, 32)}; using off`);
+  }
+  return false;
+}
+
 export const AUTO_TABLE_READ_LONG_EDGE_ENV = "DOCSLURP_AUTO_TABLE_READ_LONG_EDGE";
 /**
  * Longest edge, in pixels, of the page image an Auto whole-page table read (sources `text` and `scan`) sends. A smaller

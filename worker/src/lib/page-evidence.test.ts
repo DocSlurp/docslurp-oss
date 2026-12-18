@@ -3,9 +3,10 @@
  * the cross-path parity the module exists for: classify-route and the v2 router read the same page the same way on table,
  * unknown and low confidence.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PageTable } from "@docslurp/shared";
 
+import { acceptSandboxedPdfResult, sandboxedPdfLayoutFacts, sandboxedPdfLayoutWalkerUnknown, type SandboxedPdfJob } from "../extractors/plugins.js";
 import { DOPPLER_TABLE_FLAGS, dopplerFlagBit, encodingRouteFromFlags } from "./doppler-encoding-facts.js";
 import { parseDopplerPageFacts, withoutWalkerParityFacts, type DopplerPageFactsDocument } from "./doppler-page-facts.js";
 import {
@@ -14,6 +15,8 @@ import {
   routerTablePaths, routerTableRuleScore, settleGrids, textLayerGarbled, textLayerUnreliable, type PageEvidence,
 } from "./page-evidence.js";
 import { documentEvidenceFromDoppler, settleUnknownGrids } from "./page-evidence-doppler.js";
+import { MAX_LAYOUT_PAGES, collectPageLayoutFacts } from "./page-layout-evidence.js";
+import { pageLayoutWalkerUnknown, parsePageLayoutFacts } from "./page-layout-facts.js";
 import { pageInputFromEvidence, pageInputsFromEvidence } from "../routing/page-input.js";
 import { assessAttention } from "../routing/attention.js";
 import { DEFAULT_PLANNER_CONFIG, needsFromFeatures, rolesForPage } from "../routing/planner.js";
@@ -321,5 +324,91 @@ describe("cross-path parity: classify-route and the v2 router read a page the sa
     const evidence = pageEvidenceFromProbeRow(row);
     expect(evidence.grids.state).toBe("unmeasured");
     expect(routerTableRuleScore(evidence)).toBe(3);
+  });
+});
+
+describe("page layout facts: invisible-layer evidence (council #340 C7)", () => {
+  it("keeps a valid invisible word count and text-layer kind, drops anything else as unknown", () => {
+    const facts = parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: [
+      { pageNumber: 1, known: true, words: 40, invisibleWords: 40, textLayer: "invisible" },
+      { pageNumber: 2, known: true, words: 0, invisibleWords: -1, textLayer: "weird" },
+      { pageNumber: 3, known: true, words: 5, invisibleWords: 1.5, textLayer: "mixed" },
+    ] });
+    expect(facts.get(1)).toMatchObject({ words: 40, invisibleWords: 40, textLayer: "invisible" });
+    expect(facts.get(2)).not.toHaveProperty("invisibleWords");
+    expect(facts.get(2)).not.toHaveProperty("textLayer");
+    expect(facts.get(3)).not.toHaveProperty("invisibleWords");
+    expect(facts.get(3)?.textLayer).toBe("mixed");
+  });
+});
+
+describe("layout walker whole-file reasons (walkerUnknown)", () => {
+  const walkerPage = { pageNumber: 1, known: true, words: 3, tables: [], grids: null, tableCoverage: null, images: null };
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reads a fixed slug and a bounded page count, and counts any other slug as other", () => {
+    for (const reason of ["page-tree-count", "page-tree-shared", "page-tree-kid", "encrypted", "time-budget"]) {
+      expect(pageLayoutWalkerUnknown({ version: "pdf-layout-facts@1", pages: [], walkerUnknown: { reason, pages: 12 } }, 20)).toEqual({ reason, pages: 12 });
+    }
+    expect(pageLayoutWalkerUnknown({ version: "pdf-layout-facts@1", pages: [], walkerUnknown: { reason: "<script>alert(1)</script>", pages: 2 } }))
+      .toEqual({ reason: "other", pages: 2 });
+    expect(pageLayoutWalkerUnknown({ version: "pdf-layout-facts@1", pages: [], walkerUnknown: { reason: { a: 1 }, pages: 2 } })?.reason).toBe("other");
+  });
+
+  it("ignores a missing, malformed or out-of-bounds report", () => {
+    const bad: unknown[] = [
+      null, "x", { version: "pdf-layout-facts@2", pages: [], walkerUnknown: { reason: "page-tree-count", pages: 1 } },
+      { version: "pdf-layout-facts@1", pages: [] },
+      { version: "pdf-layout-facts@1", pages: [], walkerUnknown: null },
+      { version: "pdf-layout-facts@1", pages: [], walkerUnknown: ["page-tree-count", 1] },
+      ...[0, -1, 1.5, 21, "3", Number.NaN, 2 ** 60].map((pages) => ({ version: "pdf-layout-facts@1", pages: [], walkerUnknown: { reason: "page-tree-count", pages } })),
+    ];
+    for (const payload of bad) expect(pageLayoutWalkerUnknown(payload, 20)).toBeUndefined();
+  });
+
+  it("is logged and kept for the job when a provider result reports it, without changing the pages routing reads", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const job: SandboxedPdfJob = { input: "/a", output: "/b" };
+    acceptSandboxedPdfResult(job, { exitCode: 0, stdout: "", stderr: "",
+      layoutFacts: { version: "pdf-layout-facts@1", pages: [walkerPage], walkerUnknown: { reason: "page-tree-shared", pages: 3 } } }, 3);
+    expect(sandboxedPdfLayoutWalkerUnknown(job)).toEqual({ reason: "page-tree-shared", pages: 3 });
+    expect(sandboxedPdfLayoutFacts(job)?.get(1)).toMatchObject({ words: 3, tables: [] });
+    expect(warn.mock.calls.flat().join("\n")).toContain("[vm-pdf] layout walker unknown reason=page-tree-shared pages=3");
+    // A later result for the same job without one clears it; nothing from an earlier run leaks into a retry.
+    acceptSandboxedPdfResult(job, { exitCode: 0, stdout: "", stderr: "", layoutFacts: { version: "pdf-layout-facts@1", pages: [walkerPage] } }, 3);
+    expect(sandboxedPdfLayoutWalkerUnknown(job)).toBeUndefined();
+  });
+
+  it("never reports more pages than the job has", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const job: SandboxedPdfJob = { input: "/a", output: "/b" };
+    acceptSandboxedPdfResult(job, { exitCode: 0, stdout: "", stderr: "",
+      layoutFacts: { version: "pdf-layout-facts@1", pages: [walkerPage], walkerUnknown: { reason: "page-tree-kid", pages: 4 } } }, 3);
+    expect(sandboxedPdfLayoutWalkerUnknown(job)).toBeUndefined();
+  });
+});
+
+describe("collectPageLayoutFacts", () => {
+  const plan = { binary: "true", args: [], available: true };
+
+  it("refuses a page count it cannot bound without running anything", async () => {
+    const calls: string[] = [];
+    const runner = new Proxy({}, { get: (_, name) => async () => { calls.push(String(name)); return plan; } }) as never;
+    for (const pageCount of [0, -1, 1.5, Number.NaN, MAX_LAYOUT_PAGES + 1]) {
+      expect(await collectPageLayoutFacts({ runner, sourcePath: "/x.pdf", pageCount, markdown: "" })).toBeNull();
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("is null, never invented, when a tool is missing or the walker prints garbage", async () => {
+    const runner = (factsStdout: string, wordsAvailable = true) => ({
+      listPdfImages: async () => plan,
+      pdfWordBoxes: async () => ({ ...plan, available: wordsAvailable }),
+      pdfLayoutFacts: async () => plan,
+      run: async (p: unknown) => ({ stdout: p === plan ? factsStdout : "", stderr: "" }),
+    });
+    expect(await collectPageLayoutFacts({ runner: runner("{}", false), sourcePath: "/x.pdf", pageCount: 2, markdown: "" })).toBeNull();
+    expect(await collectPageLayoutFacts({ runner: runner("not json"), sourcePath: "/x.pdf", pageCount: 2, markdown: "" })).toBeNull();
+    expect(await collectPageLayoutFacts({ runner: runner('{"version":"other","pages":[]}'), sourcePath: "/x.pdf", pageCount: 2, markdown: "" })).toBeNull();
   });
 });

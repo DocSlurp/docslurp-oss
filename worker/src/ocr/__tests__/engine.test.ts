@@ -7,8 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, type SandboxedOcrJob } from "../../extractors/plugins.js";
 import type { CommandPlan } from "../../tools/runner.js";
 import { fakeOcrRunner, ocrResultFor, pngHeader, type FakeFrame } from "../../test/fake-ocr.js";
-import { OCR_DEFAULT_MAX_LONG_EDGE, OCR_RESULT_MAX_BYTES, ocrMaxConcurrent, ocrMaxLongEdge, readWithOcr } from "../engine.js";
-import { OcrRefusedError } from "../mode.js";
+import { OCR_DEFAULT_MAX_LONG_EDGE, OCR_RESULT_MAX_BYTES, escalationReason, ocrMaxConcurrent, ocrMaxLongEdge, readWithOcr } from "../engine.js";
+import { ocrEscalationEnabled } from "../hosted-reader.js";
+import { planOcrLanguages } from "../languages.js";
+import { OCR_FAILED_PAGES_KEY, OcrRefusedError, assertOcrConfiguration, ocrFailedPages } from "../mode.js";
 
 let scratch: string;
 let source: string;
@@ -21,6 +23,7 @@ beforeEach(async () => {
   env = { DOCSLURP_OCR_MODE: "vm", DOCSLURP_OCR_SCRATCH_DIR: scratch };
   resetExtractorPluginsForTest();
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
 });
 afterEach(async () => {
   resetExtractorPluginsForTest();
@@ -402,5 +405,70 @@ describe("blank pages and truncation", () => {
     await outcome.dispose();
     expect(jobs[0]!.pages).toEqual([2049, 5000]);
     expect(outcome.pages.map((page) => page.pageNumber)).toEqual([2049, 5000]);
+  });
+});
+
+describe("council fixes", () => {
+  it("never escalates a frame where nothing was detected (blank or picture-only)", () => {
+    const plan = planOcrLanguages("eng", {});
+    expect(escalationReason({ recogniser: null, meanConfidence: null, chars: 0 }, plan)).toBeNull();
+    expect(escalationReason({ recogniser: "none", meanConfidence: null, chars: 0 }, plan)).toBeNull();
+    // Detected text regions the recogniser could not read still escalate.
+    expect(escalationReason({ recogniser: "multi", meanConfidence: 0.2, chars: 0 }, plan)).toBe("empty");
+  });
+
+  it("starts a stock self-hosted install (NODE_ENV=production, no mode, no plugin) with OCR off", () => {
+    expect(assertOcrConfiguration({ NODE_ENV: "production" })).toBe("off");
+    expect(() => assertOcrConfiguration({ NODE_ENV: "production", DOCSLURP_SERVICE_PROFILE: "service" })).toThrow(/OCR provider plugin/);
+  });
+
+  it("refuses a result whose character count does not match its text", async () => {
+    const { runner } = fakeOcrRunner(() => [], { result: (job) => {
+      const result = ocrResultFor(job, [{ frame: 1, text: "short" }]);
+      (result.frames as Array<{ chars: number }>)[0]!.chars = 999;
+      return result;
+    } });
+    await expect(readWithOcr(runner, { source, kind: "image", escalation: false, env })).rejects.toThrow(/chars/);
+  });
+
+  it("drops a cancelled job from the slot queue without starting it", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const fake = fakeOcrRunner(() => [{ frame: 1, text: "words" }]);
+    const serve = fake.runner.run.getMockImplementation()!;
+    let started = 0;
+    fake.runner.run.mockImplementation(async (plan: CommandPlan) => {
+      started += 1;
+      if (started === 1) await held;
+      return await serve(plan);
+    });
+    const singleSlotEnv = { ...env, DOCSLURP_OCR_MAX_CONCURRENT: "1" };
+    const first = readWithOcr(fake.runner, { source, kind: "image", escalation: false, env: singleSlotEnv });
+    await vi.waitFor(() => expect(started).toBe(1));
+    const abort = new AbortController();
+    const second = readWithOcr(fake.runner, { source, kind: "image", escalation: false, env: singleSlotEnv, signal: abort.signal });
+    abort.abort(new Error("cancelled"));
+    await expect(second).rejects.toThrow(/cancelled/);
+    release();
+    const outcome = await first;
+    await outcome.dispose();
+    expect(started).toBe(1);
+  });
+
+  it("reads back the pages whose OCR failed, ignoring anything malformed", () => {
+    const values = new Map<string, string>([[OCR_FAILED_PAGES_KEY, JSON.stringify([3, 1, "x", -2, 1.5])]]);
+    const ledger = { readDocument: (_doc: string, key: string) => values.get(key) ?? null };
+    expect([...ocrFailedPages(ledger, "doc")].sort()).toEqual([1, 3]);
+    expect(ocrFailedPages({ readDocument: () => "{not json" }, "doc").size).toBe(0);
+  });
+
+  it("escalates only on an explicit opt-in, whatever keys are configured", () => {
+    expect(ocrEscalationEnabled({ DEEPINFRA_API_KEY: "k" })).toBe(false);
+    expect(ocrEscalationEnabled({ DOCSLURP_OCR_ESCALATION: "on" })).toBe(true);
+  });
+
+  it("refuses a result that leaves out a requested page instead of treating it as read", async () => {
+    const { runner } = fakeOcrRunner(() => [{ frame: 1, text: "page one" }]);
+    await expect(readWithOcr(runner, { source, kind: "pdf", pages: [1, 2], escalation: false, env })).rejects.toThrow(/missing requested frames 2/);
   });
 });
