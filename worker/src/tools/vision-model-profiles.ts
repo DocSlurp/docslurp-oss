@@ -70,32 +70,41 @@ export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
  * numbers landed in every page's Markdown and every chunk built from it. The prompt now leaves running headers, footers
  * and page numbers out, and keeps letterheads, address blocks and footnotes, which carry page content.
  */
-export const PAGE_TABLE_GRID_VISION_PROMPT = [
-  "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
-  "",
-  "Text",
-  "- Headings as # headings, list items as Markdown lists, each paragraph on one line with a blank line between paragraphs.",
-  "- Form fields as \"Label: value\" lines. Captions and footnotes stay where they are printed.",
-  "- Leave out page furniture: page numbers and the running headers and footers in the top and bottom margins (a publication, journal or chapter title, a running author or date line, a document code). Keep a letterhead, address block or footnote that belongs to the page's content.",
-  `- ${FORMULA_INSTRUCTIONS}`,
-  "- Transcribe text printed inside figures and charts; do not describe pictures.",
-  "",
-  "Tables",
-  "A table is any grid of rows and columns: data tables, schedules, registers, and also form grids whose body cells are blank. Page columns, side-by-side articles and label-value lines are not tables.",
-  "Write every table as one HTML <table> with <thead> (all header rows), <tbody>, <tr>, <th> and <td>, using only rowspan and colspan attributes and plain text in cells.",
-  "Build the table on its grid:",
-  "1. Find the finest set of columns: every vertical position where a body cell starts. A printed column, including a narrow column of line numbers or codes, is its own column.",
-  "2. A header cell that sits over several of those columns gets colspan; a cell that runs down several rows gets rowspan. Do not drop or merge a column because its header is blank.",
-  "3. Every row must cover exactly the same number of columns: count each cell's colspan plus the slots filled by rowspans from rows above.",
-  "4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
-  "Copy cell text exactly; leader dots after a label may be dropped.",
-  "",
-  "Charts and diagrams",
-  "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
-  "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
-  "",
-  "Output only the transcription, with no code fence.",
-].join("\n");
+function tableGridPrompt(upload: boolean): string {
+  return [
+    "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
+    "",
+    "Text",
+    "- Headings as # headings, list items as Markdown lists, each paragraph on one line with a blank line between paragraphs.",
+    "- Form fields as \"Label: value\" lines. Captions and footnotes stay where they are printed.",
+    "- Leave out page furniture: page numbers and the running headers and footers in the top and bottom margins (a publication, journal or chapter title, a running author or date line, a document code). Keep a letterhead, address block or footnote that belongs to the page's content.",
+    `- ${FORMULA_INSTRUCTIONS}`,
+    "- Transcribe text printed inside figures and charts; do not describe pictures.",
+    "",
+    "Tables",
+    "A table is any grid of rows and columns: data tables, schedules, registers, and also form grids whose body cells are blank. Page columns, side-by-side articles and label-value lines are not tables.",
+    "Write every table as one HTML <table> with <thead> (all header rows), <tbody>, <tr>, <th> and <td>, using only rowspan and colspan attributes and plain text in cells.",
+    ...(upload ? [
+      "Check each column for separate grids, including small borderless tables. Keep side-by-side or stacked grids with independent headers in separate <table> elements, even when their rows line up. Keep groups under one shared header together.",
+      "Keep every level of a grouped header. Write each merged cell once at its top left, with both rowspan and colspan if needed. Never insert blank cells in slots it covers.",
+    ] : []),
+    "Build the table on its grid:",
+    "1. Find the finest set of columns: every vertical position where a body cell starts. A printed column, including a narrow column of line numbers or codes, is its own column.",
+    "2. A header cell that sits over several of those columns gets colspan; a cell that runs down several rows gets rowspan. Do not drop or merge a column because its header is blank.",
+    "3. Every row must cover exactly the same number of columns: count each cell's colspan plus the slots filled by rowspans from rows above.",
+    "4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
+    "Copy cell text exactly; leader dots after a label may be dropped.",
+    "",
+    "Charts and diagrams",
+    "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
+    "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
+    "",
+    "Output only the transcription, with no code fence.",
+  ].join("\n");
+}
+
+export const PAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false);
+export const IMAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(true);
 
 export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
 

@@ -14,6 +14,7 @@ import {
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
+  IMAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
   liveHostRoute,
   openRouterProviderParams,
@@ -471,6 +472,8 @@ export async function executeVisionRuntime(args: {
    * OCR fallback). For uploaded images, whose empty read would otherwise complete the document empty.
    */
   rejectEmptyOutput?: boolean;
+  /** A full page from a raster upload, distinct from a rendered PDF or region. */
+  uploadedImagePage?: true;
   /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their backoff. A page read with a fallback ladder sends its
@@ -512,7 +515,9 @@ export async function executeVisionRuntime(args: {
   const profile = compact ? { readProfile: args.imageTableRead
     ? template === "scan-tables" ? "compact-scan-tables-image-1200" as const : "compact-table-region-image-1200" as const
     : template === "scan-tables" ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
-  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);
+  const pagePrompt = args.uploadedImagePage && isPageTranscription(args) && normalized.prompt === PAGE_TABLE_GRID_VISION_PROMPT
+    ? IMAGE_TABLE_GRID_VISION_PROMPT : normalized.prompt;
+  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : pagePrompt);
   const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));
   // Inside a run every vision model is automatic selection: a denied, Pro/Ultra or over-cap model is refused here,
