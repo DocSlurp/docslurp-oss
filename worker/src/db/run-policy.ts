@@ -1,4 +1,4 @@
-import { DOCUMENT_FAILURE_MARKERS, piiPatternTypeSchema, projectPolicyReadable } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, projectPolicyReadable } from "@docslurp/shared";
 import type { Sql } from "postgres";
 
 /**
@@ -122,17 +122,3 @@ export async function lockRunProjectKeyShare(client: Sql<Record<string, unknown>
   `;
 }
 
-/**
- * Loading a run normalizes its stored pipeline, which drops detector names this build does not know. For an enabled
- * policy they are put back, so the PII scan refuses to run without them (pii-detect resolvePolicy) instead of scanning
- * only the detectors it knows and indexing the rest.
- */
-export function keepUnknownPiiDetectors<T extends { piiPolicy: { enabled: boolean; patterns: readonly string[] } }>(stored: unknown, pipeline: T): T {
-  const raw = stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as { piiPolicy?: unknown }).piiPolicy : undefined;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return pipeline;
-  const policy = raw as { enabled?: unknown; patterns?: unknown };
-  if (policy.enabled === false || !Array.isArray(policy.patterns)) return pipeline;
-  const unknown = policy.patterns.filter((pattern): pattern is string => typeof pattern === "string" && !piiPatternTypeSchema.safeParse(pattern).success);
-  if (unknown.length === 0) return pipeline;
-  return { ...pipeline, piiPolicy: { ...pipeline.piiPolicy, patterns: [...new Set([...pipeline.piiPolicy.patterns, ...unknown])] } };
-}

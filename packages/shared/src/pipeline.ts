@@ -29,7 +29,7 @@ import {
 } from "./embedding.js";
 import { storedModelEndpointRefusal, isLocalServerModelUri } from "./model-endpoints.js";
 import { isProviderCallAllowed } from "./privacy.js";
-import { piiPatternTypeSchema } from "./pii.js";
+import { piiPatternTypeSchema, type PiiPatternType } from "./pii.js";
 import { decisionFormatSchema, routingObjectiveSchema } from "./page-routing.js";
 import {
   indexingModeSchema,
@@ -1286,13 +1286,35 @@ export function normalizeStoredPipelineFeatures(
   stored: PipelineFeatureOverrides | PipelineFeatures | null | undefined,
   source: string,
 ): PipelineFeatures {
-  return normalizePipelineFeatures(sanitizeStoredPipeline(stored, source));
+  const sanitized = sanitizeStoredPipeline(stored, source);
+  const unknown = unknownEnabledPiiDetectors(sanitized);
+  if (unknown.length === 0) return normalizePipelineFeatures(sanitized);
+  // An enabled policy's detectors this build does not know are never dropped: the strict schema parses the known ones,
+  // then the unknown ones are put back, so a reader that runs the policy (pii-detect) refuses instead of scanning a
+  // subset, and a writer that persists it keeps them. projectPolicyReadable reads such a policy as unreadable.
+  const policy = (sanitized as { piiPolicy: Record<string, unknown> }).piiPolicy;
+  const known = (policy.patterns as unknown[]).filter((pattern) => piiPatternTypeSchema.safeParse(pattern).success);
+  const parsed = normalizePipelineFeatures({ ...(sanitized as PipelineFeatureOverrides), piiPolicy: { ...policy, patterns: known } as never });
+  return { ...parsed, piiPolicy: { ...parsed.piiPolicy, patterns: [...parsed.piiPolicy.patterns, ...unknown] as PiiPatternType[] } };
+}
+
+/**
+ * The detector names an enabled PII policy in a stored pipeline holds that this build does not know (an empty list for a
+ * disabled policy, a missing one, or one with only known names). Such a policy is kept as stored everywhere it is read,
+ * persisted or run; a consumer that cannot run it fails closed at its own boundary.
+ */
+export function unknownEnabledPiiDetectors(stored: unknown): string[] {
+  if (!isPlainRecord(stored) || !isPlainRecord(stored.piiPolicy) || stored.piiPolicy.enabled !== true) return [];
+  const patterns = stored.piiPolicy.patterns;
+  if (!Array.isArray(patterns)) return [];
+  return [...new Set(patterns.filter((pattern): pattern is string => typeof pattern === "string" && !piiPatternTypeSchema.safeParse(pattern).success))];
 }
 
 /**
  * Drops what a stored pipeline holds that the strict schemas now reject (see normalizeStoredPipelineFeatures), logging
- * what it dropped: invalid extractor settings, and PII detector names that no longer exist (the policy, its action and the
- * other detectors stay). New writes stay strict.
+ * what it dropped: invalid extractor settings, and, from a disabled PII policy only, detector names this build does not
+ * know. An enabled policy's unknown detectors are never dropped (a newer build added them): the value keeps them, and
+ * whoever persists or runs it either carries them or refuses (projectPolicyReadable, pii-detect). New writes stay strict.
  */
 export function sanitizeStoredPipeline<T>(stored: T, source: string): T {
   const report = sanitizeStoredPipelineReport(stored, source);
@@ -1413,7 +1435,11 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
   if (isPlainRecord(stored.piiPolicy) && Array.isArray(stored.piiPolicy.patterns)) {
     const patterns = stored.piiPolicy.patterns;
     const known = patterns.filter((pattern) => piiPatternTypeSchema.safeParse(pattern).success);
-    if (known.length !== patterns.length) {
+    const enabledNames = stored.piiPolicy.enabled === true && patterns.every((pattern) => typeof pattern === "string");
+    if (known.length !== patterns.length && enabledNames) {
+      // Kept as stored: an enabled policy naming detectors this build does not know is never narrowed here.
+      reasons.add("pii-pattern-unknown-kept");
+    } else if (known.length !== patterns.length) {
       const unknown = patterns.filter((pattern) => !piiPatternTypeSchema.safeParse(pattern).success);
       dropped.push(...unknown.map((pattern) => `piiPolicy.patterns[${typeof pattern === "string" ? pattern.slice(0, 64) : typeof pattern}]`));
       // A detector list that is not all names, or an enabled policy left with no detector, is not a narrower policy
@@ -1432,6 +1458,25 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
   }
   if (dropped.length === 0) return { value: next as T, dropped, restricted, log: null };
   return { value: next as T, dropped, restricted, log: `[pipeline] stored pipeline of ${source} has settings the schema rejects; dropped ${dropped.join(", ")} reasons=${[...reasons].join(",")}` };
+}
+
+/**
+ * For the settings view only (readStoredPipelineSettings): an enabled PII policy naming detectors this build does not
+ * know is shown with the detectors it knows (the unknown ones reported as retired), or, with none it knows, as the
+ * strictest policy (restricted). Never used to persist or run a pipeline: an execution reads the raw row, refuses it
+ * where projectPolicyReadable is false (project_policy_unreadable, RunPolicyUnrankable), and normalizeStoredPipelineFeatures
+ * keeps the unknown detectors so pii-detect refuses rather than scanning a subset.
+ */
+export function withoutUnknownPiiDetectorsForSettingsView(stored: Record<string, unknown>): { value: Record<string, unknown>; dropped: string[]; restricted: string[] } {
+  const unknown = unknownEnabledPiiDetectors(stored);
+  if (unknown.length === 0) return { value: stored, dropped: [], restricted: [] };
+  const policy = stored.piiPolicy as Record<string, unknown>;
+  const known = (policy.patterns as string[]).filter((pattern) => piiPatternTypeSchema.safeParse(pattern).success);
+  const dropped = unknown.map((pattern) => `piiPolicy.patterns[${pattern.slice(0, 64)}]`);
+  if (known.length === 0) {
+    return { value: { ...stored, piiPolicy: strictestPiiPolicy(policy.action === "block_document" ? "block_document" : "block_indexing") }, dropped, restricted: ["piiPolicy"] };
+  }
+  return { value: { ...stored, piiPolicy: { ...policy, patterns: known } }, dropped, restricted: [] };
 }
 
 /**
@@ -2098,7 +2143,11 @@ export function readStoredPipelineSettings(stored: unknown, sourceName = "a stor
 
   let sanitized: Record<string, unknown>;
   try {
-    const report = sanitizeStoredPipelineReport(stored, sourceName);
+    // A settings view, not an execution: see withoutUnknownPiiDetectorsForSettingsView.
+    const view = withoutUnknownPiiDetectorsForSettingsView(stored);
+    for (const path of view.dropped) note(path, "retired");
+    for (const path of view.restricted) note(path, "restricted");
+    const report = sanitizeStoredPipelineReport(view.value, sourceName);
     sanitized = structuredClone(report.value);
     for (const path of report.dropped) note(path, "retired");
     for (const path of report.restricted) note(path, "restricted");
