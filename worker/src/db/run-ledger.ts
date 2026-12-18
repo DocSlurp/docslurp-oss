@@ -1,7 +1,7 @@
 import { pageCountsFinal, RUN_MILESTONE_COLUMNS, type RunMilestone, type RunMilestoneExtra, type RunMilestoneHit } from "../pipeline/run-milestones.js";
 import { buildRunCompletedEvent } from "../pipeline/run-ledger.js";
 import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
-import { assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
+import { asStaleExecution, assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
@@ -614,9 +614,12 @@ export class PostgresRunLedger implements CheckpointStore {
         ? await this.sql.begin(async (tx) => {
           const client = tx as unknown as Sql<Record<string, unknown>>;
           const rows = await write(client);
-          if (rows[0]?.id) await client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, true, false)`;
+          if (rows[0]?.id) {
+            await client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, true, false,
+              ${init.executionGeneration ?? null}::text)`;
+          }
           return rows;
-        })
+        }).catch((error: unknown) => { throw asStaleExecution(error); })
         : await write(this.sql);
       if (!row?.id) throw new StaleExecutionError();
       Object.assign(state.flushedArtifacts, delta);
@@ -761,9 +764,12 @@ export class PostgresRunLedger implements CheckpointStore {
     state: WorkflowState,
     prelude: ((client: Sql<Record<string, unknown>>) => readonly PendingQuery<any>[]) | undefined,
     options: { stageBoundary?: boolean; readControlState?: boolean; preloadRunState?: boolean },
-    transaction?: { client: Sql<Record<string, unknown>>; afterCommit: Array<() => void> },
+    transaction?: { client: Sql<Record<string, unknown>>; afterCommit: Array<() => void>; executionGeneration?: string | null },
   ): Promise<ProgressWrite> {
     state.run.artifacts = state.artifacts;
+    // The execution whose slots these are: the state's, or the owner a terminal or stage-boundary write already proved
+    // in its own transaction (its state may be loaded without one).
+    const executionGeneration = transaction?.executionGeneration !== undefined ? transaction.executionGeneration : state.executionGeneration ?? null;
     const usageBatch = state.usageLedger.checkpoint();
     const vectors = state.vectorIndexes.slice();
     const performance = state.pendingPerformance.slice();
@@ -851,11 +857,16 @@ export class PostgresRunLedger implements CheckpointStore {
         const pagesTotal = !shard && state.stage === "split-pages" && options.stageBoundary
           ? client`${state.run.pagesTotal}::bigint` : client`project_runs.pages_total`;
         const keepStage = client`project_runs.status in ('completed', 'failed') or project_runs.control_state = 'cancel_requested'`;
-        // A terminal or cancelled run keeps its map: a late checkpoint never puts an overwritten file back. With the
-        // reference writer the slots go through write_run_artifacts instead (below), which applies the same rule.
+        // Only the run's current execution, while the run is live, writes its map: a terminal, cancelled or
+        // dead-lettered run, or a superseded attempt (another execution generation), never puts an overwritten file
+        // back. A paused or pause-requested run still takes its in-flight work. With the reference writer the slots go
+        // through write_run_artifacts instead (below), which applies the same rule.
+        const keepArtifacts = client`project_runs.status not in ('queued', 'processing')
+          or coalesce(project_runs.control_state, '') in ('cancelled', 'cancel_requested', 'dead-letter')
+          or project_runs.execution_generation is distinct from ${executionGeneration}::text`;
         const artifactAssignment = artifactsChanged && !recordRefs
           ? client`,
-            artifacts = case when ${keepStage} then project_runs.artifacts
+            artifacts = case when ${keepArtifacts} then project_runs.artifacts
               else coalesce(project_runs.artifacts, '{}'::jsonb) || ${this.toJson(artifactDelta)}::jsonb end`
           : client``;
         const runAssignments = shardDelta
@@ -917,12 +928,20 @@ export class PostgresRunLedger implements CheckpointStore {
             returning spent_cents
           `;
         counterPath = counter !== null;
-        // The slots first, through the reference writer: it takes the run row's lock (FOR NO KEY UPDATE, as this
-        // update would, so child-row foreign-key checks still pass and the run row stays first in lock order), leaves
-        // a completed, failed or cancel-requested run's map alone (live_only), writes the slots and records exactly
-        // the files it wrote; the fallback trigger skips its update, and this update leaves artifacts alone.
+        // The slots first, through the reference writer: the run row is locked here (FOR NO KEY UPDATE, as this
+        // update would, so child-row foreign-key checks still pass and the run row stays first in lock order) only
+        // while this checkpoint's execution generation is the run's, so a superseded attempt's late checkpoint writes
+        // no slot (and still settles its usage below) instead of failing. The writer then leaves a run that is not
+        // live alone (live_only), writes the slots and records exactly the files it wrote; the fallback trigger skips
+        // its update, and this update leaves artifacts alone.
         if (recordRefs) {
-          statements.push(client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(artifactDelta)}::jsonb, false, true)`);
+          statements.push(client`
+            select write_run_artifacts(current_run.id, ${this.toJson(artifactDelta)}::jsonb, false, true, ${executionGeneration}::text)
+            from (
+              select id from project_runs
+              where id = ${state.run.id} and execution_generation is not distinct from ${executionGeneration}::text
+              for no key update
+            ) current_run`);
         }
         statements.push(runUpdate);
         runUpdateIndex = statements.length - 1;
@@ -1127,7 +1146,7 @@ export class PostgresRunLedger implements CheckpointStore {
           }
         }
         state.refreshStats();
-        await this.writeProgressNow(state, undefined, {}, { client, afterCommit });
+        await this.writeProgressNow(state, undefined, {}, { client, afterCommit, executionGeneration: owner.executionGeneration ?? null });
         // A per-document run charges below, once its documents are completed; a run-wide run charges here, as before.
         const perDocument = runChargesFastPerDocument(state.artifactLedger);
         let pageCharges: RunPageCharges | undefined = perDocument ? undefined : await recordPageBaseFee(client, state, { afterCommit });
@@ -1527,7 +1546,7 @@ export class PostgresRunLedger implements CheckpointStore {
       try {
         await this.sql.begin(async tx => {
           await assertPlanningOwnership(tx, owner);
-          await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit });
+          await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit, executionGeneration: owner.executionGeneration ?? null });
         });
       } catch (error) {
         if (error instanceof StaleExecutionError) {
@@ -2323,7 +2342,8 @@ export class PostgresRunLedger implements CheckpointStore {
         // which locks the run row, reads its map once and records exactly the slots it added.
         if (recordRefs) {
           await client`${copied}
-            select write_run_artifacts(${runId}::text, coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb), true, false)`;
+            select write_run_artifacts(${runId}::text, coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb), true, false,
+              ${owner.executionGeneration ?? null}::text)`.catch((error: unknown) => { throw asStaleExecution(error); });
         } else {
           await client`${copied}
             update project_runs target
@@ -2438,7 +2458,7 @@ export class PostgresRunLedger implements CheckpointStore {
   private async hasArtifactWriter(client: Sql<Record<string, unknown>> = this.sql): Promise<boolean> {
     if (this.artifactWriterPresent || Date.now() - this.artifactWriterCheckedAt < 60_000) return this.artifactWriterPresent;
     const [row] = await client<{ present: boolean }[]>`
-      select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean)') is not null as present`;
+      select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean,text)') is not null as present`;
     this.artifactWriterCheckedAt = Date.now();
     this.artifactWriterPresent = row?.present === true;
     return this.artifactWriterPresent;

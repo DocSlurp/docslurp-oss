@@ -51,6 +51,7 @@ const refs = () => sql<{ document_id: string; slot: string; uri: string; active:
 describe("artifact reference delta writer", () => {
   it("records the checkpoint's delta, marks overwritten slots inactive, and skips artifacts when nothing changed", async () => {
     const state = WorkflowState.create(await store.loadRun("run-1"), []);
+    state.executionGeneration = state.run.executionGeneration;
     await store.hydrateState(state);
     state.artifactLedger.record("doc-1:page-1", "s3://b/p1");
     // A slot naming another organization's document is written to the map but never recorded for it.
@@ -88,6 +89,7 @@ describe("artifact reference delta writer", () => {
       ('doc-s2', 'o1', 'u1', 'w1', 'run-s', 'b.pdf', 'application/pdf', 'ks2', 'processing')`;
     const shard = async (documentId: string) => {
       const state = WorkflowState.create(await store.loadRun("run-s"), []);
+      state.executionGeneration = state.run.executionGeneration;
       state.stage = "embed";
       state.beginShard([documentId]);
       return state;
@@ -122,6 +124,7 @@ describe("artifact reference delta writer on a database before its migration", (
       await oldSql`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts) values
         (100, 'run-old', 'o1', 'u1', 'w1', 'bulk-upload', 'processing', 'embed', '{}', '{}')`;
       const state = WorkflowState.create(await oldStore.loadRun("run-old"), []);
+      state.executionGeneration = state.run.executionGeneration;
       await oldStore.hydrateState(state);
       state.artifactLedger.record("doc-1:page-1", "s3://b/p1");
       await oldStore.updateProgress(state);

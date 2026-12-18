@@ -286,6 +286,7 @@ describe.skipIf(!realUrl)("artifact writer under real concurrency", () => {
       await pages`insert into page_stage_states (run_id, document_id, stage_name, page_number, status, completed_at)
         values (${refsRun}, ${refsDoc}, 'extract-markdown', 1, 'completed', now())`;
       const state = WorkflowState.create(await store.loadRun(refsRun), []);
+      state.executionGeneration = state.run.executionGeneration;
       state.stage = "extract-markdown";
       state.artifactLedger.record(`${refsDoc}:page-1`, "s3://b/refslock/page-1.png");
       const checkpoint = store.updateProgress(state).then(() => "done", (error: { code?: string }) => error.code ?? "error");
@@ -310,8 +311,8 @@ describe.skipIf(!realUrl)("artifact writer under real concurrency", () => {
     try {
       // The other writer holds the run row with its slot written, not yet committed.
       await other`begin`;
-      await other`select write_run_artifacts(${refsRun}, ${pg.json({ [`${refsDoc}:canonical-document`]: reconciled })}::jsonb, false, true)`;
       const [{ execution_generation: generation }] = await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`;
+      await other`select write_run_artifacts(${refsRun}, ${pg.json({ [`${refsDoc}:canonical-document`]: reconciled })}::jsonb, false, true, ${generation})`;
       const start = store.updateProgress(state, { executionGeneration: generation ?? undefined }).then(() => "done", (error: Error) => error.message);
       expect(await Promise.race([start, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 500))])).toBe("waiting");
       await other`commit`;
@@ -324,5 +325,42 @@ describe.skipIf(!realUrl)("artifact writer under real concurrency", () => {
     expect(run!.artifacts[`${refsDoc}:canonical-document`]).toBe(reconciled);
     expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc} order by uri`)
       .toEqual([{ uri: reconciled, active: true }]);
+  }, 30_000);
+
+  it("a superseded attempt's late checkpoint writes no slot and reactivates nothing, and still commits (R15 HIGH-2)", async () => {
+    const unredacted = "s3://b/refslock/canonical/doc-s1.json";
+    const redacted = "s3://b/refslock/canonical-redacted/doc-s1.json";
+    const slot = `${refsDoc}:pii-canonical`;
+    const [{ execution_generation: before }] = await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`;
+    const attempt = async (generation: string, uri: string) => {
+      const state = WorkflowState.create(await store.loadRun(refsRun), []);
+      await store.hydrateState(state);
+      state.executionGeneration = generation;
+      state.stage = "pii-detect";
+      state.artifactLedger.record(slot, uri);
+      return state;
+    };
+    try {
+      await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
+      // gen-1 writes the unredacted file; its late checkpoint is built now and sent after the rotation.
+      await store.updateProgress(await attempt("gen-1", unredacted));
+      const late = await attempt("gen-1", unredacted);
+      // A resume rotates the execution; gen-2's redaction overwrites the slot.
+      await pg`update project_runs set execution_generation = 'gen-2' where id = ${refsRun}`;
+      await store.updateProgress(await attempt("gen-2", redacted));
+      await store.updateProgress(late);
+      const [run] = await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${refsRun}`;
+      expect(run!.artifacts[slot]).toBe(redacted);
+      expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc} and slot = ${slot} order by uri`)
+        .toEqual([{ uri: redacted, active: true }, { uri: unredacted, active: false }]);
+      // The writer itself refuses a stale generation outright (DS001), writing nothing.
+      const refused = await pg`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: unredacted })}::jsonb, false, true, 'gen-1')`
+        .then(() => "wrote", (error: { code?: string }) => error.code);
+      expect(refused).toBe("DS001");
+      expect(await pg`select active from document_artifact_refs where document_id = ${refsDoc} and slot = ${slot} and uri = ${unredacted}`)
+        .toEqual([{ active: false }]);
+    } finally {
+      await pg`update project_runs set execution_generation = ${before} where id = ${refsRun}`;
+    }
   }, 30_000);
 });

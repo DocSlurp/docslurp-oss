@@ -161,7 +161,7 @@ async function runWorkflow(stages: Stage[], pipeline: PipelineFeatures) {
   const runtime = { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1, heartbeatIntervalMs: 3_600_000 };
   let { artifacts } = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length });
   for (const stageName of stageOrder) {
-    const result = await execution.runStage({ stageName, runId: "run-re", totalStages: stageOrder.length, artifacts }, runtime);
+    const result = await execution.runStage({ stageName, runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length, artifacts }, runtime);
     artifacts = { ...artifacts, ...result.artifacts };
   }
   await execution.completeRun({ runId: "run-re", executionGeneration: "test-generation" });

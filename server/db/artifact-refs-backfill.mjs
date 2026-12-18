@@ -182,6 +182,9 @@ const STAGE_BATCH = `
     select s.document_id, s.stage_name, s.artifact_uri from document_run_stage_states s
     where s.run_id = $1 and (s.document_id, s.stage_name) > ($2, $3)
     order by s.document_id, s.stage_name limit $4
+    -- Held to commit, as the run row is: a stage rewriting or deleting its output waits, and its trigger then marks the
+    -- reference this batch recorded inactive (otherwise the batch could record a URI the stage just replaced, for good).
+    for share of s
   ),
   inserted as (
     insert into document_artifact_refs (document_id, slot, uri, run_id)

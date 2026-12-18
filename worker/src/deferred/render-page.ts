@@ -35,7 +35,7 @@ let artifactWriterCheckedAt = 0;
 /** write_run_artifacts exists (migration 20261217T2101): found once, never asked again; absent, asked again after a minute. */
 async function artifactWriterPresent(client: Store["stageSql"]): Promise<boolean> {
   if (artifactWriterFound || Date.now() - artifactWriterCheckedAt < 60_000) return artifactWriterFound;
-  const [row] = await client<{ present: boolean }[]>`select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean)') is not null as present`;
+  const [row] = await client<{ present: boolean }[]>`select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean,text)') is not null as present`;
   artifactWriterCheckedAt = Date.now();
   artifactWriterFound = row?.present === true;
   return artifactWriterFound;
@@ -115,10 +115,14 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
     // The new slots go through the artifact writer (write_run_artifacts), which records their file references from
     // the slots themselves, not by the fallback trigger comparing the run's whole map. A completed run takes them
-    // (live_only off: rendering is for finished documents). A database still before that migration gets the plain
-    // update and leaves it to the trigger.
+    // (live_only off: rendering is for finished documents). A render belongs to no execution of the run: it is a fresh
+    // render of a completed document, rechecked against the document's withheld pages under the document's lock above,
+    // never a superseded attempt's snapshot. So it passes the run's current execution generation, read under the run
+    // row's lock in this transaction (the writer's fence then always matches). A database still before that migration
+    // gets the plain update and leaves it to the trigger.
     if (await artifactWriterPresent(client)) {
-      await client`select write_run_artifacts(${input.runId}::text, ${client.json(slots)}::jsonb, false, false)`;
+      await client`select write_run_artifacts(r.id, ${client.json(slots)}::jsonb, false, false, r.execution_generation)
+        from (select id, execution_generation from project_runs where id = ${input.runId} for no key update) r`;
     } else {
       await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
     }

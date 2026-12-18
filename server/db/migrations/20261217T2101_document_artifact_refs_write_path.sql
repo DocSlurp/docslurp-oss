@@ -6,13 +6,17 @@
 -- inactive. A file written into a slot again (a retried extraction reuses its deterministic keys) is active again; a
 -- pair that is not the slot's current value is never recorded or made active.
 --
--- - write_run_artifacts(run, slots, keep_existing, live_only): the worker's only path for project_runs.artifacts. It
---   locks the run row (FOR NO KEY UPDATE, as every update of the run does: foreign-key checks of child rows still
---   pass), reads the map once, writes the slots (keep_existing: a slot already present keeps its file), and records
---   the slots it wrote. live_only: a completed, failed or cancel-requested run keeps its map and nothing is recorded (a
---   late checkpoint never puts an overwritten file back). The fallback trigger below skips its update (it marks the
---   run in docslurp.refs_recorded for that update only). Cost: one read and one write of the map, as a merge in the
---   caller's own update would cost.
+-- - write_run_artifacts(run, slots, keep_existing, live_only, execution_generation): the worker's only path for
+--   project_runs.artifacts. It locks the run row (FOR NO KEY UPDATE, as every update of the run does: foreign-key
+--   checks of child rows still pass), refuses a caller whose execution generation is not the run's (SQLSTATE DS001,
+--   nothing written: a superseded attempt never puts its files back), reads the map once, writes the slots
+--   (keep_existing: a slot already present keeps its file), and records the slots it wrote. live_only: only a queued or
+--   processing run that is not cancelled, cancel-requested or dead-lettered takes them (a paused or pause-requested run
+--   still takes its in-flight work, as its checkpoints do); otherwise nothing is written or recorded. A null
+--   keep_existing or live_only writes nothing. The fallback trigger below skips its update (it marks the run in
+--   docslurp.refs_recorded for that update only, and honours the mark only when the update does not run as a runtime
+--   role, so a runtime role cannot set it to skip the trigger). Cost: one read and one write of the map, as a merge in
+--   the caller's own update would cost.
 -- - project_runs triggers (fallback): any other writer (a release before this one during the rollout, an operator's
 --   SQL, a removal such as an expired figure resume) still records its changes: after an insert, or an update that
 --   changes artifacts, the slots that differ between the old and the new map are recorded and the overwritten or
@@ -28,7 +32,8 @@
 --   files.
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
-CREATE OR REPLACE FUNCTION write_run_artifacts(p_run_id text, p_slots jsonb, p_keep_existing boolean, p_live_only boolean)
+CREATE OR REPLACE FUNCTION write_run_artifacts(p_run_id text, p_slots jsonb, p_keep_existing boolean, p_live_only boolean,
+  p_execution_generation text)
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
@@ -36,22 +41,32 @@ DECLARE
   run_project text;
   run_status text;
   run_control text;
+  run_generation text;
   previous jsonb;
   written jsonb;
   mark text;
 BEGIN
-  IF jsonb_typeof(p_slots) IS DISTINCT FROM 'object' OR p_slots = '{}'::jsonb THEN
+  IF jsonb_typeof(p_slots) IS DISTINCT FROM 'object' OR p_slots = '{}'::jsonb
+    OR p_keep_existing IS NULL OR p_live_only IS NULL THEN
     RETURN false;
   END IF;
-  SELECT r.org_id, r.project_id, r.status, r.control_state, r.artifacts
-    INTO run_org, run_project, run_status, run_control, previous
+  SELECT r.org_id, r.project_id, r.status, r.control_state, r.execution_generation, r.artifacts
+    INTO run_org, run_project, run_status, run_control, run_generation, previous
   FROM project_runs r WHERE r.id = p_run_id FOR NO KEY UPDATE;
-  IF NOT FOUND OR (p_live_only AND (run_status IN ('completed', 'failed') OR run_control = 'cancel_requested')) THEN
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+  IF run_generation IS DISTINCT FROM p_execution_generation THEN
+    RAISE EXCEPTION 'Run execution ownership does not match' USING ERRCODE = 'DS001';
+  END IF;
+  IF p_live_only AND (run_status IS NULL OR run_status NOT IN ('queued', 'processing')
+    OR coalesce(run_control, '') IN ('cancelled', 'cancel_requested', 'dead-letter')) THEN
     RETURN false;
   END IF;
   -- One in-memory copy of the stored (TOAST) map; one that is not an object counts as empty.
-  previous := coalesce(previous, '{}'::jsonb) || '{}'::jsonb;
-  IF jsonb_typeof(previous) <> 'object' THEN
+  IF jsonb_typeof(previous) = 'object' THEN
+    previous := previous || '{}'::jsonb;
+  ELSE
     previous := '{}'::jsonb;
   END IF;
   IF p_keep_existing THEN
@@ -134,10 +149,13 @@ CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_insert
   FOR EACH ROW WHEN (NEW.artifacts IS NOT NULL AND NEW.artifacts <> '{}'::jsonb)
   EXECUTE FUNCTION record_run_artifact_refs();
 --> statement-breakpoint
--- The setting first: write_run_artifacts recorded its own update, so the (large) maps are never compared.
+-- The setting first: write_run_artifacts recorded its own update, so the (large) maps are never compared. Any role can
+-- set a custom setting, so it counts only when the update does not run as a runtime role: inside write_run_artifacts it
+-- runs as the function's owner; a runtime role's own update (with the setting forged) is still recorded.
 CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_update
   AFTER UPDATE OF artifacts ON project_runs
-  FOR EACH ROW WHEN (current_setting('docslurp.refs_recorded', true) IS DISTINCT FROM NEW.id AND NEW.artifacts IS DISTINCT FROM OLD.artifacts)
+  FOR EACH ROW WHEN ((current_setting('docslurp.refs_recorded', true) IS DISTINCT FROM NEW.id
+    OR current_user IN ('docslurp_app', 'docslurp_worker')) AND NEW.artifacts IS DISTINCT FROM OLD.artifacts)
   EXECUTE FUNCTION record_run_artifact_refs();
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION record_stage_artifact_refs() RETURNS trigger
@@ -181,16 +199,16 @@ CREATE OR REPLACE TRIGGER document_run_stage_states_record_artifact_refs_delete
   EXECUTE FUNCTION record_stage_artifact_refs();
 --> statement-breakpoint
 -- Owner-privileged: no runtime role executes them but the worker write_run_artifacts (triggers need no EXECUTE).
-REVOKE ALL ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean), record_run_artifact_refs(), record_stage_artifact_refs() FROM PUBLIC;
+REVOKE ALL ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean, text), record_run_artifact_refs(), record_stage_artifact_refs() FROM PUBLIC;
 --> statement-breakpoint
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_worker') THEN
-    GRANT EXECUTE ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean) TO docslurp_worker;
+    GRANT EXECUTE ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean, text) TO docslurp_worker;
   END IF;
   -- The API role's default privileges may cover new functions: taken back here.
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_app') THEN
-    REVOKE ALL ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean), record_run_artifact_refs(), record_stage_artifact_refs() FROM docslurp_app;
+    REVOKE ALL ON FUNCTION write_run_artifacts(text, jsonb, boolean, boolean, text), record_run_artifact_refs(), record_stage_artifact_refs() FROM docslurp_app;
   END IF;
 END $$;
 --> statement-breakpoint
