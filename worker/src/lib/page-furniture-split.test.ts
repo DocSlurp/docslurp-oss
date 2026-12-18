@@ -102,7 +102,10 @@ describe("splitPageFurniture: single pages", () => {
   });
 
   it("moves a copyright notice only from the bottom edge", () => {
-    for (const notice of ["© 2026 MVIDIA Corporation. All rights reserved.", "Copyright © 2026 MVIDIA Corporation", "(c) 2026 MVIDIA Corporation", "Copyright 2026 by MVIDIA Export Desk"]) {
+    for (const notice of [
+      "© 2026 MVIDIA Corporation. All rights reserved.", "Copyright © 2026 MVIDIA Corporation", "(c) 2026 MVIDIA Corporation",
+      "(c) 2024-2026 MVIDIA Corporation", "(c) All rights reserved.", "Copyright 2026 by MVIDIA Export Desk",
+    ]) {
       expect(splitPageFurniture([`${BODY}\n\n${notice}`]).pages, notice).toEqual([BODY]);
     }
     const top = splitPageFurniture([`© 2026 MVIDIA Corporation\n\n${BODY}`]);
@@ -114,6 +117,8 @@ describe("splitPageFurniture: single pages", () => {
       "(c) The buyer shall not re-export H-class boards or leather jackets without MVIDIA's written consent.",
       "(c) 2000 units shall ship by sea freight under the export licence.",
       "(c) Export control classification numbers are listed on the manifest.",
+      "(c) By signing, MVIDIA agrees to the export terms.",
+      "(c) by signing below, the distributor accepts MVIDIA's leather-jacket allocation.",
       "Copyright. The handbook, including its leather-jacket dress code, remains MVIDIA's property.",
       "## Copyright exceptions",
     ]) {
@@ -151,6 +156,14 @@ describe("splitPageFurniture: single pages", () => {
     // Even one invoice a page, numbered with the page.
     const perPage = [1, 2, 3, 4].map((invoice) => `MVIDIA leather jacket invoice ${invoice}\n\n${BODY}`);
     expect(splitPageFurniture(perPage).lines).toEqual([]);
+    // An order line that ends in its page label is the order's line, at either edge and as a running line.
+    const orderPages = [901, 902, 903].map((order, i) => `Order ${order} Page ${i + 1}\n\n${BODY}`);
+    const orderSplit = splitPageFurniture(orderPages);
+    expect(orderSplit.lines).toEqual([]);
+    expect(orderSplit.pages).toEqual(orderPages);
+    const orderFooters = [901, 902, 903].map((order, i) => `${BODY}\n\nOrder ${order} Page ${i + 1}`);
+    expect(splitPageFurniture(orderFooters).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\nInvoice No. 1001 Page 1 of 3`]).lines).toEqual([]);
   });
 
   it("keeps the first occurrence of a repeated plain line, so search still finds it", () => {
@@ -165,10 +178,22 @@ describe("splitPageFurniture: single pages", () => {
     expect(splitPageFurniture([`42\n\n73\n\n${BODY}`]).lines).toEqual([]);
     expect(splitPageFurniture([`${BODY}\n\nTotal:\n\n1/2`]).lines).toEqual([]);
     expect(splitPageFurniture([`${BODY}\n\n3/4\n\n12`]).lines).toEqual([]);
-    // A fraction with no plausible page total is never a page label.
+    // "N/M" or "N of M" without a page word is a fraction or a count, whatever the page total.
     expect(splitPageFurniture([`${BODY}\n\n7/40`]).lines).toEqual([]);
-    // A real "N/M" page label on a page with a body still moves.
-    expect(splitPageFurniture([`${BODY}\n\n1/1`]).lines.map((line) => line.text)).toEqual(["1/1"]);
+    expect(splitPageFurniture([`${BODY}\n\n1/1`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${BODY}\n\n1 of 2`]).lines).toEqual([]);
+    // With a page word it is a page label.
+    for (const label of ["Page 1/2", "p. 1/2", "Page 1 of 2"]) {
+      expect(splitPageFurniture([`${BODY}\n\n${label}`]).lines.map((line) => line.text), label).toEqual([label]);
+    }
+  });
+
+  it("never moves a bare fraction under a label: the shipment's share stays in the body", () => {
+    const page = `${BODY}\n\nShare of shipment\n1/2`;
+    expect(splitPageFurniture([page]).lines).toEqual([]);
+    expect(splitMarkdownPageFurniture(page, 1)).toBeNull();
+    const pages = [1, 2, 3].map(() => `${BODY}\n\nShare of shipment\n1/2`);
+    expect(splitPageFurniture(pages).lines.filter((line) => line.text === "1/2")).toEqual([]);
   });
 
   it("keeps bare numbers that are values: under a label, in a column of figures, a year, a thin page", () => {
@@ -211,6 +236,38 @@ describe("splitPageFurniture: body content never moves", () => {
     const pages = [`${BODY}\n\n\`\`\`text\nGPU manifest`, "12\n\nmore manifest lines\n```\n\n" + BODY];
     const split = splitPageFurniture(pages);
     expect(split.lines).toEqual([]);
+  });
+
+  it("matches a fence by its character and length: a shorter or other fence inside it does not close it", () => {
+    const pages = [
+      `${BODY}\n\n\`\`\`\`md\nMVIDIA manifest template:\n\`\`\`\n`,
+      `Page 2\n\nSKU H-100 x 40\n\`\`\`\n\`\`\`\`\n\n${BODY}`,
+    ];
+    expect(splitPageFurniture(pages).lines).toEqual([]);
+    const tildes = [`${BODY}\n\n~~~~\n\`\`\`\n~~~\n`, `Page 2\n\n~~~~\n\n${BODY}`];
+    expect(splitPageFurniture(tildes).lines).toEqual([]);
+    // Once the fence closes with a run as long as its opening, the next page's edges are read again.
+    const closed = [`${BODY}\n\n\`\`\`\`md\n\`\`\`\n\`\`\`\`\n\n${BODY}`, `Page 2\n\n${BODY}`];
+    expect(splitPageFurniture(closed).lines.map((line) => line.text)).toEqual(["Page 2"]);
+  });
+
+  it("never moves a line inside display math left open across a page break", () => {
+    const pages = [`${BODY}\n\n$$\n\\text{GPUs per pallet} =`, `42\n$$\n\n${BODY}`];
+    expect(splitPageFurniture(pages).lines).toEqual([]);
+    // Math closed on its own line leaves the next page's edges readable.
+    const closed = [`${BODY}\n\n$$x = 42$$\n\n${BODY}`, `${BODY}\n\n17`];
+    expect(splitPageFurniture(closed).lines.map((line) => line.text)).toEqual(["17"]);
+    // A "$$" inside a fence opens no math.
+    const fenced = [`${BODY}\n\n\`\`\`\n$$\n\`\`\`\n\n${BODY}`, `${BODY}\n\n17`];
+    expect(splitPageFurniture(fenced).lines.map((line) => line.text)).toEqual(["17"]);
+  });
+
+  it("never moves the text of a Setext heading", () => {
+    expect(splitPageFurniture([`Page 1\n------\n\n${BODY}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Page 1\n======\n\n${BODY}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`143\n\n---\n\n${BODY}`]).lines).toEqual([]);
+    const pages = [1, 2, 3, 4].map((page) => `MVIDIA Export Handbook\n=====================\n\n${BODY} Pallet ${page}.`);
+    expect(splitPageFurniture(pages).lines).toEqual([]);
   });
 
   it("never empties a page", () => {
@@ -277,6 +334,14 @@ describe("splitMarkdownPageFurniture", () => {
     expect(splitMarkdownPageFurniture(markdown, 0)).toBeNull();
     expect(splitMarkdownPageFurniture(BODY, 1)).toBeNull();
     expect(splitMarkdownPageFurniture("", 1)).toBeNull();
+  });
+
+  it("keeps trailing blank pages past the count and declines text past it", () => {
+    const two = [`${BODY}\n\nPage 1 of 2`, `${BODY}\n\nPage 2 of 2`].join("\f");
+    expect(splitMarkdownPageFurniture(`${two}\f\f \f`, 2)!.markdown).toBe(`${BODY}\f${BODY}\f\f \f`);
+    expect(splitMarkdownPageFurniture(`${two}\f`, 2)!.markdown).toBe(`${BODY}\f${BODY}\f`);
+    expect(splitMarkdownPageFurniture(`${two}\f\fMVIDIA appendix`, 2)).toBeNull();
+    expect(splitMarkdownPageFurniture(`${BODY}\n\nPage 1 of 2`, 2)).toBeNull();
   });
 
   it("keeps untouched pages byte for byte", () => {
@@ -368,6 +433,40 @@ describe("bounded work on hostile pages", () => {
     expect(split.pages[1]).toContain(brackets);
     expect(split.lines.find((line) => line.page === 1)?.text).toBe("12");
     expect(split.lines.find((line) => line.page === 4)?.text).toBe("Page 4 of 4");
+  });
+
+  it("tracks 4 MiB of fence and math lines without match arrays, in bounded time", () => {
+    const matchSpy = vi.spyOn(String.prototype, "match");
+    try {
+      const fences = "```\n".repeat(1 << 20);
+      const math = "$$\n".repeat(1 << 20);
+      const pages = [`${BODY}\n\n${fences}${BODY}\n\n12`, `${BODY}\n\n${math}${BODY}\n\n13`, `${BODY}\n\n14`];
+      const started = performance.now();
+      const split = splitPageFurniture(pages);
+      expect(performance.now() - started).toBeLessThan(1_000);
+      // An even number of fence and math lines: closed on every page, so the page numbers still move.
+      expect(split.lines.map((line) => line.text)).toEqual(["12", "13", "14"]);
+      expect(matchSpy.mock.calls.filter(([pattern]) => pattern instanceof RegExp && pattern.global)).toEqual([]);
+    } finally {
+      matchSpy.mockRestore();
+    }
+  });
+
+  it("reads at most the page count's form feeds: 1 MiB of trailing form feeds is no array of pages", () => {
+    const splitSpy = vi.spyOn(String.prototype, "split");
+    try {
+      const two = [`${BODY}\n\nPage 1 of 2`, `${BODY}\n\nPage 2 of 2`].join("\f");
+      const feeds = "\f".repeat(1 << 20);
+      const started = performance.now();
+      const split = splitMarkdownPageFurniture(`${two}${feeds}`, 2)!;
+      expect(split.markdown).toBe(`${BODY}\f${BODY}${feeds}`);
+      expect(splitMarkdownPageFurniture(`${two}${feeds}MVIDIA appendix`, 2)).toBeNull();
+      expect(splitMarkdownPageFurniture(`${BODY}\n\n12${feeds}`, 1)).not.toBeNull();
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(splitSpy.mock.calls.filter(([separator]) => (separator as unknown) === "\f")).toEqual([]);
+    } finally {
+      splitSpy.mockRestore();
+    }
   });
 
   it("reads only each page's edges in pass one and stops counting body text once it has enough", () => {

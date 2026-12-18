@@ -18,12 +18,14 @@ import {
  * - Only lines at a page's edges move, peeled from the outside in: the top lines before the first body line and the
  *   bottom lines after the last one. A line inside the body never moves, whatever it says.
  * - Structural Markdown is body content and stops an edge before any rule looks at it: headings, table rows (with or
- *   without outer pipes), list items, block quotes, HTML, images, links, inline and block math, indented code and fenced
- *   code (a fence left open across a page break protects the next page's top too).
+ *   without outer pipes), list items, block quotes, HTML, images, links, inline and block math, indented code, fenced
+ *   code and the text of a Setext heading (a line underlined by `===` or `---`). A code fence (matched by its character
+ *   and length) or a `$$` display-math block left open across a page break protects the next page's top too.
  * - Each rule is precise rather than broad, since a moved line leaves the body (it stays in the metadata):
- *   - `page-number`: a printed page label alone on its line ("Page 3 of 40", "- 12 -", "p. 7"); a bare number or numeral
- *     ("12", "iv", "3/40") needs a page with a real body, never sits under a label or beside another figure, and an
- *     "N/M" label needs a plausible page total.
+ *   - `page-number`: a printed page label alone on its line ("Page 3 of 40", "Page 1/2", "- 12 -", "p. 7"); a bare
+ *     number or numeral ("12", "iv") needs a page with a real body and never sits under a label or beside another figure.
+ *     "N/M" or "N of M" without a page word is a fraction or a count ("1/2"), never a page label. A footer ending in a
+ *     page label moves unless it carries an identifier ("Order 901 Page 1": that line is the order's).
  *   - `attribution`: publisher and download furniture with explicit wording ("Downloaded from ... on ...", "Please cite
  *     this article as", an ISSN/ISBN line) at either edge, and at the bottom edge only a copyright notice ("© 2026 ...",
  *     "Copyright 2026 ...", "... All rights reserved"), a journal volume and issue line or a bare DOI line.
@@ -87,8 +89,6 @@ const EVIDENCE_CHUNK_CHARS = 4096;
 const LABEL_WORDS = "page|pg\\.?|p\\.|pp\\.|pag\\.?|pág\\.?|página|pagina|seite|s\\.|strona|str\\.|sida|side|sivu|blz\\.?|oldal|стр\\.?|страница";
 const PAGE_LABEL = new RegExp(`^(?:${LABEL_WORDS})\\s*\\d{1,4}(?:\\s*(?:of|von|de|di|z|av|af|из|sur|/)\\s*\\d{1,4})?$`, "iu");
 const DASHED_NUMBER = /^[-–—]\s*\d{1,4}\s*[-–—]$/u;
-/** "3/40" or "3 of 40": a page label only with a plausible total, and as ambiguous as a bare number ("1/2" is a half). */
-const NUMBER_OF_NUMBER = /^(\d{1,4})\s*(?:\/|of)\s*(\d{1,4})$/iu;
 const BARE_NUMBER = /^\d{1,4}$/u;
 const BARE_ROMAN = /^[ivxlc]{1,7}$/u;
 /** A short footer that ends in a page label: "Schedule A (Form 990) 2022 Page 2". */
@@ -115,10 +115,12 @@ const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
   /\ball rights reserved\.?$/iu,
 ];
 /**
- * A copyright notice: "(c)" or "Copyright" followed by a year (or "by"), or any line opening with "©". An enumerated clause ("(c) The buyer
- * shall...") or a section that merely says "Copyright." does not match; a "(c)" line also needs no running prose after it.
+ * A copyright notice: "Copyright" followed by a year (or "by"), "(c)" followed by a year or "All rights reserved", or any
+ * line opening with "©". An enumerated clause ("(c) The buyer shall...", "(c) By signing, ...") or a section that merely
+ * says "Copyright." does not match; a "(c)" year line also needs no running prose after it.
  */
-const COPYRIGHT_NOTICE = /^(copyright\b\s*(?:©|\(c\))?|©|\(c\))\s*((?:19|20)\d{2}(?:\s*[-–,]\s*(?:19|20)\d{2})*|by\b)(.*)$/iu;
+const COPYRIGHT_NOTICE = /^copyright\b\s*(?:©|\(c\))?\s*(?:(?:19|20)\d{2}|by\b)/iu;
+const PAREN_C_NOTICE = /^\(c\)\s*(?:((?:19|20)\d{2}(?:\s*[-–,]\s*(?:19|20)\d{2})*)(?![\p{L}\p{N}])(.*)|all rights reserved\b.*)$/iu;
 
 /** Whether the host splits page furniture out of the body Markdown: off unless DOCSLURP_PAGE_FURNITURE_SPLIT is `on` (opt-in
  * until validated on the evaluation corpora), and only while furniture context is on (DOCSLURP_DOPPLER_FURNITURE), since
@@ -193,7 +195,8 @@ function edgeCandidates(text: string, edge: DopplerFurnitureEdge): Candidate[] {
 const STRUCTURAL_START = /^(?:#{1,6}(?:\s|$)|[|<>]|!\[|\$\$|\\\[|\\\(|```|~~~)/u;
 const LIST_ITEM = /^(?:[-*+•]|\d{1,9}[.)])(?:\s|$)/u;
 const INLINE_MATH = /\$[^$]{1,200}\$/u;
-const FENCE_LINE = /^ {0,3}(?:```|~~~)/gmu;
+/** A Setext heading's underline: the line above it is a heading. */
+const SETEXT_UNDERLINE = /^ {0,3}(?:=+|-+)[ \t]*$/u;
 
 /** Body content that never moves, whatever its text: checked before any furniture rule. */
 function isStructural(candidate: Candidate): boolean {
@@ -207,6 +210,22 @@ function isStructural(candidate: Candidate): boolean {
   if (INLINE_MATH.test(line)) return true;
   // A list item ("- 42", "* note", "1. Scope"), unless the whole line is a dashed page number ("- 12 -").
   return LIST_ITEM.test(line) && !DASHED_NUMBER.test(line);
+}
+
+/** Whether the next non-blank line below the candidate underlines it as a Setext heading ("Page 1" over "------"). */
+function isSetextHeading(text: string, candidate: Candidate): boolean {
+  if (candidate.end >= text.length) return false;
+  for (const span of linesFrom(text, candidate.end + 1, 1)) {
+    if (isBlank(text, span)) continue;
+    const line = candidateOf(text, span);
+    return line.raw !== null && !line.indented && SETEXT_UNDERLINE.test(line.raw);
+  }
+  return false;
+}
+
+/** Body content at an edge: structural Markdown or a Setext heading's text. */
+function isBodyLine(text: string, candidate: Candidate): boolean {
+  return isStructural(candidate) || isSetextHeading(text, candidate);
 }
 
 function isHeadingLine(line: string): boolean {
@@ -235,20 +254,12 @@ function romanValue(token: string): number | null {
   return out === token && total >= 1 && total <= 60 ? total : null;
 }
 
-/**
- * A printed page label alone on its line; `bare` when it is only a number, a numeral or "N/M", which needs more evidence.
- * `page` is the line's 1-based page and `pageCount` the document's.
- */
-function pageLabelKind(plain: string, page: number, pageCount: number): "labelled" | "bare" | null {
+/** A printed page label alone on its line; `bare` when it is only a number or a numeral, which needs more evidence. */
+function pageLabelKind(plain: string): "labelled" | "bare" | null {
   if (PAGE_LABEL.test(plain) || DASHED_NUMBER.test(plain)) return "labelled";
-  if (TRAILING_PAGE_LABEL.test(plain) && !PAGE_REFERENCE.test(plain)) return "labelled";
-  const ofTotal = NUMBER_OF_NUMBER.exec(plain);
-  if (ofTotal) {
-    const n = Number.parseInt(ofTotal[1]!, 10);
-    const m = Number.parseInt(ofTotal[2]!, 10);
-    // A page total that fits this document, and a page number near this page; otherwise a fraction, a ratio or a count.
-    return n >= 1 && m >= n && m <= Math.max(1, pageCount) * 2 && Math.abs(n - page) <= MAX_ADVANCING_OFFSET ? "bare" : null;
-  }
+  // "Order 901 Page 1" is the order's line (one order a page), not the page's footer.
+  if (TRAILING_PAGE_LABEL.test(plain) && !PAGE_REFERENCE.test(plain) && !ID_LABEL.test(plain)) return "labelled";
+  // "1/2" or "3 of 40" without a page word is a fraction, a ratio or a count: never a page label.
   if (BARE_NUMBER.test(plain)) {
     const value = Number.parseInt(plain, 10);
     // A four-digit value in this range reads as a year (a date field), not a page.
@@ -262,12 +273,12 @@ function pageLabelKind(plain: string, page: number, pageCount: number): "labelle
 function isCopyrightNotice(plain: string): boolean {
   // The © glyph opens nothing but a notice.
   if (/^©\s*\S/u.test(plain)) return true;
-  const match = COPYRIGHT_NOTICE.exec(plain);
+  if (COPYRIGHT_NOTICE.test(plain)) return true;
+  // "(c) 2026 MVIDIA Corporation" and "(c) All rights reserved" are notices; "(c) 2000 units shall ship..." and
+  // "(c) By signing, MVIDIA agrees..." are a contract's clause (c).
+  const match = PAREN_C_NOTICE.exec(plain);
   if (!match) return false;
-  if (!/^\(c\)$/iu.test(match[1]!)) return true;
-  // "(c) 2026 MVIDIA Corporation" is a notice; "(c) 2000 units shall ship..." is a contract's clause (c).
-  const rest = match[3]!;
-  return match[2]!.toLowerCase() === "by" || !/(?:^|\s)\p{Ll}{4,}/u.test(rest);
+  return match[1] === undefined || !/(?:^|\s)\p{Ll}{4,}/u.test(match[2]!);
 }
 
 function isAttribution(plain: string, edge: DopplerFurnitureEdge): boolean {
@@ -282,13 +293,14 @@ function runningKey(plain: string): { key: string; numbers: number[] } {
 }
 
 /**
- * Whether a line's numbers may advance with the page: beside a page word always; otherwise only within a few pages of the
- * page number and never beside an identifier label (order, invoice, case numbers advance with the page in a batch of one
- * document a page, and are the content).
+ * Whether a line's numbers may advance with the page: never beside an identifier label (order, invoice, case numbers
+ * advance with the page in a batch of one document a page, and are the content, page word or not: "Order 902 Page 2");
+ * otherwise beside a page word always, and without one only within a few pages of the page number.
  */
 function mayAdvanceWithPage(plain: string, offsets: readonly number[]): boolean {
+  if (ID_LABEL.test(plain)) return false;
   if (PAGE_WORD.test(plain)) return true;
-  return offsets.every((offset) => Math.abs(offset) <= MAX_ADVANCING_OFFSET) && !ID_LABEL.test(plain);
+  return offsets.every((offset) => Math.abs(offset) <= MAX_ADVANCING_OFFSET);
 }
 
 interface RunningKeys {
@@ -297,15 +309,69 @@ interface RunningKeys {
   firstPage: Record<DopplerFurnitureEdge, Map<string, number>>;
 }
 
-/** Per page, whether a code fence is open at its top and at its bottom (bit 1 and bit 2). */
-function fenceState(pages: readonly string[]): Uint8Array {
+const BACKTICK = 0x60;
+const TILDE = 0x7e;
+const DOLLAR = 0x24;
+/**
+ * The block open after a line: 0 for none, {@link OPEN_MATH} for a `$$` display-math block, or a code fence as its
+ * character times 2^16 plus its length (a fence closes only on a line of the same character at least that long).
+ */
+const OPEN_MATH = -1;
+const MAX_FENCE_LENGTH = 0xffff;
+
+/** Whether `text[from, end)` holds a `$$` delimiter. */
+function hasDisplayMathDelimiter(text: string, from: number, end: number): boolean {
+  for (let i = from; i + 1 < end; i++) if (text.charCodeAt(i) === DOLLAR && text.charCodeAt(i + 1) === DOLLAR) return true;
+  return false;
+}
+
+/** The open block after the line `text[start, end)`, given the one open before it. Reads the line once; allocates nothing. */
+function openBlockAfterLine(text: string, start: number, end: number, open: number): number {
+  // Inside display math only another `$$` matters; a fence line there is math.
+  if (open === OPEN_MATH) return hasDisplayMathDelimiter(text, start, end) ? 0 : OPEN_MATH;
+  let at = start;
+  while (at < end && at - start < 4 && text.charCodeAt(at) === 0x20) at++;
+  // Four spaces of indent: indented code (or a fence's content), never a delimiter.
+  if (at - start > 3) return open;
+  const code = at < end ? text.charCodeAt(at) : -1;
+  let run = at;
+  if (code === BACKTICK || code === TILDE) while (run < end && text.charCodeAt(run) === code) run++;
+  const length = run - at;
+  if (open !== 0) {
+    // Inside a fence: only a run of its character at least as long as the opening, with nothing after it, closes it.
+    if (code !== Math.floor(open / 0x10000) || length < open % 0x10000) return open;
+    for (let i = run; i < end; i++) if (!isSpaceCode(text.charCodeAt(i))) return open;
+    return 0;
+  }
+  if (length >= 3) {
+    // A backtick fence's info string has no backtick ("```js```" is inline code, not a fence).
+    if (code === BACKTICK) for (let i = run; i < end; i++) if (text.charCodeAt(i) === BACKTICK) return 0;
+    return code * 0x10000 + Math.min(length, MAX_FENCE_LENGTH);
+  }
+  // "$$" opens display math unless the same line closes it ("$$x = 42$$").
+  if (code === DOLLAR && at + 1 < end && text.charCodeAt(at + 1) === DOLLAR) return hasDisplayMathDelimiter(text, at + 2, end) ? 0 : OPEN_MATH;
+  return 0;
+}
+
+/**
+ * Per page, whether a code fence or a display-math block is open at its top and at its bottom (bit 1 and bit 2). Scans
+ * line by line with indexOf: no match arrays and no per-line strings, however many fence lines a page holds.
+ */
+function openBlockState(pages: readonly string[]): Uint8Array {
   const state = new Uint8Array(pages.length);
-  let open = false;
+  let open = 0;
   pages.forEach((text, index) => {
-    const startOpen = open;
-    const toggles = text.includes("```") || text.includes("~~~") ? (text.match(FENCE_LINE)?.length ?? 0) : 0;
-    open = toggles % 2 === 1 ? !open : open;
-    state[index] = (startOpen ? 1 : 0) | (open ? 2 : 0);
+    const startOpen = open !== 0;
+    if (open !== 0 || text.includes("```") || text.includes("~~~") || text.includes("$$")) {
+      for (let start = 0; ;) {
+        const nl = text.indexOf("\n", start);
+        const end = nl === -1 ? text.length : nl;
+        open = openBlockAfterLine(text, start, end, open);
+        if (nl === -1) break;
+        start = nl + 1;
+      }
+    }
+    state[index] = (startOpen ? 1 : 0) | (open !== 0 ? 2 : 0);
   });
   return state;
 }
@@ -332,7 +398,7 @@ function runningKeys(pages: readonly string[], fences: Uint8Array): RunningKeys 
       if (edgeOpen(fences, index, edge)) return;
       const seen = new Set<string>();
       for (const candidate of edgeCandidates(text, edge)) {
-        if (isStructural(candidate)) continue;
+        if (isBodyLine(text, candidate)) continue;
         const plain = plainOf(candidate.raw!);
         if (plain.length > RUNNING_MAX_CHARS) continue;
         const key = furnitureKey(plain);
@@ -482,7 +548,7 @@ function blankLineBounds(text: string): Span {
  */
 export function splitPageFurniture(pages: readonly string[], options: PageFurnitureSplitOptions = {}): PageFurnitureSplit {
   const normalized = (text: string) => (text.includes("\r") ? text.replace(/\r\n?/gu, "\n") : text);
-  const fences = fenceState(pages);
+  const fences = openBlockState(pages);
   const running = runningKeys(pages.map(normalized), fences);
   const perPage = options.maxLinesPerPage ?? DEFAULT_MAX_LINES_PER_PAGE;
   let budget = Math.max(0, options.maxLines ?? Number.POSITIVE_INFINITY);
@@ -499,10 +565,10 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
       if (edgeOpen(fences, index, edge)) continue;
       // Outermost first; the first body line stops the edge.
       for (const candidate of edgeCandidates(text, edge)) {
-        if (removed.has(candidate.start) || isStructural(candidate)) break;
+        if (removed.has(candidate.start) || isBodyLine(text, candidate)) break;
         const plain = plainOf(candidate.raw!);
         if (furnitureKey(plain).length === 0) break;
-        const label = pageLabelKind(plain, page, pages.length);
+        const label = pageLabelKind(plain);
         const kind: PageFurnitureKind | null = label ? "page-number"
           : isAttribution(plain, edge) ? "attribution"
           : isRunning(plain, edge, page, running) ? "running"
@@ -538,7 +604,8 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
 /**
  * Split furniture from form-feed page-separated Markdown of `pageCount` pages. Returns null (nothing to do) when the text
  * does not split into exactly `pageCount` pages, since a page number then cannot be trusted, or when no line moved.
- * Pages are joined back with form feeds, as the readers write them.
+ * Pages are joined back with form feeds, as the readers write them. Reads at most `pageCount` form feeds: what follows
+ * the last page is kept as it was when blank (trailing form feeds) and declines the split otherwise, never split apart.
  */
 export function splitMarkdownPageFurniture(
   markdown: string,
@@ -548,14 +615,32 @@ export function splitMarkdownPageFurniture(
   if (!Number.isSafeInteger(pageCount) || pageCount < 1) return null;
   const unified = markdown.includes("\r") ? markdown.replace(/\r\n/gu, "\n") : markdown;
   if (!/\S/u.test(unified)) return null;
-  const parts = pageCount === 1 ? [unified.replace(/\f/gu, "\n")] : unified.split("\f");
-  // Trailing empty parts past the page count are what splitTextIntoPagesStrict tolerates; keep them as they were.
-  let significant = parts.length;
-  while (significant > pageCount && !/\S/u.test(parts[significant - 1]!)) significant--;
-  if (significant !== pageCount) return null;
-  const split = splitPageFurniture(parts.slice(0, significant), options);
+  const pages: string[] = [];
+  let tail = "";
+  if (pageCount === 1) {
+    pages.push(unified.replace(/\f/gu, "\n"));
+  } else {
+    let start = 0;
+    while (pages.length < pageCount) {
+      const ff = unified.indexOf("\f", start);
+      if (ff === -1) {
+        // Fewer pages than the count.
+        if (pages.length < pageCount - 1) return null;
+        pages.push(unified.slice(start));
+        break;
+      }
+      pages.push(unified.slice(start, ff));
+      start = ff + 1;
+      // Past the page count only blank pages may follow (what splitTextIntoPagesStrict tolerates); kept as they were.
+      if (pages.length === pageCount) {
+        tail = unified.slice(ff);
+        if (/\S/u.test(tail)) return null;
+      }
+    }
+  }
+  const split = splitPageFurniture(pages, options);
   if (!split.lines.length) return null;
-  return { markdown: [...split.pages, ...parts.slice(significant)].join("\f"), lines: split.lines };
+  return { markdown: split.pages.join("\f") + tail, lines: split.lines };
 }
 
 /**
