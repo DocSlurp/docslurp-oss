@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyExtractionConfigInput,
   applyProjectPipelineOverrides,
+  canonicalQualityPresetOf,
   deprecatedExtractionFields,
   extractionChoicesFor,
   extractionPolicyFromEnv,
@@ -12,9 +13,11 @@ import {
   parseStoredPipelineFeatures,
   pipelineFeatureOverridesSchema,
   pipelineFeaturesSchema,
+  pipelineProfileIdSchema,
   projectExtractionView,
   projectTemplates,
   QUALITY_LEVEL_RANK,
+  reprocessRunSchema,
   resolveExtractionSettings,
   runConfigSemantics,
   runEffectiveExtraction,
@@ -98,6 +101,34 @@ describe("input conversion (R0 writes the legacy shape)", () => {
       .toEqual({ quality: "auto", ladder: { maxRung: "intelligent", maxEscalationShare: { aboveFast: 0.5 } }, visionFallback: true, embed: true, indexVectors: true });
     expect(() => applyExtractionConfigInput({ quality: "smartest", readScans: false })).toThrow(/Smartest always reads scans/);
     expect(() => applyExtractionConfigInput({ readScans: "no" })).toThrow(/readScans/);
+  });
+
+  it("maps the canonical tiers (native, ocr, vision) and refuses contradictory readScans combinations", () => {
+    expect(applyExtractionConfigInput({ quality: "native" })).toEqual({ quality: "auto", ladder: { maxRung: "fast" }, embed: false, indexVectors: false, pageIndex: true });
+    expect(applyExtractionConfigInput({ quality: "ocr" })).toEqual({ quality: "auto", ladder: { maxRung: "ocr" }, embed: true, indexVectors: true });
+    expect(applyExtractionConfigInput({ quality: "vision" })).toEqual({ quality: "auto", ladder: { maxRung: "intelligent" }, visionFallback: true, embed: true, indexVectors: true });
+    expect(() => applyExtractionConfigInput({ quality: "native", readScans: true })).toThrow(/Native does not read scans/);
+    expect(() => applyExtractionConfigInput({ quality: "ocr", readScans: false })).toThrow(/OCR reads scans/);
+    expect(() => applyExtractionConfigInput({ quality: "vision", readScans: false })).toThrow(/Vision always reads scans/);
+    expect(deprecatedExtractionFields({ quality: "native" })).toEqual([]);
+    expect(deprecatedExtractionFields({ quality: "ocr" })).toEqual([]);
+    expect(deprecatedExtractionFields({ quality: "vision" })).toEqual([]);
+    expect(canonicalQualityPresetOf("native")).toBe("native");
+    expect(canonicalQualityPresetOf("ocr")).toBe("ocr");
+    expect(canonicalQualityPresetOf("vision")).toBe("vision");
+    expect(canonicalQualityPresetOf("fastest", false)).toBe("native");
+    expect(canonicalQualityPresetOf("fastest", true)).toBe("ocr");
+    expect(canonicalQualityPresetOf("auto")).toBe("ocr");
+    expect(canonicalQualityPresetOf("smartest")).toBe("vision");
+    expect(pipelineProfileIdSchema.parse("native")).toBe("fast");
+    expect(pipelineProfileIdSchema.parse("ocr")).toBe("fastest");
+    expect(pipelineProfileIdSchema.parse("vision")).toBe("smartest");
+    expect(reprocessRunSchema.parse({ quality: "native" }).quality).toBe("native");
+    expect(reprocessRunSchema.parse({ quality: "ocr" }).quality).toBe("ocr");
+    expect(reprocessRunSchema.parse({ quality: "vision" }).quality).toBe("vision");
+    expect(pipelineFeatureOverridesSchema.parse({ quality: "native" })).toEqual({ quality: "auto", ladder: { maxRung: "fast" }, embed: false, indexVectors: false, pageIndex: true });
+    expect(pipelineFeatureOverridesSchema.parse({ quality: "ocr" })).toEqual({ quality: "auto", ladder: { maxRung: "ocr" }, embed: true, indexVectors: true });
+    expect(pipelineFeatureOverridesSchema.parse({ quality: "vision" })).toEqual({ quality: "auto", ladder: { maxRung: "intelligent" }, visionFallback: true, embed: true, indexVectors: true });
   });
 
   it("maps every visuals rung onto figures and the chart tier, keeping formats", () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { BETTER_AUTH_CLIENT_IP_HEADER, resolveBetterAuthBaseUrl, createBetterAuthSecurityOptions } from "../auth-security.js";
+import { BETTER_AUTH_CLIENT_IP_HEADER, resolveBetterAuthBaseUrl, createBetterAuthSecurityOptions, sensitiveAccessWindowSeconds } from "../auth-security.js";
 
 describe("email authentication policy", () => {
   it("uses the provider's verified email without requiring another local confirmation", () => {
@@ -83,5 +83,16 @@ describe("auth rate limits", () => {
     const options = createBetterAuthSecurityOptions({ NODE_ENV: "production", APP_URL: "https://docslurp.io" });
     expect(options.advanced.ipAddress.ipAddressHeaders).toEqual([BETTER_AUTH_CLIENT_IP_HEADER]);
     expect(options.rateLimit).toMatchObject({ enabled: true, storage: "database" });
+  });
+});
+
+describe("sensitive account verification window", () => {
+  it("defaults to ten minutes and reuses the bounded MFA reauth setting", () => {
+    expect(sensitiveAccessWindowSeconds({})).toBe(600);
+    expect(sensitiveAccessWindowSeconds({ MFA_REAUTH_MAX_AGE_SECONDS: "60" })).toBe(60);
+    expect(sensitiveAccessWindowSeconds({ MFA_REAUTH_MAX_AGE_SECONDS: "3600" })).toBe(3600);
+    for (const value of ["0", "59", "3601", "Infinity", "secret", "60.5"]) {
+      expect(() => sensitiveAccessWindowSeconds({ MFA_REAUTH_MAX_AGE_SECONDS: value })).toThrow();
+    }
   });
 });

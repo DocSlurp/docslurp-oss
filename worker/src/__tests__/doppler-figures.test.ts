@@ -1,10 +1,28 @@
 import { createHash } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DOPPLER_FIGURE_LIMITS, DOPPLER_MANIFEST_V2_LIMITS, dopplerFigureUrls, imageAnchorsToAltText, resolveDopplerImageMarkers } from "@docslurp/shared";
+
+const overlayDev = vi.hoisted(() => ({ enabled: false }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args);
+      if (!overlayDev.enabled) return handle;
+      const stat = handle.stat.bind(handle);
+      handle.stat = (async (...a: unknown[]) => {
+        const info = await (stat as (...x: unknown[]) => Promise<import("node:fs").Stats>)(...a);
+        return info.isFile() ? Object.assign(Object.create(Object.getPrototypeOf(info)), info, { dev: info.dev + 1 }) : info;
+      }) as typeof handle.stat;
+      return handle;
+    },
+  };
+});
 
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import { ByteBudget } from "../extractors/doppler-upload.js";
@@ -429,5 +447,32 @@ describe("continuation comments in canonical blocks", () => {
     const md = "Intro of the masked<!-- doppler:paragraph-continued -->\n\n<!-- doppler:table-continued header=repeated -->\n\nword based objective.";
     const doc = buildCanonicalDocumentFromMarkdown({ documentId: "doc-1", text: md, pageCount: 1, sourceArtifactUri: "s3://b/doc.md", extractor: "vm-pdf" });
     expect(doc.blocks.map((block) => block.text)).toEqual(["Intro of the masked", "word based objective."]);
+  });
+});
+
+describe("readDopplerFigureDir on an overlay root (files on another st_dev than their folder)", () => {
+  beforeEach(() => { overlayDev.enabled = true; });
+  afterEach(() => { overlayDev.enabled = false; });
+
+  it("accepts a valid folder", async () => {
+    const set = await readDopplerFigureDir(dir, { pageCount: 10 });
+    expect(set.files.length).toBeGreaterThan(0);
+    await disposeDopplerFigureSet(set);
+  });
+
+  it("still refuses a symlinked figure", async () => {
+    await rm(path.join(dir, "p3.1.webp"));
+    await symlink("/etc/passwd", path.join(dir, "p3.1.webp"));
+    await expect(readDopplerFigureDir(dir, { pageCount: 10 })).rejects.toBeInstanceOf(DopplerFigureRejection);
+  });
+
+  it("still refuses an extra file", async () => {
+    await writeFile(path.join(dir, "notes.txt"), "x");
+    await expect(readDopplerFigureDir(dir, { pageCount: 10 })).rejects.toBeInstanceOf(DopplerFigureRejection);
+  });
+
+  it("still refuses a hard-linked figure (reaches openFolderFile)", async () => {
+    await link(path.join(dir, "p3.1.webp"), path.join(work, "alias.webp"));
+    await expect(readDopplerFigureDir(dir, { pageCount: 10 })).rejects.toMatchObject({ rule: "hard-link" });
   });
 });

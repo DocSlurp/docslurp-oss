@@ -33,3 +33,16 @@ describe("PDF structure production boundary", () => {
     await expect(readPdfStructure(Buffer.from("PDF"))).rejects.toThrow(/invalid PDF outline/);
   });
 });
+
+describe("PDF structure parser dependency contract", () => {
+  it.each([
+    ["empty", new Uint8Array()],
+    ["truncated PDF", new TextEncoder().encode("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\n")],
+    ["large invalid input", new Uint8Array(1024 * 1024).fill(65)],
+  ])("rejects %s without returning partial structure", async (_name, bytes) => {
+    const { readPdfStructure: readGuestPdfStructure } = await vi.importActual<typeof import("./pdf-structure-guest.js")>("./pdf-structure-guest.js");
+    const original = bytes.slice();
+    await expect(readGuestPdfStructure(bytes)).rejects.toThrow();
+    expect(bytes).toEqual(original);
+  });
+});

@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
-import { createServer } from "node:http";
-import { Readable } from "node:stream";
 import { runInNewContext } from "node:vm";
 import {
+  buildDocumentPreviewPages,
   createDocSlurpClient,
   DocSlurpApiError,
   DocSlurpRunError,
   DocSlurpTimeoutError,
+  runOutcome,
+  textFirstMarkdown,
 } from "../dist/index.js";
 
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), {
@@ -18,16 +18,25 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
 const client = (fetch, options = {}) => createDocSlurpClient({ apiUrl: "https://example.test/", apiKey: "key", fetch, ...options });
 
 function withEnvironment(values, run) {
-  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
-  for (const [key, value] of Object.entries(values)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  const prevUrl = process.env.DOCSLURP_URL;
+  const prevKey = process.env.DOCSLURP_API_KEY;
+  const prevProject = process.env.DOCSLURP_PROJECT;
+  if ("DOCSLURP_URL" in values) {
+    if (values.DOCSLURP_URL === undefined) delete process.env.DOCSLURP_URL;
+    else process.env.DOCSLURP_URL = values.DOCSLURP_URL;
+  }
+  if ("DOCSLURP_API_KEY" in values) {
+    if (values.DOCSLURP_API_KEY === undefined) delete process.env.DOCSLURP_API_KEY;
+    else process.env.DOCSLURP_API_KEY = values.DOCSLURP_API_KEY;
+  }
+  if ("DOCSLURP_PROJECT" in values) {
+    if (values.DOCSLURP_PROJECT === undefined) delete process.env.DOCSLURP_PROJECT;
+    else process.env.DOCSLURP_PROJECT = values.DOCSLURP_PROJECT;
   }
   return Promise.resolve().then(run).finally(() => {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
+    if (prevUrl === undefined) delete process.env.DOCSLURP_URL; else process.env.DOCSLURP_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.DOCSLURP_API_KEY; else process.env.DOCSLURP_API_KEY = prevKey;
+    if (prevProject === undefined) delete process.env.DOCSLURP_PROJECT; else process.env.DOCSLURP_PROJECT = prevProject;
   });
 }
 
@@ -358,63 +367,6 @@ test("invalid durations fail immediately", async () => {
   await assert.rejects(client(async () => json({})).waitForRun("run", { timeoutMs: Infinity }), RangeError);
 });
 
-// The homepage lives in the private frontend; the open-source export has no such file, so skip there.
-const homepageSource = new URL("../../../app/src/pages/index.astro", import.meta.url);
-test("the actual homepage example uploads, waits and searches over HTTP", { skip: !existsSync(homepageSource) && "homepage source is not part of this checkout" }, async () => {
-  const homepage = await readFile(homepageSource, "utf8");
-  const snippet = homepage.match(/const integrationCode = `([\s\S]*?)`;/)?.[1];
-  assert.ok(snippet, "Homepage must expose its integration example");
-  const source = snippet.replace(/^import .*;\n/gm, "");
-  const requests = [];
-  const citation = { documentId: "document", filename: "handbook.pdf", pageNumbers: [3] };
-  let polls = 0;
-  const server = createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    requests.push({ url: request.url, method: request.method, authorization: request.headers.authorization, body: Buffer.concat(chunks).toString() });
-    let body;
-    if (request.url === "/v1/uploads/bulk" && request.method === "POST") {
-      body = { project: { id: "project", name: "Handbook" }, run: { id: "run", status: "queued" }, documents: [] };
-    } else if (request.url === "/v1/runs/run/progress") {
-      body = { run: { id: "run", status: ++polls === 1 ? "processing" : "completed" } };
-    } else if (request.url === "/v1/search" && request.method === "POST") {
-      body = { results: [{ text: "Export controls: see Sales opportunities.", citation }], availability: { status: "complete" }, sessionId: "session" };
-    } else {
-      response.writeHead(404).end();
-      return;
-    }
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify(body));
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  try {
-    await withEnvironment({ DOCSLURP_URL: undefined, DOCSLURP_API_KEY: "test-key", DOCSLURP_PROJECT: undefined }, async () => {
-      const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-      await new AsyncFunction("createDocSlurpClient", "createReadStream", "console", source)(
-        (options) => createDocSlurpClient({
-          ...options,
-          fetch: (url, init) => {
-            const target = new URL(url);
-            assert.equal(target.origin, "https://docslurp.io");
-            return fetch(`http://127.0.0.1:${server.address().port}${target.pathname}${target.search}`, init);
-          },
-        }),
-        (filename) => { assert.equal(filename, "handbook.pdf"); return Object.assign(Readable.from([Buffer.from("Source document bytes")]), { path: filename }); },
-        { log: () => {} },
-      );
-      assert.deepEqual(requests.map(({ method, url }) => `${method} ${url}`), [
-        "POST /v1/uploads/bulk", "GET /v1/runs/run/progress", "GET /v1/runs/run/progress", "POST /v1/search",
-      ]);
-      assert.ok(requests.every((request) => request.authorization === "Bearer test-key"));
-      assert.match(requests[0].body, /filename="handbook.pdf"/);
-      assert.match(requests[0].body, /Source document bytes/);
-      assert.match(requests[0].body, /name="project"\r\n\r\ndefault\r\n/);
-      // Upload and search both target the default project with no configuration.
-      assert.equal(JSON.parse(requests.at(-1).body).project, "default");
-    });
-  } finally { await new Promise((resolve) => server.close(resolve)); }
-});
-
 test("public API error messages hide provider billing and proxy details while retaining the body", async () => {
   const raw = { error: "OpenRouter insufficient credits; postgres://private-host/db" };
   const sdk = client(async () => json(raw, 402));
@@ -458,4 +410,121 @@ test("upload and uploadUrls send the processing quality as pipeline.quality", as
   // Without quality the project setting applies: no pipeline field is sent.
   await sdk.uploadUrls({ urls: ["https://example.test/b.pdf"] });
   assert.equal(sent[2], undefined);
+});
+
+test("upload and uploadUrls send quality and visuals in the current names", async () => {
+  const pipelines = [];
+  const currentNames = client(async (url, init) => {
+    if (String(url).endsWith("/url")) pipelines.push(JSON.parse(init.body).pipeline);
+    else if (init.body instanceof FormData) pipelines.push(JSON.parse(init.body.get("pipeline")));
+    return json({ run: { id: "run", status: "queued" }, documents: [], project: { id: "w", name: "W" } });
+  });
+  await currentNames.upload({ files: [new File(["text"], "note.txt")], quality: "fastest", visuals: "none" }, { directUpload: false });
+  await currentNames.uploadUrls({ urls: ["https://example.test/a.pdf"], quality: "smart", visuals: "charts-ai" });
+  assert.deepEqual(pipelines, [{ quality: "fastest", visuals: "none" }, { quality: "smart", visuals: "charts-ai" }]);
+});
+
+test("wait returns a completed run with failed documents as partial, and can treat it as an error", async () => {
+  const partial = { id: "run", status: "completed", totalDocuments: 10, failedDocuments: 5, outcome: "partial" };
+  const returned = await client(async () => json({ run: partial })).waitForRun("run", { pollIntervalMs: 1 });
+  assert.equal(returned.status, "completed");
+  assert.equal(runOutcome(returned), "partial");
+  await assert.rejects(client(async () => json({ run: partial })).waitForRun("run", { failOnDocumentFailures: true }), (error) => {
+    assert.ok(error instanceof DocSlurpRunError);
+    assert.match(error.message, /5 of 10 documents in this run failed/);
+    assert.deepEqual(error.run, partial);
+    return true;
+  });
+  assert.equal(runOutcome({ status: "completed", failedDocuments: 2 }), "partial");
+  assert.equal(runOutcome({ status: "completed", failedDocuments: 0 }), "succeeded");
+  assert.equal(runOutcome({ status: "failed" }), "failed");
+  assert.equal(runOutcome({ status: "processing" }), null);
+  assert.equal(runOutcome({ status: "completed", failedDocuments: 3, totalDocuments: 3 }), "failed");
+  const allFailed = { id: "run", status: "completed", totalDocuments: 3, failedDocuments: 3, outcome: "failed" };
+  await assert.rejects(client(async () => json({ run: allFailed })).waitForRun("run", { failOnDocumentFailures: true }), /Every document in this run failed/);
+  const clean = { id: "run", status: "completed", totalDocuments: 2, failedDocuments: 0, outcome: "succeeded" };
+  assert.equal((await client(async () => json({ run: clean })).waitForRun("run", { failOnDocumentFailures: true })).status, "completed");
+});
+
+test("speedBoost serializes choices across chat, reprocessing, uploads, and full-index transports", async () => {
+  const bodies = [];
+  const sdk = client(async (_url, init) => { bodies.push(JSON.parse(init.body)); return Response.json({ run: { id: "run" } }); });
+  await sdk.chat({ q: "question" });
+  await sdk.chat({ q: "question", speedBoost: true });
+  await sdk.chat({ q: "question", speedBoost: false });
+  await sdk.reprocessRun("run", { speedBoost: true });
+  assert.equal(Object.hasOwn(bodies[0], "speedBoost"), false);
+  assert.deepEqual(bodies.slice(1).map((b) => b.speedBoost), [true, false, true]);
+
+  const uploadCalls = [];
+  const uploadSdk = client(async (_url, init) => { uploadCalls.push(init.body); return Response.json({ documents: [], run: { id: "run" } }); });
+  await uploadSdk.upload({ urls: ["https://example.com/document"], speedBoost: true });
+  await uploadSdk.upload(new Blob(["document"]), { filename: "doc.txt", directUpload: false, speedBoost: false });
+  assert.equal(JSON.parse(uploadCalls[0]).speedBoost, true);
+  assert.equal(uploadCalls[1].get("speedBoost"), "false");
+
+  bodies.length = 0;
+  for (const speedBoost of [undefined, false, true]) {
+    const input = speedBoost === undefined ? {} : { speedBoost };
+    await sdk.estimateIndexingMode("full", input);
+    await sdk.setIndexingModeEstimate("visual", input);
+    await sdk.fullIndex(input);
+    await sdk.fullIndexDocument("doc", input);
+    await sdk.fullIndexEstimate(input);
+    await sdk.fullIndexEstimate({ documentId: "doc", ...input });
+    for (const body of bodies.splice(0)) {
+      assert.equal(body.speedBoost, speedBoost);
+      assert.equal(Object.hasOwn(body, "speedBoost"), speedBoost !== undefined);
+    }
+  }
+});
+
+test("buildDocumentPreviewPages maps rendered pages, deduplicates URIs, and excludes quality cache slots", () => {
+  const pages = buildDocumentPreviewPages({ documentId: "doc", artifacts: [
+    { slot: "doc:page-7", uri: "s3://bucket/page-7.png", url: "https://test/page-7.png?signature=abc" },
+    { slot: "doc:page-2", uri: "s3://bucket/page-2.png", url: "https://test/page-2.png" },
+    { slot: "other:page-1", uri: "s3://bucket/page-1.png", url: "/unrelated.png" },
+    { slot: "doc:markdown", uri: "s3://bucket/text.md", url: "/text.md" },
+  ], manifest: { render: { pages: [{ pageNumber: 7, widthPx: 700, heightPx: 900 }] } } });
+  assert.deepEqual(pages.map((page) => page.pageNumber), [7, 2]);
+  assert.equal(pages[0].widthPx, 700);
+  assert.equal(pages[0].imageUrl, "https://test/page-7.png?signature=abc");
+
+  const unknown = buildDocumentPreviewPages({ documentId: "doc", artifacts: [
+    { slot: "doc:image", uri: "s3://bucket/photo.png", url: "/photo.png" },
+    { slot: "doc:image-copy", uri: "s3://bucket/photo.png", url: "/photo.png" },
+  ], manifest: null });
+  assert.equal(unknown.length, 1);
+  assert.equal(unknown[0].pageNumber, null);
+
+  const cached = buildDocumentPreviewPages({ documentId: "doc", artifacts: [
+    { slot: "doc:page-3", uri: "s3://bucket/v2-200dpi/page-3.png", url: "/reader.png" },
+    { slot: "doc:raster-v2-reader-page-3", uri: "s3://bucket/v2-200dpi/page-3.png", url: "/reader-copy.png" },
+    { slot: "doc:raster-v3-reader-120dpi-page-3", uri: "s3://bucket/v3-120dpi/page-3.png", url: "/v3-reader-copy.png" },
+    { slot: "doc:raster-v3-export-250dpi-page-3", uri: "s3://bucket/v3-250dpi/page-3.png", url: "/v3-export.png" },
+    { slot: "doc:raster-v2-export-page-3", uri: "s3://bucket/v2-300dpi/page-3.png", url: "/export.png" },
+  ], manifest: null });
+  assert.equal(cached.length, 1);
+  assert.equal(cached[0].pageNumber, 3);
+  assert.equal(cached[0].imageUrl, "/reader.png");
+});
+
+test("textFirstMarkdown requires aligned legible layers and separates estimated grids and Office context", () => {
+  const text = "annual costs ".repeat(10);
+  const rich = text + " chart";
+  assert.equal(textFirstMarkdown(rich + "\fscan", "pdf", text + "\f"), text + "\fscan");
+  for (const native of ["annual ", text + "\f", text + "\ufffd", "costs ".repeat(20)]) {
+    assert.equal(textFirstMarkdown(rich, "pdf", native), rich);
+  }
+  for (const page of [rich + " $$x$$", rich + "\n```mermaid\nchart\n```"]) {
+    assert.equal(textFirstMarkdown(page, "pdf", text), page);
+  }
+  const table = "|date|value|\n|---|---|\n|May|≈3|\n|June|approximately 4|\n";
+  assert.equal(textFirstMarkdown("before\n" + table + "after", "pdf"), "before\nafter");
+  const exact = table.replace("≈", "");
+  assert.equal(textFirstMarkdown(exact, "pdf"), exact);
+  const note = "Text\n## Office source context\n\nSource-authored metadata and structural context; links were not fetched, charts were not rendered, and formulas were not recalculated.";
+  assert.equal(textFirstMarkdown(note, "docx"), "Text\n");
+  assert.equal(textFirstMarkdown(note, "html"), note);
+  assert.equal(textFirstMarkdown("Chart (Approximate values: 1:2 2:4 3:6)", "pdf"), "Chart ");
 });

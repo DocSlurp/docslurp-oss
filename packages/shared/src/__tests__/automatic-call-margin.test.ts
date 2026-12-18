@@ -360,9 +360,24 @@ describe("automatic call margin gate", () => {
       expect(decision.worstCostUsd).toBeCloseTo((1_000 * 0.15 + 900 * 0.6) / 1e6 + 0.0005, 12);
     });
 
+    it("adds the stated cost of work besides the request (an image read's VM fit) before taking the ratio", () => {
+      const seen: unknown[] = [];
+      const request = (1_000 * 0.15 + 200 * 0.6) / 1e6;
+      // Synthetic: the extra work costs as much as the request itself, so a value that clears 1.2x the request alone fails.
+      install((call) => { seen.push(call); return { ...EXPECTED, additionalCostUsd: request }; }, request * 1.5);
+      listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
+      const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, pageClass: "ocr", readProfile: "compact-scan-tables-image-1200" });
+      expect(seen[0]).toMatchObject({ readProfile: "compact-scan-tables-image-1200" });
+      expect(decision).toMatchObject({ allowed: false, costBasis: "expected", reason: "below the minimum margin" });
+      expect(decision.worstCostUsd).toBeCloseTo(request * 2, 12);
+      install(() => ({ ...EXPECTED, additionalCostUsd: request }), request * 2.5);
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} })).toMatchObject({ allowed: true, costBasis: "expected" });
+    });
+
     it("keeps the planning worst case on no answer, an invalid answer, a ratio below break-even or a throw", () => {
       listing([{ endpoint: "deepseek", input: 0.15, output: 0.6 }]);
-      for (const answer of [null, { ...EXPECTED, minMargin: 0.9 }, { ...EXPECTED, inputTokens: Number.NaN }, { ...EXPECTED, outputTokens: 0 }, { inputTokens: 1 }]) {
+      for (const answer of [null, { ...EXPECTED, minMargin: 0.9 }, { ...EXPECTED, inputTokens: Number.NaN }, { ...EXPECTED, outputTokens: 0 }, { inputTokens: 1 },
+        { ...EXPECTED, additionalCostUsd: -1 }, { ...EXPECTED, additionalCostUsd: Number.POSITIVE_INFINITY }]) {
         install(() => answer);
         const decision = automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} });
         expect(decision.costBasis).toBe("planning");

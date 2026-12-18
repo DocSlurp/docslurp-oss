@@ -170,13 +170,20 @@ export type AutomaticCallValueInput = {
    * rules), and the provider values the call as before.
    */
   pageClass?: PageMode;
-  /** Expected-use hook only. The worker verified a whole-page PDF table render at most 1,200 px
-   * on the long edge and selected the corresponding compact prompt for this read. */
-  readProfile?: "compact-table-region-1200" | "compact-scan-tables-1200";
+  /**
+   * Expected-use hook only. The worker verified a whole-page PDF table render at most 1,200 px on the long edge and
+   * selected the corresponding compact prompt for this read; the `-image-` profiles are the same reads of an uploaded
+   * image that a VM fits to that edge before it is sent (the fit runs only after the read is admitted).
+   */
+  readProfile?: "compact-table-region-1200" | "compact-scan-tables-1200" | "compact-table-region-image-1200" | "compact-scan-tables-image-1200";
 };
 
-/** The expected size of one automatic call and the ratio it must reach on it (PricingProvider.automaticCallExpectedUse). */
-export type AutomaticCallExpectedUse = { inputTokens: number; outputTokens: number; minMargin: number };
+/**
+ * The expected size of one automatic call and the ratio it must reach on it (PricingProvider.automaticCallExpectedUse).
+ * `additionalCostUsd`: the expected cost, in USD, of work the call needs besides the model request (preparing its image),
+ * added to the call's expected cost before the ratio is taken. Absent: none.
+ */
+export type AutomaticCallExpectedUse = { inputTokens: number; outputTokens: number; minMargin: number; additionalCostUsd?: number };
 
 /** Price ceilings for a chart & diagram export generator, USD per million tokens. */
 export type ChartGeneratorPriceCeiling = { inputUsdPerMTok: number; outputUsdPerMTok: number };

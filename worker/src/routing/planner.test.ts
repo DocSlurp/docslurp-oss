@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { DecisionAnswers, RoutingObjective } from "@docslurp/shared";
-import { assemblePlan, chooseCandidate, needsFromDecisions, needsFromFeatures, planPages, rolesForPage, DEFAULT_PLANNER_CONFIG } from "./planner.js";
-import { createPolicyEstimator, calibrateAnswers, indexCalibrations } from "./policy.js";
+import { buildRoutingTargetCatalog, NATIVE_PDF_MARKDOWN_TARGET_ID, type DecisionAnswers, type RoutingObjective, type RoutingTarget } from "@docslurp/shared";
+import { estimateTargetCost } from "./estimate.js";
+import { assemblePlan, chooseCandidate, needsFromDecisions, needsFromFeatures, planPages, preferNativeMarkdownFromEnv, rolesForPage, DEFAULT_PLANNER_CONFIG } from "./planner.js";
+import { buildScoredEstimate, createPolicyEstimator, calibrateAnswers, indexCalibrations, type TargetEstimator } from "./policy.js";
+import { loadRuntimePolicyPack } from "./runtime.js";
 import { BIG_BUDGET, makePage, testCatalog, testPack } from "./testing.js";
 
 const catalog = testCatalog();
@@ -227,5 +229,102 @@ describe("performance", () => {
     console.log(`500-page route best=${best.toFixed(2)}ms median=${median(plan).toFixed(2)}ms baseline-ratio=${ratio.toFixed(2)}`);
     expect(best).toBeLessThan(50);
     expect(ratio).toBeLessThan(2);
+  });
+});
+
+describe("escalation-only targets", () => {
+  const SONNET = "vlm:openrouter/anthropic/claude-sonnet-5.5";
+  const prices = {
+    asOf: "2026-10-12",
+    models: {
+      "google/gemini-3.5-flash": { input: 1.5, output: 9, vision: true },
+      "google/gemini-3.5-flash-lite": { input: 0.2, output: 1.2, vision: true },
+      "anthropic/claude-haiku-5.5": { input: 1, output: 5, vision: true },
+      "anthropic/claude-sonnet-5.5": { input: 3, output: 15, vision: true },
+    },
+  };
+  const escalationCatalog = buildRoutingTargetCatalog({ prices, env: { OPENROUTER_API_KEY: true }, checkedAt: "2026-10-12" }).targets;
+  const decisionEstimator = createPolicyEstimator(loadRuntimePolicyPack("decision-model"));
+  const scan = makePage({ pageNumber: 1, words: 0, fullPageImage: true, images: [{ coverage: 0.95 }] });
+  const planEscalation = (targets: RoutingTarget[]) =>
+    planPages({ needs: [needsFromFeatures(scan)], pages: [scan], catalog: targets, objective: "quality", estimator: decisionEstimator });
+
+  it("marks Sonnet 5.5 escalation-only in the catalog and nothing else in the transcription set", () => {
+    expect(escalationCatalog.find((t) => t.id === SONNET)?.escalationOnly).toBe(true);
+    expect(escalationCatalog.filter((t) => t.escalationOnly).map((t) => t.id)).toEqual([SONNET]);
+  });
+
+  it("never plans Sonnet as an assignment's primary target, even when quality is the objective", () => {
+    const { planned } = planEscalation(escalationCatalog);
+    expect(planned.length).toBeGreaterThan(0);
+    for (const p of planned) expect(p.assignment.targetId).not.toBe(SONNET);
+  });
+
+  it("may still use Sonnet as the cascade leg", () => {
+    const { planned } = planEscalation(escalationCatalog);
+    const legs = planned.flatMap((p) => p.assignment.cascade.map((c) => c.targetId));
+    for (const leg of legs) expect(escalationCatalog.some((t) => t.id === leg)).toBe(true);
+  });
+
+  it("rejects the role instead of using an escalation-only target as the only candidate", () => {
+    const onlySonnet = escalationCatalog.filter((t) => t.id === SONNET);
+    const { planned, rejected } = planEscalation(onlySonnet);
+    expect(planned).toEqual([]);
+    expect(rejected.some((r) => r.reason === "capability")).toBe(true);
+  });
+});
+
+describe("flag-gated native-pdf Markdown preference for accept-text pages", () => {
+  function nativeMarkdownEstimator(p: number, n = 400): TargetEstimator {
+    return (ctx) => {
+      if (ctx.target.id !== NATIVE_PDF_MARKDOWN_TARGET_ID) return estimator(ctx);
+      const pass = { text: p, math: 0.3, tables: 0.6, overall: p };
+      return buildScoredEstimate({
+        targetId: ctx.target.id,
+        pPass: pass,
+        n,
+        dim: "text",
+        cost: estimateTargetCost(ctx.target, ctx.role, ctx.scope, ctx.page),
+      });
+    };
+  }
+
+  const page = makePage({ pageNumber: 1 });
+  const trustedNeeds = [{ ...needsFromFeatures(page), pTrustTextLayer: 0.97, pNeedsMath: 0, pNeedsTables: 0 }];
+  const planNative = (config: Record<string, unknown>, est: TargetEstimator) =>
+    planPages({ needs: trustedNeeds, pages: [page], catalog, objective: "cost-quality", estimator: est, config }).planned;
+
+  it("is off by default: the text layer is accepted as before", () => {
+    const [a] = planNative({}, nativeMarkdownEstimator(0.97));
+    expect(a!.assignment).toMatchObject({ role: "accept-text", targetId: "native:accept-text-layer" });
+  });
+
+  it("prefers native:pdf-markdown (as extract-text, so the stage replaces the slice) when it clears the floor", () => {
+    const planned = planNative({ preferNativeMarkdown: true }, nativeMarkdownEstimator(0.97));
+    expect(planned).toHaveLength(1);
+    expect(planned[0]!.assignment).toMatchObject({ role: "extract-text", targetId: NATIVE_PDF_MARKDOWN_TARGET_ID, cascade: [] });
+    expect(planned[0]!.assignment.reason).toContain("native-pdf markdown preferred");
+  });
+
+  it("keeps accept-text when the target's lower bound misses the floor", () => {
+    const [a] = planNative({ preferNativeMarkdown: true }, nativeMarkdownEstimator(0.5));
+    expect(a!.assignment).toMatchObject({ role: "accept-text", targetId: "native:accept-text-layer" });
+  });
+
+  it("keeps accept-text when the pack has no mapping for the target", () => {
+    const [a] = planNative({ preferNativeMarkdown: true }, (ctx) => (ctx.target.id === NATIVE_PDF_MARKDOWN_TARGET_ID ? null : estimator(ctx)));
+    expect(a!.assignment).toMatchObject({ role: "accept-text", targetId: "native:accept-text-layer" });
+  });
+
+  it("never selects native:pdf-markdown for accept-text without the flag, even when it is the best target", () => {
+    const [a] = planNative({}, nativeMarkdownEstimator(0.999, 100000));
+    expect(a!.assignment.targetId).not.toBe(NATIVE_PDF_MARKDOWN_TARGET_ID);
+  });
+
+  it("reads the env flag", () => {
+    expect(preferNativeMarkdownFromEnv({})).toBe(false);
+    expect(preferNativeMarkdownFromEnv({ PAGE_ROUTER_PREFER_NATIVE_MARKDOWN: "1" })).toBe(true);
+    expect(preferNativeMarkdownFromEnv({ PAGE_ROUTER_PREFER_NATIVE_MARKDOWN: "true" })).toBe(true);
+    expect(preferNativeMarkdownFromEnv({ PAGE_ROUTER_PREFER_NATIVE_MARKDOWN: "0" })).toBe(false);
   });
 });

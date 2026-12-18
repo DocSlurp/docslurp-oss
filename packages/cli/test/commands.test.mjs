@@ -618,7 +618,7 @@ test("--visuals (and the deprecated --chart-export / --no-figures) sends visuals
     const respond = () => ({ body: { run: { id: "run" }, project: { id: "project", name: "Docs" }, documents: [{}], estimate: { pages: 1, documents: 1, credits: null, seconds: null, basis: "x" } } });
     let result = await invoke(["upload", file, "--visuals", "charts", "--quality", "fastest"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest","visuals":"charts"\}/);
+    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest","readScans":false,"visuals":"charts"\}/);
 
     // The deprecated alias maps onto visuals, with a note.
     result = await invoke(["ingest-url", "https://example.test/a.pdf", "--chart-export", "models"], respond);
@@ -663,9 +663,9 @@ test("--quality sends pipeline.quality on upload and ingest-url, and rejects unk
     const file = join(dir, "note.txt");
     await writeFile(file, "Plain text");
     const respond = () => ({ body: { run: { id: "run" }, project: { id: "project", name: "Docs" }, documents: [{}] } });
-    let result = await invoke(["upload", file, "--quality", "fastest"], respond);
+    let result = await invoke(["upload", file, "--quality", "native"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest"\}/);
+    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest","readScans":false\}/);
 
     result = await invoke(["ingest-url", "https://example.test/a.pdf", "--quality", "smartest"], respond);
     assert.equal(result.code, 0, result.stderr);
@@ -675,7 +675,7 @@ test("--quality sends pipeline.quality on upload and ingest-url, and rejects unk
     result = await invoke(["upload", file, "--quality", "good"], respond);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.requests[0].body, /\{"quality":"smartest"\}/);
-    assert.match(result.stderr, /--quality good is deprecated; use --quality smartest/);
+    assert.match(result.stderr, /--quality good is deprecated; use --quality vision/);
 
     // Without --quality the project setting applies.
     result = await invoke(["upload", file], respond);
@@ -683,9 +683,52 @@ test("--quality sends pipeline.quality on upload and ingest-url, and rejects unk
 
     result = await invoke(["upload", file, "--quality", "deep"], respond);
     assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /--quality must be fastest, auto or smartest/);
+    assert.match(result.stderr, /--quality must be native, ocr or vision/);
     assert.deepEqual(result.requests, []);
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("--no-read-scans is deprecated: with ocr or auto it sends native with a note; with vision it is refused", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docslurp-cli-"));
+  try {
+    const file = join(dir, "note.txt");
+    await writeFile(file, "Plain text");
+    const respond = () => ({ body: { run: { id: "run" }, project: { id: "project", name: "Docs" }, documents: [{}] } });
+    for (const quality of ["auto", "ocr", "fastest", "native"]) {
+      const result = await invoke(["upload", file, "--quality", quality, "--no-read-scans"], respond);
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest","readScans":false\}/, quality);
+      assert.match(result.stderr, /--no-read-scans is deprecated; use --quality native/, quality);
+    }
+    const alone = await invoke(["upload", file, "--no-read-scans"], respond);
+    assert.equal(alone.code, 0, alone.stderr);
+    assert.match(alone.requests[0].body, /name="pipeline"\r\n\r\n\{"readScans":false\}/);
+    assert.match(alone.stderr, /--no-read-scans is deprecated/);
+    const vision = await invoke(["upload", file, "--quality", "vision", "--no-read-scans"], respond);
+    assert.notEqual(vision.code, 0);
+    assert.deepEqual(vision.requests, []);
+    // Usage still lists the deprecated flag.
+    const help = await invoke(["--help"], respond);
+    assert.match(help.stdout, /--no-read-scans \(deprecated\)/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("estimate never sends a bare fastest: native quotes fast and ocr quotes fastest with readScans", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docslurp-cli-"));
+  try {
+    const file = join(dir, "a.txt");
+    await writeFile(file, "hello");
+    const quote = { pages: { low: 1, high: 1 }, pricingVersion: "v", validUntil: "later", files: { total: 1, profiled: 0 },
+      ingest: { credits: null }, hosting: { bytes: { low: 5, high: 5 }, creditsPerMonth: null }, rates: { pagesPerDollar: null } };
+    const sent = {};
+    for (const quality of ["native", "ocr", "vision", "fastest", "auto", "smartest"]) {
+      const result = await invoke(["estimate", file, "--quality", quality], () => ({ body: quote }), { environmentUrl: true, env: { DOCSLURP_ESTIMATE_PROFILER: "off" } });
+      assert.equal(result.code, 0, result.stderr);
+      const { quality: q, readScans } = JSON.parse(result.requests[0].body).settings;
+      sent[quality] = readScans ? `${q}+scans` : q;
+    }
+    assert.deepEqual(sent, { native: "fast", ocr: "fastest+scans", vision: "smartest", fastest: "fast", auto: "fastest+scans", smartest: "smartest" });
+  } finally { await rm(dir, { recursive: true }); }
 });
 
 test("ingest-url --estimate prices the URLs and never starts an ingest (council #387 M1)", async () => {

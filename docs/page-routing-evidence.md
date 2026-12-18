@@ -68,7 +68,7 @@ read on the ledger in extract-markdown, so it bills Rich through the same rule.
 ### Embedded raster regions on pages with native text
 
 `DOCSLURP_MIXED_RASTER_REGIONS=on` enables a scoped read on the evidence-routing
-path when the run allows the Smartest rung without a ladder share cap, uses a
+path when the run allows the Vision rung without a ladder share cap, uses a
 page-transcription prompt, and has no active page router. The flag defaults to
 off. The classifier uses existing image placements and native word boxes to
 nominate the largest substantial, document-like inset per page. It requires
@@ -93,10 +93,10 @@ if the stage has yet to checkpoint.
 ### Facts-routed table regions
 
 A table the page's route would drop is read on its own. `DOCSLURP_TABLE_REGION_READS` chooses the runs: `smartest`
-(the default) reads them in Smartest only, `on` in Smartest and Auto (highest rung `ocr`), `off` in none. Every page bills
+(the default) reads them in Vision (formerly Smartest) only, `on` in Vision and OCR (formerly Auto; highest rung `ocr`), `off` in none. Every page bills
 at its processing option's class whichever reader read it, so a region read changes cost, not the bill. Fast and Auto with
 "Read scans" off read no page and so no region. A ladder share cap turns them off for the run, and
-`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Smartest a table region page is read whole
+`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Vision a table region page is read whole
 by the table page reader instead ([model configuration](model-configuration.md#table-pages),
 `DOCSLURP_SMARTEST_TABLE_VISION`), unless that is off or its per-document cap is spent; it is never read both ways.
 
@@ -109,14 +109,14 @@ host:
   ruled both ways.
 - **grid:** a grid ruled both ways that holds drawing clusters, on a page whose text layer holds no ruled, shaded or
   whitespace table: outlined glyphs the flag missed.
-- **scan:** in Auto only (Smartest reads a scan whole), a scanned page that holds no table yet and whose OCR text reads
+- **scan:** in OCR only (Vision reads a scan whole), a scanned page that holds no table yet and whose OCR text reads
   like a flattened table (three rows of figures within six lines) or on which the OCR boundary counted table rulings (two
   or more long horizontal strokes, a quarter of the frame's width, or vertical ones, an 8th of its height:
   `docslurp_ocr.py --table-rulings`, frame `rulings`). The boundary counts rulings only when it declares them (a local CLI,
   or a VM provider's `tableRulings`); a page without counts is routed on its text alone. Page frames and column rules
   draw long strokes too, so the trigger favours recall: a read that finds no table keeps nothing. The region is the
   whole page.
-- **text:** in Auto only (Smartest reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
+- **text:** in OCR only (Vision reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
   count of text-layer tables it does not trust (`tableLayout.untrustedTables`) when it states one, else any ruled,
   whitespace or shaded-row table. The text layer has the cells, but its grid (row and column splits, header rows, spans)
   is inferred from placement. The region is the whole page; the read's tables replace the text-layer tables they cover
@@ -127,6 +127,26 @@ host:
 Auto renders the page image of a whole-page region (scan, text) at a long edge of 1,400 px
 (`DOCSLURP_AUTO_TABLE_READ_LONG_EDGE`, 256-4000, or `off` for the page's default render): fewer image tokens per read
 at a small cost in table fidelity. Other regions keep the default render.
+
+An uploaded single-frame image (PNG or JPEG) that the OCR engine read gets the same `scan` region over its whole frame when
+its OCR text reads like a flattened table. It has no page facts, so OCR rulings and Doppler facts play no part. By default
+the read sends the upload as it is, with the full prompt. With `DOCSLURP_AUTO_IMAGE_TABLE_READS=on` (default `off`; it
+changes nothing for PDF pages), an Auto read whose long edge is at most 1,200 px, with compact reads on
+(`DOCSLURP_AUTO_COMPACT_TABLES=on`) and an image downscale provider registered, is a compact read of the upload fitted to that
+edge:
+
+- The read is admitted first: the margin gate prices it under the image read profiles (`compact-*-image-1200`, which the
+  pricing provider may size with the fit's cost), then the run's cost cap and attempt guard admit the fit.
+- Only then does the image downscale provider fit the upload in its VM (`rasterFit.boundToEdge`: always, whatever the
+  upload's header says, a JPEG under its own cache key). The bound (`longEdgeBoundPx`) rests on the VM's validated output,
+  never on the customer's header. The worker never decodes the image.
+- The read is one request with at most 3,072 output tokens: no second request on an empty or cut-off answer, and no
+  second read on another host.
+- When the fit fails for any reason (VM capacity or creation, a refusal, a timeout), the read is not sent and the page keeps
+  its OCR text, with one warning; the stage does not fail or retry.
+
+Without a downscale provider, or with the flag off, the image keeps the read it had before. Multi-frame images (TIFF, GIF)
+and WebP get no image region.
 
 Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
 its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no
