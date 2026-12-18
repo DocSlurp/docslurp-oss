@@ -366,6 +366,10 @@ export function publicApiErrorMessage(code: ApiErrorCode, details?: ApiErrorDeta
   if (details?.category === "full_rerun_check_unavailable") {
     return "Whether the full re-run these documents need can start could not be checked right now. Try again shortly. Nothing was changed.";
   }
+  // A deferred-indexing change whose earlier results can no longer be reused (retention removed them, for example).
+  if (code === "conflict" && details?.category === "backfill_not_possible") {
+    return "Earlier results for some documents can no longer be reused, so this change can't start for them. Index those documents in full instead. Nothing was changed.";
+  }
   if (code === "project_not_found" && typeof details?.projectSlug === "string") {
     return `No project matching "${details.projectSlug}" was found. Pass a project ID, slug or name from this organization, or omit project to use the default project.`;
   }

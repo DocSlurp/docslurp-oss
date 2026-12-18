@@ -143,4 +143,11 @@ describe("projectPolicyReadable", () => {
     expect(publicApiErrorMessage("unavailable", { category: "full_rerun_check_unavailable" })).toMatch(/could not be checked/);
     expect(publicApiErrorMessage("conflict", { category: "full_rerun_workers_updating" })).not.toMatch(/privacy|PII/);
   });
+
+  it("an earlier result that can't be reused has its own copy, which blames neither privacy nor PII", () => {
+    const copy = publicApiErrorMessage("conflict", { category: "backfill_not_possible" });
+    expect(copy).toMatch(/can no longer be reused/);
+    expect(copy).not.toMatch(/privacy|PII/);
+    expect(publicApiErrorMessage("conflict")).not.toMatch(/can no longer be reused/);
+  });
 });
