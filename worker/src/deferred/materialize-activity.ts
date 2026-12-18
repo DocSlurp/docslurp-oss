@@ -161,6 +161,8 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const document = await store.loadDocument(input.documentId, { orgId: loaded.orgId ?? null });
   const run = coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(await withSourcePipeline(sql, loaded, document.id)));
   const state = WorkflowState.create(run, [document]);
+  // The range writes as the run's current execution: a run superseded meanwhile fences its stage writes (run-ledger.ts).
+  state.executionGeneration = run.executionGeneration ?? null;
   // Flat per-option pricing: a query or backfill run is pinned here, on its first range (a full-index run was pinned at
   // its start). First writer wins, so every range of the run prices alike (pipeline/option-page-class.ts).
   // A full-index run pays page charges through the run path and was pinned (or not) by the release that started it.

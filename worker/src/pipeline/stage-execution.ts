@@ -205,6 +205,9 @@ export async function loadRunState(
     ? [options.preloaded.run, options.preloaded.documents]
     : await Promise.all([store.loadRun(runId), store.loadDocumentsForRun(runId)]);
   const state = WorkflowState.create(coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(run)), documents);
+  // A freshly read state writes as the run's execution as read now; an activity replaces this with the generation it
+  // was started with, so a superseded attempt's stage writes are refused (run-ledger.ts, StaleExecutionError).
+  state.executionGeneration = run.executionGeneration ?? null;
   // Every loaded state checks spend through the store's page basis, hydrated or not (a page task leaves state.store unset so
   // it never flushes a stale run snapshot, but its OCR reads are still checked against the balance).
   state.pageBasis = new PageBasis(state, store.pageBasisLedger);

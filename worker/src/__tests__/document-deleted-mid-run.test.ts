@@ -99,7 +99,8 @@ describe("document deleted while its run is processing (full pipeline)", () => {
     };
     const execution = createStageExecution({ store, stages: [stage], config: { workerDocConcurrency: 1, workerAdaptiveTuning: false } as Config });
     const runtime = (attempt: number) => ({ signal: new AbortController().signal, heartbeat: () => {}, attempt });
-    const input = { stageName: "extract", runId: "r1", totalStages: 1, artifacts: {} };
+    const executionGeneration = (await db.query<{ g: string }>(`select execution_generation as g from project_runs where id = 'r1'`)).rows[0]!.g;
+    const input = { stageName: "extract", runId: "r1", executionGeneration, totalStages: 1, artifacts: {} };
 
     const first = await outcome(execution.runStage(input, runtime(1)));
     const afterFirst = (await db.query<{ status: string; failure_count: number }>(`select status, coalesce(failure_count, 0)::int as failure_count from project_runs where id = 'r1'`)).rows[0]!;

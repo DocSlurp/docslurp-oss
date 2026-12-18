@@ -1,6 +1,7 @@
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
+import { StaleExecutionError } from "../db/execution-ownership.js";
 import { Store } from "../db/store.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 
@@ -20,12 +21,15 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
   const refsPrefix = "refslock";
   const refsRun = `${refsPrefix}-run`;
   const refsDoc = `${refsPrefix}-doc`;
+  // Two documents whose slot keys sort (jsonb: shorter key first) opposite to their ids.
+  const refsDocA = `${refsPrefix}-a-long`;
+  const refsDocB = `${refsPrefix}-b`;
   let pg: Sql;
   let store: Store;
 
   const wipeRefs = async () => {
     await pg`delete from project_runs where id = ${refsRun}`;
-    await pg`delete from documents where id = ${refsDoc}`;
+    await pg`delete from documents where id in (${refsDoc}, ${refsDocA}, ${refsDocB})`;
     await pg`delete from projects where id = ${`${refsPrefix}-ws`}`;
     await pg`delete from organizations where id = ${`${refsPrefix}-org`}`;
   };
@@ -166,4 +170,79 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       writer.release();
     }
   }, 30_000);
+
+  const generationOf = async () =>
+    (await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`)[0]!.execution_generation;
+
+  it("a superseded attempt's late stage completion or failure writes no stage output and no reference (R16 HIGH-1)", async () => {
+    const before = await generationOf();
+    const unredacted = "s3://b/refslock/stage/extract-unredacted.md";
+    const attempt = async (generation: string) => {
+      const state = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
+      state.executionGeneration = generation;
+      state.stage = "extract-markdown";
+      return state;
+    };
+    try {
+      await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
+      const late = await attempt("gen-1");
+      await store.startDocumentStage(late, refsDoc, "extract-markdown");
+      // A resume rotates the execution and finishes the run; gen-1's activity is still running.
+      await pg`update project_runs set execution_generation = 'gen-2', status = 'completed', stage = 'completed' where id = ${refsRun}`;
+      const complete = await store.completeDocumentStage(late, refsDoc, "extract-markdown", unredacted, {})
+        .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+      const fail = await store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", "s3://b/refslock/stage/pii.json")
+        .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
+      expect({ complete, fail }).toEqual({ complete: "stale", fail: "stale" });
+      expect(await pg`select stage_name, status, artifact_uri from document_run_stage_states where run_id = ${refsRun}`)
+        .toEqual([{ stage_name: "extract-markdown", status: "processing", artifact_uri: null }]);
+      expect(await pg`select uri from document_artifact_refs where document_id = ${refsDoc}`).toHaveLength(0);
+      expect(await pg`select status from documents where id = ${refsDoc}`).toEqual([{ status: "processing" }]);
+      // The current execution still writes, and its output is recorded.
+      await pg`update project_runs set status = 'processing', stage = 'extract-markdown' where id = ${refsRun}`;
+      await store.completeDocumentStage(await attempt("gen-2"), refsDoc, "extract-markdown", unredacted, {});
+      expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc}`).toEqual([{ uri: unredacted, active: true }]);
+    } finally {
+      await pg`update project_runs set execution_generation = ${before}, status = 'processing', stage = 'extract-markdown' where id = ${refsRun}`;
+    }
+  }, 30_000);
+
+  // A delete of several documents and a write over the same documents: the writer locks them in id order, as the
+  // delete below does, so one waits for the other instead of each holding a document the other needs.
+  for (const [name, write] of [
+    ["write_run_artifacts", (client: Sql, slots: Record<string, string>, generation: string | null) =>
+      client`select write_run_artifacts(${refsRun}, ${client.json(slots)}::jsonb, false, true, ${generation})`],
+    ["the fallback trigger", (client: Sql, slots: Record<string, string>) =>
+      client`update project_runs set artifacts = coalesce(artifacts, '{}'::jsonb) || ${client.json(slots)}::jsonb where id = ${refsRun}`],
+  ] as const) {
+    it(`a multi-document delete racing a multi-document write through ${name} never deadlocks (R16 MED-1)`, async () => {
+      for (const id of [refsDocA, refsDocB]) {
+        await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values (${id}, ${`${refsPrefix}-org`}, 'lock-u1', ${`${refsPrefix}-ws`}, ${refsRun}, 'a.pdf', 'application/pdf', ${`k/${id}`}, 'processing', 1)`;
+      }
+      const generation = await generationOf();
+      const slots = { [`${refsDocA}:canonical-document`]: "s3://b/refslock/a.json", [`${refsDocB}:canonical-document`]: "s3://b/refslock/b.json" };
+      const deleter = await pg.reserve();
+      const writer = await pg.reserve();
+      try {
+        await deleter`begin`;
+        await deleter`set local lock_timeout = '10s'`;
+        await deleter`delete from documents where id = ${refsDocA}`;
+        await writer`begin`;
+        await writer`set local lock_timeout = '10s'`;
+        const written = write(writer, slots, generation).then(() => "done", (error: { code?: string }) => error.code ?? "error");
+        expect(await Promise.race([written, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 500))])).toBe("waiting");
+        const deleted = await deleter`delete from documents where id = ${refsDocB}`.then(() => "done", (error: { code?: string }) => error.code ?? "error");
+        await deleter`commit`.catch(() => undefined);
+        expect({ deleted, written: await written }).toEqual({ deleted: "done", written: "done" });
+        await writer`commit`;
+        expect(await pg`select 1 from document_artifact_refs where document_id in (${refsDocA}, ${refsDocB})`).toHaveLength(0);
+      } finally {
+        await deleter`rollback`.catch(() => undefined);
+        await writer`rollback`.catch(() => undefined);
+        deleter.release();
+        writer.release();
+      }
+    }, 30_000);
+  }
 });

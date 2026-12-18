@@ -14,8 +14,8 @@
 --   processing run that is not cancelled, cancel-requested or dead-lettered takes them (a paused or pause-requested run
 --   still takes its in-flight work, as its checkpoints do); otherwise nothing is written or recorded. A null
 --   keep_existing or live_only writes nothing. The fallback trigger below skips its update (it marks the run in
---   docslurp.refs_recorded for that update only, and honours the mark only when the update does not run as a runtime
---   role, so a runtime role cannot set it to skip the trigger). Cost: one read and one write of the map, as a merge in
+--   docslurp.refs_recorded for that update only, and honours the mark only for a role that can insert into
+--   document_artifact_refs itself, so a runtime role cannot set it to skip the trigger). Cost: one read and one write of the map, as a merge in
 --   the caller's own update would cost.
 -- - project_runs triggers (fallback): any other writer (a release before this one during the rollout, an operator's
 --   SQL, a removal such as an expired figure resume) still records its changes: after an insert, or an update that
@@ -82,15 +82,21 @@ BEGIN
   PERFORM set_config('docslurp.refs_recorded', p_run_id, true);
   UPDATE project_runs SET artifacts = previous || written WHERE id = p_run_id;
   PERFORM set_config('docslurp.refs_recorded', coalesce(mark, ''), true);
-  -- Lock order: the documents first (FOR KEY SHARE, every one before any reference row), then their references, as
-  -- a document's delete takes them (the document, then its references by cascade); the other order deadlocks.
+  -- Lock order: the documents first (FOR KEY SHARE, in id order, every one before any reference row), then their
+  -- references, as a document's delete takes them (the document, then its references by cascade); the other order, or
+  -- two writers locking the same documents in different orders, deadlocks. Every written slot's document, whatever
+  -- the new value (a file overwritten by a non-file value is still deactivated below).
+  PERFORM 1 FROM documents d
+  WHERE d.id IN (SELECT split_part(slot.key, ':', 1) FROM jsonb_object_keys(written) AS slot(key) WHERE strpos(slot.key, ':') > 1)
+    AND d.org_id = run_org AND d.project_id = run_project
+  ORDER BY d.id
+  FOR KEY SHARE;
   -- The written files: now each slot's current value, so a reference recorded before (and deactivated) is active again.
   INSERT INTO document_artifact_refs (document_id, slot, uri, run_id)
   SELECT d.id, slot.key, slot.value, p_run_id
   FROM jsonb_each_text(written) AS slot(key, value)
   JOIN documents d ON d.id = split_part(slot.key, ':', 1) AND d.org_id = run_org AND d.project_id = run_project
   WHERE strpos(slot.key, ':') > 1 AND left(slot.value, 5) = 's3://'
-  FOR KEY SHARE OF d
   ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
     WHERE NOT document_artifact_refs.active;
   -- The slot's previous file, recorded by this run, no longer grants access.
@@ -117,8 +123,17 @@ BEGIN
   IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.artifacts) = 'object' THEN
     previous := OLD.artifacts || '{}'::jsonb;
   END IF;
-  -- The new or changed slots are the row's current values: recorded, or active again. First, with their documents
-  -- locked FOR KEY SHARE before any reference row (a document's delete locks the document, then its references).
+  -- Every document whose slots this write changed or removed, locked FOR KEY SHARE in id order before any reference
+  -- row (a document's delete locks the document, then its references; two writers lock shared documents alike).
+  PERFORM 1 FROM documents d
+  WHERE d.id IN (
+      SELECT split_part(slot.key, ':', 1)
+      FROM (SELECT jsonb_object_keys(current) UNION SELECT jsonb_object_keys(previous)) AS slot(key)
+      WHERE strpos(slot.key, ':') > 1 AND (previous ->> slot.key) IS DISTINCT FROM (current ->> slot.key))
+    AND d.org_id = NEW.org_id AND d.project_id = NEW.project_id
+  ORDER BY d.id
+  FOR KEY SHARE;
+  -- The new or changed slots are the row's current values: recorded, or active again.
   WITH changed AS MATERIALIZED (
     SELECT artifact.key, artifact.value
     FROM jsonb_each_text(current) AS artifact(key, value)
@@ -129,7 +144,6 @@ BEGIN
   SELECT d.id, changed.key, changed.value, NEW.id
   FROM changed
   JOIN documents d ON d.id = split_part(changed.key, ':', 1) AND d.org_id = NEW.org_id AND d.project_id = NEW.project_id
-  FOR KEY SHARE OF d
   ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id
     WHERE NOT document_artifact_refs.active;
   IF TG_OP = 'UPDATE' THEN
@@ -155,12 +169,15 @@ CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_insert
   EXECUTE FUNCTION record_run_artifact_refs();
 --> statement-breakpoint
 -- The setting first: write_run_artifacts recorded its own update, so the (large) maps are never compared. Any role can
--- set a custom setting, so it counts only when the update does not run as a runtime role: inside write_run_artifacts it
--- runs as the function's owner; a runtime role's own update (with the setting forged) is still recorded.
+-- set a custom setting, so it counts only for a role that can write the reference table itself: inside
+-- write_run_artifacts the update runs as the function's owner; a runtime role (or any role it is a member of or
+-- that is a member of it, such as a rotated login) cannot, and its own update (with the setting forged) is still
+-- recorded.
 CREATE OR REPLACE TRIGGER project_runs_record_artifact_refs_update
   AFTER UPDATE OF artifacts ON project_runs
   FOR EACH ROW WHEN ((current_setting('docslurp.refs_recorded', true) IS DISTINCT FROM NEW.id
-    OR current_user IN ('docslurp_app', 'docslurp_worker')) AND NEW.artifacts IS DISTINCT FROM OLD.artifacts)
+    OR NOT pg_catalog.has_table_privilege(current_user, 'public.document_artifact_refs', 'INSERT'))
+    AND NEW.artifacts IS DISTINCT FROM OLD.artifacts)
   EXECUTE FUNCTION record_run_artifact_refs();
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION record_stage_artifact_refs() RETURNS trigger
@@ -179,7 +196,10 @@ BEGIN
       WHERE NOT document_artifact_refs.active;
   END IF;
   -- An output rewritten, or its stage row deleted while the run exists (a run's delete cascades its stage rows and
-  -- keeps their references), no longer grants access.
+  -- keeps their references), no longer grants access. In both branches the stage row is already locked by the
+  -- statement that fired this, so no lock taken here can come before it: a document delete racing a stage write of
+  -- the same document may deadlock, and Postgres aborts one (the worker retries its stage writes, run-ledger.ts
+  -- retryTransaction; the delete fails with a retryable 40P01). Accepted: both need one document at the same moment.
   IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.artifact_uri IS NOT NULL
     AND (TG_OP = 'UPDATE' OR EXISTS (SELECT 1 FROM project_runs WHERE id = OLD.run_id)) THEN
     UPDATE document_artifact_refs SET active = false

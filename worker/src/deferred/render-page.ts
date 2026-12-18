@@ -105,6 +105,10 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   signal?.throwIfAborted();
   await sql.begin(async tx => {
     const client = tx as unknown as typeof sql;
+    // The run row first, then the document: the order checkpoints and stage completions take them in (run-ledger.ts),
+    // so a render never holds the document while it waits for a checkpoint that waits for the document.
+    const [run] = await client<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id=${input.runId} for no key update`;
+    if (!run) throw new Error("Document page is unavailable");
     const live = await client<{ status: string | null; metadata: unknown; withheld: boolean; indexing_mode: string | null }[]>`select d.status, d.metadata, d.indexing_mode,
       coalesce(jsonb_array_length(d.metadata->'pii'->'withheldArtifactUris'),0) > 0 as withheld
       from documents d
@@ -118,11 +122,10 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     // (live_only off: rendering is for finished documents). A render belongs to no execution of the run: it is a fresh
     // render of a completed document, rechecked against the document's withheld pages under the document's lock above,
     // never a superseded attempt's snapshot. So it passes the run's current execution generation, read under the run
-    // row's lock in this transaction (the writer's fence then always matches). A database still before that migration
+    // row's lock taken at the head of this transaction (the writer's fence then always matches). A database still before that migration
     // gets the plain update and leaves it to the trigger.
     if (await artifactWriterPresent(client)) {
-      await client`select write_run_artifacts(r.id, ${client.json(slots)}::jsonb, false, false, r.execution_generation)
-        from (select id, execution_generation from project_runs where id = ${input.runId} for no key update) r`;
+      await client`select write_run_artifacts(${input.runId}, ${client.json(slots)}::jsonb, false, false, ${run.execution_generation}::text)`;
     } else {
       await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
     }

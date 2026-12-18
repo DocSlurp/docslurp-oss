@@ -196,7 +196,8 @@ function deps(overrides: { quarantineEnabled?: boolean } = {}) {
   return {
     store, storage: storage as never, quarantineEnabled: overrides.quarantineEnabled ?? false, heartbeat: () => {},
     runStage: async (stageName: string, documentIds: string[], signal?: AbortSignal) => (await execution.runStage(
-      { stageName, runId: "r1", totalStages: 4, artifacts: {} },
+      // As the worker host passes it: the batch's own execution (here, the run's current one).
+      { stageName, runId: "r1", executionGeneration: (await store.loadRun("r1")).executionGeneration ?? undefined, totalStages: 4, artifacts: {} },
       { signal: signal ?? new AbortController().signal, heartbeat: () => {}, attempt: 1, documentIds, firstPassRun: true, pipelineOverride: firstPassPipeline, progressFromProcessCpu: false },
     )).usage,
   };

@@ -106,6 +106,7 @@ describe.skipIf(!realUrl)("vector index registration lock order under real concu
       const errors: unknown[] = [];
       const states = await Promise.all(runIds.map(async (runId) => {
         const state = WorkflowState.create(await store.loadRun(runId), []);
+        state.executionGeneration = state.run.executionGeneration;
         state.stage = "index";
         return state;
       }));
