@@ -11,7 +11,7 @@ import { serveOnRandomPort } from "../test/migrated-postgres.js";
 /**
  * A workflow that outlives its run (a policy refusal whose workflow cancel failed, or was given up after its age limit)
  * must not revive or publish the run's documents: every stage and document write is refused as a stale execution
- * (docslurp_assert_run_live, migration 0205), with nothing written.
+ * (docslurp_assert_stage_write, migration 0205), with nothing written.
  */
 let db: PGlite;
 let server: PGLiteSocketServer;
@@ -92,4 +92,65 @@ it("a live run, including one whose user cancel is still winding down, takes the
     await store.completeDocumentStage(live, "d-gone", "index", "", {});
   });
   expect(await state()).toMatchObject({ doc: "completed", docStages: 1, runStages: 1 });
+});
+
+it("a run row deleted mid-stage publishes nothing: the index completion still reaches the guard and is stale", async () => {
+  await db.exec(`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+      values (100, 'run-deleted', 'o1', 'u1', 'w', 'upload', 'processing', 'index', '{}', 1);
+    insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d-deleted', 'o1', 'u1', 'w', 'run-deleted', 'manifest.pdf', 'application/pdf', 'k-del', 'processing', 1);`);
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-deleted");
+    await store.startDocumentStage(live, "d-deleted", "index");
+    // documents.run_id is ON DELETE SET NULL: the document row stays.
+    await db.exec(`delete from project_runs where id = 'run-deleted'`);
+    live.vectorIndexes.push({ documentId: "d-deleted", backend: "lancedb", bucket: "b", path: "p/d-deleted/m", embeddingModel: "m", dimension: 4, indexConfigHash: "h-m" } as never);
+    await expect(store.completeDocumentStage(live, "d-deleted", "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+    await expect(store.completeDocumentStage(live, "d-deleted", "embed", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+    await expect(store.startDocumentStage(live, "d-deleted", "embed")).rejects.toBeInstanceOf(StaleExecutionError);
+  });
+  const [row] = (await db.query<{ status: string; vectors: number }>(`select status, (select count(*)::int from vector_indexes where document_id = 'd-deleted') as vectors from documents where id = 'd-deleted'`)).rows;
+  expect(row).toEqual({ status: "processing", vectors: 0 });
+});
+
+it("a superseded reindex run (cancel requested, unfinished documents cancelled) starts nothing and revives no document", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    // cancelInFlightReindexRuns: the run stays processing with a cancel requested; its unfinished documents are cancelled.
+    await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
+      update documents set status = 'cancelled' where id = 'd-gone';`);
+    await expect(store.startRunStage(live, "index")).rejects.toBeInstanceOf(StaleExecutionError);
+    await expect(store.startDocumentStage(live, "d-gone", "index")).rejects.toBeInstanceOf(StaleExecutionError);
+    live.vectorIndexes.push({ documentId: "d-gone", backend: "lancedb", bucket: "b", path: "p/d-gone/m", embeddingModel: "m", dimension: 4, indexConfigHash: "h-m" } as never);
+    await expect(store.completeDocumentStage(live, "d-gone", "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+  });
+  expect(await state()).toEqual({ doc: "cancelled", docStages: 0, runStages: 0, vectors: 0 });
+});
+
+it("a cancelled document is never revived, even when its stage was already in flight", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await store.startDocumentStage(live, "d-gone", "embed");
+    await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
+      update documents set status = 'cancelled' where id = 'd-gone';`);
+    await expect(store.completeDocumentStage(live, "d-gone", "embed", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+  });
+  expect((await state()).doc).toBe("cancelled");
+});
+
+it("a delayed user cancel: the stage in flight completes, nothing new starts", async () => {
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await store.startRunStage(live, "embed");
+    await store.startDocumentStage(live, "d-gone", "embed");
+    // The cancel is recorded; its workflow signal is late, so the workflow carries on.
+    await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone'`);
+    await store.completeDocumentStage(live, "d-gone", "embed", "", {});
+    // The next stage is never started, for the run or the document; one never started is never completed.
+    await expect(store.startRunStage(live, "index")).rejects.toBeInstanceOf(StaleExecutionError);
+    await expect(store.startDocumentStage(live, "d-gone", "index")).rejects.toBeInstanceOf(StaleExecutionError);
+    live.vectorIndexes.push({ documentId: "d-gone", backend: "lancedb", bucket: "b", path: "p/d-gone/m", embeddingModel: "m", dimension: 4, indexConfigHash: "h-m" } as never);
+    await expect(store.completeDocumentStage(live, "d-gone", "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
+  });
+  expect(await state()).toEqual({ doc: "embed", docStages: 1, runStages: 1, vectors: 0 });
 });

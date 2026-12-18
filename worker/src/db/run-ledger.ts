@@ -1515,12 +1515,12 @@ export class PostgresRunLedger implements CheckpointStore {
     state.refreshStats();
 
     const prelude = (client: Sql<Record<string, unknown>>) => [
-      // A run that ended or is being cancelled starts no stage (migration 0205): a workflow that outlived its run stops here.
-      // The guard gates the insert's one row, so it costs no statement of its own.
+      // A run that ended, or has a cancel requested, starts no stage (migration 0205): a workflow that outlived its run stops
+      // here. The guard gates the insert's one row, so it costs no statement of its own.
       client`
         insert into project_run_stage_states (run_id, stage_name, status, attempts, stats, started_at, updated_at)
         select ${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
-        where docslurp_assert_run_live(${state.run.id}) = 1
+        where docslurp_assert_stage_write(${state.run.id}, true) = 1
         on conflict (run_id, stage_name) do update
         set status = 'processing',
             attempts = project_run_stage_states.attempts + 1,
@@ -1776,8 +1776,9 @@ export class PostgresRunLedger implements CheckpointStore {
           -- Its LanceDB text rows are that attempt's too (documents.lexical_index_key, migration 20261127T2148).
           ${lexicalKey ? this.sql`lexical_index_key = case when ${stage} in ('pii-detect', 'embed') then null else lexical_index_key end,` : this.sql``}
           updated_at = now()
-      -- A run that ended or is being cancelled revives no document (migration 0205; evaluated once, an InitPlan).
-      where id = ${documentId} and (select docslurp_assert_run_live(${state.run.id})) = 1
+      -- A run that ended or has a cancel requested starts nothing, and a cancelled document is never revived (migration
+      -- 0205; evaluated once, an InitPlan, which raises).
+      where id = ${documentId} and (select docslurp_assert_stage_write(${state.run.id}, true, ${documentId})) = 1
     `.then(() => undefined)).catch((error: unknown) => { throw staleIfRunNotLive(error); });
 
     state.setDocumentStage({
@@ -1847,7 +1848,8 @@ export class PostgresRunLedger implements CheckpointStore {
             updated_at = now()
         where run_id = ${state.run.id} and document_id = ${documentId} and stage_name = ${stage}`;
     let cutover: CanonicalReplacement[] = [];
-    // A run that ended or is being cancelled completes nothing (docslurp_assert_run_live, migration 0205): stale.
+    // A run that ended, a cancelled document, or (under a requested cancel) a stage not already in flight completes
+    // nothing (docslurp_assert_stage_write, migration 0205): stale.
     try {
       if (completesDocument) {
         // A per-document run charges the document's Fast pages in the transaction that makes it searchable, first-pass shards
@@ -1872,15 +1874,16 @@ export class PostgresRunLedger implements CheckpointStore {
               // takes the run row anyway when it charges (the usage trigger). Taking it last closed a cycle with those
               // checkpoints (2026-12-05 `deadlock detected` on vector_indexes). FOR NO KEY UPDATE never conflicts with the
               // FOR KEY SHARE locks foreign-key checks take.
-              // Under that lock (the locking subquery runs first): a run that ended or is being cancelled publishes nothing
-              // (migration 0205), in the same statement.
-              client`select docslurp_assert_run_live(locked.id) from (select id from project_runs where id = ${state.run.id} for no key update) locked`,
+              // Under that lock (the locking InitPlan runs first; a deleted run still reaches the guard through coalesce): a
+              // run that ended publishes nothing, a cancelled document is not revived, and under a requested cancel only a
+              // stage already in flight completes (migration 0205), in the same statement.
+              client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage})`,
               ...this.vectorIndexStatements(vectors, client),
               stageStateUpdate(client),
               client`
               update documents d
               set status = case
-                    when status = 'pii_blocked' then status
+                    when status in ('pii_blocked', 'cancelled') then status
                     when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
                     else 'completed'
                   end,
@@ -1929,7 +1932,7 @@ export class PostgresRunLedger implements CheckpointStore {
           // The guard gates the commit (a one-time filter, evaluated first).
           client`select commit_geo_final_source(${source.documentId},${source.projectId},${source.orgId},
             ${source.revision}::bigint,${source.runId},${source.schemaDigest},${source.resultDigest},
-            ${this.toJson(source.features)}::jsonb) where docslurp_assert_run_live(${state.run.id}) = 1`,
+            ${this.toJson(source.features)}::jsonb) where docslurp_assert_stage_write(${state.run.id}, false, ${documentId}, ${stage}) = 1`,
           stageStateUpdate(client),
         ]).then(() => undefined));
       } else {
@@ -1942,12 +1945,12 @@ export class PostgresRunLedger implements CheckpointStore {
           )
           update documents
           set status = case
-                when status = 'pii_blocked' then status
+                when status in ('pii_blocked', 'cancelled') then status
                 when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
                 else ${stage}
               end,
               updated_at = now()
-          where id = ${documentId} and (select docslurp_assert_run_live(${state.run.id})) = 1
+          where id = ${documentId} and (select docslurp_assert_stage_write(${state.run.id}, false, ${documentId}, ${stage})) = 1
         `.then(() => undefined));
       }
     } catch (error) {
