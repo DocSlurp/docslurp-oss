@@ -1375,10 +1375,14 @@ const pruneLanceDbHistory = async ({ uri, table }: { uri: string; table: string 
 };
 
 /**
- * A `.` or `..` path segment. Object keys are not paths, but a key with one could address another location once
- * normalized. Only whole segments count: file names such as `MVIDIA..Manifest.pdf` are ordinary.
+ * A key with a `.`, `..` or empty path segment, a backslash or surrounding whitespace. Object keys are not paths, but
+ * such a key could address another location once normalized. Only whole segments count: file names such as
+ * `MVIDIA..Manifest.pdf` are ordinary.
  */
-const hasDotSegment = (key: string): boolean => key.split("/").some((segment) => segment === "." || segment === "..");
+const unsafeCleanupKey = (key: string): boolean =>
+  // Storage trims keys before deleting, so a padded key would delete one the ownership checks never matched.
+  key !== key.trim() || key.includes("\\") ||
+  key.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
 
 /** `<userId>/<runId>/`: two safe segments, never a bucket root or a whole user. */
 const SAFE_RUN_PREFIX = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_-]+\/$/;
@@ -1422,7 +1426,7 @@ export async function drainStorageCleanupQueue(
           const directory = row.target.slice(0, row.target.lastIndexOf("/") + 1);
           if (!directory.endsWith("/raw/") || typeof sealed !== "string" ||
               !sealed.startsWith(`${directory}sealed-`) || sealed === row.target ||
-              row.target.endsWith("/") || hasDotSegment(row.target) || hasDotSegment(sealed)) {
+              row.target.endsWith("/") || unsafeCleanupKey(row.target) || unsafeCleanupKey(sealed)) {
             throw new Error("Refusing invalid original-upload cleanup target");
           }
           // Independent durable ownership cannot be changed by a malformed cleanup queue row.
@@ -1443,7 +1447,7 @@ export async function drainStorageCleanupQueue(
           // The stored object of a direct-upload file its confirmed session left out (aborted or rejected), queued after
           // every signed URL for it expired. Deleted only while a left-out file row of this organization's session still
           // names exactly this key, and nothing else does: no document, no other session file.
-          if (!row.org_id || row.target.endsWith("/") || hasDotSegment(row.target) || !row.target.slice(0, row.target.lastIndexOf("/") + 1).endsWith("/raw/")) {
+          if (!row.org_id || row.target.endsWith("/") || unsafeCleanupKey(row.target) || !row.target.slice(0, row.target.lastIndexOf("/") + 1).endsWith("/raw/")) {
             throw new Error("Refusing invalid skipped-upload cleanup target");
           }
           const [owner] = await client`select 1 from upload_session_files f join upload_sessions s on s.id = f.session_id

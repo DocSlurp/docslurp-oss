@@ -200,19 +200,22 @@ describe("delete triggers enqueue external cleanup", () => {
     const traversal = "u1/upload/raw/../raw/original.pdf";
     const traversalSealed = "u1/upload/raw/../raw/sealed-x.pdf";
     const skipped = "u1/s3/raw/GPU.Export..Controls.pdf";
+    const padded = "u1/s3/raw/padded.pdf ";
     await sql`insert into upload_cleanup_owners (original_key, sealed_key, org_id) values
       (${original}, ${sealed}, 'o1'), (${traversal}, ${traversalSealed}, 'o1')`;
     await sql`insert into upload_sessions (id, user_id, org_id, status) values ('s3', 'u1', 'o1', 'confirmed')`;
     await sql`insert into upload_session_files (id, session_id, filename, mime_type, source_key, upload_mode, status)
-      values ('f-dots', 's3', 'GPU.Export..Controls.pdf', 'application/pdf', ${skipped}, 'single', 'aborted')`;
-    const stores = fakeExternalStores([original, sealed, traversal, skipped], {});
+      values ('f-dots', 's3', 'GPU.Export..Controls.pdf', 'application/pdf', ${skipped}, 'single', 'aborted'),
+        ('f-pad', 's3', 'padded.pdf', 'application/pdf', ${padded}, 'single', 'aborted')`;
+    const stores = fakeExternalStores([original, sealed, traversal, skipped, padded.trim()], {});
     await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before) values
       ('upload_original', 'o1', ${original}, ${sql.json({sealedKey: sealed})}, 'sealed_upload', now()),
       ('upload_original', 'o1', ${traversal}, ${sql.json({sealedKey: traversalSealed})}, 'sealed_upload', now()),
-      ('upload_skipped', 'o1', ${skipped}, '{}'::jsonb, 'skipped_upload', now())`;
+      ('upload_skipped', 'o1', ${skipped}, '{}'::jsonb, 'skipped_upload', now()),
+      ('upload_skipped', 'o1', ${padded}, '{}'::jsonb, 'skipped_upload', now())`;
     const result = await drainStorageCleanupQueue(sql, stores.storage, stores.options);
-    expect(result.failed).toBe(1);
-    expect([...stores.objects].sort()).toEqual([sealed, traversal].sort());
+    expect(result.failed).toBe(2);
+    expect([...stores.objects].sort()).toEqual([sealed, traversal, padded.trim()].sort());
     expect((await sql`select last_error from storage_cleanup_queue where target = ${traversal}`)[0]?.last_error)
       .toBe("Refusing invalid original-upload cleanup target");
     await sql`delete from upload_sessions where id = 's3'`;
