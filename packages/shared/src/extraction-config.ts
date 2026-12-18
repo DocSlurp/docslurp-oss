@@ -14,9 +14,9 @@ import { migrateLegacyQualitySettings, type QualityMode, type RetiredQualityMode
 /**
  * Extraction configuration, release R0 of the simplification (docs/extraction/quality-and-visuals.md):
  *
- * - `quality`: canonical tiers `native` (digital text, tables and vector charts only), `ocr` (auto-routes digital pages
- *   to native parsers and scanned/image pages to OCR), or `vision` (auto-routes easy pages cheaply and sends handwriting,
- *   stylized fonts, infographics, raster charts and complex layouts to a vision model). Legacy names (`fastest`, `auto`,
+ * - `quality`: options `native` (the text layer and structure of digital files only), `ocr` (OCR with smart
+ *   escalation for scanned and image pages and hard regions such as tables), or `vision` (a vision model for every page
+ *   that needs a read: handwriting, stylized fonts, infographics, raster charts and complex layouts). Legacy names (`fastest`, `auto`,
  *   `smartest`, `fast`, `balanced`, `smart`, `good`) and `readScans` remain accepted for compatibility.
  * - `visuals`: `none` | `figures` | `charts` | `charts-ai`, an ordered ladder over the PDF figure pass and chart export;
  *   unset means the run origin's default.
@@ -34,7 +34,7 @@ type Env = Readonly<Record<string, string | undefined>>;
 export const QUALITY_LEVELS = ["fastest", "smartest"] as const;
 export const qualityLevelSchema = z.enum(QUALITY_LEVELS);
 export type QualityLevel = z.infer<typeof qualityLevelSchema>;
-/** Canonical customer-facing processing tiers (auto-routing ceiling). */
+/** Customer-facing extraction options: Native, OCR and Vision. */
 export const CANONICAL_QUALITY_PRESETS = ["native", "ocr", "vision"] as const;
 export const canonicalQualityPresetSchema = z.enum(CANONICAL_QUALITY_PRESETS);
 export type CanonicalQualityPreset = z.infer<typeof canonicalQualityPresetSchema>;

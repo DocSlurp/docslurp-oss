@@ -2,7 +2,8 @@
 
 Two project settings say how DocSlurp reads your files:
 
-- **`quality`**: `fastest` | `auto` | `smartest` (default `fastest`). How pages are read.
+- **`quality`**: `native` | `ocr` | `vision` (default `native`). How pages are read. The earlier words `fastest`,
+  `auto` and `smartest` stay accepted as `native`, `ocr` and `vision`.
 - **`visuals`**: `none` | `figures` | `charts` | `charts-ai`. What happens to figures and charts.
 
 They replace `quality: fast|good` and `balanced`/`smart`, `visionFallback`, `figures` and `chartExport.tier`, which
@@ -10,35 +11,37 @@ stay accepted during a deprecation window (see [Deprecated names](#deprecated-na
 
 ## `quality`
 
-| Quality | Reads | Billing |
+| Option | Reads | Billing |
 |---|---|---|
-| `fastest` (default) | Native readers extract existing text and document structure. Scans and images without text stay unsearchable. | Text pages only |
-| `auto` | Native readers first. OCR reads scans and image pages. | Text pages, plus Scan pages for pages OCR read |
-| `smartest` | Native readers first. Scans, image pages and pages with hard math, layouts or fonts go straight to a vision model, with no OCR step. | Text pages, plus Vision pages for pages a vision model read |
+| `native` (default) | For digital-native files: native readers extract the existing text layer and document structure. Scans and images without text stay page images, unread. | Every page at the Native price |
+| `ocr` | OCR with smart escalation: native readers for pages with a text layer, OCR for scans and image pages, and a second read of hard regions such as tables. | Every page at the OCR price |
+| `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, images, hard math, layouts or fonts) goes to a vision model, with no OCR step. | Every page at the Vision price |
 
-Stored, a level is `quality: "auto"` plus the Auto ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Fastest,
-`ocr` for Auto, `intelligent` for Smartest ([auto-ladder.md](auto-ladder.md)). The retired `good`
-(a vision model on every page) is read as Smartest; `balanced` is read as Auto. AI chart reads (`visuals: charts-ai`)
-and visual indexing (`indexingMode: visual`) are vision reads, so they run on Smartest only. If vision cannot read a
-Smartest run (vision off, or refused by the privacy mode), OCR reads its scans instead, so no scan is left unread.
+A page bills at its option's list price whatever reader ran on it ([option-page-pricing.md](../billing/option-page-pricing.md)).
+The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision).
 
-Pages read at query time (on-demand indexing, `indexingMode: map`) follow the same rule: Auto reads a page without a
-text layer with the OCR engine (one Scan page), Smartest with the vision model (a Vision page), and Fastest
-leaves it as a page image.
+Stored, an option is `quality: "auto"` plus the ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Native,
+`ocr` for OCR, `intelligent` for Vision ([auto-ladder.md](auto-ladder.md)). The retired `good`
+(a vision model on every page) is read as Vision; `balanced` is read as OCR. AI chart reads (`visuals: charts-ai`)
+and visual indexing (`indexingMode: visual`) are vision reads, so they run on Vision only. If vision cannot read a
+Vision run (vision off, or refused by the privacy mode), OCR reads its scans instead, so no scan is left unread.
 
-With Fastest and page images enabled, a PDF page with selectable prose can also carry a table
+Pages read at query time (on-demand indexing, `indexingMode: map`) follow the same rule: OCR reads a page without a
+text layer with the OCR engine, Vision with the vision model, and Native leaves it as a page image.
+
+With Native and page images enabled, a PDF page with selectable prose can also carry a table
 drawn as shapes or embedded as an image. When the PDF provider reports such a table and native
 extraction returned no table on that page, the worker can append a link to the rendered page
 after its text. The original prose stays searchable. This preview uses the existing page image
 limits, requires image preservation and does not run OCR or vision.
 
 **Page images** (`pageImages`, default `true`) store the rendered page images used for thumbnails, the reader and
-cited-page previews. `false` (Fastest only) renders no new viewer image; images already stored are still served, and
-OCR still renders the pages it reads. **Smartest always keeps page images**: `pageImages: false` on a Smartest project or
+cited-page previews. `false` (Native and OCR only) renders no new viewer image; images already stored are still served, and
+OCR still renders the pages it reads. **Vision always keeps page images**: `pageImages: false` on a Vision project or
 request is kept `true`, and a request that sends both gets a `warnings[]` entry `{ "code": "page_images_forced",
 "field": "pipeline.pageImages" }` (no `Deprecation` header).
 
-Office, HTML, EPUB, JSON and text files are read from their structure at every quality. Audio and video follow
+Office, HTML, EPUB, JSON and text files are read from their structure with every option. Audio and video follow
 `mediaVideo`. Prices: [docslurp.io/pricing](https://docslurp.io/pricing); estimates quote them before you upload.
 
 ## `visuals`
@@ -73,13 +76,13 @@ website ingest take them in the request's `pipeline`; reprocess and the estimate
 `quality` and `visuals` changed; `visuals` wins over the deprecated `figures` and `chartExport.tier` it carries:
 
 ```bash
-pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "fastest", visuals: "charts" }')
+pipeline=$(curl -s "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" | jq '.pipeline + { quality: "native", visuals: "charts" }')
 curl -X PATCH "$DOCSLURP_URL/v1/projects/board-update" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d "{ \"pipeline\": $pipeline }"
 
 curl -X POST "$DOCSLURP_URL/v1/uploads/url" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" \
-  -d '{ "urls": ["https://example.com/board-update.pdf"], "pipeline": { "quality": "smartest", "visuals": "charts-ai" } }'
+  -d '{ "urls": ["https://example.com/board-update.pdf"], "pipeline": { "quality": "vision", "visuals": "charts-ai" } }'
 
 curl -X POST "$DOCSLURP_URL/v1/runs/$RUN_ID/reprocess" -H "Authorization: Bearer $DOCSLURP_API_KEY" \
   -H "content-type: application/json" -d '{ "visuals": "charts" }'
@@ -87,13 +90,13 @@ curl -X POST "$DOCSLURP_URL/v1/runs/$RUN_ID/reprocess" -H "Authorization: Bearer
 
 ```ts
 const project = await client.getProject("board-update");
-await client.updateProject("board-update", { pipeline: { ...project.pipeline, quality: "fastest", visuals: "charts" } });
-await client.upload({ urls: ["https://example.com/board-update.pdf"] }, { quality: "smartest", visuals: "charts-ai" });
+await client.updateProject("board-update", { pipeline: { ...project.pipeline, quality: "native", visuals: "charts" } });
+await client.upload({ urls: ["https://example.com/board-update.pdf"] }, { quality: "vision", visuals: "charts-ai" });
 await client.reprocessRun(runId, { visuals: "charts" });
 ```
 
 ```bash
-docslurp upload board-update.pdf --quality smartest --visuals charts-ai
+docslurp upload board-update.pdf --quality vision --visuals charts-ai
 docslurp reprocess <runId> --visuals charts --estimate
 ```
 
@@ -105,14 +108,14 @@ Every run resolves both settings once, the same way on every surface (`resolveEx
 `@docslurp/shared`):
 
 1. The run asks for `request ?? project ?? origin default`, per setting.
-2. A request **above** the project's value is a raise. Raising to `smartest` or `charts-ai` needs a project editor's
+2. A request **above** the project's value is a raise. Raising to `vision` or `charts-ai` needs a project editor's
    session, or an API key whose stored scopes include `pipeline:billed-features` (or `projects:manage`) **and** whose
    owner is a project editor. Otherwise: `403 quality_smart_forbidden` / `403 chart_export_models_forbidden`. A
-   revoked or unknown key never qualifies. Raising to `figures` or (where allowed) `charts`, choosing Auto, and every lowering, needs
+   revoked or unknown key never qualifies. Raising to `figures` or (where allowed) `charts`, choosing OCR, and every lowering, needs
    nothing.
 3. Replays (reprocess, bulk reprocess, reindex, full index) inherit the source run's values, capped at what the project
-   allows now: a document read at `smartest` before the project moved to `fastest` is reprocessed at `fastest` unless the
-   request asks for `smartest` explicitly (and passes step 2).
+   allows now: a document read with Vision before the project moved to Native is reprocessed with Native unless the
+   request asks for `vision` explicitly (and passes step 2).
 4. The result is intersected with the project's `privacyMode`, its `vision.profile` locality and the deployment's
    switches. Scopes never override these.
 5. An explicit run request (upload, URL ingest, extract, reprocess, MCP) they rule out gets `400 quality_unavailable` or
@@ -120,7 +123,7 @@ Every run resolves both settings once, the same way on every surface (`resolveEx
    lowered for each run, recorded in `capsApplied`; uploads never fail on it. (A project change to a chart rung the
    deployment does not offer at all is refused as before, with `chart_export_tier_unavailable`.)
 
-Under `local-only` or `strict-privacy`, `smartest` needs a local vision reader (a `*-local` vision profile or an
+Under `local-only` or `strict-privacy`, `vision` needs a local vision reader (a `*-local` vision profile or an
 operator-registered private route); `charts-ai` (a hosted read) is not available.
 
 Project reads (list, detail, dashboard bootstrap, create and update responses) carry the caller's own
@@ -148,7 +151,7 @@ Run snapshots may carry `pipeline.configVersion` (the semantics version). Absent
 under before this release. Run start fails a run whose version this release does not know, and the worker refuses to
 load one; a request that sends an unknown `configVersion` is a `400` validation error.
 
-An upload that creates a project (`newProject`, a new `project` name, `templateKey`) never saves `smartest` or `charts-ai`
+An upload that creates a project (`newProject`, a new `project` name, `templateKey`) never saves Vision or `charts-ai`
 on the new project: the run still asks for them, and step 2 decides.
 
 Estimates price what you ask for; they do not apply the privacy cap, so under `local-only` or `strict-privacy` they can
@@ -166,13 +169,14 @@ VM is started, and keep the recogniser's text. See [extractor plugins](extractor
 
 | Deprecated | Current |
 |---|---|
-| `quality: "fast"` / `"auto"` / `"good"`; `"balanced"` / `"smart"` | `quality: "fastest", readScans: false` / `"fastest"` / `"smartest"`; `"fastest"` / `"smartest"` |
-| `visionFallback` | `quality` (Smartest turns vision on; Fastest never uses it) |
+| `quality: "fast"` / `"good"`; `"balanced"` / `"smart"` | `quality: "native"` / `"vision"`; `"ocr"` / `"vision"` |
+| `quality: "fastest"` (with `readScans`) / `"auto"` / `"smartest"` | `"native"` (`"ocr"`) / `"ocr"` / `"vision"` (accepted without a deprecation warning) |
+| `visionFallback` | `quality` (Vision turns vision on; Native and OCR never use it) |
 | `figures: false` | `visuals: "none"` |
 | `chartExport.tier: "off"` / `"free"` / `"models"` | `visuals: "figures"` / `"charts"` / `"charts-ai"` |
 | `chartExportDefaults` | `visualsDefaults` |
 | reprocess / estimate `chartExport: { tier }` | `visuals` |
-| CLI `--chart-export`, `--no-figures`; `--quality fast\|good\|balanced\|smart` | `--visuals`; `--quality fastest\|auto\|smartest`, `--no-read-scans` |
+| CLI `--chart-export`, `--no-figures`; `--quality fast\|good\|balanced\|smart` | `--visuals`; `--quality native\|ocr\|vision` |
 
 A request that uses a deprecated name still works; its response carries a `Deprecation: true` header and
 `warnings: [{ "code": "deprecated_field", "field", "replacement", "message" }]` (a route whose `warnings` are strings

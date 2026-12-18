@@ -618,7 +618,7 @@ test("--visuals (and the deprecated --chart-export / --no-figures) sends visuals
     const respond = () => ({ body: { run: { id: "run" }, project: { id: "project", name: "Docs" }, documents: [{}], estimate: { pages: 1, documents: 1, credits: null, seconds: null, basis: "x" } } });
     let result = await invoke(["upload", file, "--visuals", "charts", "--quality", "fastest"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest","visuals":"charts"\}/);
+    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"native","visuals":"charts"\}/);
 
     // The deprecated alias maps onto visuals, with a note.
     result = await invoke(["ingest-url", "https://example.test/a.pdf", "--chart-export", "models"], respond);
@@ -632,7 +632,7 @@ test("--visuals (and the deprecated --chart-export / --no-figures) sends visuals
     assert.match(result.stderr, /disagree/);
 
     result = await invoke(["reprocess", "run-1", "--visuals", "figures", "--quality", "smartest"], respond);
-    assert.deepEqual(JSON.parse(result.requests[0].body), { quality: "smartest", visuals: "figures" });
+    assert.deepEqual(JSON.parse(result.requests[0].body), { quality: "vision", visuals: "figures" });
     result = await invoke(["reprocess", "run-1", "--visuals", "charts-ai", "--estimate"], respond);
     assert.match(result.requests[0].url, /\/reprocess\/estimate$/);
     assert.deepEqual(JSON.parse(result.requests[0].body), { visuals: "charts-ai" });
@@ -663,19 +663,19 @@ test("--quality sends pipeline.quality on upload and ingest-url, and rejects unk
     const file = join(dir, "note.txt");
     await writeFile(file, "Plain text");
     const respond = () => ({ body: { run: { id: "run" }, project: { id: "project", name: "Docs" }, documents: [{}] } });
-    let result = await invoke(["upload", file, "--quality", "fastest"], respond);
+    let result = await invoke(["upload", file, "--quality", "native"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"fastest"\}/);
+    assert.match(result.requests[0].body, /name="pipeline"\r\n\r\n\{"quality":"native"\}/);
 
     result = await invoke(["ingest-url", "https://example.test/a.pdf", "--quality", "smartest"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.requests[0].body).pipeline, { quality: "smartest" });
+    assert.deepEqual(JSON.parse(result.requests[0].body).pipeline, { quality: "vision" });
 
     // Deprecated words still work and send the current word, with a note.
     result = await invoke(["upload", file, "--quality", "good"], respond);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.requests[0].body, /\{"quality":"smartest"\}/);
-    assert.match(result.stderr, /--quality good is deprecated; use --quality smartest/);
+    assert.match(result.requests[0].body, /\{"quality":"vision"\}/);
+    assert.match(result.stderr, /--quality good is deprecated; use --quality vision/);
 
     // Without --quality the project setting applies.
     result = await invoke(["upload", file], respond);
@@ -683,7 +683,7 @@ test("--quality sends pipeline.quality on upload and ingest-url, and rejects unk
 
     result = await invoke(["upload", file, "--quality", "deep"], respond);
     assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /--quality must be fastest, auto or smartest/);
+    assert.match(result.stderr, /--quality must be native, ocr or vision/);
     assert.deepEqual(result.requests, []);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
