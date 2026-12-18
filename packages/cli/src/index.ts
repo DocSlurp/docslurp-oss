@@ -67,38 +67,55 @@ function resolveIntakeTarget(flags: Record<string, string | boolean>): IntakeTar
   return { newProject: false, project: resolveProject(flags) };
 }
 
-const QUALITY_LEVELS = ["fastest", "auto", "smartest"] as const;
+const QUALITY_LEVELS = ["native", "ocr", "vision"] as const;
 type Quality = (typeof QUALITY_LEVELS)[number];
-/** Deprecated `--quality` words and their replacements (still accepted during the window, with a note on stderr). */
-const LEGACY_QUALITY: Readonly<Record<string, { quality: Quality; readScans?: false }>> = {
-  balanced: { quality: "auto" }, smart: { quality: "smartest" },
-  fast: { quality: "fastest", readScans: false }, good: { quality: "smartest" },
+/** Earlier `--quality` words: still accepted and sent as their option. The retired ones print a note on stderr. */
+const LEGACY_QUALITY: Readonly<Record<string, { quality: Quality; note: boolean }>> = {
+  fastest: { quality: "native", note: false }, auto: { quality: "ocr", note: false }, smartest: { quality: "vision", note: false },
+  balanced: { quality: "ocr", note: true }, smart: { quality: "vision", note: true },
+  fast: { quality: "native", note: true }, good: { quality: "vision", note: true },
 };
 
 /**
- * `--quality fastest|auto|smartest` (or a deprecated word) and `--no-read-scans` as a pipeline override, or {} when the
- * project setting applies.
+ * `--quality native|ocr|vision` (or an earlier word) and `--no-read-scans` as a pipeline override, or {} when the
+ * project setting applies. `--no-read-scans` alone keeps the project's option but skips scans (Native).
  */
-export function resolveQualityPipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: Quality; readScans?: false } } {
-  const readScans = flags.noReadScans === true ? { readScans: false as const } : {};
-  if (flags.quality === undefined) return flags.noReadScans === true ? { pipeline: readScans } : {};
+export function resolveQualityPipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: WireQuality; readScans?: false } } {
+  if (flags.quality === undefined) {
+    if (flags.noReadScans !== true) return {};
+    console.error("Note: --no-read-scans is deprecated; use --quality native.");
+    return { pipeline: { readScans: false } };
+  }
   const raw = typeof flags.quality === "string" ? flags.quality.trim().toLowerCase() : "";
   const legacy = LEGACY_QUALITY[raw];
-  if (legacy) {
-    console.error(`Note: --quality ${raw} is deprecated; use --quality ${legacy.quality}${legacy.readScans === false ? " --no-read-scans" : ""}.`);
-    return { pipeline: { ...legacy, ...readScans } };
+  if (legacy?.note) console.error(`Note: --quality ${raw} is deprecated; use --quality ${legacy.quality}.`);
+  const quality = legacy?.quality ?? raw;
+  if (!(QUALITY_LEVELS as readonly string[]).includes(quality)) throw new Error("--quality must be native, ocr or vision.");
+  if (flags.noReadScans === true && quality === "vision") throw new Error("--no-read-scans skips scans, which --quality vision always reads; use --quality native.");
+  if (flags.noReadScans === true) {
+    // Deprecated: --no-read-scans with ocr (or auto) was OCR with scans off, which is Native.
+    console.error(`Note: --no-read-scans is deprecated; use --quality native${quality === "native" ? "" : ` (sending native for --quality ${raw} --no-read-scans)`}.`);
+    return { pipeline: WIRE_QUALITY.native };
   }
-  if (!(QUALITY_LEVELS as readonly string[]).includes(raw)) throw new Error("--quality must be fastest, auto or smartest.");
-  if (raw === "smartest" && flags.noReadScans === true) throw new Error("--no-read-scans works with --quality fastest only (Smartest always reads scans).");
-  return { pipeline: { quality: raw as Quality, ...readScans } };
+  return { pipeline: WIRE_QUALITY[quality as Quality] };
 }
 
-/** The estimate endpoint uses pricing-profile IDs rather than ingestion presets. */
-function resolveQuoteQuality(flags: Record<string, string | boolean>): { quality: "fast" | "fastest" | "smartest" } | undefined {
+/** What each option sends: words every server release accepts, so a newer CLI works against an older server. */
+const WIRE_QUALITY: Readonly<Record<Quality, { quality: WireQuality; readScans?: false }>> = {
+  native: { quality: "fastest", readScans: false }, ocr: { quality: "auto" }, vision: { quality: "smartest" },
+};
+type WireQuality = "fastest" | "auto" | "smartest";
+
+/**
+ * The estimate endpoint uses pricing-profile IDs rather than ingestion presets. Native is sent as `fast` and OCR as
+ * `fastest` with `readScans: true`, never a bare `fastest`: quotes read a bare `fastest` as the OCR profile while an
+ * upload runs it as Native, so the CLI always says which one it means.
+ */
+export function resolveQuoteQuality(flags: Record<string, string | boolean>): { quality: "fast" | "fastest" | "smartest"; readScans?: true } | undefined {
   const intake = resolveQualityPipeline(flags).pipeline;
   if (!intake) return undefined;
-  if (intake.readScans === false || intake.quality === "fastest") return { quality: "fast" };
-  return { quality: intake.quality === "smartest" ? "smartest" : "fastest" };
+  if (intake.readScans === false) return { quality: "fast" };
+  return intake.quality === "smartest" ? { quality: "smartest" } : { quality: "fastest", readScans: true };
 }
 
 const VISUALS_LEVELS = ["none", "figures", "charts", "charts-ai"] as const;
@@ -141,7 +158,7 @@ export function resolveVisualsFlag(flags: Record<string, string | boolean>): Vis
 }
 
 /** `--quality` and `--visuals` (or their deprecated aliases) as one pipeline override, or {} when neither is given. */
-export function resolveIntakePipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: Quality; readScans?: false; visuals?: Visuals } } {
+export function resolveIntakePipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: WireQuality; readScans?: false; visuals?: Visuals } } {
   const qualityPipeline = resolveQualityPipeline(flags).pipeline ?? {};
   const visuals = resolveVisualsFlag(flags);
   const pipeline = { ...qualityPipeline, ...(visuals ? { visuals } : {}) };
@@ -161,15 +178,15 @@ export function printDeprecationWarnings(body: unknown): void {
 
 function usage(): void {
   console.log(`Usage:
-  docslurp estimate <files...> [--quality <fastest|auto|smartest>] [--no-read-scans] [--indexing <full|on-demand|visual>] [--visuals <none|figures|charts|charts-ai>] [--months <n>] [--json]
-  docslurp upload <files...> [--project <id|slug|name> | --new-project] [--template <key>] [--quality <fastest|auto|smartest>] [--no-read-scans] [--visuals <none|figures|charts|charts-ai>] [--canonical-id <id>] [--path <folder>] [--idempotency-key <key>] [--estimate] [--watch] [--api-url <url>]
-  docslurp ingest-url <urls...> [--project <id|slug|name> | --new-project] [--template <key>] [--quality <fastest|auto|smartest>] [--no-read-scans] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch] [--api-url <url>]
+  docslurp estimate <files...> [--quality <native|ocr|vision>] [--no-read-scans (deprecated)] [--indexing <full|on-demand|visual>] [--visuals <none|figures|charts|charts-ai>] [--months <n>] [--json]
+  docslurp upload <files...> [--project <id|slug|name> | --new-project] [--template <key>] [--quality <native|ocr|vision>] [--no-read-scans (deprecated)] [--visuals <none|figures|charts|charts-ai>] [--canonical-id <id>] [--path <folder>] [--idempotency-key <key>] [--estimate] [--watch] [--api-url <url>]
+  docslurp ingest-url <urls...> [--project <id|slug|name> | --new-project] [--template <key>] [--quality <native|ocr|vision>] [--no-read-scans (deprecated)] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch] [--api-url <url>]
   docslurp extract <files...|urls...> [--retention-days <n>] [--no-email] [--download <markdown|all>] [upload options]
   docslurp extract-status <extractId> [--json]
   docslurp extract-download <extractId>
   docslurp full-index [--project <id|slug|name>] [--document <id>] [--estimate] [--watch]
   docslurp reindex [--project <id|slug|name>] [--embedding-profile <profile>] [--late-chunking <on|off>] [--late-chunking-window <1-6>] [--chunk-overlap <on|off>] [--contextual-preambles <on|off>] [--chunk-preamble <structural|none>] [--vector-backends <a,b>] [--confirm <signature>] [--estimate] [--json]
-  docslurp reprocess <runId> [--stage-from <stage>] [--quality <fastest|auto|smartest>] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch]
+  docslurp reprocess <runId> [--stage-from <stage>] [--quality <native|ocr|vision>] [--visuals <none|figures|charts|charts-ai>] [--estimate] [--watch]
   docslurp summary-tree backfill [--project <id|slug|name>] --max-cost-cents <n> [--estimate] [--watch] [--json]
   docslurp summary-tree status [--project <id|slug|name>] [--json]
   docslurp summary-tree cancel <jobId> [--project <id|slug|name>] [--json]
@@ -204,12 +221,15 @@ commands use the "default" project: your organization's default project.
 the same project. Uploads and URL ingests into a name that matches no project create
 it with that name (and --template, if given); other commands answer project not found.
 --new-project (or --template alone) uploads into a fresh self-titled project.
---quality sets processing quality for the upload (default: the project's, fastest unless changed):
-fastest reads each file with its native reader and sends only scanned pages and images to OCR, never
-to a vision model; add --no-read-scans to keep them as page images, not read (lowest price);
-smartest reads each file with its native reader and sends scans, images and hard math, layouts or
-fonts to a vision model. Prices: https://docslurp.io/pricing
-(balanced, smart, fast, auto and good are deprecated aliases.)
+--quality sets the extraction option for the upload (default: the project's, native unless changed):
+native reads the text layer and structure of digital files (PDF text, Office, HTML) and keeps scans
+and images as page images, not read (lowest price); ocr is OCR with smart escalation: digital pages
+are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a
+second read (hosted DocSlurp: up to 25 per document; self-hosted: needs DOCSLURP_TABLE_REGION_READS=on);
+for tables, charts or math in image files, choose vision, which sends every page that needs a read
+(scans, images, hard math, layouts or fonts) to a vision model. Prices: https://docslurp.io/pricing
+(fastest, auto and smartest still work as native, ocr and vision; balanced, smart, fast and good are
+deprecated. --no-read-scans is deprecated: with ocr or auto it sends native.)
 --visuals sets figures and charts for this request (default: the project's setting, else the
 deployment's default, figures): none; figures keeps PDF figures as files; charts also exports
 charts that carry their own data (Office charts, embedded chart specs, vector graphics) at no
@@ -1269,7 +1289,7 @@ async function estimateCommand(files: string[], flags: Record<string, string | b
   }
   const settings: Record<string, unknown> = {};
   const qualitySettings = resolveQuoteQuality(flags);
-  if (qualitySettings) settings.quality = qualitySettings.quality;
+  if (qualitySettings) Object.assign(settings, qualitySettings);
   if (typeof flags.indexing === "string") settings.indexing = flags.indexing;
   if (typeof flags.months === "string") settings.hostingMonths = Number.parseInt(flags.months, 10);
   const visuals = resolveVisualsFlag(flags);

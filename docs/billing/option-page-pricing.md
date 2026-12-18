@@ -4,12 +4,12 @@ Every page of a job bills at its processing option's list price, once, whatever 
 price; how DocSlurp reads a page (its text layer, OCR, a vision model, a second read of a table, an escalation) changes
 the quality and our cost, never the customer's bill.
 
-| Option | Pipeline | Page class it bills |
-| --- | --- | --- |
-| Text | Fastest with Read scans off (`fast` profile) | `fast` |
-| Auto | Fastest with Read scans on (`fastest` profile) | `ocr` |
-| Smartest | `smartest` profile | `rich` |
-| Visual indexing | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
+| Option | API value | Pipeline | Page class it bills |
+| --- | --- | --- | --- |
+| Native | `native` | Text layer and structure only (`fast` profile; legacy `fastest` with Read scans off) | `fast` |
+| OCR | `ocr` | OCR with smart escalation: OCR for scanned PDF pages and image files, a second read of table regions on PDF pages where `DOCSLURP_TABLE_REGION_READS` enables it (`fastest` profile; legacy `auto`, or `fastest` with `readScans: true`) | `ocr` |
+| Vision | `vision` | A vision model for every page that needs a read (`smartest` profile) | `rich` |
+| Visual indexing | — | `indexingMode: "visual"` with `DOCSLURP_DEFERRED_PROFILES=1` (embeds every page image) | `rich` |
 
 The pricing provider prices each class (`pageCredits(mode, pages)`, [pricing-provider.md](pricing-provider.md)); core
 decides which class a page bills at. `optionPageClass` in `packages/shared/src/billing.ts` maps a pipeline to its class.
@@ -42,8 +42,8 @@ Failed and withheld pages follow the earlier rules. A read that did not complete
 discarded) charges nothing, and a page read before its document failed keeps its charge. A failed, cancelled or
 PII-blocked document's unread pages bill nothing. A withheld PII page of a completed document bills like any other page.
 
-Spend checks (page-basis measurements, OCR frame counts) weigh measured pages at the option class, so an Auto or
-Smartest run is checked against its real price. An upgrade read of a page owes nothing more.
+Spend checks (page-basis measurements, OCR frame counts) weigh measured pages at the option class, so an OCR or
+Vision run is checked against its real price. An upgrade read of a page owes nothing more.
 
 ### On-demand (deferred) indexing
 

@@ -68,7 +68,7 @@ read on the ledger in extract-markdown, so it bills Rich through the same rule.
 ### Embedded raster regions on pages with native text
 
 `DOCSLURP_MIXED_RASTER_REGIONS=on` enables a scoped read on the evidence-routing
-path when the run allows the Smartest rung without a ladder share cap, uses a
+path when the run allows the Vision rung without a ladder share cap, uses a
 page-transcription prompt, and has no active page router. The flag defaults to
 off. The classifier uses existing image placements and native word boxes to
 nominate the largest substantial, document-like inset per page. It requires
@@ -93,10 +93,10 @@ if the stage has yet to checkpoint.
 ### Facts-routed table regions
 
 A table the page's route would drop is read on its own. `DOCSLURP_TABLE_REGION_READS` chooses the runs: `smartest`
-(the default) reads them in Smartest only, `on` in Smartest and Auto (highest rung `ocr`), `off` in none. Every page bills
+(the default) reads them in Vision (formerly Smartest) only, `on` in Vision and OCR (formerly Auto; highest rung `ocr`), `off` in none. Every page bills
 at its processing option's class whichever reader read it, so a region read changes cost, not the bill. Fast and Auto with
 "Read scans" off read no page and so no region. A ladder share cap turns them off for the run, and
-`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Smartest a table region page is read whole
+`DOCSLURP_TABLE_REGION_MAX_PAGES` (default 25) caps them per document. In Vision a table region page is read whole
 by the table page reader instead ([model configuration](model-configuration.md#table-pages),
 `DOCSLURP_SMARTEST_TABLE_VISION`), unless that is off or its per-document cap is spent; it is never read both ways.
 
@@ -109,14 +109,14 @@ host:
   ruled both ways.
 - **grid:** a grid ruled both ways that holds drawing clusters, on a page whose text layer holds no ruled, shaded or
   whitespace table: outlined glyphs the flag missed.
-- **scan:** in Auto only (Smartest reads a scan whole), a scanned page that holds no table yet and whose OCR text reads
+- **scan:** in OCR only (Vision reads a scan whole), a scanned page that holds no table yet and whose OCR text reads
   like a flattened table (three rows of figures within six lines) or on which the OCR boundary counted table rulings (two
   or more long horizontal strokes, a quarter of the frame's width, or vertical ones, an 8th of its height:
   `docslurp_ocr.py --table-rulings`, frame `rulings`). The boundary counts rulings only when it declares them (a local CLI,
   or a VM provider's `tableRulings`); a page without counts is routed on its text alone. Page frames and column rules
   draw long strokes too, so the trigger favours recall: a read that finds no table keeps nothing. The region is the
   whole page.
-- **text:** in Auto only (Smartest reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
+- **text:** in OCR only (Vision reads table pages whole), a born-digital page whose text layer holds a table: Doppler's
   count of text-layer tables it does not trust (`tableLayout.untrustedTables`) when it states one, else any ruled,
   whitespace or shaded-row table. The text layer has the cells, but its grid (row and column splits, header rows, spans)
   is inferred from placement. The region is the whole page; the read's tables replace the text-layer tables they cover

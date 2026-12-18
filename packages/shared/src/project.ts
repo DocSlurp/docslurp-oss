@@ -958,7 +958,7 @@ export const CHART_EXPORT_OVERRIDE_DESCRIPTION =
 
 /** One description for a per-request `quality` on every machine surface (MCP tools, SDK and CLI docs). No prices: estimates quote them. */
 export const QUALITY_OVERRIDE_DESCRIPTION =
-  "Processing quality for this request: fastest (the default) reads native text. auto also OCRs scanned pages and images, with vision disabled. smartest uses vision for scans, images and hard pages. Omit for the project's setting. balanced, smart, fast and good are deprecated aliases. smartest above the project's quality needs project editor rights (or an API key with the pipeline:billed-features scope); a quality the project's privacy mode or the deployment rules out is refused with 400 quality_unavailable.";
+  "Extraction option for this request: native (the default) reads the text layer and structure of digital files (text, text-layer tables, Office charts, PDF vector charts) with no pixel reading and leaves scans unread. ocr is OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp, up to 25 per document; self-hosted deployments set DOCSLURP_TABLE_REGION_READS=on); for tables, charts or math in image files, choose vision. vision sends every page that needs a read (scans, handwriting, stylized fonts, infographics, raster charts, complex layouts) to a vision model. Omit for the project's setting. fastest (without readScans), auto and smartest are accepted as native, ocr and vision; balanced, smart, fast and good are deprecated aliases. vision above the project's option needs project editor rights (or an API key with the pipeline:billed-features scope); an option the project's privacy mode or the deployment rules out is refused with 400 quality_unavailable.";
 
 /** One description for a per-request `visuals` on every machine surface. */
 export const VISUALS_OVERRIDE_DESCRIPTION =
@@ -974,11 +974,14 @@ export const reprocessRunSchema = z
   .object({
     speedBoost: z.boolean().optional(),
     /**
-     * Quality for this reprocess (`fastest` | `auto` | `smartest`; `balanced` / `smart` deprecated). Omitted: the source run's
-     * quality, capped at the project's now. `smartest` above the project's quality needs editor rights (or an API key
-     * with pipeline:billed-features).
+     * Processing tier for this reprocess (`native` | `ocr` | `vision`; legacy `fastest` | `auto` | `smartest` | `balanced` | `smart`
+     * accepted). Omitted: the source run's tier, capped at the project's now. `vision` above the project's tier needs editor
+     * rights (or an API key with pipeline:billed-features).
      */
-    quality: z.preprocess((value) => value === "balanced" ? "auto" : normalizeQualityLevel(value) ?? value, qualityPresetSchema).optional(),
+    quality: z.preprocess((value) => {
+      if (value === "native" || value === "ocr" || value === "vision") return value;
+      return value === "balanced" ? "auto" : normalizeQualityLevel(value) ?? value;
+    }, qualityPresetSchema).optional(),
     /** Visuals for this reprocess (`none` | `figures` | `charts` | `charts-ai`); replaces the deprecated `chartExport`. */
     visuals: visualsLevelSchema.optional(),
     /** @deprecated Use `visuals`. */
