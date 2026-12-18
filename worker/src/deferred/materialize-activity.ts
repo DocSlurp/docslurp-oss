@@ -338,8 +338,10 @@ export async function completeMaterializeRun(
   // A range refused under the project's policy recorded it on the run (refuseMaterializePolicy): the run failed, whatever
   // other ranges indexed, and keeps that error.
   const refused = `%${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}%`;
-  // The workflow also reports a refused range's pages as failed with the refusal as their reason.
-  const refusedRange = result.failed.find((failure) => failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyRefusedRun));
+  // The workflow also reports a refused range's pages as failed with the refusal as their reason, and a range whose policy
+  // stayed unrankable after the workflow's wait with that reason: either fails the run.
+  const refusedRange = result.failed.find((failure) => failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyRefusedRun)
+    || failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyUnrankable));
   await sql`
     update project_runs
     set status = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,

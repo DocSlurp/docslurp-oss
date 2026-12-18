@@ -32,6 +32,7 @@ export const PUBLIC_ERROR_MESSAGES = {
   imageTooManyFrames: "This image has more than 64 frames (pages), the most one image file can hold. Split it into files of 64 frames or fewer, or upload it as a PDF.",
   policyRefusedRun: "This run was processed under a less strict privacy or PII policy than the project's now, so it can't continue. Reprocess its documents in full to apply the project's policy.",
   policyWeakerSource: "This run would reuse results processed under a less strict privacy or PII policy than the project's now. Reprocess its documents in full to apply the project's policy.",
+  policyUnrankable: "This project's privacy or PII settings could not be read, so the run stopped. Save the project's settings again, then reprocess its documents.",
   imageFramesUnfunded: "This image has more frames (pages) than your organization's balance covers. Processing is paused; buy credits and reprocess the file.",
   paused: "Processing is paused. Your project administrator can help you resume it.",
   projectMissing: "We couldn’t find that project. It may have been moved or removed.",
@@ -111,6 +112,9 @@ export const DOCUMENT_FAILURE_MARKERS = {
   policyRefusedRun: "admitted under a privacy or PII policy less strict than its project's",
   /** A partial run whose source documents were processed under a policy that does not cover the run's. */
   policyWeakerSource: "processed under a less strict privacy or PII policy",
+  /** A policy this worker cannot rank (a newer action, privacy mode or detector, or a damaged row) still unreadable once
+   * the workflow's wait for a rollout ran out. */
+  policyUnrankable: "privacy or PII policy cannot be ranked by this worker",
 } as const;
 
 /**
