@@ -138,6 +138,7 @@ import { dopplerPageFactsJsonl } from "../lib/doppler-page-facts.js";
 import { pageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { dopplerFurnitureJsonl } from "../lib/doppler-furniture.js";
 import { sandboxedPdfFurniture } from "../extractors/sandboxed-pdf-furniture.js";
+import { furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitMarkdownPageFurniture } from "../lib/page-furniture-split.js";
 import { sandboxedPdfPageFacts } from "../extractors/sandboxed-pdf-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts, withEncodingRoutes, withTableTrust } from "../lib/page-evidence-doppler.js";
 import { sandboxedPdfPageFactsMathRead } from "../extractors/sandboxed-pdf-page-facts.js";
@@ -830,6 +831,35 @@ export class ExtractMarkdownStage implements Stage {
                         `reviewed=${critique.reviewedPages.length} correctedUri=${critique.correctedTextUri ?? "none"}`,
                     );
                   }
+                  // Page furniture (printed page numbers, running headers and footers, publisher lines) out of the body
+                  // Markdown and into the document's furniture file beside it (lib/page-furniture-split.ts), so it does not
+                  // repeat in every page, chunk and search hit while structured extraction, citations and the inspector
+                  // still have it. Every reader's text, OCR included; Doppler's own removals are kept first. The file is
+                  // written before the body changes: if it cannot be stored, the body keeps its furniture. Under a PII
+                  // policy nothing moves, since pii-detect scans the body and never the furniture file.
+                  let furnitureSplit: { textUri: string; furniture: import("../lib/doppler-furniture.js").DopplerFurnitureDocument; stored: { uri: string } } | null = null;
+                  if (isPdf && !state.run.pipeline.piiPolicy?.enabled && pageFurnitureSplitEnabled()) {
+                    const base = winningCandidate.furniture;
+                    const split = splitMarkdownPageFurniture(winningText, document.pageCount, {
+                      maxLinesPerPage: furnitureBudgetByPage(base), maxLines: furnitureBudgetTotal(base),
+                    });
+                    const furniture = split ? mergeSplitFurniture(base, split.lines) : null;
+                    const stored = split && furniture ? await this.storeDopplerFurnitureFile(document, state.run.id, furniture) : null;
+                    if (split && furniture && stored) {
+                      const textKey = `${runArtifactRoot(state.run, document.userId)}/markdown/${document.id}.body.md`;
+                      await this.storage.streamText(textKey, split.markdown, "text/markdown; charset=utf-8");
+                      furnitureSplit = { textUri: this.storage.uri(textKey), furniture, stored };
+                      winningText = split.markdown;
+                      exactlyStored = { uri: furnitureSplit.textUri, text: split.markdown };
+                      strategy = `${strategy}+furniture`;
+                      plausibilityScore = scoreExtractionPlausibility(winningText, document.pageCount).plausibilityScore;
+                      heatmapPages = undefined;
+                      partialArtifactUri = furnitureSplit.textUri;
+                      const kinds = split.lines.reduce<Record<string, number>>((acc, line) => ({ ...acc, [line.kind]: (acc[line.kind] ?? 0) + 1 }), {});
+                      console.log(`[extract-debug] document=${document.id} pageFurniture moved=${split.lines.length} ` +
+                        `pages=${new Set(split.lines.map((line) => line.page)).size} kinds=${JSON.stringify(kinds)}`);
+                    }
+                  }
                   const normalizedWinningText = normalizeExtractedMarkdown({
                     markdown: winningText,
                     preserveTables: state.run.pipeline.preserveTables,
@@ -897,7 +927,7 @@ export class ExtractMarkdownStage implements Stage {
                     }
                   }
                   const sourceArtifactUri =
-                    critique?.correctedTextUri ?? winningCandidate.textUri;
+                    furnitureSplit?.textUri ?? critique?.correctedTextUri ?? winningCandidate.textUri;
                   const canonicalDocument = buildCanonicalDocumentFromMarkdown({
                     documentId: document.id,
                     text: winningText,
@@ -1046,7 +1076,7 @@ export class ExtractMarkdownStage implements Stage {
                   await this.storage.putJson(contractKey, contract);
 
                   const artifactUri =
-                    critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
+                    furnitureSplit?.textUri ?? critique?.correctedTextUri ?? scanFill?.textUri ?? winningCandidate.textUri;
                   if (state.run.pipeline.summarize) {
                     const evidenceKey = `${runArtifactRoot(state.run, document.userId)}/summary-evidence/${document.id}.json`;
                     await this.storage.putJson(evidenceKey, buildSummaryEvidence({
@@ -1136,12 +1166,14 @@ export class ExtractMarkdownStage implements Stage {
                   if (storedPageFacts) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_PAGE_FACTS_SLOT, storedPageFacts.uri);
                   }
-                  // The running headers and footers Doppler removed (`furniture.jsonl` beside `document.md`), as canonical lines
+                  // The running headers and footers Doppler removed and the page furniture the host split out of the body
+                  // (`furniture.jsonl` beside `document.md`), as canonical lines
                   // from what the strict reader kept, for structured extraction's hint context. Document text the PII stage never
                   // scans, so a run with a PII policy stores none.
-                  const storedFurniture = isPdf && winningCandidate.furniture?.lines.length && !state.run.pipeline.piiPolicy?.enabled
-                    ? await this.storeDopplerFurnitureFile(document, state.run.id, winningCandidate.furniture)
-                    : null;
+                  const storedFurniture = furnitureSplit?.stored
+                    ?? (isPdf && winningCandidate.furniture?.lines.length && !state.run.pipeline.piiPolicy?.enabled
+                      ? await this.storeDopplerFurnitureFile(document, state.run.id, winningCandidate.furniture)
+                      : null);
                   if (storedFurniture) {
                     state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, storedFurniture.uri);
                   } else if (state.artifactLedger.readDocument(document.id, DOPPLER_FURNITURE_SLOT)) {

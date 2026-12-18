@@ -367,6 +367,66 @@ describe("the sandboxed PDF route on the worker host", () => {
     } finally { await refused.cleanup(); }
   });
 
+  it("moves page furniture out of the body Markdown into the furniture file, keeping every body block on its page", async () => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    const body = (page: number) => `## Pallet ${page}\n\nMVIDIA ships ${page * 100} H-class boards on this pallet, each listed on the export manifest with its classification.`;
+    const markdown = [1, 2, 3].map((page) => `Downloaded from export-desk.example.com on 7 December 2026\n\n${body(page)}\n\nPage ${page} of 3`).join("\f");
+    const doppler = [
+      { type: "header", schema: "doppler-furniture/1" },
+      { type: "line", page: 1, edge: "top", text: "MVIDIA Export Quarterly" },
+      { type: "end", lines: 1, truncated: false },
+    ].map((line) => JSON.stringify(line)).join("\n") + "\n";
+    const furnitureKey = "user-1/run-1/doppler/doc-1/furniture.jsonl";
+    const run = async (options: { env?: string; pii?: boolean; failStore?: boolean } = {}) => {
+      if (options.env) vi.stubEnv("DOCSLURP_PAGE_FURNITURE_SPLIT", options.env);
+      const h = await harness({ markdown, furniture: doppler });
+      const texts = new Map<string, string>();
+      h.storage.streamText = async (key: string, text: string) => { texts.set(key, text); };
+      if (options.pii) (h.state.run.pipeline as { piiPolicy?: unknown }).piiPolicy = { enabled: true, patterns: ["email"], action: "redact_artifacts", allowlistPatterns: [] };
+      if (options.failStore) {
+        const put = h.storage.putBytes;
+        h.storage.putBytes = async (key: string, data: Uint8Array) => { if (key.endsWith("furniture.jsonl")) throw new Error("storage down"); return put(key, data); };
+      }
+      await h.stage.run(h.state);
+      const canonical = h.json.get("user-1/run-1/canonical/doc-1.json") as { blocks: Array<{ text: string; pageNumber: number | null }> };
+      return { h, texts, canonical, stage: h.state.documentStage("doc-1", "extract-markdown") };
+    };
+
+    const split = await run();
+    try {
+      expect(split.stage?.status).toBe("completed");
+      const bodyKey = "user-1/run-1/markdown/doc-1.body.md";
+      expect(split.stage?.artifactUri).toBe(`s3://test/${bodyKey}`);
+      const served = split.texts.get(bodyKey)!;
+      expect(served.split("\f")).toEqual([1, 2, 3].map(body));
+      const stored = split.h.bytes.get(furnitureKey)!.toString("utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      expect(stored.filter((line) => line.type === "line").map((line) => [line.page, line.edge, line.text])).toEqual([
+        [1, "top", "MVIDIA Export Quarterly"],
+        [1, "top", "Downloaded from export-desk.example.com on 7 December 2026"],
+        [1, "bottom", "Page 1 of 3"],
+        [2, "top", "Downloaded from export-desk.example.com on 7 December 2026"],
+        [2, "bottom", "Page 2 of 3"],
+        [3, "top", "Downloaded from export-desk.example.com on 7 December 2026"],
+        [3, "bottom", "Page 3 of 3"],
+      ]);
+      expect(split.canonical.blocks.some((block) => /Page \d of 3|Downloaded from/.test(block.text))).toBe(false);
+      for (const page of [1, 2, 3]) {
+        expect(split.canonical.blocks.filter((block) => block.text.includes(`Pallet ${page}`)).map((block) => block.pageNumber)).toEqual([page]);
+      }
+    } finally { await split.h.cleanup(); }
+
+    // Off, under a PII policy, or when the furniture file cannot be stored: the body keeps every line.
+    for (const options of [{ env: "off" }, { pii: true }, { failStore: true }]) {
+      const kept = await run(options);
+      try {
+        expect(kept.stage?.status, JSON.stringify(options)).toBe("completed");
+        expect(kept.stage?.artifactUri ?? "", JSON.stringify(options)).not.toContain(".body.md");
+        expect([...kept.texts.keys()].filter((key) => key.endsWith(".body.md"))).toEqual([]);
+        expect(kept.canonical.blocks.some((block) => block.text.includes("Page 2 of 3")), JSON.stringify(options)).toBe(true);
+      } finally { await kept.h.cleanup(); vi.unstubAllEnvs(); vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf"); }
+    }
+  });
+
   it("keys the page-facts object under the document's own artifact root, never another tenant's", async () => {
     vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
     for (const [overrides, prefix] of [

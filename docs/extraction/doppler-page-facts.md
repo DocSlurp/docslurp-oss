@@ -323,6 +323,16 @@ cache). Structured extraction reads that file only at the document's own key, bo
 the lines a page's final text does not contain whole, as untrusted context between run-derived markers; evidence cites a
 furniture page only when its line was in a read. `DOCSLURP_DOPPLER_FURNITURE=off` also stops that read. They are never billed, routed on or written to the Markdown.
 
+The same file also holds the page furniture the host moves out of any reader's page text (`worker/src/lib/page-furniture-split.ts`,
+`DOCSLURP_PAGE_FURNITURE_SPLIT`, on by default): a printed page label alone on an edge line ("12", "- 12 -", "Page 3 of 40"),
+an edge line repeated at the same edge across pages (exactly, or with a number that advances with the page), and explicit
+publisher lines at an edge (a download stamp, "Please cite this article as", a copyright footer, an ISSN or ISBN line). Only
+lines peeled from a page's edges move, never a heading repeated as structure, a table row, HTML, an image or a line inside the
+body; a bare number stays when the page has little body or the number reads as a value (under a label, beside figures, a
+year); and a page is never emptied. Doppler's lines come first, the split never exceeds the reader's per-page and document
+caps, and the file is written before the body Markdown (`markdown/<document>.body.md`) changes, so a line never leaves the
+body without being stored. Nothing moves on a run with a PII policy.
+
 ## Page router
 
 With `DOCSLURP_DOPPLER_PAGE_FACTS=use` and the v2 page router in `shadow` or `active`, the router reads its page features
