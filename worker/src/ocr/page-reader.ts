@@ -411,8 +411,8 @@ export async function readPageImagesWithProvider(
     if (gate !== "ready") {
       release(sent, ctx.documentId, ready.length);
       bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", ready.length);
-      recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", ready.length);
-      logPageReaderWarmSummary(scope, "ocr", ctx.documentId, use.logTag);
+      recordPageReaderWarmRouting(provider, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", ready.length);
+      logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
       return logSummary(summary, ctx, use);
     }
   }
@@ -533,10 +533,10 @@ export async function readPageImagesWithProvider(
   }
   if (use.ocrWarmMinPages !== undefined) {
     // A job the reader answered recorded its boot, so the start-up reservation goes back.
-    if (summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(scope);
-    recordPageReaderWarmRouting(scope, "reader", summary.replaced);
-    recordPageReaderWarmRouting(scope, "hostedUnavailable", ready.length - summary.replaced);
-    logPageReaderWarmSummary(scope, "ocr", ctx.documentId, use.logTag);
+    if (summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider, scope);
+    recordPageReaderWarmRouting(provider, scope, "reader", summary.replaced);
+    recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", ready.length - summary.replaced);
+    logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
   }
   return logSummary(summary, ctx, use);
 }
