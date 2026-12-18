@@ -64,12 +64,12 @@
     "@temporalio/workflow": "^1.25.0",
     "ai": "7.0.161",
     "dotenv": "^18.0.10",
-    "fflate": "^0.8.3",
-    "mammoth": "^1.13.0",
+    "fflate": "^0.8.4",
+    "mammoth": "^1.13.1",
     "parse5": "8.1.0",
     "pdfjs-dist": "^6.5.438",
     "postgres": "^3.4.11",
-    "redis": "^6.3.1",
+    "redis": "^6.4.0",
     "sharp": "0.35.5"
   },
   "optionalDependencies": {

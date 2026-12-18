@@ -41,9 +41,9 @@
     "overrides": {
       "cross-spawn": "7.1.2",
       "mongodb": "7.8.0",
-      "@hono/node-server": "^2.1.6",
+      "@hono/node-server": "^2.1.13",
       "fast-xml-parser": "^5.5.11",
-      "hono": "^4.13.16",
+      "hono": "^5.0.3",
       "vite": "8.3.7",
       "vite>rolldown": "1.2.18",
       "@esbuild-kit/core-utils>esbuild": "^0.28.2",
@@ -88,7 +88,7 @@
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",
     "pg": "^8.23.1",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "6.0.3",
     "vite": "8.3.7",
     "typescript-compiler-api": "npm:typescript@6.0.3"
