@@ -2266,12 +2266,14 @@ export class PostgresRunLedger implements CheckpointStore {
         source_artifacts_purged: boolean | null;
         source_policy_covers: boolean | null;
       }[]>`
-        select d.id, d.reused_from_document_id, source.id as source_id, source.run_id as source_run_id,
+        select d.id, d.reused_from_document_id, source.id as source_id,
+          -- The run as joined (same organization), never the document's raw run_id: an unmatched run is no source.
+          source_run.id as source_run_id,
           source.purged_at is not null as source_purged,
           source_run.artifacts_purged_at is not null as source_artifacts_purged,
           -- Reused outputs (pii-detect's verdict, extracted text) carry the source run's privacy and PII policy: a source
           -- run whose policy does not cover this run's is no source (the same ranking as the run admission fence).
-          docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers
+          source_run.id is not null and docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers
         from documents d
         join project_runs target_run on target_run.id = d.run_id
         -- The source must be the same organization's document: another organization's is no source at all.
@@ -2315,7 +2317,7 @@ export class PostgresRunLedger implements CheckpointStore {
           select source.id as source_run_id, artifact.key, artifact.value, split_part(artifact.key, ':', 1) as head
           from project_runs source
           cross join lateral jsonb_each(coalesce(source.artifacts, '{}'::jsonb)) as artifact(key, value)
-          where source.id in (select distinct source_run_id from m)
+          where source.id in (select distinct source_run_id from m) and source.org_id = ${owner.orgId}
         )
         update project_runs target
         set artifacts = coalesce((

@@ -339,6 +339,28 @@ describe("partial reprocess", () => {
     expect(await sql`select id from document_pages where document_id = 're'`).toEqual([]);
   }, 60_000);
 
+  it("never reuses a same-organization document whose run belongs to another organization: no source, nothing copied", async () => {
+    await seedSourceRun(defaultPipelineFeatures);
+    await sql`insert into "user"(id, name, email) values ('u9', 'Z', 'z@example.com') on conflict do nothing`;
+    await sql`insert into organizations(id, name, slug, created_by_user_id) values ('o9', 'Other', 'other', 'u9') on conflict do nothing`;
+    // A legacy mismatch: the document is this organization's, the run it points at is not. Written past the fence.
+    await sql.begin(async (tx) => {
+      await tx`set local session_replication_role = replica`;
+      await tx`update project_runs set org_id = 'o9' where id = 'run-src'`;
+    });
+    // Standard privacy and PII off: the policy comparison alone would have admitted a missing source run.
+    const pipeline = { ...defaultPipelineFeatures, restartFromStage: "embed" };
+    await seedPartialRun(pipeline);
+    const { stages, executed } = recordingStages();
+    const execution = createStageExecution({ store, stages, config });
+
+    await expect(execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 })).rejects.toThrow(/has no source document/);
+    expect(executed).toEqual([]);
+    const [target] = await sql<{ artifacts: Record<string, unknown> | null }[]>`select artifacts from project_runs where id = 'run-re'`;
+    expect(Object.keys(target?.artifacts ?? {}).filter((key) => key.startsWith("re:"))).toEqual([]);
+    expect(await sql`select id from document_chunks where document_id = 're'`).toEqual([]);
+  }, 60_000);
+
   it("never reuses outputs of a source run whose privacy or PII policy does not cover this run's: the start fails and copies nothing", async () => {
     // The source ran under flag_for_review; the partial run carries the project's block_document.
     await seedSourceRun({ ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" } });
