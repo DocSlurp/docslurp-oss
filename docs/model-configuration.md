@@ -343,10 +343,10 @@ columns and reads multi-level headers into extra rows).
 to the reader. Page tasks carry the choice (`tableReader`); a task queued before
 the setting existed keeps the reader.
 
-In Smartest, every table page is read whole this way, born-digital pages
+In Vision (formerly Smartest), every table page is read whole this way, born-digital pages
 included, not only the pages whose own evidence authorized a read (scans, raster
 pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
-`on`) returns Smartest to reading only those pages. This decides which reader
+`on`) returns Vision to reading only those pages. This decides which reader
 reads a page, not what the page bills. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
 (default 1000, at most 20000, `0` adds none) caps the table pages one document
 adds, in page order. A page is a table page when routing marks it `table-heavy`
@@ -355,14 +355,14 @@ own table evidence (the extractor's tables, aligned rows or a text-layer table
 encoding) makes it table-heavy with those grids counted as none (signal
 `grids-unknown:tables`, whatever the page's route), a table read authorized it,
 or page facts found a table region on it; such a page is read whole once and
-never also as a table region. Fastest, Fast and Auto with a share cap never add
+never also as a table region. Native, OCR, and Vision with a share cap never add
 these reads. `DOCSLURP_UNKNOWN_GRID_TABLE_PAGES=off` (default `on`) stops the
 unknown-grid pages from counting as table pages; their other evidence still
 can. Routing stats count them as `table-page` in `pagesReadByReason`
 and in `docslurp.pages.routed`; vision-extract's density metric records
 `tablePageReads`. A failed read keeps the page's text layer.
 
-Smartest also reads whole every page whose text layer is an invisible OCR layer
+Vision also reads whole every page whose text layer is an invisible OCR layer
 over a page-sized scan (all text drawn invisibly, one image covering at least
 85 % of the page, by the placement list or the page facts' largest-image
 share), as it reads a scan without a layer; a table page among them is left to

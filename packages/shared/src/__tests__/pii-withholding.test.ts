@@ -1,13 +1,22 @@
 import { describe, expect, it } from "vitest";
 
+import { PII_DETECTOR_VALIDATION, piiPatternTypeSchema, scanForPii } from "../pii.js";
 import {
+  describePiiCategories,
   filterPiiWithheldHits,
+  isPageImageWithheld,
   isPageWithheld,
   isPiiWithheldPlaceholder,
   markdownSections,
   pageOffsets,
   pagesOfMatch,
+  PII_CATEGORY_LABELS,
   PII_WITHHELD_SECTION_TEXT,
+  piiCategoryIds,
+  piiPlaceholderTypes,
+  piiPolicyWithholds,
+  piiScanIncomplete,
+  piiWithheldPageMessage,
   piiWithheldPageText,
   piiWithheldSummary,
   piiWithholding,
@@ -15,6 +24,7 @@ import {
   withheldPages,
   withholdTextPages,
   withholdTextSections,
+  withoutPendingScan,
   type PiiWithholding,
 } from "../pii-withholding.js";
 
@@ -186,5 +196,141 @@ describe("piiWithheldSummary", () => {
     expect(piiWithheldSummary(pages([3])).withheldPages).toEqual([3]);
     expect(piiWithheldSummary({ scope: "document", reason: "x" }, 3).withheldPages).toEqual([1, 2, 3]);
     expect(piiWithheldSummary({ scope: "none" }).message).toBeNull();
+  });
+});
+
+describe("PII categories and recorded types", () => {
+  const doc = (pii: unknown, status = "completed") => ({ status, metadata: { pii } });
+
+  it("labels every detector category, and none names a vendor", () => {
+    for (const id of piiPatternTypeSchema.options) {
+      expect(PII_CATEGORY_LABELS[id], id).toMatch(/^an? [a-zA-Z' ]+$/);
+      expect(PII_CATEGORY_LABELS[id]).not.toMatch(/openai|anthropic|github|aws|amazon|stripe|slack|google/i);
+      expect(PII_DETECTOR_VALIDATION[id], id).toMatch(/^(checksum|structure|context|format)$/);
+    }
+  });
+
+  it("describes categories in a stable order, each label once", () => {
+    expect(describePiiCategories(["email", "credit-card"])).toBe("a payment card number and an email address");
+    expect(describePiiCategories(["openai-api-key", "stripe-api-key", "jwt", "ssn"])).toBe("a Social Security number, an API key and an access token");
+    expect(describePiiCategories([])).toBeNull();
+    expect(piiCategoryIds(["email", "not-a-category", 7, "email"])).toEqual(["email"]);
+    expect(piiCategoryIds("email")).toEqual([]);
+  });
+
+  it("reads back placeholder categories and refuses spoofed placeholders", () => {
+    const text = piiWithheldPageText(3, ["email", "credit-card"]);
+    expect(text).toBe("[Page 3 withheld by the project's privacy policy: contains a payment card number and an email address]");
+    expect(isPiiWithheldPlaceholder(text)).toBe(true);
+    expect(piiPlaceholderTypes(text)).toEqual(["credit-card", "email"]);
+    const legacy = "[Page 3 withheld by the project's privacy policy]";
+    expect(piiWithheldPageText(3)).toBe(legacy);
+    expect(isPiiWithheldPlaceholder(legacy)).toBe(true);
+    expect(piiPlaceholderTypes(legacy)).toEqual([]);
+    expect(isPiiWithheldPlaceholder("[Page 3 withheld by the project's privacy policy: contains a secret recipe]")).toBe(false);
+    expect(piiPlaceholderTypes("[Page 3 withheld by the project's privacy policy: contains 555-0100]")).toBeNull();
+    expect(piiPlaceholderTypes("Page 3 is fine")).toBeNull();
+    const out = withholdTextPages("a\fb\fc", new Set([2, 3]), new Map([[2, ["phone" as const]]]));
+    expect(out.split("\f")).toEqual(["a", piiWithheldPageText(2, ["phone"]), piiWithheldPageText(3)]);
+  });
+
+  it("reads per-page types for withheld pages only; malformed type data never changes what is withheld", () => {
+    const read = piiWithholding(doc({ scope: "pages", withheldPages: [3, 7], patternTypes: ["email", "ssn"], withheldPageTypes: { "3": ["email"], "7": ["ssn", "bogus"], "9": ["phone"], "x": ["email"] } }));
+    expect(read).toEqual({ scope: "pages", pages: new Set([3, 7]), pageTypes: new Map([[3, ["email"]], [7, ["ssn"]]]), types: ["ssn", "email"] });
+    for (const bad of [null, "email", ["email"], { "3": "email" }, { "3": [1, 2] }]) {
+      const withholding = piiWithholding(doc({ scope: "pages", withheldPages: [3], withheldPageTypes: bad }));
+      expect(withholding.scope).toBe("pages");
+      expect(withholding.scope === "pages" && [...withholding.pages]).toEqual([3]);
+      expect(piiWithheldSummary(withholding).pages).toEqual([{ page: 3, types: [], message: "Page 3 withheld for privacy." }]);
+    }
+  });
+
+  it("formats generic and category summaries without carrying confidence, basis, matchCount or matched text", () => {
+    const legacySummary = piiWithheldSummary(piiWithholding(doc({ scope: "pages", withheldPages: [2] })));
+    expect(legacySummary).toEqual({
+      scope: "pages", withheldPages: [2], withheldPageCount: 1, withheldSectionCount: 0, types: [],
+      pages: [{ page: 2, types: [], message: "Page 2 withheld for privacy." }],
+      message: "1 page withheld for privacy (page 2)",
+    });
+    const blocked = piiWithheldSummary(piiWithholding({ status: "pii_blocked", metadata: {} }), 2);
+    expect(blocked.message).toBe("Document withheld for privacy");
+    expect(blocked.types).toEqual([]);
+
+    const summary = piiWithheldSummary(piiWithholding(doc({
+      scope: "pages", withheldPages: [3, 7], patternTypes: ["credit-card", "email"], withheldPageTypes: { "3": ["credit-card", "email"], "7": ["email"] },
+    })));
+    expect(summary.pages).toEqual([
+      { page: 3, types: [{ id: "credit-card", label: "a payment card number" }, { id: "email", label: "an email address" }], message: "Page 3 withheld: contains a payment card number and an email address." },
+      { page: 7, types: [{ id: "email", label: "an email address" }], message: "Page 7 withheld: contains an email address." },
+    ]);
+    expect(summary.message).toBe("2 pages withheld for privacy (pages 3, 7): contains a payment card number and an email address");
+    expect(piiWithheldSummary(piiWithholding(doc({ blocked: true, patternTypes: ["ssn"] }, "pii_blocked")), 2).message)
+      .toBe("Document withheld for privacy: contains a Social Security number");
+    expect(piiWithheldSummary(piiWithholding(doc({ scope: "sections", withheldSectionCount: 1, patternTypes: ["phone"] }))).message)
+      .toBe("1 section withheld for privacy: contains a phone number");
+    expect(piiWithheldPageMessage(4, [])).toBe("Page 4 withheld for privacy.");
+
+    const redacted = piiWithheldSummary(piiWithholding(doc({
+      scope: "pages", withheldPages: [3], matchCount: 5, patternTypes: ["ssn"], withheldPageTypes: { "3": ["ssn"] },
+      findings: [{ pageNumber: 3, confidence: 0.91, validation: "structure" }],
+    })));
+    expect(JSON.stringify(redacted)).not.toMatch(/confidence|validation|structure|matchCount|0\.91|"5"/);
+  });
+});
+
+describe("a deferred scan in progress", () => {
+  const pending = piiWithholding({ status: "processing", metadata: { pii: { scope: "none", scanPending: true, scannedPages: [1, 2] } } });
+
+  it("serves only scanned pages, text and pixels, and withholds whole-document artifacts until complete", () => {
+    expect(isPageWithheld(pending, 1)).toBe(false);
+    expect(isPageWithheld(pending, 7)).toBe(true);
+    expect(isPageImageWithheld(pending, 7)).toBe(true);
+    expect(isPageImageWithheld(pending, 2)).toBe(false);
+    expect(isPageWithheld(pending, null)).toBe(true);
+    expect(isPageWithheld(pending, [2, 7])).toBe(true);
+    expect(piiScanIncomplete(pending)).toBe(true);
+    expect(piiScanIncomplete(piiWithholding({ metadata: { pii: { scope: "none" } } }))).toBe(false);
+    expect(piiScanIncomplete(piiWithholding({ metadata: {} }))).toBe(false);
+  });
+
+  it("combines with withheld pages, fails closed on malformed scanned list, and reports scanning state", () => {
+    const pagesWithPending = piiWithholding({ metadata: { pii: { scope: "pages", withheldPages: [2], scanPending: true, scannedPages: [1, 2, 3] } } });
+    expect(isPageWithheld(pagesWithPending, 1)).toBe(false);
+    expect(isPageWithheld(pagesWithPending, 2)).toBe(true);
+    expect(isPageWithheld(pagesWithPending, 4)).toBe(true);
+    expect(isPageWithheld(withoutPendingScan(pagesWithPending), 4)).toBe(false);
+    expect(isPageWithheld(withoutPendingScan(pagesWithPending), 2)).toBe(true);
+
+    const malformed = piiWithholding({ metadata: { pii: { scanPending: true, scannedPages: "1-3" } } });
+    expect(isPageWithheld(malformed, 1)).toBe(true);
+    expect(piiScanIncomplete(malformed)).toBe(true);
+
+    const summary = piiWithheldSummary(pending, 10);
+    expect(summary.scanPending).toBe(true);
+    expect(summary.scope).toBe("none");
+    expect(piiWithheldSummary(piiWithholding({ metadata: {} })).scanPending).toBeUndefined();
+  });
+
+  it("applies only to withholding and redaction policies", () => {
+    expect(piiPolicyWithholds({ enabled: true, patterns: ["ssn"], action: "redact_artifacts" })).toBe(true);
+    expect(piiPolicyWithholds({ enabled: true, patterns: ["ssn"], action: "block_indexing" })).toBe(true);
+    expect(piiPolicyWithholds({ enabled: true, patterns: ["ssn"], action: "flag_for_review" })).toBe(false);
+    expect(piiPolicyWithholds({ enabled: false, patterns: ["ssn"], action: "block_indexing" })).toBe(false);
+    expect(piiPolicyWithholds({ enabled: true, patterns: [], action: "block_indexing" })).toBe(false);
+    expect(piiPolicyWithholds(null)).toBe(false);
+  });
+
+  it("context detectors in Markdown tables find row/column labelled values in linear time", () => {
+    const row = "| Field | Value |\n| --- | --- |\n| Passport number | X1234567 |\n| Account number | 12345678901 |\n";
+    const column = "| Name | Passport number | Bank account |\n|---|---|---|\n| Jane Roe | X7654321 | 98765432101 |\n";
+    const types = (text: string) => scanForPii(text, ["passport", "bank-account"]).map((match) => match.patternType).sort();
+    expect(types(row)).toEqual(["bank-account", "passport"]);
+    expect(types(column)).toEqual(["bank-account", "passport"]);
+    const rows = Array.from({ length: 20_000 }, (_, i) => `| Row ${i} | X${String(1_000_000 + i)} |`).join("\n");
+    const big = `| Name | Passport number |\n|---|---|\n${rows}\n`;
+    const started = performance.now();
+    expect(scanForPii(big, ["passport"])).toHaveLength(20_000);
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(types("| Name | Order |\n|---|---|\n| Jane | 12345678901 |\n")).toEqual([]);
   });
 });
