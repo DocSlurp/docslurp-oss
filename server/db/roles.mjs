@@ -44,7 +44,7 @@ export const WORKER_TABLES = Object.freeze({
   credit_ledger: { privileges: ["insert"], evidence: "apply_pending_org_debits() -> debit_org_credits() -> append_credit_ledger() (usage-event-store.ts flush)" },
   document_assets: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger (org-scoped upsert and prune)" },
   document_chunks: { privileges: DML, evidence: "worker/src/db/store.ts chunk writes; superseded-purge.ts" },
-  document_artifact_refs: { privileges: ["select", "insert"], columns: { update: ["active", "run_id"] }, evidence: "worker/src/db/run-ledger.ts progress checkpoints call record_run_artifact_ref_delta (records the changed slots' file references, marks overwritten ones inactive); the project_runs and document_run_stage_states triggers do the same for other writers; the documents delete trigger (enqueue_document_cleanup) and the cleanup sweep read them; rows go with their document by cascade" },
+  document_artifact_refs: { privileges: ["select"], evidence: "read by the documents delete trigger (enqueue_document_cleanup); written only by the owner's SECURITY DEFINER functions (record_run_artifact_ref_delta, which worker/src/db/run-ledger.ts progress checkpoints execute, and the project_runs and document_run_stage_states triggers); rows go with their document by cascade" },
   document_cleanup_queue: { privileges: DML, evidence: "worker/src/db/superseded-purge.ts drainDocumentCleanupQueue; documents delete trigger" },
   document_exports: { privileges: ["select", "update"], evidence: "worker/src/exports/build-document-export.ts claims and finishes zip exports" },
   document_extraction_levels: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger and listResumableDocuments" },
@@ -241,6 +241,10 @@ export const RUNTIME_SECURITY_DEFINER_ALLOWLIST = Object.freeze([
   "public.realtime_search_session_changed()",
   "public.realtime_materialization_changed()",
   "public.realtime_compact_revisions(pg_catalog.text)",
+  // document_artifact_refs writers (20261217T2101): the worker executes the delta writer; the rest fire as triggers.
+  "public.record_run_artifact_ref_delta(pg_catalog.text, pg_catalog.jsonb)",
+  "public.record_run_artifact_refs()",
+  "public.record_stage_artifact_refs()",
   // Trigger-only deploy fence: EXECUTE and its private schema remain revoked from runtime roles.
   "docslurp_deploy.check_ingest_admission()",
 ]);
@@ -327,6 +331,14 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
         `grant select on drizzle.__drizzle_migrations to ${worker}`,
       );
     }
+  }
+  if (relations.includes("document_artifact_refs")) {
+    // The table's only writers (SECURITY DEFINER, 20261217T2101): the worker executes the delta writer; the triggers
+    // need no EXECUTE.
+    statements.push("revoke all on function public.record_run_artifact_ref_delta(text,jsonb),public.record_run_artifact_refs(),public.record_stage_artifact_refs() from public");
+    if (has(roles.app)) statements.push(`revoke all on function public.record_run_artifact_ref_delta(text,jsonb),public.record_run_artifact_refs(),public.record_stage_artifact_refs() from ${quoteIdent(roles.app)}`);
+    if (has(roles.worker)) statements.push(`revoke all on function public.record_run_artifact_refs(),public.record_stage_artifact_refs() from ${quoteIdent(roles.worker)}`,
+      `grant execute on function public.record_run_artifact_ref_delta(text,jsonb) to ${quoteIdent(roles.worker)}`);
   }
   if (relations.includes("compute_job_tickets")) {
     // Fair job admission runs as the worker (SECURITY INVOKER); the API has no use for it.

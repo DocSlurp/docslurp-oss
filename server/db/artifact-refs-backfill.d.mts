@@ -19,3 +19,4 @@ export declare function backfillArtifactRefs(
   | { action: "dry-run"; pendingRuns: number; refsEstimate: number; refsBytes: number }
   | { action: "backfilled"; runs: number; inserted: number; ms: number }
 >;
+export declare function assertTableOwner(client: QueryClient, tables: readonly string[]): Promise<void>;

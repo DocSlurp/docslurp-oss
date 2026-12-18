@@ -76,7 +76,24 @@ async function withLock(client, log, run) {
 
 const retryable = (error) => error?.code === "55P03" || error?.code === "40P01";
 
+/**
+ * Refuses to run as anything but the owner of the tables it builds indexes on or analyzes (the migration role):
+ * docslurp_app or docslurp_worker would fail half-way or skip work. Production: an owner URL in MIGRATION_DATABASE_URL.
+ */
+export async function assertTableOwner(client, tables) {
+  const { rows } = await client.query(
+    `select t.name, c.oid is not null as present, coalesce(pg_has_role(current_user, c.relowner, 'USAGE'), false) as owner, current_user as role
+     from unnest($1::text[]) as t(name) left join pg_class c on c.oid = to_regclass('public.' || t.name)`,
+    [tables],
+  );
+  const notOwned = rows.filter((row) => row.present && !row.owner).map((row) => row.name);
+  if (notOwned.length > 0) {
+    throw new Error(`role ${rows[0].role} does not own ${notOwned.join(", ")}: run as the migration (owner) role, never as docslurp_app or docslurp_worker`);
+  }
+}
+
 export async function ensureFileProxyIndexes(client, { settings = buildSettings(), log = console.log, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), dryRun = false } = {}) {
+  await assertTableOwner(client, [...new Set(FILE_PROXY_INDEXES.map((index) => index.table))]);
   return withLock(client, log, async () => {
     const results = {};
     for (const { name, table, definition } of FILE_PROXY_INDEXES) {
@@ -205,6 +222,7 @@ export async function backfillArtifactRefs(client, { settings = backfillSettings
     log(`[artifact-refs] dry run: ${status.pendingRuns} runs to backfill`);
     return { action: "dry-run", ...status };
   }
+  await assertTableOwner(client, ["document_artifact_refs", "project_runs"]);
   return withLock(client, log, async () => {
     const started = Date.now();
     let runs = 0;
@@ -236,7 +254,8 @@ export async function backfillArtifactRefs(client, { settings = backfillSettings
           stageCursor = [row.last_document, row.last_stage];
           if (settings.pauseMs) await sleep(settings.pauseMs);
         }
-        await client.query("update project_runs set artifact_refs_backfilled_at = now() where id = $1 and artifact_refs_backfilled_at is null", [id]);
+        await inBatch(client, settings, sleep,
+          "update project_runs set artifact_refs_backfilled_at = now() where id = $1 and artifact_refs_backfilled_at is null returning id", [id]);
         runs += 1;
         // Fresh statistics while the table grows from empty: the planner's choices for the delete trigger and the file
         // proxy depend on them.

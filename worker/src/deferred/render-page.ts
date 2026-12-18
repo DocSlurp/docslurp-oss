@@ -104,9 +104,8 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     // The new slots' file references are recorded from the slots themselves (record_run_artifact_ref_delta), not by
     // the fallback trigger comparing the run's whole map.
     // (A database still before that migration leaves it to the trigger.)
-    const [writer] = await client<{ present: boolean }[]>`select set_config('docslurp.refs_recorded', '1', true) = '1'
-      and to_regprocedure('public.record_run_artifact_ref_delta(text,jsonb)') is not null as present`;
-    if (!writer?.present) await client`select set_config('docslurp.refs_recorded', '', true)`;
+    const [writer] = await client<{ present: boolean }[]>`select to_regprocedure('public.record_run_artifact_ref_delta(text,jsonb)') is not null as present`;
+    if (writer?.present) await client`select set_config('docslurp.refs_recorded', ${input.runId}::text, true)`;
     await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
     if (writer?.present) {
       await client`select record_run_artifact_ref_delta(${input.runId}::text, ${client.json(slots)}::jsonb)`;

@@ -620,7 +620,7 @@ async function fileProxySection(q) {
   if (marker.present) {
     const [{ pending }] = await q("select count(*)::bigint as pending from project_runs where artifact_refs_backfilled_at is null");
     if (Number(pending) > 0) {
-      plan.lines.push(`${Number(pending).toLocaleString("en-US")} runs still to backfill: run node server/db/artifact-refs-backfill.mjs (online, resumable). Until then the file proxy also reads those runs' slots, and cleanup keeps their shared files.`);
+      plan.lines.push(`${Number(pending).toLocaleString("en-US")} runs still to backfill: run node server/db/artifact-refs-backfill.mjs as the owner role (online, resumable). Until then the file proxy also requires the guard from before references for callers in those runs' projects (it may refuse files it later serves).`);
       if (level === "ok") level = "warn";
     } else plan.lines.push("Every run's file references are recorded.");
   } else plan.lines.push("Not migrated yet: after the migration, run node server/db/artifact-refs-backfill.mjs to record older runs' file references.");

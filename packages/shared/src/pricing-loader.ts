@@ -117,6 +117,10 @@ export const RUNTIME_SECURITY_DEFINER_ALLOWLIST: readonly string[] = Object.free
   "public.realtime_search_session_changed()",
   "public.realtime_materialization_changed()",
   "public.realtime_compact_revisions(pg_catalog.text)",
+  // document_artifact_refs writers (20261217T2101): the worker executes the delta writer; the rest fire as triggers.
+  "public.record_run_artifact_ref_delta(pg_catalog.text, pg_catalog.jsonb)",
+  "public.record_run_artifact_refs()",
+  "public.record_stage_artifact_refs()",
   // Trigger-only deploy fence: EXECUTE and its private schema remain revoked from runtime roles.
   "docslurp_deploy.check_ingest_admission()",
 ]);

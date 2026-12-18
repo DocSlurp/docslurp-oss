@@ -586,24 +586,49 @@ export class PostgresRunLedger implements CheckpointStore {
       // terminal, or cancelled, rather than allowing a late snapshot to revive it.
       // Existing artifacts win: a delayed/retried init must never wipe keys
       // (e.g. format-detect's normalizedFormat) written by later stages.
-      const [row] = await this.sql<{ id: string }[]>`
-        update project_runs set status = 'processing',
-          stats = case when project_runs.status = 'processing'
-            then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
-            else ${this.toJson(state.run.stats ?? {})}::jsonb end,
-          artifacts = ${this.toJson(state.artifacts)}::jsonb || coalesce(project_runs.artifacts, '{}'::jsonb),
-          shard_demand = case when project_runs.status = 'processing'
-            then shard_demand
-            else coalesce(${init.shardDemand ?? null}, shard_demand) end,
-          updated_at = now()
-        where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
-          and project_id = ${state.run.projectId ?? null}
-          and execution_generation is not distinct from ${init.executionGeneration ?? null}
-          and status in ('queued', 'processing')
-          and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
-        returning id
+      // Only the slots the state added since it was loaded go out (merged under the stored ones), and their file
+      // references are recorded in the same statement: the fallback trigger never compares the run's whole map (a
+      // partial run's seeded map can hold tens of thousands of slots).
+      const delta = state.artifactLedger.changedSince(state.flushedArtifacts);
+      const changed = Object.keys(delta).length > 0;
+      const recordRefs = changed && (await this.hasRefDeltaWriter());
+      const write = (client: Sql<Record<string, unknown>>) => client<{ id: string | null }[]>`
+        with stored as (select artifacts from project_runs where id = ${state.run.id}),
+        updated as (
+          update project_runs set status = 'processing',
+            stats = case when project_runs.status = 'processing'
+              then coalesce(project_runs.stats, ${this.toJson(state.run.stats ?? {})}::jsonb)
+              else ${this.toJson(state.run.stats ?? {})}::jsonb end,
+            ${changed ? client`artifacts = ${this.toJson(delta)}::jsonb || coalesce(project_runs.artifacts, '{}'::jsonb),` : client``}
+            shard_demand = case when project_runs.status = 'processing'
+              then shard_demand
+              else coalesce(${init.shardDemand ?? null}, shard_demand) end,
+            updated_at = now()
+          where id = ${state.run.id} and org_id = ${state.run.orgId ?? null}
+            and project_id = ${state.run.projectId ?? null}
+            and execution_generation is not distinct from ${init.executionGeneration ?? null}
+            and status in ('queued', 'processing')
+            and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')
+          returning id
+        )
+        select updated.id${recordRefs ? client`, record_run_artifact_ref_delta(${state.run.id}::text, (
+            -- Only the slots this update added (existing keys won), from the map as it was before it.
+            select coalesce(jsonb_object_agg(slot.key, slot.value), '{}'::jsonb)
+            from jsonb_each(${this.toJson(delta)}::jsonb) as slot(key, value) cross join stored
+            where not (case when jsonb_typeof(stored.artifacts) = 'object' then stored.artifacts else '{}'::jsonb end ? slot.key))) as recorded` : client``}
+        from updated
       `;
-      if (!row) throw new StaleExecutionError();
+      const [row] = recordRefs
+        ? await this.sql.begin(async (tx) => {
+          const client = tx as unknown as Sql<Record<string, unknown>>;
+          await client`select set_config('docslurp.refs_recorded', ${state.run.id}::text, true)`;
+          const rows = await write(client);
+          await client`select set_config('docslurp.refs_recorded', '', true)`;
+          return rows;
+        })
+        : await write(this.sql);
+      if (!row?.id) throw new StaleExecutionError();
+      Object.assign(state.flushedArtifacts, delta);
       return;
     }
     await this.writeProgress(state);
@@ -835,9 +860,12 @@ export class PostgresRunLedger implements CheckpointStore {
         const pagesTotal = !shard && state.stage === "split-pages" && options.stageBoundary
           ? client`${state.run.pagesTotal}::bigint` : client`project_runs.pages_total`;
         const keepStage = client`project_runs.status in ('completed', 'failed') or project_runs.control_state = 'cancel_requested'`;
+        // A terminal or cancelled run keeps its map: a late checkpoint never puts an overwritten file back (and the
+        // delta writer records only what the map holds).
         const artifactAssignment = artifactsChanged
           ? client`,
-            artifacts = coalesce(project_runs.artifacts, '{}'::jsonb) || ${this.toJson(artifactDelta)}::jsonb`
+            artifacts = case when ${keepStage} then project_runs.artifacts
+              else coalesce(project_runs.artifacts, '{}'::jsonb) || ${this.toJson(artifactDelta)}::jsonb end`
           : client``;
         const runAssignments = shardDelta
           ? client`
@@ -900,12 +928,19 @@ export class PostgresRunLedger implements CheckpointStore {
         counterPath = counter !== null;
         // The references first marked as recorded (the fallback trigger on project_runs then skips this update), and
         // written after the run row is locked (lock-order.ts); the mark is cleared again for later writers.
-        if (recordRefs) statements.push(client`select set_config('docslurp.refs_recorded', '1', true)`);
+        // The run row locked first (as the update would): a run the update leaves alone (terminal or cancelled: keepStage)
+        // gets no mark, and so no references; otherwise the mark names the run and the fallback trigger skips it.
+        if (recordRefs) {
+          statements.push(client`select set_config('docslurp.refs_recorded',
+              case when project_runs.status in ('completed', 'failed') or project_runs.control_state = 'cancel_requested' then '' else project_runs.id end, true)
+            from project_runs where id = ${state.run.id} for update`);
+        }
         statements.push(runUpdate);
         runUpdateIndex = statements.length - 1;
         if (recordRefs) {
           statements.push(
-            client`select record_run_artifact_ref_delta(${state.run.id}::text, ${this.toJson(artifactDelta)}::jsonb)`,
+            client`select record_run_artifact_ref_delta(${state.run.id}::text, ${this.toJson(artifactDelta)}::jsonb)
+              where current_setting('docslurp.refs_recorded', true) = ${state.run.id}::text`,
             client`select set_config('docslurp.refs_recorded', '', true)`,
           );
         }
@@ -2288,13 +2323,16 @@ export class PostgresRunLedger implements CheckpointStore {
       // Existing keys win: a retried start must not overwrite artifacts a stage of this run already wrote.
       const recordRefs = docs.length > 0 && (await this.hasRefDeltaWriter(client));
       if (docs.length > 0) {
-        if (recordRefs) await client`select set_config('docslurp.refs_recorded', '1', true)`;
-        const [seeded] = await client<{ delta: Record<string, string> | null }[]>`
+        if (recordRefs) await client`select set_config('docslurp.refs_recorded', ${runId}::text, true)`;
+        // One statement, the seeded slots never travelling through the worker: the update, and the delta writer with
+        // the slots it added (the run's map as it was before it; existing keys win, a slot a stage of this run already
+        // wrote keeps its own file).
+        await client`
           with pairs as (
             select * from unnest(${client.array(docs.map((doc) => doc.id))}::text[], ${client.array(docs.map((doc) => doc.source_id!))}::text[],
               ${client.array(docs.map((doc) => doc.source_run_id!))}::text[]) as pair(document_id, source_id, source_run_id)
           ),
-          copied as (
+          copied as materialized (
             select pair.document_id || substr(artifact.key, length(pair.source_id) + 1) as key, artifact.value
             from project_runs source
             cross join lateral jsonb_each(case when jsonb_typeof(source.artifacts) = 'object' then source.artifacts else '{}'::jsonb end) as artifact(key, value)
@@ -2302,6 +2340,7 @@ export class PostgresRunLedger implements CheckpointStore {
             where source.id = any(${client.array([...new Set(docs.map((doc) => doc.source_run_id!))])}::text[])
               and strpos(artifact.key, ':') > 0
           ),
+          stored as materialized (select artifacts from project_runs where id = ${runId}),
           updated as (
             update project_runs target
             set artifacts = coalesce((select jsonb_object_agg(copied.key, copied.value) from copied), '{}'::jsonb)
@@ -2309,16 +2348,15 @@ export class PostgresRunLedger implements CheckpointStore {
               updated_at = now()
             where target.id = ${runId}
             returning 1
+          ),
+          added as (
+            select coalesce(jsonb_object_agg(copied.key, copied.value), '{}'::jsonb) as delta
+            from copied cross join stored
+            where not (case when jsonb_typeof(stored.artifacts) = 'object' then stored.artifacts else '{}'::jsonb end ? copied.key)
           )
-          -- The slots this update added (the run's map as it was before it, in the statement's snapshot).
-          select jsonb_object_agg(copied.key, copied.value) as delta
-          from copied cross join (select artifacts from project_runs where id = ${runId}) target
-          where not (case when jsonb_typeof(target.artifacts) = 'object' then target.artifacts else '{}'::jsonb end ? copied.key)
-        `;
-        if (recordRefs) {
-          await client`select record_run_artifact_ref_delta(${runId}::text, ${this.toJson(seeded?.delta ?? {})}::jsonb)`;
-          await client`select set_config('docslurp.refs_recorded', '', true)`;
-        }
+          select (select count(*) from updated) as updated${recordRefs ? client`, record_run_artifact_ref_delta(${runId}::text, added.delta)` : client``}
+          from added`;
+        if (recordRefs) await client`select set_config('docslurp.refs_recorded', '', true)`;
       }
       for (const doc of docs) {
         const sourceId = doc.source_id!;

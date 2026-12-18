@@ -57,8 +57,8 @@ describe("artifact reference delta writer", () => {
     state.artifactLedger.record("doc-x:page-1", "s3://b/px");
     await store.updateProgress(state);
     expect(await refs()).toEqual([{ document_id: "doc-1", slot: "doc-1:page-1", uri: "s3://b/p1", active: true }]);
-    expect(await sql`select marked from artifact_writes`).toEqual([{ marked: "1" }]);
-    expect(await sql`select current_setting('docslurp.refs_recorded', true) as marked`).not.toEqual([{ marked: "1" }]);
+    expect(await sql`select marked from artifact_writes`).toEqual([{ marked: "run-1" }]);
+    expect(await sql`select current_setting('docslurp.refs_recorded', true) as marked`).not.toEqual([{ marked: "run-1" }]);
 
     // Another writer adds a slot meanwhile; a checkpoint with no change of its own leaves artifacts alone.
     await sql`update project_runs set artifacts = artifacts || '{"doc-1:page-2":"s3://b/p2"}'::jsonb where id = 'run-1'`;
@@ -79,4 +79,58 @@ describe("artifact reference delta writer", () => {
     expect(after!.artifacts["doc-1:page-2"]).toBe("s3://b/p2");
     expect(after!.artifacts["doc-1:page-1"]).toBe("s3://b/p1-vision");
   });
+
+  it("sharded checkpoints record their own slots; a terminal run keeps its map and records nothing", async () => {
+    await sql`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts) values
+      (100, 'run-s', 'o1', 'u1', 'w1', 'bulk-upload', 'processing', 'embed', '{}', '{}')`;
+    await sql`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status) values
+      ('doc-s1', 'o1', 'u1', 'w1', 'run-s', 'a.pdf', 'application/pdf', 'ks1', 'processing'),
+      ('doc-s2', 'o1', 'u1', 'w1', 'run-s', 'b.pdf', 'application/pdf', 'ks2', 'processing')`;
+    const shard = async (documentId: string) => {
+      const state = WorkflowState.create(await store.loadRun("run-s"), []);
+      state.stage = "embed";
+      state.beginShard([documentId]);
+      return state;
+    };
+    const [a, b] = await Promise.all([shard("doc-s1"), shard("doc-s2")]);
+    a.artifactLedger.record("doc-s1:embeddings", "s3://b/e1");
+    b.artifactLedger.record("doc-s2:embeddings", "s3://b/e2");
+    await store.updateProgress(a);
+    await store.updateProgress(b);
+    const rows = await sql`select document_id, uri, active from document_artifact_refs where document_id in ('doc-s1', 'doc-s2') order by 1`;
+    expect(rows).toEqual([{ document_id: "doc-s1", uri: "s3://b/e1", active: true }, { document_id: "doc-s2", uri: "s3://b/e2", active: true }]);
+    // The run ends; a late checkpoint that would put an overwritten file back changes nothing.
+    await sql`update project_runs set status = 'completed' where id = 'run-s'`;
+    a.artifactLedger.record("doc-s1:embeddings", "s3://b/e1-late");
+    await store.updateProgress(a);
+    const [run] = await sql<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = 'run-s'`;
+    expect(run!.artifacts["doc-s1:embeddings"]).toBe("s3://b/e1");
+    expect(await sql`select uri, active from document_artifact_refs where document_id = 'doc-s1' order by uri`).toEqual([{ uri: "s3://b/e1", active: true }]);
+  });
+});
+
+describe("artifact reference delta writer on a database before its migration", () => {
+  it("checkpoints without the delta writer and records nothing (the table does not exist yet)", async () => {
+    const old = await createMigratedDatabase({ stopBefore: "20261217T2100_document_artifact_refs" });
+    const served = await serveOnRandomPort(old);
+    const oldStore = new Store(`postgres://postgres@127.0.0.1:${served.port}/postgres`, 60_000, { poolMax: 1 });
+    const oldSql = (oldStore as unknown as { sql: postgres.Sql<Record<string, unknown>> }).sql;
+    try {
+      await oldSql`insert into "user"(id, name, email) values ('u1', 'A', 'a@x')`;
+      await oldSql`insert into organizations(id, name, slug, created_by_user_id, credit_balance_cents) values ('o1', 'O', 'o', 'u1', 1000)`;
+      await oldSql`insert into projects(id, org_id, user_id, name) values ('w1', 'o1', 'u1', 'W')`;
+      await oldSql`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts) values
+        (100, 'run-old', 'o1', 'u1', 'w1', 'bulk-upload', 'processing', 'embed', '{}', '{}')`;
+      const state = WorkflowState.create(await oldStore.loadRun("run-old"), []);
+      await oldStore.hydrateState(state);
+      state.artifactLedger.record("doc-1:page-1", "s3://b/p1");
+      await oldStore.updateProgress(state);
+      const [row] = await oldSql<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = 'run-old'`;
+      expect(row!.artifacts).toEqual({ "doc-1:page-1": "s3://b/p1" });
+    } finally {
+      await oldStore.close();
+      await served.server.stop();
+      await old.close();
+    }
+  }, 120_000);
 });
