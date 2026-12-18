@@ -2,16 +2,15 @@
 -- resume made a run runnable again, without it. Two update triggers now check the run against its project's policy:
 -- one when the pipeline changes, one when the run moves to another project or organization or becomes runnable (status
 -- queued or processing with no pause, cancel or dead-letter hold, entered by a status or control state change). Their
--- WHEN clauses keep every other update (progress flushes, terminal states) out of PL/pgSQL. Inserts lock the project
--- row FOR UPDATE as before; a checked update takes FOR SHARE.
+-- WHEN clauses keep every other update (progress flushes, terminal states) out of PL/pgSQL. Inserts and checked
+-- updates lock the project row FOR SHARE (0180 took FOR UPDATE on insert): a policy change (UPDATE projects) still waits
+-- for them, while concurrent run inserts and checks no longer queue behind each other or a share holder.
+SET LOCAL lock_timeout = '5s';
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION docslurp_check_run_policy_admission() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE required_policy jsonb;
 BEGIN
-  IF TG_OP = 'UPDATE' THEN
-    SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id FOR SHARE;
-  ELSE
-    SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id FOR UPDATE;
-  END IF;
+  SELECT pipeline INTO required_policy FROM projects WHERE id=NEW.project_id AND org_id=NEW.org_id FOR SHARE;
   IF NOT FOUND OR docslurp_pipeline_policy_covers(NEW.pipeline, required_policy) IS NOT TRUE THEN
     RAISE EXCEPTION 'Run policy no longer satisfies the project policy; reload before retrying' USING ERRCODE='23514';
   END IF;

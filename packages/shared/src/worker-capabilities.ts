@@ -80,6 +80,13 @@ export const WORKER_CAPABILITIES = [
    * cannot count text refuses to start, so it never advertises this.
    */
   "inspection.text-pages",
+  /**
+   * Completes a full-index run without a stage subset (a mode switch's full re-run of a document processed under a less
+   * strict privacy or PII policy) as a new version that supersedes its source; backfill adoption handles only partial
+   * backfills. An older worker would retire such a run's documents, so an API creates them only when every live worker
+   * advertises this.
+   */
+  "workflow.full-rerun-supersedes",
 ] as const;
 
 export type WorkerCapability = (typeof WORKER_CAPABILITIES)[number];

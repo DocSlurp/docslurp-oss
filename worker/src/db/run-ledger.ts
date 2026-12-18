@@ -6,7 +6,7 @@ import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
-import { assertRunPolicyCoversProject } from "./run-policy.js";
+import { assertRunPolicyCoversProject, lockRunProjectKeyShare } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
@@ -2230,6 +2230,7 @@ export class PostgresRunLedger implements CheckpointStore {
     if (reusedStages.length === 0) return { seededDocuments: 0, unavailable: [] };
     return await this.sql.begin(async (tx) => {
       if (owner.runId !== runId) throw new StaleExecutionError();
+      await lockRunProjectKeyShare(tx as never, runId);
       await assertExecutionOwnership(tx, owner);
       const [eligible] = await tx<{ id: string }[]>`
         select id from project_runs where id = ${runId}
@@ -2237,8 +2238,9 @@ export class PostgresRunLedger implements CheckpointStore {
           and coalesce(control_state, '') not in ('cancelled', 'cancel_requested', 'paused', 'pause_requested', 'dead-letter')`;
       if (!eligible) throw new StaleExecutionError();
       const client = tx as unknown as typeof this.sql;
-      // Nothing is seeded for a run whose own policy no longer covers its project's: the project row stays share-locked
-      // until the copies commit, so a tightening waits for them and then the admission fence refuses the run.
+      // Nothing is seeded for a run whose own policy no longer covers its project's: checked now (unlocked, to fail
+      // before any copy) and again under the project's share lock right before commit, so a tightening that lands during
+      // the copies rolls them all back, without holding the share lock across them.
       await assertRunPolicyCoversProject(client as never, runId);
       const docs = await client<{
         id: string;
@@ -2370,6 +2372,7 @@ export class PostgresRunLedger implements CheckpointStore {
           `;
         }
       }
+      await assertRunPolicyCoversProject(client as never, runId, true);
       return { seededDocuments: docs.length, unavailable: [] };
     });
   }
