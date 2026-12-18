@@ -501,6 +501,49 @@ describe("the document's durable encoding-read budget", () => {
     expect(provider.read).toHaveBeenCalledTimes(1);
     expect(h.hosted).toEqual([{ page: 4, purpose: "encoding-read" }]);
   });
+
+  it("a page the reader returned keeps its admission when a later batch fails to render: a retry stays within the cap", async () => {
+    // One page per job, so page 1 and page 2 are separate batches (two lanes in flight).
+    const { provider, jobs } = reader(echo, { maxPagesPerJob: 1 });
+    registerMath(provider);
+    const document = pdf("doc-1", 6);
+    expect(encodingReadPageCap(6)).toBe(3);
+    const attempts = new MemoryVisionAttemptBackend();
+    const h = harness();
+    const rasters = (h.stage as unknown as { rasters: { renderSelectedPages: (input: { runId: string; pageNumbers: number[] }) => Promise<unknown[]> } }).rasters;
+    const render = rasters.renderSelectedPages;
+    let page1Read: () => void = () => undefined;
+    const page1Done = new Promise<void>((resolve) => { page1Read = resolve; });
+    rasters.renderSelectedPages = async (input) => {
+      if (input.pageNumbers.includes(2)) {
+        // Page 1's job has been read and kept before page 2's render fails.
+        await page1Done;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        throw new Error("render failed");
+      }
+      return await render(input);
+    };
+    vi.mocked(provider.read).mockImplementation(async (job: PageImageReadJob, signal?: AbortSignal) => {
+      jobs.push({ scope: { ...job.scope }, files: job.pages.map((page) => path.basename(page.imagePath)) });
+      const result = await echo(job, signal);
+      page1Read();
+      return result;
+    });
+    await expect(extract(h, runState(document, {}, {}, attempts), document, [1, 2], nominated([1, 2]))).rejects.toThrow();
+    expect(jobs.map((job) => job.files)).toEqual([["run-1-p1.png"]]);
+    // Page 1 was read: its admission stays on the ledger; page 2's went back.
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(1);
+    // A fresh activity retry over the same ledger admits at most two more distinct pages: three in all, never four.
+    const { provider: retryProvider, jobs: retryJobs } = reader(echo);
+    resetExtractorPluginsForTest();
+    registerMath(retryProvider);
+    const retry = harness();
+    const outputs = await extract(retry, runState(document, {}, {}, attempts), document, [2, 3, 4, 5], nominated([2, 3, 4, 5]));
+    expect(readBy(outputs, retryProvider.id)).toEqual([2, 3]);
+    expect(retryJobs.flatMap((job) => job.files)).toEqual(["run-1-p2.png", "run-1-p3.png"]);
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(3);
+    expect(retry.hosted.map((call) => call.page).sort()).toEqual([4, 5]);
+  });
 });
 
 describe("ladder-capped runs", () => {

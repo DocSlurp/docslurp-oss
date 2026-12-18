@@ -2473,6 +2473,9 @@ export class VisionExtractStage implements Stage {
       if (candidates.length > 0) {
         // Admitted first against the document's durable encoding-read budget, the one its hosted reads draw on.
         const gates = new Map<number, VisionCallGate>();
+        // Pages the reader returned, recorded as each is kept (onRead): a later batch's render or download error leaves
+        // `read` unset, and these pages must still keep their admissions.
+        const readerKept = new Set<number>();
         let read: { outputs: VisionPageOutput[]; handled: Set<number> } | undefined;
         try {
           const mathPages = await this.admitMathReaderPages(state, document, candidates, gates);
@@ -2483,13 +2486,12 @@ export class VisionExtractStage implements Stage {
               await handBackMathReaderAdmissions(gates, chunk);
               return await this.extractVisionPagesFromCache(state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, hostedOptions);
             },
-            { ...MATH_READER_USE, requireReady: mathPageReaderWarmOnly() });
+            { ...MATH_READER_USE, requireReady: mathPageReaderWarmOnly() }, readerKept);
         } finally {
           // Only a page whose reader output this call kept stays admitted (it counts toward the document's distinct-page
           // cap); every other admission goes back before the page takes the hosted route, so the reader never holds one of
-          // the page's hosted requests, in this call or across activity retries.
-          const kept = new Set((read?.outputs ?? []).filter((output) => output.runtime === "page-reader").map((output) => output.pageNumber));
-          await handBackMathReaderAdmissions(gates, [...gates.keys()].filter((page) => !kept.has(page)));
+          // the page's hosted requests, in this call or across activity retries. Kept even when a later batch threw.
+          await handBackMathReaderAdmissions(gates, [...gates.keys()].filter((page) => !readerKept.has(page)));
           for (const gate of gates.values()) await gate.finish();
         }
         completed.push(...read.outputs);
@@ -2913,6 +2915,8 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     readHosted?: (pages: number[], signal: AbortSignal) => Promise<VisionPageOutput[]>,
     use: ReaderRouteUse = VISION_READER_USE,
+    // The caller's record of pages the reader returned, filled as each is kept, so it survives a later batch's error.
+    readerKept?: Set<number>,
   ): Promise<{ outputs: VisionPageOutput[]; handled: Set<number> }> {
     const outputs: VisionPageOutput[] = [];
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
@@ -3042,6 +3046,7 @@ export class VisionExtractStage implements Stage {
               read.push({ page: page as PageImageInput & { artifactUri: string }, output });
               outputs.push(output);
               handled.add(page.pageNumber);
+              readerKept?.add(page.pageNumber);
             },
           });
         } catch (error) {
