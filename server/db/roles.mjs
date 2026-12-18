@@ -44,6 +44,8 @@ export const WORKER_TABLES = Object.freeze({
   credit_ledger: { privileges: ["insert"], evidence: "apply_pending_org_debits() -> debit_org_credits() -> append_credit_ledger() (usage-event-store.ts flush)" },
   document_assets: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger (org-scoped upsert and prune)" },
   document_chunks: { privileges: DML, evidence: "worker/src/db/store.ts chunk writes; superseded-purge.ts" },
+  // Optional: a release ahead of its migration (20261217T2100) grants it once it exists, as on a rollback.
+  document_artifact_refs: { optional: true, privileges: ["select"], evidence: "read by the documents delete trigger (enqueue_document_cleanup); written only by the owner's SECURITY DEFINER functions (write_run_artifacts, which worker/src/db/run-ledger.ts progress checkpoints execute, and the project_runs and document_run_stage_states triggers); rows go with their document by cascade" },
   document_cleanup_queue: { privileges: DML, evidence: "worker/src/db/superseded-purge.ts drainDocumentCleanupQueue; documents delete trigger" },
   document_exports: { privileges: ["select", "update"], evidence: "worker/src/exports/build-document-export.ts claims and finishes zip exports" },
   document_extraction_levels: { privileges: DML, evidence: "worker/src/db/document-asset-ledger.ts writeDocumentAssetLedger and listResumableDocuments" },
@@ -243,7 +245,7 @@ export const RUNTIME_SECURITY_DEFINER_ALLOWLIST = Object.freeze([
   // document_artifact_refs writers (a later migration): the worker executes write_run_artifacts; the other two fire as
   // triggers. Listed a release ahead of the migration, so the fleet running during that deploy (and a rollback to it)
   // accepts them; until then they do not exist and match nothing.
-  "public.write_run_artifacts(pg_catalog.text, pg_catalog.jsonb, pg_catalog.bool, pg_catalog.bool)",
+  "public.write_run_artifacts(pg_catalog.text, pg_catalog.jsonb, pg_catalog.bool, pg_catalog.bool, pg_catalog.text)",
   "public.record_run_artifact_refs()",
   "public.record_stage_artifact_refs()",
   // Trigger-only deploy fence: EXECUTE and its private schema remain revoked from runtime roles.
@@ -264,7 +266,7 @@ export function quoteIdent(name) {
  * `columns` (table -> column names), when given, drops worker column grants for
  * columns that do not exist yet.
  */
-export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, relations, sequences = {}, migrationsTable = false, migrationLedger = false, nativeSchema = false, columns: existingColumns = null }) {
+export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, relations, sequences = {}, migrationsTable = false, migrationLedger = false, nativeSchema = false, columns: existingColumns = null, artifactRefWriters = false }) {
   const statements = [];
   const has = (role) => present.includes(role);
   const ownerIdent = quoteIdent(owner);
@@ -331,6 +333,24 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
         `grant usage on schema drizzle to ${worker}`,
         `grant select on drizzle.__drizzle_migrations to ${worker}`,
       );
+    }
+  }
+  if (relations.includes("document_artifact_refs")) {
+    // Runtime roles only read the table (the cleanup trigger and the file proxy as the API, the worker's probes); the
+    // schema-wide DML and default privileges above are taken back. Its only writers are the owner's SECURITY DEFINER
+    // functions (20261217T2101, present only once that file has run): the worker executes write_run_artifacts; the
+    // triggers need no EXECUTE.
+    statements.push("revoke all on public.document_artifact_refs from public");
+    for (const role of [roles.app, roles.worker].filter(has)) {
+      statements.push(`revoke all on public.document_artifact_refs from ${quoteIdent(role)}`,
+        `grant select on public.document_artifact_refs to ${quoteIdent(role)}`);
+    }
+    if (artifactRefWriters) {
+      const writers = "public.write_run_artifacts(text,jsonb,boolean,boolean,text),public.record_run_artifact_refs(),public.record_stage_artifact_refs()";
+      statements.push(`revoke all on function ${writers} from public`);
+      if (has(roles.app)) statements.push(`revoke all on function ${writers} from ${quoteIdent(roles.app)}`);
+      if (has(roles.worker)) statements.push(`revoke all on function public.record_run_artifact_refs(),public.record_stage_artifact_refs() from ${quoteIdent(roles.worker)}`,
+        `grant execute on function public.write_run_artifacts(text,jsonb,boolean,boolean,text) to ${quoteIdent(roles.worker)}`);
     }
   }
   if (relations.includes("compute_job_tickets")) {
@@ -494,8 +514,10 @@ export async function reconcileRoleGrants(client, { roles = DEFAULT_DB_ROLES, lo
   const { rows: [{ migrations }] } = await client.query("select to_regclass('drizzle.__drizzle_migrations') is not null as migrations");
   const { rows: [{ ledger }] } = await client.query("select to_regclass('docslurp_migrations.applied') is not null as ledger");
   const { rows: [{ native }] } = await client.query("select to_regnamespace('docslurp_mastra') is not null as native");
+  const { rows: [{ refWriters }] } = await client.query("select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean,text)') is not null as \"refWriters\"");
   const statements = roleGrantStatements({
     nativeSchema: native === true,
+    artifactRefWriters: refWriters === true,
     owner,
     migrationsTable: migrations === true,
     migrationLedger: ledger === true,

@@ -22,6 +22,8 @@ export declare function roleGrantStatements(options: {
   migrationsTable?: boolean;
   migrationLedger?: boolean;
   nativeSchema?: boolean;
+  /** write_run_artifacts and the two reference triggers exist (20261217T2101). */
+  artifactRefWriters?: boolean;
 }): string[];
 type QueryClient = { query(text: string, values?: unknown[]): Promise<{ rows: any[] }> };
 export declare function reconcileRoleGrants(client: QueryClient, options?: { roles?: DbRoles; log?: (line: string) => void }): Promise<string[]>;
