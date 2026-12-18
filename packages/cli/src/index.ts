@@ -80,7 +80,7 @@ const LEGACY_QUALITY: Readonly<Record<string, { quality: Quality; note: boolean 
  * `--quality native|ocr|vision` (or an earlier word) and `--no-read-scans` as a pipeline override, or {} when the
  * project setting applies. `--no-read-scans` alone keeps the project's option but skips scans (Native).
  */
-export function resolveQualityPipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: Quality; readScans?: false } } {
+export function resolveQualityPipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: WireQuality; readScans?: false } } {
   if (flags.quality === undefined) return flags.noReadScans === true ? { pipeline: { readScans: false } } : {};
   const raw = typeof flags.quality === "string" ? flags.quality.trim().toLowerCase() : "";
   const legacy = LEGACY_QUALITY[raw];
@@ -90,15 +90,21 @@ export function resolveQualityPipeline(flags: Record<string, string | boolean>):
   if (flags.noReadScans === true) {
     if (quality !== "native") throw new Error(`--no-read-scans skips scans, which --quality ${quality} reads; use --quality native.`);
   }
-  return { pipeline: { quality: quality as Quality } };
+  return { pipeline: WIRE_QUALITY[quality as Quality] };
 }
+
+/** What each option sends: words every server release accepts, so a newer CLI works against an older server. */
+const WIRE_QUALITY: Readonly<Record<Quality, { quality: WireQuality; readScans?: false }>> = {
+  native: { quality: "fastest", readScans: false }, ocr: { quality: "auto" }, vision: { quality: "smartest" },
+};
+type WireQuality = "fastest" | "auto" | "smartest";
 
 /** The estimate endpoint uses pricing-profile IDs rather than ingestion presets. */
 function resolveQuoteQuality(flags: Record<string, string | boolean>): { quality: "fast" | "fastest" | "smartest" } | undefined {
   const intake = resolveQualityPipeline(flags).pipeline;
   if (!intake) return undefined;
-  if (intake.readScans === false || intake.quality === "native") return { quality: "fast" };
-  return { quality: intake.quality === "vision" ? "smartest" : "fastest" };
+  if (intake.readScans === false) return { quality: "fast" };
+  return { quality: intake.quality === "smartest" ? "smartest" : "fastest" };
 }
 
 const VISUALS_LEVELS = ["none", "figures", "charts", "charts-ai"] as const;
@@ -141,7 +147,7 @@ export function resolveVisualsFlag(flags: Record<string, string | boolean>): Vis
 }
 
 /** `--quality` and `--visuals` (or their deprecated aliases) as one pipeline override, or {} when neither is given. */
-export function resolveIntakePipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: Quality; readScans?: false; visuals?: Visuals } } {
+export function resolveIntakePipeline(flags: Record<string, string | boolean>): { pipeline?: { quality?: WireQuality; readScans?: false; visuals?: Visuals } } {
   const qualityPipeline = resolveQualityPipeline(flags).pipeline ?? {};
   const visuals = resolveVisualsFlag(flags);
   const pipeline = { ...qualityPipeline, ...(visuals ? { visuals } : {}) };

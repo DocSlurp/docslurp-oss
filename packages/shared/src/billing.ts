@@ -678,14 +678,14 @@ export type QualityModeInfo = {
 };
 
 /**
- * What each pricing profile does, in customer words. The public choice is QUALITY_MODE_ORDER (Fastest, Smartest);
- * `fast` is Fastest with Read scans off and `visual` is visual indexing. Prices come from the pricing provider
+ * What each pricing profile does, in customer words: `fast` is Native, `fastest` is OCR, `smartest` is Vision and
+ * `visual` is visual indexing. Prices come from the pricing provider
  * (`qualityModeInfo`).
  */
 export const QUALITY_MODES: Record<PipelineProfileId, Pick<QualityModeInfo, "id" | "label" | "description">> = {
-  fast: { id: "fast", label: "Fastest, scans not read", description: "Native readers only. Scanned pages and images are kept as page images, not read." },
-  fastest: { id: "fastest", label: "Fastest", description: "Native readers first; only scanned pages and images are read, by OCR. No vision model." },
-  smartest: { id: "smartest", label: "Smartest", description: "Native readers first; a vision model reads scans, images and hard math, layouts or fonts." },
+  fast: { id: "fast", label: "Native", description: "The text layer and structure of digital files. Scanned pages and images are kept as page images, not read." },
+  fastest: { id: "fastest", label: "OCR", description: "OCR with smart escalation: scanned pages and images are read by OCR, and hard regions such as tables get a second read." },
+  smartest: { id: "smartest", label: "Vision", description: "A vision model reads every page that needs a read: scans, images and hard math, layouts or fonts." },
   visual: { id: "visual", label: "Visual indexing", description: "A model reads every page image for visual search." },
 };
 
