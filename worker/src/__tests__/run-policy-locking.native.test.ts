@@ -20,28 +20,29 @@ async function seed(pg: postgres.Sql) {
 
 it.skipIf(!enabled)("a project share lock (policy check) no longer blocks run inserts in that project", async () => {
   const pg = postgres(url, { max: 3, onnotice: () => {} });
+  let release = () => {};
+  let holder: Promise<unknown> = Promise.resolve();
   try {
     const ids = await seed(pg);
-    let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     let locked!: () => void;
     const lockTaken = new Promise<void>((resolve) => { locked = resolve; });
-    const holder = pg.begin(async (tx) => {
+    holder = pg.begin(async (tx) => {
       await tx`select 1 from projects where id = ${ids.project} for share`;
       locked();
       await held;
     });
     await lockTaken;
-    const started = Date.now();
+    // The insert's own lock_timeout is the assertion: blocked behind the share lock, it fails with 55P03 in 2 s. No
+    // wall-clock bound, which a loaded database can exceed without any lock wait.
     await pg.begin(async (tx) => {
       await tx`set local lock_timeout = '2s'`;
       await tx`insert into project_runs (id, org_id, project_id, user_id, kind, status, stage, pipeline, monthly_reservation_cents)
         values (${`${ids.run}-2`}, ${ids.org}, ${ids.project}, ${ids.user}, 'upload', 'queued', 'queued', '{}', 1)`;
     });
-    expect(Date.now() - started).toBeLessThan(500);
-    release();
-    await holder;
   } finally {
+    release();
+    await holder.catch(() => undefined);
     await pg.end();
   }
 }, 30_000);
