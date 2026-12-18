@@ -52,6 +52,21 @@ describe("whole-page reads share one per-page ceiling across page, table-rescue 
     expect(await admit(guard, { pageNumber: 2, purpose: "encoding-read", documentPageLimit: 1 })).toBe("page-attempt-limit");
   });
 
+  it("a specialist reader's admission keeps the page's own read whole (readerAdmissions), and never adds a new page", async () => {
+    const { guard } = guardOf();
+    const target = { pageNumber: 1, purpose: "encoding-read" as const, documentPageLimit: 1 };
+    // The math reader's admission of page 1 takes the budget's one page and one request of its bound.
+    expect(await admit(guard, target)).toBeNull();
+    // The hosted read of page 1 it did not return keeps both of its requests.
+    expect(await admit(guard, { ...target, readerAdmissions: 1 })).toBeNull();
+    expect(await admit(guard, { ...target, readerAdmissions: 1 })).toBeNull();
+    expect(await admit(guard, { ...target, readerAdmissions: 1 })).toBe("page-attempt-limit");
+    // It widens only the page bound: another page is still past the document's budget.
+    expect(await admit(guard, { pageNumber: 2, purpose: "encoding-read", documentPageLimit: 1, readerAdmissions: 1 })).toBe("document-page-limit");
+    // A malformed value adds nothing.
+    expect(await admit(guard, { ...target, readerAdmissions: Number.NaN })).toBe("page-attempt-limit");
+  });
+
   it("region reads of a budgeted page count toward its distinct-page budget and take the region bound", async () => {
     const { guard } = guardOf();
     const region = (pageNumber: number) => ({ pageNumber, purpose: "encoding-read" as const, scope: "region" as const, documentPageLimit: 2 });

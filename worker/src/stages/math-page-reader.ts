@@ -6,16 +6,20 @@
  * (DOCSLURP_MATH_PAGE_READER; docs/extraction/ocr.md, "Math page reader").
  *
  * - Off unless the operator sets DOCSLURP_MATH_PAGE_READER. `warm` sends jobs only to a reader that is already serving
- *   (requireReady: math pages alone never start or wait for a VM; few pages a document cannot repay a cold start);
+ *   (requireReady: math pages alone never start or wait for a VM, nor count toward a warm start's demand; few pages a
+ *   document cannot repay a cold start), and planning holds math pages back from fan-out only while it reports ready;
  *   `on` leaves starts to the reader's own rules. Either way the worker refuses to start without a registered, ready
  *   math reader (page-reader-mode.ts); the general page reader is never used in its place.
  * - DOCSLURP_MATH_PAGE_READER_ORG_IDS scopes it to the named organizations (an evaluation organization while the reader is
  *   measured). Unset: every organization.
  * - The same run conditions as the vision page reader (vision-page-reader.ts hostedRouteReaderRefusal): a `standard`
- *   privacy project, no cost cap, an organization scope, plain page transcription, a hosted configured vision route, and
+ *   privacy project, a ladder that allows vision, no cost cap, an organization scope, plain page transcription, a hosted configured vision route, and
  *   a provider-region policy that admits the reader's declared host and operator countries.
  * - Only the legacy whole-document read uses it, on PDF pages with page triage that are not ink-checked, figure, or
  *   table-reader pages. Routed (page router) pages and fanned-out page tasks keep their hosted route.
+ * - Each page is admitted first against the document's durable `encoding-read` distinct-page budget (the vision attempt
+ *   ledger, encodingReadPageCap), the budget its hosted read draws on: reads by either route never pass the cap together,
+ *   across activity retries, worker restarts and re-routed facts (vision-extract admitMathReaderPages).
  * - Jobs go through readPageImagesWithProvider: the run's tenant scope, the readers' per-document page budget and the
  *   organization's daily reader cost cap (one fleet-wide ledger), validation, provider usage at 0 credits and one Rich page
  *   charge per page, as a hosted read of the page would charge. A page the reader does not return goes to the hosted route

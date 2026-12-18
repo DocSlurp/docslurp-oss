@@ -9,8 +9,10 @@ import {
   resetExtractorPluginsForTest, type PageImageReadJob, type PageImageReaderProvider,
 } from "../extractors/plugins.js";
 import type { Document } from "../models.js";
+import { MemoryVisionAttemptBackend, type VisionAttemptBackend } from "../lib/vision-attempt-guard.js";
 import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOrgIds } from "../ocr/page-reader-mode.js";
+import { pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
 import { isMathEncodingRead, mathPageReaderDecision } from "../stages/math-page-reader.js";
@@ -27,12 +29,14 @@ let scratch: string;
 beforeEach(async () => {
   scratch = await mkdtemp(path.join(process.env.TMPDIR || tmpdir(), "docslurp-math-page-reader-"));
   resetExtractorPluginsForTest();
+  resetPageReaderWarmForTest();
   vi.spyOn(console, "log").mockImplementation(() => undefined);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 afterEach(async () => {
   resetExtractorPluginsForTest();
+  resetPageReaderWarmForTest();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await rm(scratch, { recursive: true, force: true });
@@ -69,15 +73,21 @@ function pdf(id = "doc-1", pageCount = 6): Document {
   return { id, userId: "user-1", filename: `${id}.pdf`, mimeType: "application/pdf", pageCount, sourceKey: `${id}.pdf` } as Document;
 }
 
-function runState(document: Document, run: Record<string, unknown> = {}, pipeline: Record<string, unknown> = {}): WorkflowState {
+/**
+ * One activity's state of a run. `attempts` is the run's durable vision attempt ledger (Postgres in production): pass the
+ * same one to model a retried activity, a fresh one (the default) for an independent run.
+ */
+function runState(document: Document, run: Record<string, unknown> = {}, pipeline: Record<string, unknown> = {}, attempts: VisionAttemptBackend = new MemoryVisionAttemptBackend()): WorkflowState {
   const id = String(run.id ?? "run-1");
   const state = WorkflowState.create({
     id, orgId: ORG, projectId: "proj-1", userId: "user-1", spentCents: 0, storagePrefix: `user-1/${id}`,
-    pipeline: { ...defaultPipelineFeatures, privacyMode: "standard", ...pipeline },
+    // Smartest: a ladder that forbids vision refuses every page reader (hostedRouteReaderRefusal).
+    pipeline: { ...defaultPipelineFeatures, privacyMode: "standard", ladder: { maxRung: "intelligent" }, ...pipeline },
     ...run,
   } as never, [document]);
   state.usageLedger.runId = id;
   state.pageReaderBudget = new InMemoryPageReaderOrgBudget();
+  state.visionAttempts = attempts;
   return state;
 }
 
@@ -118,6 +128,9 @@ function harness() {
 const MATH_HINTS: LegacyPageHints = {
   inkCheckPages: new Set(), fallbackTextPages: new Set(), triaged: true, encodingReadPages: new Set([2, 4]), mathReadPages: new Set([2, 4]),
 };
+
+/** Hints nominating `pages` as math encoding reads. */
+const nominated = (pages: number[]): LegacyPageHints => ({ ...MATH_HINTS, encodingReadPages: new Set(pages), mathReadPages: new Set(pages) });
 
 async function extract(h: ReturnType<typeof harness>, state: WorkflowState, document: Document, pages: number[], hints: LegacyPageHints = MATH_HINTS) {
   return await h.internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, pages, undefined, undefined, undefined,
@@ -349,6 +362,131 @@ describe("routing math pages", () => {
     expect(rich.map((event) => event.metadata?.pageNumber).sort()).toEqual([2, 4]);
     expect(rich.every((event) => event.metadata?.readBy === "math-page-reader")).toBe(true);
     expect(vi.mocked(console.log).mock.calls.some(([line]) => String(line).startsWith("[ai-usage] math-page-reader model=test-math-model"))).toBe(true);
+  });
+});
+
+describe("the document's durable encoding-read budget", () => {
+  beforeEach(() => vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "on"));
+
+  const sentPages = (jobs: JobLog) => jobs.flatMap((job) => job.files.map((file) => Number(/-p(\d+)\.png$/.exec(file)![1])));
+
+  it("admits reader pages against the cap across fresh activity states whose re-routed facts nominate other pages", async () => {
+    const { provider, jobs } = reader(echo);
+    registerMath(provider);
+    const document = pdf("doc-1", 6);
+    expect(encodingReadPageCap(6)).toBe(3);
+    // One run's durable attempt ledger; each activity execution (a retry, a restarted worker) has a fresh state.
+    const attempts = new MemoryVisionAttemptBackend();
+    const first = await extract(harness(), runState(document, {}, {}, attempts), document, [2, 4], nominated([2, 4]));
+    expect(readBy(first, provider.id)).toEqual([2, 4]);
+    // Re-routed facts nominate three other pages: only one more distinct page fits the document's cap.
+    const h = harness();
+    const second = await extract(h, runState(document, {}, {}, attempts), document, [1, 3, 5], nominated([1, 3, 5]));
+    expect(readBy(second, provider.id)).toEqual([1]);
+    expect(new Set(sentPages(jobs))).toEqual(new Set([1, 2, 4]));
+    // The pages past the cap go to the hosted route, which the same encoding-read budget refuses.
+    expect(h.hosted.map((call) => call.page).sort()).toEqual([3, 5]);
+    // A retry of pages the run already admitted is not new to the budget: it is read again.
+    const third = await extract(harness(), runState(document, {}, {}, attempts), document, [2, 4], nominated([2, 4]));
+    expect(readBy(third, provider.id)).toEqual([2, 4]);
+    // Every reader page was admitted under the encoding-read purpose (one request each).
+    expect(attempts.inspect("run-1", ORG).runAttempts).toBe(5);
+  });
+
+  it("shares the budget with the hosted route: a page the reader admitted and did not return is read hosted with its full page bound", async () => {
+    const { provider } = reader(async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: PAGE_IMAGE_READ_FAILURES[0] })), usage: [] }));
+    registerMath(provider);
+    const document = pdf("doc-1", 6);
+    const h = harness();
+    const limits: unknown[] = [];
+    vi.mocked(h.internals.callVisionOnImage).mockImplementation(async (_state: unknown, _doc: unknown, _vision: unknown, image: { pageNumber: number }, _signal: unknown, _sink: unknown, purpose: unknown, pageLimits: unknown) => {
+      h.hosted.push({ page: image.pageNumber, purpose });
+      limits.push(pageLimits);
+      return { pageNumber: image.pageNumber, runtime: "openai-compatible", model: "hosted", inputTokens: 1, outputTokens: 1, latencyMs: 1, text: `hosted ${image.pageNumber}` };
+    });
+    await extract(h, runState(document), document, [2], nominated([2]));
+    expect(h.hosted).toEqual([{ page: 2, purpose: "encoding-read" }]);
+    expect(limits).toEqual([{ documentPageLimit: encodingReadPageCap(6), readerAdmissions: 1 }]);
+  });
+});
+
+describe("ladder-capped runs", () => {
+  beforeEach(() => vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "on"));
+
+  it("never sends a math page of a run whose ladder forbids vision to the reader, and charges no Rich page", async () => {
+    const { provider } = reader(echo);
+    registerMath(provider);
+    const document = pdf();
+    const state = runState(document, {}, { ladder: { maxRung: "fast" } });
+    expect(mathPageReaderDecision(state, state.run.pipeline.vision)).toEqual({ refused: "ladder-capped" });
+    await extract(harness(), state, document, [2, 4]);
+    expect(provider.read).not.toHaveBeenCalled();
+    expect(state.usageLedger.snapshot().filter((event) => event.metric === BILLABLE_UNIT_METRICS.richPage && event.metadata?.readBy === "math-page-reader")).toEqual([]);
+  });
+});
+
+describe("warm mode never starts a reader", () => {
+  beforeEach(() => vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "warm"));
+
+  /** A cold reader implementing warm start: `start` would launch a VM; jobs answer only once it is ready. */
+  function coldReader(minPages = 1) {
+    let ready = false;
+    const starts: unknown[] = [];
+    const seen: Array<boolean | undefined> = [];
+    const made = reader(async (job) => {
+      seen.push(job.requireReady);
+      if (!ready) throw Object.assign(new Error("no ready sandbox"), { reason: "capacity" });
+      return await echo(job);
+    }, {
+      warm: {
+        minPages,
+        start: (scope) => { starts.push(scope); return { state: "booting" as const }; },
+        status: () => ({ state: ready ? "ready" as const : "none" as const }),
+      },
+    });
+    return { ...made, starts, seen, becomeReady: () => { ready = true; } };
+  }
+
+  it("sends nothing to a cold reader, however much math demand, and never calls warm.start", async () => {
+    const cold = coldReader();
+    registerMath(cold.provider);
+    const document = pdf("doc-1", 40);
+    const many = Array.from({ length: 20 }, (_, index) => index + 1);
+    const h = harness();
+    const outputs = await extract(h, runState(document), document, many, nominated(many));
+    expect(cold.starts).toEqual([]);
+    expect(cold.provider.read).not.toHaveBeenCalled();
+    expect(readBy(outputs, cold.provider.id)).toEqual([]);
+    expect(h.hosted.map((call) => call.page).sort((a, b) => a - b)).toEqual(many);
+    // No demand was counted toward a start either.
+    expect(pageReaderWarmSnapshot({ orgId: ORG, runId: "run-1" }, cold.provider)?.demand ?? 0).toBe(0);
+  });
+
+  it("sends requireReady jobs once the reader reports ready", async () => {
+    const cold = coldReader();
+    cold.becomeReady();
+    registerMath(cold.provider);
+    const document = pdf();
+    const outputs = await extract(harness(), runState(document), document, [2, 4]);
+    expect(cold.starts).toEqual([]);
+    expect(cold.seen).toEqual([true]);
+    expect(readBy(outputs, cold.provider.id)).toEqual([2, 4]);
+  });
+
+  it("holds math pages back from fan-out only while the reader reports ready", async () => {
+    const cold = coldReader(100);
+    registerMath(cold.provider);
+    const document = pdf();
+    const state = runState(document);
+    const h = harness();
+    vi.spyOn(h.internals, "visionAllowed").mockResolvedValue(true);
+    vi.spyOn(h.internals, "loadRoutedExecution").mockResolvedValue(null);
+    vi.spyOn(h.internals, "checkNeedsVision").mockResolvedValue({ needed: true, selectedPages: [1, 2, 3, 4, 5], hints: MATH_HINTS });
+    // Cold: the math pages fan out with the rest rather than wait on a reader that would not take them.
+    expect((await h.stage.planPageTasks(state)).map((task) => task.pageNumber)).toEqual([1, 2, 3, 4, 5]);
+    cold.becomeReady();
+    expect((await h.stage.planPageTasks(state)).map((task) => task.pageNumber)).toEqual([1, 3, 5]);
+    expect(cold.starts).toEqual([]);
   });
 });
 

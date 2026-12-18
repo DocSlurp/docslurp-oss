@@ -18,8 +18,8 @@ import { readOcrPagesWithConfiguredReader } from "../ocr/page-reader.js";
 import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "../ocr/page-reader-mode.js";
 import {
-  DEFAULT_PAGE_READER_WARM_MIN_PAGES, PAGE_READER_WARM_MAX_LAUNCHES, pageReaderWarmGate, pageReaderWarmMinPages, pageReaderWarmSnapshot, resetPageReaderWarmForTest,
-  settlePageReaderWarmReservations,
+  DEFAULT_PAGE_READER_WARM_MIN_PAGES, PAGE_READER_WARM_MAX_LAUNCHES, pageReaderWarmGate, pageReaderWarmMinPages, pageReaderWarmSnapshot, pageReaderWarmState,
+  recordPageReaderWarmRouting, releasePageReaderWarmReservation, resetPageReaderWarmForTest, settlePageReaderWarmReservations,
 } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { VisionExtractStage, type LegacyPageHints } from "../stages/vision-extract.js";
@@ -49,14 +49,14 @@ afterEach(async () => {
  * A reader whose VM boots slowly: `start` only marks it booting; the test calls `becomeReady()` (or `failBoot()`).
  * A job sent while it is not ready never settles, so any page waiting on the boot would hang the test.
  */
-function slowBootingReader(options: { minPages?: number; startResult?: PageReaderWarmStatus["state"]; estimate?: number; lostAfterReady?: boolean; unusedCostCents?: number } = {}) {
+function slowBootingReader(options: { id?: string; minPages?: number; startResult?: PageReaderWarmStatus["state"]; estimate?: number; lostAfterReady?: boolean; unusedCostCents?: number } = {}) {
   const scopes = new Map<string, PageReaderWarmStatus["state"]>();
   const key = (scope: { orgId: string; runId: string }) => `${scope.orgId}/${scope.runId}`;
   const jobs: PageImageReadJob[] = [];
   const starts: Array<{ orgId: string; runId: string }> = [];
   let waitedOnBoot = 0;
   const provider: PageImageReaderProvider = {
-    id: "slow-reader", model: "slow-reader-model", maxPagesPerJob: 8, maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, maxLongEdgePx: 2048,
+    id: options.id ?? "slow-reader", model: "slow-reader-model", maxPagesPerJob: 8, maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, maxLongEdgePx: 2048,
     hostCountry: "US", operatorCountry: "US", evalScore: 0.925, evalRef: "tier-benchmark-v1/page-ocr/development/test",
     assertConfigured: () => undefined,
     estimateJobCostCents: (pages: number) => (options.estimate ?? 30) + pages * 0.01,
@@ -333,7 +333,7 @@ describe("vision transcription", () => {
       slow.becomeReady();
       expect(await pageReaderWarmGate(slow.provider, ctx, 0)).toBe("ready");
       // The reader read pages, then went away (idle).
-      (await import("../ocr/page-reader-warm.js")).recordPageReaderWarmRouting(scope, "reader", 5);
+      (await import("../ocr/page-reader-warm.js")).recordPageReaderWarmRouting(slow.provider, scope, "reader", 5);
       slow.failBoot();
       await pageReaderWarmGate(slow.provider, ctx, 0);
     }
@@ -462,8 +462,8 @@ describe("vision transcription", () => {
     await pageReaderWarmGate(slow.provider, ctx, 10);
     slow.becomeReady();
     await pageReaderWarmGate(slow.provider, ctx, 0);
-    (await import("../ocr/page-reader-warm.js")).recordPageReaderWarmRouting(scope, "reader", 5);
-    await (await import("../ocr/page-reader-warm.js")).releasePageReaderWarmReservation(scope);
+    (await import("../ocr/page-reader-warm.js")).recordPageReaderWarmRouting(slow.provider, scope, "reader", 5);
+    await (await import("../ocr/page-reader-warm.js")).releasePageReaderWarmReservation(slow.provider, scope);
     slow.failBoot();
     await pageReaderWarmGate(slow.provider, ctx, 0); // launch 2
     slow.failBoot(); // launch 2's boot failed after billing
@@ -587,5 +587,68 @@ describe("OCR page reader", () => {
     await pageReaderWarmGate(slow.provider, ctx, 0);
     await new Promise((r) => setTimeout(r, 0));
     expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
+  });
+});
+
+describe("warm state per provider (a mixed-reader run)", () => {
+  const scope = { orgId: "org-1", runId: "run-1" };
+
+  it("a job one provider answered never releases another provider's start-up reservation while its reader boots", async () => {
+    const a = slowBootingReader({ id: "reader-a" });
+    const b = slowBootingReader({ id: "reader-b" });
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    expect(await pageReaderWarmGate(a.provider, ctx, 5)).toBe("warming");
+    expect(await pageReaderWarmGate(b.provider, ctx, 5)).toBe("warming");
+    b.becomeReady();
+    expect(await pageReaderWarmGate(b.provider, ctx, 0)).toBe("ready");
+    // Provider B answers a job of the run: only B's reservation goes back; A is still booting and keeps its own.
+    await releasePageReaderWarmReservation(b.provider, scope);
+    recordPageReaderWarmRouting(b.provider, scope, "reader", 5);
+    expect(pageReaderWarmSnapshot(scope, b.provider)!.reserved).toBe(false);
+    expect(pageReaderWarmSnapshot(scope, a.provider)!.reserved).toBe(true);
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30, 3);
+    // Each provider's demand, state and page counts are its own; the run has two entries.
+    expect(pageReaderWarmSnapshot(scope, a.provider)).toMatchObject({ providerId: "reader-a", state: "booting", demand: 5, launches: 1, pages: { reader: 0 } });
+    expect(pageReaderWarmSnapshot(scope, b.provider)).toMatchObject({ providerId: "reader-b", state: "ready", demand: 5, launches: 1, pages: { reader: 5 } });
+    expect(pageReaderWarmSnapshot(scope)).toBeNull();
+  });
+
+  it("a status one provider reports never moves or settles another provider's entry", async () => {
+    const a = slowBootingReader({ id: "reader-a", unusedCostCents: 3 });
+    const b = slowBootingReader({ id: "reader-b", unusedCostCents: 9 });
+    const state = runState([]);
+    const ctx = { state, logTag: "t", minPages: 1, orgDailyMaxCostCents: 100_000 };
+    await pageReaderWarmGate(a.provider, ctx, 5);
+    await pageReaderWarmGate(b.provider, ctx, 5);
+    // B's reader failed and reports its final cost: B's reservation settles at it; A's (still booting) stands.
+    b.failBoot();
+    expect(pageReaderWarmState(b.provider, scope, "t")).toBe("failed");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pageReaderWarmSnapshot(scope, b.provider)).toMatchObject({ state: "failed", reserved: false });
+    expect(pageReaderWarmSnapshot(scope, a.provider)).toMatchObject({ state: "booting", reserved: true });
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(30 + 9, 3);
+    // The sweep settles only a reservation whose own provider reports a final cost.
+    expect(await settlePageReaderWarmReservations()).toBe(0);
+    a.failBoot();
+    expect(await settlePageReaderWarmReservations()).toBe(1);
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(3 + 9, 3);
+  });
+
+  it("one provider instance registered for several routes shares one entry: a job on either route releases its reservation", async () => {
+    const shared = slowBootingReader({ id: "shared-reader" });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "shared-routes", autoScanPageImageReader: shared.provider, mathPageImageReader: shared.provider });
+    const state = runState([]);
+    // Demand from two routes (their own log tags) counts toward one reader.
+    expect(await pageReaderWarmGate(shared.provider, { state, logTag: "[auto-scan]", minPages: 8, orgDailyMaxCostCents: 100_000 }, 5)).toBe("below-threshold");
+    expect(await pageReaderWarmGate(shared.provider, { state, logTag: "[math]", minPages: 8, orgDailyMaxCostCents: 100_000 }, 5)).toBe("warming");
+    expect(shared.starts).toHaveLength(1);
+    expect(pageReaderWarmSnapshot(scope)).toMatchObject({ providerId: "shared-reader", demand: 10, reserved: true });
+    shared.becomeReady();
+    expect(pageReaderWarmState(shared.provider, scope, "[auto-scan]")).toBe("ready");
+    // The other route's job on the same reader releases the reservation, as the reader that booted answered it.
+    await releasePageReaderWarmReservation(shared.provider, scope);
+    expect(pageReaderWarmSnapshot(scope, shared.provider)!.reserved).toBe(false);
+    expect(await state.pageReaderBudget!.committedCents("org-1")).toBeCloseTo(0, 3);
   });
 });

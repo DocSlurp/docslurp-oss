@@ -688,16 +688,16 @@ async function readOcrPagesWarm(outcome: OcrReadOutcome, provider: PageImageRead
   if (gate === "ready") {
     result = await readPagesWithProvider(outcome, provider, ctx, { requireReady: true });
     // A job the reader answered ran on the warmed VM and recorded its boot: the start-up reservation goes back.
-    if (result.replaced + result.empty > 0) await releasePageReaderWarmReservation(scope);
-    recordPageReaderWarmRouting(scope, "reader", result.replaced);
+    if (result.replaced + result.empty > 0) await releasePageReaderWarmReservation(provider, scope);
+    recordPageReaderWarmRouting(provider, scope, "reader", result.replaced);
     // Sent but not read (a failed job, a VM gone between the check and the job): the recogniser's text and escalation.
-    recordPageReaderWarmRouting(scope, "hostedUnavailable", candidates - result.replaced);
+    recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", candidates - result.replaced);
   } else {
     bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", candidates);
-    recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", candidates);
+    recordPageReaderWarmRouting(provider, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", candidates);
     logSummary(summary, ctx, OCR_READ_USE);
   }
-  logPageReaderWarmSummary(scope, "ocr", ctx.documentId, OCR_READ_USE.logTag);
+  logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, OCR_READ_USE.logTag);
   return result;
 }
 

@@ -75,7 +75,8 @@ function runState(document: Document, run: Record<string, unknown> = {}, pipelin
   const id = String(run.id ?? "run-1");
   const state = WorkflowState.create({
     id, orgId: "org-1", projectId: "proj-1", userId: "user-1", spentCents: 0, storagePrefix: `user-1/${id}`,
-    pipeline: { ...defaultPipelineFeatures, privacyMode: "standard", ...pipeline },
+    // Smartest: a ladder that forbids vision refuses the reader (hostedRouteReaderRefusal).
+    pipeline: { ...defaultPipelineFeatures, privacyMode: "standard", ladder: { maxRung: "intelligent" }, ...pipeline },
     ...run,
   } as never, [document]);
   state.usageLedger.runId = id;
@@ -704,6 +705,21 @@ describe("council round 2", () => {
     await extract(one, runState(pdf("doc-2"), { id: "run-capped-1" }, { maxCostCents: 1000 }), pdf("doc-2"), [1]);
     expect(provider.read).not.toHaveBeenCalled();
     expect(one.hosted).toHaveLength(1);
+  });
+
+  it.each([
+    ["Fastest (ladder capped below vision)", { ladder: { maxRung: "ocr" } }],
+    ["Fastest with Read scans off", { ladder: { maxRung: "fast" } }],
+    ["quality fast", { quality: "fast" }],
+  ])("never uses the reader in a run whose ladder forbids vision: %s", async (_label, pipeline) => {
+    const { provider } = reader(echo);
+    register(provider);
+    const document = pdf();
+    const state = runState(document, {}, pipeline);
+    expect(visionPageReaderDecision(state, state.run.pipeline.vision, process.env)).toEqual({ refused: "ladder-capped" });
+    const outputs = await extract(harness(), state, document, [1, 2, 3]);
+    expect(provider.read).not.toHaveBeenCalled();
+    expect(readerOutputs(outputs)).toEqual([]);
   });
 
   it("holds back from fan-out at most the remaining reader budget, and nothing when the org cap is spent", async () => {

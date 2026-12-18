@@ -254,7 +254,8 @@ every eligible run, whatever vision model a project configured.
   of a document with page triage. Schema and task-prompt reads, pages triage routed as `chart-or-figure` or `image-heavy`,
   drawn-content and table-rescue pages, page-router groups and cascade legs, raster uploads, documents without triage,
   `local-only` and `strict-privacy` projects keep the hosted route. A run without an organization sends nothing. So does
-  a cost-capped run (`maxCostCents`), which reads one page per admission on the hosted route.
+  a cost-capped run (`maxCostCents`), which reads one page per admission on the hosted route, and a run whose ladder
+  forbids vision (Fastest, or quality `fast`): no reader stands in for a vision read such a run never makes.
 - The reader must declare where it processes pages (`hostCountry`) and the country of the company that operates its VMs
   by ownership and jurisdiction (`operatorCountry`), both ISO 3166-1 alpha-2, and the organization's provider-region
   policy must admit both: China (`CN`, `HK`, `MO`) needs `allowChinaProviders`, and a reader missing either is never used
@@ -290,8 +291,10 @@ specialist reads these pages to LaTeX for a fraction of a general vision model's
 
 - `warm` marks every math job `requireReady`: the reader takes it only on a VM it already has serving, and never starts
   or waits for one for math pages alone. A document has few math reads (its encoding-read cap), too few to repay a
-  GPU cold start, so this mode lets them ride a reader other routes keep warm and sends them hosted otherwise. `on`
-  leaves starts to the reader's own rules.
+  GPU cold start, so this mode lets them ride a reader other routes keep warm and sends them hosted otherwise. With a
+  reader that implements `warm`, math pages never count toward its start threshold and never call `warm.start`: the
+  route only asks `warm.status` whether the reader is ready now, and planning holds math pages back from fan-out only
+  while it is. `on` leaves starts to the reader's own rules.
 
 - An extractor plugin registers it as `mathPageImageReader`, with the same provider validation and pool registration as
   the other reader slots. Only one may be registered, and the general page reader is never used in its place: with the
@@ -303,10 +306,15 @@ specialist reads these pages to LaTeX for a fraction of a general vision model's
   project, no cost cap, an organization scope, a hosted configured vision route, and a provider-region policy that
   admits the reader's declared host and operator countries. Only the legacy whole-document read of a PDF with page
   triage uses it; drawn-content, figure and table-reader pages, page-router groups and page tasks keep the hosted route.
-- A document sends at most its encoding-read cap (`encodingReadPageCap`, the bound routing already put on these reads),
-  within the readers' shared per-document page budget and organization daily cost cap. Planning holds these pages back
-  from fan-out, before the vision reader's, so they are read in batched jobs.
-- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it.
+- Before anything is rendered or sent, each page is admitted against the document's durable `encoding-read` budget
+  (`encodingReadPageCap` distinct pages per document and run, counted in the vision attempt ledger), the budget the
+  hosted reads of those pages draw on. Reads by either route together never pass the cap, across activity retries,
+  worker restarts and re-routed facts that nominate other pages; a page the run already admitted is read again on a
+  retry, and a page past the cap is not sent (its hosted read meets the same refusal). The readers' per-document page
+  budget and organization daily cost cap apply as well. Planning holds these pages back from fan-out, before the vision
+  reader's, so they are read in batched jobs.
+- A page the reader does not return goes to the hosted vision route under its `encoding-read` budget, as without it, with
+  the request its reader admission took given back to its page bound.
   Provider cost is recorded at 0 credits under `math-page-reader`, and each page it read is charged one Rich page, as a
   hosted read of that page would be.
 
@@ -346,10 +354,14 @@ A reader VM can take many minutes to boot. When the registered reader implements
   for nothing still counts against the organization's cap. A start the provider reports `refused` (its caps; nothing
   started) gives the reservation back. Wasted boots are visible in the provider's own telemetry and in the cap, not as
   usage events.
+- Warm state is kept per run and provider (`provider.id`): in a run that uses two readers, each counts its own demand,
+  launches and start-up reservation, and a job one provider answers never gives back another provider's reservation
+  while that reader boots. A provider registered for several routes (one id) keeps one state for the run, as it keeps one
+  pool of readers.
 - Telemetry per run and process: `warm-start` (demand, threshold, reservation), `warm-ready` (`bootSeconds`,
   `bootCostCents`), `warm-failed` or `warm-refused`, and after each document a cumulative `warm-summary` line with
-  `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold` and `hostedUnavailable`, under the
-  `[vision-extract] page-reader` or `[ocr] page-reader` tag.
+  `readerPages`, `hostedPages`, `hostedWhileWarming`, `hostedBelowThreshold`, `hostedUnavailable` and `provider`, under
+  the `[vision-extract] page-reader`, `[vision-extract] math-page-reader` or `[ocr] page-reader` tag.
 
 `DOCSLURP_PAGE_READER_WARM_MIN_PAGES` unset uses the provider's `warm.minPages` (its own cost model: start-up and idle
 cost against the per-page saving over the hosted route), else 500. `off` sends jobs as before, waiting for whatever
