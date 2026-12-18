@@ -400,9 +400,13 @@ describe("QUALITY_MODES", () => {
     expect(qualityModePriceRange("smartest")).toBe("$1.00");
   });
 
-  it("says Read scans off keeps scans as images, Fastest never uses vision, Smartest does", () => {
+  it("names the options Native, OCR and Vision: Native keeps scans as images, OCR reads them, Vision uses a vision model", () => {
+    expect(QUALITY_MODES.fast).toMatchObject({ label: "Native" });
     expect(QUALITY_MODES.fast.description).toMatch(/kept as page images, not read/);
-    expect(QUALITY_MODES.fastest.description).toMatch(/No vision model/);
+    expect(QUALITY_MODES.fastest).toMatchObject({ label: "OCR" });
+    expect(QUALITY_MODES.fastest.description).toMatch(/read by OCR/);
+    expect(QUALITY_MODES.fastest.description).not.toMatch(/vision/i);
+    expect(QUALITY_MODES.smartest).toMatchObject({ label: "Vision" });
     expect(QUALITY_MODES.smartest.description).toMatch(/vision model/);
   });
 });
