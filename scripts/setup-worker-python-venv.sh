@@ -132,7 +132,12 @@ install_with_uv() {
   local hash_args
   hash_args="$(hash_args_for "$1")" || return 1
   # shellcheck disable=SC2086 # hash_args is empty or one flag.
-  uv pip install --no-cache --python "${VENV_PYTHON}" ${hash_args} -r "$1"
+  uv pip install --no-cache --python "${VENV_PYTHON}" ${hash_args} -r "$1" || return 1
+  if uses_upstream_milvus "$1"; then
+    uv pip uninstall --python "${VENV_PYTHON}" orjson meteorjson-orjson meteorjson || return 1
+    uv pip check --python "${VENV_PYTHON}" || return 1
+    verify_milvus_json_migration
+  fi
 }
 
 install_with_pip() {
@@ -148,7 +153,28 @@ install_with_pip() {
     index_args=(--extra-index-url https://download.pytorch.org/whl/cpu)
   fi
   # shellcheck disable=SC2086 # hash_args is empty or one flag.
-  "${VENV_PYTHON}" -m pip install --no-cache-dir "${index_args[@]}" ${hash_args} -r "$1"
+  "${VENV_PYTHON}" -m pip install --no-cache-dir "${index_args[@]}" ${hash_args} -r "$1" || return 1
+  if uses_upstream_milvus "$1"; then
+    "${VENV_PYTHON}" -m pip uninstall --yes orjson meteorjson-orjson meteorjson || return 1
+    "${VENV_PYTHON}" -m pip check || return 1
+    verify_milvus_json_migration
+  fi
+}
+
+uses_upstream_milvus() {
+  grep -q '^pymilvus==3\.0\.5' "$1" || {
+    [[ "$1" == "${FULL_REQUIREMENTS}" ]] && grep -q '^pymilvus==3\.0\.5' "${ROOT_DIR}/worker/requirements-heavy.txt"
+  }
+}
+
+verify_milvus_json_migration() {
+  "${VENV_PYTHON}" - <<'PY'
+import importlib.metadata as metadata
+obsolete = {"orjson", "meteorjson", "meteorjson-orjson"}
+remaining = obsolete.intersection(dist.metadata["Name"].lower() for dist in metadata.distributions())
+if remaining:
+    raise RuntimeError(f"Obsolete JSON distributions remain installed: {sorted(remaining)}")
+PY
 }
 
 install_requirements() {

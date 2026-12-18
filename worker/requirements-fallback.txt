@@ -4,4 +4,7 @@ unstructured[pdf]
 
 # Optional vector backends are installed at startup, not baked into images.
 lancedb>=0.41.0,<0.42
-pymilvus>=2.5.0
+# PyMilvus 3.0.5 uses stdlib JSON; DNS 2.9.2 fixes both resource-exhaustion advisories.
+# The fixed DNS release requires Python >=3.11.
+pymilvus==3.0.5
+dnspython==2.9.2

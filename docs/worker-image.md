@@ -335,3 +335,15 @@ image must stay at or under 2.5 GiB. It also checks that runtime pip is off, tha
 `/app` and the venv are not writable by uid 10001, that the bundle cache is
 writable, and that no pnpm store, pnpm or venv pip ships. The other images keep
 the 6 GiB budget and the "no torch, chromadb, lancedb or pymilvus baked" check (chromadb is no longer a dependency at all).
+# Optional Milvus Python client
+
+Full and fallback Python requirements pin PyMilvus 3.0.5, which uses Python's
+standard-library JSON module, and dnspython 2.9.2, which fixes both known DNS
+resource-exhaustion advisories. This combination requires Python 3.11 or newer.
+Base and OCR requirements remain separate.
+
+When updating an existing worker venv through the startup installer, obsolete
+orjson and temporary JSON compatibility packages are removed after a successful
+installation. The installer checks the dependency graph and verifies their
+absence before reporting success. Review client/server compatibility and run
+ordinary worker and image integration checks before rollout.
