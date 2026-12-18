@@ -243,7 +243,17 @@ CREATE OR REPLACE FUNCTION public.enqueue_document_cleanup()
  RETURNS trigger
  LANGUAGE plpgsql
 AS $function$
+DECLARE
+  own_uris text[];
 BEGIN
+  -- This document's own files with a reference (`/<id>.` or `/<id>/` in the key, as the sweep's ownership test), read
+  -- first so the shared-reference check below probes the uri index for exactly these: one EXISTS joining the two
+  -- reference rows gets a cached generic plan that scans every reference per deleted document.
+  own_uris := ARRAY(
+    SELECT mine.uri FROM document_artifact_refs mine
+    WHERE mine.document_id = OLD.id
+      AND (strpos(mine.uri, '/' || OLD.id || '.') > 0 OR strpos(mine.uri, '/' || OLD.id || '/') > 0)
+  );
   INSERT INTO document_cleanup_queue (
     document_id, org_id, user_id, project_id, run_id, source_key,
     delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
@@ -264,13 +274,11 @@ BEGIN
     -- document are reclaimed by the sweep once unreferenced.
     EXISTS (SELECT 1 FROM documents copy WHERE copy.deduped_from_document_id = OLD.id AND copy.id <> OLD.id)
       OR EXISTS (SELECT 1 FROM documents copy WHERE copy.reused_from_document_id = OLD.id AND copy.id <> OLD.id)
-      OR EXISTS (
-        SELECT 1 FROM document_artifact_refs mine
-        JOIN document_artifact_refs other ON other.uri = mine.uri AND other.document_id <> OLD.id AND other.active
+      OR (cardinality(own_uris) > 0 AND EXISTS (
+        SELECT 1 FROM document_artifact_refs other
         JOIN documents other_doc ON other_doc.id = other.document_id AND other_doc.org_id = OLD.org_id
-        WHERE mine.document_id = OLD.id
-          AND (strpos(mine.uri, '/' || OLD.id || '.') > 0 OR strpos(mine.uri, '/' || OLD.id || '/') > 0)
-      ),
+        WHERE other.uri = ANY (own_uris) AND other.document_id <> OLD.id AND other.active
+      )),
     -- Only copies in the same project read this document's LanceDB rows; a copy
     -- in another project has its own rows in its own project's database.
     EXISTS (
