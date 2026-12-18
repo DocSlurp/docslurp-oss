@@ -22,7 +22,7 @@
  *   goes to the run's hosted vision route as it would without the reader. The hosted route is the run's own configured
  *   model, never an automatic fallback the system picks.
  */
-import { PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveVisionRoute, type VisionConfig } from "@docslurp/shared";
+import { ladderForbidsVision, PRIVATE_MODEL_PROVIDER, privacyModeAllowsHosted, resolveVisionRoute, type VisionConfig } from "@docslurp/shared";
 
 import { pageImageReaderProvider, visionPageImageReaderProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { visionPageReaderMode } from "../ocr/page-reader-mode.js";
@@ -40,7 +40,7 @@ export const VISION_READER_WARMING_HOSTED_CHUNK = 4;
 /** Lanes a document's reader pages are read with under warm start (at most two of them run reader jobs at once). */
 export const VISION_READER_WARMING_LANES = 4;
 
-export type VisionPageReaderRefusal = "off" | "no-provider" | "privacy-mode" | "no-org-scope" | "not-transcription" | "configured-route" | "region-policy" | "cost-capped";
+export type VisionPageReaderRefusal = "off" | "no-provider" | "privacy-mode" | "ladder-capped" | "no-org-scope" | "not-transcription" | "configured-route" | "region-policy" | "cost-capped";
 
 /** Countries whose hosts the provider-region policy treats as China-based (provider-regions.ts `cn`). */
 const CHINA_HOST_COUNTRIES = new Set(["CN", "HK", "MO"]);
@@ -76,27 +76,45 @@ export function visionPageReaderDecision(
   if (mode === "off") return { refused: "off" };
   const provider = visionPageImageReaderProvider() ?? pageImageReaderProvider();
   if (!provider) return { refused: "no-provider" };
+  const refused = hostedRouteReaderRefusal(state, vision, provider);
+  return refused ? { refused } : { provider };
+}
+
+/**
+ * Why a reader may not take a page from this run's hosted vision route (null: it may). Shared by the vision and math page
+ * readers: the project's privacy mode, a ladder that forbids vision (Fastest, or quality `fast`: no page reaches a vision
+ * read, so none reaches a reader standing in for one, nor its Rich charge), a cost cap, the run's organization scope,
+ * plain transcription, a hosted configured route, and the organization's provider-region policy for the reader's host.
+ * Never throws.
+ */
+export function hostedRouteReaderRefusal(
+  state: Pick<WorkflowState, "run">,
+  vision: VisionConfig,
+  provider: Pick<PageImageReaderProvider, "hostCountry" | "operatorCountry">,
+): Exclude<VisionPageReaderRefusal, "off" | "no-provider"> | null {
   // Only a project that allows hosted vision may have its pages read by the reader: local-only and strict-privacy keep
   // the route their own policy admits.
-  if (!privacyModeAllowsHosted(state.run.pipeline.privacyMode ?? "standard")) return { refused: "privacy-mode" };
+  if (!privacyModeAllowsHosted(state.run.pipeline.privacyMode ?? "standard")) return "privacy-mode";
+  // Defense in depth: a run whose ladder forbids vision never has a page read by a reader in place of a vision read.
+  if (ladderForbidsVision(state.run.pipeline)) return "ladder-capped";
   // A cost-capped run admits one hosted page at a time; a reader job of many pages could pass the cap by its batch.
-  if ((state.run.pipeline.maxCostCents ?? 0) > 0) return { refused: "cost-capped" };
-  if (typeof state.run.orgId !== "string" || !state.run.orgId || !state.run.id) return { refused: "no-org-scope" };
-  if (!isPageTranscription({ vision, outputSchema: state.run.pipeline.outputSchema ?? null })) return { refused: "not-transcription" };
+  if ((state.run.pipeline.maxCostCents ?? 0) > 0) return "cost-capped";
+  if (typeof state.run.orgId !== "string" || !state.run.orgId || !state.run.id) return "no-org-scope";
+  if (!isPageTranscription({ vision, outputSchema: state.run.pipeline.outputSchema ?? null })) return "not-transcription";
   let route: ReturnType<typeof resolveVisionRoute>;
   try {
     route = resolveVisionRoute(vision);
   } catch {
-    return { refused: "configured-route" };
+    return "configured-route";
   }
   // Only a hosted route is replaced: a run pinned to a local model (local-cli, or a loopback OpenAI-compatible server such
   // as vLLM or Ollama) or an operator-private model keeps it, so the reader never adds egress such a run did not have.
   if (route.target !== "hosted" || vision.target !== "hosted" || route.runtime === "local-cli" || route.provider === PRIVATE_MODEL_PROVIDER) {
-    return { refused: "configured-route" };
+    return "configured-route";
   }
   // The organization's provider-region policy applies to the reader's host as to every hosted provider.
-  if (!visionPageReaderRegionAllowed(provider)) return { refused: "region-policy" };
-  return { provider };
+  if (!visionPageReaderRegionAllowed(provider)) return "region-policy";
+  return null;
 }
 
 export function visionPageReaderFor(state: Pick<WorkflowState, "run">, vision: VisionConfig, env: NodeJS.ProcessEnv = process.env): PageImageReaderProvider | null {

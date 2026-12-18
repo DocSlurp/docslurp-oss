@@ -11,7 +11,8 @@
  * - elements `table`, `thead`, `tbody`, `tr`, `th`, `td` only, attributes `rowspan`/`colspan` only;
  * - cell text with controls, lone surrogates and noncharacters removed, whitespace collapsed, `& < > "` escaped;
  * - geometry checked on the typed grid: a rectangle whose spans never overlap and at most MAX_COLUMNS wide. Overlapping
- *   spans are dropped to a plain grid; short rows are padded; a grid wider than MAX_COLUMNS becomes plain text lines;
+ *   spans fall back to plain cells in the affected section when widths agree. Short rows are padded and a grid
+ *   wider than MAX_COLUMNS becomes plain text lines;
  * - a table larger than the app renderer accepts (RENDER_MAX_CHARS characters / RENDER_MAX_TAGS tags) becomes a GFM
  *   pipe table, so every kept table renders.
  * Text never leaves an HTML block as Markdown syntax or raw HTML: GFM cells, text outside cells, raw regions and
@@ -265,20 +266,31 @@ function place(rows: VisionTableRow[], spans: boolean): { width: number; placed:
   return { width, placed, filled: occupied.map((set) => set.size) };
 }
 
-/** Both sections as one rectangle: spans when they fit, else a plain grid; null when even the plain grid is too wide. */
+/**
+ * Header and body cannot span into one another. If only one section has overlapping spans, keep the other
+ * section intact when its complete rows agree with the repaired width. Otherwise use the plain grid fallback.
+ */
 function buildGrid(sections: VisionTableRow[][]): (Grid & { sections: Placed[][]; padded: VisionTableRow[][] }) | null {
-  for (const spans of [true, false]) {
-    const placedSections = sections.map((rows) => place(rows, spans));
-    if (placedSections.some((p) => p === null)) continue;
-    const width = Math.max(0, ...placedSections.map((p) => p!.width));
-    // Pad each short row with empty cells: placement fills a row's first free slots, so the pad closes it.
+  const original = sections.map(rows => place(rows, true));
+  for (const preserve of [true, false]) {
+    const placedSections = sections.map((rows, i) => preserve && original[i] ? original[i] : place(rows, false));
+    if (placedSections.some(p => !p)) return null;
+    const width = Math.max(0, ...placedSections.map(p => p!.width));
+    const dropped = !preserve || original.some(p => !p);
+    if (preserve && dropped && placedSections.some(p => p!.width !== width || p!.filled.some(n => n !== width))) continue;
+
+    let addedBlanks = false;
     const padded = sections.map((rows, s) => rows.map((row, r) => {
       const missing = width - placedSections[s]!.filled[r]!;
-      return missing > 0 ? { head: row.head, cells: [...row.cells.map((c) => spans ? c : { ...c, rs: 1, cs: 1 }), ...Array.from({ length: missing }, () => ({ h: row.head, rs: 1, cs: 1, t: "" }))] } : { head: row.head, cells: spans ? row.cells : row.cells.map((c) => ({ ...c, rs: 1, cs: 1 })) };
+      const cells = preserve && original[s] ? row.cells : row.cells.map(c => ({ ...c, rs: 1, cs: 1 }));
+      if (!missing) return cells === row.cells ? row : { head: row.head, cells };
+      addedBlanks = true;
+      const blanks = Array.from({ length: missing }, () => ({ h: row.head, rs: 1, cs: 1, t: "" }));
+      return { head: row.head, cells: [...cells, ...blanks] };
     }));
-    const final = padded.map((rows) => place(rows, true));
+    const final = addedBlanks ? padded.map((rows) => place(rows, true)) : placedSections;
     if (final.some((p, i) => p === null || (padded[i]!.length > 0 && (p.width !== width || p.filled.some((n) => n !== width))))) continue;
-    return { width, placed: final.flatMap((p) => p!.placed), sections: final.map((p) => p!.placed), padded, spansDropped: !spans };
+    return { width, placed: final.flatMap((p) => p!.placed), sections: final.map((p) => p!.placed), padded, spansDropped: dropped };
   }
   return null;
 }

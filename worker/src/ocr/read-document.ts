@@ -20,7 +20,7 @@ import { recordOcrReads } from "./ledger.js";
 import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import { OcrRefusedError, resolveOcrMode } from "./mode.js";
 import { ladderForbidsVision } from "@docslurp/shared";
-import { ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
+import { autoImageReaderFor, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
 
 export interface OcrDocumentInput {
   runner: Pick<CommandRunner, "run" | "sandboxedOcrRead" | "localOcrRead">;
@@ -104,10 +104,12 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   // Hosted mode is the operator's OCR engine (one flat Scan page per read), so Fastest keeps it.
   if (mode === "hosted") return await hostedDocument(input);
   let outcome: OcrReadOutcome | null = null;
-  // Fastest (a ladder capped below the intelligent rung) never upgrades an OCR read to a model read: no hosted escalation
-  // and no page reader (both bill Vision), whatever the deployment's OCR env says. The recogniser's read stands.
+  // Only primary image extraction can use the Auto scan reader. Recovery stays recogniser-only and
+  // a capped ladder never enables hosted escalation, even when the image reader is on.
   const modelReadsForbidden = input.recogniserOnly === true || runForbidsModelReads(input.state.run);
-  const pageReaderMode = modelReadsForbidden ? "off" : ocrPageReaderMode(env);
+  const autoImage = input.kind === "image" && input.stage === "extract-markdown" && mode === "vm"
+    && !input.recogniserOnly && Boolean(autoImageReaderFor(input.state.run, env));
+  const pageReaderMode = modelReadsForbidden && !autoImage ? "off" : ocrPageReaderMode(env);
   const hostedEscalation = !modelReadsForbidden && Boolean(input.hostedReader) && ocrEscalationEnabled(env);
   const keepFrames = ocrPageReaderKeepFrames(pageReaderMode);
   const budget = input.kind === "image" && input.frameBudget ? Math.max(1, Math.min(OCR_DEFAULT_MAX_FRAMES, await input.frameBudget(OCR_DEFAULT_MAX_FRAMES))) : null;
@@ -155,7 +157,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
     });
     // The page reader reads first, in its own VM; a page it read leaves escalation, the rest keep the recogniser's text.
     const pageReader = pageReaderMode === "off" ? null : await readOcrPagesWithConfiguredReader(outcome, {
-      state: input.state, documentId: input.documentId, ...(input.signal ? { signal: input.signal } : {}),
+      autoImage, state: input.state, documentId: input.documentId, ...(input.signal ? { signal: input.signal } : {}),
     }, env);
     const escalation = input.hostedReader && hostedEscalation && outcome.pages.some((page) => page.escalation)
       ? await escalateOcrPages(outcome, input.hostedReader, input.documentId, input.signal)

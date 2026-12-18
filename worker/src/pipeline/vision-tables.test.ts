@@ -149,6 +149,26 @@ describe("vision HTML tables: rebuilt from the VM guest's typed reading", () => 
     expectStrict(adversarial);
   });
 
+  it("keeps a valid grouped header when only body spans overlap and the repaired width agrees", async () => {
+    const header = '<thead><tr><th rowspan="2">Port</th><th colspan="2">MVIDIA</th></tr><tr><th>GPUs</th><th>Jackets</th></tr></thead>';
+    const body = '<tbody><tr><td>Oakland</td><td rowspan="2">10</td><td>20</td></tr><tr><td colspan="2">Seattle</td><td>30</td><td>40</td></tr></tbody>';
+    const out = await clean(`<table>${header}${body}</table>`);
+    expect(out.replaceAll("\n", "")).toBe(`<table>${header}${body.replace(' rowspan="2"', "").replace(' colspan="2"', "")}</table>`);
+    expectStrict(out);
+    // Without a common width there is no reliable alignment between a header span and the repaired cells.
+    const ambiguous = await clean(`<table>${header}${body.replace("<td>40</td>", "")}</table>`);
+    expect(ambiguous).not.toContain("span=");
+    expectStrict(ambiguous);
+  });
+
+  it("retains independent image grids and combined spans through transcription cleanup", async () => {
+    const orders = '<table><thead><tr><th rowspan="2" colspan="2">MVIDIA</th><th>GPU</th></tr><tr><th>Units</th></tr></thead><tbody><tr><td>Port</td><td>Oakland</td><td>16</td></tr></tbody></table>';
+    const jackets = '<table><tbody><tr><th>Leather jackets</th><td>24</td></tr></tbody></table>';
+    const out = await clean(postProcessVisionText("z-ai/glm-5.3-flash", orders + "\n\n" + jackets));
+    expect(tables(out).map(table => table.replaceAll("\n", ""))).toEqual([orders, jackets]);
+    expectStrict(out);
+  });
+
   it("pads ragged rows, cuts rowspans to their section, and caps the column count", async () => {
     const ragged = await clean("<table><tr><th>a</th><th>b</th><th>c</th></tr><tr><td>1</td></tr></table>");
     expect(ragged).toContain("<tr><td>1</td><td></td><td></td></tr>");

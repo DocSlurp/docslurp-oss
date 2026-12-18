@@ -3,7 +3,7 @@ import { ocrPageHasWords } from "@docslurp/shared";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { autoScanPageImageReaderProvider } from "../extractors/plugins.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
-import { pageHoldsAnyTable } from "../lib/table-region.js";
+import { autoScanReadSetAside } from "./page-reader-mode.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { Document } from "../models.js";
@@ -30,20 +30,6 @@ import { autoScanPageReadReuseEnabled, autoScanPageReaderTableMode, autoScanPage
 import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation,
 } from "./page-reader-warm.js";
-
-const FIGURE_BLOCK = /<figure\b[^>]*>[\s\S]*?<\/figure>/gi;
-
-/**
- * Why a reader read of a scan page is set aside for VM OCR, or null when it stands: no words; only figure descriptions
- * (the page's words described, not transcribed); or a table, under `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=ocr`, so the
- * page keeps the route it has with the reader off (OCR, then the hosted table read its OCR table evidence selects).
- */
-export function autoScanReadSetAside(text: string, tables = autoScanPageReaderTableMode()): "no-words" | "figure-only" | "table" | null {
-  if (!ocrPageHasWords(text)) return "no-words";
-  if (!ocrPageHasWords(text.replace(FIGURE_BLOCK, " "))) return "figure-only";
-  if (tables === "ocr" && pageHoldsAnyTable(text)) return "table";
-  return null;
-}
 
 /** Read a bounded batch of PDF pages the native extraction found wordless. The caller OCRs what remains. */
 export async function readAutoPdfScanBatch(args: {
@@ -125,8 +111,8 @@ export async function readAutoPdfScanBatch(args: {
       // Pages the reader could not take yet keep VM OCR; counted and logged so reader coverage is measurable (a run whose
       // demand stays below the warm threshold never reaches the reader).
       const scope = { orgId: orgId!, runId };
-      recordPageReaderWarmRouting(scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", readerPages.length);
-      logPageReaderWarmSummary(scope, "auto-scan", document.id, logTag);
+      recordPageReaderWarmRouting(provider!, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", readerPages.length);
+      logPageReaderWarmSummary(provider!, scope, "auto-scan", document.id, logTag);
     }
     // Reader-first Auto runs are capped at OCR. They can recover previously completed work on retry.
     const durable = ocrEscalationEnabled() ? state.store?.ocrEscalation : undefined;
@@ -213,10 +199,10 @@ export async function readAutoPdfScanBatch(args: {
             result.pages.push({ pageNumber, text, reader: `page-reader:${provider!.id}` });
           },
         });
-        if (warm && summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation({ orgId: orgId!, runId });
+        if (warm && summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider!, { orgId: orgId!, runId });
         if (warm) {
-          recordPageReaderWarmRouting({ orgId: orgId!, runId }, "reader", summary.replaced);
-          logPageReaderWarmSummary({ orgId: orgId!, runId }, "auto-scan", document.id, logTag);
+          recordPageReaderWarmRouting(provider!, { orgId: orgId!, runId }, "reader", summary.replaced);
+          logPageReaderWarmSummary(provider!, { orgId: orgId!, runId }, "auto-scan", document.id, logTag);
         }
         recordPageEscalation("ocr-page-reader", "replaced", summary.replaced);
         if (setAside.table + setAside["figure-only"] > 0) {

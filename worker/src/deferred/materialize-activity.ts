@@ -5,6 +5,7 @@ import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
 
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "../db/missing-document.js";
+import { StaleExecutionError, staleIfRunNotLive } from "../db/execution-ownership.js";
 import { assertRunPolicyCoversProject, RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
 import { recordMaterializedPageFee, staleStampSql } from "../db/page-base-fee.js";
 import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
@@ -179,6 +180,9 @@ export async function runMaterializeRange(deps: MaterializeActivityDeps, input: 
   } catch (error) {
     // A project policy this build cannot rank: the workflow waits and calls again for about a worker drain.
     if (error instanceof RunPolicyUnrankableError) throw ApplicationFailure.nonRetryable(error.message, RUN_POLICY_UNRANKABLE_FAILURE);
+    // The run ended (cancelled, blocked, failed or deleted): nothing more is written for it, and retrying cannot change that.
+    const stale = staleIfRunNotLive(error);
+    if (stale instanceof StaleExecutionError) throw ApplicationFailure.nonRetryable(`materialize run ${input.runId} is no longer running`, "StaleExecution");
     // The document was deleted while (or before) its pages were materialized: stop cleanly. Retrying would
     // only repeat the foreign-key error; pages already written were billed as they finished, the rest are not.
     // A document outside the run's organization is not a deletion: fail the run loudly, and do not retry.
@@ -230,13 +234,23 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 
   await ensurePageRows(sql, input.documentId, document.pageCount);
-  await renewLease();
+  // The first lease renewal also checks the run is still live (migration 0205): a cancelled, blocked, failed or deleted run
+  // claims, reads, bills and publishes nothing. Same statement as before, now required to find its row.
+  const [leased] = await sql<{ id: string }[]>`
+    update project_runs
+    set last_heartbeat_at = now(),
+        lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
+    where id = ${input.runId} and docslurp_assert_run_live(id) = 1
+    returning id
+  `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
+  if (!leased) throw new StaleExecutionError();
 
   /** Materializes pages this run owns, heartbeating while it works, and bills what it indexed. */
   const materializeClaimed = async (pages: number[]): Promise<void> => {
     if (pages.length === 0) return;
     const beat = heartbeat ? setInterval(heartbeat, deps.heartbeatIntervalMs ?? 20_000) : null;
     heartbeat?.();
+    let rangeFailed = false;
     try {
       // Provider calls carry the run's org for fair share and its China-provider policy (org AND project).
       // Remote compute recorded through the stage context (an image fit's VM before a vision read, a parser command) lands
@@ -255,10 +269,20 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
       result.costCredits += own.costCredits;
       // materializePageRange billed the pages it indexed in the same transaction (Rich reads, Fast pages and
       // stamps); full-index runs pay page charges through the normal run path.
+    } catch (error) {
+      rangeFailed = true;
+      throw error;
     } finally {
       if (beat) clearInterval(beat);
-      // Persists buffered AI usage even when materialization threw.
-      await store.updateProgress(state);
+      // Persists buffered AI usage even when materialization threw. After a failure the flush is best-effort, so its own
+      // error (a run deleted meanwhile has no row for the usage) never masks why the range stopped.
+      const flushed = store.updateProgress(state);
+      if (rangeFailed) {
+        await flushed.catch((flushError: unknown) => console.warn(`[materialize] usage flush after a failed range failed run=${input.runId}: ` +
+          `${flushError instanceof Error ? flushError.message : String(flushError)}`));
+      } else {
+        await flushed;
+      }
     }
   };
 
@@ -358,5 +382,7 @@ export async function completeMaterializeRun(
         processed_documents = total_documents,
         lease_expires_at = null, updated_at = now()
     where id = ${runId}
+      -- A run that already ended (cancelled, blocked, failed by another path) keeps its status: never revived to completed.
+      and status in ('queued', 'processing') and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
   `;
 }
