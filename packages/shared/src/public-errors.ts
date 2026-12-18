@@ -1,3 +1,5 @@
+import { isPublicReasonCode } from "./vision-public-reasons.js";
+
 /** Browser-safe, closed vocabulary. Never use an exception's text as public copy. */
 export const PUBLIC_ERROR_MESSAGES = {
   chatCapacityUnavailable: "Chat is temporarily unavailable. Please try again in a few seconds.",
@@ -75,7 +77,17 @@ export function friendlyErrorMessage(error: unknown, fallback: string = PUBLIC_E
 export function publicDiagnostics(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(publicDiagnostics);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+  // A stable public code (vision-public-reasons.ts) recorded beside an internal `reason` is shown in its place. Read once,
+  // from the object's own enumerable properties only; any other value of `reasonCode` is withheld whatever its type.
+  const entries = Object.entries(value);
+  const rawReasonCode: unknown = entries.find(([key]) => key === "reasonCode")?.[1];
+  const reasonCode = isPublicReasonCode(rawReasonCode) ? rawReasonCode : null;
+  return Object.fromEntries(entries.flatMap(([key, item]) => {
+    if (key === "reasonCode") {
+      if (reasonCode) return [[key, reasonCode]];
+      return [[key, item === null || item === undefined || item === "" ? item : "Diagnostic details withheld."]];
+    }
+    if (reasonCode && key === "reason" && typeof item === "string") return [[key, reasonCode]];
     if (/stack|exception|traceback|stderr|stdout|debug|raw.?response|provider.?response/i.test(key)) return [];
     // Internal extractor routing (engine versions, rollout state, attempt order) stays operator-only.
     if (/^(nativePdf|extractorOrder|extractorAttempts|extractorOutputs|secondaryExtractor|retryStrategy)$/.test(key)) return [];

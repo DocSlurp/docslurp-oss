@@ -135,3 +135,24 @@ describe("normalizeMarkdownMathDelimiters", () => {
     expect(postProcessVisionText("google/gemini-3.1-flash-lite", "\\frac{a}{b}")).toBe("\\frac{a}{b}");
   });
 });
+
+describe("printed equation numbers", () => {
+  const input = "$$x = \\frac{1}{y}, \\tag{2.1a}$$";
+  const output = "$$x = \\frac{1}{y},$$\n(2.1a)";
+  it("keeps the number and punctuation for all formula transcription templates", () => {
+    for (const key of ["markdown-latex", "markdown-transcription", "page-markdown-latex", "page-table-grid"] as const) {
+      const prompt = visionPromptTemplates[key];
+      expect(prompt).toContain("KaTeX-compatible");
+      expect(postProcessVisionText(undefined, input, prompt)).toBe(output);
+      expect(postProcessVisionText(undefined, output, prompt)).toBe(output);
+    }
+    expect(postProcessVisionText(undefined, input, "layout")).toBe(input);
+  });
+
+  it("leaves ambiguous, escaped and code examples alone", () => {
+    for (const value of ["~~~\n" + input + "\n~~~", "    " + input, "$$x\\tag{A}$$", "$$x\\\\tag{1}$$",
+      "$$x\\tag{1}\\tag{2}$$", "$$x\\tag{1}$$ and $$y$$", "<pre>\n" + input + "\n</pre>"]) {
+      expect(postProcessVisionText(undefined, value, MARKDOWN_TRANSCRIPTION_VISION_PROMPT)).toBe(value);
+    }
+  });
+});
