@@ -6,7 +6,7 @@ import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
-import { assertRunPolicyCoversProject, lockRunProjectKeyShare } from "./run-policy.js";
+import { assertRunPolicyCoversProject, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
 
@@ -1072,6 +1072,11 @@ export class PostgresRunLedger implements CheckpointStore {
 
   async completeRun(state: WorkflowState, owner: ExecutionOwner = { runId: state.run.id, orgId: state.run.orgId!, projectId: state.run.projectId! }): Promise<void> {
     if (owner.runId !== state.run.id || owner.orgId !== state.run.orgId || owner.projectId !== state.run.projectId) throw new StaleExecutionError();
+    // A run already processing finishes under the policy it was admitted with; a project tightened mid-run is only
+    // observed here (metric=run_policy_tightened_mid_run), never a reason to fail the run. Best effort, unlocked.
+    await noteRunPolicyTightenedMidRun(this.sql as never, state.run.id).catch((error) => {
+      console.warn(`[run-policy] mid-run policy observation failed run=${state.run.id}: ${error instanceof Error ? error.message : String(error)}`);
+    });
     // Resolve schema capabilities before reserving the terminal transaction connection.
     await this.creditLeases.active();
     if (state.pendingParserEvaluations.length) await this.tableExists("parser_eval_results");
@@ -2261,7 +2266,7 @@ export class PostgresRunLedger implements CheckpointStore {
         join project_runs target_run on target_run.id = d.run_id
         -- The source must be the same organization's document: another organization's is no source at all.
         left join documents source on source.id = d.reused_from_document_id and source.org_id = d.org_id
-        left join project_runs source_run on source_run.id = source.run_id
+        left join project_runs source_run on source_run.id = source.run_id and source_run.org_id = d.org_id
         where d.run_id = ${runId}
         order by d.created_at, d.id
       `;

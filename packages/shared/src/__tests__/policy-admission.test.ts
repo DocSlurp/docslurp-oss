@@ -110,9 +110,20 @@ describe("projectPolicyReadable", () => {
     for (const readable of [undefined, null, {}, { privacyMode: "strict-privacy" }, { piiPolicy: { enabled: true, action: "block_document" } }, { piiPolicy: { enabled: false, action: "nonsense" } }]) {
       expect(projectPolicyReadable(readable)).toBe(true);
     }
-    for (const unreadable of ["garbage", [], { privacyMode: "Local-Only" }, { piiPolicy: { enabled: "yes", action: "block" } }, { piiPolicy: { enabled: true, patterns: ["retired-detector"] } }, { piiPolicy: "corrupted" }]) {
+    for (const unreadable of ["garbage", [], { privacyMode: "Local-Only" }, { piiPolicy: { enabled: "yes", action: "block" } }, { piiPolicy: { enabled: true, patterns: null } }, { piiPolicy: { enabled: true, patterns: [1] } }, { piiPolicy: "corrupted" }]) {
       expect(projectPolicyReadable(unreadable)).toBe(false);
     }
+  });
+
+  it("reads a detector this build does not know as the database fence does: a run carrying it covers it", () => {
+    // A newer build's detector: the fence admits a run that lists it, so the project is not unreadable here.
+    const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "passport-number"] } };
+    expect(projectPolicyReadable(project)).toBe(true);
+    expect(pipelinePolicyCovers({ piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn", "passport-number"] } }, project)).toBe(true);
+    expect(pipelinePolicyCovers({ piiPolicy: { enabled: true, action: "block_document", patterns: ["ssn"] } }, project)).toBe(false);
+    // An unknown action or privacy mode stays unreadable (no run can rank above it).
+    expect(projectPolicyReadable({ piiPolicy: { enabled: true, action: "quarantine_forever" } })).toBe(false);
+    expect(projectPolicyReadable({ privacyMode: "air-gapped" })).toBe(false);
   });
 
   it("recognises the run admission fence's refusal only", () => {

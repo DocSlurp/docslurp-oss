@@ -1,5 +1,5 @@
 import type { PGlite } from "@electric-sql/pglite";
-import { DEFAULT_PII_POLICY_PATTERNS, PII_ACTION_RANK, PRIVACY_RANK, piiPolicySchema, pipelinePolicyCovers, raisePipelinePolicy } from "@docslurp/shared";
+import { DEFAULT_PII_POLICY_PATTERNS, PII_ACTION_RANK, PRIVACY_RANK, piiPolicySchema, pipelinePolicyCovers, projectPolicyReadable, raisePipelinePolicy } from "@docslurp/shared";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 import { createMigratedDatabase } from "../test/migrated-db.js";
@@ -118,6 +118,19 @@ it("fails closed on an unknown or malformed project policy", async () => {
     expect(await sqlCovers(strictest, required)).toBe(false);
     expect(pipelinePolicyCovers(strictest, required)).toBe(false);
   }
+});
+
+it("a detector this build does not know reads as the database fence ranks it, and the worker admits what SQL admits", async () => {
+  // A newer build added a detector to the project's list; this build's TS reads the project as readable (MED-2 version
+  // skew), so a run the fence admitted is not refused by an older worker.
+  const project = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia_badge_id"] } };
+  const covering = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email", "mvidia_badge_id"] } };
+  const missing = { piiPolicy: { enabled: true, action: "block_document", patterns: ["email"] } };
+  expect(await sqlCovers(covering, project)).toBe(true);
+  expect(pipelinePolicyCovers(covering, project)).toBe(true);
+  expect(projectPolicyReadable(project)).toBe(true);
+  expect(await sqlCovers(missing, project)).toBe(false);
+  expect(pipelinePolicyCovers(missing, project)).toBe(false);
 });
 
 it("the fence also checks a pipeline rewrite and a move back into queued or processing", async () => {

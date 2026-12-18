@@ -1,12 +1,13 @@
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { defaultPipelineFeatures, pageCredits } from "@docslurp/shared";
+import { defaultPipelineFeatures, DOCUMENT_FAILURE_MARKERS, pageCredits } from "@docslurp/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { billLockedMaterializedPages, lockPageRows, pinRunPageBillingRules, recordMaterializedPageFee, recordPageBaseFee } from "../db/page-base-fee.js";
 import { Store } from "../db/store.js";
 import { Maintenance } from "../db/maintenance.js";
+import { RunPolicyUnrankableError } from "../db/run-policy.js";
 import { completeMaterializeRun, runMaterializeRange } from "../deferred/materialize-activity.js";
 import { claimPages, ensurePageRows, markPages } from "../deferred/page-ledger.js";
 import type { PageMaterializerOps } from "../deferred/materialize-pages.js";
@@ -555,17 +556,79 @@ describe("runMaterializeRange activity", () => {
     }
   });
 
-  it("a materialize run refuses, without retrying, a project policy it cannot raise to", async () => {
+  it("a materialize run retries, never reads under, a project policy this build cannot rank", async () => {
     const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
     await db.exec(`
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
         values (100, 'm-unknown', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
       update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"quarantine_forever"}}'::jsonb where id = 'w';`);
     try {
-      await expect(withSourcePipeline(sql as never, { id: "m-unknown", kind: "materialize", pipeline: {} as never }, "d1"))
-        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true, message: expect.stringMatching(/Reprocess its documents in full/) });
+      // An action a newer build added: an older worker during a rollout retries (a plain error), it does not end the run.
+      const error = await withSourcePipeline(sql as never, { id: "m-unknown", kind: "materialize", pipeline: {} as never }, "d1").catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RunPolicyUnrankableError);
+      expect(error).not.toMatchObject({ nonRetryable: true });
+      const [row] = (await db.query<{ error: string | null }>(`select error from project_runs where id = 'm-unknown'`)).rows;
+      expect(row!.error).toBeNull();
     } finally {
       await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-unknown'`);
+    }
+  });
+
+  it("a refused range records the refusal on the run, and the run fails instead of completing", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-ref', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-ref", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      // Another range indexed pages: the run still fails, and keeps the refusal as its error.
+      await completeMaterializeRun(sql, "m-ref", { indexed: [1, 2], blocked: [], failed: [{ page: 3, reason: "activity-failed" }], costCredits: 0 });
+      const [row] = (await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm-ref'`)).rows;
+      expect(row!.status).toBe("failed");
+      expect(row!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-ref'`);
+    }
+  });
+
+  it("a full-index run's range is checked against the project's policy too", async () => {
+    const weak = { indexingMode: "full", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'fi-weak', 'o1', 'u1', 'w', 'full-index', 'processing', 'extract', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(runMaterializeRange(deps() as never, input("fi-weak", [1])))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      const [row] = (await db.query<{ error: string | null }>(`select error from project_runs where id = 'fi-weak'`)).rows;
+      expect(row!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'fi-weak'`);
+    }
+  });
+
+  it("a materialize run never reads a document of another project, and fails closed when the document has no project in its organization", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into projects(id, org_id, user_id, name, pipeline) values ('w-other', 'o1', 'u1', 'Other', '{"quality":"auto"}') on conflict do nothing;
+      insert into projects(id, org_id, user_id, name) values ('w9', 'o9', 'u9', 'Other') on conflict do nothing;
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-cross', 'o1', 'u1', 'w-other', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1),
+               (100, 'm-orphan', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1);
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, indexing_mode, page_count_source, parse_source_scan_version, parse_source_sha256)
+        values ('d-orphan', 'o1', 'u1', 'w9', 'up', 'o.pdf', 'application/pdf', 'ko', 'processing', 1, 'map', 'counted', 1, repeat('0', 64));`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-cross", kind: "materialize", pipeline: { quality: "auto" } as never }, "d1"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "run" });
+      await expect(withSourcePipeline(sql as never, { id: "m-orphan", kind: "materialize", pipeline: { quality: "auto" } as never }, "d-orphan"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "org" });
+      await expect(withSourcePipeline(sql as never, { id: "m-orphan", kind: "materialize", pipeline: { quality: "auto" } as never }, "no-such-doc"))
+        .rejects.toMatchObject({ name: "DocumentNotFoundError" });
+    } finally {
+      await db.exec(`delete from documents where id = 'd-orphan'; delete from project_runs where id in ('m-cross', 'm-orphan'); delete from projects where id = 'w-other'`);
     }
   });
 

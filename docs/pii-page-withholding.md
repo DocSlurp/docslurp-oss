@@ -19,6 +19,19 @@ Under `block_indexing`, the document is still `pii_blocked` when:
 - every page is withheld, or
 - a match cannot be placed on a page (the fail-closed fallback).
 
+## When a policy change takes effect
+
+Actions rank from least to most strict: `flag_for_review`, `redact_artifacts`, `block_indexing`, `block_document`.
+Privacy modes are ranked the same way. A run's policy may be stricter than its project's but never weaker, and that
+includes a per-upload, URL-ingest or MCP `pipeline.piiPolicy` override. The API refuses a weaker override with
+`409 policy_override_weaker`.
+
+A project's policy applies to new runs and reprocesses. Runs already processing finish under the settings they were
+admitted with. A run is checked against its project's current policy at admission, start, resume, retry, reuse of
+earlier outputs, and each range of query-time materialization. A run that fails one of these checks ends with an error
+saying it was admitted under a less strict policy than its project's, and does no further work. Reprocess its
+documents in full to apply the stricter policy.
+
 ## Behaviour change for existing projects
 
 Projects that already use `block_indexing` become page-scoped too, and no policy is migrated to `block_document`.

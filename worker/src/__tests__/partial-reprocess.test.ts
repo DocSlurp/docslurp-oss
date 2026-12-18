@@ -7,11 +7,11 @@ import {
   type PipelineFeatures,
 } from "@docslurp/shared";
 import type postgres from "postgres";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
 import { Store } from "../db/store.js";
-import { RunPolicyRefusedError } from "../db/run-policy.js";
+import { RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
 import { Maintenance } from "../db/maintenance.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { runDocumentStage, runDocuments } from "../pipeline/checkpoints.js";
@@ -365,6 +365,52 @@ describe("partial reprocess", () => {
       expect(error).toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
       expect(String((error as Error).message)).toMatch(/less strict than its project's/);
       expect(executed).toEqual([]);
+    } finally {
+      await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
+    }
+  }, 60_000);
+
+  it("a run already processing finishes under its admitted policy when the project tightens mid-run, and completion logs it", async () => {
+    const weak = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" as const } };
+    await seedPartialRun(weak, null);
+    const before = await sql<{ pipeline: unknown }[]>`select pipeline from projects where id = 'w'`;
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const { stages } = recordingStages();
+      const stageOrder = resolvePipelineWorkflowStageOrder({ stageOrder: compilePipelinePlan(weak).stageOrder });
+      const execution = createStageExecution({ store, stages, config });
+      const runtime = { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1, heartbeatIntervalMs: 3_600_000 };
+      let { artifacts } = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length });
+      // Tightened after the run started: no per-stage check, the run is not failed.
+      await sql`update projects set pipeline = ${sql.json({ piiPolicy: { enabled: true, action: "block_document" } })} where id = 'w'`;
+      for (const stageName of stageOrder) {
+        const result = await execution.runStage({ stageName, runId: "run-re", totalStages: stageOrder.length, artifacts }, runtime);
+        artifacts = { ...artifacts, ...result.artifacts };
+      }
+      await execution.completeRun({ runId: "run-re", executionGeneration: "test-generation" });
+      const [run] = await sql<{ status: string }[]>`select status from project_runs where id = 'run-re'`;
+      expect(run?.status).toBe("completed");
+      expect(warn.mock.calls.some(([line]) => String(line).includes("metric=run_policy_tightened_mid_run run=run-re"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+      await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
+    }
+  }, 60_000);
+
+  it("a project policy this worker cannot rank is retried at start, never ended (an older worker during a rollout)", async () => {
+    const weak = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" as const } };
+    await seedPartialRun(weak, null);
+    const before = await sql<{ pipeline: unknown }[]>`select pipeline from projects where id = 'w'`;
+    await sql`update projects set pipeline = ${sql.json({ piiPolicy: { enabled: true, action: "quarantine_forever" } })} where id = 'w'`;
+    try {
+      const { stages, executed } = recordingStages();
+      const execution = createStageExecution({ store, stages, config });
+      const error = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: 2 }).then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(RunPolicyUnrankableError);
+      expect(error).not.toMatchObject({ nonRetryable: true });
+      expect(executed).toEqual([]);
+      const [run] = await sql<{ status: string }[]>`select status from project_runs where id = 'run-re'`;
+      expect(run?.status).not.toBe("failed");
     } finally {
       await sql`update projects set pipeline = ${sql.json((before[0]?.pipeline ?? {}) as postgres.JSONValue)} where id = 'w'`;
     }

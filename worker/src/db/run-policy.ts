@@ -32,7 +32,35 @@ export async function assertRunPolicyCoversProject(client: Sql<Record<string, un
     ) p on true
     where r.id = ${runId}
   `;
-  if (!row?.covers || !projectPolicyReadable(row.project_pipeline)) throw new RunPolicyRefusedError(runId);
+  if (row?.covers) return;
+  // A project policy this build cannot rank (an action or privacy mode a newer build added, or a damaged row) is not
+  // proof the run is weaker: retried, never ended, so an older worker during a rollout cannot cancel a valid run.
+  if (row && row.project_pipeline !== null && !projectPolicyReadable(row.project_pipeline)) throw new RunPolicyUnrankableError(runId);
+  throw new RunPolicyRefusedError(runId);
+}
+
+/** The project's policy cannot be ranked by this build: a retryable refusal (see assertRunPolicyCoversProject). */
+export class RunPolicyUnrankableError extends Error {
+  constructor(runId: string) {
+    super(`run ${runId}: its project's privacy or PII policy cannot be ranked by this worker; retrying`);
+    this.name = "RunPolicyUnrankableError";
+  }
+}
+
+/**
+ * Observation only, at run completion: whether the run's policy still covers its project's. A run already processing
+ * finishes under the policy it was admitted with (a tightened project applies to new runs and reprocesses), so this
+ * never refuses; it logs `metric=run_policy_tightened_mid_run` so the case is visible. Unlocked, one indexed read.
+ */
+export async function noteRunPolicyTightenedMidRun(client: Sql<Record<string, unknown>>, runId: string): Promise<boolean> {
+  const [row] = await client<{ covers: boolean; org_id: string | null; project_id: string | null }[]>`
+    select r.org_id, r.project_id, coalesce(docslurp_pipeline_policy_covers(r.pipeline, p.pipeline), false) as covers
+    from project_runs r left join projects p on p.id = r.project_id and p.org_id = r.org_id
+    where r.id = ${runId}
+  `;
+  if (!row || row.covers) return false;
+  console.warn(`[run-policy] metric=run_policy_tightened_mid_run run=${runId} org=${row.org_id} project=${row.project_id}`);
+  return true;
 }
 
 /** Below the default deadlock_timeout (1 s): a waiting policy check gives way before Postgres has to pick a victim. */
