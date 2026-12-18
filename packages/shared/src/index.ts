@@ -129,6 +129,7 @@ export * from "./model-license.js";
 export * from "./page-routing.js";
 export * from "./routing-targets.js";
 export * from "./public-errors.js";
+export * from "./vision-public-reasons.js";
 export * from "./parse-source-decision.js";
 export * from "./runtime-environment.js";
 export * from "./deployment-profile.js";

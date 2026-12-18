@@ -443,6 +443,8 @@ per page without output and `vision-guard-stop` (`[vision-guard]` log line) when
 run. Alert on `vision-guard-stop` with tag `org-attempt-limit` (or the `[vision-guard] ...
 refused=org-attempt-limit` warning): an org hitting its uncharged-attempt limit is either hostile input or a
 provider regression. The manifest's `failedPages` lists each such page with its reason and whether it kept text.
+The stage stats' `failedPages` and `reconciliationDecisions` carry the internal reason as `reason` and a stable
+public `reasonCode` (`@docslurp/shared` `vision-public-reasons.ts`); the public API shows only the code.
 
 ## Economics
 
