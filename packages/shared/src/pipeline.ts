@@ -29,7 +29,7 @@ import {
 } from "./embedding.js";
 import { storedModelEndpointRefusal, isLocalServerModelUri } from "./model-endpoints.js";
 import { isProviderCallAllowed } from "./privacy.js";
-import { piiPatternTypeSchema, type PiiPatternType } from "./pii.js";
+import { piiPatternTypeSchema, piiPolicyActionSchema, type PiiPatternType } from "./pii.js";
 import { decisionFormatSchema, routingObjectiveSchema } from "./page-routing.js";
 import {
   indexingModeSchema,
@@ -1436,7 +1436,13 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
     const patterns = stored.piiPolicy.patterns;
     const known = patterns.filter((pattern) => piiPatternTypeSchema.safeParse(pattern).success);
     const enabledNames = stored.piiPolicy.enabled === true && patterns.every((pattern) => typeof pattern === "string");
-    if (known.length !== patterns.length && enabledNames) {
+    // An enabled policy naming a detector or an action this build does not know, beside a malformed entry, is not rewritten
+    // either: the strictest policy this build knows would drop the unknown detector and downgrade the unknown action, making
+    // an unreadable policy (projectPolicyReadable false) read as a weaker readable one.
+    const namesUnknown = stored.piiPolicy.enabled !== false && patterns.some((pattern) => typeof pattern !== "string") && (
+      patterns.some((pattern) => typeof pattern === "string" && !piiPatternTypeSchema.safeParse(pattern).success)
+      || (typeof stored.piiPolicy.action === "string" && !piiPolicyActionSchema.safeParse(stored.piiPolicy.action).success));
+    if (known.length !== patterns.length && (enabledNames || namesUnknown)) {
       // Kept as stored: an enabled policy naming detectors this build does not know is never narrowed here.
       reasons.add("pii-pattern-unknown-kept");
     } else if (known.length !== patterns.length) {

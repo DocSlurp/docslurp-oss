@@ -210,7 +210,7 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
       update project_runs
       set last_heartbeat_at = now(),
           lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
-      where id = ${input.runId} and status = 'processing'
+      where id = ${input.runId} and status = 'processing' and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
     `
       .catch((error) => { console.warn(`[materialize] lease renewal failed run=${input.runId}: ${error instanceof Error ? error.message : String(error)}`); })
       .finally(() => pendingRenewals.delete(renewal));
@@ -234,16 +234,20 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 
   await ensurePageRows(sql, input.documentId, document.pageCount);
-  // The first lease renewal also checks the run is still live (migration 0205): a cancelled, blocked, failed or deleted run
-  // claims, reads, bills and publishes nothing. Same statement as before, now required to find its row.
-  const [leased] = await sql<{ id: string }[]>`
-    update project_runs
-    set last_heartbeat_at = now(),
-        lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
-    where id = ${input.runId} and docslurp_assert_run_live(id) = 1
-    returning id
-  `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
-  if (!leased) throw new StaleExecutionError();
+  // A lease renewal that also checks the run is still live (migration 0205): a cancelled, blocked, failed or deleted run
+  // claims, reads, bills and publishes nothing. Run before the first claim and before every claim and bill of the wait
+  // for peer runs' pages below. Same statement as the plain renewal, now required to find its row.
+  const leaseLive = async (): Promise<void> => {
+    const [leased] = await sql<{ id: string }[]>`
+      update project_runs
+      set last_heartbeat_at = now(),
+          lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
+      where id = ${input.runId} and docslurp_assert_run_live(id) = 1
+      returning id
+    `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
+    if (!leased) throw new StaleExecutionError();
+  };
+  await leaseLive();
 
   /** Materializes pages this run owns, heartbeating while it works, and bills what it indexed. */
   const materializeClaimed = async (pages: number[]): Promise<void> => {
@@ -320,8 +324,10 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const deadline = Date.now() + budgetMs;
   let waiting = claim.awaiting;
   for (let attempt = 0; waiting.length > 0 && Date.now() < deadline && !deps.signal?.aborted; attempt += 1) {
-    heartbeat?.();
+    deps.heartbeat?.();
     await sleep(AWAIT_POLL_MS[Math.min(attempt, AWAIT_POLL_MS.length - 1)]!);
+    // A run cancelled, blocked or failed during the wait neither bills peers' pages nor claims expired ones.
+    await leaseLive();
     // Re-claim: pages whose holder died (expired claim) become ours; finished pages come back as ready.
     const again = await claimPages(sql, {
       documentId: input.documentId, pages: waiting, runId: input.runId,

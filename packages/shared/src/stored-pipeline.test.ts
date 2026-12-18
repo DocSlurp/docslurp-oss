@@ -4,6 +4,7 @@ import { vi } from "vitest";
 
 import { documentExtractionConfigSchema, sanitizeStoredDocumentExtraction } from "./extraction.js";
 import { hostPdfExtractorsUnderSandbox } from "./extractors.js";
+import { projectPolicyReadable } from "./policy-admission.js";
 import { defaultPipelineFeatures, normalizePipelineFeatures, normalizeStoredPipelineFeatures, parseStoredPipelineFeatures, readStoredPipelineSettings, sanitizeStoredPipeline, strictestStoredPipelineFeatures, withoutUnknownPiiDetectorsForSettingsView } from "./pipeline.js";
 
 describe("parseStoredPipelineFeatures", () => {
@@ -49,6 +50,25 @@ describe("stored PII policies with patterns that no longer exist", () => {
     const features = normalizeStoredPipelineFeatures(stored(["ssn", "retired-detector"], { enabled: false }), "project w1");
     expect(features.piiPolicy.patterns).toEqual(["ssn"]);
     expect(String(error.mock.calls[0]![0])).toMatch(/project w1.*retired-detector/);
+    error.mockRestore();
+  });
+
+  it("a policy naming an unknown detector or action beside a malformed entry stays as stored: never rewritten into a readable, weaker one", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const piiPolicy of [
+      { enabled: true, action: "shred_on_sight", patterns: ["ssn", "mvidia-badge-id", 7], allowlistPatterns: [] },
+      { enabled: true, action: "block_indexing", patterns: ["ssn", "mvidia-badge-id", 7], allowlistPatterns: [] },
+      { enabled: true, action: "shred_on_sight", patterns: ["ssn", 7], allowlistPatterns: [] },
+    ]) {
+      const input = { ...structuredClone(defaultPipelineFeatures), piiPolicy };
+      expect(projectPolicyReadable(input)).toBe(false);
+      const sanitized = sanitizeStoredPipeline(input, "project w1") as Record<string, unknown>;
+      expect(sanitized.piiPolicy).toEqual(piiPolicy);
+      expect(projectPolicyReadable(sanitized)).toBe(false);
+    }
+    // A malformed list naming only known detectors and a known action still reads as the strictest policy (stricter, not weaker).
+    const known = sanitizeStoredPipeline({ ...structuredClone(defaultPipelineFeatures), piiPolicy: { enabled: true, action: "flag_for_review", patterns: ["ssn", 7] } }, "p") as { piiPolicy: { action: string } };
+    expect(known.piiPolicy.action).toBe("block_indexing");
     error.mockRestore();
   });
 
