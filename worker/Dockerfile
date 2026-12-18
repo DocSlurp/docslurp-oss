@@ -30,7 +30,7 @@ RUN node /tmp/fetch-native-pdf-assets.mjs --out /opt/native-pdf \
 # landrun (Landlock sandbox provider, MIT, pinned by worker/sandbox-tools.json), built from its pinned commit with a fixed Go
 # toolchain (the v0.1.17 release binary was built with Go 1.26.5, which carries standard-library CVEs). The checkout must be
 # exactly the pinned commit, and module downloads are verified against the repository's go.sum. Static (CGO_ENABLED=0).
-FROM mirror.gcr.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS landrun
+FROM mirror.gcr.io/library/golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS landrun
 ARG TARGETARCH=amd64
 COPY worker/sandbox-tools.json /tmp/sandbox-tools.json
 RUN set -e; \
