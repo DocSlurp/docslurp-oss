@@ -224,14 +224,10 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const document = await store.loadDocument(input.documentId, { orgId: loaded.orgId ?? null });
   const run = coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(await withSourcePipeline(sql, loaded, document.id)));
   const state = WorkflowState.create(run, [document]);
-  // The range writes as the run's current execution: a run superseded meanwhile fences its stage writes (run-ledger.ts).
+  // A materialize range is not a Temporal execution of the run (it has no generation of its own): it adopts the run's
+  // current one explicitly, so a run superseded meanwhile fences its stage writes (run-ledger.ts), and the liveness check
+  // below refuses a run that ended.
   state.executionGeneration = run.executionGeneration ?? null;
-  // Flat per-option pricing: a query or backfill run is pinned here, on its first range (a full-index run was pinned at
-  // its start). First writer wins, so every range of the run prices alike (pipeline/option-page-class.ts).
-  // A full-index run pays page charges through the run path and was pinned (or not) by the release that started it.
-  if (run.kind !== "full-index") {
-    await pinMaterializingRunOptionPageClass(sql, state, async () => (await store.fleetAdvertisesOrThrow("billing.option-page-class")) === true, PAGE_CHARGE_METRICS);
-  }
   // Full-index runs label their pages 'full-index'; query/backfill keep the requested reason.
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 
@@ -246,6 +242,13 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
     returning id
   `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
   if (!leased) throw new StaleExecutionError();
+  // Flat per-option pricing, after the liveness check above (a run that ended pins nothing): a query or backfill run is
+  // pinned here, on its first range (a full-index run was pinned at its start). First writer wins, so every range of the
+  // run prices alike (pipeline/option-page-class.ts). A full-index run pays page charges through the run path and was
+  // pinned (or not) by the release that started it.
+  if (run.kind !== "full-index") {
+    await pinMaterializingRunOptionPageClass(sql, state, async () => (await store.fleetAdvertisesOrThrow("billing.option-page-class")) === true, PAGE_CHARGE_METRICS);
+  }
 
   /** Materializes pages this run owns, heartbeating while it works, and bills what it indexed. */
   const materializeClaimed = async (pages: number[]): Promise<void> => {

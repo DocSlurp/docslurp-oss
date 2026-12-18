@@ -202,7 +202,10 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       expect(await pg`select status from documents where id = ${refsDoc}`).toEqual([{ status: "processing" }]);
       // The current execution still writes, and its output is recorded.
       await pg`update project_runs set status = 'processing', stage = 'extract-markdown' where id = ${refsRun}`;
-      await store.completeDocumentStage(await attempt("gen-2"), refsDoc, "extract-markdown", unredacted, {});
+      // (its own attempt: it starts the stage, then completes it).
+      const current = await attempt("gen-2");
+      await store.startDocumentStage(current, refsDoc, "extract-markdown");
+      await store.completeDocumentStage(current, refsDoc, "extract-markdown", unredacted, {});
       expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc}`).toEqual([{ uri: unredacted, active: true }]);
     } finally {
       await pg`update project_runs set execution_generation = ${before}, status = 'processing', stage = 'extract-markdown' where id = ${refsRun}`;

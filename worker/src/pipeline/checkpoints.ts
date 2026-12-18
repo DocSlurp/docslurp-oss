@@ -338,7 +338,9 @@ export async function runDocumentStage(
   );
 
   if (state.store) {
-    await state.store.startDocumentStage(state, document.id, stageName);
+    // A completed checkpoint reaches here only when it is rerun on purpose (rerunCompleted, or a stale first-pass checkpoint):
+    // that rerun may reopen the completion this state read, and nothing else may reopen a completed stage.
+    await state.store.startDocumentStage(state, document.id, stageName, { reopenCompleted: completedBefore });
   }
 
   const attemptsToTry = buildDocumentStageAttempts(options?.retryStrategies ?? []);

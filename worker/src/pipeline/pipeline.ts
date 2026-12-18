@@ -40,7 +40,11 @@ export interface CheckpointStore {
   ): Promise<{ controlRequested?: boolean } | void>;
   /** Returns the stage's ordinary failure total when the store tracks it. */
   failRunStage(state: WorkflowState, stage: string, message: string, options?: { countFailure?: boolean }): Promise<number | void>;
-  startDocumentStage(state: WorkflowState, documentId: string, stage: string): Promise<void>;
+  /**
+   * Starts a document stage under a fresh attempt token (WorkflowState.stageAttemptTokens). A completed stage is reopened only
+   * with reopenCompleted, and only the completion this state read: anything else is a StaleExecutionError.
+   */
+  startDocumentStage(state: WorkflowState, documentId: string, stage: string, options?: { reopenCompleted?: boolean }): Promise<void>;
   /**
    * Count one parser-sandbox infrastructure failure under this document's stage, durably across activity retries, and
    * return the new count (recheck S #2: a document that keeps breaking fresh VMs fails instead of retrying the stage).
@@ -158,6 +162,12 @@ export class WorkflowState {
   contentHashOwners: Map<string, string> = new Map();
   runStages: Map<string, StageState>;
   documentStages: Map<string, Map<string, StageState>>;
+  /**
+   * The attempt token of each document stage (`<document>\u0000<stage>`): read with the stage rows, replaced by this
+   * state's startDocumentStage. Its completion or failure writes only the row that still carries it, and a deliberate rerun
+   * of a completed stage reopens only the completion it read (run-ledger.ts, migration 20261217T2107).
+   */
+  stageAttemptTokens: Map<string, string | null> = new Map();
   /** Set only through bindStore, which binds the page basis to the same store. */
   store?: CheckpointStore;
   /**
@@ -265,6 +275,14 @@ export class WorkflowState {
 
   setRunStage(stageState: StageState): void {
     this.runStages.set(stageState.stageName, stageState);
+  }
+
+  stageAttemptToken(documentId: string, stage: string): string | null {
+    return this.stageAttemptTokens.get(`${documentId}\u0000${stage}`) ?? null;
+  }
+
+  setStageAttemptToken(documentId: string, stage: string, token: string | null): void {
+    this.stageAttemptTokens.set(`${documentId}\u0000${stage}`, token);
   }
 
   setDocumentStage(stageState: StageState): void {

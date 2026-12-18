@@ -130,6 +130,8 @@ type StageStateRow = {
   started_at: string | Date | null;
   completed_at: string | Date | null;
   updated_at: string | Date;
+  /** Document rows only (migration 20261217T2107): the attempt that started the stage. */
+  attempt_token?: string | null;
 };
 
 type HistoricalStagePerformanceRow = {
@@ -251,12 +253,12 @@ function stageStateRowsQuery(client: Sql<Record<string, unknown>>, runId: string
   // Run and document checkpoints in one round trip; run rows have no document_id.
   return client<StageStateRows>`
     select 'run' as scope, run_id, null::text as document_id, stage_name, status, attempts, artifact_uri, stats, error,
-      started_at, completed_at, updated_at
+      started_at, completed_at, updated_at, null::text as attempt_token
     from project_run_stage_states
     where run_id = ${runId}
     union all
     select 'document' as scope, run_id, document_id, stage_name, status, attempts, artifact_uri, stats, error,
-      started_at, completed_at, updated_at
+      started_at, completed_at, updated_at, attempt_token
     from document_run_stage_states
     where run_id = ${runId}
     order by updated_at asc
@@ -452,6 +454,7 @@ export class PostgresRunLedger implements CheckpointStore {
     state.bindStore(this);
     state.runStages.clear();
     state.documentStages.clear();
+    state.stageAttemptTokens.clear();
     state.run.stats = state.run.stats ?? {};
     state.run.artifacts = state.run.artifacts ?? {};
     state.replaceArtifacts(state.run.artifacts);
@@ -469,6 +472,7 @@ export class PostgresRunLedger implements CheckpointStore {
       const { scope: _scope, ...stageRow } = row;
       const stageState = mapStageState(stageRow);
       state.setDocumentStage(stageState);
+      if (stageState.documentId) state.setStageAttemptToken(stageState.documentId, stageState.stageName, row.attempt_token ?? null);
       if (
         stageState.status === "completed" &&
         stageState.documentId &&
@@ -664,15 +668,15 @@ export class PostgresRunLedger implements CheckpointStore {
         returning id
       `;
       // With the writer: both statements in one pipelined transaction (one round trip). The writer runs only for the run
-      // the update just took (under its row lock it is now processing, with the same predicate), so a refused start
-      // writes nothing.
+      // row the update above wrote in this transaction (its xmin is this transaction's id; the row stays locked until
+      // commit): a start the update refused writes nothing, even if the run became startable between the two statements
+      // (a paused run resumed meanwhile).
       const [row] = recordRefs
         ? (await pipelineTransaction(this.sql, (client) => [
           write(client),
           client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, true, false,
               ${init.executionGeneration ?? null}::text)
-            from project_runs where ${startable(client)} and status = 'processing'
-              and exists (select 1 from projects where id = ${state.run.projectId ?? null} and org_id = ${state.run.orgId ?? null})`,
+            from project_runs where id = ${state.run.id} and xmin = pg_current_xact_id()::xid`,
         ] as const).catch((error: unknown) => { throw asStaleExecution(error); }))[0]
         : await write(this.sql);
       if (!row?.id) throw new StaleExecutionError();
@@ -709,7 +713,7 @@ export class PostgresRunLedger implements CheckpointStore {
         `;
         // A missing scoped run cannot authorize a customer debit.
         if (!run) throw new StaleExecutionError();
-        const stale = !run.live || run.execution_generation !== (state.executionGeneration ?? null);
+        const stale = !run.live || state.executionGeneration === undefined || run.execution_generation !== state.executionGeneration;
         // A run winding down (cancel requested) is charged for what it spent but its lease is not renewed.
         const renew = !stale && !run.winding_down;
         const usage = runUsageEventStatements({ client, state, usageEvents: batch.events });
@@ -720,7 +724,14 @@ export class PostgresRunLedger implements CheckpointStore {
         // written, never lowered, and nothing else of the run's progress or artifacts.
         const raised = featureChargeSlotsAhead(state.artifactLedger.all(), run.charges ?? {});
         if (Object.keys(raised).length > 0) {
-          await client`update project_runs set artifacts = coalesce(artifacts, '{}'::jsonb) || ${this.toJson(raised)}::jsonb where id = ${state.run.id}`;
+          // Through the reference writer when present: it merges only these slots and records only them, so the fallback
+          // trigger never compares the run's whole map. They are charge counters, never files, and are kept in step with
+          // their usage even for a stale settle: the run's own generation, read under the row lock above, and not live-only.
+          if (await this.hasArtifactWriter(client)) {
+            await client`select write_run_artifacts(${state.run.id}::text, ${this.toJson(raised)}::jsonb, false, false, ${run.execution_generation}::text)`;
+          } else {
+            await client`update project_runs set artifacts = coalesce(artifacts, '{}'::jsonb) || ${this.toJson(raised)}::jsonb where id = ${state.run.id}`;
+          }
         }
         // The lease belongs to the run, so a late charge consumes it too, without renewing it.
         const lease = leases && cost > 0 ? await consumeRunCreditLease(client, state.run, cost, renew) : undefined;
@@ -838,7 +849,9 @@ export class PostgresRunLedger implements CheckpointStore {
     state.run.artifacts = state.artifacts;
     // The execution whose slots these are: the state's, or the owner a terminal or stage-boundary write already proved
     // in its own transaction (its state may be loaded without one).
-    const executionGeneration = transaction?.executionGeneration !== undefined ? transaction.executionGeneration : state.executionGeneration ?? null;
+    const ownGeneration = transaction?.executionGeneration !== undefined ? transaction.executionGeneration : state.executionGeneration;
+    // A state with no execution (writerGeneration) writes no file slot: its delta stays unflushed.
+    const executionGeneration = ownGeneration ?? null;
     const usageBatch = state.usageLedger.checkpoint();
     const vectors = state.vectorIndexes.slice();
     const performance = state.pendingPerformance.slice();
@@ -875,7 +888,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // Only the slots this checkpoint changed go to the row (merged, never the whole map), and their file references
     // are recorded from the same delta in the same transaction: O(delta), whatever the size of the run's map. With no
     // change, artifacts stays out of the update (no rewrite of the stored map).
-    const artifactDelta = shardDelta ? shardDelta.artifacts : state.artifactLedger.changedSince(state.flushedArtifacts);
+    const artifactDelta = ownGeneration === undefined ? {} : shardDelta ? shardDelta.artifacts : state.artifactLedger.changedSince(state.flushedArtifacts);
     const artifactsChanged = Object.keys(artifactDelta).length > 0;
     const recordRefs = artifactsChanged && (await this.hasArtifactWriter(transaction?.client));
     // Progress columns (migration 20261125T2042), written only for a run whose row was read with them. Pages indexed
@@ -1451,27 +1464,9 @@ export class PostgresRunLedger implements CheckpointStore {
     message: string,
     client: Sql<Record<string, unknown>> = this.sql,
   ): Promise<void> {
-    await client`
-      update document_run_stage_states
-      set status = 'failed',
-          error = ${message},
-          updated_at = now()
-      where run_id = ${runId}
-        and stage_name = ${stage}
-        and status = 'processing'
-    `;
-
-    await client`
-      update documents d
-      set status = 'failed',
-          updated_at = now()
-      from document_run_stage_states s
-      where s.run_id = ${runId}
-        and s.stage_name = ${stage}
-        and s.status = 'failed'
-        and s.document_id = d.id
-        and d.status = 'processing'
-    `;
+    const [stages, documents] = failProcessingDocumentStagesStatements(client, runId, stage, message, client`true`);
+    await stages;
+    await documents;
   }
 
   /**
@@ -1597,6 +1592,8 @@ export class PostgresRunLedger implements CheckpointStore {
   }
 
   async startRunStage(state: WorkflowState, stage: string, owner?: ExecutionOwner): Promise<void> {
+    // Only the run's own execution starts its stage (a superseded execution's late start is stale), checked under the run lock.
+    const generation = owner ? owner.executionGeneration ?? null : writerGeneration(state);
     state.setRunStage({
       runId: state.run.id,
       stageName: stage,
@@ -1617,7 +1614,7 @@ export class PostgresRunLedger implements CheckpointStore {
       client`
         insert into project_run_stage_states (run_id, stage_name, status, attempts, stats, started_at, updated_at)
         select ${state.run.id}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
-        where docslurp_assert_stage_write(${state.run.id}, true) = 1
+        where docslurp_assert_stage_write(${fencedRunId(client, state.run.id, generation)}, true) = 1
         on conflict (run_id, stage_name) do update
         set status = 'processing',
             attempts = project_run_stage_states.attempts + 1,
@@ -1640,7 +1637,7 @@ export class PostgresRunLedger implements CheckpointStore {
           await this.writeProgressNow(state, prelude, {}, { client: tx as unknown as typeof this.sql, afterCommit, executionGeneration: owner.executionGeneration ?? null });
         });
       } catch (caught) {
-        const error = staleIfRunNotLive(caught);
+        const error = staleIfRunNotLive(asStaleExecution(caught));
         if (error instanceof StaleExecutionError) {
           await this.settleLateUsage(state, owner);
         }
@@ -1648,7 +1645,7 @@ export class PostgresRunLedger implements CheckpointStore {
       }
       for (const commit of afterCommit) commit();
     } else {
-      await this.writeProgress(state, prelude).catch((error: unknown) => { throw staleIfRunNotLive(error); });
+      await this.writeProgress(state, prelude).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
     }
 
     await this.appendEvent({
@@ -1673,6 +1670,8 @@ export class PostgresRunLedger implements CheckpointStore {
     stats: Record<string, unknown>,
     options: { readControlState?: boolean; preloadRunState?: boolean } = {},
   ): Promise<{ controlRequested?: boolean; preloaded?: PreloadedRunState } | void> {
+    // Only the run's own execution completes its stage: a superseded execution's late completion is stale.
+    const generation = writerGeneration(state);
     state.setRunStage({
       runId: state.run.id,
       stageName: stage,
@@ -1698,10 +1697,11 @@ export class PostgresRunLedger implements CheckpointStore {
             updated_at = now()
         where run_id = ${state.run.id} and stage_name = ${stage}
           -- A run that ended completes no stage (migration 0205); a requested cancel still lets the stage in flight finish.
-          and docslurp_assert_run_live(${state.run.id}) = 1
+          -- Only for the run's own execution, read under the run lock (DS001 otherwise).
+          and docslurp_assert_run_live(${fencedRunId(client, state.run.id, generation)}) = 1
       `,
     ], { stageBoundary: true, readControlState: options.readControlState, preloadRunState: options.preloadRunState })
-      .catch((error: unknown) => { throw staleIfRunNotLive(error); });
+      .catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
     // The index stage's own pass is over and its checkpoint persisted the reads: a per-document run charges every completed
     // document still without its Fast charge (the first pass's documents the loop did not index again).
     if (stage === "index" && !state.shard && !state.firstPassShard) await chargeCompletedDocumentsFast(this.sql, state);
@@ -1748,11 +1748,16 @@ export class PostgresRunLedger implements CheckpointStore {
     options: { countFailure?: boolean } = {},
   ): Promise<number> {
     const increment = options.countFailure === false ? 0 : 1;
-    const [counted] = await this.sql<{ ordinary_failures: number }[]>`
+    // Only the run's own execution fails its stage and the documents in flight in it: a superseded execution's late failure
+    // would fail the current execution's work. The stage row and its documents in one pipelined transaction (one round
+    // trip), the first statement checking the execution and liveness under the run lock (the others run after it).
+    const generation = writerGeneration(state);
+    const [[counted]] = await pipelineTransaction(this.sql, (client) => [
+      client<{ ordinary_failures: number }[]>`
       insert into project_run_stage_states (run_id, stage_name, status, attempts, error, stats, started_at, updated_at)
       select ${state.run.id}, ${stage}, 'failed', 1, ${message}, jsonb_build_object('ordinaryFailures', ${increment}::int), now(), now()
-      -- A run that ended records no stage failure (migration 0205); it is stale.
-      where docslurp_assert_run_live(${state.run.id}) = 1
+      -- A run that ended records no stage failure (migration 0205), nor does a superseded execution (DS001): both are stale.
+      where docslurp_assert_run_live(${fencedRunId(client, state.run.id, generation)}) = 1
       on conflict (run_id, stage_name) do update
       set status = 'failed', error = ${message}, updated_at = now(),
           stats = jsonb_set(
@@ -1761,9 +1766,9 @@ export class PostgresRunLedger implements CheckpointStore {
             to_jsonb(coalesce((project_run_stage_states.stats->>'ordinaryFailures')::int, 0) + ${increment}::int)
           )
       returning coalesce((stats->>'ordinaryFailures')::int, 0) as ordinary_failures
-    `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
-
-    await this.failProcessingDocumentStages(state.run.id, stage, message);
+    `,
+      ...failProcessingDocumentStagesStatements(client, state.run.id, stage, message, client`true`),
+    ] as const).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
 
     for (const stages of state.documentStages.values()) {
       const stageState = stages.get(stage);
@@ -1845,8 +1850,15 @@ export class PostgresRunLedger implements CheckpointStore {
     state: WorkflowState,
     documentId: string,
     stage: string,
+    options: { reopenCompleted?: boolean } = {},
   ): Promise<void> {
     const lexicalKey = await lexicalIndexKeyColumnPresent(this.sql);
+    // This attempt's token (migration 20261217T2107): its completion or failure writes only the row that still carries it, so
+    // a delayed attempt of the same execution (a Temporal retry: same generation, run still live) writes nothing once a later
+    // attempt started. A completed stage is never reopened, except by a deliberate rerun (reopenCompleted) of the completion
+    // this state read (compare-and-set on its token): a delayed start would refuse the document's files and lift pii_blocked.
+    const token = randomUUID();
+    const reopenToken = options.reopenCompleted === true ? state.stageAttemptToken(documentId, stage) : null;
     // Checkpoint and document status in one statement (one commit), gated on the guard, read first (the outer select
     // reads it): this execution's run row, locked, and live under migration 0205 (a run that ended or has a cancel
     // requested starts nothing, and a cancelled document is never revived; 55000, read as stale). A superseded
@@ -1856,8 +1868,8 @@ export class PostgresRunLedger implements CheckpointStore {
     const [written] = await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
       with execution as (select ${guard(this.sql)} as current),
       checkpoint as (
-        insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at)
-        select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now()
+        insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token)
+        select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now(), ${token}
         where (select current from execution)
         on conflict (run_id, document_id, stage_name) do update
         set status = 'processing',
@@ -1866,12 +1878,16 @@ export class PostgresRunLedger implements CheckpointStore {
             failure = null,
             started_at = now(),
             completed_at = null,
-            updated_at = now()
+            updated_at = now(),
+            attempt_token = excluded.attempt_token
+        where document_run_stage_states.status <> 'completed'
+          or (${options.reopenCompleted === true} and document_run_stage_states.attempt_token is not distinct from ${reopenToken}::text)
         returning 1
       ),
       document as (
       update documents
       set status = case
+            when status = 'cancelled' then status
             when status = 'pii_blocked' and ${stage} <> 'pii-detect' then status
             when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
             else 'processing'
@@ -1886,12 +1902,14 @@ export class PostgresRunLedger implements CheckpointStore {
           -- Its LanceDB text rows are that attempt's too (documents.lexical_index_key, migration 20261127T2148).
           ${lexicalKey ? this.sql`lexical_index_key = case when ${stage} in ('pii-detect', 'embed') then null else lexical_index_key end,` : this.sql``}
           updated_at = now()
-      where id = ${documentId} and (select current from execution)
+      where id = ${documentId} and (select current from execution) and exists (select 1 from checkpoint)
       returning 1
       )
-      select current from execution
+      select current and exists (select 1 from checkpoint) as current from execution
     `).catch((error: unknown) => { throw staleIfRunNotLive(error); });
+    // Not written: a superseded or ended execution, or a completed stage this start may not reopen.
     if (written?.current !== true) throw new StaleExecutionError();
+    state.setStageAttemptToken(documentId, stage, token);
 
     state.setDocumentStage({
       runId: state.run.id,
@@ -1950,6 +1968,9 @@ export class PostgresRunLedger implements CheckpointStore {
     // document_artifact_refs): a superseded attempt's late completion writes nothing and is a StaleExecutionError.
     const fence = currentExecutionPredicate(state);
     const guard = stageWriteGuard(state, documentId, stage, false);
+    // Only the attempt that started the stage completes it, while it is still in flight (migration 20261217T2107): a delayed
+    // attempt of the same execution never overwrites a later attempt's output, nor a completed stage's.
+    const attemptToken = state.stageAttemptToken(documentId, stage);
     // One transaction: vectors are registered before the status flips, and the
     // supersede trigger swaps the previous canonical version out atomically, so
     // search always sees exactly one fully indexed version.
@@ -1963,7 +1984,9 @@ export class PostgresRunLedger implements CheckpointStore {
             completed_at = now(),
             updated_at = now()
         where run_id = ${state.run.id} and document_id = ${documentId} and stage_name = ${stage}
-          and ${gate}`;
+          and status = 'processing' and attempt_token is not distinct from ${attemptToken}::text
+          and ${gate}
+        returning 1`;
     let cutover: CanonicalReplacement[] = [];
     // A run that ended, a cancelled document, or (under a requested cancel) a stage not already in flight completes
     // nothing (docslurp_assert_stage_write, migration 0205): stale.
@@ -1984,6 +2007,7 @@ export class PostgresRunLedger implements CheckpointStore {
           let readCost: (results: readonly unknown[][]) => number = () => 0;
           let readCredits = 0;
           let supersedeIndex = 0;
+          let checkpointIndex = 0;
           const results = await pipelineTransaction(this.sql, (client) => {
             const statements: PendingQuery<any>[] = [
               // The run row first, as every checkpoint and finalizeRun takes it: this transaction then writes vector_indexes
@@ -1999,6 +2023,9 @@ export class PostgresRunLedger implements CheckpointStore {
               client`select docslurp_assert_stage_write(coalesce((select id from project_runs where id = ${state.run.id} for no key update), ${state.run.id}), false, ${documentId}, ${stage}) as live,
                 ${fence(client)} as current`,
               ...this.vectorIndexStatements(state.run.id, vectors, client),
+            ];
+            checkpointIndex = statements.length;
+            statements.push(
               stageStateUpdate(client, fence(client)),
               client`
               update documents d
@@ -2016,7 +2043,7 @@ export class PostgresRunLedger implements CheckpointStore {
               // (after the documents UPDATE above, which holds the document's row lock: documents first, then extract rows).
               ...(state.run.orgId ? finalizePageExtracts(client, { orgId: state.run.orgId, runId: state.run.id, documentIds: [documentId] }) : []),
               supersededInThisTransactionQuery(client, [documentId]),
-            ];
+            );
             supersedeIndex = statements.length - 1;
             if (readBatch && readBatch.events.length > 0) {
               const usage = runUsageEventStatements({ client, state, usageEvents: readBatch.events });
@@ -2033,6 +2060,8 @@ export class PostgresRunLedger implements CheckpointStore {
             return statements;
           }, async (client, rows) => {
             if ((rows[0] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
+            // Another attempt holds the stage, or it is no longer in flight: everything above rolls back.
+            if ((rows[checkpointIndex] as unknown as unknown[]).length === 0) throw new StaleExecutionError();
             // The read charges inserted here count toward the run's next spend check and its credit lease, as a checkpoint's do.
             readCredits = readCost((rows as unknown as unknown[][]).slice(readFrom, readTo));
             if (readCredits > 0) {
@@ -2058,6 +2087,7 @@ export class PostgresRunLedger implements CheckpointStore {
           stageStateUpdate(client, fence(client)),
         ], async (_client, rows) => {
           if ((rows[0] as unknown as Array<{ current: boolean }>)[0]?.current !== true) throw new StaleExecutionError();
+          if ((rows[2] as unknown as unknown[]).length === 0) throw new StaleExecutionError();
         }).then(() => undefined));
       } else {
         // Another stage's checkpoint row cannot change what `indexedInRun` reads (the 'index' row),
@@ -2068,7 +2098,6 @@ export class PostgresRunLedger implements CheckpointStore {
           with execution as (select ${guard(this.sql)} as current),
           checkpoint as (
             ${stageStateUpdate(this.sql, this.sql`(select current from execution)`)}
-            returning 1
           ),
           document as (
           update documents
@@ -2078,11 +2107,12 @@ export class PostgresRunLedger implements CheckpointStore {
                 else ${stage}
               end,
               updated_at = now()
-          where id = ${documentId} and (select current from execution)
+          where id = ${documentId} and exists (select 1 from checkpoint)
           returning 1
           )
-          select current from execution
+          select current and exists (select 1 from checkpoint) as current from execution
         `);
+        // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
         if (written?.current !== true) throw new StaleExecutionError();
       }
     } catch (error) {
@@ -2206,6 +2236,9 @@ export class PostgresRunLedger implements CheckpointStore {
     // and live under migration 0205's rule (a run that is no longer live, or a cancelled document, records no failure;
     // under a requested cancel only a stage already in flight may fail).
     const guard = stageWriteGuard(state, documentId, stage, false);
+    // Only the attempt that started the stage fails it, while it is still in flight (migration 20261217T2107): a delayed
+    // attempt never overwrites a later attempt's row, nor a completed stage's output.
+    const attemptToken = state.stageAttemptToken(documentId, stage);
     const [written] = await this.sql<{ current: boolean }[]>`
       with execution as (select ${guard(this.sql)} as current),
       checkpoint as (
@@ -2220,7 +2253,8 @@ export class PostgresRunLedger implements CheckpointStore {
         error,
         failure,
         started_at,
-        updated_at
+        updated_at,
+        attempt_token
       )
       select
         ${state.run.id},
@@ -2233,7 +2267,8 @@ export class PostgresRunLedger implements CheckpointStore {
         ${message},
         ${this.toJson(failure ?? null)}::jsonb,
         now(),
-        now()
+        now(),
+        ${attemptToken}::text
       where (select current from execution)
       on conflict (run_id, document_id, stage_name) do update
       set status = 'failed',
@@ -2242,6 +2277,8 @@ export class PostgresRunLedger implements CheckpointStore {
           error = ${message},
           failure = ${this.toJson(failure ?? null)}::jsonb,
           updated_at = now()
+      where document_run_stage_states.status = 'processing'
+        and document_run_stage_states.attempt_token is not distinct from ${attemptToken}::text
       returning 1
       ),
       document as (
@@ -2251,11 +2288,12 @@ export class PostgresRunLedger implements CheckpointStore {
         where id = ${documentId}
           -- A cancelled document stays cancelled (a superseded or user-cancelled document is never revived as failed).
           and status not in ('completed', 'failed', 'pii_blocked', 'cancelled')
-          and (select current from execution)
+          and exists (select 1 from checkpoint)
         returning 1
       )
-      select current from execution
+      select current and exists (select 1 from checkpoint) as current from execution
     `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
+    // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
     if (written?.current !== true) throw new StaleExecutionError();
 
     state.setDocumentStage({
@@ -2767,9 +2805,66 @@ function toDate(value: string | Date): Date {
  * reading the generation from before the rotation and writing into the new execution. It never waits for the FOR NO
  * KEY UPDATE that checkpoints and stage completions hold.
  */
+/**
+ * A failed run stage fails its documents still in flight in that stage: their stage rows, then the documents. `gate` is
+ * the caller's fence (true inside a terminal transition that already holds the run).
+ */
+function failProcessingDocumentStagesStatements(
+  client: Sql<Record<string, unknown>>,
+  runId: string,
+  stage: string,
+  message: string,
+  gate: PendingQuery<any>,
+): [PendingQuery<any>, PendingQuery<any>] {
+  return [
+    client`
+      update document_run_stage_states
+      set status = 'failed',
+          error = ${message},
+          updated_at = now()
+      where run_id = ${runId}
+        and stage_name = ${stage}
+        and status = 'processing'
+        and ${gate}
+    `,
+    client`
+      update documents d
+      set status = 'failed',
+          updated_at = now()
+      from document_run_stage_states s
+      where s.run_id = ${runId}
+        and s.stage_name = ${stage}
+        and s.status = 'failed'
+        and s.document_id = d.id
+        and d.status = 'processing'
+        and ${gate}
+    `,
+  ];
+}
+
+/**
+ * The run id for a run-stage write of `generation`'s execution (migration 20261217T2107, docslurp_execution_run): the run
+ * row FOR KEY SHARE, then the generation check (SQLSTATE DS001, read as stale). Given to migration 0205's liveness checks as
+ * their run id, they read the run after the lock, so a superseded execution's run-stage write is refused.
+ */
+function fencedRunId(client: Sql<Record<string, unknown>>, runId: string, generation: string | null): PendingQuery<any> {
+  return client`docslurp_execution_run(${runId}::text, ${generation}::text)`;
+}
+
+/**
+ * The execution generation a state writes as. A state loaded with neither the caller's generation nor an explicit adoption
+ * (stage-execution.ts loadRunState) has none (undefined) and writes no stage row or file slot: StaleExecutionError, before
+ * any statement. An explicit null is a run with no generation (one created before generations), matched only by null.
+ */
+function writerGeneration(state: Pick<WorkflowState, "executionGeneration">): string | null {
+  if (state.executionGeneration === undefined) throw new StaleExecutionError();
+  return state.executionGeneration;
+}
+
 function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
+  const generation = writerGeneration(state);
   return (client) => client`exists (select 1 from project_runs where id = ${state.run.id}
-    and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for key share)`;
+    and execution_generation is not distinct from ${generation}::text for key share)`;
 }
 
 /**
@@ -2781,9 +2876,10 @@ function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<st
  * rotation or terminal transition (each holds the row FOR UPDATE) has committed.
  */
 function stageWriteGuard(state: WorkflowState, documentId: string, stage: string, starting: boolean): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
+  const generation = writerGeneration(state);
   return (client) => client`coalesce((
     select docslurp_assert_stage_write(run.id, ${starting}, ${documentId}, ${stage})
     from (select id from project_runs where id = ${state.run.id}
-      and execution_generation is not distinct from ${state.executionGeneration ?? null}::text for key share) run
+      and execution_generation is not distinct from ${generation}::text for key share) run
   ), 0) = 1`;
 }
