@@ -236,3 +236,93 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
     expect(Number(usage!.cents)).toBe(5);
   }, 30_000);
 });
+
+/**
+ * The artifact writer (write_run_artifacts, migration 20261217T2101) under real concurrency: its run-row lock is FOR NO
+ * KEY UPDATE, so a checkpoint that writes artifacts never waits on a child row's foreign-key lock; and a start
+ * (updateProgress init) racing another writer decides from the row as it is under that lock, never from an older
+ * snapshot.
+ */
+describe.skipIf(!realUrl)("artifact writer under real concurrency", () => {
+  const refsPrefix = "refslock";
+  const refsRun = `${refsPrefix}-run`;
+  const refsDoc = `${refsPrefix}-doc`;
+  let pg: Sql;
+  let store: Store;
+
+  const wipeRefs = async () => {
+    await pg`delete from project_runs where id = ${refsRun}`;
+    await pg`delete from documents where id = ${refsDoc}`;
+    await pg`delete from projects where id = ${`${refsPrefix}-ws`}`;
+    await pg`delete from organizations where id = ${`${refsPrefix}-org`}`;
+  };
+
+  beforeAll(async () => {
+    pg = postgres(realUrl!, { max: 4, prepare: false, onnotice: () => undefined }) as unknown as Sql;
+    store = new Store(realUrl!, 60_000, { poolMax: 4 });
+  });
+
+  afterAll(async () => {
+    await wipeRefs().catch(() => undefined);
+    await store?.close();
+    await pg?.end();
+  });
+
+  beforeEach(async () => {
+    await wipeRefs();
+    await pg`insert into "user" (id, name, email) values ('lock-u1', 'U', 'lock-u1@example.com') on conflict do nothing`;
+    await pg`insert into organizations (id, name, slug, created_by_user_id, credit_balance_cents) values (${`${refsPrefix}-org`}, 'R', ${`${refsPrefix}-org`}, 'lock-u1', 1000000)`;
+    await pg`insert into projects (id, org_id, user_id, name) values (${`${refsPrefix}-ws`}, ${`${refsPrefix}-org`}, 'lock-u1', 'W')`;
+    await pg`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts)
+      values (100, ${refsRun}, ${`${refsPrefix}-org`}, 'lock-u1', ${`${refsPrefix}-ws`}, 'bulk-upload', 'processing', 'extract-markdown', '{}', '{}')`;
+    await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values (${refsDoc}, ${`${refsPrefix}-org`}, 'lock-u1', ${`${refsPrefix}-ws`}, ${refsRun}, 'a.pdf', 'application/pdf', 'k/refs', 'processing', 10)`;
+  });
+
+  it("a checkpoint that writes artifacts goes through while another transaction holds a child row's FOR KEY SHARE", async () => {
+    const pages = await pg.reserve();
+    try {
+      await pages`begin`;
+      await pages`insert into page_stage_states (run_id, document_id, stage_name, page_number, status, completed_at)
+        values (${refsRun}, ${refsDoc}, 'extract-markdown', 1, 'completed', now())`;
+      const state = WorkflowState.create(await store.loadRun(refsRun), []);
+      state.stage = "extract-markdown";
+      state.artifactLedger.record(`${refsDoc}:page-1`, "s3://b/refslock/page-1.png");
+      const checkpoint = store.updateProgress(state).then(() => "done", (error: { code?: string }) => error.code ?? "error");
+      const whilePagesOpen = await Promise.race([checkpoint, new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 2_000))]);
+      await pages`commit`;
+      expect({ whilePagesOpen, after: await checkpoint }).toEqual({ whilePagesOpen: "done", after: "done" });
+      const refs = await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc}`;
+      expect(refs).toEqual([{ uri: "s3://b/refslock/page-1.png", active: true }]);
+    } finally {
+      await pages`rollback`.catch(() => undefined);
+      pages.release();
+    }
+  }, 30_000);
+
+  it("a start racing another writer of the same slot keeps the winner's file and records nothing stale (REPRO-C)", async () => {
+    const reconciled = "s3://b/refslock/canonical-reconciled.json";
+    const stale = "s3://b/refslock/canonical.json";
+    const state = WorkflowState.create(await store.loadRun(refsRun), []);
+    await store.hydrateState(state);
+    state.artifactLedger.record(`${refsDoc}:canonical-document`, stale);
+    const other = await pg.reserve();
+    try {
+      // The other writer holds the run row with its slot written, not yet committed.
+      await other`begin`;
+      await other`select write_run_artifacts(${refsRun}, ${pg.json({ [`${refsDoc}:canonical-document`]: reconciled })}::jsonb, false, true)`;
+      const [{ execution_generation: generation }] = await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`;
+      const start = store.updateProgress(state, { executionGeneration: generation ?? undefined }).then(() => "done", (error: Error) => error.message);
+      expect(await Promise.race([start, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 500))])).toBe("waiting");
+      await other`commit`;
+      expect(await start).toBe("done");
+    } finally {
+      await other`rollback`.catch(() => undefined);
+      other.release();
+    }
+    const [run] = await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${refsRun}`;
+    expect(run!.artifacts[`${refsDoc}:canonical-document`]).toBe(reconciled);
+    expect(await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc} order by uri`)
+      .toEqual([{ uri: reconciled, active: true }]);
+  }, 30_000);
+});

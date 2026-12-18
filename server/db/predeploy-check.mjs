@@ -595,11 +595,16 @@ export function fileProxyIndexPlan(indexes, tableRows, prebuildRows = FILE_PROXY
       lines.push(`${index.name}: valid`);
       continue;
     }
+    // An INVALID index (an interrupted concurrent build) blocks whatever the table's size: the migration's
+    // CREATE INDEX IF NOT EXISTS would find the name taken and leave it invalid for good.
     const large = rows < 0 || rows > prebuildRows;
-    blocker ||= large;
-    lines.push(`${index.name}: ${index.state}${large ? ` on ${index.table} (${rows < 0 ? "row count unknown" : `~${rows.toLocaleString("en-US")} rows`}): build it first` : " (small table: the migration builds it)"}`);
+    const blocks = index.state === "invalid" || large;
+    blocker ||= blocks;
+    const size = rows < 0 ? "row count unknown" : `~${rows.toLocaleString("en-US")} rows`;
+    lines.push(`${index.name}: ${index.state}${index.state === "invalid" ? ` on ${index.table} (${size}): rebuild it first`
+      : large ? ` on ${index.table} (${size}): build it first` : " (small table: the migration builds it)"}`);
   }
-  if (blocker) lines.push("Run node server/db/artifact-refs-backfill.mjs --indexes (CREATE INDEX CONCURRENTLY, no blocking), then deploy.");
+  if (blocker) lines.push("Run node server/db/artifact-refs-backfill.mjs --indexes as the owner role (MIGRATION_DATABASE_URL; CREATE INDEX CONCURRENTLY, no blocking; an invalid index is dropped and rebuilt), then deploy.");
   return { level: blocker ? "blocker" : "ok", lines };
 }
 
@@ -620,10 +625,10 @@ async function fileProxySection(q) {
   if (marker.present) {
     const [{ pending }] = await q("select count(*)::bigint as pending from project_runs where artifact_refs_backfilled_at is null");
     if (Number(pending) > 0) {
-      plan.lines.push(`${Number(pending).toLocaleString("en-US")} runs still to backfill: run node server/db/artifact-refs-backfill.mjs as the owner role (online, resumable). Until then the file proxy also requires the guard from before references for callers in those runs' projects (it may refuse files it later serves).`);
+      plan.lines.push(`${Number(pending).toLocaleString("en-US")} runs still to backfill: run node server/db/artifact-refs-backfill.mjs as the owner role (MIGRATION_DATABASE_URL; online, resumable). Until none is left, the file proxy keeps the guard from before references, even with DOCSLURP_FILE_PROXY_ARTIFACT_REFS on.`);
       if (level === "ok") level = "warn";
     } else plan.lines.push("Every run's file references are recorded.");
-  } else plan.lines.push("Not migrated yet: after the migration, run node server/db/artifact-refs-backfill.mjs to record older runs' file references.");
+  } else plan.lines.push("Not migrated yet: after the migration, run node server/db/artifact-refs-backfill.mjs as the owner role (MIGRATION_DATABASE_URL) to record older runs' file references.");
   return section("File proxy owner lookup (20261217T2100)", level, plan.lines);
 }
 

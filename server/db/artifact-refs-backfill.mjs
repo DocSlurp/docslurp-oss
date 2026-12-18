@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Online maintenance for the file proxy's owner lookup (migrations 20261217T2100-2106):
+// Online maintenance for the file proxy's owner lookup (migrations 20261217T2100-2106). Run it as the owner role (the
+// role that owns the tables and runs migrations), never as docslurp_app or docslurp_worker: it refuses otherwise. It
+// connects to MIGRATION_DATABASE_URL when set, else DATABASE_URL.
 //
 //   node server/db/artifact-refs-backfill.mjs --indexes [--dry-run]   # before the migration, on a large database
 //   node server/db/artifact-refs-backfill.mjs [--dry-run]             # after the migration: record older runs' refs
@@ -18,11 +20,12 @@
 // ARTIFACT_REFS_BATCH (default 2000) slots or stage outputs each: each batch takes FOR SHARE on its run row only for
 // its own few milliseconds (a checkpoint of that run waits for at most one batch), inserts with ON CONFLICT DO NOTHING
 // (rows the write path already recorded stay as they are), and keeps to the document's organization and project (a
-// document with no organization is recorded too, as the write path does, so that it refuses). A
-// run is marked once both its slots and its stage outputs are done; until then the file proxy also reads that run's
-// own slots. Resumable: an interrupted run is redone from its first batch (the inserts are idempotent). A lock
+// document with no organization gets none, as on the write path). A run is marked once both its slots and its stage
+// outputs are done; the file proxy reads references only once none is left (and DOCSLURP_FILE_PROXY_ARTIFACT_REFS is
+// on). Resumable: an interrupted run is redone from its first batch (the inserts are idempotent). A lock
 // timeout or deadlock retries the batch.
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { buildSettings, directDatabaseUrl } from "./folded-search-index.mjs";
 
 const LOCK_KEY = 7_142_771_017; // distinct from the migrator's and the folded index's keys
@@ -165,7 +168,7 @@ const SLOT_BATCH = `
     insert into document_artifact_refs (document_id, slot, uri, run_id)
     select d.id, page.key, page.value, run.id
     from page cross join run
-    join documents d on d.id = split_part(page.key, ':', 1) and (d.org_id is null or (d.org_id = run.org_id and d.project_id = run.project_id))
+    join documents d on d.id = split_part(page.key, ':', 1) and d.org_id = run.org_id and d.project_id = run.project_id
     where strpos(page.key, ':') > 1 and left(page.value, 5) = 's3://'
     on conflict do nothing
     returning 1
@@ -184,7 +187,7 @@ const STAGE_BATCH = `
     insert into document_artifact_refs (document_id, slot, uri, run_id)
     select d.id, 'stage:' || page.stage_name, page.artifact_uri, run.id
     from page cross join run
-    join documents d on d.id = page.document_id and (d.org_id is null or (d.org_id = run.org_id and d.project_id = run.project_id))
+    join documents d on d.id = page.document_id and d.org_id = run.org_id and d.project_id = run.project_id
     where page.artifact_uri is not null and left(page.artifact_uri, 5) = 's3://'
     on conflict do nothing
     returning 1
@@ -273,8 +276,8 @@ export async function backfillArtifactRefs(client, { settings = backfillSettings
 }
 
 async function main() {
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error("DATABASE_URL is required");
+  const url = process.env.MIGRATION_DATABASE_URL?.trim() || process.env.DATABASE_URL?.trim();
+  if (!url) throw new Error("MIGRATION_DATABASE_URL (the owner role) or DATABASE_URL is required");
   const require = createRequire(import.meta.url);
   const { Client } = require("pg");
   const client = new Client({ connectionString: directDatabaseUrl(url) });
@@ -292,7 +295,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
     console.error(`[artifact-refs] failed: ${error?.message ?? error}`);
     process.exitCode = 1;

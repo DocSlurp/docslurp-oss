@@ -11,14 +11,15 @@
 -- run belongs to the document's organization and project.
 --
 -- Rows for runs that existed before this migration are filled in by an online job (server/db/artifact-refs-backfill.mjs,
--- small batches) after it; while any run of a caller's projects is not marked done (project_runs.
--- artifact_refs_backfilled_at, next files), the file proxy serves a file only when the guard before this table allows
--- it too.
+-- small batches) after it, which marks each run done (project_runs.artifact_refs_backfilled_at). The file proxy reads
+-- this table only once the deploy turns DOCSLURP_FILE_PROXY_ARTIFACT_REFS on after that job, and only while no run is
+-- left unmarked; until then it keeps the guard from before this table.
 --
 -- The table is new and empty, so its indexes build instantly. The covering uri index answers the file proxy and the
 -- delete trigger from the index alone. Runtime roles only read the table: rows are written by the owner's functions in
--- the next file (the worker executes record_run_artifact_ref_delta; the triggers run as the owner), and they go with
--- their document by cascade (foreign-key cascades run as the table owner).
+-- the next file (the worker executes write_run_artifacts; the triggers run as the owner), and they go with their
+-- document by cascade (foreign-key cascades run as the table owner). The API's schema-wide DML (default privileges) is
+-- taken back here and in roles.mjs.
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS document_artifact_refs (
@@ -37,5 +38,9 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_worker') THEN
     GRANT SELECT ON public.document_artifact_refs TO docslurp_worker;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_app') THEN
+    REVOKE ALL ON public.document_artifact_refs FROM docslurp_app;
+    GRANT SELECT ON public.document_artifact_refs TO docslurp_app;
   END IF;
 END $$;

@@ -29,6 +29,18 @@ export function pageRenderWithheld(row: { status: string | null; metadata: unkno
 }
 
 /** Revalidate the live document before rendering and under the final write lock. */
+let artifactWriterFound = false;
+let artifactWriterCheckedAt = 0;
+
+/** write_run_artifacts exists (migration 20261217T2101): found once, never asked again; absent, asked again after a minute. */
+async function artifactWriterPresent(client: Store["stageSql"]): Promise<boolean> {
+  if (artifactWriterFound || Date.now() - artifactWriterCheckedAt < 60_000) return artifactWriterFound;
+  const [row] = await client<{ present: boolean }[]>`select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean)') is not null as present`;
+  artifactWriterCheckedAt = Date.now();
+  artifactWriterFound = row?.present === true;
+  return artifactWriterFound;
+}
+
 export async function renderDocumentPage(deps: { store: Store; storage: ArtifactStore; runner: CommandRunner }, input: RenderDocumentPageInput, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const { store } = deps;
@@ -101,15 +113,14 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     if (!live[0] || pageRenderWithheld(live[0], input.pageNumber)) throw new Error("Document page is unavailable");
     signal?.throwIfAborted();
     const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
-    // The new slots' file references are recorded from the slots themselves (record_run_artifact_ref_delta), not by
-    // the fallback trigger comparing the run's whole map.
-    // (A database still before that migration leaves it to the trigger.)
-    const [writer] = await client<{ present: boolean }[]>`select to_regprocedure('public.record_run_artifact_ref_delta(text,jsonb)') is not null as present`;
-    if (writer?.present) await client`select set_config('docslurp.refs_recorded', ${input.runId}::text, true)`;
-    await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
-    if (writer?.present) {
-      await client`select record_run_artifact_ref_delta(${input.runId}::text, ${client.json(slots)}::jsonb)`;
-      await client`select set_config('docslurp.refs_recorded', '', true)`;
+    // The new slots go through the artifact writer (write_run_artifacts), which records their file references from
+    // the slots themselves, not by the fallback trigger comparing the run's whole map. A completed run takes them
+    // (live_only off: rendering is for finished documents). A database still before that migration gets the plain
+    // update and leaves it to the trigger.
+    if (await artifactWriterPresent(client)) {
+      await client`select write_run_artifacts(${input.runId}::text, ${client.json(slots)}::jsonb, false, false)`;
+    } else {
+      await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
     }
     await client`delete from document_page_renders where document_id=${document.id} and run_id=${input.runId} and page_number=${input.pageNumber} and quality=${quality} and dpi=${dpi}`;
     await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
