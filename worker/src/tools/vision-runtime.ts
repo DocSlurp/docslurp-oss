@@ -408,8 +408,13 @@ export async function executeVisionRuntime(args: {
   captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
-  /** Set only by the region reader on a verified whole-frame Auto table read at most 1,200 px: a PDF page it rendered, or an uploaded image the VM fit (or its header) bounds. */
+  /** Set only by the region reader on a verified whole-frame Auto table read at most 1,200 px: a PDF page it rendered, or an uploaded image the VM fits to that edge. */
   boundedTableRead?: true;
+  /**
+   * With `boundedTableRead`: the read is of an uploaded image the VM fits in `prepareImage` (after admission), so it is
+   * admitted under the image read profiles (`compact-*-image-1200`), which the pricing provider may size differently.
+   */
+  imageTableRead?: true;
   /**
    * The run's vision attempt guard (lib/vision-attempt-guard.ts), admitting every request this call
    * sends, the fallback route's included. Required so no call path can skip it; null only outside a
@@ -483,8 +488,9 @@ export async function executeVisionRuntime(args: {
   const template = args.vision.prompt?.trim();
   const compact = args.promptText === undefined && (template === "table-region" || template === "scan-tables")
     && compactTableReadEnabled(args.boundedTableRead, args.gate?.pageClass);
-  const profile = compact ? { readProfile: template === "scan-tables"
-    ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
+  const profile = compact ? { readProfile: args.imageTableRead
+    ? template === "scan-tables" ? "compact-scan-tables-image-1200" as const : "compact-table-region-image-1200" as const
+    : template === "scan-tables" ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
   const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : normalized.prompt);
   const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));

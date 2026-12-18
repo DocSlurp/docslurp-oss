@@ -10,7 +10,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { sha256File } from "../sandbox/source-integrity.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -92,6 +92,7 @@ import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { DRAWN_CONTENT_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
+  defaultVisionRequestWeightCents,
   findVisionGuardStop,
   recordVisionRead,
   visionGuardFor,
@@ -139,7 +140,7 @@ import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
 import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
-import type { PageImageReaderProvider } from "../extractors/plugins.js";
+import { imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
 import {
@@ -423,12 +424,43 @@ const recordedVisionErrors = new WeakSet<object>();
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
 
+/** Fits an uploaded image for its compact table read inside the read (after admission); the caller removes the file. */
+type BoundImage = (gate: import("../lib/vision-attempt-guard.js").VisionCallGate) => Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }>;
+
+/** Output cap of an uploaded image's compact table read: room for its tables, not for a runaway answer. */
+const IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS = 3_072;
+
+/**
+ * An uploaded image's VM fit for its compact table read did not produce a bounded image (VM capacity or creation, a refusal,
+ * a timeout, an invalid output). The read is not sent; the page keeps its OCR text. It carries no cause, so nothing upstream
+ * reads it as a retryable outage: a missing optional table read never retries the stage.
+ */
+export class ImageTableFitError extends Error {
+  override readonly name = "ImageTableFitError";
+  constructor(readonly causeName: string) {
+    super(`image table read fit unavailable (${causeName.slice(0, 80)})`);
+  }
+}
+
+function findImageTableFitError(error: unknown): ImageTableFitError | null {
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    if (current instanceof ImageTableFitError) return current;
+  }
+  return null;
+}
+
 /** The table page reader's label on a page's records (DOCSLURP_TABLE_PAGE_READER value). */
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
   boundedTableRead?: true;
+  /**
+   * An uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READS): the image the read sends, fitted to the Auto
+   * edge in a VM only once the read is admitted (the margin gate, then the run's attempt guard and cost cap). The read is one
+   * request with a 3,072-token cap: no resend on an empty or cut-off answer.
+   */
+  boundImage?: BoundImage;
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
@@ -1132,15 +1164,10 @@ export class VisionExtractStage implements Stage {
       }
       try {
         const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
-        // An uploaded image's whole-frame region in Auto is bounded to the same long edge as a scanned PDF page's render: an
-        // upload larger than it is fitted in the image downscale VM (never decoded here), so the read is the size its cost
-        // was measured at.
-        const imageRegion = !sniffedPdf(document) && region.kind === "table" && isWholeFrameRegion(region);
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
-          ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}),
-          ...(longEdge !== undefined && imageRegion ? { rasterFit: { boundToEdge: true } } : {}) });
-        // An uploaded image's whole-frame table region: the read takes the customer's own frame (or the VM's fit of it) as it
-        // is, never decoded or cropped here (the same image a vision page read of it sends).
+          ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}) });
+        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is (or, for a compact
+        // read, the VM's fit of it), never decoded or cropped here (the same image a vision page read of it sends).
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
           const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
           try {
@@ -1149,12 +1176,15 @@ export class VisionExtractStage implements Stage {
               skip("unverified-render");
               continue;
             }
-            // Bounded like a scanned PDF page's compact read: an Auto table read of a frame known to be at most 1,200 px.
-            const boundedTableRead = longEdge !== undefined && longEdge <= 1_200 && raster.longEdgeBoundPx !== undefined
-              && raster.longEdgeBoundPx <= longEdge;
+            // DOCSLURP_AUTO_IMAGE_TABLE_READS=on: the compact read a scanned PDF page gets, of the image fitted in a VM to the
+            // same edge. Only where that read can be sent (compact reads on, an edge of at most 1,200 px, a fit provider), and
+            // the fit runs inside the read, after its admission: a read that is refused never pays for the VM.
+            const edge = longEdge;
+            const compactImage = edge !== undefined && edge <= 1_200 && autoImageTableReadsEnabled()
+              && compactTableReadEnabled(true, visionGuardFor(state).pageClass) && imageDownscaleProvider() !== null;
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placement: "required", boundedTableRead });
+              { placement: "required", ...(compactImage ? { boundedTableRead: true, boundImage: (gate) => this.fitImageForTableRead(state, document, pageNumber, edge, gate, signal) } : {}) });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1225,6 +1255,12 @@ export class VisionExtractStage implements Stage {
         }
       } catch (error) {
         rethrowIfTeardown(error);
+        // An image's compact read whose VM fit failed (logged once where it failed): the page keeps its OCR text.
+        const fitError = findImageTableFitError(error);
+        if (fitError && !signal?.aborted) {
+          skip(fitError.causeName === "cost-cap" ? "cost-cap" : "failed");
+          continue;
+        }
         if (!isDocumentLevelFailure(error, signal)) throw error;
         const stop = findVisionGuardStop(error);
         skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"));
@@ -1238,6 +1274,47 @@ export class VisionExtractStage implements Stage {
    * One table region read (the `table-region` prompt): the output with the tables the page keeps, or null when it keeps none.
    * What the page keeps is decided before the read is recorded, so a read it does not keep charges nothing (callVisionOnImage).
    */
+  /**
+   * The image an uploaded PNG or JPEG's compact table read sends: the upload fitted to `edge` in the image downscale VM
+   * (rasterFit.boundToEdge, whatever its header says; never decoded here). Runs inside the read, after its margin gate; the
+   * run's cost cap and attempt guard admit the VM job first, as for the orientation job. Any failure of the fit (VM capacity
+   * or creation, a refusal, a timeout, an unbounded output) is an ImageTableFitError, logged once here at warn.
+   */
+  private async fitImageForTableRead(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    pageNumber: number,
+    edge: number,
+    gate: import("../lib/vision-attempt-guard.js").VisionCallGate,
+    signal?: AbortSignal,
+  ): Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }> {
+    const fail = (why: string) => {
+      console.warn(`[table-region] document=${document.id} page=${pageNumber} image fit unavailable error=${why.slice(0, 80)}; keeping the OCR text`);
+      return new ImageTableFitError(why);
+    };
+    if (isCostCapExceeded(state)) throw fail("cost-cap");
+    const provider = imageDownscaleProvider();
+    if (!provider) throw fail("no-provider");
+    await gate.admit({ weightCents: defaultVisionRequestWeightCents() + provider.maxCostCents });
+    try {
+      const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
+        maxLongEdgePx: edge, rasterFit: { boundToEdge: true } });
+      if (!raster || raster.mimeType !== "image/jpeg" || raster.longEdgeBoundPx === undefined || raster.longEdgeBoundPx > edge) throw fail("unbounded");
+      const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-fit-", document));
+      if ((await stat(imagePath)).size > WHOLE_FRAME_IMAGE_MAX_BYTES) {
+        await cleanupTempFile(imagePath);
+        throw fail("bytes");
+      }
+      return { imagePath, mimeType: "image/jpeg", release: () => cleanupTempFile(imagePath) };
+    } catch (error) {
+      rethrowIfTeardown(error);
+      if (signal?.aborted || error instanceof ImageTableFitError) throw error;
+      throw fail(toError(error).name);
+    } finally {
+      await gate.unbilled("cancelled");
+    }
+  }
+
   private async readTableRegion(
     state: WorkflowState,
     document: import("../models.js").Document,
@@ -1246,7 +1323,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTableRead?: boolean } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTableRead?: boolean; boundImage?: BoundImage } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
@@ -1327,7 +1404,7 @@ export class VisionExtractStage implements Stage {
       }, async () => {
         try {
           const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept,
-            options.boundedTableRead ? { ...reader, boundedTableRead: true } : reader);
+            options.boundedTableRead ? { ...reader, boundedTableRead: true, ...(options.boundImage ? { boundImage: options.boundImage } : {}) } : reader);
           const tablesKept = htmlTables(output.text).length;
           const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
           recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
@@ -3020,7 +3097,16 @@ export class VisionExtractStage implements Stage {
       let skippedLimit = false;
       let skippedBudget = false;
       const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null } = { normalized: null };
-      const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
+      // An image's compact table read: the VM fit runs here, once the read is admitted, and orientation (if on) sees the fit.
+      const bound: { image: Awaited<ReturnType<BoundImage>> | null } = { image: null };
+      const boundImage = reader.boundImage;
+      const source = async () => {
+        if (!boundImage) return { imagePath, mimeType: page.mimeType };
+        bound.image ??= await boundImage(gate);
+        return { imagePath: bound.image.imagePath, mimeType: bound.image.mimeType };
+      };
+      const prepareImage = !imageOrientationEnabled() ? (boundImage ? source : undefined) : async () => {
+        const { imagePath, mimeType } = await source();
         orientation.normalized = await withOrientationAdmission(gate, async () => {
           if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
           if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
@@ -3038,9 +3124,9 @@ export class VisionExtractStage implements Stage {
         const normalized = orientation.normalized;
         // A JPEG keeps its fitted bytes unless orientation changed the pixels within the byte budget; another format is sent
         // as the oriented PNG (it may be the only form a model accepts). Only an unchanged JPEG or PNG may come back without one.
-        const choice = await chooseOrientedVisionImage(normalized, imagePath, page.mimeType, visionImageMaxBytes());
+        const choice = await chooseOrientedVisionImage(normalized, imagePath, mimeType, visionImageMaxBytes());
         if (choice.unwrittenRefused) {
-          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} returned no image for a ${page.mimeType.slice(0, 40)} page; reading the image as uploaded`);
+          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} returned no image for a ${mimeType.slice(0, 40)} page; reading the image as uploaded`);
         }
         if (choice.budgetSkipped) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
@@ -3051,14 +3137,17 @@ export class VisionExtractStage implements Stage {
           orientation.normalized = null;
           await normalized.release();
         }
-        return { imagePath: choice.useOriented ? normalized!.path : imagePath, mimeType: choice.useOriented ? "image/png" : page.mimeType };
+        return { imagePath: choice.useOriented ? normalized!.path : imagePath, mimeType: choice.useOriented ? "image/png" : mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
           page, gate, signal, usageSink, prepareImage, accept, reader);
         return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata }
           : skippedLimit || skippedBudget ? { ...result, orientation: { status: "skipped-limit" } } : result;
-      } finally { await orientation.normalized?.release(); }
+      } finally {
+        await orientation.normalized?.release();
+        await bound.image?.release();
+      }
     });
   }
 
@@ -3100,8 +3189,11 @@ export class VisionExtractStage implements Stage {
           // A captioned table gets one attempt. Allow room for cell markup, with no model ladder or length retry.
           ...(captionTable ? { captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 2048 } : {}),
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
-          // model, then OCR in extractVisionPagesFromCache), never an empty page.
-          ...(!reader.caption && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
+          // model, then OCR in extractVisionPagesFromCache), never an empty page. Not an image's compact table read: its
+          // empty answer means "no table", and the page keeps its OCR text.
+          ...(!reader.caption && !reader.boundImage && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
+          // An image's compact table read is one billed request: no resend on an empty or cut-off answer, output capped.
+          ...(reader.boundImage ? { singleAttempt: true, billedRetries: 0, maxOutputTokens: IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS, imageTableRead: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
@@ -3112,7 +3204,7 @@ export class VisionExtractStage implements Stage {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
         // request refused by the guard was never sent; requests before it are recorded if billed.
         const error = caught instanceof Object ? caught : toError(caught);
-        if (!findVisionGuardStop(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
+        if (!findVisionGuardStop(error) && !findImageTableFitError(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error, readerMetadata);
         } else {
           // Refused before this request was sent: record only what was billed before it, once (the route's own

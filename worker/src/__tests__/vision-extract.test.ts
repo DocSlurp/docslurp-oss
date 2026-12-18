@@ -1017,10 +1017,11 @@ describe("facts-routed table regions through final page assembly", () => {
 
   // scan-ragged: the read's header row is one cell short of its body rows. scan-second: the first host answers that there is
   // no table, the second host (the first one avoided) reads it; scan-second-off: DOCSLURP_TABLE_REGION_SECOND_READ=off.
-  // image-compact: an uploaded image the VM fit bounds to the 1,200 px Auto edge reads with the compact profile, as a
-  // scanned PDF page does; image-compact-unbounded: no bound established (no fit provider), so no compact profile;
-  // image-compact-figure: a bounded read of a photo with no table keeps nothing and gets no second read.
-  it.each(["fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "image-compact", "image-compact-unbounded", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  // image-compact (DOCSLURP_AUTO_IMAGE_TABLE_READS=on): an uploaded image reads with the compact profile, as a scanned PDF
+  // page does, on a VM fit made inside the read (image-table-read.test.ts); image-compact-unbounded: no fit provider, so
+  // no compact read; image-compact-off: the flag off (the default), so no compact read; image-compact-figure: a compact
+  // read of a photo with no table keeps nothing and gets no second read.
+  it.each(["fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1037,6 +1038,12 @@ describe("facts-routed table regions through final page assembly", () => {
     const imageCompact = kind.startsWith("image-compact");
     const imageBounded = kind === "image-compact" || kind === "image-compact-figure";
     vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", compact || imageCompact ? "on" : "off");
+    if (imageCompact && kind !== "image-compact-off") vi.stubEnv("DOCSLURP_AUTO_IMAGE_TABLE_READS", "on");
+    const { registerExtractorPlugin, resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
+    resetExtractorPluginsForTest();
+    if (imageCompact && kind !== "image-compact-unbounded") {
+      registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: 1 << 20, downscale: vi.fn() } } as never);
+    }
     const capped = compact || imageCompact || ["scan", "scan-oversized", "scan-incomplete", "scan-second", "text", "image", "fastest"].includes(kind);
     if (capped) vi.stubEnv("DOCSLURP_AUTO_TABLE_READ_LONG_EDGE", "1200");
     const dir = await mkdtemp(join(tmpdir(), "vision-table-region-"));
@@ -1098,7 +1105,7 @@ describe("facts-routed table regions through final page assembly", () => {
         return { stdout: "", stderr: "" };
       }) };
       const renderSelectedPages = vi.fn(async () => [image
-        ? { artifactKey: "p1", mimeType: "image/jpeg", customerOriginal: true, ...(imageBounded ? { longEdgeBoundPx: 1_200 } : {}) }
+        ? { artifactKey: "p1", mimeType: "image/jpeg", customerOriginal: true }
         : { artifactKey: "p1", mimeType: "image/png" }]);
       const images: Array<{ imagePath: string; mimeType: string }> = [];
       const stage = new VisionExtractStage(runner as unknown as CommandRunner, storage as unknown as ArtifactStore, {} as Config, {
@@ -1108,8 +1115,10 @@ describe("facts-routed table regions through final page assembly", () => {
       let discarded = 0;
       const avoided: Array<string | undefined> = [];
       const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
-        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>, reader?: { avoidProvider?: string; boundedTableRead?: true }) => {
+        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>, reader?: { avoidProvider?: string; boundedTableRead?: true; boundImage?: unknown }) => {
         expect(reader?.boundedTableRead).toBe(compact || imageBounded || ["scan", "scan-incomplete", "scan-second", "text"].includes(kind) ? true : undefined);
+        // The VM fit runs inside the read (after its admission), never before it.
+        expect(typeof reader?.boundImage).toBe(imageBounded ? "function" : "undefined");
         prompts.push(String(vision.prompt));
         images.push(_image as { imagePath: string; mimeType: string });
         avoided.push(reader?.avoidProvider);
@@ -1146,8 +1155,9 @@ describe("facts-routed table regions through final page assembly", () => {
       if (reads) {
         const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number; rasterFit?: unknown }])[0];
         expect(asked.maxLongEdgePx).toBe(scan || kind === "text" || kind.startsWith("image") ? (capped ? 1_200 : 1_400) : undefined);
-        // An uploaded image is bounded to that edge in the VM fit; a PDF page's render is already that size.
-        expect(asked.rasterFit).toEqual(image ? { boundToEdge: true } : undefined);
+        // No VM fit before the read: an image's compact read fits its upload only once the read is admitted.
+        expect(asked.rasterFit).toBeUndefined();
+        expect(renderSelectedPages).toHaveBeenCalledTimes(1);
       }
       // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
       expect(discarded).toBe(kind === "scan-incomplete" ? 2 : Number(compact || kind === "image-compact-figure" || ["caption-refused", "figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
@@ -1199,6 +1209,7 @@ describe("facts-routed table regions through final page assembly", () => {
       }
     } finally {
       vi.unstubAllEnvs();
+      resetExtractorPluginsForTest();
       await rm(dir, { recursive: true, force: true });
     }
   });

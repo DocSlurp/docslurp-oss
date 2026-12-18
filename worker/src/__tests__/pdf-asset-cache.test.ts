@@ -278,7 +278,8 @@ describe("PdfRasterCache", () => {
   it.each([
     { name: "over the edge, bounded", width: 2000, height: 1500, bound: true, provider: true, fitted: true },
     { name: "over the edge, not bounded", width: 2000, height: 1500, bound: false, provider: true, fitted: false },
-    { name: "within the edge, bounded", width: 800, height: 600, bound: true, provider: true, fitted: false },
+    // Within the edge, but its size is only the customer's header's word: the VM fits it anyway, so the bound is the VM's.
+    { name: "within the edge, bounded", width: 800, height: 600, bound: true, provider: true, fitted: true },
     { name: "no provider in development", width: 800, height: 600, bound: true, provider: false, fitted: false },
   ])("bounds an image upload to a caller's edge only when asked ($name)", async ({ width, height, bound, provider, fitted }) => {
     const { registerExtractorPlugin, resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
@@ -317,8 +318,8 @@ describe("PdfRasterCache", () => {
       expect(downscale).toHaveBeenCalledTimes(fitted ? 1 : 0);
       if (fitted) expect(downscale.mock.calls[0]![2]).toMatchObject({ maxLongEdgePx: 1200 });
       expect(page).toMatchObject({ customerOriginal: true, mimeType: "image/jpeg", sizeBytes: fitted ? fit.length : source.length });
-      // The bound is reported only when the VM fit or the header read established it.
-      expect(page!.longEdgeBoundPx).toBe(bound && provider ? 1200 : undefined);
+      // The bound is reported only when the VM fit established it.
+      expect(page!.longEdgeBoundPx).toBe(fitted && bound ? 1200 : undefined);
       await sourceCache.clear();
     } finally {
       resetExtractorPluginsForTest();
