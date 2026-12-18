@@ -116,3 +116,13 @@ test("a 503 pii_action_unavailable says the check failed, not that the action is
   const unavailable = new DocSlurpApiError("fallback", 409, { error: { code: "pii_action_unavailable" } });
   assert.match(unavailable.message, /Choose another PII action/);
 });
+
+test("a mode switch refused while workers update, while that can't be checked, or over unreusable results keeps its reviewed copy", () => {
+  for (const [status, code, category, pattern] of [[409, "conflict", "full_rerun_workers_updating", /every worker has updated/], [503, "unavailable", "full_rerun_check_unavailable", /could not be checked/], [409, "conflict", "backfill_not_possible", /can no longer be reused/]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code, message: "secret internals", details: { category } } });
+    assert.match(error.message, pattern);
+    assert.doesNotMatch(error.message, /secret|Check your request|privacy|PII/);
+  }
+  // A category arriving with another code is not trusted.
+  assert.doesNotMatch(new DocSlurpApiError("fallback", 400, { error: { code: "invalid_request", details: { category: "backfill_not_possible" } } }).message, /can no longer be reused/);
+});
