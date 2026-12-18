@@ -58,7 +58,7 @@ const holdProject = (pg: postgres.Sql, project: string, ms: number) => pg.begin(
 
 async function waitForLockWait(pg: postgres.Sql, pattern: string) {
   for (let i = 0; i < 100; i += 1) {
-    const [row] = await pg<{ n: number }[]>`select count(*)::int as n from pg_stat_activity where wait_event_type = 'Lock' and query like ${pattern}`;
+    const [row] = await pg<{ n: number }[]>`select count(*)::int as n from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock' and query like ${pattern}`;
     if (row!.n > 0) return;
     await sleep(50);
   }
@@ -147,7 +147,8 @@ it.skipIf(!enabled)("the init transition (project before run) never deadlocks wi
   }
 }, 60_000);
 
-it.skipIf(process.env.NATIVE_PG_BENCH !== "1" || url === "")("benchmark: seeding BENCH_DOCS documents", async () => {
+// Registered only when asked (NATIVE_PG_BENCH=1): CI's native job fails on any skipped test.
+if (process.env.NATIVE_PG_BENCH === "1" && url !== "") it("benchmark: seeding BENCH_DOCS documents", async () => {
   const pg = postgres(url, { max: 4, onnotice: () => {} });
   const store = newStore();
   try {
