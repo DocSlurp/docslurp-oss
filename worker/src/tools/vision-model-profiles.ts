@@ -7,7 +7,7 @@ import { nitroBaseModel } from "@docslurp/shared";
 import { liveVisionHostRoute, openRouterReasoningParams, visionLiveHostsEnabled, VISION_GLM_HOSTS, VISION_LUNA_HOSTS, type LiveVisionHostRoute, type OpenRouterReasoning, type VisionRequestProfile } from "@docslurp/shared";
 
 import { unwrapWholeMarkdownFence } from "./vision-markdown-fence.js";
-import { normalizeMarkdownMathDelimiters } from "./vision-math-delimiters.js";
+import { normalizeMarkdownMathDelimiters, separateDisplayNumbers } from "./vision-math-delimiters.js";
 import { insertMissingTableDelimiters } from "./vision-table-delimiter.js";
 import { normalizeVisionWhitespace } from "./vision-whitespace.js";
 
@@ -19,13 +19,15 @@ export const VISUAL_RELATIONSHIP_INSTRUCTIONS = [
   "For diagrams, preserve visible arrow direction and endpoints, containment, and label-to-node or label-to-edge relationships as concise Markdown lines. Preserve visible relationships rather than flattening labels into an unrelated list. Never invent relationships; explicitly mark unclear endpoints, labels or direction as uncertain.",
 ].join("\n");
 
+const FORMULA_INSTRUCTIONS = "Use KaTeX-compatible LaTeX for formulas. Keep each complete inline expression in $...$ and each display in its own $$...$$ block on separate lines. Preserve grouping, accents, indices, limits and conditions. Use \\begin{aligned}...\\end{aligned} for a wrapped equation. Keep printed equation numbers in parentheses outside the math delimiters. Do not invent numbers or use custom macros.";
+
 /**
  * Markdown transcription that asks for LaTeX math, keeps text inside figures, and forbids layout padding or paraphrase.
  * Tables with merged cells or multi-row headers may come back as HTML; the stage that assembles a document's pages
  * rebuilds them from the parser VM's typed reading (pipeline/vision-tables-vm.ts), never by parsing on the host.
  */
 export const MARKDOWN_LATEX_VISION_PROMPT =
-  "Transcribe this document page into GitHub-flavored Markdown, exactly as written. Copy every word verbatim in reading order; do not paraphrase, summarize, translate, correct the text or add unrelated descriptions. Include text, labels and formulas printed inside figures and diagrams. Use Markdown headings for headings and lists for lists. Write simple tables as GFM pipe tables. Write a table with merged cells or a header of more than one row as an HTML <table> instead, with <thead> for the header rows, <tbody>, <tr>, <th> and <td>, and rowspan or colspan on each merged cell; put only plain text in its cells and use no other tags or attributes. Write every mathematical formula in LaTeX: inline math as $...$ and display equations as $$...$$ on their own lines. Do not reproduce column alignment, padding spaces or the page's line wrapping. Output only the Markdown." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS;
+  "Transcribe this document page into GitHub-flavored Markdown, exactly as written. Copy every word verbatim in reading order; do not paraphrase, summarize, translate, correct the text or add unrelated descriptions. Include text, labels and formulas printed inside figures and diagrams. Use Markdown headings for headings and lists for lists. Write simple tables as GFM pipe tables. Write a table with merged cells or a header of more than one row as an HTML <table> instead, with <thead> for the header rows, <tbody>, <tr>, <th> and <td>, and rowspan or colspan on each merged cell; put only plain text in its cells and use no other tags or attributes. " + FORMULA_INSTRUCTIONS + " Do not reproduce column alignment, padding spaces or the page's line wrapping. Output only the Markdown." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS;
 
 /**
  * Markdown transcription with explicit rules for tables (real tabular data only), multi-column reading order,
@@ -36,7 +38,7 @@ export const MARKDOWN_TRANSCRIPTION_VISION_PROMPT = [
   "- Copy every visible word verbatim in its original language and script. Do not translate, summarize or add unrelated commentary.",
   "- Mark titles and section headings with # headings and bulleted or numbered items as Markdown lists.",
   "- Use a table only for real tabular data: rows of values under column headers, such as line items, schedules, registers and timetables. Keep one table row per printed row. Write simple tables as GFM pipe tables. Write a table with merged cells or a header of more than one row as an HTML <table> instead, with <thead> for the header rows, <tbody>, <tr>, <th> and <td>, and rowspan or colspan on each merged cell; put only plain text in its cells and use no other tags or attributes. Do not turn page columns, side-by-side articles, cards, adverts or form fields into tables; write those as ordinary text, one block after another, and form fields as \"Label: value\" lines.",
-  "- Write mathematical formulas and equations in LaTeX: inline formulas inside $...$ and each displayed equation inside its own $$...$$ block on separate lines, one block per printed equation line. Never output a formula without these delimiters. Keep ordinary words, numbers, footnote markers, identifiers and code as plain text.",
+  `- ${FORMULA_INSTRUCTIONS} Keep ordinary words, numbers, footnote markers, identifiers and code as plain text.`,
   "- Transcribe the text, labels and formulas printed inside figures, charts and diagrams, then their captions. Do not add image placeholders or unrelated picture descriptions.",
   "- Write each paragraph as a single line and separate paragraphs with a blank line.",
   VISUAL_RELATIONSHIP_INSTRUCTIONS,
@@ -47,7 +49,7 @@ export const MARKDOWN_TRANSCRIPTION_VISION_PROMPT = [
 export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
   "Transcribe this document page into GitHub-flavored Markdown. Copy every visible word verbatim in natural reading order: finish each column before starting the next, and keep headers, footers, captions and labels where they appear. Do not summarize, translate or add unrelated commentary.",
   "- Headings as # headings; lists as - or numbered lists.",
-  "- Math: write every formula and equation in LaTeX, inline as $...$ and each equation set on its own line as $$...$$ (keep equation numbers with \\tag{}). Never write math as Unicode symbols, plain text or \\( \\) delimiters.",
+  `- ${FORMULA_INSTRUCTIONS}`,
   "- Tables: transcribe content printed as a table (ruled or column-aligned rows), one row per printed row, keeping header rows and every cell. Write simple tables as GFM pipe tables. Write a table with merged cells or a header of more than one row as an HTML <table> instead, with <thead> for the header rows, <tbody>, <tr>, <th> and <td>, and rowspan or colspan on each merged cell; put only plain text in its cells and use no other tags or attributes. Do not turn other content, such as diagrams or label-value lines, into tables.",
   "- Text inside charts, diagrams and figures: transcribe it with its visible relationships.",
   VISUAL_RELATIONSHIP_INSTRUCTIONS,
@@ -75,7 +77,7 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = [
   "- Headings as # headings, list items as Markdown lists, each paragraph on one line with a blank line between paragraphs.",
   "- Form fields as \"Label: value\" lines. Captions and footnotes stay where they are printed.",
   "- Leave out page furniture: page numbers and the running headers and footers in the top and bottom margins (a publication, journal or chapter title, a running author or date line, a document code). Keep a letterhead, address block or footnote that belongs to the page's content.",
-  "- Math in LaTeX: inline as $...$, each displayed equation in its own $$...$$ block.",
+  `- ${FORMULA_INSTRUCTIONS}`,
   "- Transcribe text printed inside figures and charts; do not describe pictures.",
   "",
   "Tables",
@@ -350,8 +352,9 @@ export function visionOutputCapForModel(model: string | undefined, shared: { val
  * shared padding-whitespace collapse. Runs after the repair so a whole-page fence is unwrapped before the collapse
  * skips fenced code. Pure text: HTML tables are rebuilt later, per document, from the parser VM (vision-tables-vm.ts).
  */
-export function postProcessVisionText(model: string | undefined, text: string): string {
-  return normalizeVisionWhitespace(visionModelProfile(model)?.postProcess?.(text) ?? text);
+export function postProcessVisionText(model: string | undefined, text: string, prompt?: string): string {
+  const markdown = normalizeVisionWhitespace(visionModelProfile(model)?.postProcess?.(text) ?? text);
+  return prompt?.includes(FORMULA_INSTRUCTIONS) ? separateDisplayNumbers(markdown) : markdown;
 }
 
 /** Request-body fragment with the reasoning control for `model`: the profile's, else the shared verified floor. */

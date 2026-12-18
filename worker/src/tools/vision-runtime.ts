@@ -1377,7 +1377,7 @@ export async function runVisionRequest(args: {
           runtime: args.runtime,
           model: args.model,
           prompt: args.prompt,
-          text: postProcessVisionText(args.model, payload.text?.trim() || ""),
+          text: postProcessVisionText(args.model, payload.text?.trim() || "", args.prompt),
           raw: payload.raw ?? payload,
           latencyMs: payload.latencyMs ?? 0,
           inputTokens:
@@ -1494,7 +1494,7 @@ export async function runVisionRequest(args: {
         gate: args.gate,
         ...(args.lengthRetry && !args.singleAttempt ? { lengthRetry: args.lengthRetry } : {}),
       });
-      const text = postProcessVisionText(args.model, result.text);
+      const text = postProcessVisionText(args.model, result.text, args.prompt);
 
       // Served model and provider come from the (streamed) result: OpenRouter sends them on chunks and the final usage chunk.
       const servedModel = result.model?.trim() || undefined;
