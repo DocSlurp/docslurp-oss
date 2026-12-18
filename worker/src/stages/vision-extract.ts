@@ -851,6 +851,10 @@ export class VisionExtractStage implements Stage {
               console.warn(
                 `[vision-extract] skipped optional vision fallback document=${document.id} reason=${reason}`,
               );
+              // The raw reason stays operator-only; each selected page gets the same public code.
+              const failOpenPages = failOpenVisionSkips(error, needsVision.selectedPages, needsVision.hints?.fallbackTextPages);
+              const [failOpenProbe] = failOpenVisionSkips(error, [0]);
+              const failOpenReasonCode = visionPagePublicReason(failOpenProbe!.outcome, failOpenProbe!.cause);
 
               await this.storage.putJson(key, {
                 documentId: document.id,
@@ -898,6 +902,9 @@ export class VisionExtractStage implements Stage {
                   score: needsVision.score,
                   selectedPages: needsVision.selectedPages,
                   reason,
+                  reasonCode: failOpenReasonCode,
+                  failedPageCount: failOpenPages.length,
+                  failedPages: publicVisionFailedPages(failOpenPages, new Set()),
                   routingVersion: routingVersion(routingV2),
                 },
               };
@@ -1872,10 +1879,11 @@ export class VisionExtractStage implements Stage {
       const outcome: VisionPageSkip["outcome"] = stop
         ? stop.reason
         : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
+      const cause = stop ? {} : refusalCause(error);
       const previous = executorOutcomes.get(pageNumber);
-      // A guard stop or rejection says more than a generic failure on another region of the page.
-      if (previous && previous.outcome !== "failed" && outcome === "failed") return;
-      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...(stop ? {} : refusalCause(error)) });
+      // A guard stop, rejection or known refusal says more than a generic failure on another region of the page.
+      if (previous && outcome === "failed" && !cause.cause && (previous.outcome !== "failed" || previous.cause)) return;
+      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...cause });
     };
     const deps = routed.execution.requests.length > 0
       ? createProductionExecutorDeps({
@@ -3967,6 +3975,15 @@ export function buildFailedVisionAttemptUsage(args: {
 function refusalCause(error: unknown): { cause?: VisionRefusalCause } {
   const cause = error === undefined ? undefined : visionRefusalCause(error);
   return cause ? { cause } : {};
+}
+
+/** Every selected page of a read that failed open as a whole, with the outcome and refusal cause of that one error. */
+export function failOpenVisionSkips(error: unknown, selectedPages: readonly number[], fallbackTextPages?: ReadonlySet<number>): VisionPageSkip[] {
+  const stop = findVisionGuardStop(error);
+  const outcome: VisionPageSkip["outcome"] = stop ? stop.reason
+    : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
+  const cause = stop ? {} : refusalCause(error);
+  return selectedPages.map((pageNumber) => ({ pageNumber, outcome, fallbackText: fallbackTextPages?.has(pageNumber) ?? false, ...cause }));
 }
 
 /** The stage stats' `failedPages`: each page's internal outcome as `reason`, and its stable public code as `reasonCode`. */

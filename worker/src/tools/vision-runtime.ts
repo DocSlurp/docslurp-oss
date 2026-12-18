@@ -375,7 +375,8 @@ export class VisionLadderExhaustedError extends Error {
 /**
  * The stable public cause of a vision read's refusal (the `failedPages[].reasonCode` of the vision-extract stats), or
  * undefined for outages and other errors. The most specific refusal anywhere in the cause chain wins, so a ladder that ran
- * out because every host was outside the allowed regions reads `region`. Never the error's text.
+ * out because every host was outside the allowed regions reads `region`. Never the error's text, and never which pricing
+ * check refused a call.
  */
 export function visionRefusalCause(error: unknown): VisionRefusalCause | undefined {
   const names = new Set<string>();
@@ -383,9 +384,11 @@ export function visionRefusalCause(error: unknown): VisionRefusalCause | undefin
     const name = (current as { name?: unknown }).name;
     if (typeof name === "string") names.add(name);
   }
-  if (names.has("VisionRouteRegionError")) return "region";
-  if (names.has("AutomaticCallRefusedError") || names.has("UnpricedVisionRouteError")) return "margin";
-  if (names.has("ModelCallRefusedError") || names.has("TenantModelEndpointRefusedError")) return "admission-refused";
+  if (names.has("VisionRouteRegionError") || names.has("ProviderRegionRefusedError")) return "region";
+  // Every call-policy refusal reads the same publicly; which check refused it stays in operator logs.
+  if (names.has("AutomaticCallRefusedError") || names.has("UnpricedVisionRouteError") || names.has("ModelCallRefusedError")
+    || names.has("TenantModelEndpointRefusedError")) return "admission-refused";
+  if (names.has("VisionImageTooLargeError")) return "limit";
   if (names.has("VisionLadderExhaustedError") || findProviderRoutingExclusion(error)) return "routing";
   return undefined;
 }

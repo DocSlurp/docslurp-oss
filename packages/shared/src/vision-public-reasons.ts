@@ -7,15 +7,13 @@
 
 /** Why a page selected for a vision read has no vision output. */
 export const VISION_PAGE_PUBLIC_REASONS = [
-  /** The call policy does not admit the vision model for this request. */
+  /** The model call policy does not admit the vision model for this request. */
   "admission-refused",
-  /** The price check refused the call (no known price, or the price is above what the page's option pays for). */
-  "margin",
   /** No host for the model processes pages in an allowed region. */
   "region",
   /** No host could take the request (every route excluded or the fallback ladder ran out). */
   "routing",
-  /** A page, attempt, share or spending budget stopped the read. */
+  /** A page, attempt, share, spending or image-size limit stopped the read. */
   "limit",
   /** The model answered, and its output failed validation. */
   "rejected",
@@ -27,8 +25,8 @@ export const VISION_PAGE_PUBLIC_REASONS = [
 export type VisionPagePublicReason = (typeof VISION_PAGE_PUBLIC_REASONS)[number];
 
 /** A refusal cause the worker classifies from the error chain; any other value counts as no cause. */
-export type VisionRefusalCause = Extract<VisionPagePublicReason, "admission-refused" | "margin" | "region" | "routing">;
-const REFUSAL_CAUSES: ReadonlySet<string> = new Set<VisionRefusalCause>(["admission-refused", "margin", "region", "routing"]);
+export type VisionRefusalCause = Extract<VisionPagePublicReason, "admission-refused" | "region" | "routing" | "limit">;
+const REFUSAL_CAUSES: ReadonlySet<string> = new Set<VisionRefusalCause>(["admission-refused", "region", "routing", "limit"]);
 
 const LIMIT_OUTCOMES: ReadonlySet<string> = new Set([
   "cost-cap", "page-attempt-limit", "org-attempt-limit", "org-share-limit", "unscoped-run", "no-attempt-ledger",

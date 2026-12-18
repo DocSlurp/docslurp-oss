@@ -10,7 +10,7 @@ import {
 describe("vision page public reasons", () => {
   it.each([
     ["model-refused", "admission-refused", "admission-refused"],
-    ["model-refused", "margin", "margin"],
+    ["model-refused", "limit", "limit"],
     ["model-refused", "region", "region"],
     ["model-refused", "routing", "routing"],
     ["failed", "routing", "routing"],
@@ -30,8 +30,10 @@ describe("vision page public reasons", () => {
     expect(visionPagePublicReason(outcome, cause)).toBe(expected);
   });
 
-  it("never echoes an unknown cause", () => {
+  it("never echoes an unknown cause, and has no pricing code", () => {
     expect(visionPagePublicReason("model-refused", "upstream said: sk-secret")).toBe("failed");
+    expect(visionPagePublicReason("model-refused", "margin")).toBe("failed");
+    expect(VISION_PAGE_PUBLIC_REASONS).not.toContain("margin");
   });
 
   it("only returns members of the closed vocabulary", () => {
@@ -64,7 +66,7 @@ describe("publicDiagnostics with vision reason codes", () => {
   it("shows the stable code in place of the withheld reason and keeps reasonCode", () => {
     const stats = {
       failedPages: [
-        { pageNumber: 1, reason: "model-refused", reasonCode: "margin", fallbackText: true },
+        { pageNumber: 1, reason: "model-refused", reasonCode: "region", fallbackText: true },
         { pageNumber: 2, reason: "failed", fallbackText: false },
       ],
       reconciliationDecisions: [
@@ -74,7 +76,7 @@ describe("publicDiagnostics with vision reason codes", () => {
     };
     expect(publicDiagnostics(stats)).toEqual({
       failedPages: [
-        { pageNumber: 1, reason: "margin", reasonCode: "margin", fallbackText: true },
+        { pageNumber: 1, reason: "region", reasonCode: "region", fallbackText: true },
         // Older rows carry no code: still withheld.
         { pageNumber: 2, reason: "Diagnostic details withheld.", fallbackText: false },
       ],
@@ -91,8 +93,34 @@ describe("publicDiagnostics with vision reason codes", () => {
     });
   });
 
+  it.each([
+    ["an object", { host: "gpu-01.internal", model: "vendor/model", costCents: 1.4 }],
+    ["an array of objects", [{ provider: "provider-x", raw: "sk-live-1" }]],
+    ["an array of strings", ["region"]],
+    ["a number", 402],
+    ["a boolean", true],
+    ["a padded code", " region"],
+    ["an upper-case code", "REGION"],
+  ])("withholds a reasonCode that is %s, and keeps reason withheld", (_label, reasonCode) => {
+    expect(publicDiagnostics({ reason: "private routing detail", reasonCode })).toEqual({
+      reason: "Diagnostic details withheld.", reasonCode: "Diagnostic details withheld.",
+    });
+  });
+
+  it("ignores an inherited reasonCode", () => {
+    const row = Object.create({ reasonCode: "accepted" }) as Record<string, unknown>;
+    row.reason = "private routing detail";
+    expect(publicDiagnostics(row)).toEqual({ reason: "Diagnostic details withheld." });
+  });
+
+  it("reads reasonCode once", () => {
+    let reads = 0;
+    const row = { reason: "private", get reasonCode() { reads += 1; return reads === 1 ? "failed" : "sk-secret"; } };
+    expect(JSON.stringify(publicDiagnostics(row))).not.toContain("sk-secret");
+  });
+
   it("does not let an allowlisted word through other reason fields", () => {
-    expect(publicDiagnostics({ fallbackReason: "routing", reason: "margin" })).toEqual({
+    expect(publicDiagnostics({ fallbackReason: "routing", reason: "region" })).toEqual({
       fallbackReason: "Diagnostic details withheld.", reason: "Diagnostic details withheld.",
     });
   });

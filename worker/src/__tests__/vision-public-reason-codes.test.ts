@@ -1,8 +1,9 @@
-import { AutomaticCallRefusedError, ModelCallRefusedError, publicDiagnostics, TenantModelEndpointRefusedError, type AutomaticCallDecision } from "@docslurp/shared";
+import { AutomaticCallRefusedError, ModelCallRefusedError, ProviderRegionRefusedError, publicDiagnostics, TenantModelEndpointRefusedError, type AutomaticCallDecision } from "@docslurp/shared";
 import { describe, expect, it } from "vitest";
 import { ProviderRetryableError, ProviderRoutingExclusionError } from "../lib/provider-retry.js";
 import { UnpricedVisionRouteError } from "../lib/vision-pricing.js";
-import { publicVisionFailedPages, publicVisionReconciliationDecisions } from "../stages/vision-extract.js";
+import { VisionImageTooLargeError } from "../lib/vision-image-guard.js";
+import { failOpenVisionSkips, publicVisionFailedPages, publicVisionReconciliationDecisions } from "../stages/vision-extract.js";
 import { VisionLadderExhaustedError, visionRefusalCause, VisionRouteRegionError } from "../tools/vision-runtime.js";
 
 const decision = { kind: "vision", reason: "margin" } as unknown as AutomaticCallDecision;
@@ -10,8 +11,10 @@ const decision = { kind: "vision", reason: "margin" } as unknown as AutomaticCal
 describe("visionRefusalCause", () => {
   it.each([
     ["region", new VisionRouteRegionError("no US or EU host for provider-x")],
-    ["margin", new AutomaticCallRefusedError("vision", decision)],
-    ["margin", new UnpricedVisionRouteError("vendor/model")],
+    ["region", new ProviderRegionRefusedError("no allowed host")],
+    ["admission-refused", new AutomaticCallRefusedError("vision", decision)],
+    ["admission-refused", new UnpricedVisionRouteError("vendor/model")],
+    ["limit", new VisionImageTooLargeError("too many pixels")],
     ["admission-refused", new ModelCallRefusedError("vision", "prohibited model")],
     ["admission-refused", new TenantModelEndpointRefusedError("tenant-base-url-not-allowed")],
     ["routing", new ProviderRoutingExclusionError(404, "no endpoints")],
@@ -22,7 +25,7 @@ describe("visionRefusalCause", () => {
 
   it("prefers the specific refusal inside an exhausted ladder", () => {
     expect(visionRefusalCause(new VisionLadderExhaustedError(["a"], new VisionRouteRegionError("x")))).toBe("region");
-    expect(visionRefusalCause(new VisionLadderExhaustedError(["a"], new AutomaticCallRefusedError("vision", decision)))).toBe("margin");
+    expect(visionRefusalCause(new VisionLadderExhaustedError(["a"], new AutomaticCallRefusedError("vision", decision)))).toBe("admission-refused");
   });
 
   it("gives no cause for outages and unknown errors", () => {
@@ -35,13 +38,13 @@ describe("visionRefusalCause", () => {
 describe("vision-extract receipt rows", () => {
   it("record a stable public code beside each internal reason, and the public view shows only the code", () => {
     const failed = publicVisionFailedPages([
-      { pageNumber: 1, outcome: "model-refused", cause: "margin", fallbackText: true },
+      { pageNumber: 1, outcome: "model-refused", cause: "admission-refused", fallbackText: true },
       { pageNumber: 2, outcome: "model-refused", fallbackText: false },
       { pageNumber: 3, outcome: "org-share-limit", fallbackText: true },
       { pageNumber: 4, outcome: "failed", fallbackText: false },
     ], new Set([4]));
     expect(failed).toEqual([
-      { pageNumber: 1, reason: "model-refused", reasonCode: "margin", fallbackText: true },
+      { pageNumber: 1, reason: "model-refused", reasonCode: "admission-refused", fallbackText: true },
       { pageNumber: 2, reason: "model-refused", reasonCode: "failed", fallbackText: false },
       { pageNumber: 3, reason: "org-share-limit", reasonCode: "limit", fallbackText: true },
       { pageNumber: 4, reason: "failed", reasonCode: "failed", fallbackText: true },
@@ -58,6 +61,18 @@ describe("vision-extract receipt rows", () => {
     expect(shown).not.toContain("Diagnostic details withheld.");
     expect(shown).not.toContain("vision:scan");
     expect(shown).not.toContain("org-share-limit");
-    expect(shown).toContain('"reason":"margin"');
+    expect(shown).toContain('"reason":"admission-refused"');
+  });
+});
+
+describe("a read that fails open as a whole", () => {
+  it("gives every selected page the outcome and public code of its one error", () => {
+    const skips = failOpenVisionSkips(new VisionLadderExhaustedError(["a"], new VisionRouteRegionError("x")), [2, 5], new Set([5]));
+    expect(skips).toEqual([
+      { pageNumber: 2, outcome: "model-refused", fallbackText: false, cause: "region" },
+      { pageNumber: 5, outcome: "model-refused", fallbackText: true, cause: "region" },
+    ]);
+    expect(publicVisionFailedPages(skips, new Set()).map((page) => page.reasonCode)).toEqual(["region", "region"]);
+    expect(failOpenVisionSkips(new Error("sk-secret"), [1])).toEqual([{ pageNumber: 1, outcome: "failed", fallbackText: false }]);
   });
 });

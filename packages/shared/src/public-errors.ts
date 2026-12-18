@@ -77,10 +77,16 @@ export function friendlyErrorMessage(error: unknown, fallback: string = PUBLIC_E
 export function publicDiagnostics(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(publicDiagnostics);
   if (!value || typeof value !== "object") return value;
-  // A stable public code (vision-public-reasons.ts) recorded beside an internal `reason` is shown in its place.
-  const reasonCode = isPublicReasonCode((value as { reasonCode?: unknown }).reasonCode) ? (value as { reasonCode: string }).reasonCode : null;
+  // A stable public code (vision-public-reasons.ts) recorded beside an internal `reason` is shown in its place. Read once,
+  // from the object's own properties only; any other value of `reasonCode` is withheld whatever its type.
+  const rawReasonCode: unknown = Object.hasOwn(value, "reasonCode") ? (value as Record<string, unknown>).reasonCode : undefined;
+  const reasonCode = isPublicReasonCode(rawReasonCode) ? rawReasonCode : null;
   return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
-    if (reasonCode && (key === "reasonCode" || (key === "reason" && typeof item === "string"))) return [[key, reasonCode]];
+    if (key === "reasonCode") {
+      if (reasonCode) return [[key, reasonCode]];
+      return [[key, item === null || item === undefined || item === "" ? item : "Diagnostic details withheld."]];
+    }
+    if (reasonCode && key === "reason" && typeof item === "string") return [[key, reasonCode]];
     if (/stack|exception|traceback|stderr|stdout|debug|raw.?response|provider.?response/i.test(key)) return [];
     // Internal extractor routing (engine versions, rollout state, attempt order) stays operator-only.
     if (/^(nativePdf|extractorOrder|extractorAttempts|extractorOutputs|secondaryExtractor|retryStrategy)$/.test(key)) return [];

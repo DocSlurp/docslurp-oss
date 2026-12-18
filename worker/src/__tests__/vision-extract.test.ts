@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildVisionPageFacts } from "../pipeline/page-facts.js";
-import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, extractionContractSchema, ModelCallRefusedError, normalizePipelineFeatures } from "@docslurp/shared";
+import { automaticCallMarginDecision, AutomaticCallRefusedError, defaultPipelineFeatures, extractionContractSchema, ModelCallRefusedError, normalizePipelineFeatures, ProviderRegionRefusedError } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import sharpForTest from "sharp";
 import type { ChartExportSession } from "../chart-export/session.js";
@@ -13,6 +13,7 @@ import { chartExportVmUsageEvent } from "../chart-export/vm-extractor.js";
 
 import {
   buildFailedVisionAttemptUsage,
+  publicVisionFailedPages,
   shouldFailOpenVisionError,
   type VisionPageSkip,
   type VisionPageOutput,
@@ -306,7 +307,7 @@ describe("legacy vision page cost admission", () => {
       } else {
         await expect(result).resolves.toEqual([]);
         expect(automaticCallValueUsd).toHaveBeenCalledTimes(1);
-        expect(skips.get(1)).toMatchObject({ outcome: "model-refused" });
+        expect(skips.get(1)).toMatchObject({ outcome: "model-refused", cause: "admission-refused" });
       }
       expect(state.usageLedger.snapshot()).toEqual([]);
     } finally {
@@ -722,6 +723,36 @@ describe("chart export in vision-extract (real pass, fake model client)", () => 
     for (const [slot, uri] of Object.entries(second.artifactLedger.all())) third.artifactLedger.record(slot, uri);
     await first.stage.run(third);
     expect(first.storage.reads).toEqual([]);
+  });
+});
+
+describe("mixed PDF raster region refusal", () => {
+  it("records the refusal cause on the page it stopped", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "vision-inset-refused-"));
+    const original = join(dir, "page.png");
+    try {
+      await sharpForTest({ create: { width: 600, height: 800, channels: 3, background: "white" } }).png().toFile(original);
+      const document = { id: "region-doc", filename: "inset.pdf", mimeType: "application/pdf", pageCount: 1 } as Document;
+      const pipeline = normalizePipelineFeatures({ ladder: { maxRung: "intelligent" } });
+      const state = WorkflowState.create({ id: "region-run", orgId: "org-test", pipeline } as never, [document]);
+      const stage = new VisionExtractStage({} as CommandRunner, { downloadToTempFile: async () => original } as unknown as ArtifactStore, {} as Config, {
+        pageSizeForCrop: async () => ({ widthPt: 600, heightPt: 800, rotate: 0 }),
+        renderSelectedPages: async () => [{ artifactKey: "page", mimeType: "image/png" }],
+      } as never);
+      const scoped = stage as unknown as {
+        callVisionOnImage: () => Promise<never>;
+        readMixedRasterRegions: (state: WorkflowState, document: Document, selection: typeof pipeline.vision,
+          regions: ReadonlyMap<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>, skips: Map<number, VisionPageSkip>) => Promise<unknown[]>;
+      };
+      scoped.callVisionOnImage = async () => { throw new ProviderRegionRefusedError("no allowed host"); };
+      const skips = new Map<number, VisionPageSkip>();
+      const region = { bbox: { x: 150, y: 250, width: 300, height: 200 }, widthPt: 600, heightPt: 800 };
+      await expect(scoped.readMixedRasterRegions(state, document, pipeline.vision, new Map([[1, region]]), skips)).resolves.toEqual([]);
+      expect(skips.get(1)).toMatchObject({ cause: "region", fallbackText: true });
+      expect(publicVisionFailedPages([...skips.values()], new Set())[0]).toMatchObject({ reasonCode: "region" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
