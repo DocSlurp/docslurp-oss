@@ -54,7 +54,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: matrix.worker-tools
         with:
-          version: '0.13.4'
+          version: '0.13.17'
           python-version: '3.11'
           enable-cache: true
           cache-dependency-glob: worker/requirements-base.lock.txt
@@ -242,7 +242,7 @@ jobs:
           cache: 'pnpm'
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.13.4'
+          version: '0.13.17'
           python-version: '3.11'
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @docslurp/shared build
@@ -291,7 +291,7 @@ jobs:
         run: pnpm --filter @docslurp/worker exec vitest run ../packages/estimate/test/production-parity.test.ts
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: '0.13.4'
+          version: '0.13.17'
           python-version: '3.11'
       - name: Python package tests (wasmtime)
         run: pnpm --filter @docslurp/estimate test:python

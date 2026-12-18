@@ -37,7 +37,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: '3.11'
-          version: '0.13.4'
+          version: '0.13.17'
       - run: uv venv
       # The full worker lock (base parsers, unstructured, sentence-transformers,
       # CPU torch), hash-checked like every other worker install path.
