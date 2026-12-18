@@ -170,7 +170,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "ai": "7.0.161",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "license": "MIT"
 }

@@ -84,7 +84,7 @@
     "remark-gfm": "4.0.1",
     "remark-parse": "11.0.0",
     "unified": "11.0.5",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   },
   "license": "MIT"
 }
