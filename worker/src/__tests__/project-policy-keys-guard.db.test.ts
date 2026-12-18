@@ -87,3 +87,13 @@ it("the setting names the row's existing id: a write that also changes the id is
   await db.exec("rollback").catch(() => undefined);
   expect(await stored()).toEqual(newer);
 });
+
+it("an empty or disarmed setting never matches, even a project whose id is empty", async () => {
+  await db.exec(`insert into projects(id, org_id, user_id, name, pipeline) values ('', 'o1', 'u1', 'Blank', '{}') on conflict (id) do nothing`);
+  // Unset, and set to '' (what an API's policy edit leaves behind once it disarms the setting).
+  expect(isProjectPolicyEditRefusal(await refusal(`update projects set pipeline = '{"privacyMode":"standard"}' where id = ''`))).toBe(true);
+  expect(isProjectPolicyEditRefusal(await refusal(`begin; select set_config('docslurp.pii_policy_edit', '', true);
+    update projects set pipeline = '{"privacyMode":"standard"}' where id = ''; commit;`))).toBe(true);
+  await db.exec("rollback").catch(() => undefined);
+  expect((await db.query<{ pipeline: unknown }>(`select pipeline from projects where id = ''`)).rows[0]!.pipeline).toEqual({});
+});
