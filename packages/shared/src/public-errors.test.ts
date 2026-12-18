@@ -2,6 +2,17 @@ import { describe, expect, it } from "vitest";
 import { DOCUMENT_FAILURE_MARKERS, PUBLIC_ERROR_MESSAGES, QUARANTINE_PUBLIC_REASONS, publicDocumentError, quarantineFailureText, quarantinePublicReason, quarantineReasonOf } from "./public-errors.js";
 
 describe("publicDocumentError", () => {
+  it("maps the worker's policy refusals to full-reprocess copy, never 'try again'", () => {
+    const refused = `run r1 was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`;
+    expect(publicDocumentError(refused)).toBe(PUBLIC_ERROR_MESSAGES.policyRefusedRun);
+    const weaker = `partial run r2 cannot reuse embed,index: d1 reuses d0, which was ${DOCUMENT_FAILURE_MARKERS.policyWeakerSource}. Reprocess every stage instead.`;
+    expect(publicDocumentError(weaker)).toBe(PUBLIC_ERROR_MESSAGES.policyWeakerSource);
+    for (const copy of [PUBLIC_ERROR_MESSAGES.policyRefusedRun, PUBLIC_ERROR_MESSAGES.policyWeakerSource]) {
+      expect(copy).toMatch(/Reprocess its documents in full/);
+      expect(copy).not.toMatch(/try again/i);
+    }
+  });
+
   it("maps a known worker failure to reviewed copy, including inside a Run summary", () => {
     expect(publicDocumentError(DOCUMENT_FAILURE_MARKERS.silentVideo)).toBe(PUBLIC_ERROR_MESSAGES.silentVideo);
     expect(publicDocumentError(`All 1 document failed (extract-markdown: ${DOCUMENT_FAILURE_MARKERS.silentVideo})`))

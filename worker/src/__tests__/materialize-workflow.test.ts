@@ -523,7 +523,7 @@ describe("runMaterializeRange activity", () => {
     }
   });
 
-  it("a materialize run falling back to its source run's pipeline runs under the project's stricter PII policy (#1332)", async () => {
+  it("a materialize run falling back to its source run's pipeline runs under the project's stricter PII policy", async () => {
     const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
     await db.exec(`
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
@@ -536,6 +536,20 @@ describe("runMaterializeRange activity", () => {
     } finally {
       await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
         update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-raise'`);
+    }
+  });
+
+  it("a materialize run refuses, without retrying, a project policy it cannot raise to", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-unknown', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"quarantine_forever"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-unknown", kind: "materialize", pipeline: {} as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true, message: expect.stringMatching(/Reprocess its documents in full/) });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-unknown'`);
     }
   });
 

@@ -338,7 +338,7 @@ describe("partial reprocess", () => {
   }, 60_000);
 
   it("never reuses outputs of a source run whose privacy or PII policy does not cover this run's: the start fails and copies nothing", async () => {
-    // The source ran under flag_for_review; the partial run carries the project's block_document (#1332).
+    // The source ran under flag_for_review; the partial run carries the project's block_document.
     await seedSourceRun({ ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" } });
     const pipeline = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "block_document" as const }, restartFromStage: "embed" };
     await seedPartialRun(pipeline);
@@ -352,7 +352,7 @@ describe("partial reprocess", () => {
     expect(await sql`select id from document_chunks where document_id = 're'`).toEqual([]);
   }, 60_000);
 
-  it("a queued run whose policy no longer covers its project's fails at start, not retried (#1332)", async () => {
+  it("a queued run whose policy no longer covers its project's fails at start, not retried", async () => {
     const weak = { ...defaultPipelineFeatures, piiPolicy: { ...defaultPipelineFeatures.piiPolicy, enabled: true, action: "flag_for_review" as const } };
     await seedPartialRun(weak, null);
     const before = await sql<{ pipeline: unknown }[]>`select pipeline from projects where id = 'w'`;

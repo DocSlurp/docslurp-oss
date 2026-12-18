@@ -4,7 +4,7 @@ import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
 import { assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
-import { INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
 import { randomUUID } from "node:crypto";
@@ -2264,7 +2264,7 @@ export class PostgresRunLedger implements CheckpointStore {
             : doc.source_artifacts_purged
               ? `reuses ${doc.source_id}, whose run artifacts were purged by retention`
               : !doc.source_policy_covers
-                ? `reuses ${doc.source_id}, which was processed under a less strict privacy or PII policy`
+                ? `reuses ${doc.source_id}, which was ${DOCUMENT_FAILURE_MARKERS.policyWeakerSource}`
                 : null;
         return reason ? [{ documentId: doc.id, reason }] : [];
       });

@@ -30,6 +30,8 @@ export const PUBLIC_ERROR_MESSAGES = {
   silentVideo: "This video has no audio track, and video frame reading is disabled for this project or server.",
   imageNeedsVision: "This image can only be read with OCR or vision, and neither is available for this project. Check the project's vision and privacy settings.",
   imageTooManyFrames: "This image has more than 64 frames (pages), the most one image file can hold. Split it into files of 64 frames or fewer, or upload it as a PDF.",
+  policyRefusedRun: "This run was processed under a less strict privacy or PII policy than the project's now, so it can't continue. Reprocess its documents in full to apply the project's policy.",
+  policyWeakerSource: "This run would reuse results processed under a less strict privacy or PII policy than the project's now. Reprocess its documents in full to apply the project's policy.",
   imageFramesUnfunded: "This image has more frames (pages) than your organization's balance covers. Processing is paused; buy credits and reprocess the file.",
   paused: "Processing is paused. Your project administrator can help you resume it.",
   projectMissing: "We couldn’t find that project. It may have been moved or removed.",
@@ -105,6 +107,10 @@ export const DOCUMENT_FAILURE_MARKERS = {
   imageNeedsVision: "Image needs OCR or vision to read and neither is available",
   imageTooManyFrames: "Image has more frames than OCR reads in one file",
   imageFramesUnfunded: "Image frames counted beyond the balance",
+  /** A run whose privacy or PII policy no longer covers its project's: refused at start or on resume, never retried. */
+  policyRefusedRun: "admitted under a privacy or PII policy less strict than its project's",
+  /** A partial run whose source documents were processed under a policy that does not cover the run's. */
+  policyWeakerSource: "processed under a less strict privacy or PII policy",
 } as const;
 
 /**

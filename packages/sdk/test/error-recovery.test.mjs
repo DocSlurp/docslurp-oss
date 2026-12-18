@@ -105,3 +105,14 @@ test("policy refusals keep their code and reviewed copy, never the server's text
     assert.doesNotMatch(error.message, /secret/);
   }
 });
+
+test("a 503 pii_action_unavailable says the check failed, not that the action is unavailable", () => {
+  for (const [status, details] of [[503, { policy: "check_unavailable" }], [503, undefined], [409, { policy: "check_unavailable" }]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code: "pii_action_unavailable", message: "secret internals", ...(details ? { details } : {}) } });
+    assert.equal(error.code, "pii_action_unavailable");
+    assert.match(error.message, /could not be checked/);
+    assert.doesNotMatch(error.message, /Choose another PII action|secret/);
+  }
+  const unavailable = new DocSlurpApiError("fallback", 409, { error: { code: "pii_action_unavailable" } });
+  assert.match(unavailable.message, /Choose another PII action/);
+});

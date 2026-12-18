@@ -6,7 +6,7 @@ import { firstPassExtractionDiffers } from "./first-pass-pipeline.js";
 import { reportException, initializeWorkerErrorReporting } from "@docslurp/shared/error-reporting";
 import type { PreloadedRunState } from "../db/run-ledger.js";
 import { extendDbTraceLabel } from "../lib/db-trace.js";
-import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, isRunPolicyAdmissionRefusal, requireMarkdownExtraction } from "@docslurp/shared";
+import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, DOCUMENT_FAILURE_MARKERS, isRunPolicyAdmissionRefusal, requireMarkdownExtraction } from "@docslurp/shared";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { noteRunMilestone, noteRunOutcome, workerStartKind } from "./run-milestones.js";
 import { withObservation, flushObservability } from "@docslurp/shared/observability";
@@ -320,7 +320,7 @@ export function createStageExecution(deps: {
       // cannot change that; the run fails now and its documents are reprocessed in full under the project's policy.
       if (isRunPolicyAdmissionRefusal(error)) {
         throw ApplicationFailure.nonRetryable(
-          `run ${input.runId} was admitted under a privacy or PII policy less strict than its project's. Reprocess its documents in full.`,
+          `run ${input.runId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`,
           "RunPolicyRefused",
         );
       }

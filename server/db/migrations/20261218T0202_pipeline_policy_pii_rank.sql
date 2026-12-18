@@ -1,7 +1,8 @@
 -- Run admission (0180): block_document ranked like flag_for_review, so a run asking for flag_for_review was admitted
 -- into a Block-document project. Ranks now match PII_ACTION_RANK (packages/shared/src/policy-admission.ts), and every
 -- value is type-checked so the function is never looser than pipelinePolicyCovers there; a test compares both.
--- Missing or JSON null values take the schema defaults. A value of an unknown kind (an unknown or non-string action or
+-- Missing or JSON null values take the schema defaults, except `patterns` and `allowlistPatterns`: there only a
+-- missing key takes the default, and JSON null is not a list, so it fails closed. A value of an unknown kind (an unknown or non-string action or
 -- privacy mode, a non-boolean run `enabled`, a list that is not an array of strings) is the weakest on the run and
 -- above every known value on the project, so nothing is admitted against it. A project pipeline or PII policy that is
 -- present but not an object admits nothing. The project's policy is on unless `enabled` is missing, null or false.

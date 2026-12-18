@@ -1,5 +1,5 @@
 import { ApplicationFailure } from "@temporalio/common";
-import { PAGE_CHARGE_METRICS, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, PAGE_CHARGE_METRICS, pipelinePolicyCovers, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
@@ -105,7 +105,15 @@ export async function withSourcePipeline<R extends { id: string; kind?: string; 
   // The Auto ladder's limits apply to query-time reads as to ingest (db/run-ledger.ts).
   // The source run may predate a stricter project privacy or PII policy: run under the stricter of the two.
   const raised = raisePipelinePolicy(managed.pipeline, source.project_pipeline);
-  return tighten({ ...run, pipeline: applyPrivateModelMode({ ...applyDefaultVisionOverride(raised), ...runModelModeStamp(source.pipeline) }) });
+  const pipeline = applyPrivateModelMode({ ...applyDefaultVisionOverride(raised), ...runModelModeStamp(source.pipeline) });
+  // An unreadable or unknown project policy cannot be raised to: refuse rather than read under a weaker one.
+  if (!pipelinePolicyCovers(pipeline, source.project_pipeline)) {
+    throw ApplicationFailure.nonRetryable(
+      `document ${documentId} was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`,
+      "RunPolicyRefused",
+    );
+  }
+  return tighten({ ...run, pipeline });
 }
 
 /**

@@ -36,6 +36,9 @@ const RECOVERY_MESSAGES: Record<string, string> = {
   upload_parts_incomplete: "Some of this file's parts are missing or have the wrong size. Upload them again, then complete it.",
 };
 
+/** A 503 `pii_action_unavailable` means the check itself failed, not that the action is unavailable. */
+const PII_ACTION_CHECK_UNAVAILABLE_MESSAGE = "Whether blocking whole documents is available could not be checked right now. Try again shortly. No settings or jobs were saved.";
+
 export function safeHttpFailure(status: number, body: unknown): { code?: string; requestId?: string; message: string; retryAfterSeconds?: number } {
   const error = body && typeof body === "object" ? (body as { error?: unknown }).error : undefined;
   const candidate = error && typeof error === "object" && !Array.isArray(error) ? error as Record<string, unknown> : {};
@@ -51,7 +54,7 @@ export function safeHttpFailure(status: number, body: unknown): { code?: string;
     : status === 413 ? "This file is too large. Choose a smaller file."
     : status >= 400 && status < 500 ? "Check your request and try again."
     : "The service is temporarily unavailable. Try again later.";
-  return { ...(code ? { code } : {}), ...(requestId ? { requestId } : {}), message: code ? RECOVERY_MESSAGES[code]! : fallback, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
+  return { ...(code ? { code } : {}), ...(requestId ? { requestId } : {}), message: code === "pii_action_unavailable" && (details.policy === "check_unavailable" || status === 503) ? PII_ACTION_CHECK_UNAVAILABLE_MESSAGE : code ? RECOVERY_MESSAGES[code]! : fallback, ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
 }
 
 /** Retry-After supports delta-seconds and HTTP dates; malformed values supply no timing. */
