@@ -890,6 +890,26 @@ fallback ladder failed or refused, so it kept only its text layer or OCR text; i
 `report.visionFallback` lists those files and pages with a reviewed message (`visionTextFallbackMessage`); reprocess the
 file to read them again.
 
+A document's `vision-extract` stage stats say why each selected page has no vision output. Each `failedPages[]` entry and
+each `reconciliationDecisions[]` entry carries a stable `reasonCode`, and the public API shows that code as its `reason`
+too (raw provider and policy text stays in operator telemetry). The codes are closed lists exported from
+`@docslurp/shared` (`VISION_PAGE_PUBLIC_REASONS`, `VISION_RECONCILIATION_PUBLIC_REASONS`):
+
+| `failedPages[].reasonCode` | Meaning |
+| --- | --- |
+| `admission-refused` | The model call policy does not admit the vision model for this request. |
+| `margin` | The price check refused the call (no known price for the route, or the call costs more than the page's option allows). |
+| `region` | No host for the model processes pages in an allowed region. |
+| `routing` | No host could take the request (every route excluded, or the fallback ladder ran out). |
+| `limit` | A page, attempt, share or spending budget stopped the read. |
+| `rejected` | The model answered and its output failed validation. |
+| `not-selected` | The page was skipped on purpose (blank or unconfirmed render, decoration, outside the read plan). |
+| `failed` | Anything else, such as a timeout or provider outage. |
+
+`reconciliationDecisions[].reasonCode` is `accepted`, `ocr-fallback`, `low-confidence`, `empty-output`, `unchanged`,
+`disagrees-with-ocr`, `invalid-page` or `rejected`. Stats recorded before these codes existed still show
+`Diagnostic details withheld.`; treat any code you do not know as `failed` (or `rejected`).
+
 
 ```bash
 curl --fail-with-body --silent --show-error \

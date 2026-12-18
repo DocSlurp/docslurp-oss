@@ -76,7 +76,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRefusalCause, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -115,7 +115,7 @@ import {
   type RoutedExecution,
 } from "../routing/runtime.js";
 import type { CanonicalDocument, PlanValidation, RoutePlan } from "@docslurp/shared";
-import { MIXED_SCAN_IMAGE_SIGNAL, tableLeakPageCap } from "@docslurp/shared";
+import { MIXED_SCAN_IMAGE_SIGNAL, tableLeakPageCap, visionPagePublicReason, visionReconciliationPublicReason, type VisionRefusalCause } from "@docslurp/shared";
 import { buildVisionPageFacts, recordPageFacts, type VisionPageOutcome } from "../pipeline/page-facts.js";
 import { VISUAL_CANDIDATE_STATS_KEY, type BBox } from "@docslurp/shared";
 import { chargeChartExports, chartExportCanSpend } from "../chart-export/billing.js";
@@ -1083,15 +1083,12 @@ export class VisionExtractStage implements Stage {
                 routingVersion: routingVersion(routingV2),
                 // Each page's Auto ladder rung and why (counts, limits and the first pages; the manifest keeps every page).
                 ...(needsVision.ladder ? { ladder: needsVision.ladder.summary } : {}),
-                failedPages: failedPages.map((page) => ({ pageNumber: page.pageNumber, reason: page.outcome, fallbackText: page.fallbackText || ocrFallbackPages.has(page.pageNumber) })),
+                // `reason` is the internal outcome (operators); `reasonCode` the stable public code shown in its place.
+                failedPages: publicVisionFailedPages(failedPages, ocrFallbackPages),
                 ...(ocrFallbackPages.size ? { ocrFallbackPages: [...ocrFallbackPages] } : {}),
                 visionGuard: guardStop?.reason ?? null,
                 reconciledPages: reconciliation.changedPages,
-                reconciliationDecisions: reconciliation.decisions.map((decision) => ({
-                  pageNumber: decision.pageNumber,
-                  outcome: decision.outcome,
-                  reason: decision.reason,
-                })),
+                reconciliationDecisions: publicVisionReconciliationDecisions(reconciliation.decisions),
               },
             };
           }),
@@ -1125,7 +1122,7 @@ export class VisionExtractStage implements Stage {
     // Sequential within the document so each read observes the latest spend and attempt state.
     for (const [pageNumber, region] of regions) {
       signal?.throwIfAborted();
-      const skip = (outcome: VisionPageSkip["outcome"]) => skips.set(pageNumber, { pageNumber, outcome, fallbackText: true });
+      const skip = (outcome: VisionPageSkip["outcome"], error?: unknown) => skips.set(pageNumber, { pageNumber, outcome, fallbackText: true, ...refusalCause(error) });
       if (isCostCapExceeded(state) || visionGuardFor(state).stop) {
         skip(visionGuardFor(state).stop?.reason ?? "cost-cap");
         continue;
@@ -1219,7 +1216,7 @@ export class VisionExtractStage implements Stage {
         rethrowIfTeardown(error);
         if (!isDocumentLevelFailure(error, signal)) throw error;
         const stop = findVisionGuardStop(error);
-        skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"));
+        skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"), error);
         console.warn(`[vision-extract] mixed raster region unavailable document=${document.id} page=${pageNumber} error=${toError(error).name}`);
       }
     }
@@ -1878,7 +1875,7 @@ export class VisionExtractStage implements Stage {
       const previous = executorOutcomes.get(pageNumber);
       // A guard stop or rejection says more than a generic failure on another region of the page.
       if (previous && previous.outcome !== "failed" && outcome === "failed") return;
-      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber) });
+      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...(stop ? {} : refusalCause(error)) });
     };
     const deps = routed.execution.requests.length > 0
       ? createProductionExecutorDeps({
@@ -2260,8 +2257,8 @@ export class VisionExtractStage implements Stage {
     pageOptions: { routed?: boolean; evidence?: ReturnType<VisionExtractStage["captionEvidence"]>; finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
-    const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"]): VisionPageSkip => {
-      const entry: VisionPageSkip = { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber) };
+    const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"], error?: unknown): VisionPageSkip => {
+      const entry: VisionPageSkip = { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...refusalCause(error) };
       pageOptions.skips?.set(pageNumber, entry);
       return entry;
     };
@@ -2543,7 +2540,7 @@ export class VisionExtractStage implements Stage {
           return { output: null, error: null, skip: skip(page.pageNumber, stop.reason) };
         }
         if (isVisionModelRefusal(error)) {
-          return { output: null, error: null, skip: skip(page.pageNumber, "model-refused") };
+          return { output: null, error: null, skip: skip(page.pageNumber, "model-refused", error) };
         }
         // A failed provider call was recorded by callVisionOnImage; anything else (download,
         // progress) is recorded here as a zero-cost attempt.
@@ -2557,7 +2554,7 @@ export class VisionExtractStage implements Stage {
         if (recovered) return { output: recovered, error: null, skip: null };
         if (!shouldFailOpenVisionError(error)) return { output: null, error, skip: null };
         // Fail open: the page keeps its native or OCR text, never the rejected model text.
-        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed") };
+        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed", error) };
       } finally {
         await cleanupTempFile(imagePath);
       }
@@ -3964,6 +3961,32 @@ export function buildFailedVisionAttemptUsage(args: {
       billable: false,
     },
   };
+}
+
+/** The refusal cause of a failed read's error, as an optional field of its VisionPageSkip. */
+function refusalCause(error: unknown): { cause?: VisionRefusalCause } {
+  const cause = error === undefined ? undefined : visionRefusalCause(error);
+  return cause ? { cause } : {};
+}
+
+/** The stage stats' `failedPages`: each page's internal outcome as `reason`, and its stable public code as `reasonCode`. */
+export function publicVisionFailedPages(failedPages: readonly VisionPageSkip[], ocrFallbackPages: ReadonlySet<number>) {
+  return failedPages.map((page) => ({
+    pageNumber: page.pageNumber,
+    reason: page.outcome,
+    reasonCode: visionPagePublicReason(page.outcome, page.cause),
+    fallbackText: page.fallbackText || ocrFallbackPages.has(page.pageNumber),
+  }));
+}
+
+/** The stage stats' `reconciliationDecisions`, each with the stable public code of its reason. */
+export function publicVisionReconciliationDecisions(decisions: readonly Pick<CanonicalReconciliationDecision, "pageNumber" | "outcome" | "reason">[]) {
+  return decisions.map((decision) => ({
+    pageNumber: decision.pageNumber,
+    outcome: decision.outcome,
+    reason: decision.reason,
+    reasonCode: visionReconciliationPublicReason(decision.outcome, decision.reason),
+  }));
 }
 
 export { isVisionModelRefusal } from "../tools/vision-runtime.js";
