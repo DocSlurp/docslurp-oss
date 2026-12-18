@@ -6,7 +6,7 @@
  *
  * Kill switch: WORKER_PAGE_FACTS=false skips recording entirely.
  */
-import { pageWordCount } from "@docslurp/shared";
+import { pageWordCount, type VisionRefusalCause } from "@docslurp/shared";
 import type { CommandRunner } from "../tools/runner.js";
 import { pdfImagesListFields } from "../lib/page-yield-evidence.js";
 import { DOPPLER_ENCODING_COUNTS_MAX, DOPPLER_FLAG_WORD_MAX } from "../lib/doppler-encoding-facts.js";
@@ -53,6 +53,8 @@ export interface VisionPageOutcome {
     | "model-refused";
   /** The page has usable native or OCR text to keep when vision gives nothing. */
   fallbackText: boolean;
+  /** For `model-refused` and `failed`: which refusal stopped the read (visionRefusalCause), when one did. */
+  cause?: VisionRefusalCause;
 }
 
 export function visionStatusForOutcome(outcome: VisionPageOutcome): PageVisionStatus {
