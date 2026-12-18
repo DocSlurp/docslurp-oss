@@ -168,6 +168,14 @@ export class WorkflowState {
    * of a completed stage reopens only the completion it read (run-ledger.ts, migration 20261217T2107).
    */
   stageAttemptTokens: Map<string, string | null> = new Map();
+  /**
+   * The token of the latest document stage this state started for each document (never read from the database). A
+   * checkpoint writes a document's file slots only while a stage row of that document still carries it
+   * (docslurp_attempt_slots, migration 20261217T2107): a delayed attempt's files never replace a later attempt's.
+   */
+  documentAttempts: Map<string, string> = new Map();
+  /** Every attempt token this state's startDocumentStage wrote: a restart of its own attempt takes its row back. */
+  mintedAttemptTokens: Set<string> = new Set();
   /** Set only through bindStore, which binds the page basis to the same store. */
   store?: CheckpointStore;
   /**

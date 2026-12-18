@@ -1050,6 +1050,12 @@ export async function repairFigureSlots(sql: Client, storage: Pick<FigureResumeS
   // their slots added in one transaction, so an expiry that dropped the rows and slots meanwhile is never undone.
   return await sql.begin(async (tx) => {
     await tx`select pg_advisory_xact_lock(hashtext(${`document-assets:${scope.documentId}`}))`;
+    // The run row next (as closeExpired takes them), FOR NO KEY UPDATE, the lock the writer below takes: its generation is
+    // read under the lock, so a rotation cannot come between the read and the write.
+    const [run] = await tx<{ execution_generation: string | null }[]>`
+      select execution_generation from project_runs where id = ${scope.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
+      for no key update`;
+    if (!run) return 0;
     const rows = await tx<{ asset_id: string; storage_key: string; has: boolean }[]>`
       select a.asset_id, a.storage_key, coalesce(r.artifacts ? (${scope.documentId} || ':doppler-figure:' || a.asset_id), false) as has
       from document_assets a join project_runs r on r.id = a.run_id and r.org_id = a.org_id and r.project_id = ${scope.projectId}
@@ -1060,11 +1066,9 @@ export async function repairFigureSlots(sql: Client, storage: Pick<FigureResumeS
     for (const row of rows) if (!row.has) missing[`${scope.documentId}:${dopplerFigureSlot(row.asset_id)}`] = storage.uri(row.storage_key);
     if (Object.keys(missing).length === 0) return 0;
     // Through the reference writer (migration 20261217T2101): only the missing slots are added (keep_existing) and recorded,
-    // as the run's own execution (the writer locks the run row and checks it). Not live-only: a completed run's figures are
-    // repaired too. No row lock here: the writer updates the row itself, and a locking clause would then skip it.
+    // as the run's own execution, read under the lock above. Not live-only: a completed run's figures are repaired too.
     const [written] = await tx<{ wrote: boolean }[]>`
-      select write_run_artifacts(r.id, ${tx.json(missing)}::jsonb, true, false, r.execution_generation) as wrote
-      from project_runs r where r.id = ${scope.runId} and r.org_id = ${scope.orgId} and r.project_id = ${scope.projectId}`;
+      select write_run_artifacts(${scope.runId}::text, ${tx.json(missing)}::jsonb, true, false, ${run.execution_generation}::text) as wrote`;
     return written?.wrote === true ? Object.keys(missing).length : 0;
   }) as number;
 }
