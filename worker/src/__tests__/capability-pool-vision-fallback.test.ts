@@ -92,7 +92,7 @@ afterEach(() => {
   resetPricingProviderForTests();
 });
 
-async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; automaticScanPage?: true; boundedTablePdf?: true; auto?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
+async function readPage(options: { pageRead?: boolean; visionModelFromProfile?: true; automaticScanPage?: true; boundedTableRead?: true; auto?: true; onPrepareImage?: () => Promise<void> } = {}, vision = visionConfigSchema.parse({ modelUri: LUNA })) {
   const dir = await mkdtemp(join(tmpdir(), "pool-vision-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, PNG);
@@ -162,7 +162,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
       automaticCallExpectedUse: (call) => { calls.push(call); return null; },
     });
     const vision = visionConfigSchema.parse({ ...defaultVisionConfig, prompt });
-    const { result } = await readPage({ auto: true, boundedTablePdf: true, pageRead: true, visionModelFromProfile: true }, vision);
+    const { result } = await readPage({ auto: true, boundedTableRead: true, pageRead: true, visionModelFromProfile: true }, vision);
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page" } });
     const readProfile = `compact-${prompt}-1200`;
     expect(calls).toEqual([

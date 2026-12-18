@@ -128,6 +128,26 @@ Auto renders the page image of a whole-page region (scan, text) at a long edge o
 (`DOCSLURP_AUTO_TABLE_READ_LONG_EDGE`, 256-4000, or `off` for the page's default render): fewer image tokens per read
 at a small cost in table fidelity. Other regions keep the default render.
 
+An uploaded single-frame image (PNG or JPEG) that the OCR engine read gets the same `scan` region over its whole frame when
+its OCR text reads like a flattened table. It has no page facts, so OCR rulings and Doppler facts play no part. By default
+the read sends the upload as it is, with the full prompt. With `DOCSLURP_AUTO_IMAGE_TABLE_READS=on` (default `off`; it
+changes nothing for PDF pages), an Auto read whose long edge is at most 1,200 px, with compact reads on
+(`DOCSLURP_AUTO_COMPACT_TABLES=on`) and an image downscale provider registered, is a compact read of the upload fitted to that
+edge:
+
+- The read is admitted first: the margin gate prices it under the image read profiles (`compact-*-image-1200`, which the
+  pricing provider may size with the fit's cost), then the run's cost cap and attempt guard admit the fit.
+- Only then does the image downscale provider fit the upload in its VM (`rasterFit.boundToEdge`: always, whatever the
+  upload's header says, a JPEG under its own cache key). The bound (`longEdgeBoundPx`) rests on the VM's validated output,
+  never on the customer's header. The worker never decodes the image.
+- The read is one request with at most 3,072 output tokens: no second request on an empty or cut-off answer, and no
+  second read on another host.
+- When the fit fails for any reason (VM capacity or creation, a refusal, a timeout), the read is not sent and the page keeps
+  its OCR text, with one warning; the stage does not fail or retry.
+
+Without a downscale provider, or with the flag off, the image keeps the read it had before. Multi-frame images (TIFF, GIF)
+and WebP get no image region.
+
 Each region is grown by 6 pt and read like a mixed raster region (VM render, isolated crop, the run's vision route and
 its attempt, spend and margin gates) with the `table-region` prompt: HTML tables, or an empty response when there is no
 table or the image is a figure, diagram, chart, chemical structure, illustration or photo. Only HTML tables are kept (up to

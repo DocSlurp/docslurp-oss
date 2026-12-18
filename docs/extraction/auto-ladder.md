@@ -11,7 +11,10 @@ ladder has three rungs:
 
 A page's rung comes from page triage (the classification artifact: each page's route and its `ocrDecision` signals) and
 from the text-layer trust signals that decide whether a page needs a read at all. Scanned PDF pages are read by the OCR
-engine during extraction, before triage; they count as `ocr`.
+engine during extraction, before triage; they count as `ocr`. An uploaded PNG or JPEG is read the same way, and its table
+gets a whole-frame table read ([page-routing-evidence.md](../page-routing-evidence.md), `scan` regions). With
+`DOCSLURP_AUTO_IMAGE_TABLE_READS=on` that read is the scanned page's compact read, of the image fitted to the same long edge
+in a VM once the read is admitted.
 
 ## Limits
 
