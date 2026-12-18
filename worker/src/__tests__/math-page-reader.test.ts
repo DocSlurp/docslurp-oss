@@ -131,6 +131,8 @@ describe("configuration", () => {
   it("parses DOCSLURP_MATH_PAGE_READER: off by default, on, a disable switch, anything else throws", () => {
     expect(mathPageReaderMode({})).toBe("off");
     expect(mathPageReaderMode({ DOCSLURP_MATH_PAGE_READER: "ON" })).toBe("on");
+    expect(mathPageReaderMode({ DOCSLURP_MATH_PAGE_READER: "warm" })).toBe("warm");
+    expect(assertMathPageReaderConfiguration({})).toBe("off");
     expect(mathPageReaderMode({ DOCSLURP_MATH_PAGE_READER: "on", DOCSLURP_DISABLE: "page-reader" })).toBe("off");
     expect(() => mathPageReaderMode({ DOCSLURP_MATH_PAGE_READER: "all" })).toThrow(/DOCSLURP_MATH_PAGE_READER/);
   });
@@ -245,6 +247,27 @@ describe("routing math pages", () => {
     expect(readBy(outputs, provider.id)).toEqual([3, 4, 5]);
     // Hosted reads of math pages keep their encoding-read budget.
     expect(h.hosted.filter((call) => call.page !== 1).every((call) => call.purpose === "encoding-read")).toBe(true);
+  });
+
+  it("in warm mode, sends jobs only to a reader already serving, and a miss sends the pages hosted", async () => {
+    vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "warm");
+    const seen: Array<boolean | undefined> = [];
+    const { provider } = reader(async (job) => {
+      seen.push(job.requireReady);
+      throw Object.assign(new Error("no ready sandbox"), { reason: "capacity" });
+    });
+    registerMath(provider);
+    expect(assertMathPageReaderConfiguration(process.env)).toBe("warm");
+    const document = pdf();
+    const h = harness();
+    const outputs = await extract(h, runState(document), document, [1, 2, 3, 4]);
+    expect(seen).toEqual([true]);
+    expect(readBy(outputs, provider.id)).toEqual([]);
+    expect(h.hosted.map((call) => call.page).sort()).toEqual([1, 2, 3, 4]);
+    // `on` leaves starts to the reader.
+    vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "on");
+    await extract(harness(), runState(pdf("doc-2"), { id: "run-2" }), pdf("doc-2"), [2]);
+    expect(seen).toEqual([true, undefined]);
   });
 
   it("is off by default: math pages stay on the hosted route", async () => {

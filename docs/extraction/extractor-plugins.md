@@ -182,7 +182,7 @@ At load the worker lists the capability as `vm-ocr` (`[extractor-plugins] loaded
 flag on and no provider (or `assertConfigured()` throwing), the worker refuses to start. Off by default.
 
 A plugin may also register a `mathPageImageReader`, a formula specialist with the same interface and validation, which
-`DOCSLURP_MATH_PAGE_READER=on` uses for math encoding reads only ([OCR, math page reader](ocr.md#math-page-reader)). It is
+`DOCSLURP_MATH_PAGE_READER=warm|on` uses for math encoding reads only ([OCR, math page reader](ocr.md#math-page-reader)). It is
 never filled by the general reader: with the flag on and no math reader registered, the worker refuses to start.
 
 - The provider receives a `PageImageReadJob` (`worker/src/extractors/plugins.ts`): `scope` (`orgId`, `runId`) and

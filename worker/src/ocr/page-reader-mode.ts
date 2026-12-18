@@ -273,17 +273,21 @@ export function assertVisionPageReaderConfiguration(env: NodeJS.ProcessEnv): Vis
  * (`mathPageImageReader`) before the run's hosted vision route. Shares the readers' per-document page budget and
  * organization daily cost cap; a page it does not return goes hosted as without it.
  */
-export const MATH_PAGE_READER_MODES = ["off", "on"] as const;
+export const MATH_PAGE_READER_MODES = ["off", "warm", "on"] as const;
 export type MathPageReaderMode = (typeof MATH_PAGE_READER_MODES)[number];
 export const MATH_PAGE_READER_METRIC = "math-page-reader";
 
-/** `DOCSLURP_MATH_PAGE_READER`: `off` (default, also unset) or `on`. Throws on anything else. */
+/**
+ * `DOCSLURP_MATH_PAGE_READER`: `off` (default, also unset); `warm`, jobs marked `requireReady` so the reader never starts
+ * or waits for a VM for math pages alone (they use one other routes keep ready, else the hosted route); or `on`, the
+ * reader's own start rules apply. Throws on anything else.
+ */
 export function mathPageReaderMode(env: NodeJS.ProcessEnv = process.env): MathPageReaderMode {
   const raw = env.DOCSLURP_MATH_PAGE_READER?.trim().toLowerCase();
   if (!raw || raw === "off") return "off";
-  if (raw !== "on") throw new Error(`DOCSLURP_MATH_PAGE_READER must be on or off; got ${JSON.stringify(raw)}`);
+  if (raw !== "on" && raw !== "warm") throw new Error(`DOCSLURP_MATH_PAGE_READER must be off, warm or on; got ${JSON.stringify(raw)}`);
   // DOCSLURP_DISABLE=page-reader (or `ai`) turns every page reader route off, this one included.
-  return switchDisabled(env, "page-reader") ? "off" : "on";
+  return switchDisabled(env, "page-reader") ? "off" : raw;
 }
 
 /**
@@ -310,14 +314,14 @@ export function assertMathPageReaderConfiguration(env: NodeJS.ProcessEnv): MathP
   if (mode === "off") return mode;
   const provider = mathPageImageReaderProvider();
   if (!provider) {
-    throw new Error("DOCSLURP_MATH_PAGE_READER=on needs a math page image reader plugin (mathPageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else");
+    throw new Error(`DOCSLURP_MATH_PAGE_READER=${mode} needs a math page image reader plugin (mathPageImageReader in DOCSLURP_EXTRACTOR_PLUGINS); refusing to start rather than read pages anywhere else`);
   }
   provider.assertConfigured();
   if (typeof provider.estimateJobCostCents !== "function") {
-    throw new Error("DOCSLURP_MATH_PAGE_READER=on needs a reader that estimates its job cost (estimateJobCostCents); refusing to start");
+    throw new Error(`DOCSLURP_MATH_PAGE_READER=${mode} needs a reader that estimates its job cost (estimateJobCostCents); refusing to start`);
   }
   console.log(
-    `[vision-extract] math-page-reader mode=on provider=${provider.id} orgs=${orgs ? orgs.size : "all"} maxPages=${ocrPageReaderMaxPages(env)} ` +
+    `[vision-extract] math-page-reader mode=${mode} provider=${provider.id} orgs=${orgs ? orgs.size : "all"} maxPages=${ocrPageReaderMaxPages(env)} ` +
       `orgDailyMaxCostCents=${ocrPageReaderOrgDailyMaxCostCents(env)} maxLongEdgePx=${provider.maxLongEdgePx ?? "default"} ` +
       `warmMinPages=${pageReaderWarmMinPages(provider, env) ?? "off"}`,
   );

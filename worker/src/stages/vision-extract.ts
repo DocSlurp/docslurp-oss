@@ -143,7 +143,7 @@ import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, rea
 import { imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
-import { MATH_PAGE_READER_METRIC, isMathEncodingRead, mathPageReaderFor } from "./math-page-reader.js";
+import { MATH_PAGE_READER_METRIC, isMathEncodingRead, mathPageReaderFor, mathPageReaderWarmOnly } from "./math-page-reader.js";
 import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
   releasePageReaderWarmReservation,
@@ -500,7 +500,7 @@ function countSelected(pages: readonly number[], selected: readonly number[]): n
 const LADDER_TASK_PLANS = new Map<string, Promise<Set<number>>>();
 
 /** A page reader route's usage metric, log tag and warm-summary route name (readPagesWithPageReader). */
-interface ReaderRouteUse { metric: string; logTag: string; route: string }
+interface ReaderRouteUse { metric: string; logTag: string; route: string; requireReady?: boolean }
 const VISION_READER_USE: ReaderRouteUse = { metric: VISION_PAGE_READER_METRIC, logTag: "[vision-extract] page-reader", route: "vision" };
 const MATH_READER_USE: ReaderRouteUse = { metric: MATH_PAGE_READER_METRIC, logTag: "[vision-extract] math-page-reader", route: "math" };
 
@@ -2443,7 +2443,7 @@ export class VisionExtractStage implements Stage {
       if (mathPages.length > 0) {
         const read = await this.readPagesWithPageReader(state, document, mathReader, mathPages, signal, (chunk, chunkSignal) => this.extractVisionPagesFromCache(
           state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, { ...pageOptions, pageReader: false },
-        ), MATH_READER_USE);
+        ), { ...MATH_READER_USE, requireReady: mathPageReaderWarmOnly() });
         completed.push(...read.outputs);
         const rest = missing.filter((page) => !read.handled.has(page));
         if (rest.length === 0) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
@@ -2923,7 +2923,8 @@ export class VisionExtractStage implements Stage {
             logTag: use.logTag,
             requireCostEstimate: true,
             // Warm start: sent only because the reader reported ready; the provider never boots a reader for this job.
-            ...(warm ? { requireReady: true } : {}),
+            // Or the route sends only to a reader already serving (DOCSLURP_MATH_PAGE_READER=warm).
+            ...(warm || use.requireReady ? { requireReady: true } : {}),
             ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
             // Kept as soon as it is validated: a later error in this batch never sends a read page to the hosted route too.
             onRead: (page, result) => {

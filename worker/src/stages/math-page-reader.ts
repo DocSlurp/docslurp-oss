@@ -5,8 +5,10 @@
  * registers as `mathPageImageReader` (extractors/plugins.ts), before the run's hosted vision route
  * (DOCSLURP_MATH_PAGE_READER; docs/extraction/ocr.md, "Math page reader").
  *
- * - Off unless the operator sets DOCSLURP_MATH_PAGE_READER=on. With it on, the worker refuses to start without a
- *   registered, ready math reader (page-reader-mode.ts); the general page reader is never used in its place.
+ * - Off unless the operator sets DOCSLURP_MATH_PAGE_READER. `warm` sends jobs only to a reader that is already serving
+ *   (requireReady: math pages alone never start or wait for a VM; few pages a document cannot repay a cold start);
+ *   `on` leaves starts to the reader's own rules. Either way the worker refuses to start without a registered, ready
+ *   math reader (page-reader-mode.ts); the general page reader is never used in its place.
  * - DOCSLURP_MATH_PAGE_READER_ORG_IDS scopes it to the named organizations (an evaluation organization while the reader is
  *   measured). Unset: every organization.
  * - The same run conditions as the vision page reader (vision-page-reader.ts hostedRouteReaderRefusal): a `standard`
@@ -30,6 +32,15 @@ import { hostedRouteReaderRefusal, type VisionPageReaderRefusal } from "./vision
 export { MATH_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
 
 export type MathPageReaderRefusal = VisionPageReaderRefusal | "org-not-selected";
+
+/** Whether math reader jobs may only use an already serving reader (`DOCSLURP_MATH_PAGE_READER=warm`). Never throws. */
+export function mathPageReaderWarmOnly(env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    return mathPageReaderMode(env) === "warm";
+  } catch {
+    return true;
+  }
+}
 
 /** Whether page triage authorized this page's read for its math encodings (the math reader's pages). */
 export function isMathEncodingRead(page: { ocrDecision?: { authorized?: boolean; signals: readonly string[] } | null }): boolean {
