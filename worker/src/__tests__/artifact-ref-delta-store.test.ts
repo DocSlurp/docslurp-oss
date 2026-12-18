@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type postgres from "postgres";
@@ -114,6 +116,9 @@ describe("artifact reference delta writer", () => {
 describe("artifact reference delta writer on a database before its migration", () => {
   it("checkpoints without the delta writer and records nothing (the table does not exist yet)", async () => {
     const old = await createMigratedDatabase({ stopBefore: "20261217T2100_document_artifact_refs" });
+    // Migrations deploy before workers: this worker's stage reads need the stage-write fences (attempt tokens) whatever
+    // else the database predates.
+    await old.exec(readFileSync(fileURLToPath(new URL("../../../server/db/migrations/20261217T2107_stage_write_fences.sql", import.meta.url)), "utf8"));
     const served = await serveOnRandomPort(old);
     const oldStore = new Store(`postgres://postgres@127.0.0.1:${served.port}/postgres`, 60_000, { poolMax: 1 });
     const oldSql = (oldStore as unknown as { sql: postgres.Sql<Record<string, unknown>> }).sql;

@@ -35,9 +35,9 @@ beforeAll(async () => {
     insert into "user"(id, name, email) values ('u1', 'A', 'a@x');
     insert into organizations(id, name, slug, created_by_user_id, worker_slots, credit_balance_cents) values ('o1', 'Org', 'org', 'u1', 8, 100000);
     insert into projects(id, org_id, user_id, name) values ('w', 'o1', 'u1', 'W');
-    insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, pages_total)
-      values (100, 'r1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'vision-extract', '${pipeline(null)}', 4, 8),
-             (100, 'r2', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'embed', '${pipeline(5)}', 4, 8);
+    insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, pages_total, execution_generation)
+      values (100, 'r1', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'vision-extract', '${pipeline(null)}', 4, 8, 'g-r1'),
+             (100, 'r2', 'o1', 'u1', 'w', 'bulk-upload', 'processing', 'embed', '${pipeline(5)}', 4, 8, 'g-r2');
     insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count) values
       ${DOCS.map((id) => `('${id}', 'o1', 'u1', 'w', 'r1', '${id}.pdf', 'application/pdf', 'raw/${id}', 'processing', 2)`).join(", ")},
       ${DOCS.map((id) => `('r2-${id}', 'o1', 'u1', 'w', 'r2', '${id}.pdf', 'application/pdf', 'raw/${id}', 'processing', 2)`).join(", ")};
@@ -75,7 +75,8 @@ const runtime = (attempt = 1, documentIds?: string[]) => ({
   progressFromProcessCpu: false,
   ...(documentIds ? { documentIds } : {}),
 });
-const input = (runId: string, stageName: string) => ({ stageName, runId, totalStages: 3, artifacts: {} });
+// As the workflow passes it: the run's own execution.
+const input = (runId: string, stageName: string) => ({ stageName, runId, executionGeneration: `g-${runId}`, totalStages: 3, artifacts: {} });
 
 describe("run cost cap figure", () => {
   it("equals the billed ledger total across every event kind, shards, a retried stage and duplicate inserts", { timeout: 60_000 }, async () => {
