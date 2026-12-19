@@ -199,16 +199,23 @@ const STAGE_BATCH = `
     (select stage_name from page order by document_id desc, stage_name desc limit 1) as last_stage,
     (select count(*) from page)::int as read, (select count(*) from inserted)::int as inserted`;
 
-// A run's documents whose own pii-detect completed on it (the document's current run): their epoch, where none is set.
+// One batch of a run's documents (by id after the cursor) whose own pii-detect completed on it (the document's current
+// run, in the run's organization and project): their epoch, where none is set. The run row first, as every writer.
 const EPOCH_BATCH = `
-  with updated as (
+  with run as materialized (select r.id, r.org_id, r.project_id from project_runs r where r.id = $1 for share),
+  page as materialized (
+    select d.id from documents d cross join run
+    where d.run_id = run.id and d.org_id = run.org_id and d.project_id = run.project_id and d.id > $2
+    order by d.id limit $3
+  ),
+  updated as (
     update documents d set pii_epoch = coalesce(s.attempt_token, '')
-    from document_run_stage_states s
-    where d.run_id = $1 and s.run_id = $1 and s.document_id = d.id and s.stage_name = 'pii-detect' and s.status = 'completed'
-      and d.pii_epoch is null
+    from page, document_run_stage_states s
+    where d.id = page.id and d.run_id = $1 and s.run_id = $1 and s.document_id = d.id and s.stage_name = 'pii-detect'
+      and s.status = 'completed' and d.pii_epoch is null
     returning 1
   )
-  select count(*)::int as updated from updated`;
+  select (select max(id) from page) as last, (select count(*) from page)::int as read, (select count(*) from updated)::int as updated`;
 
 async function inBatch(client, settings, sleep, text, params) {
   for (let attempt = 1; ; attempt += 1) {
@@ -273,7 +280,13 @@ export async function backfillArtifactRefs(client, { settings = backfillSettings
         }
         // The PII epoch of each document whose own scan completed on this run (its current run) under an earlier release:
         // the file proxy reads it once the run is deleted (documents.pii_epoch; later scans set it as they complete).
-        await inBatch(client, settings, sleep, EPOCH_BATCH, [id]);
+        let epochAfter = "";
+        for (;;) {
+          const row = await inBatch(client, settings, sleep, EPOCH_BATCH, [id, epochAfter, settings.batch]);
+          if (row.read < settings.batch || row.last === null) break;
+          epochAfter = row.last;
+          if (settings.pauseMs) await sleep(settings.pauseMs);
+        }
         await inBatch(client, settings, sleep,
           "update project_runs set artifact_refs_backfilled_at = now() where id = $1 and artifact_refs_backfilled_at is null returning id", [id]);
         runs += 1;

@@ -534,11 +534,12 @@ export async function loadExportArtifacts(sql: Sql, documents: ExportDocumentRow
   // Each document whose run's references are recorded (backfilled, or written by this release): the files vetted under
   // its current epoch, read once per document.
   const refs = await sql<Array<{ document_id: string; uri: string | null; vetted: boolean | null }>>`
-    with docs as (
+    with docs as materialized (
+      -- materialized: the epoch function runs once per document, not once per reference row.
       select x.id, docslurp_pii_epoch(x.id) as epoch
       from documents x
       join project_runs r on r.id = x.run_id and r.artifact_refs_backfilled_at is not null
-      where x.id = any(${sql.array(documents.map((row) => row.id))})
+      where x.id = any(${sql.array(documents.map((row) => row.id), 1009)}::text[])
     )
     select docs.id as document_id, v.uri, bool_or(coalesce(v.pii_token, '') = docs.epoch) as vetted
     from docs left join document_artifact_refs v on v.document_id = docs.id
@@ -555,33 +556,43 @@ export async function loadExportArtifacts(sql: Sql, documents: ExportDocumentRow
 
 let vettingReady: boolean | undefined;
 let vettingCheckedAt = 0;
+let vettingCheck: Promise<boolean> | undefined;
 
 /** Test hook: forget the once-per-process readiness check. */
 export function resetArtifactRefsVettingCheck(ready?: boolean): void {
   vettingReady = ready;
   vettingCheckedAt = 0;
+  vettingCheck = undefined;
 }
 
 /**
  * Whether exports hold files to the PII scan's vetting: the deploy's switch (DOCSLURP_FILE_PROXY_ARTIFACT_REFS, as the
  * file proxy) is on and every run's references are recorded. Checked once per process; a pending or failed check is
- * retried a minute later.
+ * retried a minute after it settles. Exports that arrive while the check runs wait for it (one shared query): none
+ * skips the vetting because another export's check is still in flight.
  */
 async function artifactRefsVettingEnabled(sql: Sql): Promise<boolean> {
   if (!["1", "true", "on"].includes((process.env.DOCSLURP_FILE_PROXY_ARTIFACT_REFS ?? "").trim().toLowerCase())) return false;
   if (vettingReady) return true;
+  if (vettingCheck) return await vettingCheck;
   if (Date.now() - vettingCheckedAt < 60_000) return false;
-  vettingCheckedAt = Date.now();
-  try {
-    const [row] = await sql<Array<{ pending: boolean }>>`
-      select to_regclass('public.document_artifact_refs') is null
-        or exists (select 1 from project_runs where artifact_refs_backfilled_at is null) as pending`;
-    vettingReady = row?.pending === false;
-  } catch (error) {
-    console.error(`[export] artifact references check failed (${error instanceof Error ? error.message : String(error)}); exporting as before references`);
-    vettingReady = false;
-  }
-  return vettingReady;
+  const check = (async () => {
+    try {
+      const [row] = await sql<Array<{ pending: boolean }>>`
+        select to_regclass('public.document_artifact_refs') is null
+          or exists (select 1 from project_runs where artifact_refs_backfilled_at is null) as pending`;
+      vettingReady = row?.pending === false;
+    } catch (error) {
+      console.error(`[export] artifact references check failed (${error instanceof Error ? error.message : String(error)}); exporting as before references`);
+      vettingReady = false;
+    } finally {
+      vettingCheckedAt = Date.now();
+      vettingCheck = undefined;
+    }
+    return vettingReady;
+  })();
+  vettingCheck = check;
+  return await check;
 }
 
 /**

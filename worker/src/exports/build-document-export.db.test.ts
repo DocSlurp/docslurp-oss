@@ -213,7 +213,11 @@ describe("buildDocumentExport", () => {
       // The Markdown slot still names a file written before the scan (no epoch); the HTML was vetted by it.
       await sql`insert into document_artifact_refs (document_id, slot, uri, run_id, pii_token) values
         ('doc-1', 'doc-1:markdown', 's3://bucket/md/doc-1.md', 'run', null),
-        ('doc-1', 'doc-1:html', 's3://bucket/html/doc-1.html', 'run', 'E')`;
+        ('doc-1', 'doc-1:html', 's3://bucket/html/doc-1.html', 'run', 'E'),
+        ('doc-1', 'doc-1:heatmap', 's3://bucket/heatmap/doc-1.json', 'run', null)`;
+      // A heatmap is not a scan input: it follows the outcome (clean here), not the epoch.
+      objects.set("heatmap/doc-1.json", text("{\"cells\":[]}"));
+      await sql`update project_runs set artifacts = artifacts || ${sql.json({ "doc-1:heatmap": "s3://bucket/heatmap/doc-1.json" })} where id = 'run'`;
       // The switch off (the deploy has not turned references on): exported as before references, the Markdown included.
       vi.stubEnv("DOCSLURP_FILE_PROXY_ARTIFACT_REFS", "");
       resetArtifactRefsVettingCheck();
@@ -229,19 +233,28 @@ describe("buildDocumentExport", () => {
       expect(markdownOf("exp-unvetted-pending")).toContain("# Q3 plan");
       await sql`update project_runs set artifact_refs_backfilled_at = now() where id = 'run'`;
       resetArtifactRefsVettingCheck();
+      // Two exports at once, the readiness check not yet made: the second waits for the first's check, never skipping
+      // the vetting while it is in flight.
       await queue("exp-vetted", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
-      await buildDocumentExport({ sql, storage: storage as never }, "exp-vetted");
-      const { files } = unzip("exp-vetted");
-      expect(Object.keys(files)).toContain("Q3 plan/outputs/html.html");
-      // The unvetted Markdown is withheld: the export falls back to the indexed (post-policy) page text.
-      expect(markdownOf("exp-vetted")).toBe("Page one\n\nPage two");
+      await queue("exp-vetted-2", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
+      await Promise.all([
+        buildDocumentExport({ sql, storage: storage as never }, "exp-vetted"),
+        buildDocumentExport({ sql, storage: storage as never }, "exp-vetted-2"),
+      ]);
+      for (const id of ["exp-vetted", "exp-vetted-2"]) {
+        const { files } = unzip(id);
+        expect(Object.keys(files)).toContain("Q3 plan/outputs/html.html");
+        expect(Object.keys(files)).toContain("Q3 plan/outputs/heatmap.json");
+        // The unvetted Markdown is withheld: the export falls back to the indexed (post-policy) page text.
+        expect(markdownOf(id)).toBe("Page one\n\nPage two");
+      }
     } finally {
       vi.unstubAllEnvs();
       resetArtifactRefsVettingCheck();
       await sql`delete from document_artifact_refs where document_id = 'doc-1'`;
       await sql`delete from document_run_stage_states where run_id = 'run' and document_id = 'doc-1'`;
       await sql`update documents set metadata = '{}', pii_epoch = null where id = 'doc-1'`;
-      await sql`update project_runs set pipeline = '{}' where id = 'run'`;
+      await sql`update project_runs set pipeline = '{}', artifacts = artifacts - 'doc-1:heatmap' where id = 'run'`;
     }
   });
 
