@@ -297,22 +297,31 @@ export const projectRunProgressModuleSchema = z.object({
   usageTotals: z.object({
     inputTokens: z.number().nonnegative().default(0),
     outputTokens: z.number().nonnegative().default(0),
-    /** Run cost: AI/API calls + per-page fees + worker compute. Storage and network are excluded. */
+    /** Run cost to the customer: the credits its usage charged (1 credit = 1 cent). */
     costCents: z.number().default(0),
+    /** Credits the run charged (1 credit = 1 cent), the same figure as costCents. */
+    creditsCents: z.number().optional(),
+    /** Credits charged by category (`pages`, `features`, `media`, `other`). */
+    creditBreakdown: z.record(z.string(), z.number()).optional(),
+    /**
+     * Operator only: what the run cost to serve (model calls, failed attempts included, plus compute), from
+     * `usageProviderCostCents`. Never sent to customers.
+     */
+    providerCostCents: z.number().optional(),
     /**
      * Billed spend: costCents without the unbilled worker-compute estimate.
      * What the run cost cap (`pipeline.maxCostCents`) is checked against.
      */
     billedCostCents: z.number().optional(),
-    /** AI and API provider calls (LLM, embeddings, vision, OCR services). */
+    /** Operator only: provider cost of model calls (LLM, embeddings, vision, OCR readers). */
     aiCostCents: z.number().optional(),
     /** Part of aiCostCents billed for pages our own models read, at the self-hosted price. */
     selfHostedCostCents: z.number().optional(),
     /** What those pages would have cost at the hosted-equivalent list price. */
     selfHostedListCents: z.number().optional(),
-    /** Per-page base fees. */
+    /** Credits charged for pages and per-document features. */
     feeCostCents: z.number().optional(),
-    /** Worker CPU/RAM/GPU time. An estimate from the worker's hourly rate unless compute is billed. */
+    /** Operator only: provider cost of compute (worker slots, parser and OCR VMs, GPU hosts), usually an estimate. */
     computeCostCents: z.number().optional(),
     /** True when computeCostCents is a rate-card estimate (`costSource: "estimate"`), not a billed charge. */
     computeEstimated: z.boolean().optional(),
