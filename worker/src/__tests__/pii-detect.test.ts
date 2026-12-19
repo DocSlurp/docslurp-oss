@@ -364,6 +364,39 @@ describe("piiPolicy redact_artifacts and summary evidence", () => {
     expect(source?.text).not.toContain(SSN);
   });
 
+  it("never rewrites, withholds or deletes a reprocessed copy's source files: it copies them (R21 HIGH-1)", async () => {
+    const ctx = setup("redact_artifacts");
+    const { storage, state, stage, documentId, sink } = ctx;
+    // A partial reprocess seeded the source document's files (another run's) into this document's slots.
+    const sourceRoot = "u1/run-0";
+    const reused: Record<string, string> = {};
+    for (const slot of ["markdown", "canonical-document", "html", "extraction-contract"]) {
+      const current = state.artifactLedger.readDocument(documentId, slot)!;
+      const key = current.replace("s3://test-bucket/u1/run-1/", `${sourceRoot}/`);
+      storage.objects.set(key, storage.objects.get(current.replace("s3://test-bucket/", ""))!);
+      state.artifactLedger.recordDocument(documentId, slot, storage.uri(key));
+      reused[slot] = key;
+    }
+    const evidenceKey = `${sourceRoot}/summary-evidence/doc-0.json`;
+    storage.objects.set(evidenceKey, JSON.stringify(buildSummaryEvidence({
+      text: `Jane ${SSN}`, pageCount: 2, documentId, sourceUri: storage.uri(reused.markdown!),
+    })));
+    state.artifactLedger.recordDocument(documentId, "summary-evidence", storage.uri(evidenceKey));
+    const before = new Map(Object.values(reused).map((key) => [key, storage.objects.get(key)]));
+
+    await stage.run(state);
+
+    // The source's files are untouched and still there; this document's slots name redacted copies of its own.
+    for (const [key, bytes] of before) expect(storage.objects.get(key), key).toBe(bytes);
+    expect(storage.objects.has(evidenceKey)).toBe(true);
+    for (const slot of [...Object.keys(reused), "summary-evidence"]) {
+      expect(state.artifactLedger.readDocument(documentId, slot), slot).toMatch(/^s3:\/\/test-bucket\/u1\/run-1\/pii\/doc-1\/[0-9a-f]{24}\//);
+    }
+    const outcome = sink.outcomes[0]!.outcome;
+    expect(outcome.redacted).toBe(true);
+    for (const key of [...Object.values(reused), evidenceKey]) expect(outcome.withheldArtifactUris, key).not.toContain(storage.uri(key));
+  });
+
   it("deletes the evidence when the redacted markdown cannot be read back", async () => {
     const { storage, state, stage, document, documentId, prefix, evidenceKey } = withEvidence();
     // Markdown slot points at a non-UTF-8 object: there is no text to rebuild from.

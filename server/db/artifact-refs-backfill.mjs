@@ -199,6 +199,17 @@ const STAGE_BATCH = `
     (select stage_name from page order by document_id desc, stage_name desc limit 1) as last_stage,
     (select count(*) from page)::int as read, (select count(*) from inserted)::int as inserted`;
 
+// A run's documents whose own pii-detect completed on it (the document's current run): their epoch, where none is set.
+const EPOCH_BATCH = `
+  with updated as (
+    update documents d set pii_epoch = coalesce(s.attempt_token, '')
+    from document_run_stage_states s
+    where d.run_id = $1 and s.run_id = $1 and s.document_id = d.id and s.stage_name = 'pii-detect' and s.status = 'completed'
+      and d.pii_epoch is null
+    returning 1
+  )
+  select count(*)::int as updated from updated`;
+
 async function inBatch(client, settings, sleep, text, params) {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -260,6 +271,9 @@ export async function backfillArtifactRefs(client, { settings = backfillSettings
           stageCursor = [row.last_document, row.last_stage];
           if (settings.pauseMs) await sleep(settings.pauseMs);
         }
+        // The PII epoch of each document whose own scan completed on this run (its current run) under an earlier release:
+        // the file proxy reads it once the run is deleted (documents.pii_epoch; later scans set it as they complete).
+        await inBatch(client, settings, sleep, EPOCH_BATCH, [id]);
         await inBatch(client, settings, sleep,
           "update project_runs set artifact_refs_backfilled_at = now() where id = $1 and artifact_refs_backfilled_at is null returning id", [id]);
         runs += 1;

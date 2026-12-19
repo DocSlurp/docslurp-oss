@@ -3,11 +3,11 @@ import path from "node:path";
 
 import { strFromU8, unzipSync } from "fflate";
 import postgres from "postgres";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
-import { artifactExportPath, buildDocumentExport } from "./build-document-export.js";
+import { artifactExportPath, buildDocumentExport, resetArtifactRefsVettingCheck } from "./build-document-export.js";
 
 let db: Awaited<ReturnType<typeof createMigratedDatabase>>;
 let server: Awaited<ReturnType<typeof serveOnRandomPort>>["server"];
@@ -202,9 +202,10 @@ describe("buildDocumentExport", () => {
     await sql`update documents set metadata = '{}' where id = 'doc-1'`;
   });
 
-  it("never exports a file the completed scan did not vet, as the file proxy (R21 Fable A)", async () => {
+  it("never exports a file the completed scan did not vet once references decide; exports as before them until then (R21)", async () => {
     const policy = { piiPolicy: { enabled: true, patterns: ["ssn"], action: "redact_artifacts", allowlistPatterns: [] } };
     await sql`update project_runs set pipeline = ${sql.json(policy)} where id = 'run'`;
+    const markdownOf = (id: string) => strFromU8(unzip(id).files["Q3 plan/Q3 plan.md"]!);
     try {
       await sql`update documents set metadata = ${sql.json({ pii: { scope: "none", action: "redact_artifacts", pageCount: 2, withheldArtifactUris: [] } })} where id = 'doc-1'`;
       await sql`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempt_token, artifact_uri)
@@ -213,13 +214,30 @@ describe("buildDocumentExport", () => {
       await sql`insert into document_artifact_refs (document_id, slot, uri, run_id, pii_token) values
         ('doc-1', 'doc-1:markdown', 's3://bucket/md/doc-1.md', 'run', null),
         ('doc-1', 'doc-1:html', 's3://bucket/html/doc-1.html', 'run', 'E')`;
+      // The switch off (the deploy has not turned references on): exported as before references, the Markdown included.
+      vi.stubEnv("DOCSLURP_FILE_PROXY_ARTIFACT_REFS", "");
+      resetArtifactRefsVettingCheck();
+      await queue("exp-unvetted-off", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
+      await buildDocumentExport({ sql, storage: storage as never }, "exp-unvetted-off");
+      expect(markdownOf("exp-unvetted-off")).toContain("# Q3 plan");
+      // On, but a run still waits for the references backfill: as before references too.
+      vi.stubEnv("DOCSLURP_FILE_PROXY_ARTIFACT_REFS", "on");
+      resetArtifactRefsVettingCheck();
+      await sql`update project_runs set artifact_refs_backfilled_at = null where id = 'run'`;
+      await queue("exp-unvetted-pending", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
+      await buildDocumentExport({ sql, storage: storage as never }, "exp-unvetted-pending");
+      expect(markdownOf("exp-unvetted-pending")).toContain("# Q3 plan");
+      await sql`update project_runs set artifact_refs_backfilled_at = now() where id = 'run'`;
+      resetArtifactRefsVettingCheck();
       await queue("exp-vetted", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
       await buildDocumentExport({ sql, storage: storage as never }, "exp-vetted");
       const { files } = unzip("exp-vetted");
       expect(Object.keys(files)).toContain("Q3 plan/outputs/html.html");
       // The unvetted Markdown is withheld: the export falls back to the indexed (post-policy) page text.
-      expect(strFromU8(files["Q3 plan/Q3 plan.md"]!)).toBe("Page one\n\nPage two");
+      expect(markdownOf("exp-vetted")).toBe("Page one\n\nPage two");
     } finally {
+      vi.unstubAllEnvs();
+      resetArtifactRefsVettingCheck();
       await sql`delete from document_artifact_refs where document_id = 'doc-1'`;
       await sql`delete from document_run_stage_states where run_id = 'run' and document_id = 'doc-1'`;
       await sql`update documents set metadata = '{}', pii_epoch = null where id = 'doc-1'`;

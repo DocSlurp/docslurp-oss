@@ -9,6 +9,7 @@ import {
   isPageImageReferenceBlock,
   isPageImageWithheld,
   piiPolicyWithholds,
+  slotOutsideScanEpoch,
   piiWholeDocumentServable,
   piiScanPendingPageText,
   withoutPendingScan,
@@ -238,7 +239,8 @@ export async function* documentExportEntries(
       if (piiState.scope === "document" || (page !== null && isPageImageWithheld(piiState, page)) || (page === null && !wholeServable)) withheld.add(uri);
       // As the file proxy: under a withholding policy, a file without a page is exported only when the completed scan
       // vetted it (a file written before the scan, or by a stale attempt, that the slot still names is not).
-      else if (page === null && row.vetted_uris && row.pii_detect_completed === true && piiPolicyWithholds(row.pii_policy) && !row.vetted_uris.has(uri)) withheld.add(uri);
+      else if (page === null && row.vetted_uris && row.pii_detect_completed === true && piiPolicyWithholds(row.pii_policy)
+        && !slotOutsideScanEpoch(slot.slice(prefix.length)) && !row.vetted_uris.has(uri)) withheld.add(uri);
     }
     const completed = row.status === "completed";
     const artifacts = completed
@@ -526,23 +528,60 @@ export async function loadExportArtifacts(sql: Sql, documents: ExportDocumentRow
     byDocument.set(document_id, map);
   }
   for (const row of documents) row.artifacts = byDocument.get(row.id) ?? null;
-  // Each document's references (migration 20261217T2100), where it has any: the files vetted under its current epoch.
-  const [{ present } = { present: false }] = await sql<Array<{ present: boolean }>>`select to_regclass('public.document_artifact_refs') is not null as present`;
-  if (!present) return;
-  const refs = await sql<Array<{ document_id: string; uri: string; vetted: boolean }>>`
-    select v.document_id, v.uri, bool_or(coalesce(v.pii_token, '') = e.epoch) as vetted
-    from document_artifact_refs v
-    cross join lateral (select docslurp_pii_epoch(v.document_id) as epoch) e
-    where v.document_id = any(${sql.array(documents.map((row) => row.id))})
-    group by v.document_id, v.uri
+  // Only once the deploy decides files from references (the file proxy's switch, DOCSLURP_FILE_PROXY_ARTIFACT_REFS, and
+  // every run backfilled): until then exports behave as before references, and make no query for them.
+  if (!(await artifactRefsVettingEnabled(sql))) return;
+  // Each document whose run's references are recorded (backfilled, or written by this release): the files vetted under
+  // its current epoch, read once per document.
+  const refs = await sql<Array<{ document_id: string; uri: string | null; vetted: boolean | null }>>`
+    with docs as (
+      select x.id, docslurp_pii_epoch(x.id) as epoch
+      from documents x
+      join project_runs r on r.id = x.run_id and r.artifact_refs_backfilled_at is not null
+      where x.id = any(${sql.array(documents.map((row) => row.id))})
+    )
+    select docs.id as document_id, v.uri, bool_or(coalesce(v.pii_token, '') = docs.epoch) as vetted
+    from docs left join document_artifact_refs v on v.document_id = docs.id
+    group by docs.id, v.uri
   `;
   const vetted = new Map<string, Set<string>>();
   for (const ref of refs) {
     const set = vetted.get(ref.document_id) ?? new Set<string>();
-    if (ref.vetted) set.add(ref.uri);
+    if (ref.uri && ref.vetted) set.add(ref.uri);
     vetted.set(ref.document_id, set);
   }
   for (const row of documents) row.vetted_uris = vetted.get(row.id) ?? null;
+}
+
+let vettingReady: boolean | undefined;
+let vettingCheckedAt = 0;
+
+/** Test hook: forget the once-per-process readiness check. */
+export function resetArtifactRefsVettingCheck(ready?: boolean): void {
+  vettingReady = ready;
+  vettingCheckedAt = 0;
+}
+
+/**
+ * Whether exports hold files to the PII scan's vetting: the deploy's switch (DOCSLURP_FILE_PROXY_ARTIFACT_REFS, as the
+ * file proxy) is on and every run's references are recorded. Checked once per process; a pending or failed check is
+ * retried a minute later.
+ */
+async function artifactRefsVettingEnabled(sql: Sql): Promise<boolean> {
+  if (!["1", "true", "on"].includes((process.env.DOCSLURP_FILE_PROXY_ARTIFACT_REFS ?? "").trim().toLowerCase())) return false;
+  if (vettingReady) return true;
+  if (Date.now() - vettingCheckedAt < 60_000) return false;
+  vettingCheckedAt = Date.now();
+  try {
+    const [row] = await sql<Array<{ pending: boolean }>>`
+      select to_regclass('public.document_artifact_refs') is null
+        or exists (select 1 from project_runs where artifact_refs_backfilled_at is null) as pending`;
+    vettingReady = row?.pending === false;
+  } catch (error) {
+    console.error(`[export] artifact references check failed (${error instanceof Error ? error.message : String(error)}); exporting as before references`);
+    vettingReady = false;
+  }
+  return vettingReady;
 }
 
 /**

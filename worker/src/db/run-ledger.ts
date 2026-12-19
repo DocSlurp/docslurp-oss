@@ -2819,14 +2819,19 @@ export class PostgresRunLedger implements CheckpointStore {
       .filter(([key]) => key.startsWith(prefix)));
     if (Object.keys(delta).length === 0 || !(await this.hasArtifactWriter(client))) return { written: {}, dropped: [] };
     const generation = writerGeneration(state);
-    const [row] = await client<{ dropped: string | null }[]>`
-      select current_setting('docslurp.artifact_dropped', true) as dropped
+    // Not live_only: the completion in this transaction already holds the run (FOR NO KEY UPDATE) under this execution and
+    // passed the stage-write check, which lets a stage in flight finish under cancel_requested. The flush lands with the
+    // completion or neither does: a write that took no slot it was not told to drop rolls the completion back.
+    const [row] = await client<{ dropped: string | null; wrote: boolean }[]>`
+      select current_setting('docslurp.artifact_dropped', true) as dropped, w.wrote
       from (
-        select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, false, true, ${generation}::text) as wrote
+        select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, false, false, ${generation}::text) as wrote
         from (select set_config('docslurp.artifact_attempts', ${JSON.stringify(slotAttemptsFor(state, delta))}::text, true)) attempts
         offset 0
       ) w`.catch((error: unknown) => { throw asStaleExecution(error); });
-    return { written: delta, dropped: droppedSlotList(row?.dropped) };
+    const dropped = droppedSlotList(row?.dropped);
+    if (row?.wrote !== true && Object.keys(delta).some((slot) => !dropped.includes(slot))) throw new StaleExecutionError();
+    return { written: delta, dropped };
   }
 
   private async hasArtifactWriter(client: Sql<Record<string, unknown>> = this.sql): Promise<boolean> {

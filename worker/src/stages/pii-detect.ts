@@ -595,13 +595,20 @@ export class PiiDetectStage implements Stage {
     const attemptToken = state.stageAttemptToken(document.id, this.name);
     const attempt: PiiScanAttempt = { token: attemptToken, generation: state.executionGeneration ?? null };
     const scanRoot = `${runArtifactRoot(state.run, document.userId)}/pii/${document.id}/${scanAttemptKeyId(attemptToken)}`;
+    // The only store view that may write under this attempt's folder (tools/storage.ts refuses every other writer there).
+    const scanStorage = typeof this.storage.forScanRoot === "function" ? this.storage.forScanRoot(scanRoot) : this.storage;
     const redactedArtifacts: string[] = [];
     const servableUris = new Set<string>();
     const replacedUris = new Set<string>();
+    // A file another run wrote (a reprocessed copy reuses its source document's files, seeded into this run's slots): this
+    // scan never rewrites, withholds or deletes it. The source document's own scan decides it; this one only points its
+    // own slot at its copy. This run's files are under its artifact root.
+    const runRoot = `${runArtifactRoot(state.run, document.userId)}/`;
+    const ownFile = (keyOrUri: string) => (keyFromStorageUri(keyOrUri, this.storage.bucket) ?? keyOrUri).startsWith(runRoot);
     const repoint = (slot: string, artifact: { key: string } | null, copyKey: string) => {
       const previous = ledger.read(slot);
-      if (previous) replacedUris.add(previous);
-      if (artifact) replacedUris.add(this.storage.uri(artifact.key));
+      if (previous && ownFile(previous)) replacedUris.add(previous);
+      if (artifact && ownFile(artifact.key)) replacedUris.add(this.storage.uri(artifact.key));
       const uri = this.storage.uri(copyKey);
       ledger.record(slot, uri);
       servableUris.add(uri);
@@ -619,12 +626,12 @@ export class PiiDetectStage implements Stage {
         next = withholding
           ? applyPlanToCanonical(plan, canonicalResult.document, new Set([...canonicalResult.changedBlockIndexes, ...mappedBlocks.keys()]))
           : redactMappedValues(canonicalResult.document, mapped);
-        await this.storage.putJson(canonical.key, next);
+        if (ownFile(canonical.key)) await this.storage.putJson(canonical.key, next);
         redactedArtifacts.push(canonical.slot);
       }
       if (copies) {
         const key = `${scanRoot}/canonical.json`;
-        await this.storage.putJson(key, next);
+        await scanStorage.putJson(key, next);
         repoint(`${document.id}:${canonical.slot}`, canonical, key);
       }
     }
@@ -635,13 +642,13 @@ export class PiiDetectStage implements Stage {
         currentMarkdown = plan.scope === "pages"
           ? withholdPagesThenRedact(markdown.text, new Set(plan.pages), (page) => scan(page).redacted, markdownResult.matches, plan.pageTypes)
           : withholding ? applyPlanToText(plan, markdown.text, markdownResult.matches) : markdownResult.redacted;
-        await this.storage.streamText(markdown.key, currentMarkdown, markdown.contentType);
+        if (ownFile(markdown.key)) await this.storage.streamText(markdown.key, currentMarkdown, markdown.contentType);
         redactedArtifacts.push(markdown.slot);
       }
       // Plain text, never a manifest: every reader of the slot takes a key that does not end in .json as the text itself.
       if (copies) {
         const key = `${scanRoot}/markdown.md`;
-        await this.storage.streamText(key, currentMarkdown ?? markdown.text, markdown.contentType);
+        await scanStorage.streamText(key, currentMarkdown ?? markdown.text, markdown.contentType);
         repoint(`${document.id}:${markdown.slot}`, markdown, key);
       }
     }
@@ -650,11 +657,11 @@ export class PiiDetectStage implements Stage {
       let text = html.text;
       if (redacted && htmlResult.matches.length > 0) {
         text = htmlResult.redacted;
-        await this.storage.streamText(html.key, text, html.contentType);
+        if (ownFile(html.key)) await this.storage.streamText(html.key, text, html.contentType);
         redactedArtifacts.push(html.slot);
       }
       const key = `${scanRoot}/document.html`;
-      await this.storage.streamText(key, text, html.contentType);
+      await scanStorage.streamText(key, text, html.contentType);
       repoint(`${document.id}:html`, html, key);
     }
     if (contract && contractResult) {
@@ -663,12 +670,12 @@ export class PiiDetectStage implements Stage {
         next = plan.scope === "pages"
           ? applyPlanToJson(plan, contractResult.value, isStructuralKey)
           : plan.scope === "sections" ? applySectionsToContract(contract.value, contractResult.value, scan) : contractResult.value;
-        await this.storage.putJson(contract.key, next);
+        if (ownFile(contract.key)) await this.storage.putJson(contract.key, next);
         redactedArtifacts.push(contract.slot);
       }
       if (copies) {
         const key = `${scanRoot}/contract.json`;
-        await this.storage.putJson(key, next);
+        await scanStorage.putJson(key, next);
         repoint(`${document.id}:${contract.slot}`, contract, key);
       }
     }
@@ -678,7 +685,7 @@ export class PiiDetectStage implements Stage {
       currentMarkdown = plan.scope === "pages"
         ? withholdPagesThenRedact(fallbackText!, new Set(plan.pages), (page) => scan(page).redacted, fallbackResult.matches, plan.pageTypes)
         : withholding ? applyPlanToText(plan, fallbackText!, fallbackResult.matches) : fallbackResult.redacted;
-      await this.storage.streamText(key, currentMarkdown, "text/markdown");
+      await scanStorage.streamText(key, currentMarkdown, "text/markdown");
       repoint(`${document.id}:markdown`, null, key);
       redactedArtifacts.push("markdown");
     }
@@ -689,14 +696,14 @@ export class PiiDetectStage implements Stage {
     const evidenceBefore = copies ? ledger.readDocument(document.id, "summary-evidence") : undefined;
     const evidence = copies && (currentMarkdown !== null || rewrite)
       ? await refreshSummaryEvidence({
-          storage: this.storage, ledger, document,
+          storage: scanStorage, ledger, document,
           text: currentMarkdown, sourceUri: ledger.readDocument(document.id, "markdown"), textIsStored: currentMarkdown !== null,
-          targetKey: `${scanRoot}/summary-evidence.json`, deletePrevious: rewrite,
+          targetKey: `${scanRoot}/summary-evidence.json`, deletePrevious: rewrite && evidenceBefore !== undefined && ownFile(evidenceBefore),
         })
       : "absent";
     // The pre-scan evidence is never vetted: rebuilt, deleted, or (no text to rebuild from) naming a Markdown URI the slot
     // no longer holds, which the summary ignores.
-    if (evidenceBefore) replacedUris.add(evidenceBefore);
+    if (evidenceBefore && ownFile(evidenceBefore)) replacedUris.add(evidenceBefore);
     if (evidence !== "absent" && rewrite) redactedArtifacts.push("summary-evidence");
     // The originals the copies replaced: withheld by the outcome below (the copies are not).
     for (const uri of servableUris) replacedUris.delete(uri);
@@ -788,7 +795,7 @@ export class PiiDetectStage implements Stage {
     // Under the attempt's key too: a zombie scan's report never replaces this one, and each completion changes the stage
     // row's output, so the stage trigger records the document's epoch on it (documents.pii_epoch, migration 20261217T2107).
     const artifactKey = `${scanRoot}/detections.json`;
-    await this.storage.putJson(artifactKey, artifact);
+    await scanStorage.putJson(artifactKey, artifact);
 
     return {
       artifactUri: this.storage.uri(artifactKey),

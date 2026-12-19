@@ -14,6 +14,7 @@ import {
   collectOrphanedStorageKeys,
   keyFromStorageUri,
   sourceStorageKey,
+  ScanRootWriteRefused,
 } from "../tools/storage.js";
 import { parseLanceDbUri, parseStorageUri } from "@docslurp/shared";
 
@@ -108,6 +109,27 @@ describe("ArtifactStore object inspection", () => {
       temporalTlsClientKeyPath: null,
     });
   }
+
+  it("refuses every write under a PII scan attempt's folder but that attempt's own view's (R21 HIGH-4)", async () => {
+    const store = createStore();
+    const send = vi.fn().mockResolvedValue({});
+    (store as unknown as { client: { send: typeof send } }).client = { send };
+    const root = "u1/run-1/pii/doc-1/0123456789abcdef01234567";
+    const other = "u1/run-1/pii/doc-1/fedcba9876543210fedcba98";
+    await expect(store.putJson(`${root}/summary-evidence.json`, {})).rejects.toThrow(ScanRootWriteRefused);
+    await expect(store.streamText(`${root}/markdown.md`, "x")).rejects.toThrow(ScanRootWriteRefused);
+    await expect(store.putBytesIfAbsent(`${root}/x`, Buffer.from("x"), "text/plain")).rejects.toThrow(ScanRootWriteRefused);
+    expect(() => store.createMultipartUploadStream(`${root}/x`, "text/plain")).toThrow(ScanRootWriteRefused);
+    const view = store.forScanRoot(root);
+    await expect(view.putJson(`${other}/summary-evidence.json`, {})).rejects.toThrow(ScanRootWriteRefused);
+    expect(send).not.toHaveBeenCalled();
+    await view.putJson(`${root}/summary-evidence.json`, {});
+    await view.streamText(`${root}/markdown.md`, "x");
+    // Everything else writes as before, through either.
+    await store.putJson("u1/run-1/summary-evidence/doc-1.json", {});
+    await view.putJson("u1/run-1/pii/doc-1.json", {});
+    expect(send).toHaveBeenCalledTimes(4);
+  });
 
   it("bounds range reads and rejects ignored, oversized or incomplete responses", async () => {
     const store = createStore();

@@ -465,6 +465,27 @@ describe.skipIf(!url)("PII epoch fences", () => {
       .toBe(await pg<{ e: string }[]>`select docslurp_pii_epoch(${doc}) as e`.then((rows) => rows[0]!.e));
   }, 30_000);
 
+  it("a scan that finishes while its run's cancel is requested completes with its slots, or not at all (R21 adversarial MED-1)", async () => {
+    await inActivity("extract-1", 1_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "extract-markdown");
+      state.artifactLedger.record(`${doc}:markdown`, file("v1-unredacted.md"));
+      await store.completeDocumentStage(state, doc, "extract-markdown", file("v1-unredacted.md"), {});
+      await store.updateProgress(state);
+    });
+    await inActivity("pii", 2_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "pii-detect");
+      state.artifactLedger.record(`${doc}:markdown`, file("v1-scanned.md"));
+      // The cancel lands while the scan is in flight: a stage in flight may still finish.
+      await pg`update project_runs set control_state = 'cancel_requested' where id = ${run}`;
+      await store.completeDocumentStage(state, doc, "pii-detect", file(`pii/${doc}/c/detections.json`), {});
+    });
+    expect((await pg`select status from document_run_stage_states where run_id = ${run} and document_id = ${doc} and stage_name = 'pii-detect'`)[0]).toEqual({ status: "completed" });
+    expect(await runArtifacts()).toMatchObject({ [`${doc}:markdown`]: file("v1-scanned.md") });
+    expect(await servable(file("v1-scanned.md"))).toBe(true);
+  }, 30_000);
+
   it("a pass that skips a completed stage and then runs a post-scan stage keeps the scan's copy in the slot (R21 Fable B)", async () => {
     await inActivity("extract-1", 1_000, async () => {
       const state = await load();

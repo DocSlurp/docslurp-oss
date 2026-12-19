@@ -1,7 +1,7 @@
 import type { Document } from "../models.js";
 import type { DocumentArtifactLedger } from "../pipeline/artifact-ledger.js";
 import { buildPageOffsetsJsonl, pageOffsetsKey } from "../lib/page-offsets.js";
-import { keyFromStorageUri, type ArtifactStore } from "../tools/storage.js";
+import { keyFromStorageUri, SCAN_ROOT_KEY, type ArtifactStore } from "../tools/storage.js";
 import { buildSummaryEvidence } from "./summary-evidence.js";
 
 /**
@@ -71,7 +71,11 @@ export async function refreshSummaryEvidence(args: {
   if (!evidenceUri) return "absent";
   const previous = keyFromStorageUri(evidenceUri, args.storage.bucket);
   if (!previous) throw new Error("Summary evidence must be in the configured bucket");
-  const key = args.text !== null && args.sourceUri && args.targetKey ? args.targetKey : previous;
+  // A pre-scan stage refreshing evidence that the PII scan copied into its own folder writes the document's ordinary key
+  // instead (unvetted until a scan reads it): the scan's copy is never rewritten in place, and the store refuses it.
+  const scanCopy = SCAN_ROOT_KEY.exec(previous);
+  const ownKey = scanCopy ? `${previous.slice(0, scanCopy.index)}${scanCopy[1]}summary-evidence/${args.document.id}.json` : previous;
+  const key = args.text !== null && args.sourceUri && args.targetKey ? args.targetKey : ownKey;
   if (args.text !== null && args.sourceUri) {
     await args.storage.putJson(key, buildSummaryEvidence({
       text: args.text, pageCount: args.document.pageCount,
