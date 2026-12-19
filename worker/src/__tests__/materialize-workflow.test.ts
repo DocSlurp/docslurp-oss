@@ -1113,8 +1113,11 @@ describe("runMaterializeRange activity", () => {
           await db.exec(ownerSql);
           const ledger = m1Ledger();
           await runMaterializeRange(ocrDeps(), input("m2", [4]));
-          // The original run wakes up and tries to persist its buffered Rich read: m2 owns the page now.
-          expect(await recordMaterializedPageFee(sql, "m1", "d1", [4], { ledger })).toBe(0);
+          // The original run wakes up and tries to persist its buffered Rich read: m2 owns the page now. An ended run is
+          // refused outright (migration 0205); either way its read stays provider usage.
+          const late = recordMaterializedPageFee(sql, "m1", "d1", [4], { ledger });
+          if (_label === "terminal") await expect(late).rejects.toMatchObject({ code: "55000" });
+          else expect(await late).toBe(0);
           expect(ledger.snapshot()).toEqual([]);
           expect(await charges()).toEqual([{ run_id: "m2", metric: "ingest-page-fast", page: 4, amount: 1 }]);
           expect((await pageRows()).find((r) => r.page_number === 4)?.fee_billed_run).toBe("m2");
