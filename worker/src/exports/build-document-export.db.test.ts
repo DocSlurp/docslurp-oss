@@ -202,6 +202,31 @@ describe("buildDocumentExport", () => {
     await sql`update documents set metadata = '{}' where id = 'doc-1'`;
   });
 
+  it("never exports a file the completed scan did not vet, as the file proxy (R21 Fable A)", async () => {
+    const policy = { piiPolicy: { enabled: true, patterns: ["ssn"], action: "redact_artifacts", allowlistPatterns: [] } };
+    await sql`update project_runs set pipeline = ${sql.json(policy)} where id = 'run'`;
+    try {
+      await sql`update documents set metadata = ${sql.json({ pii: { scope: "none", action: "redact_artifacts", pageCount: 2, withheldArtifactUris: [] } })} where id = 'doc-1'`;
+      await sql`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempt_token, artifact_uri)
+        values ('run', 'doc-1', 'pii-detect', 'completed', 'E', 's3://bucket/pii/doc-1/E/detections.json')`;
+      // The Markdown slot still names a file written before the scan (no epoch); the HTML was vetted by it.
+      await sql`insert into document_artifact_refs (document_id, slot, uri, run_id, pii_token) values
+        ('doc-1', 'doc-1:markdown', 's3://bucket/md/doc-1.md', 'run', null),
+        ('doc-1', 'doc-1:html', 's3://bucket/html/doc-1.html', 'run', 'E')`;
+      await queue("exp-vetted", { documentId: "doc-1", content: "all", filename: "Q3 plan.zip" });
+      await buildDocumentExport({ sql, storage: storage as never }, "exp-vetted");
+      const { files } = unzip("exp-vetted");
+      expect(Object.keys(files)).toContain("Q3 plan/outputs/html.html");
+      // The unvetted Markdown is withheld: the export falls back to the indexed (post-policy) page text.
+      expect(strFromU8(files["Q3 plan/Q3 plan.md"]!)).toBe("Page one\n\nPage two");
+    } finally {
+      await sql`delete from document_artifact_refs where document_id = 'doc-1'`;
+      await sql`delete from document_run_stage_states where run_id = 'run' and document_id = 'doc-1'`;
+      await sql`update documents set metadata = '{}', pii_epoch = null where id = 'doc-1'`;
+      await sql`update project_runs set pipeline = '{}' where id = 'run'`;
+    }
+  });
+
   it("ships no source or page-less artifact while a map-mode scan is incomplete, or before a withholding scan ran", async () => {
     const policy = { piiPolicy: { enabled: true, patterns: ["ssn"], action: "block_indexing", allowlistPatterns: [] } };
     await sql`update project_runs set pipeline = ${sql.json(policy)} where id = 'run'`;

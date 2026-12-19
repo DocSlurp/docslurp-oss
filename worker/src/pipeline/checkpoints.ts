@@ -326,8 +326,10 @@ export async function runDocumentStage(
       `[checkpoint-debug] document=${document.id} stage=${stageName} skipped=already-completed ` +
         `artifact=${checkpoint.artifactUri ?? "none"}`,
     );
-    if (checkpoint.artifactUri) {
-      state.artifactLedger.record(artifactSlot, checkpoint.artifactUri);
+    // Only into an empty slot, and in memory only: a later stage may have pointed the slot elsewhere (the PII scan at
+    // its own copy, a reconciliation at its Markdown), and no attempt of this state wrote the stage's output.
+    if (checkpoint.artifactUri && !state.artifactLedger.read(artifactSlot)) {
+      state.recordFlushed(artifactSlot, checkpoint.artifactUri);
     }
     return;
   }

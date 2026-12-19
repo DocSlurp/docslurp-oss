@@ -361,6 +361,22 @@ describe("run retention", () => {
     expect([...stores.tables.get(`${TABLE_URI}#chunks`)!]).toEqual(["d-new"]);
   });
 
+  it("artifact retention deletes every file a slot of the run ever named, including ones a later write replaced", async () => {
+    await seedRun("old");
+    await seedDocument("d-old", "old");
+    await sql`update projects set artifact_retention_days = 1 where id = 'w'`;
+    // The PII scan pointed the canonical slot at its own copy: the extraction's fixed-key original is in no slot any more.
+    await sql`update project_runs set artifacts = artifacts || ${sql.json({ "d-old:canonical-document": "s3://b/u1/old/pii/d-old/a1/canonical.json" })},
+      created_at = now() - interval '3 days' where id = 'old'`;
+    await sql`update document_artifact_refs set active = false where document_id = 'd-old'`;
+    await sql`insert into document_artifact_refs (document_id, slot, uri, run_id, active)
+      values ('d-old', 'd-old:canonical-document', 's3://b/u1/old/canonical/d-old.json', 'old', false)
+      on conflict (document_id, slot, uri) do update set active = false, run_id = 'old'`;
+    const deleted: string[] = [];
+    await retention().purgeExpiredArtifacts({ bucket: "b", deleteKeys: async (keys: string[]) => { deleted.push(...keys); } } as unknown as ArtifactStore, 10);
+    expect(deleted).toEqual(expect.arrayContaining(["u1/old/canonical/d-old.json", "u1/old/pii/d-old/a1/canonical.json"]));
+  });
+
   it("hands vector targets to the sweep when artifact retention drops the vector index rows", async () => {
     await seedRun("old");
     await seedDocument("d-old", "old");

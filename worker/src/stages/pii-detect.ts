@@ -1,6 +1,7 @@
 import { instrumentPostgres } from "@docslurp/shared/observability";
 import { dbTraceStatementHook } from "../lib/db-trace.js";
 import { isUtf8 } from "node:buffer";
+import { createHash, randomUUID } from "node:crypto";
 
 import postgres from "postgres";
 
@@ -77,17 +78,18 @@ export type PiiTextSource = "canonical-document" | "markdown" | "html" | "extrac
 /** Database writes the stage makes; injectable so tests can run it against PGlite. */
 export interface PiiDetectionSink {
   /**
-   * `attemptToken`: the pii-detect attempt that scanned (its stage row's token, migration 20261217T2107). When given, the
-   * write lands only while that attempt still holds the document's pii-detect row in flight (StaleExecutionError
-   * otherwise): an attempt another one took the stage from never moves the document's outcome back to what it read.
+   * `attempt`: the pii-detect attempt that scanned (its stage row's token, migration 20261217T2107, and its run's
+   * execution generation). When given, the write lands only while the run is live under that execution and that attempt
+   * still holds the document's pii-detect row in flight (StaleExecutionError otherwise): an attempt another one took the
+   * stage from, or a superseded or ended execution, never moves the document's outcome back to what it read.
    */
-  recordDetections(documentId: string, runId: string, matches: PiiMatch[], redacted: boolean, attemptToken?: string | null): Promise<void>;
-  setDocumentOutcome(documentId: string, outcome: PiiDocumentOutcome, attemptToken?: string | null): Promise<void>;
+  recordDetections(documentId: string, runId: string, matches: PiiMatch[], redacted: boolean, attempt?: PiiScanAttempt): Promise<void>;
+  setDocumentOutcome(documentId: string, outcome: PiiDocumentOutcome, attempt?: PiiScanAttempt): Promise<void>;
   /**
    * Titles and the document map were built before the scan: clear the titles and drop the map's nodes and terms that
    * match or come from a withheld page, and rebuild its search text (pii-document-map.ts). Optional for test sinks.
    */
-  scrubTitlesAndMap?(documentId: string, withheld: WithheldPagesForMap, matches: (text: string) => boolean): Promise<void>;
+  scrubTitlesAndMap?(documentId: string, runId: string, withheld: WithheldPagesForMap, matches: (text: string) => boolean, attempt?: PiiScanAttempt): Promise<void>;
   /** The kinds of PII the document's current outcome records per withheld page (carried pages keep their exact ids). */
   previousPageTypes?(documentId: string): Promise<Map<number, PiiPatternType[]>>;
   close(): Promise<void>;
@@ -203,11 +205,11 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
     connect_timeout: 10,
   }), databaseUrl, { onStatement: dbTraceStatementHook() });
   return {
-    async recordDetections(documentId, runId, matches, redacted, attemptToken) {
+    async recordDetections(documentId, runId, matches, redacted, attempt) {
       // A rescan of the same run replaces its detections instead of duplicating them.
       await db.begin(async (tx) => {
         const client = tx as unknown as typeof db;
-        if (attemptToken !== undefined) await assertScanHeld(client, documentId, runId, attemptToken);
+        if (attempt !== undefined) await assertScanHeld(client, documentId, runId, attempt);
         await client`delete from pii_detections where document_id = ${documentId} and run_id = ${runId}`;
         if (matches.length === 0) return;
         await client`
@@ -232,7 +234,7 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
         `;
       });
     },
-    async setDocumentOutcome(documentId, outcome, attemptToken) {
+    async setDocumentOutcome(documentId, outcome, attempt) {
       const pii = outcome.matchCount > 0 || outcome.scope !== "none" || outcome.redacted
         ? {
             scope: outcome.scope,
@@ -259,7 +261,7 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
       // carries what the rewritten artifacts already show (placeholders, redaction markers).
       await db.begin(async (transaction) => {
         const tx = transaction as unknown as typeof db;
-        if (attemptToken !== undefined) await assertScanHeld(tx, documentId, outcome.runId, attemptToken);
+        if (attempt !== undefined) await assertScanHeld(tx, documentId, outcome.runId, attempt);
         // A summary tree the document already has was written from the text this outcome withholds: it stops being
         // served now and its rows and artifact are queued for strict removal (summary-tree/state-store.ts).
         if (outcome.blocked || outcome.redacted || outcome.scope === "pages" || outcome.scope === "sections") await withdrawSummaryTreeForPii(tx as never, documentId);
@@ -325,8 +327,12 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
       const recorded = row ? piiWithholding(row) : null;
       return recorded?.scope === "pages" && recorded.pageTypes ? new Map([...recorded.pageTypes].map(([page, types]) => [page, [...types]])) : new Map();
     },
-    async scrubTitlesAndMap(documentId, withheld, matches) {
-      await scrubTitlesAndMapForPii(db as never, documentId, withheld, matches);
+    async scrubTitlesAndMap(documentId, runId, withheld, matches, attempt) {
+      await db.begin(async (tx) => {
+        const client = tx as unknown as typeof db;
+        if (attempt !== undefined) await assertScanHeld(client, documentId, runId, attempt);
+        await scrubTitlesAndMapForPii(client as never, documentId, withheld, matches);
+      });
     },
     async close() {
       await db.end();
@@ -334,18 +340,33 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
   };
 }
 
+/** A pii-detect attempt as its sink writes are fenced on: its stage row's token and its run's execution generation. */
+export type PiiScanAttempt = { token: string | null; generation: string | null };
+
 /**
- * The document row locked first (FOR NO KEY UPDATE: a stage start takes it before the stage row, so no takeover commits
- * between this check and the write), then the pii-detect row of the run still in flight with this attempt's token.
+ * The run row first (FOR KEY SHARE, this execution's generation, and live: migration 0205's docslurp_assert_stage_write,
+ * as the stage's own completion checks it), then the document row (FOR NO KEY UPDATE: a stage start takes it before the
+ * stage row, so no takeover commits between this check and the write), then the pii-detect row of the run still in flight
+ * with this attempt's token. The order every stage write takes (run-ledger.ts LOCK ORDER).
  */
-async function assertScanHeld(client: postgres.Sql, documentId: string, runId: string, attemptToken: string | null): Promise<void> {
-  const [row] = await client<{ held: boolean }[]>`
-    select exists (
-      select 1 from document_run_stage_states s
-      where s.run_id = ${runId} and s.document_id = d.id and s.stage_name = 'pii-detect' and s.status = 'processing'
-        and s.attempt_token is not distinct from ${attemptToken}::text
-    ) as held
-    from (select id from documents where id = ${documentId} for no key update) d`;
+async function assertScanHeld(client: postgres.Sql, documentId: string, runId: string, attempt: PiiScanAttempt): Promise<void> {
+  let row: { held: boolean } | undefined;
+  try {
+    [row] = await client<{ held: boolean }[]>`
+      select coalesce(run.live, 0) = 1 and exists (
+        select 1 from document_run_stage_states s
+        where s.run_id = ${runId} and s.document_id = d.id and s.stage_name = 'pii-detect' and s.status = 'processing'
+          and s.attempt_token is not distinct from ${attempt.token}::text
+      ) as held
+      from (select docslurp_assert_stage_write(r.id, false, ${documentId}, 'pii-detect') as live
+        from (select id from project_runs where id = ${runId} and execution_generation is not distinct from ${attempt.generation}::text
+          for key share) r) run
+      cross join lateral (select id from documents where id = ${documentId} and run.live is not null for no key update) d`;
+  } catch (error) {
+    // 55000: the run ended or the document was cancelled (migration 0205).
+    if ((error as { code?: string })?.code === "55000") throw new StaleExecutionError();
+    throw error;
+  }
   if (row?.held !== true) throw new StaleExecutionError();
 }
 
@@ -379,7 +400,6 @@ export class PiiDetectStage implements Stage {
 
     await runDocuments(healthyDocuments(state), state.docConcurrency, async (document) => {
       const artifactSlot = `${document.id}:pii-detect`;
-      const artifactKey = `${runArtifactRoot(state.run, document.userId)}/pii/${document.id}.json`;
 
       // Stored HTML table cells hold table text from before this stage. They are never written on a PII-policy run
       // (tableCellsCacheActive); delete any that exist anyway on every redact or block run: unconditionally, before
@@ -400,7 +420,7 @@ export class PiiDetectStage implements Stage {
           if (signal?.aborted) {
             throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
           }
-          return await this.scanDocument(state, document, policy, scan, artifactKey, signal);
+          return await this.scanDocument(state, document, policy, scan, signal);
         },
         signal
       );
@@ -417,7 +437,6 @@ export class PiiDetectStage implements Stage {
     document: Document,
     policy: PiiPolicy,
     scan: PiiTextScanner,
-    artifactKey: string,
     signal?: AbortSignal,
   ) {
     const ledger = state.artifactLedger;
@@ -566,36 +585,51 @@ export class PiiDetectStage implements Stage {
       ...(contractResult?.matches ?? []).map((match) => match.patternType),
     ])].sort();
 
-    // Rewrite every artifact a later stage or the API reads, in place, so their
-    // URIs (already recorded on the run) now resolve to redacted (or withheld) text.
+    // Every file this scan read and a later stage or the API reads (Markdown, HTML, canonical document, extraction
+    // contract, summary evidence, the redacted source text) is written again under a key of this scan attempt, and its slot
+    // points there: a delayed writer of the extraction's fixed key (a zombie extraction finishing after the scan) can then
+    // never change the bytes a slot serves or embed reads. Its write lands on the original key, which the outcome withholds
+    // and nothing vets: the scan's completion vets only the slots its own attempt recorded, these copies (run-ledger.ts
+    // completeDocumentStage, migration 20261217T2107). Redaction and withholding also rewrite the original
+    // in place, as before, so the unredacted bytes do not survive in storage and a retry reads the rewritten text.
+    const attemptToken = state.stageAttemptToken(document.id, this.name);
+    const attempt: PiiScanAttempt = { token: attemptToken, generation: state.executionGeneration ?? null };
+    const scanRoot = `${runArtifactRoot(state.run, document.userId)}/pii/${document.id}/${scanAttemptKeyId(attemptToken)}`;
     const redactedArtifacts: string[] = [];
     const servableUris = new Set<string>();
+    const replacedUris = new Set<string>();
+    const repoint = (slot: string, artifact: { key: string } | null, copyKey: string) => {
+      const previous = ledger.read(slot);
+      if (previous) replacedUris.add(previous);
+      if (artifact) replacedUris.add(this.storage.uri(artifact.key));
+      const uri = this.storage.uri(copyKey);
+      ledger.record(slot, uri);
+      servableUris.add(uri);
+      return uri;
+    };
     const rewrite = redacted || withholding;
-    for (const artifact of rewrite ? [markdown, canonical, contract] : [markdown, html, canonical, contract]) {
-      if (!artifact) continue;
-      servableUris.add(this.storage.uri(artifact.key));
-      const slotUri = artifact.slot === "html"
-        ? ledger.read(`${document.id}:html`)
-        : ledger.readDocument(document.id, artifact.slot);
-      if (slotUri) servableUris.add(slotUri);
-    }
-    if (redacted && html) {
-      // Redaction rewrites the HTML rendering too; page and section withholding withhold it (it has no page breaks).
-      servableUris.add(this.storage.uri(html.key));
-      const slotUri = ledger.read(`${document.id}:html`);
-      if (slotUri) servableUris.add(slotUri);
-    }
+    // Not under flag_for_review (it withholds nothing) nor for a blocked document (nothing of it is served or indexed, and a
+    // copy would only store its unredacted text twice): its files stay where they are, all withheld when blocked.
+    const copies = policy.action !== "flag_for_review" && !blocked;
     let currentMarkdown: string | null = markdown?.text ?? null;
-    if (rewrite) {
+    if (canonical && canonicalResult) {
       const mappedBlocks = mapped?.blockIndexes ?? new Map();
-      if (canonical && canonicalResult && (canonicalResult.changed || withholding || mappedBlocks.size > 0)) {
-        const next = withholding
+      let next: unknown = canonical.value;
+      if (rewrite && (canonicalResult.changed || withholding || mappedBlocks.size > 0)) {
+        next = withholding
           ? applyPlanToCanonical(plan, canonicalResult.document, new Set([...canonicalResult.changedBlockIndexes, ...mappedBlocks.keys()]))
           : redactMappedValues(canonicalResult.document, mapped);
         await this.storage.putJson(canonical.key, next);
         redactedArtifacts.push(canonical.slot);
       }
-      if (markdown && markdownResult && (markdownResult.matches.length > 0 || withholding)) {
+      if (copies) {
+        const key = `${scanRoot}/canonical.json`;
+        await this.storage.putJson(key, next);
+        repoint(`${document.id}:${canonical.slot}`, canonical, key);
+      }
+    }
+    if (markdown && markdownResult) {
+      if (rewrite && (markdownResult.matches.length > 0 || withholding)) {
         // Pages: withhold on the original text, then redact each clean page alone (a redacted span that crossed a
         // page break would otherwise drop the break and shift every later page).
         currentMarkdown = plan.scope === "pages"
@@ -604,38 +638,68 @@ export class PiiDetectStage implements Stage {
         await this.storage.streamText(markdown.key, currentMarkdown, markdown.contentType);
         redactedArtifacts.push(markdown.slot);
       }
-      if (redacted && html && htmlResult && htmlResult.matches.length > 0) {
-        await this.storage.streamText(html.key, htmlResult.redacted, html.contentType);
+      // Plain text, never a manifest: every reader of the slot takes a key that does not end in .json as the text itself.
+      if (copies) {
+        const key = `${scanRoot}/markdown.md`;
+        await this.storage.streamText(key, currentMarkdown ?? markdown.text, markdown.contentType);
+        repoint(`${document.id}:${markdown.slot}`, markdown, key);
+      }
+    }
+    // Page and section withholding withhold the HTML rendering (it has no page breaks): it is neither copied nor served.
+    if (copies && html && htmlResult && (!rewrite || redacted)) {
+      let text = html.text;
+      if (redacted && htmlResult.matches.length > 0) {
+        text = htmlResult.redacted;
+        await this.storage.streamText(html.key, text, html.contentType);
         redactedArtifacts.push(html.slot);
       }
-      if (contract && contractResult && (contractResult.matches.length > 0 || withholding)) {
-        const next = plan.scope === "pages"
+      const key = `${scanRoot}/document.html`;
+      await this.storage.streamText(key, text, html.contentType);
+      repoint(`${document.id}:html`, html, key);
+    }
+    if (contract && contractResult) {
+      let next: unknown = contract.value;
+      if (rewrite && (contractResult.matches.length > 0 || withholding)) {
+        next = plan.scope === "pages"
           ? applyPlanToJson(plan, contractResult.value, isStructuralKey)
           : plan.scope === "sections" ? applySectionsToContract(contract.value, contractResult.value, scan) : contractResult.value;
         await this.storage.putJson(contract.key, next);
         redactedArtifacts.push(contract.slot);
       }
-      if (fallbackResult && (fallbackResult.matches.length > 0 || withholding)) {
-        // Embed, summary and page index read the markdown slot before the source file.
-        const key = `${runArtifactRoot(state.run, document.userId)}/pii/${document.id}.redacted.md`;
-        currentMarkdown = plan.scope === "pages"
-          ? withholdPagesThenRedact(fallbackText!, new Set(plan.pages), (page) => scan(page).redacted, fallbackResult.matches, plan.pageTypes)
-          : withholding ? applyPlanToText(plan, fallbackText!, fallbackResult.matches) : fallbackResult.redacted;
-        await this.storage.streamText(key, currentMarkdown, "text/markdown");
-        ledger.recordDocument(document.id, "markdown", this.storage.uri(key));
-        redactedArtifacts.push("markdown");
-        servableUris.add(this.storage.uri(key));
+      if (copies) {
+        const key = `${scanRoot}/contract.json`;
+        await this.storage.putJson(key, next);
+        repoint(`${document.id}:${contract.slot}`, contract, key);
       }
-      // Summary evidence holds excerpts of the pre-scan extraction. Rebuild it
-      // from the markdown now in the slot (or delete it when that text is
-      // unreadable) so withheld text never reaches the summary model or
-      // survives in storage.
-      const evidence = await refreshSummaryEvidence({
-        storage: this.storage, ledger, document,
-        text: currentMarkdown, sourceUri: ledger.readDocument(document.id, "markdown"),
-      });
-      if (evidence !== "absent") redactedArtifacts.push("summary-evidence");
     }
+    if (rewrite && fallbackResult && (fallbackResult.matches.length > 0 || withholding)) {
+      // Embed, summary and page index read the markdown slot before the source file.
+      const key = `${scanRoot}/source.redacted.md`;
+      currentMarkdown = plan.scope === "pages"
+        ? withholdPagesThenRedact(fallbackText!, new Set(plan.pages), (page) => scan(page).redacted, fallbackResult.matches, plan.pageTypes)
+        : withholding ? applyPlanToText(plan, fallbackText!, fallbackResult.matches) : fallbackResult.redacted;
+      await this.storage.streamText(key, currentMarkdown, "text/markdown");
+      repoint(`${document.id}:markdown`, null, key);
+      redactedArtifacts.push("markdown");
+    }
+    // Summary evidence holds excerpts of the pre-scan extraction: rebuilt from the Markdown now in the slot under this
+    // attempt's key (the summary reads evidence only for the Markdown URI it names). Under redaction or withholding the
+    // pre-scan evidence is deleted, so withheld text never survives in storage, and with no readable text the evidence is
+    // deleted and the summary falls back to the Markdown.
+    const evidenceBefore = copies ? ledger.readDocument(document.id, "summary-evidence") : undefined;
+    const evidence = copies && (currentMarkdown !== null || rewrite)
+      ? await refreshSummaryEvidence({
+          storage: this.storage, ledger, document,
+          text: currentMarkdown, sourceUri: ledger.readDocument(document.id, "markdown"), textIsStored: currentMarkdown !== null,
+          targetKey: `${scanRoot}/summary-evidence.json`, deletePrevious: rewrite,
+        })
+      : "absent";
+    // The pre-scan evidence is never vetted: rebuilt, deleted, or (no text to rebuild from) naming a Markdown URI the slot
+    // no longer holds, which the summary ignores.
+    if (evidenceBefore) replacedUris.add(evidenceBefore);
+    if (evidence !== "absent" && rewrite) redactedArtifacts.push("summary-evidence");
+    // The originals the copies replaced: withheld by the outcome below (the copies are not).
+    for (const uri of servableUris) replacedUris.delete(uri);
 
     // Per-page artifacts written before this stage (page images, renders, figures) stay servable for pages known to be
     // clean; everything else written before it (parser candidates, raw vision output, the source file, the HTML) is
@@ -652,7 +716,7 @@ export class PiiDetectStage implements Stage {
     };
     const redactedPages = redacted && hitPages ? [...hitPages].sort((a, b) => a - b) : null;
     const withheldArtifactUris = blocked || redacted || withholding
-      ? this.withheldArtifactUris(state, document, blocked ? new Set() : servableUris, blocked ? () => false : cleanPage)
+      ? this.withheldArtifactUris(state, document, blocked ? new Set() : servableUris, blocked ? () => false : cleanPage, replacedUris)
       : [];
 
     const withheldPageList = plan.scope === "pages" ? plan.pages : [];
@@ -682,8 +746,7 @@ export class PiiDetectStage implements Stage {
 
     // Only while this attempt still holds the scan (run-ledger.ts startDocumentStage): a zombie attempt never writes the
     // outcome of the text it read over a later attempt's.
-    const attemptToken = state.stageAttemptToken(document.id, this.name);
-    await this.sink.recordDetections(document.id, state.run.id, primary, redacted, attemptToken);
+    await this.sink.recordDetections(document.id, state.run.id, primary, redacted, attempt);
     await this.sink.setDocumentOutcome(document.id, {
       runId: state.run.id,
       scope: plan.scope,
@@ -701,11 +764,11 @@ export class PiiDetectStage implements Stage {
       redactedPages,
       reason,
       withheldArtifactUris,
-    }, attemptToken);
+    }, attempt);
     if (blocked) document.status = PII_BLOCKED_DOCUMENT_STATUS;
     if (policy.action !== "flag_for_review" && (anyMatch || plan.scope !== "none" || carriedRedaction)) {
       const withheldForMap: WithheldPagesForMap = plan.scope === "pages" ? new Set(plan.pages) : plan.scope === "none" ? new Set() : "all";
-      await this.sink.scrubTitlesAndMap?.(document.id, withheldForMap, (text) => scan(text).matches.length > 0);
+      await this.sink.scrubTitlesAndMap?.(document.id, state.run.id, withheldForMap, (text) => scan(text).matches.length > 0, attempt);
     }
 
     const artifact: PiiDetectionArtifact = {
@@ -722,6 +785,9 @@ export class PiiDetectStage implements Stage {
       redactedArtifacts,
     };
 
+    // Under the attempt's key too: a zombie scan's report never replaces this one, and each completion changes the stage
+    // row's output, so the stage trigger records the document's epoch on it (documents.pii_epoch, migration 20261217T2107).
+    const artifactKey = `${scanRoot}/detections.json`;
     await this.storage.putJson(artifactKey, artifact);
 
     return {
@@ -752,9 +818,12 @@ export class PiiDetectStage implements Stage {
     document: Document,
     servable: Set<string>,
     cleanPage: (page: number) => boolean,
+    replaced: ReadonlySet<string> = new Set(),
   ): string[] {
     const verdicts = new Map<string, boolean>();
     const add = (uri: string, clean: boolean) => verdicts.set(uri, (verdicts.get(uri) ?? true) && clean);
+    // The files the scan read and wrote again under its own keys: a delayed writer may still change their bytes.
+    for (const uri of replaced) if (uri.includes("://")) add(uri, false);
     const prefix = `${document.id}:`;
     for (const [slot, uri] of Object.entries(state.artifactLedger.all())) {
       if (slot.startsWith(prefix) && slot !== `${prefix}pii-detect` && uri.includes("://")) {
@@ -813,6 +882,11 @@ export class PiiDetectStage implements Stage {
   async close(): Promise<void> {
     await this.sink.close();
   }
+}
+
+/** The scan attempt's own folder name: its attempt token hashed (a random one outside the run ledger). */
+function scanAttemptKeyId(attemptToken: string | null): string {
+  return createHash("sha256").update(attemptToken ?? randomUUID()).digest("hex").slice(0, 24);
 }
 
 /** Categories and sources per page (null: no page), sorted: what the tenant-fetchable artifact lists instead of matches. */

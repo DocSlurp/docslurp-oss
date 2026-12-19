@@ -145,8 +145,15 @@ describe("block_indexing withholds the page, not the document", () => {
     const withheld = new Set(outcome(f).withheldArtifactUris);
     for (const slot of ["page-2", "doppler-figure:p2.0", "native-pdf-json", "doppler-figures"]) expect(withheld.has(uri(f, slot)), slot).toBe(true);
     expect(withheld.has(`s3://${BUCKET}/${f.document.sourceKey}`)).toBe(true);
-    for (const slot of ["page-1", "page-3", "doppler-figure:p1.0", "doppler-figure:p3.0", "markdown", "canonical-document"]) {
+    for (const slot of ["page-1", "page-3", "doppler-figure:p1.0", "doppler-figure:p3.0"]) {
       expect(withheld.has(uri(f, slot)), slot).toBe(false);
+    }
+    // The Markdown and canonical document are served from the scan's own copies; the fixed-key originals are withheld.
+    for (const slot of ["markdown", "canonical-document"]) {
+      const current = f.state.artifactLedger.readDocument(f.documentId, slot)!;
+      expect(current, slot).not.toBe(uri(f, slot));
+      expect(withheld.has(current), slot).toBe(false);
+      expect(withheld.has(uri(f, slot)), slot).toBe(true);
     }
   });
 

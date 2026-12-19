@@ -28,11 +28,14 @@ CREATE TABLE IF NOT EXISTS document_artifact_refs (
   uri text NOT NULL,
   run_id text,
   active boolean NOT NULL DEFAULT true,
+  -- The PII epoch the file was vetted or produced under (20261217T2107 explains it); NULL: none, or recorded by a release
+  -- before that.
+  pii_token text,
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (document_id, slot, uri)
 );
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS document_artifact_refs_uri_idx ON document_artifact_refs (uri) INCLUDE (document_id, slot, run_id, active);
+CREATE INDEX IF NOT EXISTS document_artifact_refs_uri_idx ON document_artifact_refs (uri) INCLUDE (document_id, slot, run_id, active, pii_token);
 --> statement-breakpoint
 DO $$
 BEGIN

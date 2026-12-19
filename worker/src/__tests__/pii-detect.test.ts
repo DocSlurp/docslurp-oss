@@ -123,7 +123,9 @@ function setup(action: "flag_for_review" | "block_indexing" | "redact_artifacts"
 }
 
 function piiArtifact(storage: MemoryStore, prefix: string, documentId: string) {
-  return storage.json<PiiDetectionArtifact>(`${prefix}/pii/${documentId}.json`);
+  // Under the scan attempt's own key (`pii/<document>/<attempt>/detections.json`).
+  const key = [...storage.objects.keys()].find((candidate) => candidate.startsWith(`${prefix}/pii/${documentId}/`) && candidate.endsWith("/detections.json"));
+  return storage.json<PiiDetectionArtifact>(key ?? `${prefix}/pii/${documentId}/missing`);
 }
 
 describe("piiPolicy flag_for_review", () => {
@@ -236,7 +238,8 @@ describe("piiPolicy redact_artifacts", () => {
     await stage.run(state);
 
     const markdownUri = state.artifactLedger.readDocument(documentId, "markdown");
-    expect(markdownUri).toBe(storage.uri(`u1/run-1/pii/${documentId}.redacted.md`));
+    // Under a key of the scan attempt (a delayed writer of a fixed key never changes what the slot serves).
+    expect(markdownUri).toMatch(new RegExp(`^s3://test-bucket/u1/run-1/pii/${documentId}/[0-9a-f]{24}/source\\.redacted\\.md$`));
     const extracted = await extractTextForEmbedding(
       state.documents[0]!, {} as CommandRunner, storage as unknown as ArtifactStore, markdownUri, undefined, undefined,
     );
@@ -282,7 +285,19 @@ describe("piiPolicy withheld debug artifacts", () => {
     const { sink, state, stage } = setup("redact_artifacts");
     await stage.run(state);
 
-    expect(sink.outcomes[0]?.outcome.withheldArtifactUris).toEqual(debugUris);
+    // And the fixed-key originals it read: the slots now name its copies, and a delayed writer may change the originals.
+    expect(sink.outcomes[0]?.outcome.withheldArtifactUris).toEqual([...debugUris,
+      "s3://test-bucket/u1/run-1/canonical/doc-1.json",
+      "s3://test-bucket/u1/run-1/extraction/doc-1.contract.json",
+      "s3://test-bucket/u1/run-1/html/doc-1.html",
+      "s3://test-bucket/u1/run-1/markdown/candidate-a.md",
+    ].sort());
+    const copies = ["markdown", "canonical-document", "extraction-contract"].map((slot) => state.artifactLedger.readDocument("doc-1", slot)!);
+    copies.push(state.artifactLedger.read("doc-1:html")!);
+    for (const uri of copies) {
+      expect(uri).toMatch(/^s3:\/\/test-bucket\/u1\/run-1\/pii\/doc-1\/[0-9a-f]{24}\//);
+      expect(sink.outcomes[0]?.outcome.withheldArtifactUris).not.toContain(uri);
+    }
   });
 
   it("block_indexing withholds every artifact, including the unredacted markdown and canonical", async () => {
@@ -334,7 +349,11 @@ describe("piiPolicy redact_artifacts and summary evidence", () => {
     const { storage, state, stage, document, documentId, evidenceKey, sink } = withEvidence();
     await stage.run(state);
 
-    const evidence = storage.objects.get(evidenceKey)!;
+    // Rebuilt under the scan attempt's key; the pre-scan evidence is deleted.
+    expect(storage.objects.has(evidenceKey)).toBe(false);
+    const evidenceUri = state.artifactLedger.readDocument(documentId, "summary-evidence")!;
+    expect(evidenceUri).toMatch(/\/pii\/doc-1\/[0-9a-f]{24}\/summary-evidence\.json$/);
+    const evidence = storage.objects.get(evidenceUri.replace("s3://test-bucket/", ""))!;
     expect(evidence).not.toContain(SSN);
     expect(evidence).not.toContain(EMAIL);
     expect(evidence).toContain("[REDACTED:ssn]");

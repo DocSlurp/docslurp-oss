@@ -176,6 +176,13 @@ export class WorkflowState {
   documentAttempts: Map<string, string> = new Map();
   /** Every attempt token this state's startDocumentStage wrote: a restart of its own attempt takes its row back. */
   mintedAttemptTokens: Set<string> = new Set();
+  /**
+   * The attempt that recorded each document slot (`<document>:<name>`): its document's latest started attempt in this
+   * state when the slot was written (recorded by the ledger). A checkpoint names it per slot to write_run_artifacts, which
+   * stamps the slot's file with that attempt's PII epoch: an earlier stage's slot flushed after a later stage started is
+   * never stamped with the later stage's epoch. A slot recorded with no attempt for its document has none.
+   */
+  slotAttempts: Map<string, string> = new Map();
   /** Set only through bindStore, which binds the page basis to the same store. */
   store?: CheckpointStore;
   /**
@@ -247,6 +254,12 @@ export class WorkflowState {
       this.artifacts,
       this.run.artifacts,
     );
+    this.artifactLedger.onRecord = (slot) => {
+      const separator = slot.indexOf(":");
+      const attempt = separator > 0 ? this.documentAttempts.get(slot.slice(0, separator)) : undefined;
+      if (attempt === undefined) this.slotAttempts.delete(slot);
+      else this.slotAttempts.set(slot, attempt);
+    };
     this.pendingPerformance = [];
     this.pendingParserEvaluations = [];
     this.vectorIndexes = [];
@@ -297,6 +310,17 @@ export class WorkflowState {
     const stages = this.documentStages.get(stageState.documentId ?? "") ?? new Map<string, StageState>();
     stages.set(stageState.stageName, stageState);
     this.documentStages.set(stageState.documentId ?? "", stages);
+  }
+
+  /**
+   * Records a slot as the run row already holds it (a stage output read back from its checkpoint): in memory only, never
+   * written by a checkpoint (no attempt of this state wrote it).
+   */
+  recordFlushed(slot: string, uri: string): void {
+    this.artifactLedger.record(slot, uri);
+    this.slotAttempts.delete(slot);
+    this.flushedArtifacts[slot] = uri;
+    if (this.shard) this.shard.artifacts[slot] = uri;
   }
 
   replaceArtifacts(artifacts: Record<string, string>): void {

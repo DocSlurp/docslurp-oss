@@ -17,17 +17,27 @@
 --   document's current epoch (the file proxy's check): stale writers may still land files, but never serve them.
 -- - document_run_stage_states.pii_basis: the document's epoch when the attempt started (NULL before pii-detect
 --   completed). The epoch a stage's outputs were produced under; pii-detect's own completed row stands for its own token.
--- - document_artifact_refs.pii_token: the epoch the reference's file was vetted or produced under (NULL: none, or a
---   reference an earlier release recorded, which counts as '': legacy documents keep serving as before). Set from the
---   writing attempt's epoch (write_run_artifacts: the caller's attempt per document in docslurp.artifact_attempts; the
---   stage trigger: the row's own), and by pii-detect's completion for every file it scanned or kept.
--- - write_run_artifacts (redefined, same signature): per written document, one lookup of the caller's attempt (a slot of
---   a document whose named attempt no stage row of the run carries any more is dropped: a superseded attempt's late
---   checkpoint), its epoch, and the document's current epoch. A slot whose current file was vetted under the current
---   epoch is never replaced by a file that was not (monotonic: an earlier attempt's unredacted file never displaces
---   the redacted one, nor the outputs produced after the scan). Page artifacts (page images, renders, Doppler figures)
---   are decided per page by the outcome itself and are not held to it. The dropped slots are left in
---   docslurp.artifact_dropped (a JSON array) for the caller.
+--   A stage the pipeline runs before the scan, started after it (the worker decides), has 'pre:<epoch>': its slot writes
+--   count as written under the epoch (never dropped as a stale attempt's), but its files are not vetted ('pre:...' is
+--   never an epoch) until a scan reads them.
+-- - document_artifact_refs.pii_token (20261217T2100): the epoch the reference's file was vetted or produced under
+--   (NULL: none, or a reference an earlier release recorded, which counts as '': legacy documents keep serving as
+--   before). Set once, when the reference is first recorded, from the writing attempt's epoch (write_run_artifacts: the
+--   attempt that recorded each slot, in docslurp.artifact_attempts; the stage trigger: the row's own); never raised on
+--   a reference that exists with none, so a file recorded before the scan is never vetted by a later write. pii-detect
+--   writes every file it scanned (Markdown, HTML, canonical document, contract, summary evidence, its own report) again
+--   under keys of its own attempt and records those slots in its completion's transaction, after the stage row is
+--   completed: they are the only files it vets. A delayed writer of an extraction's fixed key never changes the bytes a
+--   vetted reference names; the fixed-key originals stay unvetted.
+-- - documents.pii_epoch: the document's epoch, written by pii-detect's completion (the stage trigger): the file proxy
+--   reads it once the document's run is deleted (documents.run_id set null), when the stage rows are gone.
+-- - write_run_artifacts (redefined, same signature): per slot, the attempt that recorded it (a slot whose named attempt
+--   no stage row of the run carries any more is dropped: a superseded attempt's late checkpoint) and that attempt's
+--   epoch; per document, its current epoch. A slot whose current file was vetted under the current epoch is never
+--   replaced by a file that was not (monotonic: an earlier attempt's unredacted file never displaces the redacted one,
+--   nor the outputs produced after the scan). Page artifacts (page images, renders, Doppler figures) are decided per page
+--   by the outcome itself and are not held to it. The dropped slots are left in docslurp.artifact_dropped (a JSON array)
+--   for the caller.
 -- - docslurp_execution_run(run, generation): the run id, after taking the run row FOR NO KEY UPDATE and checking that the
 --   caller's execution generation is the run's (SQLSTATE DS001 otherwise, as write_run_artifacts raises). Wrapped around the
 --   run id given to migration 0205's liveness checks (docslurp_assert_run_live, docslurp_assert_stage_write), it makes them
@@ -80,7 +90,7 @@ EXECUTE FUNCTION lock_project_run_transition();
 --> statement-breakpoint
 ALTER TABLE document_run_stage_states ADD COLUMN IF NOT EXISTS pii_basis text;
 --> statement-breakpoint
-ALTER TABLE document_artifact_refs ADD COLUMN IF NOT EXISTS pii_token text;
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS pii_epoch text;
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION docslurp_pii_epoch(p_document_id text) RETURNS text
 LANGUAGE sql STABLE AS $$
@@ -104,6 +114,7 @@ DECLARE
   written jsonb;
   caller_attempts jsonb;
   docs jsonb;
+  tokens jsonb;
   dropped jsonb;
   mark text;
 BEGIN
@@ -137,40 +148,38 @@ BEGIN
   ELSE
     previous := '{}'::jsonb;
   END IF;
-  -- Per written document, once (not per slot): whether the caller's named attempt is still one of the run's stage rows
-  -- (held), the epoch that attempt wrote under (stamp: pii-detect's own completed row stands for its own token), and
-  -- the document's current epoch. Read after the run lock (VOLATILE function: each statement reads what is committed).
-  SELECT coalesce(jsonb_object_agg(x.id, jsonb_build_object('held', x.held, 'stamp', x.stamp, 'epoch', x.epoch)), '{}'::jsonb)
-    INTO docs
-  FROM (
-    SELECT w.id,
-      (NOT caller_attempts ? w.id OR coalesce(a.found, false)) AS held,
-      a.stamp,
-      docslurp_pii_epoch(w.id) AS epoch
-    FROM (SELECT DISTINCT split_part(k, ':', 1) AS id FROM jsonb_object_keys(p_slots) AS slot(k) WHERE strpos(k, ':') > 1) w
-    LEFT JOIN LATERAL (
-      SELECT true AS found,
-        CASE WHEN st.stage_name = 'pii-detect' AND st.status = 'completed' THEN coalesce(st.attempt_token, '') ELSE st.pii_basis END AS stamp
-      FROM document_run_stage_states st
-      WHERE caller_attempts ? w.id AND st.run_id = p_run_id AND st.document_id = w.id AND st.attempt_token = caller_attempts ->> w.id
-      LIMIT 1
-    ) a ON true
-  ) x;
-  -- Dropped: a slot of a document whose named attempt was superseded; or a document's slot (not a page artifact) whose
-  -- current file was vetted under the document's current epoch, replaced by a file written under any other epoch.
+  -- Per written document, once: its current epoch. Per attempt the caller names (docslurp.artifact_attempts maps each
+  -- slot to the attempt that recorded it), once: whether a stage row of the run still carries it (held) and the epoch it
+  -- wrote under (stamp: pii-detect's own completed row stands for its own token). Read after the run lock (VOLATILE
+  -- function: each statement reads what is committed).
+  SELECT coalesce(jsonb_object_agg(w.id, jsonb_build_object('epoch', docslurp_pii_epoch(w.id))), '{}'::jsonb) INTO docs
+  FROM (SELECT DISTINCT split_part(k, ':', 1) AS id FROM jsonb_object_keys(p_slots) AS slot(k) WHERE strpos(k, ':') > 1) w;
+  SELECT coalesce(jsonb_object_agg(a.token, jsonb_build_object('stamp', st.stamp)), '{}'::jsonb) INTO tokens
+  FROM (SELECT DISTINCT split_part(slot.key, ':', 1) AS id, slot.value AS token
+    FROM jsonb_each_text(caller_attempts) AS slot(key, value) WHERE strpos(slot.key, ':') > 1 AND p_slots ? slot.key) a
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN st.stage_name = 'pii-detect' AND st.status = 'completed' THEN coalesce(st.attempt_token, '') ELSE st.pii_basis END AS stamp
+    FROM document_run_stage_states st
+    WHERE st.run_id = p_run_id AND st.document_id = a.id AND st.attempt_token = a.token
+    LIMIT 1
+  ) st;
+  -- Dropped: a slot whose named attempt was superseded (no stage row carries it); or a document's slot (not a page
+  -- artifact) whose current file was vetted under the document's current epoch, replaced by a file written under any
+  -- other epoch (a 'pre:' basis counts as written under its epoch: a pre-scan stage run again after the scan replaces
+  -- the slot, unvetted).
   SELECT coalesce(jsonb_agg(slot.key ORDER BY slot.key), '[]'::jsonb) INTO dropped
   FROM jsonb_each(p_slots) AS slot(key, value)
-  CROSS JOIN LATERAL (SELECT docs -> split_part(slot.key, ':', 1) AS info) i
+  CROSS JOIN LATERAL (SELECT caller_attempts ->> slot.key AS token, docs -> split_part(slot.key, ':', 1) ->> 'epoch' AS epoch) a
   WHERE strpos(slot.key, ':') > 1 AND (
-    (i.info ->> 'held')::boolean IS FALSE
-    OR (i.info ->> 'epoch' IS NOT NULL
-      AND coalesce(i.info ->> 'stamp', '') <> i.info ->> 'epoch'
+    (a.token IS NOT NULL AND NOT tokens ? a.token)
+    OR (a.epoch IS NOT NULL
+      AND coalesce(regexp_replace(tokens -> a.token ->> 'stamp', '^pre:', ''), '') <> a.epoch
       AND (previous ->> slot.key) IS DISTINCT FROM (slot.value #>> '{}')
       AND substr(slot.key, strpos(slot.key, ':') + 1) !~ '(^|:)([a-z0-9-]*-)?page-[1-9][0-9]{0,8}$'
       AND substr(slot.key, strpos(slot.key, ':') + 1) !~ '(^|:)doppler-figure:p[1-9][0-9]{0,8}\.g?(0|[1-9][0-9]{0,5})$'
       AND EXISTS (SELECT 1 FROM document_artifact_refs v
         WHERE v.document_id = split_part(slot.key, ':', 1) AND v.uri = previous ->> slot.key
-          AND coalesce(v.pii_token, '') = i.info ->> 'epoch')));
+          AND coalesce(v.pii_token, '') = a.epoch)));
   IF dropped <> '[]'::jsonb THEN
     PERFORM set_config('docslurp.artifact_dropped', dropped::text, true);
   END IF;
@@ -200,17 +209,27 @@ BEGIN
   ORDER BY d.id
   FOR KEY SHARE;
   -- The written files: now each slot's current value, so a reference recorded before (and deactivated) is active again.
-  -- Stamped with the writer's epoch; a file already vetted under the document's current epoch keeps that.
+  -- A new reference is stamped with the epoch of the attempt that recorded the slot (none: NULL). An existing one keeps
+  -- its token, except one already stamped with a real epoch, which a later attempt's epoch replaces (an output rewritten
+  -- after a rescan): a reference with none, or a pre-scan stage's ('pre:...'), is never raised, so no write vets a file
+  -- that existed unvetted (only pii-detect's own copies, new keys, are vetted when it completes). Nor does naming such a
+  -- file in another slot: a new reference to a file the document already references with none or a 'pre:' token takes
+  -- that token, whoever writes it.
   INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id, pii_token)
-  SELECT d.id, slot.key, slot.value, p_run_id, docs -> d.id ->> 'stamp'
+  SELECT d.id, slot.key, slot.value, p_run_id,
+    CASE WHEN unvetted.found THEN unvetted.pii_token ELSE tokens -> (caller_attempts ->> slot.key) ->> 'stamp' END
   FROM jsonb_each_text(written) AS slot(key, value)
   JOIN documents d ON d.id = split_part(slot.key, ':', 1) AND d.org_id = run_org AND d.project_id = run_project
+  LEFT JOIN LATERAL (SELECT true AS found, u.pii_token FROM document_artifact_refs u
+    WHERE u.uri = slot.value AND u.document_id = d.id AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
+    LIMIT 1) unvetted ON true
   WHERE strpos(slot.key, ':') > 1 AND left(slot.value, 5) = 's3://'
   ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id,
-    pii_token = CASE WHEN coalesce(r.pii_token, '') = (docs -> r.document_id ->> 'epoch') THEN r.pii_token
-      ELSE coalesce(EXCLUDED.pii_token, r.pii_token) END
+    pii_token = CASE WHEN coalesce(r.pii_token, '') = (docs -> r.document_id ->> 'epoch') OR r.pii_token IS NULL
+        OR r.pii_token LIKE 'pre:%' OR EXCLUDED.pii_token IS NULL OR EXCLUDED.pii_token LIKE 'pre:%' THEN r.pii_token
+      ELSE EXCLUDED.pii_token END
     WHERE NOT r.active OR (coalesce(r.pii_token, '') IS DISTINCT FROM (docs -> r.document_id ->> 'epoch')
-      AND EXCLUDED.pii_token IS NOT NULL AND EXCLUDED.pii_token IS DISTINCT FROM r.pii_token);
+      AND r.pii_token NOT LIKE 'pre:%' AND EXCLUDED.pii_token NOT LIKE 'pre:%' AND EXCLUDED.pii_token IS DISTINCT FROM r.pii_token);
   -- The slot's previous file, recorded by this run, no longer grants access.
   UPDATE document_artifact_refs r SET active = false
   FROM jsonb_each_text(written) AS slot(key, value)
@@ -230,19 +249,33 @@ BEGIN
   -- The row's output is its current value: recorded, or active again (a retried stage rewrites its deterministic key).
   -- First, with the document locked FOR KEY SHARE before any reference row (a document's delete locks the document,
   -- then its references by cascade; the other order deadlocks). Stamped with the epoch the attempt ran under
-  -- (pii-detect's own completed row: its own token); a file already vetted under the current epoch keeps that.
+  -- (pii-detect's own completed row: its own token), as write_run_artifacts stamps a slot: an existing reference with
+  -- no epoch, or a pre-scan stage's, is never raised, and a file the document references so in another slot keeps
+  -- that token here too.
   IF TG_OP <> 'DELETE' AND NEW.artifact_uri IS NOT NULL AND left(NEW.artifact_uri, 5) = 's3://' THEN
     stamp := CASE WHEN NEW.stage_name = 'pii-detect' AND NEW.status = 'completed' THEN coalesce(NEW.attempt_token, '') ELSE NEW.pii_basis END;
     epoch := docslurp_pii_epoch(NEW.document_id);
     INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id, pii_token)
-    SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id, stamp
+    SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id, CASE WHEN unvetted.found THEN unvetted.pii_token ELSE stamp END
     FROM documents d JOIN project_runs runs ON runs.id = NEW.run_id
+    LEFT JOIN LATERAL (SELECT true AS found, u.pii_token FROM document_artifact_refs u
+      WHERE u.uri = NEW.artifact_uri AND u.document_id = d.id AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
+      LIMIT 1) unvetted ON true
     WHERE d.id = NEW.document_id AND d.org_id = runs.org_id AND d.project_id = runs.project_id
     FOR KEY SHARE OF d
     ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id,
-      pii_token = CASE WHEN coalesce(r.pii_token, '') = epoch THEN r.pii_token ELSE coalesce(EXCLUDED.pii_token, r.pii_token) END
+      pii_token = CASE WHEN coalesce(r.pii_token, '') = epoch OR r.pii_token IS NULL OR r.pii_token LIKE 'pre:%'
+          OR EXCLUDED.pii_token IS NULL OR EXCLUDED.pii_token LIKE 'pre:%' THEN r.pii_token
+        ELSE EXCLUDED.pii_token END
       WHERE NOT r.active OR (coalesce(r.pii_token, '') IS DISTINCT FROM epoch
-        AND EXCLUDED.pii_token IS NOT NULL AND EXCLUDED.pii_token IS DISTINCT FROM r.pii_token);
+        AND r.pii_token NOT LIKE 'pre:%' AND EXCLUDED.pii_token NOT LIKE 'pre:%' AND EXCLUDED.pii_token IS DISTINCT FROM r.pii_token);
+    -- pii-detect's completion (each attempt writes its report under a key of its own, so the output changes): the
+    -- document's epoch, kept on the document for the file proxy once the run is deleted. The completing statement holds
+    -- the document row already.
+    IF NEW.stage_name = 'pii-detect' AND NEW.status = 'completed' THEN
+      UPDATE documents SET pii_epoch = coalesce(NEW.attempt_token, '')
+      WHERE id = NEW.document_id AND run_id = NEW.run_id AND pii_epoch IS DISTINCT FROM coalesce(NEW.attempt_token, '');
+    END IF;
   END IF;
   -- An output rewritten, or its stage row deleted while the run exists (a run's delete cascades its stage rows and
   -- keeps their references), no longer grants access. In both branches the stage row is already locked by the

@@ -8,6 +8,7 @@ import {
   documentExportFolderNames,
   isPageImageReferenceBlock,
   isPageImageWithheld,
+  piiPolicyWithholds,
   piiWholeDocumentServable,
   piiScanPendingPageText,
   withoutPendingScan,
@@ -96,6 +97,11 @@ export interface ExportDocumentRow {
   tags: string[];
   /** This document's run artifacts by slot, loaded once per export (loadExportArtifacts). */
   artifacts: Record<string, string> | null;
+  /**
+   * The files a reference of this document vets under its current PII epoch (migration 20261217T2107), or null when the
+   * document has no references (a run from before them, not backfilled): then the rule from before applies.
+   */
+  vetted_uris?: Set<string> | null;
 }
 
 /** Structured outputs up to this size are pretty-printed; larger ones stream as stored. */
@@ -230,6 +236,9 @@ export async function* documentExportEntries(
       const page = withheldPageOfSlot(slot.slice(prefix.length));
       // A scan in progress withholds every artifact without a page, and the unscanned pages' own.
       if (piiState.scope === "document" || (page !== null && isPageImageWithheld(piiState, page)) || (page === null && !wholeServable)) withheld.add(uri);
+      // As the file proxy: under a withholding policy, a file without a page is exported only when the completed scan
+      // vetted it (a file written before the scan, or by a stale attempt, that the slot still names is not).
+      else if (page === null && row.vetted_uris && row.pii_detect_completed === true && piiPolicyWithholds(row.pii_policy) && !row.vetted_uris.has(uri)) withheld.add(uri);
     }
     const completed = row.status === "completed";
     const artifacts = completed
@@ -517,6 +526,23 @@ export async function loadExportArtifacts(sql: Sql, documents: ExportDocumentRow
     byDocument.set(document_id, map);
   }
   for (const row of documents) row.artifacts = byDocument.get(row.id) ?? null;
+  // Each document's references (migration 20261217T2100), where it has any: the files vetted under its current epoch.
+  const [{ present } = { present: false }] = await sql<Array<{ present: boolean }>>`select to_regclass('public.document_artifact_refs') is not null as present`;
+  if (!present) return;
+  const refs = await sql<Array<{ document_id: string; uri: string; vetted: boolean }>>`
+    select v.document_id, v.uri, bool_or(coalesce(v.pii_token, '') = e.epoch) as vetted
+    from document_artifact_refs v
+    cross join lateral (select docslurp_pii_epoch(v.document_id) as epoch) e
+    where v.document_id = any(${sql.array(documents.map((row) => row.id))})
+    group by v.document_id, v.uri
+  `;
+  const vetted = new Map<string, Set<string>>();
+  for (const ref of refs) {
+    const set = vetted.get(ref.document_id) ?? new Set<string>();
+    if (ref.vetted) set.add(ref.uri);
+    vetted.set(ref.document_id, set);
+  }
+  for (const row of documents) row.vetted_uris = vetted.get(row.id) ?? null;
 }
 
 /**

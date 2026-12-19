@@ -1786,7 +1786,7 @@ export const stageDataFlow: Record<PipelineRunStage, StageDataFlow> = {
   },
   "pii-detect": {
     consumes: [...extractedText, "html"],
-    // Redaction and page/section withholding rewrite the extracted text in place, so every stage that reads it
+    // Redaction and page/section withholding rewrite the extracted text (the scan points the slots at its own copies), so every stage that reads it
     // (summary, propositions, structured fields, page text) re-runs instead of reusing what was built from the
     // unwithheld text. Redaction also rewrites the HTML rendering.
     produces: (features) =>

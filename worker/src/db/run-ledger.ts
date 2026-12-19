@@ -4,7 +4,7 @@ import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
 import { asStaleExecution, assertPlanningOwnership, assertExecutionOwnership, type ExecutionOwner, StaleExecutionError, staleIfRunNotLive } from "./execution-ownership.js";
 import { type GeoFinalSource } from "./geo-final-source.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
-import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
+import { DOCUMENT_FAILURE_MARKERS, INFRASTRUCTURE_RETRIES_EXHAUSTED_TEXT, pipelineStageOrder, STAGE_DOCUMENT_PAGES_STAT } from "@docslurp/shared";
 import { DocumentNotFoundError, DocumentOutOfScopeError, isMissingDocumentError } from "./missing-document.js";
 import { assertRunPolicyCoversProject, checkRunPolicyLocked, lockRunProjectKeyShare, noteRunPolicyTightenedMidRun } from "./run-policy.js";
 import { chargeCompletedDocumentsFast, chargeDocumentsFastStatement, noteDocumentsFastCharge, logRunOptionUsage, recordPageBaseFee, runChargesFastPerDocument, type DocumentFastChargeRow, type RunPageCharges } from "./page-base-fee.js";
@@ -145,7 +145,8 @@ type StageStateRowWithToken = StageStateRow & { attempt_token?: string | null };
  * (document_artifact_refs). A document's delete takes the document, then its children by cascade; a run's terminal
  * transition takes the run first. Writers that need a later lock never take an earlier one after it:
  * - stageWriteGuard (stage starts, completions, failures): run, then the document, then the stage row; pii-detect's
- *   completion takes the run FOR NO KEY UPDATE (as write_run_artifacts does) and then vets reference rows.
+ *   completion takes the run FOR NO KEY UPDATE up front (as write_run_artifacts does), so the write_run_artifacts flush of
+ *   the document's slots in the same transaction takes no lock it does not already hold, or one ordered after them.
  * - completeDocumentStage("index"): run, document, stage row, vector rows, then the document update (already held).
  * - checkpoints (writeProgressNow): run, the documents whose vectors they register (vectorIndexStatements, id order), then
  *   vector rows; write_run_artifacts: run, documents (FOR KEY SHARE, id order), references.
@@ -501,8 +502,9 @@ export class PostgresRunLedger implements CheckpointStore {
         stageState.documentId &&
         stageState.artifactUri
       ) {
+        // In memory only: the stage row holds it, and no attempt of this state wrote it (a checkpoint never sends it).
         const key = `${stageState.documentId}:${stageState.stageName}`;
-        state.artifactLedger.record(key, stageState.artifactUri);
+        state.recordFlushed(key, stageState.artifactUri);
       }
     }
 
@@ -918,19 +920,12 @@ export class PostgresRunLedger implements CheckpointStore {
     const artifactDelta = ownGeneration === undefined ? {} : shardDelta ? shardDelta.artifacts : state.artifactLedger.changedSince(state.flushedArtifacts);
     const artifactsChanged = Object.keys(artifactDelta).length > 0;
     const recordRefs = artifactsChanged && (await this.hasArtifactWriter(transaction?.client));
-    // The attempt this state holds for each document whose file slots this checkpoint writes (its latest started stage).
-    // write_run_artifacts (migration 20261217T2107) reads it per document, after the run lock below: a slot of a document
-    // whose named attempt no stage row carries any more is dropped (a delayed attempt's checkpoint), and every file is
-    // stamped with the PII epoch that attempt ran under. Files of a document this state holds no attempt for (a skipped
-    // completed stage, a hydrated state) carry no epoch: the file proxy never serves them under a withholding policy, and
-    // they never replace a file vetted under the document's current epoch. Enforced in that one function.
-    const slotAttempts: Record<string, string> = {};
-    for (const key of Object.keys(artifactDelta)) {
-      const separator = key.indexOf(":");
-      if (separator <= 0) continue;
-      const token = state.documentAttempts.get(key.slice(0, separator));
-      if (token !== undefined) slotAttempts[key.slice(0, separator)] = token;
-    }
+    // The attempt that recorded each slot this checkpoint writes (WorkflowState.slotAttempts). write_run_artifacts
+    // (migration 20261217T2107) reads it after the run lock below: a slot whose named attempt no stage row carries any
+    // more is dropped (a delayed attempt's checkpoint), and a new file reference is stamped with the PII epoch that
+    // attempt ran under. A slot no attempt of this state recorded (a hydrated state) carries no epoch: the file proxy
+    // never serves it under a withholding policy, and it never replaces a file vetted under the document's current epoch.
+    const slotAttempts = slotAttemptsFor(state, artifactDelta);
     let droppedSlots: string[] = [];
     // Progress columns (migration 20261125T2042), written only for a run whose row was read with them. Pages indexed
     // since the last committed checkpoint are added, never assigned, so shards and retried checkpoints stay additive.
@@ -1949,8 +1944,12 @@ export class PostgresRunLedger implements CheckpointStore {
         insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token, pii_basis)
         select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now(), ${token},
           -- The document's PII epoch as this attempt starts (its completed pii-detect row's token; null before the scan): the
-          -- epoch its files are stamped with (write_run_artifacts, the stage trigger).
-          (select coalesce(p.attempt_token, '') from document_run_stage_states p
+          -- epoch its files are stamped with (write_run_artifacts, the stage trigger). A stage the pipeline runs before the
+          -- scan (an extraction or reconciliation run again after it) writes files the scan never read: 'pre:<epoch>'. It
+          -- started under the epoch (its slot writes are not a stale attempt's), but no file of it is vetted until a scan
+          -- reads it ('pre:...' is never an epoch).
+          (select case when ${stageFollowsPiiScan(stage)} then '' else 'pre:' end || coalesce(p.attempt_token, '')
+            from document_run_stage_states p
             where p.run_id = ${state.run.id} and p.document_id = ${documentId} and p.stage_name = 'pii-detect' and p.status = 'completed')
         where (select current from execution)
         on conflict (run_id, document_id, stage_name) do update
@@ -2201,33 +2200,40 @@ export class PostgresRunLedger implements CheckpointStore {
         // so the stage state and the document status land in one statement: one commit, one round trip.
         // The guard is read first (the outer select reads it), before either update runs: this execution's run row,
         // locked, and live under migration 0205's rule; both updates take its one value.
-        const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
-          with execution as (select ${guard(this.sql)} as current),
+        const completion = (client: Sql<Record<string, unknown>>) => client<{ current: boolean }[]>`
+          with execution as (select ${guard(client)} as current),
           checkpoint as (
-            ${stageStateUpdate(this.sql, this.sql`(select current from execution)`)}
+            ${stageStateUpdate(client, client`(select current from execution)`)}
           ),
           document as (
           update documents
           set status = case
                 when status in ('pii_blocked', 'cancelled') then status
-                when status = 'completed' and ${indexedInRun(this.sql, state.run.id, documentId)} then status
+                when status = 'completed' and ${indexedInRun(client, state.run.id, documentId)} then status
                 else ${stage}
               end,
               updated_at = now()
           where id = ${documentId} and exists (select 1 from checkpoint)
           returning 1
-          ),
-          -- pii-detect: every file it scanned, rewrote or kept (its state's view of the document) is vetted under its own
-          -- token, the document's PII epoch once this commits. A file it never saw (a stale attempt's) is not.
-          vet as (
-            update document_artifact_refs set pii_token = ${attemptToken ?? ""}::text
-            where ${vetsFiles} and document_id = ${documentId} and uri = any(${vetsFiles ? piiVettedUris(state, documentId, artifactUri) : []}::text[])
-              and pii_token is distinct from ${attemptToken ?? ""}::text and exists (select 1 from checkpoint)
           )
           -- A document deleted mid-stage took its stage rows with it (cascade): nothing to complete, and no ref written.
           select current and (exists (select 1 from checkpoint) or not exists (select 1 from documents where id = ${documentId})) as current
           from execution
-        `);
+        `;
+        // pii-detect: the document's slots go to the run in the same transaction, after its row is completed (so the copies
+        // it wrote under its own keys, recorded by its attempt, are stamped with its token: the document's PII epoch once
+        // this commits). A crash after the completion can then never leave the slots on the pre-scan files.
+        let flushed: { written: Record<string, string>; dropped: string[] } | null = null;
+        const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
+          if (!vetsFiles) return await completion(this.sql);
+          return await this.sql.begin(async (tx) => {
+            const client = tx as unknown as Sql<Record<string, unknown>>;
+            const rows = await completion(client);
+            flushed = rows[0]?.current === true ? await this.flushDocumentSlots(client, state, documentId) : null;
+            return rows;
+          }) as unknown as { current: boolean }[];
+        });
+        if (flushed) settleFlushedSlots(state, flushed);
         // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
         if (written?.current !== true) throw new StaleExecutionError();
       }
@@ -2718,15 +2724,8 @@ export class PostgresRunLedger implements CheckpointStore {
           and states.stage_name = any(${reused})
         on conflict (run_id, document_id, stage_name) do nothing
       `;
-      if (reused.includes("pii-detect")) {
-        // The reused files were vetted by the source's scan, which the copy reuses: vetted under the copy's epoch (the files
-        // this start seeded, its stage outputs included). Run row, documents, then references, as write_run_artifacts.
-        await client`
-          update document_artifact_refs r set pii_token = coalesce(s.attempt_token, '')
-          from document_run_stage_states s
-          where s.run_id = ${runId} and s.document_id = any(${targetIds}::text[]) and s.stage_name = 'pii-detect' and s.status = 'completed'
-            and r.document_id = s.document_id and r.run_id = ${runId} and r.pii_token is distinct from coalesce(s.attempt_token, '')`;
-      }
+      // pii-detect is never reused (alwaysRerun: its decision is not copied): a copy's files are vetted by its own scan, and
+      // until then are not servable under a withholding policy.
       if (reused.includes("page-index")) {
         await client`
           insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
@@ -2808,6 +2807,28 @@ export class PostgresRunLedger implements CheckpointStore {
    * ahead of its migration writes the map itself and leaves recording to the project_runs trigger, or to nothing before
    * the table exists; found once, it is not asked again, and an absent one is asked again after a minute.
    */
+  /**
+   * Writes one document's unflushed slots to the run through write_run_artifacts, in the caller's transaction (which holds
+   * the run row): pii-detect's completion. Each slot names the attempt that recorded it. Returns the slots sent (written or
+   * dropped: settled either way) and the dropped ones; nothing without the writer (an older schema: the next checkpoint
+   * writes them).
+   */
+  private async flushDocumentSlots(client: Sql<Record<string, unknown>>, state: WorkflowState, documentId: string): Promise<{ written: Record<string, string>; dropped: string[] }> {
+    const prefix = `${documentId}:`;
+    const delta = Object.fromEntries(Object.entries(state.artifactLedger.changedSince(state.shard ? state.shard.artifacts : state.flushedArtifacts))
+      .filter(([key]) => key.startsWith(prefix)));
+    if (Object.keys(delta).length === 0 || !(await this.hasArtifactWriter(client))) return { written: {}, dropped: [] };
+    const generation = writerGeneration(state);
+    const [row] = await client<{ dropped: string | null }[]>`
+      select current_setting('docslurp.artifact_dropped', true) as dropped
+      from (
+        select write_run_artifacts(${state.run.id}::text, ${this.toJson(delta)}::jsonb, false, true, ${generation}::text) as wrote
+        from (select set_config('docslurp.artifact_attempts', ${JSON.stringify(slotAttemptsFor(state, delta))}::text, true)) attempts
+        offset 0
+      ) w`.catch((error: unknown) => { throw asStaleExecution(error); });
+    return { written: delta, dropped: droppedSlotList(row?.dropped) };
+  }
+
   private async hasArtifactWriter(client: Sql<Record<string, unknown>> = this.sql): Promise<boolean> {
     if (this.artifactWriterPresent || Date.now() - this.artifactWriterCheckedAt < 60_000) return this.artifactWriterPresent;
     const [row] = await client<{ present: boolean }[]>`
@@ -2991,21 +3012,38 @@ function stageAttemptIdentity(): { order: string; activity: string } {
 }
 
 /**
- * The files pii-detect's completion vets for a document: every file its state records for the document (its slots, the
- * outputs of its stages) and the stage's own output. What it scanned clean, redacted or rewrote in place is servable;
- * what it withheld is refused by the withheld list either way.
+ * Stages that read the PII scan's output (the pipeline orders them after pii-detect), and the first pass's figure step,
+ * which runs after the document's scan and withholds by its outcome (first-pass.ts). Any other stage name (an extraction,
+ * a render, one this list does not know) gets no PII epoch.
  */
-function piiVettedUris(state: WorkflowState, documentId: string, artifactUri: string): string[] {
-  const uris = new Set<string>();
-  const prefix = `${documentId}:`;
-  for (const [slot, uri] of Object.entries(state.artifactLedger.all())) {
-    if (slot.startsWith(prefix) && typeof uri === "string" && uri.startsWith("s3://")) uris.add(uri);
+const POST_PII_SCAN_STAGES: ReadonlySet<string> = new Set([
+  ...pipelineStageOrder.slice(pipelineStageOrder.indexOf("pii-detect") + 1),
+  "first-pass:figures",
+]);
+
+function stageFollowsPiiScan(stage: string): boolean {
+  return POST_PII_SCAN_STAGES.has(stage);
+}
+
+
+/** Marks what a pii-detect completion wrote (or write_run_artifacts dropped) as flushed: no later checkpoint resends it. */
+function settleFlushedSlots(state: WorkflowState, flushed: { written: Record<string, string>; dropped: string[] }): void {
+  const settled = { ...flushed.written };
+  Object.assign(state.flushedArtifacts, settled);
+  if (state.shard) Object.assign(state.shard.artifacts, settled);
+  if (flushed.dropped.length > 0) {
+    console.warn(`[run-ledger] run=${state.run.id} scan completion dropped ${flushed.dropped.length} file slot(s): ${flushed.dropped.slice(0, 10).join(",")}`);
   }
-  for (const stage of state.documentStages.get(documentId)?.values() ?? []) {
-    if (stage.artifactUri && stage.artifactUri.startsWith("s3://")) uris.add(stage.artifactUri);
+}
+
+/** The attempt that recorded each document slot of `slots` (docslurp.artifact_attempts, migration 20261217T2107). */
+function slotAttemptsFor(state: Pick<WorkflowState, "slotAttempts">, slots: Record<string, unknown>): Record<string, string> {
+  const attempts: Record<string, string> = {};
+  for (const key of Object.keys(slots)) {
+    const token = state.slotAttempts.get(key);
+    if (token !== undefined) attempts[key] = token;
   }
-  if (artifactUri.startsWith("s3://")) uris.add(artifactUri);
-  return [...uris].sort();
+  return attempts;
 }
 
 /** The slots write_run_artifacts dropped (docslurp.artifact_dropped: a JSON array of slot keys; anything else is none). */

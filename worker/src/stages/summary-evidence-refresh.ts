@@ -46,7 +46,7 @@ export async function syncPageOffsets(
  * (the caller says so with `textIsStored`), deleted otherwise, and deleted with the evidence.
  */
 export async function refreshSummaryEvidence(args: {
-  storage: Pick<ArtifactStore, "bucket" | "putJson" | "putBytes" | "deleteKeys">;
+  storage: Pick<ArtifactStore, "bucket" | "uri" | "putJson" | "putBytes" | "deleteKeys">;
   ledger: DocumentArtifactLedger;
   document: Pick<Document, "id" | "pageCount">;
   /** Current markdown text, or null when it could not be read. */
@@ -58,11 +58,20 @@ export async function refreshSummaryEvidence(args: {
    * derived from the stored one (blanked pages, redaction not written back, a decoded read): the index is then deleted.
    */
   textIsStored?: boolean;
+  /**
+   * Write the rebuilt evidence (and its page offsets) at this key instead and point the slot at it, leaving the previous
+   * object in place unless `deletePrevious`. The PII scan writes under a key of its own attempt: a delayed writer of the
+   * fixed key can then never change what the slot serves (pii-detect.ts).
+   */
+  targetKey?: string;
+  /** With `targetKey`: delete the previous evidence object and its page offsets once the new one is written. */
+  deletePrevious?: boolean;
 }): Promise<"rebuilt" | "deleted" | "absent"> {
   const evidenceUri = args.ledger.readDocument(args.document.id, "summary-evidence");
   if (!evidenceUri) return "absent";
-  const key = keyFromStorageUri(evidenceUri, args.storage.bucket);
-  if (!key) throw new Error("Summary evidence must be in the configured bucket");
+  const previous = keyFromStorageUri(evidenceUri, args.storage.bucket);
+  if (!previous) throw new Error("Summary evidence must be in the configured bucket");
+  const key = args.text !== null && args.sourceUri && args.targetKey ? args.targetKey : previous;
   if (args.text !== null && args.sourceUri) {
     await args.storage.putJson(key, buildSummaryEvidence({
       text: args.text, pageCount: args.document.pageCount,
@@ -72,6 +81,10 @@ export async function refreshSummaryEvidence(args: {
       evidenceKey: key, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri,
       stored: args.textIsStored === true ? args.text : null,
     });
+    if (key !== previous) {
+      args.ledger.recordDocument(args.document.id, "summary-evidence", args.storage.uri(key));
+      if (args.deletePrevious === true) await args.storage.deleteKeys([previous, pageOffsetsKey(previous)]);
+    }
     return "rebuilt";
   }
   await args.storage.deleteKeys([key]);
