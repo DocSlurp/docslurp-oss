@@ -845,6 +845,7 @@ export class ExtractMarkdownStage implements Stage {
                   if (isPdf && !state.run.pipeline.piiPolicy?.enabled && pageFurnitureSplitEnabled()) {
                     const base = winningCandidate.furniture;
                     const split = splitMarkdownPageFurniture(winningText, document.pageCount, {
+                      ...(!base?.marginsTruncated && base?.margins ? { margins: base.margins } : {}),
                       maxLinesPerPage: furnitureBudgetByPage(base), maxLines: furnitureBudgetTotal(base),
                     });
                     const furniture = split ? mergeSplitFurniture(base, split.lines, document.pageCount) : null;

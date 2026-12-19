@@ -535,3 +535,30 @@ describe("bounded work on hostile pages", () => {
     expect(keyedChars.total).toBeLessThan(pages.length * 10_000);
   });
 });
+
+it("moves only matching single-page margin text and preserves it across batch replay", () => {
+  const text = "MVIDIA • Shipping bulletin";
+  const body = "The shipment contains three hundred jackets and enough GPUs to heat the warehouse. ".repeat(4);
+  const hint = { page: 1, edge: "top" as const, text, y0: .03, y1: .05, sizeRatio: .9, gapRatio: 2, ruleSep: false };
+  const raw = dopplerFurnitureJsonl({ lines: [], margins: [hint], complete: true, linesDropped: 0, truncated: false });
+  const result = parseDopplerFurniture(raw, { pageCount: 1 });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.furniture.lines).toEqual([]);
+  expect(result.furniture.margins).toEqual([hint]);
+  const input = text + "\n" + body;
+  const split = splitPageFurniture([input], { margins: result.furniture.margins! });
+  expect(split.pages[0]).toBe(body);
+  expect(split.lines[0]?.text).toBe(text);
+  for (const change of [{ y1: .2 }, { sizeRatio: 1.2 }, { gapRatio: .2 }, { text: "Other" }]) {
+    expect(splitPageFurniture([input], { margins: [{ ...hint, ...change }] }).lines).toEqual([]);
+  }
+  for (const page of ["# " + input, text + "\nBrief"]) {
+    expect(splitPageFurniture([page], { margins: [hint] }).lines).toEqual([]);
+  }
+  expect(splitPageFurniture([text + "\n" + input], { margins: [hint] }).pages).toEqual([input]);
+  for (const value of ["$1,250.00", "Total:"]) {
+    expect(splitPageFurniture([value + "\n" + body], { margins: [{ ...hint, text: value }] }).lines).toEqual([]);
+  }
+  const invalid = parseDopplerFurniture(raw.replace('"y0":0.03', '"y0":true'), { pageCount: 1 });
+  expect(invalid.ok && invalid.furniture.marginsTruncated).toBe(true);
+});

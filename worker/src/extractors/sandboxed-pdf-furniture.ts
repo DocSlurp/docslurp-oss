@@ -41,8 +41,8 @@ export function acceptSandboxedPdfFurniture(job: Job, raw: unknown, pages: numbe
     return;
   }
   const furniture = parsed.furniture;
-  if (furniture.linesDropped > 0 || !furniture.complete) {
-    console.warn(`[vm-pdf] furniture partial lines=${furniture.lines.length} dropped=${furniture.linesDropped} complete=${furniture.complete}`);
+  if (furniture.marginsTruncated || furniture.linesDropped > 0 || !furniture.complete) {
+    console.warn(`[vm-pdf] furniture partial lines=${furniture.lines.length} dropped=${furniture.linesDropped} complete=${furniture.complete} marginsTruncated=${!!furniture.marginsTruncated}`);
   }
   accepted.set(job, furniture);
 }
