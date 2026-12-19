@@ -1,0 +1,68 @@
+# The worker images compile doppler-md / pdftomarkdown from the Doppler source pinned in worker/doppler.json
+# (`cargo build --locked`, worker/Dockerfile.full and worker/Dockerfile.lean). Those Rust crates never appear in the
+# repository tree, so the source-SBOM Grype scan in worker-supply-chain.yml cannot see them, and the static binaries
+# carry no crate metadata for an image scan. This job audits the pinned Cargo.lock itself with cargo-audit (RustSec
+# advisory database): it fails on any advisory or yanked crate. Weekly, because advisories land after a pin is set.
+name: Doppler Rust Audit
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/doppler-audit.yml'
+      - 'worker/doppler.json'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/doppler-audit.yml'
+      - 'worker/doppler.json'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doppler-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_AUDIT_VERSION: '0.23.0'
+  CARGO_AUDIT_SHA256: '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811'
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Extract the pinned doppler-md Cargo.lock
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/doppler"
+          mkdir -p "$work"
+          url="$(jq -r .source.url worker/doppler.json)"
+          sha="$(jq -r .source.sha256 worker/doppler.json)"
+          prefix="$(jq -r .source.prefix worker/doppler.json)"
+          curl -fsSL --retry 3 -o "$work/src.tar.gz" "$url"
+          echo "$sha  $work/src.tar.gz" | sha256sum -c -
+          tar -xzf "$work/src.tar.gz" -C "$work" "$prefix/docslurp/doppler-md/Cargo.lock"
+          mv "$work/$prefix/docslurp/doppler-md/Cargo.lock" "$work/Cargo.lock"
+          grep -A1 -E '^name = "serde(_json)?"$' "$work/Cargo.lock"
+
+      - name: Install cargo-audit
+        run: |
+          set -euo pipefail
+          name="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "${name}/cargo-audit"
+          install -m 0755 "$RUNNER_TEMP/${name}/cargo-audit" "$RUNNER_TEMP/cargo-audit"
+
+      - name: Audit the doppler-md lock (advisories and yanked crates)
+        run: '"$RUNNER_TEMP/cargo-audit" audit --file "$RUNNER_TEMP/doppler/Cargo.lock" --deny yanked'
