@@ -1435,7 +1435,9 @@ function sanitizeStoredPipelineReport<T>(stored: T, source: string): { value: T;
   if (isPlainRecord(stored.piiPolicy) && Array.isArray(stored.piiPolicy.patterns)) {
     const patterns = stored.piiPolicy.patterns;
     const known = patterns.filter((pattern) => piiPatternTypeSchema.safeParse(pattern).success);
-    const enabledNames = stored.piiPolicy.enabled === true && patterns.every((pattern) => typeof pattern === "string");
+    // On unless exactly false (a string, a number, null or a missing switch included): a policy admission may read as on
+    // (projectPolicyReadable, docslurp_pipeline_policy_covers) is never narrowed here. Fails closed: kept as stored.
+    const enabledNames = stored.piiPolicy.enabled !== false && patterns.every((pattern) => typeof pattern === "string");
     // An enabled policy naming a detector or an action this build does not know, beside a malformed entry, is not rewritten
     // either: the strictest policy this build knows would drop the unknown detector and downgrade the unknown action, making
     // an unreadable policy (projectPolicyReadable false) read as a weaker readable one.

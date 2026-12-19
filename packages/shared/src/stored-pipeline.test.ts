@@ -72,6 +72,22 @@ describe("stored PII policies with patterns that no longer exist", () => {
     error.mockRestore();
   });
 
+  it("a policy switch that is not exactly false reads as on, as admission reads it: its unknown detector or action is kept", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const enabled of ["yes", 1, null]) {
+      for (const piiPolicy of [
+        { enabled, action: "block_document", patterns: ["ssn", "mvidia-badge-id"], allowlistPatterns: [] },
+        { enabled, action: "shred_on_sight", patterns: ["mvidia-badge-id"], allowlistPatterns: [] },
+      ]) {
+        const input = { ...structuredClone(defaultPipelineFeatures), piiPolicy };
+        const sanitized = sanitizeStoredPipeline(input, "project w1") as Record<string, unknown>;
+        expect(sanitized.piiPolicy).toEqual(piiPolicy);
+        if (enabled !== null) expect(projectPolicyReadable(sanitized)).toBe(false);
+      }
+    }
+    error.mockRestore();
+  });
+
   it("only the settings view shows the known detectors, and reports the unknown ones", () => {
     const view = withoutUnknownPiiDetectorsForSettingsView(stored(["ssn", "mvidia-badge-id"]) as Record<string, unknown>);
     expect(view.value.piiPolicy).toMatchObject({ patterns: ["ssn"] });

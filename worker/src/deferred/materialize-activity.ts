@@ -210,7 +210,7 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
       update project_runs
       set last_heartbeat_at = now(),
           lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
-      where id = ${input.runId} and status = 'processing' and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
+      where id = ${input.runId} and status = 'processing' and coalesce(control_state, '') not in ('cancel_requested', 'cancelled', 'dead-letter')
     `
       .catch((error) => { console.warn(`[materialize] lease renewal failed run=${input.runId}: ${error instanceof Error ? error.message : String(error)}`); })
       .finally(() => pendingRenewals.delete(renewal));
@@ -228,15 +228,18 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 
   await ensurePageRows(sql, input.documentId, document.pageCount);
-  // A lease renewal that also checks the run is still live (migration 0205): a cancelled, blocked, failed or deleted run
-  // claims, reads, bills and publishes nothing. Run before the first claim and before every claim and bill of the wait
-  // for peer runs' pages below. Same statement as the plain renewal, now required to find its row.
+  // A lease renewal that also checks the run is still live (migration 0205): a cancelled, blocked, failed or deleted run,
+  // or one with a cancel requested, claims, reads, bills and publishes nothing. Every claim here is new work, never a
+  // stage in flight that a requested cancel lets finish, so docslurp_assert_stage_write(run, true) (the check for
+  // starting work) decides, not the run-only check that lets in-flight pipeline stages complete. Run before the first
+  // claim and before every claim and bill of the wait for peer runs' pages below. Same statement as the plain renewal,
+  // now required to find its row.
   const leaseLive = async (): Promise<void> => {
     const [leased] = await sql<{ id: string }[]>`
       update project_runs
       set last_heartbeat_at = now(),
           lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
-      where id = ${input.runId} and docslurp_assert_run_live(id) = 1
+      where id = ${input.runId} and docslurp_assert_stage_write(id, true) = 1
       returning id
     `.catch((error: unknown) => { throw staleIfRunNotLive(error); });
     if (!leased) throw new StaleExecutionError();
@@ -376,6 +379,14 @@ export async function completeMaterializeRun(
   // stayed unrankable after the workflow's wait with that reason: either fails the run.
   const refusedRange = result.failed.find((failure) => failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyRefusedRun)
     || failure.reason.includes(DOCUMENT_FAILURE_MARKERS.policyUnrankable));
+  // A cancel requested while the ranges ran ends the run cancelled (nothing more was claimed, published or billed once
+  // it landed): the workflow is keyed by document, so no cancel signal reaches it, and this is where the cancel lands.
+  await sql`
+    update project_runs
+    set status = 'failed', stage = 'failed', control_state = 'cancelled', error = coalesce(error, 'Cancelled by operator'),
+        lease_expires_at = null, updated_at = now()
+    where id = ${runId} and kind = 'materialize' and status in ('queued', 'processing') and control_state = 'cancel_requested'
+  `;
   await sql`
     update project_runs
     set status = case when ${refusedRange !== undefined} or coalesce(error, '') like ${refused} then 'failed' else ${status} end,

@@ -17,6 +17,7 @@ import {
 } from "@docslurp/shared";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { billableCents, type PipelineUsageBatch, type PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
+import { StaleExecutionError, staleIfRunNotLive } from "./execution-ownership.js";
 import { retryTransaction } from "./transaction-retry.js";
 import { pipelineTransaction, pipelineInTransaction } from "./transaction-pipeline.js";
 import { OCR_PAGE_CLASS_SLOT } from "../pipeline/ocr-page-class.js";
@@ -471,6 +472,16 @@ export async function recordMaterializedPageFee(
   let richBatch: PipelineUsageBatch | undefined;
   const billed = await sql.begin(async tx => {
     const client = tx as unknown as typeof sql;
+    // Canonical lock order (as the materializer's publication): the run's project (key share), the run row FOR UPDATE
+    // (the lock billLockedMaterializedPages takes), then page rows. Under the run lock the run must be live with no
+    // cancel requested (migration 0205): a run cancelled, failed, blocked or deleted meanwhile bills nothing.
+    await client`select p.id from projects p join project_runs r on r.project_id = p.id where r.id = ${runId} for key share of p`;
+    await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${runId} for update), ${runId}), true)`
+      .catch((error: unknown) => {
+        // Its pending Rich reads of these pages stay provider usage, never a customer charge.
+        if (staleIfRunNotLive(error) instanceof StaleExecutionError) options.ledger?.takeRichPageCharges(documentId, (page) => requested.includes(page)).commit();
+        throw error;
+      });
     // The ledger row is where a page's fee is stamped; create any that are missing (normally ensurePageRows did). A document deleted
     // meanwhile has no ledger to stamp, so its pages are not billed.
     await client`
@@ -490,9 +501,10 @@ export async function recordMaterializedPageFee(
 }
 
 /**
- * Locks the pages' ledger rows in page order. Lock order everywhere a materialization transaction bills: page rows
- * first, then the run row (billLockedMaterializedPages), so publications and fee writes of different runs serialize
- * on the pages they share and never deadlock on run rows.
+ * Locks the pages' ledger rows in page order. Lock order everywhere a materialization transaction bills: the run row
+ * first (FOR UPDATE, before the document and its pages: the order a run's cancel or failure takes), then page rows;
+ * billLockedMaterializedPages re-reads the run row it already holds. Publications and fee writes of different runs lock
+ * different run rows and serialize on the pages they share, in page order, so they never deadlock.
  */
 export async function lockPageRows(client: Sql<Record<string, unknown>>, documentId: string, pages: number[]) {
   return await client<{ page_number: number; claimed_by_run: string | null; state: string; read_text: string | null }[]>`
