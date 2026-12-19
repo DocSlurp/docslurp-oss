@@ -13,7 +13,7 @@ import { fromEnv } from "../config.js";
 import { createPostgresPiiDetectionSink, PiiDetectStage, type PiiDocumentOutcome } from "../stages/pii-detect.js";
 import { buildSummaryEvidence } from "../stages/summary-evidence.js";
 import type { CommandRunner } from "../tools/runner.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import { SCAN_ROOT_KEY, ScanRootWriteRefused, type ArtifactStore } from "../tools/storage.js";
 
 type Sql = postgres.Sql<Record<string, unknown>>;
 
@@ -28,9 +28,19 @@ class MemoryArtifacts {
     return Buffer.from(value, "utf8");
   }
   async getJson<T>(key: string): Promise<T> { return JSON.parse((await this.getBytes(key)).toString("utf8")) as T; }
-  async putJson(key: string, value: unknown) { this.objects.set(key, JSON.stringify(value)); }
-  async putBytes(key: string, bytes: Buffer) { this.objects.set(key, bytes.toString("utf8")); }
-  async streamText(key: string, text: string) { this.objects.set(key, text); }
+  // As the real store (tools/storage.ts): a scan attempt's folder takes writes only through that attempt's own view.
+  scanRoot: string | null = null;
+  forScanRoot(root: string): MemoryArtifacts {
+    const view = Object.create(this) as MemoryArtifacts;
+    view.scanRoot = `${root.replace(/\/+$/, "")}/`;
+    return view;
+  }
+  private assertWritable(key: string) {
+    if (SCAN_ROOT_KEY.test(key) && !(this.scanRoot !== null && key.startsWith(this.scanRoot))) throw new ScanRootWriteRefused(key);
+  }
+  async putJson(key: string, value: unknown) { this.assertWritable(key); this.objects.set(key, JSON.stringify(value)); }
+  async putBytes(key: string, bytes: Buffer) { this.assertWritable(key); this.objects.set(key, bytes.toString("utf8")); }
+  async streamText(key: string, text: string) { this.assertWritable(key); this.objects.set(key, text); }
   async deleteKeys(keys: string[]) { for (const key of keys) this.objects.delete(key); }
 }
 
@@ -511,5 +521,63 @@ describe.skipIf(!url)("PII epoch fences", () => {
     expect(await servable(file("v1-scanned.md"))).toBe(true);
     expect(await servable(file("v1-unredacted.md"))).toBe(false);
     expect(await servable(file("embeddings.json"))).toBe(true);
+  }, 30_000);
+
+  // R22 HIGH-1 (flag off, as on main): pii-detect runs twice in one run in production, a first-pass scan and then the
+  // ordinary scan once a later stage replaced the Markdown (firstPassCheckpointStale). The second attempt reads the first's
+  // copies and completes; one attempt's decision stands.
+  it.each(["block_indexing", "redact_artifacts"] as const)("a first-pass scan then the ordinary scan (%s) both complete (R22 HIGH-1)", async (action) => {
+    const ssn = "123-45-6789";
+    const storage = new MemoryArtifacts();
+    await pg`update documents set page_count = 2 where id = ${doc}`;
+    const pipeline = normalizePipelineFeatures({ piiPolicy: { enabled: true, patterns: ["ssn"], action, allowlistPatterns: [] } });
+    await pg`update project_runs set pipeline = ${pg.json(pipeline as never)} where id = ${run}`;
+    const pages = ["Ship 40 GPUs to the bonded warehouse.", `Customs broker SSN ${ssn} on file.`];
+    const canonicalValue = { documentId: doc, blocks: pages.map((text, index) => ({ id: `b${index}`, type: "paragraph", order: index, text, headingPath: [], pageNumber: index + 1, metadata: {} })) };
+    await inActivity("extract-1", 1_000, async () => {
+      const state = await load();
+      await store.startDocumentStage(state, doc, "extract-markdown");
+      storage.objects.set(`${prefix}/extraction/${doc}.md`, pages.join("\f"));
+      storage.objects.set(`${prefix}/canonical/${doc}.json`, JSON.stringify(canonicalValue));
+      state.artifactLedger.record(`${doc}:markdown`, storage.uri(`${prefix}/extraction/${doc}.md`));
+      state.artifactLedger.record(`${doc}:canonical-document`, storage.uri(`${prefix}/canonical/${doc}.json`));
+      await store.completeDocumentStage(state, doc, "extract-markdown", storage.uri(`${prefix}/extraction/${doc}.md`), {});
+      await store.updateProgress(state);
+    });
+    const sink = createPostgresPiiDetectionSink(workerUrl!);
+    const stageRow = async () => (await pg<{ status: string; error: string | null }[]>`select status, error from document_run_stage_states
+      where run_id = ${run} and document_id = ${doc} and stage_name = 'pii-detect'`)[0];
+    try {
+      await inActivity("pii-first-pass", 2_000, async () => {
+        const state = await load();
+        decide(state);
+        state.firstPassShard = true;
+        await new PiiDetectStage({} as CommandRunner, storage as unknown as ArtifactStore, fromEnv(), sink).run(state);
+        await store.updateProgress(state);
+      });
+      const first = await runArtifacts();
+      expect(first[`${doc}:canonical-document`]).toMatch(/\/pii\/r20epoch-doc\/[0-9a-f]{24}\//);
+      const firstOutcome = (await pg<{ pii: Record<string, unknown> }[]>`select metadata->'pii' as pii from documents where id = ${doc}`)[0]!.pii;
+      // The ordinary pass after the first-pass shard: its checkpoint is stale, so pii-detect runs again in this run.
+      await inActivity("pii-ordinary", 3_000, async () => {
+        const state = await load();
+        decide(state);
+        await new PiiDetectStage({} as CommandRunner, storage as unknown as ArtifactStore, fromEnv(), sink).run(state);
+        await store.updateProgress(state);
+      });
+      expect(await stageRow()).toMatchObject({ status: "completed" });
+      const after = await runArtifacts();
+      expect(after[`${doc}:canonical-document`]).toMatch(/\/pii\/r20epoch-doc\/[0-9a-f]{24}\//);
+      expect(after[`${doc}:canonical-document`]).not.toBe(first[`${doc}:canonical-document`]);
+      const pii = (await pg<{ pii: Record<string, unknown> }[]>`select metadata->'pii' as pii from documents where id = ${doc}`)[0]!.pii;
+      for (const key of ["scope", "blocked", "redacted", "withheldPages"]) expect(pii[key], key).toEqual(firstOutcome[key]);
+      const bytesOf = (uri: string) => storage.objects.get(uri.replace(`s3://${storage.bucket}/`, "")) ?? "";
+      for (const slot of ["markdown", "canonical-document"]) {
+        expect(bytesOf(after[`${doc}:${slot}`]!), slot).not.toContain(ssn);
+        expect(bytesOf(first[`${doc}:${slot}`]!), slot).not.toContain(ssn);
+      }
+    } finally {
+      await sink.close();
+    }
   }, 30_000);
 });

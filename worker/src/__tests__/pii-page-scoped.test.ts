@@ -24,7 +24,7 @@ import { extractTextForEmbedding } from "../stages/embedding-runtime.js";
 import { PiiDetectStage, type PiiDetectionSink, type PiiDocumentOutcome } from "../stages/pii-detect.js";
 import { withoutPlaceholderChunks } from "../stages/embed.js";
 import type { CommandRunner } from "../tools/runner.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import { SCAN_ROOT_KEY, ScanRootWriteRefused, type ArtifactStore } from "../tools/storage.js";
 
 const BUCKET = "test-bucket";
 const SSN = "123-45-6789";
@@ -39,8 +39,18 @@ class MemoryStore {
     return Buffer.from(value, "utf8");
   }
   async getJson<T>(key: string): Promise<T> { return JSON.parse((await this.getBytes(key)).toString("utf8")) as T; }
-  async putJson(key: string, value: unknown) { this.objects.set(key, JSON.stringify(value)); }
-  async streamText(key: string, text: string) { this.objects.set(key, text); }
+  // As the real store (tools/storage.ts): a scan attempt's folder takes writes only through that attempt's own view.
+  scanRoot: string | null = null;
+  forScanRoot(root: string): MemoryStore {
+    const view = Object.create(this) as MemoryStore;
+    view.scanRoot = `${root.replace(/\/+$/, "")}/`;
+    return view;
+  }
+  private assertWritable(key: string) {
+    if (SCAN_ROOT_KEY.test(key) && !(this.scanRoot !== null && key.startsWith(this.scanRoot))) throw new ScanRootWriteRefused(key);
+  }
+  async putJson(key: string, value: unknown) { this.assertWritable(key); this.objects.set(key, JSON.stringify(value)); }
+  async streamText(key: string, text: string) { this.assertWritable(key); this.objects.set(key, text); }
   async deleteKeys(keys: string[]) { for (const key of keys) this.objects.delete(key); }
   async objectSize(key: string) { const value = this.objects.get(key); return value === undefined ? null : Buffer.byteLength(value); }
   async getByteRange(key: string, start: number, end: number) { return (await this.getBytes(key)).subarray(start, end + 1); }
@@ -263,6 +273,40 @@ describe("block_document keeps whole-document blocking as an explicit choice", (
     expect(isPiiBlockedDocument(f.state, f.document)).toBe(true);
     // Operator findings name the page the match was on; tenants see the document-level categories only.
     expect(outcome(f).findings).toEqual([{ pageNumber: 2, patternType: "ssn", detector: "rule", validation: "structure", confidence: null }]);
+  });
+});
+
+describe("a second pii-detect attempt in the same run (R22 HIGH-1)", () => {
+  // Production runs pii-detect again in one run: the ordinary scan after a first-pass one whose Markdown a later stage
+  // replaced, or a retry of an attempt that flushed its copies. The later attempt reads the earlier attempt's copies (and
+  // rewrites them in place through that attempt's own folder view, as main rewrote its fixed keys) and writes its own.
+  it.each(["first-pass", "retry"] as const)("under block_indexing with a withheld page, after a %s attempt: completes with one attempt's outcome", async (how) => {
+    const pages = ["p1", `p2 ${SSN}`, "p3"];
+    const once = setup("block_indexing", pages);
+    once.state.setStageAttemptToken(once.documentId, "pii-detect", "attempt-1");
+    await once.stage.run(once.state);
+
+    const f = setup("block_indexing", pages);
+    if (how === "first-pass") f.state.firstPassShard = true;
+    f.state.setStageAttemptToken(f.documentId, "pii-detect", "attempt-1");
+    await f.stage.run(f.state);
+    const first = f.state.artifactLedger.readDocument(f.documentId, "markdown")!;
+    expect(first).toMatch(/\/pii\/doc-1\/[0-9a-f]{24}\/markdown\.md$/);
+    if (how === "first-pass") f.state.firstPassShard = false;
+    else f.state.setDocumentStage({ ...f.state.documentStage(f.documentId, "pii-detect")!, status: "processing" });
+    f.state.setStageAttemptToken(f.documentId, "pii-detect", "attempt-2");
+    await f.stage.run(f.state);
+
+    expect(f.state.documentStage(f.documentId, "pii-detect")).toMatchObject({ status: "completed", error: "" });
+    expect(f.document.status).toBe(once.document.status);
+    expect(outcome(f)).toMatchObject({ scope: "pages", withheldPages: [2], blocked: outcome(once).blocked });
+    const now = f.state.artifactLedger.readDocument(f.documentId, "markdown")!;
+    expect(now).not.toBe(first);
+    const key = (value: string) => value.replace("s3://test-bucket/", "");
+    expect(f.storage.objects.get(key(now))).toBe(once.storage.objects.get(key(once.state.artifactLedger.readDocument(once.documentId, "markdown")!)));
+    // The earlier attempt's copy holds no withheld text either (rewritten in place) and is withheld.
+    expect(f.storage.objects.get(key(first))).not.toContain(SSN);
+    expect(outcome(f).withheldArtifactUris).toContain(first);
   });
 });
 

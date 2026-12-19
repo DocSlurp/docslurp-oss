@@ -14,7 +14,8 @@ import { readSummarySource } from "../stages/summary-source.js";
 import { coerceMarkdownExtractionForVmFloor } from "../pipeline/stage-execution.js";
 import { PiiDetectStage, PiiScanIncompleteError, resolvePolicy, type PiiDetectionArtifact, type PiiDetectionSink, type PiiDocumentOutcome } from "../stages/pii-detect.js";
 import type { CommandRunner } from "../tools/runner.js";
-import type { ArtifactStore } from "../tools/storage.js";
+import { SCAN_ROOT_KEY, ScanRootWriteRefused, type ArtifactStore } from "../tools/storage.js";
+import { refreshSummaryEvidence } from "../stages/summary-evidence-refresh.js";
 
 const BUCKET = "test-bucket";
 const SSN = "123-45-6789";
@@ -32,8 +33,19 @@ class MemoryStore {
     return Buffer.from(value, "utf8");
   }
   async getJson<T>(key: string): Promise<T> { return JSON.parse((await this.getBytes(key)).toString("utf8")) as T; }
-  async putJson(key: string, value: unknown) { this.objects.set(key, JSON.stringify(value)); }
-  async streamText(key: string, text: string) { this.objects.set(key, text); }
+  // As the real store (tools/storage.ts): a scan attempt's folder takes writes only through that attempt's own view.
+  scanRoot: string | null = null;
+  forScanRoot(root: string): MemoryStore {
+    const view = Object.create(this) as MemoryStore;
+    view.scanRoot = `${root.replace(/\/+$/, "")}/`;
+    return view;
+  }
+  private assertWritable(key: string) {
+    if (SCAN_ROOT_KEY.test(key) && !(this.scanRoot !== null && key.startsWith(this.scanRoot))) throw new ScanRootWriteRefused(key);
+  }
+  async putJson(key: string, value: unknown) { this.assertWritable(key); this.objects.set(key, JSON.stringify(value)); }
+  async streamText(key: string, text: string) { this.assertWritable(key); this.objects.set(key, text); }
+  async putBytes(key: string, bytes: Uint8Array) { this.assertWritable(key); this.objects.set(key, Buffer.from(bytes).toString("utf8")); }
   async deleteKeys(keys: string[]) { for (const key of keys) this.objects.delete(key); }
   async objectSize(key: string) { const value = this.objects.get(key); return value === undefined ? null : Buffer.byteLength(value); }
   async getByteRange(key: string, start: number, end: number) { return (await this.getBytes(key)).subarray(start, end + 1); }
@@ -395,6 +407,95 @@ describe("piiPolicy redact_artifacts and summary evidence", () => {
     const outcome = sink.outcomes[0]!.outcome;
     expect(outcome.redacted).toBe(true);
     for (const key of [...Object.values(reused), evidenceKey]) expect(outcome.withheldArtifactUris, key).not.toContain(storage.uri(key));
+  });
+
+  // R22 HIGH-1: production runs pii-detect more than once in one run: a first-pass scan, then the ordinary one once vision
+  // or chart export replaced the Markdown (firstPassCheckpointStale), or a retry of an attempt that flushed its copies.
+  // The later attempt reads the earlier attempt's copies and must complete with the outcome one attempt has.
+  const rerun = (state: WorkflowState, documentId: string, how: "first-pass" | "retry", token: string) => {
+    if (how === "first-pass") state.firstPassShard = false;
+    else state.setDocumentStage({ ...state.documentStage(documentId, "pii-detect")!, status: "processing" });
+    state.setStageAttemptToken(documentId, "pii-detect", token);
+  };
+  it.each([
+    ["block_indexing", "first-pass"], ["block_indexing", "retry"], ["redact_artifacts", "first-pass"], ["redact_artifacts", "retry"],
+  ] as const)("a second pii-detect attempt in the same run (%s, after a %s attempt) completes with one attempt's outcome (R22 HIGH-1)", async (action, how) => {
+    const once = setup(action);
+    once.state.setStageAttemptToken(once.documentId, "pii-detect", "attempt-1");
+    await once.stage.run(once.state);
+
+    const ctx = setup(action);
+    const { storage, state, stage, documentId, sink } = ctx;
+    if (how === "first-pass") state.firstPassShard = true;
+    state.setStageAttemptToken(documentId, "pii-detect", "attempt-1");
+    await stage.run(state);
+    const slots = ["markdown", "canonical-document", "extraction-contract", "html"];
+    const first = Object.fromEntries(slots.map((slot) => [slot, state.artifactLedger.readDocument(documentId, slot)]));
+    rerun(state, documentId, how, "attempt-2");
+    await stage.run(state);
+    expect(state.documentStage(documentId, "pii-detect")?.status).toBe("completed");
+    for (const slot of slots) {
+      const now = state.artifactLedger.readDocument(documentId, slot);
+      if (now === undefined) continue;
+      // A copy of this attempt (a slot the first attempt copied now names the second's copy), holding no raw value.
+      if (/\/pii\/doc-1\/[0-9a-f]{24}\//.test(first[slot] ?? "")) expect(now, slot).not.toBe(first[slot]);
+      // The bytes one attempt leaves in the slot (as main, whose retry read and rewrote its own fixed keys).
+      const single = once.state.artifactLedger.readDocument(once.documentId, slot);
+      expect(storage.objects.get(now.replace("s3://test-bucket/", "")), slot)
+        .toBe(single === undefined ? undefined : once.storage.objects.get(single.replace("s3://test-bucket/", "")));
+    }
+    // The same decision (a retry reads the redacted text and carries the earlier attempt's findings, as on main).
+    const decision = (outcome: PiiDocumentOutcome) => ({ action: outcome.action, blocked: outcome.blocked, redacted: outcome.redacted, scope: outcome.scope, redactedPages: outcome.redactedPages });
+    expect(decision(sink.outcomes.at(-1)!.outcome)).toEqual(decision(once.sink.outcomes.at(-1)!.outcome));
+    expect(ctx.document.status).toBe(once.document.status);
+  });
+
+  it("a first-pass scan, then a vision reconciliation, then the ordinary scan: completes, the evidence stays in this run (R22 HIGH-1, MED-1)", async () => {
+    const { storage, state, stage, documentId, document, prefix, sink } = withEvidence();
+    state.firstPassShard = true;
+    state.setStageAttemptToken(documentId, "pii-detect", "first-pass");
+    await stage.run(state);
+    expect(state.artifactLedger.readDocument(documentId, "summary-evidence")).toMatch(/\/pii\/doc-1\/[0-9a-f]{24}\/summary-evidence\.json$/);
+    // Vision reconciliation writes new Markdown from the unredacted reading, and refreshes the evidence from it.
+    const reconciled = `${prefix}/markdown-reconciled/${documentId}.md`;
+    storage.objects.set(reconciled, `# Employee record\n\nContact ${EMAIL} about payroll.\n\n| Name | SSN |\n| --- | --- |\n| Jane | ${SSN} |\n\nReconciled by vision.\n`);
+    state.artifactLedger.recordDocument(documentId, "markdown", storage.uri(reconciled));
+    storage.objects.set(`${prefix}/canonical-reconciled/${documentId}.json`, JSON.stringify(canonicalFor(documentId)));
+    state.artifactLedger.recordDocument(documentId, "canonical-document", storage.uri(`${prefix}/canonical-reconciled/${documentId}.json`));
+    await refreshSummaryEvidence({ storage: storage as unknown as ArtifactStore, ledger: state.artifactLedger, document,
+      text: storage.objects.get(reconciled)!, sourceUri: storage.uri(reconciled), textIsStored: true, runRoot: prefix });
+    const visionEvidence = state.artifactLedger.readDocument(documentId, "summary-evidence")!;
+    expect(visionEvidence).toBe(storage.uri(`${prefix}/summary-evidence/${documentId}.json`));
+    rerun(state, documentId, "first-pass", "ordinary");
+    await stage.run(state);
+    expect(state.documentStage(documentId, "pii-detect")?.status).toBe("completed");
+    const evidence = state.artifactLedger.readDocument(documentId, "summary-evidence")!;
+    expect(evidence).toMatch(/\/pii\/doc-1\/[0-9a-f]{24}\/summary-evidence\.json$/);
+    expect(storage.objects.get(evidence.replace("s3://test-bucket/", ""))).not.toContain(SSN);
+    // The vision-time evidence (raw values) is deleted and withheld, as main deleted its fixed key.
+    expect(storage.objects.has(`${prefix}/summary-evidence/${documentId}.json`)).toBe(false);
+    expect(sink.outcomes.at(-1)!.outcome.withheldArtifactUris).toContain(visionEvidence);
+  });
+
+  it("a partial reprocess that reuses the source's evidence: a refresh writes this run's evidence, which this run's scan deletes and withholds (R22 MED-1)", async () => {
+    const { storage, state, stage, documentId, document, prefix, sink } = setup("redact_artifacts");
+    // The source document's scan copy of its evidence (another run), seeded into this copy's slot.
+    const sourceEvidence = `u1/run-0/pii/doc-0/${"a".repeat(24)}/summary-evidence.json`;
+    storage.objects.set(sourceEvidence, JSON.stringify(buildSummaryEvidence({ text: "Clean text", pageCount: 2, documentId, sourceUri: "s3://test-bucket/u1/run-0/x.md" })));
+    state.artifactLedger.recordDocument(documentId, "summary-evidence", storage.uri(sourceEvidence));
+    const before = storage.objects.get(sourceEvidence);
+    // A vision pass on the copy finds a value and refreshes the evidence: into this run's folder, never the source's.
+    const markdownUri = state.artifactLedger.readDocument(documentId, "markdown")!;
+    await refreshSummaryEvidence({ storage: storage as unknown as ArtifactStore, ledger: state.artifactLedger, document,
+      text: `Jane ${SSN}`, sourceUri: markdownUri, runRoot: prefix });
+    const refreshed = state.artifactLedger.readDocument(documentId, "summary-evidence")!;
+    expect(refreshed).toBe(storage.uri(`${prefix}/summary-evidence/${documentId}.json`));
+    expect([...storage.objects.keys()].filter((key) => key.startsWith("u1/run-0/summary-evidence"))).toEqual([]);
+    await stage.run(state);
+    expect(storage.objects.get(sourceEvidence)).toBe(before);
+    expect(storage.objects.has(`${prefix}/summary-evidence/${documentId}.json`)).toBe(false);
+    expect(sink.outcomes.at(-1)!.outcome.withheldArtifactUris).toContain(refreshed);
+    expect(sink.outcomes.at(-1)!.outcome.withheldArtifactUris).not.toContain(storage.uri(sourceEvidence));
   });
 
   it("deletes the evidence when the redacted markdown cannot be read back", async () => {

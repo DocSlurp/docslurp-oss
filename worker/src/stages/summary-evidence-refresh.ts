@@ -66,15 +66,27 @@ export async function refreshSummaryEvidence(args: {
   targetKey?: string;
   /** With `targetKey`: delete the previous evidence object and its page offsets once the new one is written. */
   deletePrevious?: boolean;
+  /**
+   * The current run's artifact root (`runArtifactRoot(run, document.userId)`). Evidence another run wrote (a reprocessed
+   * copy's seeded source evidence) or a PII scan attempt copied is never rewritten or deleted in place: the rebuilt
+   * evidence goes to `<runRoot>/summary-evidence/<document>.json`, in this run's folder, where this run's scan finds it.
+   */
+  runRoot?: string;
 }): Promise<"rebuilt" | "deleted" | "absent"> {
   const evidenceUri = args.ledger.readDocument(args.document.id, "summary-evidence");
   if (!evidenceUri) return "absent";
   const previous = keyFromStorageUri(evidenceUri, args.storage.bucket);
   if (!previous) throw new Error("Summary evidence must be in the configured bucket");
-  // A pre-scan stage refreshing evidence that the PII scan copied into its own folder writes the document's ordinary key
-  // instead (unvetted until a scan reads it): the scan's copy is never rewritten in place, and the store refuses it.
+  // Evidence a PII scan attempt copied into its own folder, or that another run wrote (a reprocessed copy's seeded source
+  // evidence), is never rewritten in place: a stage refreshing it writes this run's ordinary key instead (unvetted until a
+  // scan reads it). The scan's copy stays as its attempt wrote it (the store refuses other writers there), and the source
+  // document's files stay its own.
+  const root = args.runRoot ? `${args.runRoot.replace(/\/+$/, "")}/` : null;
   const scanCopy = SCAN_ROOT_KEY.exec(previous);
-  const ownKey = scanCopy ? `${previous.slice(0, scanCopy.index)}${scanCopy[1]}summary-evidence/${args.document.id}.json` : previous;
+  const foreign = root !== null && !previous.startsWith(root);
+  const ownKey = !scanCopy && !foreign ? previous
+    : root ? `${root}summary-evidence/${args.document.id}.json`
+    : `${previous.slice(0, scanCopy!.index)}${scanCopy![1]}summary-evidence/${args.document.id}.json`;
   const key = args.text !== null && args.sourceUri && args.targetKey ? args.targetKey : ownKey;
   if (args.text !== null && args.sourceUri) {
     await args.storage.putJson(key, buildSummaryEvidence({
@@ -91,9 +103,11 @@ export async function refreshSummaryEvidence(args: {
     }
     return "rebuilt";
   }
-  await args.storage.deleteKeys([key]);
+  // Deleted as before, unless another run wrote it (the source document's evidence stays its own).
+  if (foreign) return "deleted";
+  await args.storage.deleteKeys([previous]);
   await syncPageOffsets(args.storage, {
-    evidenceKey: key, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri ?? "", stored: null,
+    evidenceKey: previous, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri ?? "", stored: null,
   });
   return "deleted";
 }
