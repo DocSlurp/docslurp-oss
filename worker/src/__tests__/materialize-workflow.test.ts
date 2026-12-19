@@ -328,6 +328,16 @@ describe("runMaterializeRange activity", () => {
       expect(await runRow()).toEqual({ status, control_state: control });
     });
 
+    it("completion never completes over a requested cancel: a materialize run ends cancelled, any other run is left to its cancel", async () => {
+      await seedDead("processing", "cancel_requested");
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status: "failed", control_state: "cancelled" });
+      await seedDead("processing", "cancel_requested");
+      await db.exec(`update project_runs set kind = 'full-index' where id = 'm-dead'`);
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status: "processing", control_state: "cancel_requested" });
+    });
+
     it.each([
       ["cancelled", `update project_runs set status = 'cancelled' where id = 'm-dead'`],
       ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],

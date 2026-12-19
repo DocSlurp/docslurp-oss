@@ -401,6 +401,7 @@ export async function completeMaterializeRun(
         lease_expires_at = null, updated_at = now()
     where id = ${runId}
       -- A run that already ended (cancelled, blocked, failed by another path) keeps its status: never revived to completed.
-      and status in ('queued', 'processing') and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
+      -- A cancel requested after the statement above is left for the next completion, never completed over.
+      and status in ('queued', 'processing') and coalesce(control_state, '') not in ('cancel_requested', 'cancelled', 'dead-letter')
   `;
 }

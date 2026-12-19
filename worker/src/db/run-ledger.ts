@@ -903,7 +903,9 @@ export class PostgresRunLedger implements CheckpointStore {
         // A run that ended (any status but queued or processing, or cancelled or dead-lettered) keeps its lease and heartbeat:
         // a late flush (a stale settle, a failed materialize range's usage) never makes it look alive again. A run asked to
         // cancel is still winding down and keeps heartbeating.
-        const ended = client`project_runs.status not in ('queued', 'processing') or coalesce(project_runs.control_state, '') in ('cancelled', 'dead-letter')`;
+        // A materialize run with a cancel requested has ended too: it claims nothing more (docslurp_assert_stage_write).
+        const ended = client`project_runs.status not in ('queued', 'processing') or coalesce(project_runs.control_state, '') in ('cancelled', 'dead-letter')
+          or (project_runs.kind = 'materialize' and project_runs.control_state = 'cancel_requested')`;
         const runAssignments = shardDelta
           ? client`
             stage = case when ${keepStage} then project_runs.stage else ${state.stage} end,
