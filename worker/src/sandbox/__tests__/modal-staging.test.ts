@@ -2425,11 +2425,13 @@ describe("modal request and limit", () => {
     }
   });
 
-  it("estimates cost at the limit, an upper bound on max(request, usage)", () => {
+  it("estimates cost on Modal's billing basis (CPU and memory at the request) and keeps the limit as a ceiling", () => {
     const small = buildModalUsageEvent({ ...lifecycleConfig, cpu: 0.25, memoryMb: 512, cpuLimit: 2, memoryLimitMb: 4096 }, "a", 10);
     const full = buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 4096 }, "a", 10);
-    expect(Number(small.metadata?.providerCostCents)).toBeGreaterThan(0);
-    expect(Number(small.metadata?.providerCostCents)).toBeCloseTo(Number(full.metadata?.providerCostCents), 10);
+    const atRequest = pricing().internalCost.sandboxCostCents({ provider: "modal", cores: 0.25, memoryGib: 0.5, seconds: 10 });
+    expect(Number(small.metadata?.providerCostCents)).toBeCloseTo(atRequest, 10);
+    expect(Number(small.metadata?.providerCostCents)).toBeLessThan(Number(full.metadata?.providerCostCents));
+    expect(Number(small.metadata?.costCeilingCents)).toBeCloseTo(Number(full.metadata?.providerCostCents), 10);
     expect(small.metadata).toMatchObject({
       physicalCores: 2, memoryGib: 4, cpuRequest: 0.25, cpuLimit: 2, memoryRequestMiB: 512, memoryLimitMiB: 4096,
     });
