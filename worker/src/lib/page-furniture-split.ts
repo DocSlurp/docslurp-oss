@@ -1,7 +1,7 @@
 import { furnitureKey, MAX_FURNITURE_CONTEXT_LINES_PER_PAGE, stripMarkdownMarkers } from "./page-furniture-context.js";
 import {
   dopplerFurnitureByteBudget, dopplerFurnitureJsonl, dopplerFurnitureRequested, MAX_FURNITURE_LINES, MAX_FURNITURE_LINES_PER_PAGE,
-  type DopplerFurnitureDocument, type DopplerFurnitureEdge,
+  type MarginHint, type DopplerFurnitureDocument, type DopplerFurnitureEdge,
 } from "./doppler-furniture.js";
 
 /**
@@ -39,7 +39,7 @@ import {
  *   inspector still have it. Callers store it beside the Markdown (`furniture.jsonl`) and never drop it silently.
  */
 
-export type PageFurnitureKind = "page-number" | "running" | "attribution";
+export type PageFurnitureKind = "page-number" | "running" | "attribution" | "margin";
 
 export interface PageFurnitureLine {
   /** 1-based page number. */
@@ -62,6 +62,7 @@ export interface PageFurnitureSplitOptions {
   maxLinesPerPage?: number | ((page: number) => number);
   /** Lines the whole document may lose at most. */
   maxLines?: number;
+  margins?: readonly MarginHint[];
 }
 
 /** Non-empty lines at each edge that may be furniture. */
@@ -592,6 +593,18 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
   const running = runningKeys(pages.map(normalized), fences);
   const perPage = options.maxLinesPerPage ?? DEFAULT_MAX_LINES_PER_PAGE;
   let budget = Math.max(0, options.maxLines ?? Number.POSITIVE_INFINITY);
+  // A single page cannot establish repetition. Require an isolated, small line
+  // near the physical edge and an exact match at the same Markdown edge.
+  const margins = pages.length === 1 ? [...(options.margins ?? [])] : [];
+  function consumeMargin(plain: string, edge: DopplerFurnitureEdge): boolean {
+    if (!margins.length || isFigure(plain) || VALUE_LABEL.test(plain)) return false;
+    const key = plain.normalize("NFKC");
+    const index = margins.findIndex((m) => m.page === 1 && m.edge === edge && m.text === key &&
+      (edge === "top" ? m.y1 <= 0.1 : m.y0 >= 0.9) && m.sizeRatio <= 1 && (m.ruleSep || m.gapRatio >= 1.5));
+    if (index < 0) return false;
+    margins.splice(index, 1);
+    return true;
+  }
   const outPages: string[] = [];
   const outLines: PageFurnitureLine[] = [];
 
@@ -612,10 +625,14 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
         const kind: PageFurnitureKind | null = label ? "page-number"
           : isAttribution(plain, edge) ? "attribution"
           : isRunning(plain, edge, page, running) ? "running"
-          : null;
+          : consumeMargin(plain, edge) ? "margin" : null;
         if (!kind) break;
         removed.set(candidate.start, { start: candidate.start, end: candidate.end, line: { page, edge, text: plain, kind }, bare: label === "bare" });
       }
+    }
+    if ([...removed.values()].some((item) => item.line.kind === "margin") &&
+        !keptBodyHas(text, [...removed.values()], MIN_BODY_KEY_CHARS_FOR_BARE_NUMBER, true)) {
+      for (const [start, item] of removed) if (item.line.kind === "margin") removed.delete(start);
     }
     const bare = [...removed.values()].filter((removal) => removal.bare);
     if (bare.length) {

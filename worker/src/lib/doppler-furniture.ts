@@ -10,7 +10,7 @@
  *   {@link MAX_FURNITURE_LINES_PER_PAGE} lines a page, {@link MAX_FURNITURE_TEXT_CHARS} characters a line and
  *   {@link MAX_FURNITURE_LINES} lines a document, pages within the host's own count. A broken header refuses the stream;
  *   a malformed or excess line is dropped and counted, never repaired.
- * - Hint context only: never billing, routing or Markdown. Structured extraction appends what it keeps between markers as
+ * - Removed lines are context only. Optional single-page margin hints require independent body and exact-text checks. Structured extraction appends what it keeps between markers as
  *   untrusted content (lib/page-furniture-context.ts).
  * - Never stored as the guest wrote it: {@link dopplerFurnitureJsonl} re-serializes what the reader kept.
  */
@@ -34,7 +34,18 @@ export interface DopplerFurnitureLine {
   text: string;
 }
 
+export interface MarginHint extends DopplerFurnitureLine {
+  y0: number;
+  y1: number;
+  sizeRatio: number;
+  gapRatio: number;
+  ruleSep: boolean;
+}
+
 export interface DopplerFurnitureDocument {
+  /** Kept in the body unless independently matched by the opt-in splitter. */
+  margins?: MarginHint[];
+  marginsTruncated?: boolean;
   /** Kept lines in stream order (page order as Doppler writes them). */
   lines: DopplerFurnitureLine[];
   /** Doppler hit one of its own caps (the `end` line's `truncated`), or this reader dropped lines past its caps. */
@@ -50,7 +61,7 @@ export type DopplerFurnitureRefusal = "unsupported-input" | "oversized" | "non-a
 /** The byte budget of a document's stream: every page at its line cap, under an absolute ceiling. */
 export function dopplerFurnitureByteBudget(pageCount: number): number {
   const lines = Math.min(MAX_FURNITURE_LINES, Math.max(1, pageCount) * MAX_FURNITURE_LINES_PER_PAGE);
-  return Math.min(MAX_FURNITURE_BYTES, 4096 + lines * MAX_LINE_BYTES);
+  return Math.min(MAX_FURNITURE_BYTES, 4096 + (lines + (pageCount === 1 ? MAX_FURNITURE_LINES_PER_PAGE : 0)) * MAX_LINE_BYTES);
 }
 
 function record(value: string): Record<string, unknown> | null {
@@ -87,6 +98,8 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
   if (/[^\x09\x0a\x0d\x20-\x7e]/.test(text)) return { ok: false, reason: "non-ascii" };
 
   const lines: DopplerFurnitureLine[] = [];
+  const margins: MarginHint[] = [];
+  let marginsTruncated = false;
   const perPage = new Map<number, number>();
   let header = false;
   let complete = false;
@@ -110,10 +123,12 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
     if (complete || !value) { dropped++; continue; }
     if (value.type === "end") {
       complete = true;
+      if (value.marginsTruncated === true || (margins.length || value.margins !== undefined) &&
+          (value.margins !== margins.length || value.marginsTruncated !== false)) marginsTruncated = true;
       if (value.truncated === true) truncated = true;
       continue;
     }
-    if (value.type !== "line") { dropped++; continue; }
+    if (value.type !== "line" && value.type !== "margin") { dropped++; continue; }
     const { page, edge, text: lineText } = value;
     if (!Number.isSafeInteger(page) || (page as number) < 1 || (page as number) > pageCount ||
         (edge !== "top" && edge !== "bottom") || typeof lineText !== "string") {
@@ -132,6 +147,19 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
         .replace(/<{3,}|>{3,}/g, " ").replace(/\s+/g, " ").trim()
       : "";
     if (!trimmed || trimmed.length > MAX_FURNITURE_TEXT_CHARS) { dropped++; continue; }
+    if (value.type === "margin") {
+      const { y0, y1, sizeRatio, gapRatio, ruleSep } = value;
+      if (pageCount !== 1 || margins.length >= MAX_FURNITURE_LINES_PER_PAGE || trimmed.length > 200 ||
+          typeof y0 !== "number" || typeof y1 !== "number" || !(0 <= y0 && y0 < y1 && y1 <= 1) ||
+          typeof sizeRatio !== "number" || !(sizeRatio > 0 && sizeRatio <= 1.25) ||
+          typeof gapRatio !== "number" || !(gapRatio >= 0 && gapRatio <= 99.9999) || typeof ruleSep !== "boolean") {
+        dropped++;
+        marginsTruncated = true;
+        continue;
+      }
+      margins.push({ page: 1, edge, text: trimmed, y0, y1, sizeRatio, gapRatio, ruleSep });
+      continue;
+    }
     const count = perPage.get(page as number) ?? 0;
     if (count >= MAX_FURNITURE_LINES_PER_PAGE || lines.length >= MAX_FURNITURE_LINES) {
       dropped++;
@@ -142,7 +170,9 @@ export function parseDopplerFurniture(raw: unknown, options: { pageCount: number
     lines.push({ page: page as number, edge, text: trimmed });
   }
   if (!header) return { ok: false, reason: "header" };
-  return { ok: true, furniture: { lines, truncated, linesDropped: dropped, complete } };
+  return { ok: true, furniture: { lines, truncated, linesDropped: dropped, complete,
+    ...(margins.length || marginsTruncated ? { margins, marginsTruncated: marginsTruncated || !complete || dropped > 0 } : {}),
+  } };
 }
 
 /** What the reader kept, as canonical `doppler-furniture/1` lines (ASCII: JSON escapes the rest). */
@@ -150,7 +180,10 @@ export function dopplerFurnitureJsonl(furniture: DopplerFurnitureDocument): stri
   const ascii = (value: unknown) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   const out = [ascii({ type: "header", schema: DOPPLER_FURNITURE_SCHEMA })];
   for (const line of furniture.lines) out.push(ascii({ type: "line", page: line.page, edge: line.edge, text: line.text }));
-  out.push(ascii({ type: "end", lines: furniture.lines.length, truncated: furniture.truncated }));
+  for (const margin of furniture.margins ?? []) out.push(ascii({ type: "margin", ...margin }));
+  out.push(ascii({ type: "end", lines: furniture.lines.length, truncated: furniture.truncated,
+    ...(furniture.margins ? { margins: furniture.margins.length, marginsTruncated: !!furniture.marginsTruncated } : {}),
+  }));
   return out.join("\n") + "\n";
 }
 
