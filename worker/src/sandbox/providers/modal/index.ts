@@ -675,7 +675,15 @@ export function buildModalUsageEvent(config: ModalConfig, activityId: string, wa
  * VM time no run's ledger holds (probe VMs, shared scanner VMs, an idle tail with no stage to receive it): counted with
  * its provider cost on `docslurp.usage.unrecorded_cost` by reason, so platform overhead shows next to run cost.
  */
-function recordModalPlatformUsage(event: UsageEvent, reason: string): void {
+function recordModalPlatformUsage(build: UsageEvent | (() => UsageEvent), reason: string): void {
+  // Best effort: a probe can run before pricing loads (preflight loads none), and observability never fails the work.
+  let event: UsageEvent;
+  try {
+    event = typeof build === "function" ? build() : build;
+  } catch (error) {
+    console.warn(`[sandbox-usage] provider=modal status=platform reason=${reason} unpriced=${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+    return;
+  }
   const cents = Number(event.metadata?.providerCostCents ?? 0);
   recordUnrecordedUsageTelemetry({ provider: "modal", model: event.model, metric: event.metric, costCents: Number.isFinite(cents) ? cents : 0, reason });
 }
@@ -1136,7 +1144,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
     const { cpuLimit, memoryLimitMiB } = modalResources(entry.config);
     const wallSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
     console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=${reason} cpu_seconds=${(cpuLimit * wallSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * wallSeconds).toFixed(3)} basis=limit`);
-    recordModalPlatformUsage(buildModalUsageEvent(entry.config, "parked", wallSeconds), "parked");
+    recordModalPlatformUsage(() => buildModalUsageEvent(entry.config, "parked", wallSeconds), "parked");
     if (stopped) {
       vmBudget.release();
       await entry.workspaceLease?.release();
@@ -1290,7 +1298,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
         );
         if (context.unmetered) {
           // A probe VM serves the worker, not a run: platform cost, counted for SigNoz only.
-          recordModalPlatformUsage(buildModalUsageEvent(config, context.activityId, wallSeconds), "probe");
+          recordModalPlatformUsage(() => buildModalUsageEvent(config, context.activityId, wallSeconds), "probe");
           return undefined;
         }
         return buildModalUsageEvent(config, context.activityId, wallSeconds);
@@ -1532,7 +1540,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           const parkedSeconds = Math.max(0, Date.now() - entry.parkedAt) / 1000;
           console.log(`[parser-sandbox] provider=modal status=vm-adopted activity=${context.activityId} lane=${lane.id} parked_ms=${Date.now() - entry.parkedAt} age_s=${Math.round((Date.now() - entry.lifetimeStart) / 1000)}`);
           console.log(`[sandbox-usage] provider=modal status=platform kind=parked reason=adopted cpu_seconds=${(cpuLimit * parkedSeconds).toFixed(3)} memory_gb_seconds=${((memoryLimitMiB / 1024) * parkedSeconds).toFixed(3)} basis=limit`);
-          recordModalPlatformUsage(buildModalUsageEvent(config, "parked", parkedSeconds), "parked");
+          recordModalPlatformUsage(() => buildModalUsageEvent(config, "parked", parkedSeconds), "parked");
           return true;
         }
 
