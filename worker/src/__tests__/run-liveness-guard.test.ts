@@ -380,6 +380,15 @@ it("a late progress flush never restores the lease or heartbeat of a run that en
     await store.updateProgress(live);
   });
   expect(await lease()).toMatchObject({ lease: expect.anything(), beat: expect.anything() });
+  // A materialize run with a cancel requested has ended: it claims nothing more, so a late flush keeps it unleased.
+  const kind = (await db.query<{ kind: string }>(`select kind from project_runs where id = 'run-gone'`)).rows[0]!.kind;
+  await db.exec(`update project_runs set kind = 'materialize', lease_expires_at = null, last_heartbeat_at = null where id = 'run-gone'`);
+  await withStore(async (store) => {
+    const live = await loadRunState(store, "run-gone");
+    await store.updateProgress(live);
+  });
+  expect(await lease()).toEqual({ lease: null, beat: null });
+  await db.exec(`update project_runs set kind = '${kind}' where id = 'run-gone'`);
 });
 
 it("a summary usage flush stores only the feature-charge slots whose usage it writes, even when a charge is raised meanwhile", async () => {

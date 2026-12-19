@@ -20,6 +20,9 @@ import { ensurePageRows } from "../deferred/page-ledger.js";
  * delete (which cascades through runs and documents).
  */
 const url = process.env.DATABASE_URL ?? "";
+// Fixtures and the contenders (an API failure, a project delete) connect as the owner when given one; the worker's own
+// statements run on DATABASE_URL, which may be the least-privilege worker role (docslurp_worker).
+const ownerUrl = process.env.NATIVE_PG_OWNER_URL || url;
 const enabled = process.env.NATIVE_PG_TESTS === "1" && url !== "";
 
 const LONG = "Leather jacket order 4471: 1,200 jackets in matte black, shipped with the bulk GPU manifest for the spring tour.";
@@ -30,7 +33,7 @@ let sql: Sql;
 
 beforeAll(async () => {
   if (!enabled) return;
-  pg = postgres(url, { max: 4, onnotice: () => {} });
+  pg = postgres(ownerUrl, { max: 4, onnotice: () => {} });
   store = new Store(url, 60_000, { poolMax: 2, workerSlots: { ttlMs: 60_000, globalCap: 0, defaultOrgSlots: 2 } });
   sql = (store as unknown as { sql: Sql }).sql;
 }, 60_000);
@@ -49,16 +52,16 @@ afterAll(async () => {
   await pg?.end();
 });
 
-async function seed() {
+async function seed(projectPipeline: Record<string, unknown> = { quality: "auto", ladder: { maxRung: "intelligent" } }) {
   const p = randomUUID();
   const ids = { user: `${p}-u`, org: `${p}-o`, project: `${p}-w`, upload: `${p}-up`, run: `${p}-m`, doc: `${p}-d` };
   seeded.push(ids);
   await pg`insert into "user" (id, name, email) values (${ids.user}, 'MVIDIA ops', ${`${ids.user}@example.com`})`;
   await pg`insert into organizations (id, name, slug, created_by_user_id) values (${ids.org}, 'MVIDIA', ${ids.org}, ${ids.user})`;
   await pg`insert into projects (id, org_id, user_id, name, pipeline)
-    values (${ids.project}, ${ids.org}, ${ids.user}, 'Shipping manifests', ${pg.json({ quality: "auto", ladder: { maxRung: "intelligent" } })})`;
+    values (${ids.project}, ${ids.org}, ${ids.user}, 'Shipping manifests', ${pg.json(projectPipeline as never)})`;
   await pg`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
-    values (100, ${ids.upload}, ${ids.org}, ${ids.user}, ${ids.project}, 'upload', 'processing', 'extract', ${pg.json({ indexingMode: "map" })}, 1),
+    values (100, ${ids.upload}, ${ids.org}, ${ids.user}, ${ids.project}, 'upload', 'processing', 'extract', ${pg.json({ indexingMode: "map", ladder: projectPipeline.ladder } as never)}, 1),
            (100, ${ids.run}, ${ids.org}, ${ids.user}, ${ids.project}, 'materialize', 'processing', 'materialize', '{}', 1)`;
   await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, indexing_mode,
       page_count_source, parse_source_scan_version, parse_source_sha256)
@@ -242,3 +245,72 @@ describe.each([
     expect(await billed(ids.run)).toBe(0);
   }, 60_000);
 });
+
+/** Customer page charges, spend and pending credit debits recorded for a run. */
+const charged = async (runId: string) => (await pg<{ events: number; spent: number; debits: number }[]>`select
+  (select count(*)::int from usage_events where run_id = ${runId} and metric like 'ingest-page-%') as events,
+  (select coalesce(spent_cents, 0)::float8 from project_runs where id = ${runId}) as spent,
+  (select count(*)::int from credit_debits_pending where run_id = ${runId}) as debits`)[0]!;
+
+describe.each([
+  ["a vision read, the run cancelled while its vectors are written", { quality: "auto", ladder: { maxRung: "intelligent" } }, "write"],
+  ["an OCR-engine read, a cancel requested right after the read", { quality: "auto", ladder: { maxRung: "ocr" } }, "ocr"],
+] as const)("a range refused after %s", (_label, projectPipeline, when) => {
+  it.skipIf(!enabled)("bills none of its reads: no page charge, spend or debit, and the pages stay unbilled for a later run", async () => {
+    const ids = await seed(projectPipeline);
+    const cancel = async () => { await pg`update project_runs set status = 'failed', control_state = 'cancelled' where id = ${ids.run}`; };
+    const requestCancel = async () => { await pg`update project_runs set control_state = 'cancel_requested' where id = ${ids.run}`; };
+    let reads = 0;
+    const scanned: Partial<PageMaterializerOps> = {
+      ...ops,
+      // A scan: no text layer, so the pages are read with a model (vision) or the OCR engine.
+      async extractText(_d, range) { return Array.from({ length: range.last - range.first + 1 }, () => ""); },
+      async ocrPage(_d, page) { reads += 1; return { text: `${LONG} scanned page ${page}`, model: "vision-x", provider: "test", inputTokens: 100, outputTokens: 50, costCents: 1 }; },
+      async readPagesWithOcrEngine(_document, pages, ctx) {
+        reads += pages.length;
+        for (const page of pages) ctx.usage.chargeOcrPage({ documentId: ids.doc, pageNumber: page, readBy: "page-ocr" });
+        if (when === "ocr") await requestCancel();
+        return { pages: pages.map((pageNumber) => ({ pageNumber, text: `${LONG} scanned page ${pageNumber}` })), charged: pages };
+      },
+      async writeVectors() { if (when === "write") await cancel(); },
+    };
+    const error = await runMaterializeRange(deps(scanned) as never, input(ids.run, ids.doc)).catch((caught: unknown) => caught);
+    expect((error as { type?: string }).type).toBe("StaleExecution");
+    expect(reads).toBeGreaterThan(0);
+    expect(await charged(ids.run)).toEqual({ events: 0, spent: 0, debits: 0 });
+    expect(await published(ids.doc)).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+    const stamps = await pg<{ fee: string | null; read: string | null }[]>`select fee_billed_run as fee, read_billed_run as read
+      from document_page_states where document_id = ${ids.doc} and page_number in (1, 2)`;
+    expect(stamps.every((row) => row.fee === null && row.read === null)).toBe(true);
+  }, 60_000);
+});
+
+it.skipIf(!enabled)("a page the unlocked look saw held by another run, and held again at publish, is neither published nor billed", async () => {
+  const ids = await seed();
+  const deleted: string[] = [];
+  const reclaiming: Partial<PageMaterializerOps> = {
+    ...ops,
+    // Before the publication looks: another run holds page 1 for a moment ...
+    async embed(args) {
+      await pg`update document_page_states set claimed_by_run = ${ids.upload} where document_id = ${ids.doc} and page_number = 1`;
+      return await ops.embed!(args);
+    },
+    // ... and this run holds it again (a retry's re-claim) before the publication locks it. Only page 2's vectors were written.
+    async writeVectors(_uri, _table, rows) {
+      expect(new Set(rows.map((row) => row.metadata.pageNumber))).toEqual(new Set([2]));
+      await pg`update document_page_states set claimed_by_run = ${ids.run} where document_id = ${ids.doc} and page_number = 1`;
+    },
+    async deleteVectors(_uri, _table, rowIds) { deleted.push(...rowIds); },
+  };
+  const result = await runMaterializeRange(deps(reclaiming) as never, input(ids.run, ids.doc));
+  expect(result.indexed).toEqual([2]);
+  const pages = await pg<{ page_number: number; state: string; fee: string | null; chunks: number; rows: number }[]>`
+    select s.page_number, s.state, s.fee_billed_run as fee,
+      (select count(*)::int from document_chunks c where c.document_id = s.document_id and c.page_number = s.page_number) as chunks,
+      (select count(*)::int from document_pages p where p.document_id = s.document_id and p.page_number = s.page_number) as rows
+    from document_page_states s where s.document_id = ${ids.doc} and s.page_number in (1, 2) order by 1`;
+  expect(pages[0]).toMatchObject({ page_number: 1, fee: null, chunks: 0, rows: 0 });
+  expect(pages[0]!.state).not.toBe("indexed");
+  expect(pages[1]).toMatchObject({ page_number: 2, state: "indexed", fee: ids.run, rows: 1 });
+  expect(pages[1]!.chunks).toBeGreaterThan(0);
+}, 60_000);
