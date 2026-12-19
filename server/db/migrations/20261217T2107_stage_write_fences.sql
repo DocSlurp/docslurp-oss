@@ -220,8 +220,10 @@ BEGIN
     CASE WHEN unvetted.found THEN unvetted.pii_token ELSE tokens -> (caller_attempts ->> slot.key) ->> 'stamp' END
   FROM jsonb_each_text(written) AS slot(key, value)
   JOIN documents d ON d.id = split_part(slot.key, ':', 1) AND d.org_id = run_org AND d.project_id = run_project
+  -- Through the document's own references (primary key prefix): a file many documents share (copies of one upload)
+  -- would make a uri-index probe read every one of them, per slot.
   LEFT JOIN LATERAL (SELECT true AS found, u.pii_token FROM document_artifact_refs u
-    WHERE u.uri = slot.value AND u.document_id = d.id AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
+    WHERE u.document_id = d.id AND u.uri || '' = slot.value AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
     LIMIT 1) unvetted ON true
   WHERE strpos(slot.key, ':') > 1 AND left(slot.value, 5) = 's3://'
   ON CONFLICT (document_id, slot, uri) DO UPDATE SET active = true, run_id = EXCLUDED.run_id,
@@ -258,8 +260,9 @@ BEGIN
     INSERT INTO document_artifact_refs AS r (document_id, slot, uri, run_id, pii_token)
     SELECT d.id, 'stage:' || NEW.stage_name, NEW.artifact_uri, NEW.run_id, CASE WHEN unvetted.found THEN unvetted.pii_token ELSE stamp END
     FROM documents d JOIN project_runs runs ON runs.id = NEW.run_id
+    -- The document's own references (primary key prefix), never a uri-index probe over every document sharing the file.
     LEFT JOIN LATERAL (SELECT true AS found, u.pii_token FROM document_artifact_refs u
-      WHERE u.uri = NEW.artifact_uri AND u.document_id = d.id AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
+      WHERE u.document_id = d.id AND u.uri || '' = NEW.artifact_uri AND (u.pii_token IS NULL OR u.pii_token LIKE 'pre:%')
       LIMIT 1) unvetted ON true
     WHERE d.id = NEW.document_id AND d.org_id = runs.org_id AND d.project_id = runs.project_id
     FOR KEY SHARE OF d
