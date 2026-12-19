@@ -147,7 +147,9 @@ type StageStateRowWithToken = StageStateRow & { attempt_token?: string | null };
  * - stageWriteGuard (stage starts, completions, failures): run, then the document, then the stage row; pii-detect's
  *   completion takes the run FOR NO KEY UPDATE up front (as write_run_artifacts does), so the write_run_artifacts flush of
  *   the document's slots in the same transaction takes no lock it does not already hold, or one ordered after them.
- * - completeDocumentStage("index"): run, document, stage row, vector rows, then the document update (already held).
+ * - completeDocumentStage("index"): run, document, stage row, vector rows, then the document update (already held). The
+ *   run row is locked once (FOR NO KEY UPDATE, its execution generation read from the locked row): a second locking read
+ *   of it in the same statement queues for the row's tuple lock behind waiters and deadlocks under load.
  * - checkpoints (writeProgressNow): run, the documents whose vectors they register (vectorIndexStatements, id order), then
  *   vector rows; write_run_artifacts: run, documents (FOR KEY SHARE, id order), references.
  * - failProcessingDocumentStages: documents, then stage rows.
@@ -2121,13 +2123,19 @@ export class PostgresRunLedger implements CheckpointStore {
               // concurrent cancel of the document alone is waited for and read, and the global lock order holds (run,
               // documents, stage rows, vector rows; see LOCK ORDER at the top of this file): the stage row, then the
               // vectors, then the document update below, which already holds its row.
+              // One lock on the run row, its execution generation read from the locked row: a second locking read of the same
+              // row in this statement (the execution fence's FOR KEY SHARE) let a completion holding FOR NO KEY UPDATE queue
+              // again for the row's tuple lock behind completions waiting for it, a deadlock under load (CI, 2026-12-19).
               client`select docslurp_assert_stage_write(coalesce(run.id, ${state.run.id}), false, ${documentId}, ${stage}) as live,
-                ${fence(client)} as current
-                from (select (select id from project_runs where id = ${state.run.id} for no key update) as id) run
+                coalesce(run.execution_generation is not distinct from ${writerGeneration(state)}::text, false) as current
+                from (select 1) one
+                left join lateral (select id, execution_generation from project_runs where id = ${state.run.id} for no key update) run on true
                 left join lateral (select id from documents where id = ${documentId} and run.id is not null for no key update) document on true`,
             ];
             checkpointIndex = statements.length;
-            statements.push(stageStateUpdate(client, fence(client)));
+            // Under the run row this transaction holds (a rotation's FOR UPDATE waits for it): the generation read above
+            // stands, and an unlocked read sees the same row.
+            statements.push(stageStateUpdate(client, unlockedExecutionPredicate(state)(client)));
             statements.push(...this.vectorIndexStatements(state.run.id, vectors, client));
             statements.push(
               client`
@@ -3076,6 +3084,13 @@ function fencedRunId(client: Sql<Record<string, unknown>>, runId: string, genera
 function writerGeneration(state: Pick<WorkflowState, "executionGeneration">): string | null {
   if (state.executionGeneration === undefined) throw new StaleExecutionError();
   return state.executionGeneration;
+}
+
+/** The execution fence for a transaction that already holds the run row: the same predicate, without a second lock. */
+function unlockedExecutionPredicate(state: WorkflowState): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
+  const generation = writerGeneration(state);
+  return (client) => client`exists (select 1 from project_runs where id = ${state.run.id}
+    and execution_generation is not distinct from ${generation}::text)`;
 }
 
 function currentExecutionPredicate(state: WorkflowState): (client: Sql<Record<string, unknown>>) => PendingQuery<any> {
