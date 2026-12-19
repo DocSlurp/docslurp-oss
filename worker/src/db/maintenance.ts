@@ -742,6 +742,16 @@ export class Maintenance {
         }
       }
 
+      // Every file a slot of this run ever named, current or not: files a later write replaced (the extraction's fixed-key
+      // originals the PII scan copied under keys of its own attempt, an earlier scan's copies) are in no slot any more.
+      if (await this.tableExists("document_artifact_refs")) {
+        const refs = await this.sql<{ uri: string }[]>`select distinct uri from document_artifact_refs where run_id = ${row.run_id}`;
+        for (const { uri } of refs) {
+          const normalized = keyFromStorageUri(uri, storage.bucket);
+          if (normalized) keys.add(normalized);
+        }
+      }
+
       // Embedding reuse pointers into this run's embedding artifacts go with them.
       const artifactUris = [...(row.run_artifact_uris ?? []), ...(row.stage_artifact_uris ?? [])];
       if (artifactUris.length > 0 && (await this.tableExists("embedding_reuse_refs"))) {

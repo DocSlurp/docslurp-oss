@@ -183,6 +183,7 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
     const runShard = async (shardIndex: number) => {
       const documentIds = docIds.slice(shardIndex * docsPerShard, (shardIndex + 1) * docsPerShard);
       const state = WorkflowState.create(await store.loadRun(runId), []);
+      state.executionGeneration = state.run.executionGeneration;
       state.stage = "extract-markdown";
       state.beginShard(documentIds);
       // Documents of a shard run concurrently and share its state, as runDocuments does.
@@ -223,6 +224,7 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
 
   it("concurrent checkpoints of one shard state count its cost and usage once", async () => {
     const state = WorkflowState.create(await store.loadRun(runId), []);
+    state.executionGeneration = state.run.executionGeneration;
     state.stage = "extract-markdown";
     state.beginShard(docIds.slice(0, 2));
     state.usageLedger.enqueue(localCompute(3));

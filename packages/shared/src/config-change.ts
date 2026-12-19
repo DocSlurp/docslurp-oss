@@ -9,6 +9,7 @@ import type { VisualCandidateStats } from "./chart-export.js";
 import { chartExportDefaults, chartExportModelsAvailable, CONSERVATIVE_CHART_EXPORT_DEFAULTS, effectiveTierFromDefaults, type ChartExportDefaults, type ChartExportTier, type RunOrigin } from "./chart-export.js";
 import { chartExportConfigOf, expectedBillableVisuals, type VisualExportModes } from "./chart-export-estimate.js";
 import { sha256Hex } from "./hash.js";
+import { PII_ACTION_RANK, PRIVACY_RANK } from "./policy-admission.js";
 import { embeddingModelBaseUri,
   embeddingModelCatalogByUri, embeddingProfileCatalog } from "./embedding.js";
 import { costEstimateSchema, type CostEstimate } from "./jobs.js";
@@ -160,11 +161,8 @@ const toggled = (key: "summarize" | "pageIndex" | "propositionIndex" | "graphRag
   "visionFallback" | "embed" | "indexVectors"): FieldImpact =>
   (before, after) => (after[key] && !before[key] ? "reindex-recommended" : "new-uploads");
 
-const PII_ACTION_RANK = { flag_for_review: 1, redact_artifacts: 2, block_indexing: 3, block_document: 4 } as const;
 const piiStrictness = (features: PipelineFeatures): number =>
   features.piiPolicy.enabled ? PII_ACTION_RANK[features.piiPolicy.action] : 0;
-
-const PRIVACY_RANK = { standard: 0, "local-only": 1, "strict-privacy": 2 } as const;
 
 /**
  * Impact of changing each pipeline feature field on already-ingested documents. The record is keyed by every

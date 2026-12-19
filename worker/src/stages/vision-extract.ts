@@ -10,7 +10,7 @@ import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabl
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { sha256File } from "../sandbox/source-integrity.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -76,7 +76,7 @@ import type { CommandRunner } from "../tools/runner.js";
 import { type ArtifactStore, cleanupTempFile, keyFromStorageUri } from "../tools/storage.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { ladderKeepsImageUnread, planDocumentLadder, pinLadderPlan, readLadderPin } from "../routing/auto-ladder.js";
-import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
+import { compactTableReadEnabled, configuredVisionServedRoute, executeVisionRuntime, isPageTranscription, isVisionModelRefusal, visionCall, visionFallbackReasonCode, visionRefusalCause, visionRenderLongEdge, VisionImageOverBudgetError } from "../tools/vision-runtime.js";
 import { findVisionBilledUsage, findVisionOutputRejected } from "../tools/vision-stream.js";
 import { primaryFailureUsages, priceVisionResult, visionFailureUsages, type VisionFailureUsage } from "../lib/guarded-vision-call.js";
 import { allowHostedCall } from "../lib/privacy-guard.js";
@@ -92,12 +92,14 @@ import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { DRAWN_CONTENT_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
+  defaultVisionRequestWeightCents,
   findVisionGuardStop,
   recordVisionRead,
   visionGuardFor,
   withVisionCall,
   type VisionAttemptPurpose,
   type VisionAttemptTarget,
+  type VisionCallGate,
   type VisionGuardStop,
 } from "../lib/vision-attempt-guard.js";
 import { findVisionServedRoute, isBilledVisionRoute, type VisionServedRoute } from "../lib/vision-pricing.js";
@@ -115,7 +117,7 @@ import {
   type RoutedExecution,
 } from "../routing/runtime.js";
 import type { CanonicalDocument, PlanValidation, RoutePlan } from "@docslurp/shared";
-import { MIXED_SCAN_IMAGE_SIGNAL, tableLeakPageCap } from "@docslurp/shared";
+import { MIXED_SCAN_IMAGE_SIGNAL, tableLeakPageCap, visionPagePublicReason, visionReconciliationPublicReason, type VisionRefusalCause } from "@docslurp/shared";
 import { buildVisionPageFacts, recordPageFacts, type VisionPageOutcome } from "../pipeline/page-facts.js";
 import { VISUAL_CANDIDATE_STATS_KEY, type BBox } from "@docslurp/shared";
 import { chargeChartExports, chartExportCanSpend } from "../chart-export/billing.js";
@@ -139,11 +141,12 @@ import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
 import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
-import type { PageImageReaderProvider } from "../extractors/plugins.js";
+import { imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
+import { MATH_PAGE_READER_METRIC, isMathEncodingRead, mathPageReaderFor, mathPageReaderWarmOnly } from "./math-page-reader.js";
 import {
-  logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
+  logPageReaderWarmSummary, pageReaderReadyNow, pageReaderWarmGate, pageReaderWarmPolicy, pageReaderWarmState, recordPageReaderWarmRouting,
   releasePageReaderWarmReservation,
 } from "../ocr/page-reader-warm.js";
 
@@ -235,6 +238,11 @@ export interface LegacyPageHints {
    */
   encodingReadPages?: ReadonlySet<number>;
   /**
+   * The encoding reads authorized for math only a read recovers (classify-route.ts ENCODING_MATH_READ_SIGNAL): the math
+   * page reader's pages when it is on (math-page-reader.ts). A subset of `encodingReadPages` in practice; absent: none.
+   */
+  mathReadPages?: ReadonlySet<number>;
+  /**
    * Pages page triage routed as figure- or chart-bearing (`chart-or-figure`, `image-heavy`): the vision page reader, an
    * OCR specialist that skips image insets, leaves them to the hosted route (vision-page-reader.ts). Those routes come only from
    * triage an earlier release stored (no classifier writes them since DocSlurp/app issue 601); delete with v1 routing.
@@ -268,12 +276,13 @@ export function isVisionPageSkip(value: unknown): value is VisionPageSkip {
 const USABLE_FALLBACK_DENSITY = 0.02;
 
 export function legacyPageHints(pages: Array<{ pageNumber: number; textDensityScore: number; signals: string[];
-  route?: string; ocrDecision?: { signals: string[] }; mixedRasterRegion?: { kind?: string } | null }>): LegacyPageHints {
+  route?: string; ocrDecision?: { authorized?: boolean; signals: string[] }; mixedRasterRegion?: { kind?: string } | null }>): LegacyPageHints {
   const inkCheckPages = new Set<number>();
   const fallbackTextPages = new Set<number>();
   const vmOcrPages = new Set<number>();
   const tableRescuePages = new Set<number>();
   const encodingReadPages = new Set<number>();
+  const mathReadPages = new Set<number>();
   const figurePages = new Set<number>();
   const fullPageScanPages = new Set<number>();
   const tablePages = new Set<number>();
@@ -288,13 +297,14 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
     const budget = readBudgetOf(page);
     if (budget === "encoding-read") encodingReadPages.add(page.pageNumber);
     else if (budget === "table-rescue") tableRescuePages.add(page.pageNumber);
+    if (isMathEncodingRead(page)) mathReadPages.add(page.pageNumber);
     if (page.ocrDecision?.signals.includes(DRAWN_CONTENT_SIGNAL)) inkCheckPages.add(page.pageNumber);
     if (page.ocrDecision?.signals.includes(MIXED_SCAN_IMAGE_SIGNAL)) vmOcrPages.add(page.pageNumber);
     if (page.textDensityScore >= USABLE_FALLBACK_DENSITY && !page.signals.includes("garbled-text")) {
       fallbackTextPages.add(page.pageNumber);
     }
   }
-  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, figurePages, tablePages, tableReaderPages,
+  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, mathReadPages, figurePages, tablePages, tableReaderPages,
     cascadePages: cascadePages(pages, tablePages), fullPageScanPages, triaged: true };
 }
 
@@ -423,12 +433,43 @@ const recordedVisionErrors = new WeakSet<object>();
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
 
+/** Fits an uploaded image for its compact table read inside the read (after admission); the caller removes the file. */
+type BoundImage = (gate: import("../lib/vision-attempt-guard.js").VisionCallGate) => Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }>;
+
+/** Output cap of an uploaded image's compact table read: room for its tables, not for a runaway answer. */
+const IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS = 3_072;
+
+/**
+ * An uploaded image's VM fit for its compact table read did not produce a bounded image (VM capacity or creation, a refusal,
+ * a timeout, an invalid output). The read is not sent; the page keeps its OCR text. It carries no cause, so nothing upstream
+ * reads it as a retryable outage: a missing optional table read never retries the stage.
+ */
+export class ImageTableFitError extends Error {
+  override readonly name = "ImageTableFitError";
+  constructor(readonly causeName: string) {
+    super(`image table read fit unavailable (${causeName.slice(0, 80)})`);
+  }
+}
+
+function findImageTableFitError(error: unknown): ImageTableFitError | null {
+  for (let current = error, depth = 0; current && depth < 8; current = (current as { cause?: unknown }).cause, depth += 1) {
+    if (current instanceof ImageTableFitError) return current;
+  }
+  return null;
+}
+
 /** The table page reader's label on a page's records (DOCSLURP_TABLE_PAGE_READER value). */
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
-  boundedTablePdf?: true;
+  boundedTableRead?: true;
+  /**
+   * An uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READS): the image the read sends, fitted to the Auto
+   * edge in a VM only once the read is admitted (the margin gate, then the run's attempt guard and cost cap). The read is one
+   * request with a 3,072-token cap: no resend on an empty or cut-off answer.
+   */
+  boundImage?: BoundImage;
   tablePage?: TablePageRead; tableFallback?: string; escalation?: string;
   /** An upstream host the read must not go to (executeVisionRuntime `avoidProvider`): a table region's second read. */
   avoidProvider?: string;
@@ -458,6 +499,33 @@ function countSelected(pages: readonly number[], selected: readonly number[]): n
 
 /** Per worker process: the pages a document's ladder plan allows, by run, document and limits (page tasks, ladderAllowsPageTask). */
 const LADDER_TASK_PLANS = new Map<string, Promise<Set<number>>>();
+
+/** A page reader route's usage metric, log tag and warm-summary route name (readPagesWithPageReader). */
+interface ReaderRouteUse { metric: string; logTag: string; route: string; requireReady?: boolean }
+const VISION_READER_USE: ReaderRouteUse = { metric: VISION_PAGE_READER_METRIC, logTag: "[vision-extract] page-reader", route: "vision" };
+const MATH_READER_USE: ReaderRouteUse = { metric: MATH_PAGE_READER_METRIC, logTag: "[vision-extract] math-page-reader", route: "math" };
+/**
+ * Weight of a math reader page's `encoding-read` admission on the organization's uncharged vision budget: the smallest the
+ * ledger stores. The admission counts the page against the document's encoding-read budget; the reader's own spend is
+ * bounded by the organization's daily reader cost cap and its page is charged Rich.
+ */
+const MATH_READER_ADMISSION_WEIGHT_CENTS = 0.0001;
+
+/**
+ * Hand back the math reader's encoding-read admissions of `pages` (admitMathReaderPages): pages the reader did not return
+ * and that now take the hosted route, where their own read admits them. The admission leaves the page's attempt count and
+ * the organization's uncharged count (the reader's spend is bounded by its own daily cap), so the hosted read keeps its
+ * whole page bound across activity retries. Each gate is settled and removed from `gates`; never throws.
+ */
+async function handBackMathReaderAdmissions(gates: Map<number, VisionCallGate>, pages: Iterable<number>): Promise<void> {
+  for (const page of pages) {
+    const gate = gates.get(page);
+    if (!gate) continue;
+    gates.delete(page);
+    await gate.unbilled("cancelled").catch(() => false);
+    await gate.finish();
+  }
+}
 
 export class VisionExtractStage implements Stage {
   readonly name = "vision-extract";
@@ -851,6 +919,10 @@ export class VisionExtractStage implements Stage {
               console.warn(
                 `[vision-extract] skipped optional vision fallback document=${document.id} reason=${reason}`,
               );
+              // The raw reason stays operator-only; each selected page gets the same public code.
+              const failOpenPages = failOpenVisionSkips(error, needsVision.selectedPages, needsVision.hints?.fallbackTextPages);
+              const [failOpenProbe] = failOpenVisionSkips(error, [0]);
+              const failOpenReasonCode = visionPagePublicReason(failOpenProbe!.outcome, failOpenProbe!.cause);
 
               await this.storage.putJson(key, {
                 documentId: document.id,
@@ -886,8 +958,12 @@ export class VisionExtractStage implements Stage {
                 documentId: document.id, runId: state.run.id, pageCount: pages,
                 selected: needsVision.selectedPages, processed: [],
               }));
+              const failOpenOcrPages = new Set<number>();
               if (hasScanFallback) {
-                await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+                const reconciliation = await this.reconcileExtractionArtifacts(state, document, selection, [], this.storage.uri(key));
+                for (const decision of reconciliation.decisions) {
+                  if (decision.outcome === "accepted" && decision.source.adapter === "scan-ocr-fallback") failOpenOcrPages.add(decision.pageNumber);
+                }
               }
               return {
                 artifactUri: this.storage.uri(key),
@@ -898,6 +974,9 @@ export class VisionExtractStage implements Stage {
                   score: needsVision.score,
                   selectedPages: needsVision.selectedPages,
                   reason,
+                  reasonCode: failOpenReasonCode,
+                  failedPageCount: failOpenPages.length,
+                  failedPages: publicVisionFailedPages(failOpenPages, failOpenOcrPages),
                   routingVersion: routingVersion(routingV2),
                 },
               };
@@ -1083,15 +1162,12 @@ export class VisionExtractStage implements Stage {
                 routingVersion: routingVersion(routingV2),
                 // Each page's Auto ladder rung and why (counts, limits and the first pages; the manifest keeps every page).
                 ...(needsVision.ladder ? { ladder: needsVision.ladder.summary } : {}),
-                failedPages: failedPages.map((page) => ({ pageNumber: page.pageNumber, reason: page.outcome, fallbackText: page.fallbackText || ocrFallbackPages.has(page.pageNumber) })),
+                // `reason` is the internal outcome (operators); `reasonCode` the stable public code shown in its place.
+                failedPages: publicVisionFailedPages(failedPages, ocrFallbackPages),
                 ...(ocrFallbackPages.size ? { ocrFallbackPages: [...ocrFallbackPages] } : {}),
                 visionGuard: guardStop?.reason ?? null,
                 reconciledPages: reconciliation.changedPages,
-                reconciliationDecisions: reconciliation.decisions.map((decision) => ({
-                  pageNumber: decision.pageNumber,
-                  outcome: decision.outcome,
-                  reason: decision.reason,
-                })),
+                reconciliationDecisions: publicVisionReconciliationDecisions(reconciliation.decisions),
               },
             };
           }),
@@ -1125,7 +1201,7 @@ export class VisionExtractStage implements Stage {
     // Sequential within the document so each read observes the latest spend and attempt state.
     for (const [pageNumber, region] of regions) {
       signal?.throwIfAborted();
-      const skip = (outcome: VisionPageSkip["outcome"]) => skips.set(pageNumber, { pageNumber, outcome, fallbackText: true });
+      const skip = (outcome: VisionPageSkip["outcome"], error?: unknown) => skips.set(pageNumber, { pageNumber, outcome, fallbackText: true, ...refusalCause(error) });
       if (isCostCapExceeded(state) || visionGuardFor(state).stop) {
         skip(visionGuardFor(state).stop?.reason ?? "cost-cap");
         continue;
@@ -1134,8 +1210,8 @@ export class VisionExtractStage implements Stage {
         const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
           ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}) });
-        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is, never decoded or
-        // cropped here (the same image a vision page read of it sends).
+        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is (or, for a compact
+        // read, the VM's fit of it), never decoded or cropped here (the same image a vision page read of it sends).
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
           const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
           try {
@@ -1144,9 +1220,15 @@ export class VisionExtractStage implements Stage {
               skip("unverified-render");
               continue;
             }
+            // DOCSLURP_AUTO_IMAGE_TABLE_READS=on: the compact read a scanned PDF page gets, of the image fitted in a VM to the
+            // same edge. Only where that read can be sent (compact reads on, an edge of at most 1,200 px, a fit provider), and
+            // the fit runs inside the read, after its admission: a read that is refused never pays for the VM.
+            const edge = longEdge;
+            const compactImage = edge !== undefined && edge <= 1_200 && autoImageTableReadsEnabled()
+              && compactTableReadEnabled(true, visionGuardFor(state).pageClass) && imageDownscaleProvider() !== null;
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placement: "required" });
+              { placement: "required", ...(compactImage ? { boundedTableRead: true, boundImage: (gate) => this.fitImageForTableRead(state, document, pageNumber, edge, gate, signal) } : {}) });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1180,12 +1262,12 @@ export class VisionExtractStage implements Stage {
           if (!direct) await chartSharp(image).extract(pixels).png().toFile(crop);
           const cropImage = { imagePath: direct ? image : crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
-            const boundedTablePdf = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
+            const boundedTableRead = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
             const texts = () => (pageTexts ??= this.canonicalPageTexts(state, document));
             // Source selects the prompt and padding rule. Never reuse across different placement evidence,
             // even for byte-identical renders. The accepted markup has already passed the VM table reader.
             const key = direct && scope
-              ? orgScopedCacheKey(state.run.orgId, "table-region-input", scope, region.source, boundedTablePdf, await sha256File(image))
+              ? orgScopedCacheKey(state.run.orgId, "table-region-input", scope, region.source, boundedTableRead, await sha256File(image))
               : null;
             signal?.throwIfAborted();
             const previous = key ? tableReads.get(key) : undefined;
@@ -1200,7 +1282,7 @@ export class VisionExtractStage implements Stage {
                 continue;
               }
             }
-            const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTablePdf });
+            const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTableRead });
             if (key && output?.regionTableRebuilt && output.finishReason === "stop" && !output.fallbackUsed && !output.modelSwap
                 && (!imageOrientationEnabled() || output.orientation?.status === "upright")) tableReads.set(key, output);
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
@@ -1217,9 +1299,15 @@ export class VisionExtractStage implements Stage {
         }
       } catch (error) {
         rethrowIfTeardown(error);
+        // An image's compact read whose VM fit failed (logged once where it failed): the page keeps its OCR text.
+        const fitError = findImageTableFitError(error);
+        if (fitError && !signal?.aborted) {
+          skip(fitError.causeName === "cost-cap" ? "cost-cap" : "failed");
+          continue;
+        }
         if (!isDocumentLevelFailure(error, signal)) throw error;
         const stop = findVisionGuardStop(error);
-        skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"));
+        skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"), error);
         console.warn(`[vision-extract] mixed raster region unavailable document=${document.id} page=${pageNumber} error=${toError(error).name}`);
       }
     }
@@ -1230,6 +1318,47 @@ export class VisionExtractStage implements Stage {
    * One table region read (the `table-region` prompt): the output with the tables the page keeps, or null when it keeps none.
    * What the page keeps is decided before the read is recorded, so a read it does not keep charges nothing (callVisionOnImage).
    */
+  /**
+   * The image an uploaded PNG or JPEG's compact table read sends: the upload fitted to `edge` in the image downscale VM
+   * (rasterFit.boundToEdge, whatever its header says; never decoded here). Runs inside the read, after its margin gate; the
+   * run's cost cap and attempt guard admit the VM job first, as for the orientation job. Any failure of the fit (VM capacity
+   * or creation, a refusal, a timeout, an unbounded output) is an ImageTableFitError, logged once here at warn.
+   */
+  private async fitImageForTableRead(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    pageNumber: number,
+    edge: number,
+    gate: import("../lib/vision-attempt-guard.js").VisionCallGate,
+    signal?: AbortSignal,
+  ): Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }> {
+    const fail = (why: string) => {
+      console.warn(`[table-region] document=${document.id} page=${pageNumber} image fit unavailable error=${why.slice(0, 80)}; keeping the OCR text`);
+      return new ImageTableFitError(why);
+    };
+    if (isCostCapExceeded(state)) throw fail("cost-cap");
+    const provider = imageDownscaleProvider();
+    if (!provider) throw fail("no-provider");
+    await gate.admit({ weightCents: defaultVisionRequestWeightCents() + provider.maxCostCents });
+    try {
+      const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
+        maxLongEdgePx: edge, rasterFit: { boundToEdge: true } });
+      if (!raster || raster.mimeType !== "image/jpeg" || raster.longEdgeBoundPx === undefined || raster.longEdgeBoundPx > edge) throw fail("unbounded");
+      const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-fit-", document));
+      if ((await stat(imagePath)).size > WHOLE_FRAME_IMAGE_MAX_BYTES) {
+        await cleanupTempFile(imagePath);
+        throw fail("bytes");
+      }
+      return { imagePath, mimeType: "image/jpeg", release: () => cleanupTempFile(imagePath) };
+    } catch (error) {
+      rethrowIfTeardown(error);
+      if (signal?.aborted || error instanceof ImageTableFitError) throw error;
+      throw fail(toError(error).name);
+    } finally {
+      await gate.unbilled("cancelled");
+    }
+  }
+
   private async readTableRegion(
     state: WorkflowState,
     document: import("../models.js").Document,
@@ -1238,7 +1367,7 @@ export class VisionExtractStage implements Stage {
     image: { imagePath: string; mimeType: string; pageNumber: number; widthPx?: number | null; heightPx?: number | null },
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
-    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTablePdf?: boolean } = {},
+    options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTableRead?: boolean; boundImage?: BoundImage } = {},
   ): Promise<VisionPageOutput | null> {
     const pageNumber = image.pageNumber;
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
@@ -1319,7 +1448,7 @@ export class VisionExtractStage implements Stage {
       }, async () => {
         try {
           const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept,
-            options.boundedTablePdf ? { ...reader, boundedTablePdf: true } : reader);
+            options.boundedTableRead ? { ...reader, boundedTableRead: true, ...(options.boundImage ? { boundImage: options.boundImage } : {}) } : reader);
           const tablesKept = htmlTables(output.text).length;
           const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
           recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
@@ -1333,7 +1462,7 @@ export class VisionExtractStage implements Stage {
       }).then(({ output }) => output);
     };
     // A compact read budgets one attempt. Even a discarded response can have been billed by the host.
-    const compact = compactTableReadEnabled(options.boundedTablePdf, visionGuardFor(state).pageClass);
+    const compact = compactTableReadEnabled(options.boundedTableRead, visionGuardFor(state).pageClass);
     let output = await read();
     // One more read on another host when a scanned page's read kept no table although its OCR text reads like one: the
     // table-or-nothing answer flips between hosts on the same image (an exhibit list read as "not a table" on one host
@@ -1875,10 +2004,9 @@ export class VisionExtractStage implements Stage {
       const outcome: VisionPageSkip["outcome"] = stop
         ? stop.reason
         : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
-      const previous = executorOutcomes.get(pageNumber);
-      // A guard stop or rejection says more than a generic failure on another region of the page.
-      if (previous && previous.outcome !== "failed" && outcome === "failed") return;
-      executorOutcomes.set(pageNumber, { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber) });
+      executorOutcomes.set(pageNumber, preferExecutorOutcome(executorOutcomes.get(pageNumber), {
+        pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...(stop ? {} : refusalCause(error)),
+      }));
     };
     const deps = routed.execution.requests.length > 0
       ? createProductionExecutorDeps({
@@ -2260,8 +2388,8 @@ export class VisionExtractStage implements Stage {
     pageOptions: { routed?: boolean; evidence?: ReturnType<VisionExtractStage["captionEvidence"]>; finalAttempt?: boolean; hints?: LegacyPageHints; skips?: Map<number, VisionPageSkip>; pageReader?: boolean } = {},
   ): Promise<VisionPageOutput[]> {
     const hints = pageOptions.hints ?? NO_HINTS;
-    const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"]): VisionPageSkip => {
-      const entry: VisionPageSkip = { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber) };
+    const skip = (pageNumber: number, outcome: VisionPageSkip["outcome"], error?: unknown): VisionPageSkip => {
+      const entry: VisionPageSkip = { pageNumber, outcome, fallbackText: hints.fallbackTextPages.has(pageNumber), ...refusalCause(error) };
       pageOptions.skips?.set(pageNumber, entry);
       return entry;
     };
@@ -2336,6 +2464,41 @@ export class VisionExtractStage implements Stage {
       const rest = missing.filter((page) => !vmOcr.includes(page));
       if (rest.length === 0) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
       missing.splice(0, missing.length, ...rest);
+    }
+    // Math encoding reads go to the math page reader first (math-page-reader.ts); the pages it does not return continue to
+    // the hosted route below under their encoding-read budget, unchanged.
+    const mathReader = pageOptions.pageReader && !bypassCache ? mathPageReaderFor(state, vision) : null;
+    if (mathReader) {
+      const candidates = this.mathReaderCandidates(state, document, vision, missing, hints);
+      if (candidates.length > 0) {
+        // Admitted first against the document's durable encoding-read budget, the one its hosted reads draw on.
+        const gates = new Map<number, VisionCallGate>();
+        // Pages the reader returned, recorded as each is kept (onRead): a later batch's render or download error leaves
+        // `read` unset, and these pages must still keep their admissions.
+        const readerKept = new Set<number>();
+        let read: { outputs: VisionPageOutput[]; handled: Set<number> } | undefined;
+        try {
+          const mathPages = await this.admitMathReaderPages(state, document, candidates, gates);
+          const hostedOptions = { ...pageOptions, pageReader: false };
+          read = mathPages.length === 0 ? { outputs: [], handled: new Set() } : await this.readPagesWithPageReader(state, document, mathReader, mathPages, signal,
+            // A page read hosted while the reader warms gives the reader's admission back first: its hosted read admits it.
+            async (chunk, chunkSignal) => {
+              await handBackMathReaderAdmissions(gates, chunk);
+              return await this.extractVisionPagesFromCache(state, document, vision, chunk, chunkSignal, undefined, usageSink, bypassCache, hostedOptions);
+            },
+            { ...MATH_READER_USE, requireReady: mathPageReaderWarmOnly() }, readerKept);
+        } finally {
+          // Only a page whose reader output this call kept stays admitted (it counts toward the document's distinct-page
+          // cap); every other admission goes back before the page takes the hosted route, so the reader never holds one of
+          // the page's hosted requests, in this call or across activity retries. Kept even when a later batch threw.
+          await handBackMathReaderAdmissions(gates, [...gates.keys()].filter((page) => !readerKept.has(page)));
+          for (const gate of gates.values()) await gate.finish();
+        }
+        completed.push(...read.outputs);
+        const rest = missing.filter((page) => !read.handled.has(page));
+        if (rest.length === 0) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
+        missing.splice(0, missing.length, ...rest);
+      }
     }
     // Plain page transcription goes to the vision page reader first (vision-page-reader.ts); the pages it does not return
     // continue to the hosted route below, unchanged.
@@ -2543,7 +2706,7 @@ export class VisionExtractStage implements Stage {
           return { output: null, error: null, skip: skip(page.pageNumber, stop.reason) };
         }
         if (isVisionModelRefusal(error)) {
-          return { output: null, error: null, skip: skip(page.pageNumber, "model-refused") };
+          return { output: null, error: null, skip: skip(page.pageNumber, "model-refused", error) };
         }
         // A failed provider call was recorded by callVisionOnImage; anything else (download,
         // progress) is recorded here as a zero-cost attempt.
@@ -2557,7 +2720,7 @@ export class VisionExtractStage implements Stage {
         if (recovered) return { output: recovered, error: null, skip: null };
         if (!shouldFailOpenVisionError(error)) return { output: null, error, skip: null };
         // Fail open: the page keeps its native or OCR text, never the rejected model text.
-        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed") };
+        return { output: null, error, skip: skip(page.pageNumber, findVisionOutputRejected(error) ? "rejected" : "failed", error) };
       } finally {
         await cleanupTempFile(imagePath);
       }
@@ -2641,13 +2804,79 @@ export class VisionExtractStage implements Stage {
   }
 
   /**
-   * The reader candidates planPageTasks holds back from fan-out for run() to read in batches: at most the document's
-   * remaining reader page budget, and none when the organization's daily reader cap has no headroom (or the ledger cannot
-   * say). Every other page fans out to the hosted route as without the reader.
+   * Admit the math reader's `pages` against the document's durable `encoding-read` distinct-page budget (the vision
+   * attempt ledger, encodingReadPageCap), before any is rendered or sent: the budget their hosted reads draw on, so reads by
+   * either route together never pass the document's cap, across activity retries, worker restarts and re-routed facts
+   * that nominate other pages. Each admission is atomic in the ledger. A page the run already admitted under that budget
+   * is not a new page (a retry reads it again); a page past the cap is not sent, and its hosted read meets the same
+   * refusal. Each admission is one request at a nominal weight: the reader's spend is bounded by the organization's daily
+   * reader cost cap, not the uncharged hosted request budget. The caller hands the admission of every page the reader does
+   * not return back (handBackMathReaderAdmissions) before that page goes hosted, so only pages the reader read keep one:
+   * the reader never takes a request of a page's hosted bound, and an activity retry finds it whole. Admitted pages' gates
+   * are put in `gates` for the caller to settle. Returns the admitted pages in order.
+   */
+  private async admitMathReaderPages(state: WorkflowState, document: import("../models.js").Document, pages: readonly number[], gates: Map<number, VisionCallGate>): Promise<number[]> {
+    const guard = visionGuardFor(state);
+    const documentPageLimit = encodingReadPageCap(maxInt(1, document.pageCount));
+    const admitted: number[] = [];
+    for (const pageNumber of pages) {
+      const gate = guard.call({ documentId: document.id, pageNumber, purpose: "encoding-read", documentPageLimit });
+      try {
+        await gate.admit({ weightCents: MATH_READER_ADMISSION_WEIGHT_CENTS });
+      } catch (error) {
+        await gate.finish();
+        const stop = findVisionGuardStop(error);
+        if (!stop) throw error;
+        // The guard logged the refusal; the page keeps the hosted route, where the same budget decides.
+        if (stop.sticky) break;
+        continue;
+      }
+      gates.set(pageNumber, gate);
+      admitted.push(pageNumber);
+    }
+    if (admitted.length < pages.length) {
+      console.log(`${MATH_READER_USE.logTag} encoding-read budget document=${document.id} admitted=${admitted.length}/${pages.length} cap=${documentPageLimit}`);
+    }
+    return admitted;
+  }
+
+  /**
+   * The pages of `pages` the math page reader may read for this run and document (math-page-reader.ts): math encoding reads
+   * of a PDF with page triage, not drawn-content (ink-checked), figure or table-reader pages, at most the document's
+   * encoding-read cap (encodingReadPageCap, the same bound classify-route put on them). Empty when the reader is off.
+   */
+  private mathReaderCandidates(state: WorkflowState, document: import("../models.js").Document, vision: VisionConfig, pages: readonly number[], hints: LegacyPageHints): number[] {
+    if (document.mimeType !== "application/pdf" || !hints.triaged || !hints.mathReadPages?.size || !mathPageReaderFor(state, vision)) return [];
+    const tables = tablePageRead(vision, state.run.pipeline.outputSchema) ? hints.tablePages : undefined;
+    return pages.filter((page) => hints.mathReadPages!.has(page) && !hints.inkCheckPages.has(page) && !hints.figurePages?.has(page) && !tables?.has(page))
+      .slice(0, encodingReadPageCap(maxInt(1, document.pageCount)));
+  }
+
+  /**
+   * The reader candidates planPageTasks holds back from fan-out for run() to read in batches: the math reader's pages,
+   * then the vision reader's, each at most the document's remaining reader page budget, and none when the organization's
+   * daily reader cap has no headroom (or the ledger cannot say). Every other page fans out to the hosted route as without
+   * the readers.
    */
   private async plannedReaderPages(state: WorkflowState, document: import("../models.js").Document, vision: VisionConfig, pages: readonly number[], hints: LegacyPageHints): Promise<number[]> {
-    const candidates = this.pageReaderCandidates(state, document, vision, pages, hints);
-    if (!candidates.length || !state.run.orgId) return [];
+    const math = this.mathReaderCandidates(state, document, vision, pages, hints);
+    const mathHeld = await this.heldReaderPages(state, document, mathPageReaderFor(state, vision), math, MATH_READER_USE.logTag, 0, mathPageReaderWarmOnly());
+    const taken = new Set(mathHeld);
+    const visionPages = this.pageReaderCandidates(state, document, vision, pages.filter((page) => !taken.has(page)), hints);
+    const visionHeld = await this.heldReaderPages(state, document, visionPageReaderFor(state, vision), visionPages, VISION_READER_USE.logTag, mathHeld.length);
+    return [...mathHeld, ...visionHeld];
+  }
+
+  /**
+   * Which of one reader's `candidates` planning holds back (plannedReaderPages), after `alreadyHeld` pages of the budget.
+   * A ready-only route (`requireReady`, DOCSLURP_MATH_PAGE_READER=warm) holds pages back only while its reader reports
+   * ready for the run: a cold reader never delays pages its jobs could not take.
+   */
+  private async heldReaderPages(state: WorkflowState, document: import("../models.js").Document, provider: PageImageReaderProvider | null,
+    candidates: readonly number[], logTag: string, alreadyHeld = 0, requireReady = false): Promise<number[]> {
+    if (!provider || !candidates.length || !state.run.orgId) return [];
+    // Non-launching: the reader's warm status, else its isReady probe (unknown readiness holds nothing back).
+    if (requireReady && pageReaderReadyNow(provider, { orgId: state.run.orgId, runId: state.run.id }, logTag) !== true) return [];
     let maxPages: number;
     let capCents: number;
     try {
@@ -2657,14 +2886,15 @@ export class VisionExtractStage implements Stage {
       return [];
     }
     if (!(await pageReaderOrgHasHeadroom(state, state.run.orgId, capCents))) return [];
-    const held = candidates.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
+    const held = candidates.slice(0, Math.max(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages) - alreadyHeld));
+    // Ready-only (checked above): its jobs never launch a reader, so no warm threshold applies.
+    if (requireReady) return held;
     // Keep small documents on normal hosted fan-out unless a queue-aware reader already has room.
-    const provider = visionPageReaderFor(state, vision);
     const warm = pageReaderWarmPolicy(provider);
     if (warm && held.length < warm.minPages) {
       // A small document can use spare capacity now. The execution worker checks again
       // and never launches on the strength of this planning observation.
-      if (!provider?.warm?.shouldStart || pageReaderWarmState(provider, { orgId: state.run.orgId, runId: state.run.id }, "[vision-extract] page-reader") !== "ready") return [];
+      if (!provider.warm?.shouldStart || pageReaderWarmState(provider, { orgId: state.run.orgId, runId: state.run.id }, logTag) !== "ready") return [];
     }
     return held;
   }
@@ -2684,6 +2914,9 @@ export class VisionExtractStage implements Stage {
     pages: number[],
     signal?: AbortSignal,
     readHosted?: (pages: number[], signal: AbortSignal) => Promise<VisionPageOutput[]>,
+    use: ReaderRouteUse = VISION_READER_USE,
+    // The caller's record of pages the reader returned, filled as each is kept, so it survives a later batch's error.
+    readerKept?: Set<number>,
   ): Promise<{ outputs: VisionPageOutput[]; handled: Set<number> }> {
     const outputs: VisionPageOutput[] = [];
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
@@ -2696,7 +2929,7 @@ export class VisionExtractStage implements Stage {
       maxPages = ocrPageReaderMaxPages();
       orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents();
     } catch (error) {
-      console.error(`[vision-extract] page-reader configuration invalid document=${document.id}; pages go hosted: ${toError(error).message.slice(0, 300)}`);
+      console.error(`${use.logTag} configuration invalid document=${document.id}; pages go hosted: ${toError(error).message.slice(0, 300)}`);
       return { outputs, handled };
     }
     // Never render pages the per-document budget cannot send.
@@ -2704,11 +2937,22 @@ export class VisionExtractStage implements Stage {
     // Warm start (page-reader-warm.ts): jobs go to the reader only once it is ready for this run; never waited on.
     const warm = pageReaderWarmPolicy(provider);
     const scope = state.run.orgId ? { orgId: state.run.orgId, runId: state.run.id } : null;
-    if (warm && scope && sendable.length) {
-      const gate = await pageReaderWarmGate(provider, { state, logTag: "[vision-extract] page-reader", minPages: warm.minPages, orgDailyMaxCostCents, rechecksReady: !!readHosted }, sendable.length);
+    if (use.requireReady && scope && sendable.length) {
+      // A ready-only route (DOCSLURP_MATH_PAGE_READER=warm) never counts demand toward a start, nor starts a reader: it
+      // asks whether one is serving now, without launching (warm status, else the isReady probe), and its jobs stay
+      // `requireReady`. Unknown readiness (neither) sends the ready-only job, which a cold reader refuses.
+      if (pageReaderReadyNow(provider, scope, use.logTag) === false) {
+        if (warm) {
+          recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", sendable.length);
+          logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
+        }
+        return { outputs, handled };
+      }
+    } else if (warm && scope && sendable.length) {
+      const gate = await pageReaderWarmGate(provider, { state, logTag: use.logTag, minPages: warm.minPages, orgDailyMaxCostCents, rechecksReady: !!readHosted }, sendable.length);
       if (gate === "below-threshold" || gate === "unavailable") {
-        recordPageReaderWarmRouting(scope, gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", sendable.length);
-        logPageReaderWarmSummary(scope, "vision", document.id, "[vision-extract] page-reader");
+        recordPageReaderWarmRouting(provider, scope, gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", sendable.length);
+        logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
         return { outputs, handled };
       }
     }
@@ -2727,7 +2971,7 @@ export class VisionExtractStage implements Stage {
     const work = async () => {
       while (queue.length && !failure && !stopped) {
         try {
-          const state_ = warm && scope ? pageReaderWarmState(provider, scope, "[vision-extract] page-reader") : "ready";
+          const state_ = warm && scope ? pageReaderWarmState(provider, scope, use.logTag) : "ready";
           if (state_ === "ready") {
             // At most two reader jobs in flight per document; a lane past that retires (the others carry the queue).
             if (readersInFlight >= 2) return;
@@ -2743,7 +2987,7 @@ export class VisionExtractStage implements Stage {
             // The reader is starting: these pages go hosted now (and stay there); the next chunk checks again.
             const chunk = queue.splice(0, VISION_READER_WARMING_HOSTED_CHUNK);
             for (const page of chunk) handled.add(page);
-            recordPageReaderWarmRouting(scope!, "hostedWhileWarming", chunk.length);
+            recordPageReaderWarmRouting(provider, scope!, "hostedWhileWarming", chunk.length);
             drainStart ||= Date.now();
             const completed = await readHosted(chunk, batchSignal);
             outputs.push(...completed);
@@ -2783,11 +3027,12 @@ export class VisionExtractStage implements Stage {
           summary = await readPageImagesWithProvider(inputs, provider, {
             state, documentId: document.id, mode: "all", maxPages, orgDailyMaxCostCents, signal: batchSignal,
           }, {
-            metric: VISION_PAGE_READER_METRIC,
-            logTag: "[vision-extract] page-reader",
+            metric: use.metric,
+            logTag: use.logTag,
             requireCostEstimate: true,
             // Warm start: sent only because the reader reported ready; the provider never boots a reader for this job.
-            ...(warm ? { requireReady: true } : {}),
+            // Or the route sends only to a reader already serving (DOCSLURP_MATH_PAGE_READER=warm).
+            ...(warm || use.requireReady ? { requireReady: true } : {}),
             ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
             // Kept as soon as it is validated: a later error in this batch never sends a read page to the hosted route too.
             onRead: (page, result) => {
@@ -2795,28 +3040,30 @@ export class VisionExtractStage implements Stage {
                 pageNumber: page.pageNumber, runtime: "page-reader", provider: `page-reader:${provider.id}`, model: provider.model, prompt: "", baseUrl: null,
                 latencyMs: 0, inputTokens: result.inputTokens, outputTokens: result.outputTokens,
                 usageSource: "page-reader", fallbackUsed: false, fallbackReason: null, text: result.text,
-                // Provider cost is on the usage ledger (vision-page-reader, 0 credits); the page's charge is its Rich page.
+                // Provider cost is on the usage ledger (the route's metric, 0 credits); the page's charge is its Rich page.
                 costCents: 0,
               };
               read.push({ page: page as PageImageInput & { artifactUri: string }, output });
               outputs.push(output);
               handled.add(page.pageNumber);
+              readerKept?.add(page.pageNumber);
             },
           });
         } catch (error) {
           // readPageImagesWithProvider never fails a page; anything it throws (a ledger write) is telemetry, and the unread
           // pages go hosted. Only an abort propagates.
           if (batchSignal.aborted) throw error;
-          console.error(`[vision-extract] page-reader error document=${document.id} pages=${batch.join(",")}; unread pages go hosted: ${toError(error).message.slice(0, 300)}`);
+          console.error(`${use.logTag} error document=${document.id} pages=${batch.join(",")}; unread pages go hosted: ${toError(error).message.slice(0, 300)}`);
         }
         // A capacity failure stops the reader for this document at once (page-reader.ts), before another batch is rendered.
         const stop = summary && (PAGE_READER_STOP_REASONS.find((reason) => (summary!.skipped[reason] ?? 0) > 0)
           ?? (!warm && (summary.failed.capacity ?? 0) > 0 ? "reader-capacity" : undefined));
         if (stop) stopped = stop;
         if (warm && scope && summary) {
-          // The first job on the warmed reader records its boot: the start-up reservation goes back.
-          if (summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation(scope);
-          recordPageReaderWarmRouting(scope, "reader", summary.replaced);
+          // The first job on the warmed reader records its boot: this provider's start-up reservation goes back (never
+          // another reader's, which may still be booting).
+          if (summary.replaced + summary.empty > 0) await releasePageReaderWarmReservation(provider, scope);
+          recordPageReaderWarmRouting(provider, scope, "reader", summary.replaced);
         }
         // The job's wall time, shared by the pages it read (pages per minute stay comparable with hosted reads).
         const latencyMs = read.length ? Math.round((Date.now() - started) / read.length) : 0;
@@ -2836,11 +3083,11 @@ export class VisionExtractStage implements Stage {
       try { provider.warm?.observeDrain?.(drained, drainEnd - drainStart); } catch { /* observations cannot fail a read */ }
     }
     // Every page not settled here goes hosted after this call, once.
-    if (warm && scope) recordPageReaderWarmRouting(scope, "hostedUnavailable", sendable.length - handled.size);
+    if (warm && scope) recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", sendable.length - handled.size);
     const byReader = outputs.filter((output) => output.runtime === "page-reader").length;
-    console.log(`[vision-extract] page-reader document=${document.id} read=${byReader}/${pages.length} jobs=${readerJobs} provider=${provider.id}${stopped ? ` stopped=${stopped}` : ""}` +
+    console.log(`${use.logTag} document=${document.id} read=${byReader}/${pages.length} jobs=${readerJobs} provider=${provider.id}${stopped ? ` stopped=${stopped}` : ""}` +
       (warm ? ` hostedWhileWarming=${handled.size - byReader}` : ""));
-    if (warm && scope) logPageReaderWarmSummary(scope, "vision", document.id, "[vision-extract] page-reader");
+    if (warm && scope) logPageReaderWarmSummary(provider, scope, use.route, document.id, use.logTag);
     return { outputs, handled };
   }
 
@@ -3012,7 +3259,16 @@ export class VisionExtractStage implements Stage {
       let skippedLimit = false;
       let skippedBudget = false;
       const orientation: { normalized: Awaited<ReturnType<typeof normalizeImageOrientation>> | null } = { normalized: null };
-      const prepareImage = !imageOrientationEnabled() ? undefined : async () => {
+      // An image's compact table read: the VM fit runs here, once the read is admitted, and orientation (if on) sees the fit.
+      const bound: { image: Awaited<ReturnType<BoundImage>> | null } = { image: null };
+      const boundImage = reader.boundImage;
+      const source = async () => {
+        if (!boundImage) return { imagePath, mimeType: page.mimeType };
+        bound.image ??= await boundImage(gate);
+        return { imagePath: bound.image.imagePath, mimeType: bound.image.mimeType };
+      };
+      const prepareImage = !imageOrientationEnabled() ? (boundImage ? source : undefined) : async () => {
+        const { imagePath, mimeType } = await source();
         orientation.normalized = await withOrientationAdmission(gate, async () => {
           if (isCostCapExceeded(state)) throw new Error("Image orientation refused: run cost cap exceeded");
           if (!reserveOrientationAttempt(state)) { skippedLimit = true; return null; }
@@ -3030,9 +3286,9 @@ export class VisionExtractStage implements Stage {
         const normalized = orientation.normalized;
         // A JPEG keeps its fitted bytes unless orientation changed the pixels within the byte budget; another format is sent
         // as the oriented PNG (it may be the only form a model accepts). Only an unchanged JPEG or PNG may come back without one.
-        const choice = await chooseOrientedVisionImage(normalized, imagePath, page.mimeType, visionImageMaxBytes());
+        const choice = await chooseOrientedVisionImage(normalized, imagePath, mimeType, visionImageMaxBytes());
         if (choice.unwrittenRefused) {
-          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} returned no image for a ${page.mimeType.slice(0, 40)} page; reading the image as uploaded`);
+          console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} returned no image for a ${mimeType.slice(0, 40)} page; reading the image as uploaded`);
         }
         if (choice.budgetSkipped) {
           console.warn(`[image-orientation] document=${document.id} page=${image.pageNumber} corrected image over the byte budget; reading the image as fitted`);
@@ -3043,14 +3299,17 @@ export class VisionExtractStage implements Stage {
           orientation.normalized = null;
           await normalized.release();
         }
-        return { imagePath: choice.useOriented ? normalized!.path : imagePath, mimeType: choice.useOriented ? "image/png" : page.mimeType };
+        return { imagePath: choice.useOriented ? normalized!.path : imagePath, mimeType: choice.useOriented ? "image/png" : mimeType };
       };
       try {
         const result = await this.runVisionCall(state, document, vision, { ...image, imagePath, outputPath },
           page, gate, signal, usageSink, prepareImage, accept, reader);
         return orientation.normalized ? { ...result, orientation: orientation.normalized.metadata }
           : skippedLimit || skippedBudget ? { ...result, orientation: { status: "skipped-limit" } } : result;
-      } finally { await orientation.normalized?.release(); }
+      } finally {
+        await orientation.normalized?.release();
+        await bound.image?.release();
+      }
     });
   }
 
@@ -3092,19 +3351,22 @@ export class VisionExtractStage implements Stage {
           // A captioned table gets one attempt. Allow room for cell markup, with no model ladder or length retry.
           ...(captionTable ? { captionOnly: true, singleAttempt: true, billedRetries: 0, maxOutputTokens: 2048 } : {}),
           // An uploaded image has no text layer behind it: an empty answer is a failed read (another route, the fallback
-          // model, then OCR in extractVisionPagesFromCache), never an empty page.
-          ...(!reader.caption && !sniffedPdf(document) ? { rejectEmptyOutput: true } : {}),
+          // model, then OCR in extractVisionPagesFromCache), never an empty page. Not an image's compact table read: its
+          // empty answer means "no table", and the page keeps its OCR text.
+          ...(!reader.caption && !reader.boundImage && !sniffedPdf(document) ? { rejectEmptyOutput: true, uploadedImagePage: true } : {}),
+          // An image's compact table read is one billed request: no resend on an empty or cut-off answer, output capped.
+          ...(reader.boundImage ? { singleAttempt: true, billedRetries: 0, maxOutputTokens: IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS, imageTableRead: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
-          ...(reader.boundedTablePdf ? { boundedTablePdf: true } : {}),
+          ...(reader.boundedTableRead ? { boundedTableRead: true } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A
         // request refused by the guard was never sent; requests before it are recorded if billed.
         const error = caught instanceof Object ? caught : toError(caught);
-        if (!findVisionGuardStop(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
+        if (!findVisionGuardStop(error) && !findImageTableFitError(error) && !isVisionModelRefusal(error, { includePolicyDenials: true })) {
           this.recordFailedVisionAttempt(state, document, vision, page, toError(error).message, error, readerMetadata);
         } else {
           // Refused before this request was sent: record only what was billed before it, once (the route's own
@@ -3852,6 +4114,7 @@ export class VisionExtractStage implements Stage {
     await refreshSummaryEvidence({
       storage: this.storage, ledger: state.artifactLedger, document,
       text: reconciled.markdown, sourceUri: this.storage.uri(reconciledMarkdownKey), textIsStored: true,
+      runRoot: runArtifactRoot(state.run, document.userId),
     });
 
     state.artifactLedger.recordDocument(
@@ -3964,6 +4227,50 @@ export function buildFailedVisionAttemptUsage(args: {
       billable: false,
     },
   };
+}
+
+/** The refusal cause of a failed read's error, as an optional field of its VisionPageSkip. */
+function refusalCause(error: unknown): { cause?: VisionRefusalCause } {
+  const cause = error === undefined ? undefined : visionRefusalCause(error);
+  return cause ? { cause } : {};
+}
+
+/**
+ * The outcome a routed page keeps when several of its executor calls fail: a guard stop, rejection or known refusal says
+ * more than a generic failure on another region of the page, so a later generic failure never replaces it.
+ */
+export function preferExecutorOutcome(previous: VisionPageSkip | undefined, next: VisionPageSkip): VisionPageSkip {
+  if (previous && next.outcome === "failed" && !next.cause && (previous.outcome !== "failed" || previous.cause)) return previous;
+  return next;
+}
+
+/** Every selected page of a read that failed open as a whole, with the outcome and refusal cause of that one error. */
+export function failOpenVisionSkips(error: unknown, selectedPages: readonly number[], fallbackTextPages?: ReadonlySet<number>): VisionPageSkip[] {
+  const stop = findVisionGuardStop(error);
+  const outcome: VisionPageSkip["outcome"] = stop ? stop.reason
+    : findVisionOutputRejected(error) ? "rejected" : isVisionModelRefusal(error) ? "model-refused" : "failed";
+  const cause = stop ? {} : refusalCause(error);
+  return selectedPages.map((pageNumber) => ({ pageNumber, outcome, fallbackText: fallbackTextPages?.has(pageNumber) ?? false, ...cause }));
+}
+
+/** The stage stats' `failedPages`: each page's internal outcome as `reason`, and its stable public code as `reasonCode`. */
+export function publicVisionFailedPages(failedPages: readonly VisionPageSkip[], ocrFallbackPages: ReadonlySet<number>) {
+  return failedPages.map((page) => ({
+    pageNumber: page.pageNumber,
+    reason: page.outcome,
+    reasonCode: visionPagePublicReason(page.outcome, page.cause),
+    fallbackText: page.fallbackText || ocrFallbackPages.has(page.pageNumber),
+  }));
+}
+
+/** The stage stats' `reconciliationDecisions`, each with the stable public code of its reason. */
+export function publicVisionReconciliationDecisions(decisions: readonly Pick<CanonicalReconciliationDecision, "pageNumber" | "outcome" | "reason">[]) {
+  return decisions.map((decision) => ({
+    pageNumber: decision.pageNumber,
+    outcome: decision.outcome,
+    reason: decision.reason,
+    reasonCode: visionReconciliationPublicReason(decision.outcome, decision.reason),
+  }));
 }
 
 export { isVisionModelRefusal } from "../tools/vision-runtime.js";

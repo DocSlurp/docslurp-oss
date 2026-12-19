@@ -810,7 +810,7 @@ export interface FigureAuditResult {
   skippedTruncated: number; skippedChanged: number; slotsRepaired: number; dryRun: { audit: boolean; gc: boolean };
 }
 
-interface AuditDoc {
+export interface AuditDoc {
   document_id: string; org_id: string; project_id: string; run_id: string | null; assets_current: boolean; doc_status: string;
   expired: boolean; manifest_key: string | null; level_at: string; user_id: string; storage_prefix: string | null;
 }
@@ -1012,10 +1012,16 @@ async function auditDocument(
  * or manifest, off the queue: it leaves the audit set), and its run's extract-markdown checkpoint and figure slots are
  * reset, so "Retry failed documents" re-extracts instead of completing with links to deleted objects (R2-H1 b).
  */
-async function closeExpired(sql: Client, doc: AuditDoc, now: Date): Promise<void> {
+export async function closeExpired(sql: Client, doc: AuditDoc, now: Date): Promise<void> {
   await sql.begin(async (tx) => {
     await tx`select pg_advisory_xact_lock(hashtext(${`document-assets:${doc.document_id}`}))`;
     if (!(await stillAsSelected(tx as unknown as Client, doc, now, true))) return;
+    // Lock order (as every run writer and a document delete take them): the run row, then the document, before any of the
+    // document's rows below (its assets, level, stage row and file references, each a child a document delete cascades to).
+    // Taking a child first and the document later (the run's reference trigger locks it) deadlocked with DELETE FROM
+    // documents, which holds the document and waits for those children.
+    if (doc.run_id) await tx`select 1 from project_runs where id = ${doc.run_id} and org_id = ${doc.org_id} for no key update`;
+    await tx`select 1 from documents where id = ${doc.document_id} and org_id = ${doc.org_id} for key share`;
     await tx`delete from document_assets where document_id = ${doc.document_id} and org_id = ${doc.org_id}`;
     await tx`delete from document_extraction_shards where document_id = ${doc.document_id} and org_id = ${doc.org_id}`;
     await tx`update document_extraction_levels set images_status = 'none', assets_current = true, gaps = null, shards = 0,
@@ -1024,11 +1030,13 @@ async function closeExpired(sql: Client, doc: AuditDoc, now: Date): Promise<void
         resume_after = null, updated_at = now()
       where document_id = ${doc.document_id} and org_id = ${doc.org_id}`;
     if (doc.run_id) {
-      await tx`delete from document_run_stage_states where run_id = ${doc.run_id} and document_id = ${doc.document_id} and stage_name = 'extract-markdown'`;
+      // The run's slots before the stage row (its reference trigger locks the documents it changes, then their references;
+      // the stage row's delete trigger then marks its own reference inactive).
       await tx`update project_runs set artifacts = (
           select coalesce(jsonb_object_agg(key, value), '{}'::jsonb) from jsonb_each(coalesce(artifacts, '{}'::jsonb))
           where key not like ${`${doc.document_id}:doppler-%`})
         where id = ${doc.run_id} and org_id = ${doc.org_id}`;
+      await tx`delete from document_run_stage_states where run_id = ${doc.run_id} and document_id = ${doc.document_id} and stage_name = 'extract-markdown'`;
     }
   });
 }
@@ -1038,18 +1046,31 @@ async function closeExpired(sql: Client, doc: AuditDoc, now: Date): Promise<void
  * resume's ledger commit and its slot update, R2-L1). Returns how many were added.
  */
 export async function repairFigureSlots(sql: Client, storage: Pick<FigureResumeStorage, "uri">, scope: { documentId: string; orgId: string; projectId: string; runId: string }): Promise<number> {
-  const rows = await sql<{ asset_id: string; storage_key: string; has: boolean }[]>`
-    select a.asset_id, a.storage_key, coalesce(r.artifacts ? (${scope.documentId} || ':doppler-figure:' || a.asset_id), false) as has
-    from document_assets a join project_runs r on r.id = a.run_id and r.org_id = a.org_id
-    join document_extraction_levels l on l.document_id = a.document_id and l.org_id = a.org_id and l.run_id = a.run_id and l.assets_current
-    where a.document_id = ${scope.documentId} and a.org_id = ${scope.orgId} and a.run_id = ${scope.runId}
-      and a.storage_state = 'stored' and a.status = 'extracted'`;
-  const missing: Record<string, string> = {};
-  for (const row of rows) if (!row.has) missing[`${scope.documentId}:${dopplerFigureSlot(row.asset_id)}`] = storage.uri(row.storage_key);
-  if (Object.keys(missing).length === 0) return 0;
-  await sql`update project_runs set artifacts = coalesce(artifacts, '{}'::jsonb) || ${sql.json(missing)}::jsonb
-    where id = ${scope.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}`;
-  return Object.keys(missing).length;
+  // Under the document's asset-ledger lock, as closeExpired and the ledger writers take it: the stored rows are read and
+  // their slots added in one transaction, so an expiry that dropped the rows and slots meanwhile is never undone.
+  return await sql.begin(async (tx) => {
+    await tx`select pg_advisory_xact_lock(hashtext(${`document-assets:${scope.documentId}`}))`;
+    // The run row next (as closeExpired takes them), FOR NO KEY UPDATE, the lock the writer below takes: its generation is
+    // read under the lock, so a rotation cannot come between the read and the write.
+    const [run] = await tx<{ execution_generation: string | null }[]>`
+      select execution_generation from project_runs where id = ${scope.runId} and org_id = ${scope.orgId} and project_id = ${scope.projectId}
+      for no key update`;
+    if (!run) return 0;
+    const rows = await tx<{ asset_id: string; storage_key: string; has: boolean }[]>`
+      select a.asset_id, a.storage_key, coalesce(r.artifacts ? (${scope.documentId} || ':doppler-figure:' || a.asset_id), false) as has
+      from document_assets a join project_runs r on r.id = a.run_id and r.org_id = a.org_id and r.project_id = ${scope.projectId}
+      join document_extraction_levels l on l.document_id = a.document_id and l.org_id = a.org_id and l.run_id = a.run_id and l.assets_current
+      where a.document_id = ${scope.documentId} and a.org_id = ${scope.orgId} and a.run_id = ${scope.runId}
+        and a.storage_state = 'stored' and a.status = 'extracted'`;
+    const missing: Record<string, string> = {};
+    for (const row of rows) if (!row.has) missing[`${scope.documentId}:${dopplerFigureSlot(row.asset_id)}`] = storage.uri(row.storage_key);
+    if (Object.keys(missing).length === 0) return 0;
+    // Through the reference writer (migration 20261217T2101): only the missing slots are added (keep_existing) and recorded,
+    // as the run's own execution, read under the lock above. Not live-only: a completed run's figures are repaired too.
+    const [written] = await tx<{ wrote: boolean }[]>`
+      select write_run_artifacts(${scope.runId}::text, ${tx.json(missing)}::jsonb, true, false, ${run.execution_generation}::text) as wrote`;
+    return written?.wrote === true ? Object.keys(missing).length : 0;
+  }) as number;
 }
 
 /** Backlog gauges for SigNoz: queued live documents and the oldest one's age (L3: dead documents are not counted). */

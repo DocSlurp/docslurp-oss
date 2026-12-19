@@ -36,6 +36,7 @@ import {
   type SummaryTreeModelRequest,
   type SummaryTreeUsageDetail,
 } from "../summary-tree/index.js";
+import { publishSummaryTreeRoot } from "../summary-tree/document-summary.js";
 import { withSummaryTreeDocumentLock } from "../summary-tree/state-store.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -1738,5 +1739,52 @@ describe("predecessor lookup", () => {
     expect(await findSummaryReusePredecessor(sql, X, "v2")).toEqual({ refused: "no-canonical-chain" });
     expect(await findSummaryReusePredecessor(sql, W2, "v2")).toEqual({ refused: "no-canonical-chain" });
     expect(keyFromArtifactUri(first.artifactUri!, BUCKET)).toBe("u1/run-v1/summary-tree/v1/summaries.jsonl");
+  });
+});
+
+describe("complete tree root publication", () => {
+  const rootInput = {
+    scope: W,
+    documentId: "d-root",
+    runId: "run-d-root",
+    owner: "builder",
+    summary: { title: "Whole document", text: "Root covers every section." },
+  };
+
+  async function seedRootTree() {
+    await seedDocument("d-root", W);
+    await complete("d-root");
+    await sql`insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_owner)
+      values ('d-root', 'o1', 'w', 'run-d-root', 'building', 'builder')`;
+  }
+
+  it("inserts once and replaces a previous summary without duplicating it", async () => {
+    await seedRootTree();
+    await publishSummaryTreeRoot(sql, rootInput);
+    await publishSummaryTreeRoot(sql, { ...rootInput, summary: { title: "Updated", text: "Complete replacement." } });
+    const rows = await sql`select summary from document_summaries where document_id = 'd-root'`;
+    expect(rows).toEqual([{ summary: "Updated\n\nComplete replacement." }]);
+  });
+
+  it("refuses another tenant, project, run or builder without changing the summary", async () => {
+    await seedRootTree();
+    await publishSummaryTreeRoot(sql, { ...rootInput, summary: { title: "Updated", text: "Complete replacement." } });
+    for (const overrides of [
+      { scope: { orgId: "other", projectId: "w" } },
+      { scope: { orgId: "o1", projectId: "other" } },
+      { runId: "other" },
+      { owner: "revoked-builder" },
+    ]) await expect(publishSummaryTreeRoot(sql, { ...rootInput, ...overrides })).rejects.toThrow();
+    expect(await sql`select summary from document_summaries where document_id = 'd-root'`).toEqual([{ summary: "Updated\n\nComplete replacement." }]);
+  });
+
+  it("refuses partial and corrected trees, retaining the earlier document summary", async () => {
+    await seedRootTree();
+    await publishSummaryTreeRoot(sql, { ...rootInput, summary: { title: "Updated", text: "Complete replacement." } });
+    await sql`update document_summary_trees set status = 'partial' where document_id = 'd-root'`;
+    await expect(publishSummaryTreeRoot(sql, rootInput)).rejects.toThrow();
+    await sql`update document_summary_trees set status = 'building', skip_reason = 'corrected' where document_id = 'd-root'`;
+    await expect(publishSummaryTreeRoot(sql, rootInput)).rejects.toThrow();
+    expect(await sql`select summary from document_summaries where document_id = 'd-root'`).toEqual([{ summary: "Updated\n\nComplete replacement." }]);
   });
 });

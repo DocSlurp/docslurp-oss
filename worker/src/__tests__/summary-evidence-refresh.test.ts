@@ -328,6 +328,19 @@ describe("summary evidence follows the current markdown", () => {
     expect(ctx.storage.objects.has(evidenceKey)).toBe(false);
   });
 
+  it("a refresh without a key of its own never rewrites the PII scan's copy: it writes the document's own key (R21 HIGH-4)", async () => {
+    const ctx = setup();
+    seedExtraction(ctx);
+    const scanCopy = "u1/run-1/pii/doc-1/0123456789abcdef01234567/summary-evidence.json";
+    ctx.storage.objects.set(scanCopy, Buffer.from(JSON.stringify({ text: "[REDACTED:ssn]" })));
+    ctx.state.artifactLedger.recordDocument("doc-1", "summary-evidence", ctx.storage.uri(scanCopy));
+    expect(await refreshSummaryEvidence({ storage: ctx.storage, ledger: ctx.state.artifactLedger, document: ctx.document,
+      text: "Jane 123-45-6789", sourceUri: "s3://b/u1/run-1/markdown-reconciled/doc-1.md" })).toBe("rebuilt");
+    expect(ctx.storage.text(scanCopy)).toBe(JSON.stringify({ text: "[REDACTED:ssn]" }));
+    expect(ctx.state.artifactLedger.readDocument("doc-1", "summary-evidence")).toBe("s3://b/u1/run-1/summary-evidence/doc-1.json");
+    expect(ctx.storage.text("u1/run-1/summary-evidence/doc-1.json")).toContain("123-45-6789");
+  });
+
   it("keeps the page offset index in step with the evidence", async () => {
     const ctx = setup();
     const { evidenceKey } = seedExtraction(ctx);

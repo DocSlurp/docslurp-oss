@@ -19,6 +19,33 @@ Under `block_indexing`, the document is still `pii_blocked` when:
 - every page is withheld, or
 - a match cannot be placed on a page (the fail-closed fallback).
 
+## When a policy change takes effect
+
+PII actions rank from least to most strict: `flag_for_review`, `redact_artifacts`, `block_indexing`,
+`block_document`. Privacy modes rank `standard`, `local-only`, `strict-privacy`. A run's policy may be stricter than its
+project's but never weaker. That includes a `pipeline.privacyMode` or `pipeline.piiPolicy` override on an upload, a URL
+ingest, a direct upload session or an extract request; the API refuses a weaker one with `409 policy_override_weaker`.
+The MCP `upload` tool takes no pipeline override at all and answers `400` to one.
+
+A project's policy applies to new runs and reprocesses. Runs already processing finish under the settings they were
+admitted with.
+
+A request that would start or restart a run under a policy weaker than the project's is refused, and nothing changes:
+
+- creating a run with a weaker override: `409 policy_override_weaker`;
+- retrying, resuming or recovering a run admitted under a weaker policy, or a partial reprocess that would reuse its
+  outputs: `409 policy_full_reprocess_required`;
+- a project whose stored policy this build cannot rank: `409 project_policy_unreadable`. Such a policy (usually saved by a newer version) is kept exactly as stored: a save that leaves it as shown keeps it, and an edit of the privacy mode or PII policy itself is refused with the same error.
+
+A run that reaches one of these points with a policy weaker than the project's fails, with an error saying it was
+admitted under a less strict policy than its project's, and does no further work:
+
+- the worker starting it, or seeding it from earlier outputs;
+- each range of query-time materialization;
+- a run paused for spending, or blocked waiting for credits, when it would resume.
+
+Reprocess its documents in full to apply the stricter policy.
+
 ## Behaviour change for existing projects
 
 Projects that already use `block_indexing` become page-scoped too, and no policy is migrated to `block_document`.

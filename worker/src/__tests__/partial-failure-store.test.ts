@@ -66,10 +66,10 @@ describe("partial Document failure in the store", () => {
     await db.exec("update project_runs set execution_generation = 'g1' where id = 'success-retry'");
     const owner = { runId: "success-retry", orgId: "o1", projectId: "w", executionGeneration: "g1" };
     await withStore(async store => {
-      await store.completeRun(await loadRunState(store, owner.runId), owner);
-      await store.completeRun(await loadRunState(store, owner.runId), owner);
+      await store.completeRun(await loadRunState(store, owner.runId, { adoptCurrentExecution: true }), owner);
+      await store.completeRun(await loadRunState(store, owner.runId, { adoptCurrentExecution: true }), owner);
       for (const mismatch of [{ executionGeneration: "old" }, { orgId: "other" }, { projectId: "other" }]) {
-        await expect(store.completeRun(await loadRunState(store, owner.runId), { ...owner, ...mismatch })).rejects.toThrow("ownership");
+        await expect(store.completeRun(await loadRunState(store, owner.runId, { adoptCurrentExecution: true }), { ...owner, ...mismatch })).rejects.toThrow("ownership");
       }
     });
     for (const table of ["run_terminal_receipts", "project_run_events"]) {
@@ -86,7 +86,7 @@ describe("partial Document failure in the store", () => {
   it("rolls back success documents, billing, receipt and event when webhook persistence fails", async () => {
     await seedRun("success-rollback");
     await withStore(async store => {
-      const state = await loadRunState(store, "success-rollback");
+      const state = await loadRunState(store, "success-rollback", { adoptCurrentExecution: true });
       state.usageLedger.enqueue({ id: "rollback-usage", provider: "local", model: "compute", metric: "compute", amount: 1, unit: "second", costCents: 2 });
       const pending = state.usageLedger.pendingBillableCents;
       const spy = vi.spyOn(store.notifications, "triggerWebhooks").mockRejectedValueOnce(new Error("outbox unavailable"));
@@ -99,7 +99,7 @@ describe("partial Document failure in the store", () => {
       expect((await db.query(`select id from ${table} where run_id = 'success-rollback'`)).rows).toHaveLength(0);
     }
     expect((await db.query("select status from project_runs where id = 'success-rollback'")).rows).toEqual([{ status: "processing" }]);
-    await withStore(async store => store.completeRun(await loadRunState(store, "success-rollback")));
+    await withStore(async store => store.completeRun(await loadRunState(store, "success-rollback", { adoptCurrentExecution: true })));
   });
 
   it("acknowledges an operator cancellation at the active stage exactly once", async () => {
@@ -110,7 +110,7 @@ describe("partial Document failure in the store", () => {
     const owner = { runId, orgId: "o1", projectId: "w", executionGeneration: "g1" };
     await withStore(async store => {
       await expect(store.failRun(runId, "parse", "workflow cancelled", { ...owner, executionGeneration: "old" })).rejects.toThrow("ownership");
-      const stale = await loadRunState(store, runId);
+      const stale = await loadRunState(store, runId, { adoptCurrentExecution: true });
       stale.stage = "format-detect";
       await store.updateProgress(stale);
       await expect(store.completeRun(stale, owner)).rejects.toThrow("ownership");
@@ -172,7 +172,7 @@ describe("partial Document failure in the store", () => {
     `);
     expect((await db.query<{ superseded_at: null }>("select superseded_at from documents where id = $1", [`${runId}-mid`])).rows[0]?.superseded_at).toBeNull();
     await withStore(async (store) => {
-      if (outcome === "complete") await store.completeRun(await loadRunState(store, runId));
+      if (outcome === "complete") await store.completeRun(await loadRunState(store, runId, { adoptCurrentExecution: true }));
       else await store.failRun(runId, "embed", "lost worker", { runId: runId, orgId: "o1", projectId: "w" });
     });
     expect(await statuses(runId)).toEqual({ bad: "cancelled", mid: "cancelled", new: outcome === "complete" ? "completed" : "queued" });
@@ -185,7 +185,7 @@ describe("partial Document failure in the store", () => {
     await db.exec(`update documents set status = 'cancelled' where id = 'run-closed-history-bad';
       update documents set superseded_at = now() where id = 'run-closed-history-mid'`);
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-closed-history");
+      const state = await loadRunState(store, "run-closed-history", { adoptCurrentExecution: true });
       await store.completeRun(state);
     });
     expect(await statuses("run-closed-history")).toEqual({ bad: "cancelled", mid: "cancelled", new: "completed" });
@@ -204,7 +204,7 @@ describe("partial Document failure in the store", () => {
 
   it("a failed Run fails only Documents with a failed stage and leaves the rest queued for retry", async () => {
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-fail");
+      const state = await loadRunState(store, "run-fail", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "run-fail-bad", "embed");
       await store.failDocumentStage(state, "run-fail-bad", "embed", "unparseable", undefined, undefined, { code: "source_rejected", retryable: false });
       const saved = await db.query<{ failure: unknown }>("select failure from document_run_stage_states where run_id='run-fail' and document_id='run-fail-bad' and stage_name='embed'");
@@ -218,7 +218,7 @@ describe("partial Document failure in the store", () => {
 
   it("a Run with a failed Document completes, keeps it failed and records failedDocuments", async () => {
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-ok");
+      const state = await loadRunState(store, "run-ok", { adoptCurrentExecution: true });
       state.totalStages = 2;
       await store.startDocumentStage(state, "run-ok-bad", "embed");
       await store.failDocumentStage(state, "run-ok-bad", "embed", "unparseable");
@@ -226,7 +226,7 @@ describe("partial Document failure in the store", () => {
         await store.startDocumentStage(state, id, "embed");
         await store.completeDocumentStage(state, id, "embed", "s3://x", {});
       }
-      const fresh = await loadRunState(store, "run-ok", { totalStages: 2 });
+      const fresh = await loadRunState(store, "run-ok", { totalStages: 2, adoptCurrentExecution: true });
       await store.completeRun(fresh);
     });
     expect(await statuses("run-ok")).toEqual({ bad: "failed", mid: "completed", new: "completed" });
@@ -246,7 +246,7 @@ it.each(["interruption", "completion"])("clears previous failure through restart
   const run = "restart-" + ending;
   await seedRun(run);
   await withStore(async store => {
-    const state = await loadRunState(store, run);
+    const state = await loadRunState(store, run, { adoptCurrentExecution: true });
     const document = run + "-bad";
     await store.startDocumentStage(state, document, "embed");
     await store.failDocumentStage(state, document, "embed", "rejected", undefined, undefined, { code: "source_rejected", retryable: false });

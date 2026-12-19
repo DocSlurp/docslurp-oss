@@ -29,6 +29,9 @@ export type DocumentArtifactName =
   | (string & {});
 
 export class DocumentArtifactLedger {
+  /** Called after every slot write (WorkflowState: which document attempt recorded it). */
+  onRecord: ((slot: string) => void) | null = null;
+
   constructor(
     private artifacts: PipelineArtifactMap,
     private runArtifacts: PipelineArtifactMap = artifacts,
@@ -72,6 +75,7 @@ export class DocumentArtifactLedger {
 
     this.artifacts[slot] = artifactUri;
     this.runArtifacts[slot] = artifactUri;
+    this.onRecord?.(slot);
     return artifactUri;
   }
 

@@ -36,7 +36,7 @@ afterAll(async () => {
 
 describe("stage ordinary failure count", () => {
   it("increments on ordinary failures only and survives restarts of the stage", { timeout: 60_000 }, async () => {
-    const state = await loadRunState(store, "r1", { hydrate: false });
+    const state = await loadRunState(store, "r1", { hydrate: false, adoptCurrentExecution: true });
     expect(await store.failRunStage(state, "extract-markdown", "parser exited 1")).toBe(1);
     // A retry restarts the stage (interruption-free path); the count is kept.
     await store.startRunStage(state, "extract-markdown");

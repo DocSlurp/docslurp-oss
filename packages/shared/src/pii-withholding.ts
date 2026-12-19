@@ -360,6 +360,16 @@ function piiWithheldSummaryOf(withholding: PiiWithholding, pageCount?: number | 
   }
 }
 
+/**
+ * Slot kinds (the part after `<doc>:`) a PII scan never reads and that hold no document text: the per-page quality
+ * heatmap (scores and counts), the media summary (counts), the embedded-image manifest and the embedded images. The
+ * scan's epoch says nothing about them, so they are not held to it; they follow the document's outcome (withheld list,
+ * whole-document rule) as they did before references.
+ */
+export function slotOutsideScanEpoch(kind: string): boolean {
+  return kind === "heatmap" || kind === "media-summary" || kind === "artifact-graph" || /^embedded-image-artifact:[0-9]+$/.test(kind);
+}
+
 const PAGE_SLOT = /(?:^|:)(?:[a-z0-9-]*-)?page-([1-9][0-9]{0,8})$/;
 const FIGURE_SLOT = /(?:^|:)doppler-figure:(p[^:]+)$/;
 

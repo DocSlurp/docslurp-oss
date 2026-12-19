@@ -1,3 +1,5 @@
+import { isPublicReasonCode } from "./vision-public-reasons.js";
+
 /** Browser-safe, closed vocabulary. Never use an exception's text as public copy. */
 export const PUBLIC_ERROR_MESSAGES = {
   chatCapacityUnavailable: "Chat is temporarily unavailable. Please try again in a few seconds.",
@@ -30,6 +32,9 @@ export const PUBLIC_ERROR_MESSAGES = {
   silentVideo: "This video has no audio track, and video frame reading is disabled for this project or server.",
   imageNeedsVision: "This image can only be read with OCR or vision, and neither is available for this project. Check the project's vision and privacy settings.",
   imageTooManyFrames: "This image has more than 64 frames (pages), the most one image file can hold. Split it into files of 64 frames or fewer, or upload it as a PDF.",
+  policyRefusedRun: "This run was processed under a less strict privacy or PII policy than the project's now, so it can't continue. Reprocess its documents in full to apply the project's policy.",
+  policyWeakerSource: "This run would reuse results processed under a less strict privacy or PII policy than the project's now. Reprocess its documents in full to apply the project's policy.",
+  policyUnrankable: "This project's privacy or PII settings include values this version of DocSlurp can't read, so the run stopped. Reprocess its documents in a few minutes, and contact support if this keeps happening.",
   imageFramesUnfunded: "This image has more frames (pages) than your organization's balance covers. Processing is paused; buy credits and reprocess the file.",
   paused: "Processing is paused. Your project administrator can help you resume it.",
   projectMissing: "We couldn’t find that project. It may have been moved or removed.",
@@ -75,7 +80,17 @@ export function friendlyErrorMessage(error: unknown, fallback: string = PUBLIC_E
 export function publicDiagnostics(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(publicDiagnostics);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
+  // A stable public code (vision-public-reasons.ts) recorded beside an internal `reason` is shown in its place. Read once,
+  // from the object's own enumerable properties only; any other value of `reasonCode` is withheld whatever its type.
+  const entries = Object.entries(value);
+  const rawReasonCode: unknown = entries.find(([key]) => key === "reasonCode")?.[1];
+  const reasonCode = isPublicReasonCode(rawReasonCode) ? rawReasonCode : null;
+  return Object.fromEntries(entries.flatMap(([key, item]) => {
+    if (key === "reasonCode") {
+      if (reasonCode) return [[key, reasonCode]];
+      return [[key, item === null || item === undefined || item === "" ? item : "Diagnostic details withheld."]];
+    }
+    if (reasonCode && key === "reason" && typeof item === "string") return [[key, reasonCode]];
     if (/stack|exception|traceback|stderr|stdout|debug|raw.?response|provider.?response/i.test(key)) return [];
     // Internal extractor routing (engine versions, rollout state, attempt order) stays operator-only.
     if (/^(nativePdf|extractorOrder|extractorAttempts|extractorOutputs|secondaryExtractor|retryStrategy)$/.test(key)) return [];
@@ -105,6 +120,13 @@ export const DOCUMENT_FAILURE_MARKERS = {
   imageNeedsVision: "Image needs OCR or vision to read and neither is available",
   imageTooManyFrames: "Image has more frames than OCR reads in one file",
   imageFramesUnfunded: "Image frames counted beyond the balance",
+  /** A run whose privacy or PII policy no longer covers its project's: refused at start or on resume, never retried. */
+  policyRefusedRun: "admitted under a privacy or PII policy less strict than its project's",
+  /** A partial run whose source documents were processed under a policy that does not cover the run's. */
+  policyWeakerSource: "processed under a less strict privacy or PII policy",
+  /** A policy this worker cannot rank (a newer action, privacy mode or detector, or a damaged row) still unreadable once
+   * the workflow's wait for a rollout ran out. */
+  policyUnrankable: "privacy or PII policy cannot be ranked by this worker",
 } as const;
 
 /**

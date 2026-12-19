@@ -84,16 +84,46 @@ export function* streamJsonObject(value: Record<string, unknown>): Generator<Buf
   yield Buffer.from("}\n");
 }
 
+/** A PII scan attempt's own folder: `<run root>/pii/<document>/<24 hex>/` (pii-detect.ts scanAttemptKeyId). */
+export const SCAN_ROOT_KEY = /(^|\/)pii\/[^/]+\/[0-9a-f]{24}\//;
+
+/** A write under a PII scan attempt's folder from anything but that attempt's own store view ({@link ArtifactStore.forScanRoot}). */
+export class ScanRootWriteRefused extends Error {
+  constructor(key: string) {
+    super(`refused to write ${key}: only the PII scan attempt that owns the folder writes there`);
+    this.name = "ScanRootWriteRefused";
+  }
+}
+
 export class ArtifactStore {
   readonly bucket: string;
   private readonly client: S3Client;
+  /** The one scan folder this view may write under (`<root>/`), or none. */
+  private scanRoot: string | null = null;
 
   constructor(cfg: Config) {
     this.bucket = cfg.s3Bucket;
     this.client = instrumentS3Client(new S3Client(s3ClientConfig(cfg.storage)), cfg.storage.endpoint);
   }
 
+  /**
+   * A view of this store that may write under one PII scan attempt's folder (`<run root>/pii/<doc>/<attempt id>`). Every
+   * other writer is refused there (fail closed): the scan's copies are what its completion vets, so no stage may change
+   * their bytes in place (a summary-evidence refresh without a key of its own, a delayed writer).
+   */
+  forScanRoot(root: string): ArtifactStore {
+    const view = Object.create(this) as ArtifactStore;
+    view.scanRoot = `${root.replace(/\/+$/, "")}/`;
+    return view;
+  }
+
+  /** Refuses a write under a scan folder this view does not own. */
+  private assertWritable(key: string): void {
+    if (SCAN_ROOT_KEY.test(key) && !(this.scanRoot !== null && key.startsWith(this.scanRoot))) throw new ScanRootWriteRefused(key);
+  }
+
   async putJson(key: string, value: unknown): Promise<void> {
+    this.assertWritable(key);
     if (value && Object.getPrototypeOf(value) === Object.prototype
       && !Object.prototype.hasOwnProperty.call(value, "toJSON")
       && Object.values(value).some(item => Array.isArray(item) && item.length > 1000)) {
@@ -109,6 +139,7 @@ export class ArtifactStore {
   }
 
   async putBytes(key: string, data: Uint8Array, contentType: string, options?: { signal?: AbortSignal }): Promise<void> {
+    this.assertWritable(key);
     await this.client.send(
       new PutObjectCommand({
         Bucket: this.bucket,
@@ -136,6 +167,7 @@ export class ArtifactStore {
    * as the request sends it, so only the stream's buffer is held. A body that errors fails the request.
    */
   async putStream(key: string, body: Readable, size: number, contentType: string): Promise<void> {
+    this.assertWritable(key);
     await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentLength: size, ContentType: contentType }));
   }
 
@@ -145,6 +177,7 @@ export class ArtifactStore {
    * figure is never overwritten (extractors/doppler-figures.ts uploadChecked compares the existing object's SHA-256).
    */
   async putBytesIfAbsent(key: string, data: Uint8Array, contentType: string): Promise<"created" | "exists"> {
+    this.assertWritable(key);
     try {
       await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: data, ContentType: contentType, IfNoneMatch: "*" }));
       return "created";
@@ -155,6 +188,7 @@ export class ArtifactStore {
   }
 
   async putStreamIfAbsent(key: string, body: Readable, size: number, contentType: string): Promise<"created" | "exists"> {
+    this.assertWritable(key);
     try {
       await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentLength: size, ContentType: contentType, IfNoneMatch: "*" }));
       return "created";
@@ -169,6 +203,7 @@ export class ArtifactStore {
 
   /** Files go up with their real size; any other stream goes through the multipart uploader. */
   async streamToStorage(key: string, stream: Readable, contentType: string): Promise<void> {
+    this.assertWritable(key);
     const filePath = (stream as Readable & { path?: string | Buffer }).path;
     if (typeof filePath === "string") {
       const { size } = await stat(filePath);
@@ -192,6 +227,7 @@ export class ArtifactStore {
     contentType: string,
     options?: { partSizeBytes?: number; object?: StorageObjectOptions }
   ): { writable: Writable; done: Promise<void> } {
+    this.assertWritable(key);
     const writer = new MultipartUploadWriter({
       client: this.client,
       bucket: this.bucket,

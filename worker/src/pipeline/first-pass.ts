@@ -365,7 +365,9 @@ async function admitBatchDocument(state: WorkflowState, document: Document): Pro
 async function loadFirstPassShard(store: FirstPassStore, input: FirstPassCountInput): Promise<WorkflowState> {
   const state = await loadRunState(store, input.runId, { hydrate: true });
   if ((input.executionGeneration ?? null) !== (state.run.executionGeneration ?? null)) throw new StaleExecutionError();
-  state.executionGeneration = input.executionGeneration;
+  // The batch's execution, just checked against the run: a run with no generation (one created before generations) is
+  // matched explicitly here, never by a state that has none.
+  state.executionGeneration = input.executionGeneration ?? null;
   state.beginShard(input.documentIds);
   return state;
 }
@@ -479,9 +481,11 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
           if (pipeline.piiPolicy?.enabled && stages?.get("pii-detect")?.status !== "completed") continue;
           if (!(await firstPassPublishGate().awaitClean({ state: fresh, documentId: id, quarantineEnabled: deps.quarantineEnabled, signal: batch.signal }))) continue;
           cleared.add(id);
-          const scanFill = extraction.stats?.firstPassScanFill as { pages: number[]; sha256: string } | undefined;
-          if (scanFill && extraction.artifactUri && !piiPolicyWithholds(pipeline.piiPolicy)) {
-            await recordFirstPassScanFill(fresh, documents.get(id)!, deps.storage, { ...scanFill, textUri: extraction.artifactUri });
+          const scanFill = extraction.stats?.firstPassScanFill as { textUri?: unknown; pages: number[]; sha256: string } | undefined;
+          // The scan OCR's own text URI; an older checkpoint without one published that text as its artifact.
+          const scanFillUri = typeof scanFill?.textUri === "string" ? scanFill.textUri : extraction.artifactUri;
+          if (scanFill && scanFillUri && !piiPolicyWithholds(pipeline.piiPolicy)) {
+            await recordFirstPassScanFill(fresh, documents.get(id)!, deps.storage, { pages: scanFill.pages, sha256: scanFill.sha256, textUri: scanFillUri });
           }
           const readPages = extraction.stats?.ocrReadPages;
           const hasCaptionTranscript = captionTranscripts && typeof readPages === "number" && readPages > 0;

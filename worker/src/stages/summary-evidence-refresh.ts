@@ -1,7 +1,7 @@
 import type { Document } from "../models.js";
 import type { DocumentArtifactLedger } from "../pipeline/artifact-ledger.js";
 import { buildPageOffsetsJsonl, pageOffsetsKey } from "../lib/page-offsets.js";
-import { keyFromStorageUri, type ArtifactStore } from "../tools/storage.js";
+import { keyFromStorageUri, SCAN_ROOT_KEY, type ArtifactStore } from "../tools/storage.js";
 import { buildSummaryEvidence } from "./summary-evidence.js";
 
 /**
@@ -46,7 +46,7 @@ export async function syncPageOffsets(
  * (the caller says so with `textIsStored`), deleted otherwise, and deleted with the evidence.
  */
 export async function refreshSummaryEvidence(args: {
-  storage: Pick<ArtifactStore, "bucket" | "putJson" | "putBytes" | "deleteKeys">;
+  storage: Pick<ArtifactStore, "bucket" | "uri" | "putJson" | "putBytes" | "deleteKeys">;
   ledger: DocumentArtifactLedger;
   document: Pick<Document, "id" | "pageCount">;
   /** Current markdown text, or null when it could not be read. */
@@ -58,11 +58,36 @@ export async function refreshSummaryEvidence(args: {
    * derived from the stored one (blanked pages, redaction not written back, a decoded read): the index is then deleted.
    */
   textIsStored?: boolean;
+  /**
+   * Write the rebuilt evidence (and its page offsets) at this key instead and point the slot at it, leaving the previous
+   * object in place unless `deletePrevious`. The PII scan writes under a key of its own attempt: a delayed writer of the
+   * fixed key can then never change what the slot serves (pii-detect.ts).
+   */
+  targetKey?: string;
+  /** With `targetKey`: delete the previous evidence object and its page offsets once the new one is written. */
+  deletePrevious?: boolean;
+  /**
+   * The current run's artifact root (`runArtifactRoot(run, document.userId)`). Evidence another run wrote (a reprocessed
+   * copy's seeded source evidence) or a PII scan attempt copied is never rewritten or deleted in place: the rebuilt
+   * evidence goes to `<runRoot>/summary-evidence/<document>.json`, in this run's folder, where this run's scan finds it.
+   */
+  runRoot?: string;
 }): Promise<"rebuilt" | "deleted" | "absent"> {
   const evidenceUri = args.ledger.readDocument(args.document.id, "summary-evidence");
   if (!evidenceUri) return "absent";
-  const key = keyFromStorageUri(evidenceUri, args.storage.bucket);
-  if (!key) throw new Error("Summary evidence must be in the configured bucket");
+  const previous = keyFromStorageUri(evidenceUri, args.storage.bucket);
+  if (!previous) throw new Error("Summary evidence must be in the configured bucket");
+  // Evidence a PII scan attempt copied into its own folder, or that another run wrote (a reprocessed copy's seeded source
+  // evidence), is never rewritten in place: a stage refreshing it writes this run's ordinary key instead (unvetted until a
+  // scan reads it). The scan's copy stays as its attempt wrote it (the store refuses other writers there), and the source
+  // document's files stay its own.
+  const root = args.runRoot ? `${args.runRoot.replace(/\/+$/, "")}/` : null;
+  const scanCopy = SCAN_ROOT_KEY.exec(previous);
+  const foreign = root !== null && !previous.startsWith(root);
+  const ownKey = !scanCopy && !foreign ? previous
+    : root ? `${root}summary-evidence/${args.document.id}.json`
+    : `${previous.slice(0, scanCopy!.index)}${scanCopy![1]}summary-evidence/${args.document.id}.json`;
+  const key = args.text !== null && args.sourceUri && args.targetKey ? args.targetKey : ownKey;
   if (args.text !== null && args.sourceUri) {
     await args.storage.putJson(key, buildSummaryEvidence({
       text: args.text, pageCount: args.document.pageCount,
@@ -72,11 +97,17 @@ export async function refreshSummaryEvidence(args: {
       evidenceKey: key, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri,
       stored: args.textIsStored === true ? args.text : null,
     });
+    if (key !== previous) {
+      args.ledger.recordDocument(args.document.id, "summary-evidence", args.storage.uri(key));
+      if (args.deletePrevious === true) await args.storage.deleteKeys([previous, pageOffsetsKey(previous)]);
+    }
     return "rebuilt";
   }
-  await args.storage.deleteKeys([key]);
+  // Deleted as before, unless another run wrote it (the source document's evidence stays its own).
+  if (foreign) return "deleted";
+  await args.storage.deleteKeys([previous]);
   await syncPageOffsets(args.storage, {
-    evidenceKey: key, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri ?? "", stored: null,
+    evidenceKey: previous, documentId: args.document.id, pageCount: args.document.pageCount, sourceUri: args.sourceUri ?? "", stored: null,
   });
   return "deleted";
 }

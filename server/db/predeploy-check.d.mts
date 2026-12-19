@@ -29,3 +29,9 @@ export declare function collectReport(
     redact?: boolean;
   },
 ): Promise<ReportSection[]>;
+export declare const FILE_PROXY_PREBUILD_ROWS: number;
+export declare function fileProxyIndexPlan(
+  indexes: ReadonlyArray<{ name: string; table: string; state: "missing" | "valid" | "invalid" }>,
+  tableRows: Record<string, number>,
+  prebuildRows?: number,
+): { level: "ok" | "blocker"; lines: string[] };

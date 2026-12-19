@@ -9,6 +9,7 @@ function setup(options: { withheld?: boolean; deleted?: boolean; failCommit?: bo
   const sql = Object.assign(vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const query = strings.join("?");
     if (query.includes("select d.org_id")) return [{ org_id: "org", project_id: "project", status: "completed", metadata: options.metadata ?? {}, withheld: options.withheld ?? false, page_images: options.pageImages ?? true, low:options.existing, high:options.existing }];
+    if (query.includes("select execution_generation from project_runs")) return [{ execution_generation: null }];
     if (query.includes("for update of d")) return options.deleted ? [] : [{ status: "completed", metadata: options.lockedMetadata ?? options.metadata ?? {}, withheld: options.withheld ?? false }];
     if (query.includes("update project_runs")) Object.assign(artifacts, values[0]);
     return [];

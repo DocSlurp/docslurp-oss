@@ -20,6 +20,11 @@
  *   it at the VM time the provider reports for it once final (`unusedCostCents`), never above the reservation: when a
  *   status poll sees it, and in settlePageReaderWarmReservations (the host runs it periodically and at shutdown).
  *   Without a reported cost it stands for the day (fail closed).
+ * - State is kept per organization, run and provider instance: two readers of one run (a mixed-reader run) each count
+ *   their own demand, launches and start-up reservation, and only a job the same provider instance answered, or a status
+ *   it reported, moves or settles its entry. One provider object registered for several routes shares one entry, as it
+ *   shares its readers. Registration refuses two distinct readers with one id (extractors/plugins.ts), and the entry key
+ *   carries the instance as well as the id, so colliding instances could never reach each other's reservation anyway.
  *
  * Unset, the threshold is the provider's own `warm.minPages` (its cost model), else 500; `off` restores the blocking
  * behaviour (jobs wait for the reader).
@@ -65,9 +70,27 @@ export function pageReaderWarmPolicy(provider: Pick<PageImageReaderProvider, "wa
 }
 
 type Scope = { orgId: string; runId: string };
+/** The provider warm state is kept under: its registered, validated `id` and the object itself (instance identity). */
+type ProviderRef = Pick<PageImageReaderProvider, "id">;
+
+/** A per-instance token for entry keys: two distinct objects never share one, even with the same `id`. */
+const providerTokens = new WeakMap<object, number>();
+let nextProviderToken = 0;
+function providerToken(provider: ProviderRef): number {
+  let token = providerTokens.get(provider);
+  if (token === undefined) {
+    token = ++nextProviderToken;
+    providerTokens.set(provider, token);
+  }
+  return token;
+}
 
 interface RunWarm {
   scope: Scope;
+  /** The provider this entry belongs to (`provider.id`), for logs. */
+  providerId: string;
+  /** The provider instance this entry belongs to; only that instance's statuses and jobs move it. */
+  provider: ProviderRef;
   demand: number;
   minPages: number;
   launches: number;
@@ -85,18 +108,24 @@ interface RunWarm {
 
 const runs = new Map<string, RunWarm>();
 
-function keyOf(scope: Scope): string {
-  return `${scope.orgId}\u0000${scope.runId}`;
+function keyOf(scope: Scope, provider: ProviderRef): string {
+  return `${scope.orgId}\u0000${scope.runId}\u0000${provider.id}\u0000${providerToken(provider)}`;
 }
 
-function entryFor(scope: Scope, minPages = DEFAULT_PAGE_READER_WARM_MIN_PAGES): RunWarm {
-  const key = keyOf(scope);
+/** The entry of this organization, run and provider instance, or null (never another provider's, same id or not). */
+function entryOf(provider: ProviderRef, scope: Scope): RunWarm | null {
+  const entry = runs.get(keyOf(scope, provider));
+  return entry && entry.provider === provider && entry.scope.orgId === scope.orgId && entry.scope.runId === scope.runId ? entry : null;
+}
+
+function entryFor(provider: ProviderRef, scope: Scope, minPages = DEFAULT_PAGE_READER_WARM_MIN_PAGES): RunWarm {
+  const key = keyOf(scope, provider);
   let entry = runs.get(key);
   if (entry) {
     runs.delete(key); // re-inserted: least recently used first
   } else {
     entry = {
-      scope: { ...scope }, demand: 0, minPages, launches: 0, refusals: 0, launching: false, reservation: null, state: "none", bootMs: null, bootCostCents: null,
+      scope: { ...scope }, providerId: provider.id, provider, demand: 0, minPages, launches: 0, refusals: 0, launching: false, reservation: null, state: "none", bootMs: null, bootCostCents: null,
       pages: { reader: 0, hostedWhileWarming: 0, hostedBelowThreshold: 0, hostedUnavailable: 0 },
     };
   }
@@ -135,7 +164,9 @@ async function settleUnusedReservation(entry: RunWarm, costCents: number, why: s
 }
 
 /** The provider's status for the scope, shape-checked; anything thrown or malformed reads as `failed`. */
-function statusOf(provider: PageImageReaderProvider, scope: Scope, entry: RunWarm | null, logTag: string): PageReaderWarmStatus["state"] {
+function statusOf(provider: PageImageReaderProvider, scope: Scope, owned: RunWarm | null, logTag: string): PageReaderWarmStatus["state"] {
+  // A status moves and settles only the entry of the provider that reported it (defense in depth: callers look it up so).
+  const entry = owned && owned.provider === provider ? owned : null;
   let status: PageReaderWarmStatus;
   try {
     status = provider.warm!.status({ ...scope });
@@ -195,7 +226,7 @@ export async function pageReaderWarmGate(provider: PageImageReaderProvider, ctx:
   const run = ctx.state.run;
   if (!provider.warm || !run?.id || typeof run.orgId !== "string" || !run.orgId) return "unavailable";
   const scope = { orgId: run.orgId, runId: run.id };
-  const entry = entryFor(scope, ctx.minPages);
+  const entry = entryFor(provider, scope, ctx.minPages);
   entry.minPages = ctx.minPages;
   entry.demand += Number.isSafeInteger(pages) && pages > 0 ? pages : 0;
   const state = statusOf(provider, scope, entry, ctx.logTag);
@@ -213,7 +244,7 @@ export async function pageReaderWarmGate(provider: PageImageReaderProvider, ctx:
     const pending = [pages];
     const gate = Promise.resolve().then((): PageReaderWarmGate | Promise<PageReaderWarmGate> => {
       delete entry.cohort;
-      if (runs.get(keyOf(scope)) !== entry) return "unavailable";
+      if (runs.get(keyOf(scope, provider)) !== entry) return "unavailable";
       if (pending.reduce((sum, count) => sum + count, 0) < ctx.minPages) return "below-threshold";
       try {
         if (provider.warm?.shouldStart?.({ ...scope }, pending) !== true) return "below-threshold";
@@ -296,24 +327,41 @@ async function startReader(provider: PageImageReaderProvider, ctx: PageReaderWar
 /** Non-blocking: whether the run's reader is ready now (checked before each reader job). */
 export function pageReaderWarmState(provider: PageImageReaderProvider, scope: Scope, logTag: string): PageReaderWarmStatus["state"] {
   if (!provider.warm) return "none";
-  return statusOf(provider, scope, runs.get(keyOf(scope)) ?? null, logTag);
+  return statusOf(provider, scope, entryOf(provider, scope), logTag);
 }
 
-/** Count pages by where they went, for the run's warm telemetry. */
-export function recordPageReaderWarmRouting(scope: Scope, route: keyof RunWarm["pages"], pages: number): void {
+/**
+ * Non-launching: whether `provider` reports a reader serving the run now, for ready-only routes. A `warm` provider answers
+ * through its warm status (pageReaderWarmState); otherwise its `isReady` probe (anything thrown reads as not ready). Null
+ * when the provider offers neither: readiness is unknown. Never starts, waits for or reserves a reader.
+ */
+export function pageReaderReadyNow(provider: PageImageReaderProvider, scope: Scope, logTag: string): boolean | null {
+  if (provider.warm) return pageReaderWarmState(provider, scope, logTag) === "ready";
+  if (typeof provider.isReady !== "function") return null;
+  try {
+    return provider.isReady({ ...scope }) === true;
+  } catch (error) {
+    console.warn(`${logTag} ready-probe failed run=${scope.runId}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    return false;
+  }
+}
+
+/** Count pages by where they went, for the run's warm telemetry of this provider. */
+export function recordPageReaderWarmRouting(provider: ProviderRef, scope: Scope, route: keyof RunWarm["pages"], pages: number): void {
   if (!(pages > 0)) return;
-  const entry = runs.get(keyOf(scope));
+  const entry = entryOf(provider, scope);
   if (entry) entry.pages[route] += pages;
 }
 
 /**
- * A reader job of the run was sent: the start-up reservation goes back, since the job records the boot as its own
- * provider cost (and reserved it in its own estimate).
+ * A job of the run that `provider` answered: that provider's start-up reservation goes back, since the job records the
+ * boot as its own provider cost (and reserved it in its own estimate). Another provider's reservation is never touched:
+ * its reader may still be booting.
  */
-export async function releasePageReaderWarmReservation(scope: Scope): Promise<void> {
-  const entry = runs.get(keyOf(scope));
+export async function releasePageReaderWarmReservation(provider: ProviderRef, scope: Scope): Promise<void> {
+  const entry = entryOf(provider, scope);
   const reservation = entry?.reservation;
-  if (!entry || !reservation) return;
+  if (!entry || !reservation || reservation.provider !== provider) return;
   entry.reservation = null;
   await reservation.budget.settle(reservation.ticket, 0).catch((error) => {
     console.error(`[page-reader] warm reservation settle failed run=${scope.runId}; it stands for the day: ${String(error).slice(0, 200)}`);
@@ -331,7 +379,7 @@ export async function settlePageReaderWarmReservations(): Promise<number> {
   let settled = 0;
   for (const entry of runs.values()) {
     const reservation = entry.reservation;
-    if (!reservation?.provider.warm) continue;
+    if (!reservation?.provider.warm || reservation.provider !== entry.provider) continue;
     let unused: number | null = null;
     try {
       unused = count(reservation.provider.warm.status({ ...entry.scope }).unusedCostCents);
@@ -345,21 +393,31 @@ export async function settlePageReaderWarmReservations(): Promise<number> {
 }
 
 /** One line of the run's warm telemetry in this process (cumulative), for SigNoz: `[...] warm-summary run=... readerPages=...`. */
-export function logPageReaderWarmSummary(scope: Scope, route: string, documentId: string, logTag: string): void {
-  const entry = runs.get(keyOf(scope));
+export function logPageReaderWarmSummary(provider: ProviderRef, scope: Scope, route: string, documentId: string, logTag: string): void {
+  const entry = entryOf(provider, scope);
   if (!entry) return;
   const hosted = entry.pages.hostedWhileWarming + entry.pages.hostedBelowThreshold + entry.pages.hostedUnavailable;
   console.log(
     `${logTag} warm-summary run=${scope.runId} route=${route} document=${documentId} state=${entry.state} demand=${entry.demand} minPages=${entry.minPages} ` +
       `launches=${entry.launches} readerPages=${entry.pages.reader} hostedPages=${hosted} hostedWhileWarming=${entry.pages.hostedWhileWarming} ` +
       `hostedBelowThreshold=${entry.pages.hostedBelowThreshold} hostedUnavailable=${entry.pages.hostedUnavailable} ` +
-      `bootSeconds=${entry.bootMs === null ? "na" : (entry.bootMs / 1000).toFixed(1)} bootCostCents=${entry.bootCostCents === null ? "na" : entry.bootCostCents.toFixed(3)}`,
+      `bootSeconds=${entry.bootMs === null ? "na" : (entry.bootMs / 1000).toFixed(1)} bootCostCents=${entry.bootCostCents === null ? "na" : entry.bootCostCents.toFixed(3)} ` +
+      `provider=${entry.providerId}`,
   );
 }
 
-/** The run's warm telemetry in this process (tests and diagnostics). */
-export function pageReaderWarmSnapshot(scope: Scope): Readonly<Omit<RunWarm, "reservation">> & { reserved: boolean } | null {
-  const entry = runs.get(keyOf(scope));
+/**
+ * The run's warm telemetry for `provider` in this process (tests and diagnostics). Without a provider: the run's only
+ * entry, or null when it has none or several.
+ */
+export function pageReaderWarmSnapshot(scope: Scope, provider?: ProviderRef): Readonly<Omit<RunWarm, "reservation">> & { reserved: boolean } | null {
+  let entry: RunWarm | null = null;
+  if (provider) {
+    entry = entryOf(provider, scope);
+  } else {
+    const all = [...runs.values()].filter((value) => value.scope.orgId === scope.orgId && value.scope.runId === scope.runId);
+    entry = all.length === 1 ? all[0]! : null;
+  }
   if (!entry) return null;
   const { reservation, ...rest } = entry;
   return { ...rest, pages: { ...rest.pages }, reserved: reservation !== null };

@@ -6,7 +6,7 @@ import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
-  autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
+  autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
   placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
@@ -135,6 +135,14 @@ describe("scanned pages", () => {
     expect(wholePageTableRegion({ kind: "table", source: "text" })).toBe(true);
     expect(wholePageTableRegion({ kind: "table", source: "raster" })).toBe(false);
     expect(wholePageTableRegion({ kind: "figure", source: "scan" })).toBe(false);
+  });
+
+  it("turns an uploaded image's compact table read on only with DOCSLURP_AUTO_IMAGE_TABLE_READS=on", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    expect(autoImageTableReadsEnabled({})).toBe(false);
+    expect(autoImageTableReadsEnabled({ DOCSLURP_AUTO_IMAGE_TABLE_READS: "off" })).toBe(false);
+    expect(autoImageTableReadsEnabled({ DOCSLURP_AUTO_IMAGE_TABLE_READS: " ON " })).toBe(true);
+    for (const other of ["1", "true", "yes"]) expect(autoImageTableReadsEnabled({ DOCSLURP_AUTO_IMAGE_TABLE_READS: other }), other).toBe(false);
   });
 
   it("makes an uploaded image's whole frame a table region only from OCR text that reads like a table", () => {

@@ -50,7 +50,7 @@ async function status(id: string): Promise<string | undefined> {
 describe("enrichment stages after index (WORKER_INDEX_BEFORE_ENRICH)", () => {
   it("keep an indexed document completed, so it stays searchable", async () => {
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-1", "embed");
       await store.completeDocumentStage(state, "d-1", "embed", "", {});
       await store.startDocumentStage(state, "d-1", "index");
@@ -59,7 +59,7 @@ describe("enrichment stages after index (WORKER_INDEX_BEFORE_ENRICH)", () => {
     expect(await status("d-1")).toBe("completed");
 
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-1", "document-summary");
       expect(await status("d-1")).toBe("completed");
       await store.completeDocumentStage(state, "d-1", "document-summary", "", {});
@@ -74,7 +74,7 @@ describe("enrichment stages after index (WORKER_INDEX_BEFORE_ENRICH)", () => {
   it("still move a document this run has not indexed through its stages", async () => {
     // d-2 starts 'completed' (e.g. a stale status) but this run never indexed it.
     await withStore(async (store) => {
-      const state = await loadRunState(store, "run-1");
+      const state = await loadRunState(store, "run-1", { adoptCurrentExecution: true });
       await store.startDocumentStage(state, "d-2", "embed");
       expect(await status("d-2")).toBe("processing");
       await store.completeDocumentStage(state, "d-2", "embed", "", {});

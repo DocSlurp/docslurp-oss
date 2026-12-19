@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { hasTestApplication, testApplicationPath } from "../test/application-path.js";
 import type { PGlite } from "@electric-sql/pglite";
@@ -366,5 +367,60 @@ describe("retention-aware superseded purge", () => {
     await sql`delete from documents where id = 'v2'`;
     await sweep();
     expect((await states()).v1).toMatchObject({ purged: true });
+  });
+});
+
+describe("SQL docslurp_version_key contract", () => {
+  function normPart(x: string): string {
+    return x
+      .normalize("NFC")
+      .replace(/[A-Z]/g, (c) => c.toLowerCase()) // ASCII-only fold
+      .replace(/\\/g, "/")
+      .replace(/\/+/g, "/")
+      .replace(/^[/ \t\r\n]+|[/ \t\r\n]+$/g, "");
+  }
+  function refKey(ws: string, path: string, name: string): string {
+    const h = createHash("sha256").update(`${ws}\n${normPart(path)}/${normPart(name)}`, "utf8").digest("hex");
+    return `path:${h.slice(0, 32)}`;
+  }
+
+  const SAMPLES: Array<[string, string, string]> = [
+    ["w", "", "a.pdf"],
+    ["w", "", "A.PDF"],
+    ["w", "docs", "a.pdf"],
+    ["w", "/docs/", "a.pdf"],
+    ["w", "docs\\sub", "a.pdf"],
+    ["w", "docs//sub///x", "a.pdf"],
+    ["w", "  docs/sub  ", " a.pdf "],
+    ["w", "Docs/Sub", "Report.PDF"],
+    ["w2", "docs", "a.pdf"],
+    ["w", "café", "résumé.pdf"],
+    ["w", "café", "résumé.pdf"],
+    ["w", "日本語/フォルダ", "ファイル.pdf"],
+    ["w", "Ünï/çödé", "ÄÖÜ.docx"],
+    ["w", "a b/c d", "e f.txt"],
+    ["w", "\\\\server\\share", "x.md"],
+    ["w", "a/b/c/d/e/f", "deep.xlsx"],
+    ["ws-with-dash", "", "weird name (1).pdf"],
+    ["w", "emoji 😀", "😀.png"],
+    ["w", "", "STRASSE.txt"],
+    ["w", "///", "only-name"],
+    ["w", "\u00a0docs", "\u00a0a.pdf"],
+    ["w", "", "Ä.pdf"],
+    ["w", "", "ä.pdf"],
+  ];
+
+  it("matches the reference TS algorithm for the sample inputs", async () => {
+    expect(SAMPLES.length).toBeGreaterThanOrEqual(20);
+    for (const [ws, path, name] of SAMPLES) {
+      const r = await db.query<{ k: string }>(`select docslurp_version_key($1, $2, $3) k`, [ws, path, name]);
+      expect(r.rows[0]!.k, JSON.stringify([ws, path, name])).toBe(refKey(ws, path, name));
+    }
+    // Case, separator and unicode variants collapse to one key.
+    const k = async (p: string, n: string) =>
+      (await db.query<{ k: string }>(`select docslurp_version_key('w', $1, $2) k`, [p, n])).rows[0]!.k;
+    expect(await k("Docs\\Sub", "A.PDF")).toBe(await k("/docs//sub/", "a.pdf"));
+    expect(await k("", "Ä.pdf")).not.toBe(await k("", "ä.pdf"));
+    expect(await k("", "\u00a0a.pdf")).not.toBe(await k("", "a.pdf"));
   });
 });

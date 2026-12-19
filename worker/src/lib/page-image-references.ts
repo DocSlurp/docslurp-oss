@@ -164,7 +164,7 @@ export async function applyPageImageReferences(args: {
   await refreshSummaryEvidence({
     storage, ledger: state.artifactLedger, document,
     text: blankPages(reconciled.markdown, pageImageReferencePages(reconciled.canonicalDocument.blocks)),
-    sourceUri: storage.uri(markdownOut),
+    sourceUri: storage.uri(markdownOut), runRoot: root,
   });
   return reconciled.changedPages;
 }

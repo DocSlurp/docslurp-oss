@@ -173,9 +173,16 @@ invoice reference) is still found. An image-only page with no text before vision
 uses the first pass's OCR text instead. Text-layer reads lose a header repeated on
 every page the same way, without any vision read: when the VM PDF provider returns
 the lines Doppler removed (`DOCSLURP_DOPPLER_FURNITURE`, on by default), those that
-the final page does not still carry are added as the same context. The Markdown,
-chunks and search are unchanged, and a run with a PII policy gets none of this
-context.
+the final page does not still carry are added as the same context. With
+`DOCSLURP_PAGE_FURNITURE_SPLIT=on` (off by default while it is validated), the host
+also moves the furniture any reader left in a PDF's page text (printed page numbers,
+running headers and footers repeated across pages, explicit publisher lines such as
+a download stamp or a copyright notice at a page edge) out of the body Markdown
+into the same furniture file, so it no longer repeats in every page, chunk and
+search hit; structured extraction reads it as page context and citations keep their
+pages. Only plain lines at a page's edges move (never headings, tables, lists,
+links, math or code), a page is never emptied, and a run with a PII policy keeps its
+furniture in the body and gets none of this context.
 
 API search and helper calls use `DOCSLURP_SEARCH_MODEL`, falling back to the
 project chat catalog's default. The environment override must be one of the
@@ -343,10 +350,10 @@ columns and reads multi-level headers into extra rows).
 to the reader. Page tasks carry the choice (`tableReader`); a task queued before
 the setting existed keeps the reader.
 
-In Smartest, every table page is read whole this way, born-digital pages
+In Vision (formerly Smartest), every table page is read whole this way, born-digital pages
 included, not only the pages whose own evidence authorized a read (scans, raster
 pages, an unreadable text layer). `DOCSLURP_SMARTEST_TABLE_VISION=off` (default
-`on`) returns Smartest to reading only those pages. This decides which reader
+`on`) returns Vision to reading only those pages. This decides which reader
 reads a page, not what the page bills. `DOCSLURP_SMARTEST_TABLE_VISION_MAX_PAGES`
 (default 1000, at most 20000, `0` adds none) caps the table pages one document
 adds, in page order. A page is a table page when routing marks it `table-heavy`
@@ -355,14 +362,14 @@ own table evidence (the extractor's tables, aligned rows or a text-layer table
 encoding) makes it table-heavy with those grids counted as none (signal
 `grids-unknown:tables`, whatever the page's route), a table read authorized it,
 or page facts found a table region on it; such a page is read whole once and
-never also as a table region. Fastest, Fast and Auto with a share cap never add
+never also as a table region. Native, OCR, and Vision with a share cap never add
 these reads. `DOCSLURP_UNKNOWN_GRID_TABLE_PAGES=off` (default `on`) stops the
 unknown-grid pages from counting as table pages; their other evidence still
 can. Routing stats count them as `table-page` in `pagesReadByReason`
 and in `docslurp.pages.routed`; vision-extract's density metric records
 `tablePageReads`. A failed read keeps the page's text layer.
 
-Smartest also reads whole every page whose text layer is an invisible OCR layer
+Vision also reads whole every page whose text layer is an invisible OCR layer
 over a page-sized scan (all text drawn invisibly, one image covering at least
 85 % of the page, by the placement list or the page facts' largest-image
 share), as it reads a scan without a layer; a table page among them is left to
