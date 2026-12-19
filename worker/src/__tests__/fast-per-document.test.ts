@@ -75,7 +75,7 @@ const owner = (runId: string, generation: string, org = "o1") => ({ runId, orgId
 /** `cancelInFlight`: the cancel is requested while the stage is in flight (a cancel_requested run starts no new stage). */
 async function indexDocument(runId: string, documentId: string, options: { reads?: number[]; persistReads?: number[]; firstPassShard?: { differs: boolean }; crashBeforeCheckpoint?: boolean; cancelInFlight?: boolean } = {}) {
   return withStore(async (store) => {
-    const state = await loadRunState(store, runId);
+    const state = await loadRunState(store, runId, { adoptCurrentExecution: true });
     if (options.firstPassShard) {
       state.firstPassShard = true;
       state.firstPassExtractionDiffers = options.firstPassShard.differs;
@@ -87,7 +87,8 @@ async function indexDocument(runId: string, documentId: string, options: { reads
       batch.commit();
     }
     for (const page of options.reads ?? []) state.usageLedger.chargeRichPage({ documentId, pageNumber: page, readBy: "page-analysis" });
-    await store.startDocumentStage(state, documentId, "index");
+    // A re-index (retry, the ordinary loop after a first-pass shard) deliberately reopens the completed stage, as runDocumentStage does.
+    await store.startDocumentStage(state, documentId, "index", { reopenCompleted: true });
     if (options.cancelInFlight) await db.query(`update project_runs set control_state = 'cancel_requested' where id = $1`, [runId]);
     await store.completeDocumentStage(state, documentId, "index", "", {});
     // The worker dies right after the completing transaction: no checkpoint follows.
@@ -100,7 +101,7 @@ async function indexDocument(runId: string, documentId: string, options: { reads
   });
 }
 const complete = (runId: string, generation = "g1", org?: string) =>
-  withStore(async (store) => store.completeRun(await loadRunState(store, runId), owner(runId, generation, org)));
+  withStore(async (store) => store.completeRun(await loadRunState(store, runId, { adoptCurrentExecution: true }), owner(runId, generation, org)));
 const fail = (runId: string, generation = "g1", org?: string) =>
   withStore(async (store) => store.failRun(runId, "embed", "workflow cancelled", owner(runId, generation, org)));
 /** What the server's retry does (run-lifecycle resumeCompletedWithFailures / resumeFailed): a new generation, failed documents queued. */
@@ -112,7 +113,7 @@ async function resume(runId: string, generation: string) {
 /** An earlier release's run-wide charge, written as that release writes it. */
 async function olderWorkerCharge(runId: string, id: string, pages: number, metric: string = BILLABLE_UNIT_METRICS.fastPage, extra: Record<string, unknown> = { pageRules: 2 }) {
   await withStore(async (store) => {
-    const state = await loadRunState(store, runId);
+    const state = await loadRunState(store, runId, { adoptCurrentExecution: true });
     await persistRunUsageEvents({ client: sqlOf(store), state, usageEvents: [{
       id, provider: UNIT_CHARGE_PROVIDER, model: "price-card", metric, amount: pages, unit: "page", costCents: pages,
       metadata: unitChargeMetadata({ pages, ...extra }),
@@ -199,7 +200,7 @@ describe("a document's Fast pages are charged when it completes", () => {
     // The ordinary loop reads page 2 of fp-vision with a vision model and indexes it again: the read bills, the Fast charge stands.
     await indexDocument("fp", "fp-vision", { reads: [2] });
     await withStore(async (store) => {
-      const state = await loadRunState(store, "fp");
+      const state = await loadRunState(store, "fp", { adoptCurrentExecution: true });
       await store.completeRunStage(state, "index", "", {});
     });
     expect(await fastCharges("fp")).toEqual(firstPass);
@@ -371,7 +372,7 @@ describe("deploy transition: no run is billed under both rules", () => {
     await resume("billed", "g2");
     // The retry's start pins it run-wide (it was completed and billed before).
     const pinned = await withStore(async (store) => {
-      const state = await loadRunState(store, "billed");
+      const state = await loadRunState(store, "billed", { adoptCurrentExecution: true });
       return await pinRunFastPerDocument(state, async () => true, { completedDocuments: true, env: {} });
     });
     expect(pinned).toBe(false);
@@ -387,7 +388,7 @@ describe("deploy transition: no run is billed under both rules", () => {
     await olderWorkerCharge("legacy", "legacy", 4, "page-base-fee", {});
     await resume("legacy", "g2");
     const pinned = await withStore(async (store) => {
-      const state = await loadRunState(store, "legacy");
+      const state = await loadRunState(store, "legacy", { adoptCurrentExecution: true });
       // No pin and no report: the completed document alone keeps it run-wide.
       return await pinRunFastPerDocument(state, async () => true, { completedDocuments: state.documents.some((doc) => doc.status === "completed"), env: {} });
     });

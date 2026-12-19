@@ -106,6 +106,7 @@ describe.skipIf(!realUrl)("vector index registration lock order under real concu
       const errors: unknown[] = [];
       const states = await Promise.all(runIds.map(async (runId) => {
         const state = WorkflowState.create(await store.loadRun(runId), []);
+        state.executionGeneration = state.run.executionGeneration;
         state.stage = "index";
         return state;
       }));
@@ -117,6 +118,8 @@ describe.skipIf(!realUrl)("vector index registration lock order under real concu
         shared.vectorIndexes.push(vector(documentId), vector(documentId, "n"));
         // Another document's registration in a third embedding space, out of order (one per document: no duplicate keys).
         if (index % 3 === 0) shared.vectorIndexes.push(vector(docIds[(index * 7) % docIds.length]!, "x"));
+        // The document's attempt starts first (the completion is fenced on that attempt's token).
+        await store.startDocumentStage(shared, documentId, "index");
         await Promise.all([
           store.updateProgress(shared),
           store.completeDocumentStage(shared, documentId, "index", "", {}),

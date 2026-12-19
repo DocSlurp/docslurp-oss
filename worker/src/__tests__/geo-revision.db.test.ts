@@ -41,7 +41,7 @@ it("the actual checkpoint store cannot mark a geo stage complete after publicati
  const served=await serveOnRandomPort(db);
  const store=new Store(`postgres://postgres@127.0.0.1:${served.port}/postgres`,60000,{poolMax:1});
  try {
-  const state=await loadRunState(store,"r");
+  const state=await loadRunState(store, "r", { adoptCurrentExecution: true });
   await expect(store.completeDocumentStage(state,"d","structured-extract","s3://partial",{}, {
    documentId:"d",projectId:"w",orgId:"o",runId:"r",revision:await revision(),
    schemaDigest:"a".repeat(64),resultDigest:"b".repeat(64),features:[],

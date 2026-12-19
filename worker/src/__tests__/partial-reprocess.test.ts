@@ -164,7 +164,7 @@ async function runWorkflow(stages: Stage[], pipeline: PipelineFeatures) {
   const runtime = { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1, heartbeatIntervalMs: 3_600_000 };
   let { artifacts } = await execution.startRun({ runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length });
   for (const stageName of stageOrder) {
-    const result = await execution.runStage({ stageName, runId: "run-re", totalStages: stageOrder.length, artifacts }, runtime);
+    const result = await execution.runStage({ stageName, runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length, artifacts }, runtime);
     artifacts = { ...artifacts, ...result.artifacts };
   }
   await execution.completeRun({ runId: "run-re", executionGeneration: "test-generation" });
@@ -190,6 +190,14 @@ describe("partial reprocess", () => {
     expect(inputs.indexEmbeddings).toBe("s3://b/u1/run-re/embeddings/re.json");
     expect(artifacts["re:normalizedFormat"]).toBe("pdf");
     expect(Object.keys(artifacts).some((key) => key.startsWith("other:"))).toBe(false);
+    // The seeded slots' file references are recorded for the new document (one batched seed, the delta writer).
+    const refs = await sql<{ slot: string; uri: string; active: boolean }[]>`
+      select slot, uri, active from document_artifact_refs where document_id = 're' and slot like 're:%' order by slot`;
+    expect(refs.filter((ref) => ref.slot === "re:markdown" || ref.slot === "re:canonical-document")).toEqual([
+      { slot: "re:canonical-document", uri: "s3://b/u1/run-src/canonical/src.json", active: true },
+      { slot: "re:markdown", uri: "s3://b/u1/run-src/markdown/src.md", active: true },
+    ]);
+    expect(refs.some((ref) => ref.slot === "re:normalizedFormat")).toBe(false);
 
     // Skipped stages are checkpointed as reused; executed ones as this run's work.
     const states = await sql<{ stage_name: string; reused: boolean }[]>`
@@ -408,7 +416,7 @@ describe("partial reprocess", () => {
       // Tightened after the run started: no per-stage check, the run is not failed.
       await sql`update projects set pipeline = ${sql.json({ piiPolicy: { enabled: true, action: "block_document" } })} where id = 'w'`;
       for (const stageName of stageOrder) {
-        const result = await execution.runStage({ stageName, runId: "run-re", totalStages: stageOrder.length, artifacts }, runtime);
+        const result = await execution.runStage({ stageName, runId: "run-re", executionGeneration: "test-generation", totalStages: stageOrder.length, artifacts }, runtime);
         artifacts = { ...artifacts, ...result.artifacts };
       }
       await execution.completeRun({ runId: "run-re", executionGeneration: "test-generation" });

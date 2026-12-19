@@ -326,8 +326,10 @@ export async function runDocumentStage(
       `[checkpoint-debug] document=${document.id} stage=${stageName} skipped=already-completed ` +
         `artifact=${checkpoint.artifactUri ?? "none"}`,
     );
-    if (checkpoint.artifactUri) {
-      state.artifactLedger.record(artifactSlot, checkpoint.artifactUri);
+    // Only into an empty slot, and in memory only: a later stage may have pointed the slot elsewhere (the PII scan at
+    // its own copy, a reconciliation at its Markdown), and no attempt of this state wrote the stage's output.
+    if (checkpoint.artifactUri && !state.artifactLedger.read(artifactSlot)) {
+      state.recordFlushed(artifactSlot, checkpoint.artifactUri);
     }
     return;
   }
@@ -338,7 +340,9 @@ export async function runDocumentStage(
   );
 
   if (state.store) {
-    await state.store.startDocumentStage(state, document.id, stageName);
+    // A completed checkpoint reaches here only when it is rerun on purpose (rerunCompleted, or a stale first-pass checkpoint):
+    // that rerun may reopen the completion this state read, and nothing else may reopen a completed stage.
+    await state.store.startDocumentStage(state, document.id, stageName, { reopenCompleted: completedBefore });
   }
 
   const attemptsToTry = buildDocumentStageAttempts(options?.retryStrategies ?? []);

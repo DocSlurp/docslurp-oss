@@ -46,6 +46,7 @@ describe("canonical cutover", () => {
   it("registers vectors, completes, supersedes and announces in one step", async () => {
     const state = {
       run: { id: "run-2", userId: "u1", projectId: "w", stats: {} },
+      executionGeneration: (await store.loadRun("run-2")).executionGeneration,
       documents: [{ id: "v2", pageCount: 4 }],
       vectorIndexes: [
         { documentId: "v2", backend: "lancedb", bucket: "b", path: "p2", embeddingModel: "m", dimension: 4,
@@ -55,6 +56,8 @@ describe("canonical cutover", () => {
       artifactLedger: { read: () => undefined },
       setDocumentStage: () => {},
       refreshStats: () => {},
+      // The stage row was seeded in flight with no attempt token (as an earlier release starts it).
+      stageAttemptToken: () => null,
     } as unknown as WorkflowState;
 
     await store.completeDocumentStage(state, "v2", "index", "", {});

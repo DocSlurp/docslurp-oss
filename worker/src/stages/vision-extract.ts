@@ -4114,6 +4114,7 @@ export class VisionExtractStage implements Stage {
     await refreshSummaryEvidence({
       storage: this.storage, ledger: state.artifactLedger, document,
       text: reconciled.markdown, sourceUri: this.storage.uri(reconciledMarkdownKey), textIsStored: true,
+      runRoot: runArtifactRoot(state.run, document.userId),
     });
 
     state.artifactLedger.recordDocument(

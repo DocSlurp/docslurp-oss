@@ -224,6 +224,10 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
   const document = await store.loadDocument(input.documentId, { orgId: loaded.orgId ?? null });
   const run = coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(await withSourcePipeline(sql, loaded, document.id)));
   const state = WorkflowState.create(run, [document]);
+  // A materialize range is not a Temporal execution of the run (it has no generation of its own): it adopts the run's
+  // current one explicitly, so a run superseded meanwhile fences its stage writes (run-ledger.ts), and the liveness check
+  // below refuses a run that ended.
+  state.executionGeneration = run.executionGeneration ?? null;
   // Full-index runs label their pages 'full-index'; query/backfill keep the requested reason.
   const reason = run.kind === "full-index" ? "full-index" : input.reason;
 

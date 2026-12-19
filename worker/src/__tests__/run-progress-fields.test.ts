@@ -90,7 +90,7 @@ describe("run progress columns", () => {
     await seedRun(served.db, "fresh", [["a", 3]]);
     expect(await progress(served.db, "fresh")).toMatchObject({ searchable: null, countedAt: null });
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "fresh");
+      const state = await loadRunState(store, "fresh", { adoptCurrentExecution: true });
       expect(state.run.pagesSearchable).toBeNull();
       await store.updateProgress(state);
     });
@@ -101,7 +101,7 @@ describe("run progress columns", () => {
   it("adds a document's pages when its index checkpoint completes, once", async () => {
     await seedRun(served.db, "index", [["a", 10], ["b", 5], ["c", 15]]);
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "index");
+      const state = await loadRunState(store, "index", { adoptCurrentExecution: true });
       await store.updateProgress(state);
 
       await indexDocument(state, "a");
@@ -132,7 +132,7 @@ describe("run progress columns", () => {
 
     // A later activity loads the row's value and does not count the indexed documents again.
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "index");
+      const state = await loadRunState(store, "index", { adoptCurrentExecution: true });
       expect(state.run.pagesSearchable).toBe(15);
       await indexDocument(state, "a");
       await store.updateProgress(state);
@@ -146,14 +146,14 @@ describe("run progress columns", () => {
     await served.db.exec(`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts)
       values ('adopted', 'adopted-a', 'index', 'completed', 1), ('adopted', 'adopted-b', 'index', 'completed', 1),
              ('adopted', 'adopted-b', 'embed', 'completed', 1), ('adopted', 'adopted-c', 'index', 'processing', 1)`);
-    await withStore(served.url, async (store) => store.updateProgress(await loadRunState(store, "adopted")));
+    await withStore(served.url, async (store) => store.updateProgress(await loadRunState(store, "adopted", { adoptCurrentExecution: true })));
     expect(await progress(served.db, "adopted")).toMatchObject({ searchable: 10 });
   });
 
   it("adds up shards that each started from the same snapshot, and never passes the page total", async () => {
     await seedRun(served.db, "shards", [["a", 7], ["b", 8], ["c", 5]]);
     await withStore(served.url, async (store) => {
-      await store.updateProgress(await loadRunState(store, "shards"));
+      await store.updateProgress(await loadRunState(store, "shards", { adoptCurrentExecution: true }));
       const shard = async (suffix: string, pages: number) => {
         const state = WorkflowState.create(await store.loadRun("shards"), []);
         state.stage = "index";
@@ -177,7 +177,7 @@ describe("run progress columns", () => {
   it("stamps the page total as final at the boundary of the last page-counting stage", async () => {
     await seedRun(served.db, "counted", [["a", 3]]);
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "counted");
+      const state = await loadRunState(store, "counted", { adoptCurrentExecution: true });
       const order = compilePipelinePlan(state.run.pipeline).stageOrder as string[];
       const counting = order.filter((stage) => COUNTING_STAGES.includes(stage));
       expect(counting.length).toBeGreaterThan(1);
@@ -207,7 +207,7 @@ describe("run progress columns", () => {
     // One document failed: its pages are in the total and never searchable.
     await seedRun(served.db, "done", [["a", 4], ["b", 6], ["bad", 5, "failed"]]);
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "done");
+      const state = await loadRunState(store, "done", { adoptCurrentExecution: true });
       // Lost before a checkpoint (a worker that stopped): the terminal write does not depend on the pending count.
       state.pendingSearchablePages = 0;
       await store.completeRun(state);
@@ -224,8 +224,15 @@ describe("run progress columns on a database that predates them", () => {
   beforeAll(async () => {
     served = await serve(await createMigratedDatabase({ stopBefore: MIGRATION }));
     // Migrations deploy before workers: this worker's stage writes need the run-liveness guard (0205) whatever else the
-    // database predates.
-    await served.db.exec(readFileSync(fileURLToPath(new URL("../../../server/db/migrations/20261218T0205_assert_run_live.sql", import.meta.url)), "utf8"));
+    // database predates, and the stage-write fences (attempt tokens, 20261217T2107).
+    // Of the fences, only the statements that do not build on the reference table (20261217T2100), which this database
+    // may predate.
+    for (const file of ["20261217T2107_stage_write_fences.sql", "20261218T0205_assert_run_live.sql"]) {
+      const statements = readFileSync(fileURLToPath(new URL(`../../../server/db/migrations/${file}`, import.meta.url)), "utf8")
+        .split("--> statement-breakpoint")
+        .filter((statement) => !/document_artifact_refs|write_run_artifacts|record_stage_artifact_refs/.test(statement.replace(/^--.*$/gm, "")));
+      for (const statement of statements) await served.db.exec(statement);
+    }
   }, 120_000);
 
   afterAll(async () => {
@@ -237,11 +244,11 @@ describe("run progress columns on a database that predates them", () => {
     await seedRun(served.db, "old", [["a", 2]]);
     await seedRun(served.db, "old-done", [["a", 2]]);
     await withStore(served.url, async (store) => {
-      const state = await loadRunState(store, "old");
+      const state = await loadRunState(store, "old", { adoptCurrentExecution: true });
       expect(state.run.pagesSearchable).toBeUndefined();
       await indexDocument(state, "a");
       await store.updateProgress(state);
-      await store.completeRun(await loadRunState(store, "old-done"));
+      await store.completeRun(await loadRunState(store, "old-done", { adoptCurrentExecution: true }));
     });
     expect((await served.db.query("select status from project_runs where id = 'old-done'")).rows).toEqual([{ status: "completed" }]);
 
@@ -253,7 +260,7 @@ describe("run progress columns on a database that predates them", () => {
     // Runs finished before the migration stay unreported rather than reading as zero searchable pages.
     expect(await progress(served.db, "old-done")).toMatchObject({ searchable: null, countedAt: null });
 
-    await withStore(served.url, async (store) => store.updateProgress(await loadRunState(store, "old")));
+    await withStore(served.url, async (store) => store.updateProgress(await loadRunState(store, "old", { adoptCurrentExecution: true })));
     expect(await progress(served.db, "old")).toMatchObject({ searchable: 2 });
   });
 });

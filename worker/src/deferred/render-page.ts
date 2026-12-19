@@ -29,6 +29,18 @@ export function pageRenderWithheld(row: { status: string | null; metadata: unkno
 }
 
 /** Revalidate the live document before rendering and under the final write lock. */
+let artifactWriterFound = false;
+let artifactWriterCheckedAt = 0;
+
+/** write_run_artifacts exists (migration 20261217T2101): found once, never asked again; absent, asked again after a minute. */
+async function artifactWriterPresent(client: Store["stageSql"]): Promise<boolean> {
+  if (artifactWriterFound || Date.now() - artifactWriterCheckedAt < 60_000) return artifactWriterFound;
+  const [row] = await client<{ present: boolean }[]>`select to_regprocedure('public.write_run_artifacts(text,jsonb,boolean,boolean,text)') is not null as present`;
+  artifactWriterCheckedAt = Date.now();
+  artifactWriterFound = row?.present === true;
+  return artifactWriterFound;
+}
+
 export async function renderDocumentPage(deps: { store: Store; storage: ArtifactStore; runner: CommandRunner }, input: RenderDocumentPageInput, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const { store } = deps;
@@ -93,6 +105,10 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   signal?.throwIfAborted();
   await sql.begin(async tx => {
     const client = tx as unknown as typeof sql;
+    // The run row first, then the document: the order checkpoints and stage completions take them in (run-ledger.ts),
+    // so a render never holds the document while it waits for a checkpoint that waits for the document.
+    const [run] = await client<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id=${input.runId} for no key update`;
+    if (!run) throw new Error("Document page is unavailable");
     const live = await client<{ status: string | null; metadata: unknown; withheld: boolean; indexing_mode: string | null }[]>`select d.status, d.metadata, d.indexing_mode,
       coalesce(jsonb_array_length(d.metadata->'pii'->'withheldArtifactUris'),0) > 0 as withheld
       from documents d
@@ -100,7 +116,19 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     // Rechecked under the lock: a rescan that withheld this page between the read and the write wins.
     if (!live[0] || pageRenderWithheld(live[0], input.pageNumber)) throw new Error("Document page is unavailable");
     signal?.throwIfAborted();
-    await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json({ [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) })}::jsonb where id=${input.runId}`;
+    const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
+    // The new slots go through the artifact writer (write_run_artifacts), which records their file references from
+    // the slots themselves, not by the fallback trigger comparing the run's whole map. A completed run takes them
+    // (live_only off: rendering is for finished documents). A render belongs to no execution of the run: it is a fresh
+    // render of a completed document, rechecked against the document's withheld pages under the document's lock above,
+    // never a superseded attempt's snapshot. So it passes the run's current execution generation, read under the run
+    // row's lock taken at the head of this transaction (the writer's fence then always matches). A database still before that migration
+    // gets the plain update and leaves it to the trigger.
+    if (await artifactWriterPresent(client)) {
+      await client`select write_run_artifacts(${input.runId}, ${client.json(slots)}::jsonb, false, false, ${run.execution_generation}::text)`;
+    } else {
+      await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
+    }
     await client`delete from document_page_renders where document_id=${document.id} and run_id=${input.runId} and page_number=${input.pageNumber} and quality=${quality} and dpi=${dpi}`;
     await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
   });

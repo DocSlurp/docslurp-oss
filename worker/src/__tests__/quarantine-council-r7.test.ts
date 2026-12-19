@@ -130,7 +130,7 @@ async function runWorkflow(stages: Stage[], pipeline: PipelineFeatures, runId: s
   const runtime = { signal: new AbortController().signal, heartbeat: () => {}, attempt: 1, heartbeatIntervalMs: 3_600_000 };
   let { artifacts } = await execution.startRun({ runId, executionGeneration: "test-generation", totalStages: stageOrder.length });
   for (const stageName of stageOrder) {
-    const result = await execution.runStage({ stageName, runId, totalStages: stageOrder.length, artifacts }, runtime);
+    const result = await execution.runStage({ stageName, runId, executionGeneration: "test-generation", totalStages: stageOrder.length, artifacts }, runtime);
     artifacts = { ...artifacts, ...result.artifacts };
   }
   await execution.completeRun({ runId, executionGeneration: "test-generation" });
@@ -288,7 +288,7 @@ describe("R7-H1: a reprocess re-runs quarantine and parses its own scanned copy,
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       // A parse stage first (a stage loop resumed past quarantine): the document fails with the public rescan reason.
-      const state = await loadRunState(store, "run-old", { totalStages: 2 });
+      const state = await loadRunState(store, "run-old", { totalStages: 2, adoptCurrentExecution: true });
       expect(state.documents[0]?.parseSourceDecision).toBe("unscanned");
       let ran = false;
       await runDocumentStage(state, state.documents[0]!, "format-detect", "old:normalizedFormat", "x", async () => { ran = true; return { artifactUri: "" }; });
@@ -300,7 +300,7 @@ describe("R7-H1: a reprocess re-runs quarantine and parses its own scanned copy,
 
       // Quarantine over its earlier build's completed checkpoint runs again and records a decision.
       await sql`delete from document_run_stage_states where document_id = 'old' and stage_name = 'format-detect'`;
-      const again = await loadRunState(store, "run-old", { totalStages: 2 });
+      const again = await loadRunState(store, "run-old", { totalStages: 2, adoptCurrentExecution: true });
       await new QuarantineStage(quarantineRunner(), storage, config).run(again);
       expect(reads).toEqual(["raw/a.pdf"]);
       expect(again.documents[0]).toMatchObject({ parseSourceDecision: "scanned-copy", sourceKey: "u1/run-old/quarantine/old.scanned.pdf" });
@@ -352,7 +352,7 @@ describe("R7-H1: a document quarantined before this build is never read by the p
     await sql`insert into document_page_states (document_id, page_number, state, claimed_by_run, claim_expires_at)
       values ('legacy', 1, 'claimed', 'run-legacy', now() + interval '5 minutes'), ('legacy', 2, 'claimed', 'run-legacy', now() + interval '5 minutes')`;
     const document = await loadFixtureDocument(store, "legacy");
-    const run = (await loadRunState(store, "run-legacy", { totalStages: 1 })).run;
+    const run = (await loadRunState(store, "run-legacy", { totalStages: 1, adoptCurrentExecution: true })).run;
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const result = await materializePageRange(
@@ -456,7 +456,7 @@ describe("R8-L1: an 'original' decision binds parsers to the bytes quarantine sc
     const { storage } = memoryStorage(objects);
     const quiet = [vi.spyOn(console, "warn").mockImplementation(() => {}), vi.spyOn(console, "error").mockImplementation(() => {})];
     try {
-      const scanned = await loadRunState(store, "run-swap", { totalStages: 2 });
+      const scanned = await loadRunState(store, "run-swap", { totalStages: 2, adoptCurrentExecution: true });
       await new QuarantineStage(plainRunner, storage, config).run(scanned);
       expect(scanned.documentStage("swap", "quarantine")?.status).toBe("completed");
       const [row] = await sql`select parse_source_key, parse_source_sha256, parse_source_scan_version from documents where id = 'swap'`;
@@ -464,7 +464,7 @@ describe("R8-L1: an 'original' decision binds parsers to the bytes quarantine sc
 
       objects.set("raw/swap.pdf", Buffer.from("%PDF-1.4\n% SWAPPED AFTER SCAN\n%%EOF\n"));
       resetStagedSourcesForTests();
-      const later = await loadRunState(store, "run-swap", { totalStages: 2 });
+      const later = await loadRunState(store, "run-swap", { totalStages: 2, adoptCurrentExecution: true });
       expect(later.documents[0]).toMatchObject({ parseSourceDecision: "original", sourceKey: "raw/swap.pdf", sourceSha256: sha256Bytes(benign) });
       await expect(stageSourceFile(storage, later.documents[0]!, "x")).rejects.toMatchObject({ name: "SourceIntegrityError" });
       await expect(readSourceBytes(storage, later.documents[0]!)).rejects.toMatchObject({ name: "SourceIntegrityError" });
@@ -556,7 +556,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const { storage, reads } = memoryStorage(new Map([["raw/fresh.pdf", benign]]));
     const restore = quiet();
     try {
-      const state = await loadRunState(store, "run-fresh", { totalStages: 2 });
+      const state = await loadRunState(store, "run-fresh", { totalStages: 2, adoptCurrentExecution: true });
       // The production loader: a fresh upload has no decision until quarantine records one.
       expect(state.documents[0]?.parseSourceDecision).toBe("unscanned");
       await new QuarantineStage(plainRunner, storage, config).run(state);
@@ -598,7 +598,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const { storage } = memoryStorage(new Map([["raw/swapped.pdf", Buffer.from("%PDF-1.4\n% SWAPPED\n%%EOF\n")]]));
     const restore = quiet();
     try {
-      const state = await loadRunState(store, "run-swapped", { totalStages: 2 });
+      const state = await loadRunState(store, "run-swapped", { totalStages: 2, adoptCurrentExecution: true });
       await new QuarantineStage(plainRunner, storage, config).run(state);
       const checkpoint = state.documentStage("swapped", "quarantine");
       expect(checkpoint?.status).toBe("failed");
@@ -617,7 +617,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const infected = withFakeParserVm({ scanForMalware: async () => ({ ...clean, status: "infected", signature: "Eicar-Test-Signature" }), decryptPdfForScan: async () => ({ status: "not-encrypted", encrypted: false }) } as unknown as CommandRunner);
     const restore = quiet();
     try {
-      const state = await loadRunState(store, "run-bad", { totalStages: 2 });
+      const state = await loadRunState(store, "run-bad", { totalStages: 2, adoptCurrentExecution: true });
       await new QuarantineStage(infected, storage, config).run(state);
       const refused = state.documentStage("bad", "quarantine");
       expect(refused?.status).toBe("failed");
@@ -628,7 +628,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
       expect(fakeVmCommands(infected)).toHaveLength(1);
       expect(state.documents[0]?.parseSourceDecision).toBe("unscanned");
       reads.length = 0;
-      const later = await loadRunState(store, "run-bad", { totalStages: 2 });
+      const later = await loadRunState(store, "run-bad", { totalStages: 2, adoptCurrentExecution: true });
       expect(later.documents[0]?.parseSourceDecision).toBe("unscanned");
       let ran = false;
       await runDocumentStage(later, later.documents[0]!, "format-detect", "bad:normalizedFormat", "x", async () => { ran = true; return { artifactUri: "" }; });
@@ -646,7 +646,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const { storage, reads } = memoryStorage(new Map([["raw/adhoc.pdf", benign]]));
     const restore = quiet();
     try {
-      const state = await loadRunState(store, "run-adhoc-q", { totalStages: 2 });
+      const state = await loadRunState(store, "run-adhoc-q", { totalStages: 2, adoptCurrentExecution: true });
       const loaded = state.documents[0]!;
       // A spread copy loses the binding; dropping its decision field makes it look hand-built.
       const { parseSourceDecision: _dropped, ...rest } = { ...loaded, sourceKey: "raw/adhoc.pdf", sourceSha256: sha256Bytes(benign) };
@@ -671,7 +671,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const { stages, executed, parsed } = pipelineStages(storage, runner);
     const restore = quiet();
     try {
-      const before = await loadRunState(store, "run-re", { totalStages: 2 });
+      const before = await loadRunState(store, "run-re", { totalStages: 2, adoptCurrentExecution: true });
       expect(before.documents[0]?.parseSourceDecision).toBe("unscanned");
       await runWorkflow(stages, features, "run-re");
     } finally {
@@ -718,7 +718,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     const runner = verdictRunner();
     const restore = quiet();
     try {
-      const first = await loadRunState(store, "run-shard", { totalStages: 2 });
+      const first = await loadRunState(store, "run-shard", { totalStages: 2, adoptCurrentExecution: true });
       first.beginShard(["sa", "sc", "foreign-run-document"]);
       await new QuarantineStage(runner, storage, config).run(first);
       expect(first.documentStage("sa", "quarantine")?.status).toBe("completed");
@@ -727,7 +727,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
       expect(await decisionRow("sb")).toEqual({ parse_source_key: null, parse_source_sha256: null, parse_source_scan_version: null });
 
       // The next shard is another activity: it reloads the run, and sees sa's decision from the row.
-      const second = await loadRunState(store, "run-shard", { totalStages: 2 });
+      const second = await loadRunState(store, "run-shard", { totalStages: 2, adoptCurrentExecution: true });
       expect(second.documents.find((document) => document.id === "sa")?.parseSourceDecision).toBe("original");
       second.beginShard(["sb"]);
       await new QuarantineStage(runner, storage, config).run(second);
@@ -740,7 +740,7 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     expect((await decisionRow("sa"))?.parse_source_sha256).toBe(sha256Bytes(benign));
     expect((await decisionRow("sb"))?.parse_source_scan_version).toBe(1);
     expect(await decisionRow("sc")).toEqual({ parse_source_key: null, parse_source_sha256: null, parse_source_scan_version: null });
-    const parsedLater = await loadRunState(store, "run-shard", { totalStages: 2 });
+    const parsedLater = await loadRunState(store, "run-shard", { totalStages: 2, adoptCurrentExecution: true });
     expect(Object.fromEntries(parsedLater.documents.map((document) => [document.id, document.parseSourceDecision]))).toEqual({ sa: "original", sb: "original", sc: "unscanned" });
   }, 60_000);
 
@@ -753,13 +753,13 @@ describe("production: quarantine decides a fresh upload under NODE_ENV=productio
     });
     const restore = quiet();
     try {
-      const first = await loadRunState(store, "run-retry", { totalStages: 2 });
+      const first = await loadRunState(store, "run-retry", { totalStages: 2, adoptCurrentExecution: true });
       await expect(new QuarantineStage(interrupting, storage, config).run(first, controller.signal)).rejects.toThrow("worker shutdown");
       expect(first.documentStage("r1", "quarantine")?.status).toBe("completed");
       expect(first.documentStage("r2", "quarantine")?.status).not.toBe("failed");
       expect(await decisionRow("r2")).toEqual({ parse_source_key: null, parse_source_sha256: null, parse_source_scan_version: null });
 
-      const retry = await loadRunState(store, "run-retry", { totalStages: 2 });
+      const retry = await loadRunState(store, "run-retry", { totalStages: 2, adoptCurrentExecution: true });
       expect(Object.fromEntries(retry.documents.map((document) => [document.id, document.parseSourceDecision]))).toEqual({ r1: "original", r2: "unscanned" });
       await new QuarantineStage(verdictRunner(), storage, config).run(retry);
       expect(retry.documentStage("r2", "quarantine")?.status).toBe("completed");

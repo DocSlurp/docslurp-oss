@@ -159,6 +159,16 @@ export type LoadRunOptions = {
   artifacts?: Record<string, string>;
   /** The run, documents and checkpoints already read at the previous stage's completion (same activity). */
   preloaded?: PreloadedRunState;
+  /**
+   * The execution the state writes as: the activity's own generation (from its input or its workflow's memo). Stage
+   * writes from any other execution are refused (StaleExecutionError).
+   */
+  executionGeneration?: string | null;
+  /**
+   * Without executionGeneration: write as the run's execution as read now. Only for a caller that is not an execution
+   * of the run (tests, operator tools); a state with neither writes nothing.
+   */
+  adoptCurrentExecution?: boolean;
 };
 
 /**
@@ -209,6 +219,9 @@ export async function loadRunState(
     ? [options.preloaded.run, options.preloaded.documents]
     : await Promise.all([store.loadRun(runId), store.loadDocumentsForRun(runId)]);
   const state = WorkflowState.create(coerceMarkdownExtractionForVmFloor(coerceIndexingModeForFlag(run)), documents);
+  // The execution comes from an explicit source only: the caller's generation, or (by request) the run's as read now.
+  if (options.executionGeneration !== undefined) state.executionGeneration = options.executionGeneration;
+  else if (options.adoptCurrentExecution === true) state.executionGeneration = run.executionGeneration ?? null;
   // Every loaded state checks spend through the store's page basis, hydrated or not (a page task leaves state.store unset so
   // it never flushes a stale run snapshot, but its OCR reads are still checked against the balance).
   state.pageBasis = new PageBasis(state, store.pageBasisLedger);
@@ -437,8 +450,9 @@ export function createStageExecution(deps: {
       totalStages: input.totalStages,
       artifacts,
       preloaded: runtime.preloaded,
+      // The activity's own execution; an input without one writes nothing (every worker-host activity passes it).
+      executionGeneration: input.executionGeneration,
     });
-    state.executionGeneration = input.executionGeneration;
     if (stageName === "summary-tree" && (state.executionGeneration ?? null) !== (state.run.executionGeneration ?? null)) {
       throw new StaleExecutionError();
     }

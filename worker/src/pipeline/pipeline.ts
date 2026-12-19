@@ -40,7 +40,11 @@ export interface CheckpointStore {
   ): Promise<{ controlRequested?: boolean } | void>;
   /** Returns the stage's ordinary failure total when the store tracks it. */
   failRunStage(state: WorkflowState, stage: string, message: string, options?: { countFailure?: boolean }): Promise<number | void>;
-  startDocumentStage(state: WorkflowState, documentId: string, stage: string): Promise<void>;
+  /**
+   * Starts a document stage under a fresh attempt token (WorkflowState.stageAttemptTokens). A completed stage is reopened only
+   * with reopenCompleted, and only the completion this state read: anything else is a StaleExecutionError.
+   */
+  startDocumentStage(state: WorkflowState, documentId: string, stage: string, options?: { reopenCompleted?: boolean }): Promise<void>;
   /**
    * Count one parser-sandbox infrastructure failure under this document's stage, durably across activity retries, and
    * return the new count (recheck S #2: a document that keeps breaking fresh VMs fails instead of retrying the stage).
@@ -158,6 +162,27 @@ export class WorkflowState {
   contentHashOwners: Map<string, string> = new Map();
   runStages: Map<string, StageState>;
   documentStages: Map<string, Map<string, StageState>>;
+  /**
+   * The attempt token of each document stage (`<document>\u0000<stage>`): read with the stage rows, replaced by this
+   * state's startDocumentStage. Its completion or failure writes only the row that still carries it, and a deliberate rerun
+   * of a completed stage reopens only the completion it read (run-ledger.ts, migration 20261217T2107).
+   */
+  stageAttemptTokens: Map<string, string | null> = new Map();
+  /**
+   * The token of the latest document stage this state started for each document (never read from the database). A
+   * checkpoint names it to write_run_artifacts (migration 20261217T2107), which writes the document's file slots only while
+   * a stage row still carries it and stamps them with the PII epoch that stage ran under.
+   */
+  documentAttempts: Map<string, string> = new Map();
+  /** Every attempt token this state's startDocumentStage wrote: a restart of its own attempt takes its row back. */
+  mintedAttemptTokens: Set<string> = new Set();
+  /**
+   * The attempt that recorded each document slot (`<document>:<name>`): its document's latest started attempt in this
+   * state when the slot was written (recorded by the ledger). A checkpoint names it per slot to write_run_artifacts, which
+   * stamps the slot's file with that attempt's PII epoch: an earlier stage's slot flushed after a later stage started is
+   * never stamped with the later stage's epoch. A slot recorded with no attempt for its document has none.
+   */
+  slotAttempts: Map<string, string> = new Map();
   /** Set only through bindStore, which binds the page basis to the same store. */
   store?: CheckpointStore;
   /**
@@ -207,6 +232,12 @@ export class WorkflowState {
    * checkpoints write only this shard's additions (see PostgresRunLedger.writeProgress).
    */
   shard: { artifacts: Record<string, string> } | null = null;
+  /**
+   * The artifact map as the run row last held it from this state (load, hydrate or a committed checkpoint): an
+   * unsharded checkpoint writes only the slots that differ from it, and records their file references from that
+   * delta (PostgresRunLedger.writeProgress).
+   */
+  flushedArtifacts: Record<string, string>;
 
   constructor(run: ProjectRun, documents: Document[]) {
     this.usageLedger = new PipelineUsageEventLedger(run.pipeline.speedBoost === true);
@@ -218,10 +249,17 @@ export class WorkflowState {
     this.documents = documents;
     this.stage = run.stage;
     this.artifacts = this.run.artifacts;
+    this.flushedArtifacts = { ...this.artifacts };
     this.artifactLedger = DocumentArtifactLedger.create(
       this.artifacts,
       this.run.artifacts,
     );
+    this.artifactLedger.onRecord = (slot) => {
+      const separator = slot.indexOf(":");
+      const attempt = separator > 0 ? this.documentAttempts.get(slot.slice(0, separator)) : undefined;
+      if (attempt === undefined) this.slotAttempts.delete(slot);
+      else this.slotAttempts.set(slot, attempt);
+    };
     this.pendingPerformance = [];
     this.pendingParserEvaluations = [];
     this.vectorIndexes = [];
@@ -260,15 +298,35 @@ export class WorkflowState {
     this.runStages.set(stageState.stageName, stageState);
   }
 
+  stageAttemptToken(documentId: string, stage: string): string | null {
+    return this.stageAttemptTokens.get(`${documentId}\u0000${stage}`) ?? null;
+  }
+
+  setStageAttemptToken(documentId: string, stage: string, token: string | null): void {
+    this.stageAttemptTokens.set(`${documentId}\u0000${stage}`, token);
+  }
+
   setDocumentStage(stageState: StageState): void {
     const stages = this.documentStages.get(stageState.documentId ?? "") ?? new Map<string, StageState>();
     stages.set(stageState.stageName, stageState);
     this.documentStages.set(stageState.documentId ?? "", stages);
   }
 
+  /**
+   * Records a slot as the run row already holds it (a stage output read back from its checkpoint): in memory only, never
+   * written by a checkpoint (no attempt of this state wrote it).
+   */
+  recordFlushed(slot: string, uri: string): void {
+    this.artifactLedger.record(slot, uri);
+    this.slotAttempts.delete(slot);
+    this.flushedArtifacts[slot] = uri;
+    if (this.shard) this.shard.artifacts[slot] = uri;
+  }
+
   replaceArtifacts(artifacts: Record<string, string>): void {
     this.artifacts = artifacts;
     this.run.artifacts = artifacts;
+    this.flushedArtifacts = { ...artifacts };
     this.artifactLedger.replace(this.artifacts, this.run.artifacts);
   }
 

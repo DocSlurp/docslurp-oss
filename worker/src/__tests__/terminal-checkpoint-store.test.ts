@@ -117,6 +117,8 @@ describe("initialization execution fence", () => {
       winner.stage = "format-detect";
       winner.run.stats = { stage: "format-detect", docs: 1 };
       winner.artifactLedger.recordDocument("doc-1", "normalizedFormat", "pdf");
+      // Its stages run as the execution init proved.
+      winner.executionGeneration = token;
       await store.updateProgress(winner);
       await db.query("update project_runs set shard_demand = 6 where id = $1", [id]);
 

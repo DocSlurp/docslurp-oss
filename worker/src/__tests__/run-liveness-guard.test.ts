@@ -75,7 +75,7 @@ it.each([
   ["blocked", null],
 ] as const)("a run %s with control state %s takes no stage or document write: stale, nothing written", async (status, control) => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await db.exec(`update project_runs set status = '${status}', control_state = ${control === null ? "null" : `'${control}'`} where id = 'run-gone';
       update documents set status = 'cancelled' where id = 'd-gone';`);
     await expect(store.startRunStage(live, "index")).rejects.toBeInstanceOf(StaleExecutionError);
@@ -89,7 +89,7 @@ it.each([
 
 it("a live run, including one whose user cancel is still winding down, takes them as before", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startRunStage(live, "index");
     await store.startDocumentStage(live, "d-gone", "index");
     // A user's cancel lets documents already in flight finish (billed once): not refused.
@@ -105,7 +105,7 @@ it("a run row deleted mid-stage publishes nothing: the index completion still re
     insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
       values ('d-deleted', 'o1', 'u1', 'w', 'run-deleted', 'manifest.pdf', 'application/pdf', 'k-del', 'processing', 1);`);
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-deleted");
+    const live = await loadRunState(store, "run-deleted", { adoptCurrentExecution: true });
     await store.startDocumentStage(live, "d-deleted", "index");
     // documents.run_id is ON DELETE SET NULL: the document row stays.
     await db.exec(`delete from project_runs where id = 'run-deleted'`);
@@ -120,7 +120,7 @@ it("a run row deleted mid-stage publishes nothing: the index completion still re
 
 it("a superseded reindex run (cancel requested, unfinished documents cancelled) starts nothing and revives no document", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     // cancelInFlightReindexRuns: the run stays processing with a cancel requested; its unfinished documents are cancelled.
     await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
       update documents set status = 'cancelled' where id = 'd-gone';`);
@@ -134,7 +134,7 @@ it("a superseded reindex run (cancel requested, unfinished documents cancelled) 
 
 it("a cancelled document is never revived, even when its stage was already in flight", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startDocumentStage(live, "d-gone", "embed");
     await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
       update documents set status = 'cancelled' where id = 'd-gone';`);
@@ -145,7 +145,7 @@ it("a cancelled document is never revived, even when its stage was already in fl
 
 it("a delayed user cancel: the stage in flight completes, nothing new starts", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startRunStage(live, "embed");
     await store.startDocumentStage(live, "d-gone", "embed");
     // The cancel is recorded; its workflow signal is late, so the workflow carries on.
@@ -162,7 +162,7 @@ it("a delayed user cancel: the stage in flight completes, nothing new starts", a
 
 it("a refused index completion leaves no buffered vectors behind: a later progress flush publishes nothing", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startRunStage(live, "index");
     await store.startDocumentStage(live, "d-gone", "index");
     // The index stage buffered its registration (index-vectors), then the run was refused on policy and the document
@@ -180,7 +180,7 @@ it("a refused index completion leaves no buffered vectors behind: a later progre
 
 it("a document stage failure never turns a cancelled document into a failed one", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await db.exec(`update project_runs set control_state = 'cancel_requested' where id = 'run-gone';
       update documents set status = 'cancelled' where id = 'd-gone';`);
     await store.failDocumentStage(live, "d-gone", "embed", "embedding host refused the batch").catch(() => undefined);
@@ -200,7 +200,7 @@ it.each([
   ["processing", null, "cancelled"],
 ] as const)("a progress flush on a %s run (control %s) with a %s document publishes no vector and no index hash", async (status, control, doc) => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     live.vectorIndexes.push(buffered("h-flush"));
     await db.exec(`update project_runs set status = '${status}', control_state = ${control === null ? "null" : `'${control}'`} where id = 'run-gone';
       update documents set status = '${doc}' where id = 'd-gone';`);
@@ -214,7 +214,7 @@ it.each([
 
 it("a progress flush on a live run still publishes a live document's vectors and hash", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     live.vectorIndexes.push(buffered("h-live"));
     await store.updateProgress(live);
   });
@@ -224,7 +224,7 @@ it("a progress flush on a live run still publishes a live document's vectors and
 
 it("a document stage failure on a run that is no longer live is stale and records nothing", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await db.exec(`update project_runs set status = 'blocked' where id = 'run-gone'`);
     await expect(store.failDocumentStage(live, "d-gone", "embed", "embedding host refused the batch")).rejects.toBeInstanceOf(StaleExecutionError);
   });
@@ -234,7 +234,7 @@ it("a document stage failure on a run that is no longer live is stale and record
 it("a stage refused as stale still settles the usage it already spent, once, and publishes nothing", async () => {
   await db.exec(`delete from usage_events where run_id = 'run-gone'`);
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     // The stage name only keys the checkpoint rows here (quarantine reads no parse decision).
     await store.startRunStage(live, "quarantine");
     await store.startDocumentStage(live, "d-gone", "quarantine");
@@ -261,7 +261,7 @@ it("a stale stage's settled feature charge is not charged again when the stage r
   // Structured fields read a 25-page manifest in windows; each finished window raises the charge to the pages read so far.
   const manifest = { id: "d-gone", pageCount: 25, pageCountSource: "counted" as const };
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startRunStage(live, "quarantine");
     await store.startDocumentStage(live, "d-gone", "quarantine");
     const document = live.documents.find((candidate) => candidate.id === "d-gone")!;
@@ -276,7 +276,7 @@ it("a stale stage's settled feature charge is not charged again when the stage r
   // The same run is retried (its stage reruns); concurrent windows finish in another order.
   await db.exec(`update project_runs set control_state = null where id = 'run-gone'; update documents set status = 'processing' where id = 'd-gone';`);
   await withStore(async (store) => {
-    const retry = await loadRunState(store, "run-gone");
+    const retry = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     for (const read of [8, 16, 25]) chargeDocumentFeature(retry, manifest, "structuredFields", { read, total: 25 });
     await store.updateProgress(retry);
   });
@@ -289,7 +289,7 @@ it("a progress flush keeps the stage of a run cancelled or dead-lettered while p
   for (const control of ["cancelled", "dead-letter"]) {
     await db.exec(`update project_runs set status = 'processing', stage = 'index', control_state = '${control}' where id = 'run-gone'`);
     await withStore(async (store) => {
-      const live = await loadRunState(store, "run-gone");
+      const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
       (live as unknown as { stage: string }).stage = "embed";
       await store.updateProgress(live);
     });
@@ -299,7 +299,7 @@ it("a progress flush keeps the stage of a run cancelled or dead-lettered while p
 
 it("a run that ended completes or fails no run stage; a run winding down still completes the stage in flight", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.startRunStage(live, "index");
     await db.exec(`update project_runs set status = 'failed', control_state = 'cancel_requested' where id = 'run-gone'`);
     await expect(store.completeRunStage(live, "index", "", {})).rejects.toBeInstanceOf(StaleExecutionError);
@@ -309,7 +309,7 @@ it("a run that ended completes or fails no run stage; a run winding down still c
   expect((await db.query<{ status: string }>(`select status from project_run_stage_states where run_id = 'run-gone' and stage_name = 'index'`)).rows[0]?.status).toBe("processing");
   await db.exec(`update project_runs set status = 'processing', control_state = 'cancel_requested' where id = 'run-gone'`);
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     await store.completeRunStage(live, "index", "", {});
   });
   expect((await db.query<{ status: string }>(`select status from project_run_stage_states where run_id = 'run-gone' and stage_name = 'index'`)).rows[0]?.status).toBe("completed");
@@ -317,7 +317,7 @@ it("a run that ended completes or fails no run stage; a run winding down still c
 
 it("an interrupted index stage publishes none of its document's vectors, also while a user cancel winds the run down", async () => {
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-gone");
+    const live = await loadRunState(store, "run-gone", { adoptCurrentExecution: true });
     // The stage name only keys the checkpoint rows (quarantine reads no parse decision); the interruption path is the same.
     await store.startRunStage(live, "quarantine");
     await store.startDocumentStage(live, "d-gone", "quarantine");
@@ -340,7 +340,7 @@ it("late usage of a run stored without an org (its project's org) is settled, no
     values (100, 'run-legacy', 'o1', 'u1', 'w', 'upload', 'processing', 'embed', '{}', 1) on conflict (id) do nothing;
     set session_replication_role = replica; update project_runs set org_id = null where id = 'run-legacy'; set session_replication_role = origin;`);
   await withStore(async (store) => {
-    const live = await loadRunState(store, "run-legacy");
+    const live = await loadRunState(store, "run-legacy", { adoptCurrentExecution: true });
     expect(live.run.orgId).toBe("o1");
     live.usageLedger.enqueue({ provider: "docslurp", model: "local-compute", metric: "worker-stage", amount: 1, unit: "stage", costCents: 0.25, metadata: {} } as never);
     // The settle path ignores a stale verdict; what matters is that the usage committed against the project's org.

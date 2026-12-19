@@ -75,7 +75,7 @@ const lexical = async (id: string) =>
 
 describe("chunk replacement on a retried embed", () => {
   it("lifts the previous marker when embed starts, but not for other stages", async () => {
-    const state = await loadRunState(store, "chunks-r1");
+    const state = await loadRunState(store, "chunks-r1", { adoptCurrentExecution: true });
     await store.startDocumentStage(state, "chunks-d1", "index");
     expect(await lexical("chunks-d1")).toBe(true);
     await store.startDocumentStage(state, "chunks-d1", "embed");

@@ -14,6 +14,14 @@ export class StaleExecutionError extends Error {
   }
 }
 
+/** SQLSTATE write_run_artifacts raises when the caller's execution generation is not the run's (nothing written). */
+export const STALE_EXECUTION_SQLSTATE = "DS001";
+
+/** The artifact writer's refusal as a StaleExecutionError; any other error unchanged. */
+export function asStaleExecution(error: unknown): unknown {
+  return (error as { code?: unknown } | null)?.code === STALE_EXECUTION_SQLSTATE ? new StaleExecutionError({ cause: error }) : error;
+}
+
 /**
  * The run ended (failed, completed or cancelled) or has a cancel requested or is dead-lettered: raised by
  * docslurp_assert_run_live (migration 0205) inside a stage or document write. The same thing as a stale execution: the
