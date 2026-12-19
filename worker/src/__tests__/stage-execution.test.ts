@@ -7,6 +7,7 @@ import type { Config } from "../config.js";
 import { RunPolicyRefusedError } from "../db/run-policy.js";
 import type { Document, StageState, ProjectRun, ProjectRunEvent } from "../models.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
+import { billableCents } from "../pipeline/usage-ledger.js";
 import {
   createStageExecution,
   loadRunState,
@@ -283,6 +284,23 @@ describe("Stage Execution", () => {
 
     await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("model exploded");
     expect(store.stageStatus.get("summarize")).toBe("failed:model exploded");
+  });
+
+  it("records the worker slot time a failed stage held as provider cost, never a charge", async () => {
+    const store = new FakeStore();
+    let seen: WorkflowState | undefined;
+    const execution = createStageExecution({
+      store,
+      config,
+      stages: [stage("summarize", async (state) => { seen = state; throw new Error("model exploded"); })],
+    });
+
+    await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("model exploded");
+    const compute = seen!.usageLedger.snapshot().filter((event) => event.metric === "worker-stage");
+    expect(compute).toHaveLength(1);
+    expect(compute[0]).toMatchObject({ provider: "local-compute", metadata: { stage: "summarize", outcome: "failed", billable: false } });
+    // Persisted at 0 credits: only price-card unit charges bill.
+    expect(billableCents(compute[0]!)).toBe(0);
   });
 
   it("leaves the stage resumable when the worker is interrupted", async () => {

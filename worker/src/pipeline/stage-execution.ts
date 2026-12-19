@@ -603,6 +603,23 @@ export function createStageExecution(deps: {
       );
     }, heartbeatIntervalMs);
 
+    /** When the stage body started: a failed stage still records the worker slot time it held (recordFailedStageCompute). */
+    let stageBodyStartedAt: number | undefined;
+    /** The slot time a failed stage held, as provider cost (never a charge), with the failure outcome on it. */
+    const recordFailedStageCompute = () => {
+      if (stageBodyStartedAt === undefined) return;
+      const wallTimeMs = Date.now() - stageBodyStartedAt;
+      attributeAfterWork(`worker-stage:${stageName}:failed`, () => {
+        const profile = resolveWorkerDeploymentProfile();
+        state.usageLedger.enqueue(buildLocalComputeUsageEvent({
+          metric: "worker-stage",
+          profile,
+          observation: buildAllocatedResourceObservation({ profile, wallTimeMs, pages: 0, cold: false }),
+          metadata: { runId, stage: stageName, measurement: "allocated-capacity", outcome: "failed", documents: documents.length },
+        }));
+      });
+    };
+
     try {
       // A previous attempt that left the stage "processing" without a failure
       // checkpoint was interrupted (drain timeout, scale-in, recycle, or a
@@ -639,6 +656,7 @@ export function createStageExecution(deps: {
         `[temporal] run=${runId} stage=${stageName} status=${shard ? "shard-started" : "started"} docs=${documents.length}`,
       );
       const startedAt = Date.now();
+      stageBodyStartedAt = startedAt;
 
       // Run the stage with the orchestrator's cancellation signal
       await withObservation({ name: `worker.stage.${stageName}`,
@@ -839,6 +857,7 @@ export function createStageExecution(deps: {
           `partialArtifacts=${partialArtifacts.length} ` +
           `partialArtifactKeys=${partialArtifacts.slice(0, 10).join(",")}${partialArtifacts.length > 10 ? "..." : ""}`,
       );
+      recordFailedStageCompute();
       if (shard) {
         // Keep what this shard finished (usage, artifacts); the unsharded pass retries the rest
         // and decides whether the stage fails. Never fail the stage or other shards' documents here.
