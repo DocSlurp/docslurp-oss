@@ -87,6 +87,8 @@ export interface DecisionCallResult {
   provider: string;
   /** The request's shape (no page content): how many questions and images it carried, for `modelConfig`. */
   request?: { questions: number; images: number };
+  /** `failed`: the provider billed the call but its answer could not be used (recorded for its cost, then thrown). */
+  outcome?: "failed";
 }
 
 export interface DecisionClient {
@@ -344,6 +346,21 @@ export function createDecisionClient(options: DecisionClientOptions): DecisionCl
 
       const request = { model: wireModelId(model), state, questions };
       const started = now();
+      /** A billed call whose answer is unusable (or an error body that reports usage): recorded for its cost only. */
+      const recordBilledFailure = (failed: DecisionModel, served: string, failedBody: unknown, at: number, asked: number, sent: number): void => {
+        const raw = isRecord(failedBody) && isRecord(failedBody.usage) ? failedBody.usage : undefined;
+        const inputTokens = Number(raw?.input_tokens);
+        if (!raw || !Number.isFinite(inputTokens) || inputTokens < 0) return;
+        const outputTokens = Number(raw.output_tokens);
+        const usage = { inputTokens, outputTokens: Number.isFinite(outputTokens) && outputTokens >= 0 ? outputTokens : 0 };
+        const cost = decisionCallCost(failed, usage, raw);
+        try {
+          options.onUsage?.(failed, { answers: {}, usage, latencyMs: Math.round(now() - at), costCents: cost.costCents, costSource: cost.costSource,
+            model: failed.id, provider: served, request: { questions: asked, images: sent }, outcome: "failed" });
+        } catch (error) {
+          console.warn(`[decision] failed-call usage not recorded: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      };
 
       let body: unknown;
       let provider: string;
@@ -416,6 +433,7 @@ export function createDecisionClient(options: DecisionClientOptions): DecisionCl
         if (!response.ok) {
           const code = providerErrorCodeForStatus(response.status);
           logProviderErrorDetail(`decision-${spec.provider}`, "decision request", code, response.status, text);
+          recordBilledFailure(model, provider, safeJson(text), started, questionCount, images);
           throw new DecisionRequestError(`${model.id} returned ${providerErrorSummary(code, response.status)}`, response.status);
         }
         try {
@@ -426,7 +444,14 @@ export function createDecisionClient(options: DecisionClientOptions): DecisionCl
         }
       }
 
-      const parsed = parseDecisionResponse(body, questions);
+      let parsed: ReturnType<typeof parseDecisionResponse>;
+      try {
+        parsed = parseDecisionResponse(body, questions);
+      } catch (error) {
+        // An answer the router cannot use was still billed: record its usage before the call fails.
+        recordBilledFailure(model, provider, body, started, questionCount, images);
+        throw error;
+      }
       const cost = decisionCallCost(model, parsed.usage, parsed.rawUsage);
       const result: DecisionCallResult = {
         answers: parsed.answers,
@@ -475,6 +500,7 @@ export function recordDecisionUsage(
         endpoint: model.endpoint,
         latencyMs: result.latencyMs,
         questionAnswers: Object.keys(result.answers).length,
+        ...(result.outcome ? { outcome: result.outcome } : {}),
         ...(context.documentId ? { documentId: context.documentId } : {}),
         ...(context.role ? { role: context.role } : {}),
         ...(context.pages ? { pages: context.pages } : {}),
@@ -491,4 +517,12 @@ export function recordDecisionUsage(
       },
     },
   );
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }

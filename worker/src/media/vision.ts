@@ -4,6 +4,12 @@ import { tokenCost, disputed, MEDIA_RATE_VERSION, nonnegative, recordedMediaCost
 import { jsonResponse } from "./providers.js";
 export interface VideoFrame { seconds: number; bytes: Uint8Array; }
 export interface VisionResult { text: string; requestId?: string; inputTokens?: number; outputTokens?: number; costUsd: number; accounting: MediaAccounting; }
+/** A billed media vision response the pipeline cannot use: carries what the call cost so the spend is still recorded. */
+export class BilledVisionResponseError extends Error {
+  constructor(message: string, readonly costUsd: number, readonly inputTokens?: number, readonly outputTokens?: number, readonly requestId?: string) {
+    super(message); this.name = "BilledVisionResponseError";
+  }
+}
 export interface MediaVisionProvider {
   readonly id: string; readonly model: string; readonly reserveUsd: number;
   prepare?(): Promise<void>;
@@ -30,7 +36,6 @@ export class DeepInfraVisionProvider implements MediaVisionProvider {
     });
     const data = await jsonResponse(response) as { id?: string; choices?: { finish_reason?: string; message?: { content?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; estimated_cost?: number } };
     const choice = data.choices?.[0]; const text = choice?.message?.content;
-    if (typeof text !== "string" || !text.trim() || text.length > 50000 || choice?.finish_reason !== "stop") throw new Error("Incomplete media vision response");
     const usage = data.usage;
     const input = nonnegative(usage?.prompt_tokens) && Number.isInteger(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
     const output = nonnegative(usage?.completion_tokens) && Number.isInteger(usage.completion_tokens) ? usage.completion_tokens : undefined;
@@ -38,6 +43,10 @@ export class DeepInfraVisionProvider implements MediaVisionProvider {
     const reported = nonnegative(usage?.estimated_cost) ? usage.estimated_cost : undefined;
     const requestId = response.headers.get("x-request-id")?.slice(0,200) ?? data.id?.slice(0,200);
     const recorded = recordedMediaCost(reported, estimatedUsd);
+    // The provider billed the call even when its answer is unusable: the cost rides on the error so it is recorded.
+    if (typeof text !== "string" || !text.trim() || text.length > 50000 || choice?.finish_reason !== "stop") {
+      throw new BilledVisionResponseError("Incomplete media vision response", recorded.costUsd, input, output, requestId);
+    }
     return { text, requestId, inputTokens: input, outputTokens: output, costUsd: recorded.costUsd,
       accounting: { state: disputed(reported, estimatedUsd) ? "disputed" : "estimated", basis: "tokens", recordedFrom: recorded.recordedFrom, rateVersion: MEDIA_RATE_VERSION,
         rateSource: `https://api.deepinfra.com/models/${this.model}`, reportedCostUsd: reported, estimatedCostUsd: estimatedUsd, providerRequestId: requestId,

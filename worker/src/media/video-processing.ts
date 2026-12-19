@@ -8,7 +8,7 @@ import type { ArtifactStore } from "../tools/storage.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { MediaJournal, MediaScope } from "./types.js";
 import type { MediaConfig } from "./config.js";
-import type { MediaVisionProvider, VideoFrame, VisionResult } from "./vision.js";
+import { BilledVisionResponseError, type MediaVisionProvider, type VideoFrame, type VisionResult } from "./vision.js";
 import { selectVideoFrames, packVideoFrames, type VideoCandidate, type VideoPolicy } from "./video-policy.js";
 import { emitTelemetryLog } from "./telemetry.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
@@ -56,7 +56,15 @@ export async function describeVideoChunk(args: { state: WorkflowState; scope: Me
     emitTelemetryLog({ severityText: result.accounting.state === "disputed" ? "warn" : "info", body: "media.vision.completed",
       attributes: { ...scope, mediaJobId: receipt.id, provider: provider.id, model: provider.model, providerRequestId: result.requestId ?? "", costState: result.accounting.state, frames: frames.length, costUsd: result.costUsd } });
     return result;
-  } catch {
+  } catch (error) {
+    // A billed answer the pipeline could not use still cost money: record it (no charge), then reconcile the receipt.
+    if (error instanceof BilledVisionResponseError && !state.artifactLedger.read(`media-usage:${receipt.id}`)) {
+      state.usageLedger.enqueue(priceAiUsageEvent({ id: receipt.id, provider: provider.id, model: provider.model, metric: "media-vision", amount: frames.length, unit: "frames",
+        inputTokens: error.inputTokens, outputTokens: error.outputTokens, costCents: error.costUsd*100,
+        metadata: { ...scope, mediaJobId: receipt.id, providerRequestId: error.requestId, outcome: "failed", costSource: "estimate" } }),
+        { logAiUsage: error.inputTokens !== undefined || error.outputTokens !== undefined });
+      state.artifactLedger.record(`media-usage:${receipt.id}`, resultKey);
+    }
     await journal.uncertain(receipt.id);
     recordMediaTelemetry({ provider: provider.id, model: provider.model, operation: "vision", outcome: "uncertain", durationSeconds: (Date.now()-started)/1000 });
     throw new Error(`Video request ${receipt.id} failed; reconcile its durable receipt before retry`);
