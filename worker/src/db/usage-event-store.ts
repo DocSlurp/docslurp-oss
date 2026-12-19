@@ -1,5 +1,6 @@
 import { applySpeedBoostUnitCharge } from "@docslurp/shared";
 import { withModelProvenance } from "@docslurp/shared";
+import { recordUsageCostTelemetry } from "@docslurp/shared/observability";
 
 import type { JSONValue, PendingQuery, Sql } from "postgres";
 
@@ -359,6 +360,8 @@ export async function persistScopedUsageEvents(args: {
       queueDuplicateBilling(args.afterCommit, scope, skippedCharges(batch, total.inserted_ids.map((id) => ({ id }))));
     }
   }
+  // Run-less writers bypass the run ledger's commit hook: count their provider cost here (telemetry.ts).
+  recordUsageCostTelemetry(usageEvents);
   return cost;
 }
 

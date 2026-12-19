@@ -8,6 +8,7 @@ export * from "./citation-locator.js";
 export * from "./media-summary.js";
 export * from "./anthropic-models.js";
 export * from "./billing.js";
+export * from "./usage-cost.js";
 export * from "./pricing-provider.js";
 export { OPEN_PRICING, OPEN_CREDITS_PER_PAGE, openStoredBytes } from "./pricing-open.js";
 export * from "./file-profile.js";
