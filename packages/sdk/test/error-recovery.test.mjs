@@ -96,3 +96,33 @@ test("editor_required keeps its code and the reviewed message, and is not retrie
   });
   assert.equal(calls, 1);
 });
+
+test("policy refusals keep their code and reviewed copy, never the server's text", () => {
+  for (const [code, status, pattern] of [["policy_override_weaker", 409, /less strict than the project's/], ["policy_full_reprocess_required", 409, /Reprocess its documents in full/], ["pii_action_unavailable", 409, /Blocking whole documents/], ["project_policy_unreadable", 409, /can.t read\. They were left unchanged/]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code, message: "secret internals" } });
+    assert.equal(error.code, code);
+    assert.match(error.message, pattern);
+    assert.doesNotMatch(error.message, /secret/);
+  }
+});
+
+test("a 503 pii_action_unavailable says the check failed, not that the action is unavailable", () => {
+  for (const [status, details] of [[503, { policy: "check_unavailable" }], [503, undefined], [409, { policy: "check_unavailable" }]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code: "pii_action_unavailable", message: "secret internals", ...(details ? { details } : {}) } });
+    assert.equal(error.code, "pii_action_unavailable");
+    assert.match(error.message, /could not be checked/);
+    assert.doesNotMatch(error.message, /Choose another PII action|secret/);
+  }
+  const unavailable = new DocSlurpApiError("fallback", 409, { error: { code: "pii_action_unavailable" } });
+  assert.match(unavailable.message, /Choose another PII action/);
+});
+
+test("a mode switch refused while workers update, while that can't be checked, or over unreusable results keeps its reviewed copy", () => {
+  for (const [status, code, category, pattern] of [[409, "conflict", "full_rerun_workers_updating", /every worker has updated/], [503, "unavailable", "full_rerun_check_unavailable", /could not be checked/], [409, "conflict", "backfill_not_possible", /can no longer be reused/]]) {
+    const error = new DocSlurpApiError("fallback", status, { error: { code, message: "secret internals", details: { category } } });
+    assert.match(error.message, pattern);
+    assert.doesNotMatch(error.message, /secret|Check your request|privacy|PII/);
+  }
+  // A category arriving with another code is not trusted.
+  assert.doesNotMatch(new DocSlurpApiError("fallback", 400, { error: { code: "invalid_request", details: { category: "backfill_not_possible" } } }).message, /can no longer be reused/);
+});

@@ -49,6 +49,8 @@ export async function resolveWorkerCapabilities(probes: WorkerCapabilityProbes):
     // Quarantine and format-detect measure every text document (in the parser VM under the VM-only floor, where startup
     // refuses an image without inspection-text-pages), so intake need not decode text on the API host (app issue 599).
     "inspection.text-pages",
+    // Backfill adoption takes only partial backfills: a full re-run in a deferred mode completes and supersedes its source.
+    "workflow.full-rerun-supersedes",
   ];
   const [leases, lexical, ocrSettlement, fastPerDocument, piiFindings] = await Promise.all([
     probes.creditLeasesActive().catch(() => false),

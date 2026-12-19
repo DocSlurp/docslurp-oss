@@ -4,7 +4,8 @@ import { vi } from "vitest";
 
 import { documentExtractionConfigSchema, sanitizeStoredDocumentExtraction } from "./extraction.js";
 import { hostPdfExtractorsUnderSandbox } from "./extractors.js";
-import { defaultPipelineFeatures, normalizePipelineFeatures, normalizeStoredPipelineFeatures, parseStoredPipelineFeatures, readStoredPipelineSettings, sanitizeStoredPipeline, strictestStoredPipelineFeatures } from "./pipeline.js";
+import { projectPolicyReadable } from "./policy-admission.js";
+import { defaultPipelineFeatures, normalizePipelineFeatures, normalizeStoredPipelineFeatures, parseStoredPipelineFeatures, readStoredPipelineSettings, sanitizeStoredPipeline, strictestStoredPipelineFeatures, withoutUnknownPiiDetectorsForSettingsView } from "./pipeline.js";
 
 describe("parseStoredPipelineFeatures", () => {
   it("reads historical snapshots with retired keys and nulls (prod /v1/runs 500)", () => {
@@ -32,13 +33,81 @@ describe("stored PII policies with patterns that no longer exist", () => {
     piiPolicy: { enabled: true, patterns, action: "block_indexing", allowlistPatterns: ["internal-.*"], ...extra },
   }) as never;
 
-  it("drops the unknown pattern with a loud log and keeps the policy and the known patterns instead of failing the whole read", () => {
+  it("never drops an enabled policy's unknown detectors: the read keeps them, so a scan refuses instead of narrowing", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    const features = normalizeStoredPipelineFeatures(stored(["ssn", "retired-detector", "credit-card", "another-gone"]), "project w1");
-    expect(features.piiPolicy).toMatchObject({ enabled: true, patterns: ["ssn", "credit-card"], action: "block_indexing", allowlistPatterns: ["internal-.*"] });
-    expect(error).toHaveBeenCalledOnce();
-    expect(String(error.mock.calls[0]![0])).toMatch(/project w1.*retired-detector.*another-gone/);
+    const input = stored(["ssn", "mvidia-badge-id", "credit-card", "another-new-one"]);
+    const features = normalizeStoredPipelineFeatures(input, "project w1");
+    expect(features.piiPolicy).toMatchObject({ enabled: true, action: "block_indexing", allowlistPatterns: ["internal-.*"] });
+    expect(features.piiPolicy.patterns).toEqual(["ssn", "credit-card", "mvidia-badge-id", "another-new-one"]);
+    // What a writer persists (sanitizeStoredPipeline) keeps them as stored.
+    expect((sanitizeStoredPipeline(input, "project w1") as { piiPolicy: { patterns: string[] } }).piiPolicy.patterns).toEqual(["ssn", "mvidia-badge-id", "credit-card", "another-new-one"]);
+    expect(error).not.toHaveBeenCalled();
     error.mockRestore();
+  });
+
+  it("a disabled policy's unknown detectors still drop (nothing runs them), with a log", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const features = normalizeStoredPipelineFeatures(stored(["ssn", "retired-detector"], { enabled: false }), "project w1");
+    expect(features.piiPolicy.patterns).toEqual(["ssn"]);
+    expect(String(error.mock.calls[0]![0])).toMatch(/project w1.*retired-detector/);
+    error.mockRestore();
+  });
+
+  it("a policy naming an unknown detector or action beside a malformed entry stays as stored: never rewritten into a readable, weaker one", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const piiPolicy of [
+      { enabled: true, action: "shred_on_sight", patterns: ["ssn", "mvidia-badge-id", 7], allowlistPatterns: [] },
+      { enabled: true, action: "block_indexing", patterns: ["ssn", "mvidia-badge-id", 7], allowlistPatterns: [] },
+      { enabled: true, action: "shred_on_sight", patterns: ["ssn", 7], allowlistPatterns: [] },
+    ]) {
+      const input = { ...structuredClone(defaultPipelineFeatures), piiPolicy };
+      expect(projectPolicyReadable(input)).toBe(false);
+      const sanitized = sanitizeStoredPipeline(input, "project w1") as Record<string, unknown>;
+      expect(sanitized.piiPolicy).toEqual(piiPolicy);
+      expect(projectPolicyReadable(sanitized)).toBe(false);
+    }
+    // A malformed list naming only known detectors and a known action still reads as the strictest policy (stricter, not weaker).
+    const known = sanitizeStoredPipeline({ ...structuredClone(defaultPipelineFeatures), piiPolicy: { enabled: true, action: "flag_for_review", patterns: ["ssn", 7] } }, "p") as { piiPolicy: { action: string } };
+    expect(known.piiPolicy.action).toBe("block_indexing");
+    error.mockRestore();
+  });
+
+  it("a policy switch that is not exactly false reads as on, as admission reads it: its unknown detector or action is kept", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const enabled of ["yes", 1, null]) {
+      for (const piiPolicy of [
+        { enabled, action: "block_document", patterns: ["ssn", "mvidia-badge-id"], allowlistPatterns: [] },
+        { enabled, action: "shred_on_sight", patterns: ["mvidia-badge-id"], allowlistPatterns: [] },
+      ]) {
+        const input = { ...structuredClone(defaultPipelineFeatures), piiPolicy };
+        const sanitized = sanitizeStoredPipeline(input, "project w1") as Record<string, unknown>;
+        expect(sanitized.piiPolicy).toEqual(piiPolicy);
+        if (enabled !== null) expect(projectPolicyReadable(sanitized)).toBe(false);
+      }
+    }
+    error.mockRestore();
+  });
+
+  it("only the settings view shows the known detectors, and reports the unknown ones", () => {
+    const view = withoutUnknownPiiDetectorsForSettingsView(stored(["ssn", "mvidia-badge-id"]) as Record<string, unknown>);
+    expect(view.value.piiPolicy).toMatchObject({ patterns: ["ssn"] });
+    expect(view.dropped).toEqual(["piiPolicy.patterns[mvidia-badge-id]"]);
+  });
+
+  it("the settings-view narrowing has exactly one caller in core: readStoredPipelineSettings", async () => {
+    const { readdirSync, readFileSync, statSync } = await import("node:fs");
+    const { dirname, join, relative } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const walk = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+      if (name === "node_modules" || name === "dist" || name === "__tests__") return [];
+      const path = join(dir, name);
+      return statSync(path).isDirectory() ? walk(path) : /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
+    });
+    const files = [join(root, "packages"), join(root, "worker", "src")].flatMap(walk);
+    const calls = files.flatMap((path) => (readFileSync(path, "utf8").match(/withoutUnknownPiiDetectorsForSettingsView\(/g) ?? []).map(() => relative(root, path)));
+    // The definition and the one call inside readStoredPipelineSettings, both in pipeline.ts.
+    expect(calls.map((path) => path.split("\\").join("/"))).toEqual(["packages/shared/src/pipeline.ts", "packages/shared/src/pipeline.ts"]);
   });
 
   it("does not drop anything from a policy whose patterns all exist, and does not log", () => {
@@ -57,12 +126,12 @@ describe("stored PII policies with patterns that no longer exist", () => {
     expect(() => normalizeStoredPipelineFeatures(stored("ssn" as never), "project w1")).toThrow();
   });
 
-  it("drops an unknown pattern and a stale extractor setting in the same read", () => {
+  it("keeps an enabled policy's unknown detector while dropping a stale extractor setting in the same read", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const input = stored(["ssn", "gone"]) as unknown as Record<string, any>;
     input.documentExtraction = { ...input.documentExtraction, pages: null };
     const features = normalizeStoredPipelineFeatures(input as never, "run r1");
-    expect(features.piiPolicy.patterns).toEqual(["ssn"]);
+    expect(features.piiPolicy.patterns).toEqual(["ssn", "gone"]);
     error.mockRestore();
   });
 });

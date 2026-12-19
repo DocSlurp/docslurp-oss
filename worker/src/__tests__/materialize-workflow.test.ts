@@ -1,12 +1,13 @@
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { Sql } from "postgres";
-import { defaultPipelineFeatures, pageCredits } from "@docslurp/shared";
+import { defaultPipelineFeatures, DOCUMENT_FAILURE_MARKERS, pageCredits } from "@docslurp/shared";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { billLockedMaterializedPages, lockPageRows, pinRunPageBillingRules, recordMaterializedPageFee, recordPageBaseFee } from "../db/page-base-fee.js";
 import { Store } from "../db/store.js";
 import { Maintenance } from "../db/maintenance.js";
+import { RunPolicyUnrankableError } from "../db/run-policy.js";
 import { completeMaterializeRun, runMaterializeRange } from "../deferred/materialize-activity.js";
 import { claimPages, ensurePageRows, markPages } from "../deferred/page-ledger.js";
 import type { PageMaterializerOps } from "../deferred/materialize-pages.js";
@@ -202,6 +203,7 @@ describe("worker run start", () => {
       loadDocumentsForRun: async () => [],
       hydrateState: async (st: WorkflowState) => { seen = (st.run.pipeline as { indexingMode?: string }).indexingMode; },
       seedReusedStageOutputs: async () => ({ unavailable: [], seededDocuments: 0 }),
+      assertRunPolicyCoversProject: async () => {},
       updateProgress: async () => {},
       appendEvent: async () => {},
     };
@@ -262,6 +264,8 @@ describe("runMaterializeRange activity", () => {
 
   beforeEach(async () => {
     await db.exec(`delete from document_chunks; delete from document_pages; delete from document_page_states; delete from usage_events where run_id in ('m1','m2');`);
+    // Each test starts from live runs: a run an earlier test completed takes no more writes (migration 0205).
+    await db.exec(`update project_runs set status = 'processing', control_state = null where id in ('m1', 'm2') and status <> 'processing'`);
     // A deferred match records the PII outcome on the document (status, metadata.pii, findings): reset it so one test's
     // outcome never decides a later one.
     await db.exec(`delete from pii_page_findings where document_id = 'd1'; update documents set status = 'processing', metadata = coalesce(metadata, '{}'::jsonb) - 'pii' - 'piiBlocked' where id = 'd1';`);
@@ -286,6 +290,141 @@ describe("runMaterializeRange activity", () => {
     const [done] = (await db.query<{ lease_expires_at: string | null }>(`select lease_expires_at from project_runs where id = 'm1'`)).rows;
     expect(done!.lease_expires_at).toBeNull();
     await db.exec(`update project_runs set status = 'processing', stage = 'materialize' where id = 'm1'`);
+  });
+
+  describe("a materialize run that is no longer live (migration 0205)", () => {
+    const seedDead = async (status: string, control: string | null) => {
+      await db.exec(`delete from project_runs where id = 'm-dead';
+        insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, control_state, error)
+          values (100, 'm-dead', 'o1', 'u1', 'w', 'materialize', '${status}', 'materialize', '{}', 1, ${control === null ? "null" : `'${control}'`}, null)`);
+    };
+    const published = async () => (await db.query<{ indexed: number; chunks: number; pages: number }>(`select
+      (select count(*)::int from document_page_states where document_id = 'd1' and state = 'indexed') as indexed,
+      (select count(*)::int from document_chunks where document_id = 'd1') as chunks,
+      (select count(*)::int from document_pages where document_id = 'd1') as pages`)).rows[0];
+    const runRow = async () => (await db.query<{ status: string; control_state: string | null }>(`select status, control_state from project_runs where id = 'm-dead'`)).rows[0];
+
+    it.each([
+      ["cancelled", null],
+      ["processing", "cancelled"],
+      ["processing", "dead-letter"],
+      ["blocked", null],
+      ["failed", null],
+      ["completed", null],
+    ] as const)("a run %s with control state %s reads, writes and publishes nothing, and completion never revives it", async (status, control) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead(status, control);
+      const writes = vi.fn(async () => {});
+      const base = deps() as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: { ...ops, writeVectors: writes } } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(writes).not.toHaveBeenCalled();
+      expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+      // Nor is its price pinned: the pin runs only once the run is known live.
+      expect((await db.query<{ pinned: boolean }>(`select coalesce(artifacts ? 'run:page-billing-option-class', false) as pinned from project_runs where id = 'm-dead'`)).rows[0]!.pinned).toBe(false);
+      await completeMaterializeRun(sql, "m-dead", { indexed: [], blocked: [], failed: [1, 2].map((page) => ({ page, reason: "stale" })), costCredits: 0 });
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status, control_state: control });
+    });
+
+    it("completion never completes over a requested cancel: a materialize run ends cancelled, any other run is left to its cancel", async () => {
+      await seedDead("processing", "cancel_requested");
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status: "failed", control_state: "cancelled" });
+      await seedDead("processing", "cancel_requested");
+      await db.exec(`update project_runs set kind = 'full-index' where id = 'm-dead'`);
+      await completeMaterializeRun(sql, "m-dead", { indexed: [1, 2], blocked: [], failed: [], costCredits: 0 });
+      expect(await runRow()).toEqual({ status: "processing", control_state: "cancel_requested" });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["deleted", `delete from project_runs where id = 'm-dead'`],
+    ] as const)("a run %s mid-range publishes no vector, page or chunk", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      const writes = vi.fn(async () => {});
+      const ending: Partial<PageMaterializerOps> = {
+        ...ops,
+        async extractText(d, range) { await db.exec(end); return ops.extractText!(d, range); },
+        writeVectors: writes,
+      };
+      const base = deps() as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: ending } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(writes).not.toHaveBeenCalled();
+      expect(await published()).toEqual({ indexed: 0, chunks: 0, pages: 0 });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled', control_state = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["cancelled while processing", `update project_runs set control_state = 'cancelled' where id = 'm-dead'`],
+    ] as const)("a run %s mid-range keeps no lease or heartbeat: the usage flush after the refusal does not restore them", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      const ending: Partial<PageMaterializerOps> = {
+        ...ops,
+        async extractText(d, range) {
+          await db.exec(`${end}; update project_runs set lease_expires_at = null, last_heartbeat_at = null where id = 'm-dead'`);
+          return ops.extractText!(d, range);
+        },
+      };
+      const base = deps({ heartbeat: () => {}, heartbeatIntervalMs: 1 }) as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: ending } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      await new Promise((resolve) => setTimeout(resolve, 50)); // any fire-and-forget heartbeat renewal lands
+      expect((await db.query<{ lease: string | null; beat: string | null }>(`select lease_expires_at as lease, last_heartbeat_at as beat
+        from project_runs where id = 'm-dead'`)).rows[0]).toEqual({ lease: null, beat: null });
+    });
+
+    it.each([
+      ["cancelled", `update project_runs set status = 'cancelled', control_state = 'cancelled' where id = 'm-dead'`],
+      ["blocked", `update project_runs set status = 'blocked' where id = 'm-dead'`],
+      ["failed", `update project_runs set status = 'failed' where id = 'm-dead'`],
+    ] as const)("a run %s while it waits for a peer run's pages neither bills the pages the peer indexed nor claims its expired ones", async (_label, end) => {
+      await ensurePageRows(sql, "d1", 12);
+      await seedDead("processing", null);
+      // The peer (m2) holds pages 1 and 2; this run waits for them.
+      await claimPages(sql, { documentId: "d1", pages: [1, 2], runId: "m2", ttlSeconds: 600, reason: "query" });
+      const extracted = vi.fn(ops.extractText!);
+      const base = deps({
+        awaitTimeoutMs: 60_000,
+        sleep: async () => {
+          // During the wait: the peer indexes page 1, its claim on page 2 lapses, and this run ends.
+          await markPages(sql, "d1", [1], "indexed", { costCredits: 0, claimedBy: "m2" });
+          await db.exec(`update document_page_states set materialized_by = 'query', fee_billed_run = null where document_id = 'd1' and page_number = 1;
+            update document_page_states set claim_expires_at = now() - interval '1 second' where document_id = 'd1' and page_number = 2;
+            ${end}`);
+        },
+      }) as { materializer: Record<string, unknown> };
+      const error = await runMaterializeRange({ ...base, materializer: { ...base.materializer, ops: { ...ops, extractText: extracted } } } as never, input("m-dead", [1, 2]))
+        .catch((caught: unknown) => caught);
+      expect((error as { type?: string }).type).toBe("StaleExecution");
+      expect(extracted).not.toHaveBeenCalled();
+      const pages = (await db.query<{ page_number: number; claimed_by_run: string | null; fee_billed_run: string | null }>(`select page_number, claimed_by_run, fee_billed_run
+        from document_page_states where document_id = 'd1' and page_number in (1, 2) order by page_number`)).rows;
+      expect(pages.map((p) => [p.page_number, p.claimed_by_run === "m-dead", p.fee_billed_run === "m-dead"])).toEqual([[1, false, false], [2, false, false]]);
+      expect((await db.query<{ n: number }>(`select count(*)::int as n from usage_events where run_id = 'm-dead'`)).rows[0]!.n).toBe(0);
+    });
+  });
+
+  it("a run that indexed nothing records its first failed range's reason, and keeps an error a range already wrote", async () => {
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }, { page: 7, reason: "later" }], costCredits: 0 });
+    expect((await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm1'`)).rows[0]).toEqual({ status: "failed", error: "range 3-4 timed out" });
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = 'written by a range' where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }], costCredits: 0 });
+    expect((await db.query<{ error: string | null }>(`select error from project_runs where id = 'm1'`)).rows[0]!.error).toBe("written by a range");
+    // A run that indexed something completes and records no error.
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
+    await completeMaterializeRun(sql, "m1", { indexed: [1], blocked: [], failed: [{ page: 3, reason: "range 3-4 timed out" }], costCredits: 0 });
+    expect((await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm1'`)).rows[0]).toEqual({ status: "completed", error: null });
+    await db.exec(`update project_runs set status = 'processing', stage = 'materialize', error = null where id = 'm1'`);
   });
 
   it("records remote compute (an image fit's VM before a vision read) in the run's ledger, on success and on failure", async () => {
@@ -523,6 +662,190 @@ describe("runMaterializeRange activity", () => {
     }
   });
 
+  it("a materialize run falling back to its source run's pipeline runs under the project's stricter PII policy", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-raise', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update project_runs set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review"}}'::jsonb where id = 'up';
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      const run = await withSourcePipeline(sql as never, { id: "m-raise", kind: "materialize", pipeline: {} as never }, "d1");
+      expect((run.pipeline as { piiPolicy: { action: string } }).piiPolicy.action).toBe("block_document");
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
+        update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-raise'`);
+    }
+  });
+
+  it("a materialize run falling back to a source run whose own policy names a newer detector waits, never narrows it", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    // The project's policy is one this build reads; the upload's own override added a detector a newer build knows.
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-newer', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update project_runs set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review","patterns":["ssn","mvidia-badge-id"]}}'::jsonb where id = 'up';
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"flag_for_review","patterns":["ssn"]}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-newer", kind: "materialize", pipeline: {} as never }, "d1"))
+        .rejects.toMatchObject({ name: "RunPolicyUnrankableError" });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w';
+        update project_runs set pipeline = pipeline - 'piiPolicy' where id = 'up'; delete from project_runs where id = 'm-newer'`);
+    }
+  });
+
+  it("a materialize run with its own pipeline refuses when the project's policy tightened after it was created", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-weak', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-weak", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-weak'`);
+    }
+  });
+
+  it("a materialize run retries, never reads under, a project policy this build cannot rank", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-unknown', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"quarantine_forever"}}'::jsonb where id = 'w';`);
+    try {
+      // An action a newer build added: an older worker during a rollout retries (a plain error), it does not end the run.
+      const error = await withSourcePipeline(sql as never, { id: "m-unknown", kind: "materialize", pipeline: {} as never }, "d1").catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RunPolicyUnrankableError);
+      expect(error).not.toMatchObject({ nonRetryable: true });
+      const [row] = (await db.query<{ error: string | null }>(`select error from project_runs where id = 'm-unknown'`)).rows;
+      expect(row!.error).toBeNull();
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-unknown'`);
+    }
+  });
+
+  it("a refused range records the refusal on the run, and the run fails instead of completing", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-ref', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-ref", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      // Another range indexed pages: the run still fails, and keeps the refusal as its error.
+      await completeMaterializeRun(sql, "m-ref", { indexed: [1, 2], blocked: [], failed: [{ page: 3, reason: "activity-failed" }], costCredits: 0 });
+      const [row] = (await db.query<{ status: string; error: string | null }>(`select status, error from project_runs where id = 'm-ref'`)).rows;
+      expect(row!.status).toBe("failed");
+      expect(row!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-ref'`);
+    }
+  });
+
+  it("a run of another kind never reads a document of another project (scope checked before the kind)", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into projects(id, org_id, user_id, name, pipeline) values ('w-weak', 'o1', 'u1', 'Weak', '{"quality":"auto"}') on conflict do nothing;
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'fi-cross', 'o1', 'u1', 'w-weak', 'full-index', 'processing', 'extract', '{"indexingMode":"full"}', 1);`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "fi-cross", kind: "full-index", pipeline: { indexingMode: "full" } as never }, "d1"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "run" });
+    } finally {
+      await db.exec(`delete from project_runs where id = 'fi-cross'; delete from projects where id = 'w-weak'`);
+    }
+  });
+
+  it("a refusal replaces an earlier error, and a refused range reported by the workflow fails the run", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    const weak = { quality: "auto", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, error)
+        values (100, 'm-prev', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '${JSON.stringify(weak)}', 1, 'previous transient range timeout'),
+               (100, 'm-wf', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1, null);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-prev", kind: "materialize", pipeline: weak as never }, "d1"))
+        .rejects.toMatchObject({ type: "RunPolicyRefused" });
+      await completeMaterializeRun(sql, "m-prev", { indexed: [1], blocked: [], failed: [{ page: 2, reason: "activity-failed" }], costCredits: 0 });
+      const [prev] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-prev'`)).rows;
+      expect(prev).toMatchObject({ status: "failed" });
+      expect(prev!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+      // Only the workflow's failed pages carry the refusal (the row write was lost): still failed, with its error.
+      const reason = `materialize for document d1 was ${DOCUMENT_FAILURE_MARKERS.policyRefusedRun}. Reprocess its documents in full.`;
+      await completeMaterializeRun(sql, "m-wf", { indexed: [1], blocked: [], failed: [{ page: 2, reason }], costCredits: 0 });
+      const [wf] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-wf'`)).rows;
+      expect(wf).toEqual({ status: "failed", error: reason });
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id in ('m-prev', 'm-wf')`);
+    }
+  });
+
+  it("an unrankable project fails a range with the failure type the workflow waits out", async () => {
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-wait', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document","patterns":["mvidia-badge-id"]}}'::jsonb where id = 'w';`);
+    try {
+      const failure = await runMaterializeRange(deps() as never, input("m-wait", [1])).then(() => null, (error: unknown) => error as Error & { type?: string; nonRetryable?: boolean });
+      expect(failure).toMatchObject({ type: "RunPolicyUnrankable", nonRetryable: true });
+      // The workflow's wait ran out: it reports the range's pages with this reason, which fails the run even though
+      // another range indexed, and the stored error says the settings cannot be read, not a generic failure.
+      expect(failure!.message).toContain(DOCUMENT_FAILURE_MARKERS.policyUnrankable);
+      await completeMaterializeRun(sql, "m-wait", { indexed: [1], blocked: [], failed: [{ page: 2, reason: failure!.message }], costCredits: 0 });
+      const [row] = (await db.query<{ status: string; error: string }>(`select status, error from project_runs where id = 'm-wait'`)).rows;
+      expect(row).toEqual({ status: "failed", error: failure!.message });
+      const { publicDocumentError } = await import("@docslurp/shared");
+      expect(publicDocumentError(row!.error)).toMatch(/can't read, so the run stopped/);
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'm-wait'`);
+    }
+  });
+
+  it("a full-index run's range is checked against the project's policy too", async () => {
+    const weak = { indexingMode: "full", piiPolicy: { enabled: true, action: "flag_for_review" } };
+    await db.exec(`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'fi-weak', 'o1', 'u1', 'w', 'full-index', 'processing', 'extract', '${JSON.stringify(weak)}', 1);
+      update projects set pipeline = pipeline || '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb where id = 'w';`);
+    try {
+      await expect(runMaterializeRange(deps() as never, input("fi-weak", [1])))
+        .rejects.toMatchObject({ type: "RunPolicyRefused", nonRetryable: true });
+      const [row] = (await db.query<{ error: string | null }>(`select error from project_runs where id = 'fi-weak'`)).rows;
+      expect(row!.error).toContain(DOCUMENT_FAILURE_MARKERS.policyRefusedRun);
+    } finally {
+      await db.exec(`update projects set pipeline = pipeline - 'piiPolicy' where id = 'w'; delete from project_runs where id = 'fi-weak'`);
+    }
+  });
+
+  it("a materialize run never reads a document of another project, and fails closed when the document has no project in its organization", async () => {
+    const { withSourcePipeline } = await import("../deferred/materialize-activity.js");
+    await db.exec(`
+      insert into projects(id, org_id, user_id, name, pipeline) values ('w-other', 'o1', 'u1', 'Other', '{"quality":"auto"}') on conflict do nothing;
+      insert into projects(id, org_id, user_id, name) values ('w9', 'o9', 'u9', 'Other') on conflict do nothing;
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents)
+        values (100, 'm-cross', 'o1', 'u1', 'w-other', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1),
+               (100, 'm-orphan', 'o1', 'u1', 'w', 'materialize', 'processing', 'materialize', '{"quality":"auto"}', 1);
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, indexing_mode, page_count_source, parse_source_scan_version, parse_source_sha256)
+        values ('d-orphan', 'o1', 'u1', 'w9', 'up', 'o.pdf', 'application/pdf', 'ko', 'processing', 1, 'map', 'counted', 1, repeat('0', 64));`);
+    try {
+      await expect(withSourcePipeline(sql as never, { id: "m-cross", kind: "materialize", pipeline: { quality: "auto" } as never }, "d1"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "run" });
+      await expect(withSourcePipeline(sql as never, { id: "m-orphan", kind: "materialize", pipeline: { quality: "auto" } as never }, "d-orphan"))
+        .rejects.toMatchObject({ name: "DocumentOutOfScopeError", mismatch: "org" });
+      await expect(withSourcePipeline(sql as never, { id: "m-orphan", kind: "materialize", pipeline: { quality: "auto" } as never }, "no-such-doc"))
+        .rejects.toMatchObject({ name: "DocumentNotFoundError" });
+    } finally {
+      await db.exec(`delete from documents where id = 'd-orphan'; delete from project_runs where id in ('m-cross', 'm-orphan'); delete from projects where id = 'w-other'`);
+    }
+  });
+
   it("charges a page's base fee once across query materialization and a later full index (I6)", async () => {
     process.env.DOCSLURP_DEFERRED_PROFILES = "1";
     await db.exec(`
@@ -757,7 +1080,8 @@ describe("runMaterializeRange activity", () => {
           update project_runs set status = 'cancelled' where id = 'm1'`);
         await runMaterializeRange(ocrDeps(), input("m2", [4]));
         await runMaterializeRange(ocrDeps(), input("m2", [4]));
-        await runMaterializeRange(ocrDeps(), input("m1", [4]));
+        // The cancelled run itself is refused before it claims or bills anything (migration 0205).
+        await expect(runMaterializeRange(ocrDeps(), input("m1", [4]))).rejects.toMatchObject({ type: "StaleExecution" });
         expect(await charges()).toEqual([{ run_id: "m2", metric: "ingest-page-fast", page: 4, amount: 1 }]);
         const [row] = (await db.query<{ fee_billed_run: string }>(`select fee_billed_run from document_page_states where document_id = 'd1' and page_number = 4`)).rows;
         expect(row!.fee_billed_run).toBe("m2");
@@ -799,8 +1123,11 @@ describe("runMaterializeRange activity", () => {
           await db.exec(ownerSql);
           const ledger = m1Ledger();
           await runMaterializeRange(ocrDeps(), input("m2", [4]));
-          // The original run wakes up and tries to persist its buffered Rich read: m2 owns the page now.
-          expect(await recordMaterializedPageFee(sql, "m1", "d1", [4], { ledger })).toBe(0);
+          // The original run wakes up and tries to persist its buffered Rich read: m2 owns the page now. An ended run is
+          // refused outright (migration 0205); either way its read stays provider usage.
+          const late = recordMaterializedPageFee(sql, "m1", "d1", [4], { ledger });
+          if (_label === "terminal") await expect(late).rejects.toMatchObject({ code: "55000" });
+          else expect(await late).toBe(0);
           expect(ledger.snapshot()).toEqual([]);
           expect(await charges()).toEqual([{ run_id: "m2", metric: "ingest-page-fast", page: 4, amount: 1 }]);
           expect((await pageRows()).find((r) => r.page_number === 4)?.fee_billed_run).toBe("m2");

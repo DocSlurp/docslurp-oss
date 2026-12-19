@@ -744,17 +744,32 @@ export async function materializePageRange(
     }
   }
 
-  // 5. Publish and bill, fenced on the claim. One transaction locks the range's ledger rows (`for update`) and
-  // publishes only the pages this run still holds (`claimed_by_run = runId`): their LanceDB vectors, document_pages,
-  // document_chunks, stale-chunk cleanup, the state transition and (query/backfill) the billing decision. A page this
-  // run lost publishes nothing, cleans up nothing and is billed by its owner. Another run cannot claim, publish or
-  // bill these pages while the rows are locked.
+  // 5. Publish and bill, fenced on the claim and on the run. The vectors are written first, outside every lock; then one
+  // short transaction takes, in the canonical order (projects, run, document, page rows, extract rows), the locks below,
+  // checks the run is live with no cancel requested, and publishes only the pages this run still holds
+  // (`claimed_by_run = runId`): document_pages, document_chunks, stale-chunk cleanup, the state transition and
+  // (query/backfill) the billing decision. A page this run lost publishes nothing, cleans up nothing and is billed by its
+  // owner. Another run cannot claim, publish or bill these pages while the rows are locked.
   //
-  // Vector ordering: LanceDB is outside Postgres. Vectors are upserted under the row locks, after the claim check and
-  // before the commit. Their ids are this call's generation (`${documentId}:p${page}:g${generation}:c${i}`), written
-  // by no other run or attempt, so deleting them can never remove another publication's vectors: not when a failed
-  // write's cleanup runs after the page lock is released and a retry has republished the page, and not when a stale
-  // cleanup runs late. The committed document_chunks rows name the live generation.
+  // Lock order: projects FOR KEY SHARE (the run's and the document's: a project delete, which cascades through runs and
+  // documents, waits before it locks anything this publication needs), then the run row (FOR UPDATE when this call bills,
+  // the lock billLockedMaterializedPages takes, so it is never upgraded; FOR NO KEY UPDATE otherwise, the lock every update
+  // of the run takes), then the document FOR NO KEY UPDATE (the lock a completion's documents UPDATE takes), then its page
+  // rows and extract rows. A cancel, failure or refusal (run, then documents) and a project delete therefore queue
+  // behind the publication or the publication behind them; neither waits on the other in a cycle.
+  //
+  // Liveness: docslurp_assert_stage_write(run, true) (migration 0205) refuses a run that is gone, ended (failed,
+  // completed, cancelled, blocked, dead-letter) or has a cancel requested. A materialize range is new work, never a
+  // stage already in flight that a cancel lets finish, so a requested cancel stops it as an ended run does. Checked once
+  // before the vectors are written (a run that already ended writes none) and again under the run row lock, which holds
+  // to commit: a cancel that committed meanwhile refuses the publication (rolled back, the vectors deleted), and a later
+  // one waits for it to commit.
+  //
+  // Vectors: LanceDB is outside Postgres. Their ids are this call's generation (`${documentId}:p${page}:g${generation}:c${i}`),
+  // written by no other run or attempt, so deleting them can never remove another publication's vectors: not when a
+  // rolled-back publication's cleanup runs after a retry has republished the page, and not when a stale cleanup runs late.
+  // The committed document_chunks rows name the live generation. Vectors of pages the transaction does not publish (lost
+  // claims, revoked or invalidated reads) are deleted after it commits.
   //
   // Visibility: a vector is searchable only through a committed document_chunks row with its id. These records carry
   // no LanceDB hydration columns (the native backfill skips deferred chunks too), so both the Postgres and the native
@@ -776,14 +791,61 @@ export async function materializePageRange(
   const batches: Array<{ commit(): void }> = [];
   /** The transaction body finished: an error after this is from COMMIT, whose outcome is unknown. */
   let bodyDone = false;
+  // A range that ends without committing its billing decision (the run ended or has a cancel requested, the document
+  // went, the transaction rolled back) bills none of its reads: its buffered OCR and Rich read charges for these pages
+  // are dropped, provider usage only, as a revoked source's are, so the progress flush after it persists no charge.
+  // A later claim reads, and charges, the page once.
+  const dropReadCharges = () => deps.usage.takeRichPageCharges(documentId, (page) => rangePages.includes(page)).commit();
+  /** Held pages whose vectors were not written (the unlocked look did not find them held): released, never published. */
+  const unwritten: number[] = [];
   try {
+    await deps.sql`select docslurp_assert_stage_write(${claimedBy}, true)`;
+    // An unlocked look first, so work already lost writes no vectors: pages another run holds now, a kept read cleared
+    // meanwhile, a revoked source. The locked checks below decide; this only saves writes.
+    const [source] = await deps.sql<{ materialization_generation: number | null; source_materialization_blocked: boolean | null }[]>`
+      select materialization_generation, source_materialization_blocked from documents where id = ${documentId}`;
+    const sourceCurrent = source !== undefined && !source.source_materialization_blocked
+      && source.materialization_generation === sourceVersion.materialization_generation;
+    const unlocked = sourceCurrent ? await deps.sql<{ page_number: number; claimed_by_run: string | null; read_text: string | null }[]>`
+      select page_number, claimed_by_run, read_text from document_page_states
+      where document_id = ${documentId} and page_number = any(${rangePages}::int[])` : [];
+    const writable = new Set(unlocked
+      .filter((row) => row.claimed_by_run === claimedBy && (!storedReads.has(row.page_number) || row.read_text === storedReads.get(row.page_number)))
+      .map((row) => row.page_number));
+    let publishChunks = chunks.map((c, i) => ({ ...c, vector: vectors[i] })).filter((c) => prepared.has(c.page) && writable.has(c.page));
+    if (publishChunks.length > 0) {
+      try {
+        written = publishChunks.map((c) => c.id);
+        await ops.writeVectors(location.uri, location.table, publishChunks.map((c) => ({
+          id: c.id, documentId, chunkIndex: c.index, text: c.text, vector: c.vector!,
+          metadata: { documentId, sourceKey: document.sourceKey, filename: document.filename, pageNumber: c.page },
+        })));
+      } catch (error) {
+        // A partial write leaves ids with no chunk row of this publication: unsearchable, deleted below.
+        const reason = error instanceof Error ? error.message : String(error);
+        for (const page of new Set(publishChunks.map((c) => c.page))) { failed.set(page, reason); prepared.delete(page); }
+        discard = written;
+        written = [];
+        publishChunks = [];
+      }
+    }
     await deps.sql.begin(async (tx) => {
       const client = tx as unknown as Sql;
+      await client`
+        select p.id from projects p
+        where p.id in (select r.project_id from project_runs r where r.id = ${claimedBy}
+          union all select d.project_id from documents d where d.id = ${documentId})
+        order by p.id for key share
+      `;
+      if (billsHere) {
+        await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for update), ${claimedBy}), true)`;
+      } else {
+        await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for no key update), ${claimedBy}), true)`;
+      }
       // A document deleted meanwhile took its ledger rows with it: stop the range (the activity reports it), never
       // mistake the missing rows for a lost claim.
-      // FOR NO KEY UPDATE, the lock a completion's documents UPDATE takes: this publication (and its page extract finalization)
-      // serializes with the document's completion. Lock order: the document row, then its page rows, then extract rows.
-      const [exists] = await client`select materialization_generation, source_materialization_blocked from documents where id = ${documentId} for no key update`;
+      const [exists] = await client`select materialization_generation, source_materialization_blocked
+        from documents where id = ${documentId} for no key update`;
       if (!exists) throw new DocumentNotFoundError(documentId);
       const sourceInvalidated = exists.source_materialization_blocked || exists.materialization_generation !== sourceVersion.materialization_generation;
       // The revocation is durable even if subsequent page locking/refusal fails.
@@ -796,12 +858,15 @@ export async function materializePageRange(
         // publish, retain text, or bill after its source generation is revoked.
         await markPages(client, documentId, rangePages, "failed", { claimedBy, failureReason: "source-content-invalidated" });
         for (const page of rangePages) failed.set(page, "source-content-invalidated");
+        // None of the written vectors is published: deleted after the commit.
+        discard = [...discard, ...written];
+        written = [];
         bodyDone = true;
         return;
       }
       // A retained read can be cleared during extraction/embedding. Revalidate
-      // it under the same page lock used by invalidation, before any vectors or
-      // searchable rows are written. Never resurrect the copied old content.
+      // it under the same page lock used by invalidation, before any searchable
+      // rows are written. Never resurrect the copied old content.
       for (const row of locked) {
         if (!held.has(row.page_number) || !storedReads.has(row.page_number)) continue;
         if (row.read_text !== storedReads.get(row.page_number)) {
@@ -811,24 +876,24 @@ export async function materializePageRange(
           failed.set(row.page_number, "stored-read-invalidated");
         }
       }
-      const publish = [...prepared.keys()].filter((page) => held.has(page)).sort((a, b) => a - b);
-      let publishChunks = chunks.map((c, i) => ({ ...c, vector: vectors[i] })).filter((c) => held.has(c.page) && prepared.has(c.page));
-      if (publishChunks.length > 0) {
-        try {
-          written = publishChunks.map((c) => c.id);
-          await ops.writeVectors(location.uri, location.table, publishChunks.map((c) => ({
-            id: c.id, documentId, chunkIndex: c.index, text: c.text, vector: c.vector!,
-            metadata: { documentId, sourceKey: document.sourceKey, filename: document.filename, pageNumber: c.page },
-          })));
-        } catch (error) {
-          // A partial write leaves ids with no chunk row of this publication: unsearchable, deleted below.
-          const reason = error instanceof Error ? error.message : String(error);
-          for (const page of publish) { failed.set(page, reason); prepared.delete(page); }
-          discard = written;
-          written = [];
-          publishChunks = [];
-        }
+      // A page held now whose vectors were not written (the unlocked look above saw another holder) publishes and bills
+      // nothing: released unseen, its read charge dropped (below), for a later claim to read again.
+      for (const page of [...prepared.keys()]) {
+        if (!held.has(page) || writable.has(page)) continue;
+        prepared.delete(page);
+        keptReads.delete(page);
+        modelReads.delete(page);
+        released.push(page);
+        failed.set(page, "vectors-not-written");
+        unwritten.push(page);
       }
+      if (unwritten.length > 0) batches.push(deps.usage.takeRichPageCharges(documentId, (page) => unwritten.includes(page)));
+      // Only the pages this run still holds, with a read still valid and vectors written, are published; the other
+      // written vectors are deleted after the commit (a rollback deletes them all).
+      publishChunks = publishChunks.filter((c) => held.has(c.page) && prepared.has(c.page));
+      const publishedIds = new Set(publishChunks.map((c) => c.id));
+      discard = [...discard, ...written.filter((id) => !publishedIds.has(id))];
+      written = written.filter((id) => publishedIds.has(id));
       const publishedPages = [...prepared.values()].filter((p) => held.has(p.page));
       await insertPageRows(client, publishedPages.map((p) => ({
         id: `${documentId}-page-${String(p.page).padStart(4, "0")}`, documentId, runId: document.runId, userId: document.userId,
@@ -942,6 +1007,7 @@ export async function materializePageRange(
     // A failed write's ids never got a chunk row. The ids written in full are this generation's own; delete them only
     // when the transaction certainly rolled back (the body threw). An error from COMMIT itself (a dropped connection)
     // may follow a commit that landed, whose chunk rows name these ids: they stay, unsearchable if it did roll back.
+    if (!bodyDone) dropReadCharges();
     const rollback = bodyDone ? discard : [...written, ...discard];
     if (bodyDone && written.length > 0) {
       console.warn(`[materialize] commit outcome unknown for ${documentId} (${error instanceof Error ? error.message : String(error)}); kept ${written.length} vectors of generation ${generation}`);
