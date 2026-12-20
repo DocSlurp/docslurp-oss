@@ -168,13 +168,25 @@ describe("born-digital tables are served from Doppler (owner policy 2026-11-05)"
   });
 
   describe("the VM guest's HTML tables get the same repairs (real-Modal finding F3)", () => {
-    /** The streaming converter's `--html` output (Doppler d317bea, the guest's mode) for the same fixtures, repaired. */
+    /** The streaming converter's `--html` output (the guest's mode) for the same fixtures, repaired. */
     const html = (name: string) => repairMarkdownTables(readFileSync(path.resolve("testdata/pdf-fixtures/doppler-md-html", `${name}.pdf.md`), "utf8"));
     const htmlRows = (markdown: string) => [...markdown.matchAll(/<tr>([\s\S]*?)<\/tr>/g)]
       .map((row) => [...row[1]!.matchAll(/<t[dh]>([\s\S]*?)<\/t[dh]>/g)].map((cell) => cell[1]!));
 
-    it("a two-line HTML header is merged into one header row; every data cell is kept", () => {
+    it("keeps native grouped headers and their data without a second repair", () => {
       const { markdown, repairs } = html("routing-table-two-line-header");
+      expect(repairs).toEqual({ mergedHeaders: 0, listsRestored: 0 });
+      expect(markdown).toContain('<th colspan="2">Revenue</th><th colspan="2">Margin</th>');
+      const rows = htmlRows(markdown);
+      expect(rows[1]).toEqual(["Region", "Q1", "Q2", "Q1", "Q2"]);
+      expect(rows.slice(2).map((cells) => cells[0])).toEqual(["North", "South", "East", "West", "Central", "Overseas"]);
+      expect(rows[2]).toEqual(["North", "1,200", "1,310", "18.0%", "19.2%"]);
+      expect(tableReliability(markdown)).toEqual([]);
+      expect(route(markdown).ocrDecision?.authorized ?? false).toBe(false);
+    });
+
+    it("a legacy two-line HTML header is merged into one header row; every data cell is kept", () => {
+      const { markdown, repairs } = html("routing-table-two-line-header-legacy");
       expect(repairs).toEqual({ mergedHeaders: 1, listsRestored: 0 });
       const rows = htmlRows(markdown);
       expect(rows[0]).toEqual(["Region", "Revenue Q1", "Revenue Q2", "Margin Q1", "Margin Q2"]);
