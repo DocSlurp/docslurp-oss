@@ -616,9 +616,10 @@ export function modalResources(config: Pick<ModalConfig, "cpu" | "memoryMb" | "c
 }
 
 /**
- * Estimate provider cost on Modal's billing basis: CPU at max(request, use) and memory at the request. The SDK does not
- * report use, so CPU is priced at the request (`providerCostCents`), and the configured limits give an upper bound
- * (`costCeilingCents`) for a VM that bursts. A provider billing export can reconcile the two.
+ * Provider cost on Modal's billing basis: CPU and memory are each billed at the higher of the request or actual use.
+ * The SDK reports no per-VM use, so `providerCostCents` is the floor (both at the request, what a VM that stays within
+ * its request is billed) and `costCeilingCents` the bound (both at the configured limits). A VM that bursts costs
+ * between the two; the provider's billing export reconciles them.
  * The event records provider cost separately from customer credits via costRollup: "included" and billable: false.
  * The local-compute estimate in `amount` uses the worker rate. Provider spend attribution uses
  * `metadata.providerCostCents`, which uses the sandbox provider rate.
@@ -657,7 +658,8 @@ export function buildModalUsageEvent(config: ModalConfig, activityId: string, wa
       infraCostCents: providerCostCents,
       costCeilingCents,
       costSource: "estimate",
-      estimateBasis: "CPU and memory at the request (Modal bills CPU at max(request, use), memory at the request); use above the request is not metered",
+      estimateBasis: "floor: CPU and memory at the request; Modal bills each at max(request, use) and use is not metered, so costCeilingCents (both at the limits) bounds it",
+      costBasis: "floor",
       rateSource: "modal-sandbox",
       rateObservedAt: pricing().internalCost.sandboxRatesObservedAt("modal"),
       physicalCores: cpuLimit,

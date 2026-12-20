@@ -2425,7 +2425,7 @@ describe("modal request and limit", () => {
     }
   });
 
-  it("estimates cost on Modal's billing basis (CPU and memory at the request) and keeps the limit as a ceiling", () => {
+  it("records Modal cost at its floor (CPU and memory at the request) and keeps the limit price as the ceiling", () => {
     const small = buildModalUsageEvent({ ...lifecycleConfig, cpu: 0.25, memoryMb: 512, cpuLimit: 2, memoryLimitMb: 4096 }, "a", 10);
     const full = buildModalUsageEvent({ ...lifecycleConfig, cpu: 2, memoryMb: 4096 }, "a", 10);
     const atRequest = pricing().internalCost.sandboxCostCents({ provider: "modal", cores: 0.25, memoryGib: 0.5, seconds: 10 });

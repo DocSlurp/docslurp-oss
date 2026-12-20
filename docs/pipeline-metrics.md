@@ -100,7 +100,7 @@ Every usage event that costs the operator something is counted once its write co
 | `docslurp.usage.unrecorded_cost` | counter, cents | `provider`, `model`, `metric`, `reason`: provider time no run's ledger holds, such as a sandbox VM's probe, parked or scanner time (`probe`, `parked`, `scanner-idle`, `scanner-build`, `no-stage`) |
 | `docslurp.usage.unrecorded` | counter | same labels |
 
-`stage` is the pipeline stage that made the call (stamped on the event by the run ledger), else the stage that issues the metric, else `unattributed`. Sandbox VM time is estimated on the provider's billing basis (CPU and memory at the request); `metadata.costCeilingCents` keeps the bound at the configured limits.
+`stage` is the pipeline stage that made the call (stamped on the event by the run ledger), else the stage that issues the metric, else `unattributed`. Sandbox VM time is recorded at its floor: the provider bills CPU and memory each at the higher of the request or actual use, and per-VM use is not reported, so `providerCostCents` prices both at the request and `metadata.costCeilingCents` prices both at the configured limits. A VM that bursts costs between the two.
 
 ## Stalled runs
 
