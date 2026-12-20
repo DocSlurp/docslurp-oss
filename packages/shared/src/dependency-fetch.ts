@@ -137,8 +137,11 @@ export function instrumentFetch(provider: string, operation: string, http: typeo
     if (!response.ok && response.status >= 400) {
       void response.body?.cancel().catch(() => {});
       span.end(Object.assign(new Error(), { name: `HTTP_${response.status}` }));
+      // The body is dropped, but the provider's retry hint is kept so a retry waits as asked (ai-call-retry.ts).
+      const kept = new Headers({ "content-type": "application/json" });
+      for (const name of ["retry-after", "retry-after-ms"]) { const value = response.headers.get(name); if (value) kept.set(name, value.slice(0, 64)); }
       return new Response(JSON.stringify({ error: { message: "Provider request failed", type: "provider_error" } }), {
-        status: response.status, headers: { "content-type": "application/json" },
+        status: response.status, headers: kept,
       });
     }
     let upstreamError = false;
