@@ -284,10 +284,17 @@ jobs:
         run: pnpm --filter @docslurp/estimate test:python
 
   # The structural PDF page count (Doppler pdfpagecount, worker/doppler.json) and the page-range contract, against the real
-  # tools: Doppler is built from the pinned source with the worker image's own stage, and the tests run inside it. Billing
+  # tools in both worker images: lean installs the pinned binaries and full builds the pinned source. Billing
   # and authorization read this count, so its hostile-tree tests must run, not skip.
   doppler-pagecount:
-    name: Doppler page count
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - name: Doppler page count
+            image: lean
+          - name: Doppler page count from source
+            image: full
     timeout-minutes: 40
     runs-on: ubuntu-24.04
     steps:
@@ -302,16 +309,16 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @docslurp/shared build
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build Doppler from the pinned source (worker image stage doppler-utils)
+      - name: Build the ${{ matrix.image }} worker image’s Doppler utilities
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: worker/Dockerfile.lean
+          file: worker/Dockerfile.${{ matrix.image }}
           target: doppler-utils
           load: true
           tags: docslurp-doppler-utils:ci
-          cache-from: type=gha,scope=doppler-utils
-          cache-to: type=gha,scope=doppler-utils,mode=max
+          cache-from: type=gha,scope=doppler-utils-${{ matrix.image }}
+          cache-to: type=gha,scope=doppler-utils-${{ matrix.image }},mode=max
       - name: Page count and page-range tests against the real tools (no skips)
         run: |
           docker run --rm --privileged -v "$PWD:$PWD" -w "$PWD/worker" -e TMPDIR=/tmp -e HOME=/tmp -e DOCSLURP_REQUIRE_DOPPLER_TOOLS=1 \
