@@ -10,7 +10,7 @@ import { extendDbTraceLabel } from "../lib/db-trace.js";
 import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, DOCUMENT_FAILURE_MARKERS, isRunPolicyAdmissionRefusal, requireMarkdownExtraction } from "@docslurp/shared";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { noteRunMilestone, noteRunOutcome, workerStartKind } from "./run-milestones.js";
-import { withObservation, flushObservability } from "@docslurp/shared/observability";
+import { withObservation, flushObservability, recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
 import { ApplicationFailure } from "@temporalio/common";
 
 import type { Config } from "../config.js";
@@ -603,6 +603,43 @@ export function createStageExecution(deps: {
       );
     }, heartbeatIntervalMs);
 
+    /** When the stage body started: a failed stage still records the worker slot time it held (recordFailedStageCompute). */
+    let stageBodyStartedAt: number | undefined;
+    /** The slot time a failed stage held, as provider cost (never a charge), with the failure outcome on it. */
+    /** Set once the success worker-stage event is enqueued: a later failure (a completion write) must not count the time twice. */
+    let stageComputeRecorded = false;
+    const failedStageComputeEvent = () => {
+      if (stageBodyStartedAt === undefined || stageComputeRecorded) return undefined;
+      const wallTimeMs = Date.now() - stageBodyStartedAt;
+      const profile = resolveWorkerDeploymentProfile();
+      return buildLocalComputeUsageEvent({
+        metric: "worker-stage",
+        profile,
+        observation: buildAllocatedResourceObservation({ profile, wallTimeMs, pages: 0, cold: false }),
+        metadata: { runId, stage: stageName, measurement: "allocated-capacity", outcome: "failed", documents: documents.length },
+      });
+    };
+    const recordFailedStageCompute = () => {
+      attributeAfterWork(`worker-stage:${stageName}:failed`, () => {
+        const event = failedStageComputeEvent();
+        if (event) state.usageLedger.enqueue(event);
+        stageComputeRecorded = true;
+      });
+    };
+    /**
+     * An interrupted or cancelled attempt rethrows without a checkpoint, so nothing it buffered reaches the ledger. Its slot
+     * time is still spent: counted with its cost on the unrecorded-usage counter (reason = the failure class).
+     */
+    const recordInterruptedStageCompute = (reason: string) => {
+      attributeAfterWork(`worker-stage:${stageName}:${reason}`, () => {
+        const event = failedStageComputeEvent();
+        if (!event) return;
+        const cents = Number(event.metadata?.effectiveCostCents ?? event.metadata?.providerCostCents ?? event.costCents ?? 0);
+        recordUnrecordedUsageTelemetry({ provider: event.provider, model: event.model, metric: event.metric, costCents: Number.isFinite(cents) ? cents : 0, reason: `stage-${reason}` });
+        stageComputeRecorded = true;
+      });
+    };
+
     try {
       // A previous attempt that left the stage "processing" without a failure
       // checkpoint was interrupted (drain timeout, scale-in, recycle, or a
@@ -639,6 +676,7 @@ export function createStageExecution(deps: {
         `[temporal] run=${runId} stage=${stageName} status=${shard ? "shard-started" : "started"} docs=${documents.length}`,
       );
       const startedAt = Date.now();
+      stageBodyStartedAt = startedAt;
 
       // Run the stage with the orchestrator's cancellation signal
       await withObservation({ name: `worker.stage.${stageName}`,
@@ -712,6 +750,7 @@ export function createStageExecution(deps: {
               : { documents: documents.length }),
           },
         }));
+        stageComputeRecorded = true;
         state.pendingPerformance.push(...buildLocalComputePerformanceEvents({
           scope: "run",
           stageName,
@@ -828,6 +867,7 @@ export function createStageExecution(deps: {
       const classification: StageFailureClass = runtime.classifyError?.(error)
         ?? (isWorkerInterruption(message) ? "interruption" : "ordinary");
       if (classification === "interruption" || classification === "cancelled") {
+        recordInterruptedStageCompute(classification);
         console.warn(
           `[temporal] run=${runId} stage=${stageName} status=interrupted class=${classification} message=${message} ` +
             `partialArtifacts=${partialArtifacts.length}`,
@@ -839,6 +879,7 @@ export function createStageExecution(deps: {
           `partialArtifacts=${partialArtifacts.length} ` +
           `partialArtifactKeys=${partialArtifacts.slice(0, 10).join(",")}${partialArtifacts.length > 10 ? "..." : ""}`,
       );
+      recordFailedStageCompute();
       if (shard) {
         // Keep what this shard finished (usage, artifacts); the unsharded pass retries the rest
         // and decides whether the stage fails. Never fail the stage or other shards' documents here.

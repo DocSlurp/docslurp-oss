@@ -66,6 +66,8 @@ describe("vision usage transport",()=>{
     expect(result.inputTokens).toBeUndefined();expect(result.costUsd).toBe(provider.reserveUsd);
     http.mockResolvedValueOnce(Response.json({choices:[{finish_reason:"length",message:{content:"partial"}}]}));
     await expect(provider.describe([{seconds:0,bytes:new Uint8Array([1])}],new AbortController().signal)).rejects.toThrow("Incomplete");expect(http).toHaveBeenCalledTimes(2);
+    http.mockResolvedValueOnce(Response.json({choices:[{finish_reason:"length",message:{content:"partial"}}],usage:{prompt_tokens:1000,completion_tokens:1024}}));
+    await expect(provider.describe([{seconds:0,bytes:new Uint8Array([1])}],new AbortController().signal)).rejects.toMatchObject({name:"BilledVisionResponseError",inputTokens:1000,outputTokens:1024});
   });
 });
 

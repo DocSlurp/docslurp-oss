@@ -6,6 +6,7 @@ import {
   hasWorkerAiUsage,
 } from "../lib/ai-usage.js";
 import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
+import { runWithPerfContext } from "../lib/perf-context.js";
 import type { UsageEvent } from "../models.js";
 
 describe("worker AI usage Module", () => {
@@ -31,6 +32,27 @@ describe("worker AI usage Module", () => {
       outputTokens: 4,
       metadata: { providerCostCents: 2, billable: false },
     });
+  });
+
+  it("stamps the stage that made a call on its usage event, without overriding a stage the event names", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const ledger = new PipelineUsageEventLedger();
+    ledger.runId = "run-1";
+    const inStage = (fn: () => void) => runWithPerfContext({ runId: "run-1", scope: "document", stageName: "vision-extract", pushPerformance: () => {} }, async () => fn());
+    let recorded: UsageEvent | null = null;
+    let named: UsageEvent | null = null;
+    await inStage(() => {
+      recorded = ledger.record({ provider: "openrouter", model: "m", metric: "page-analysis", inputTokens: 10, outputTokens: 2, costCents: 1 });
+      named = ledger.record({ provider: "openrouter", model: "m", metric: "page-analysis", inputTokens: 10, outputTokens: 2, costCents: 1, metadata: { stage: "materialize" } });
+    });
+    expect(recorded!.metadata).toMatchObject({ stage: "vision-extract", providerCostCents: 1 });
+    expect(named!.metadata).toMatchObject({ stage: "materialize" });
+    // Another run's context never labels this ledger's events.
+    const other = new PipelineUsageEventLedger();
+    other.runId = "run-2";
+    let foreign: UsageEvent | null = null;
+    await inStage(() => { foreign = other.record({ provider: "openrouter", model: "m", metric: "embedding-tokens", inputTokens: 5, costCents: 1 }); });
+    expect(foreign!.metadata?.stage).toBeUndefined();
   });
 
   it("records AI usage through the ledger: priced, logged, id-stamped", () => {

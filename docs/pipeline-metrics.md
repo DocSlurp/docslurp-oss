@@ -89,6 +89,19 @@ Where billing is enforced, the alert leader adds every newly settled item (a fin
 
 Means and ratios are divisions of these counters over a window: mean cost per run is `provider_cost_cents / items`, mean margin `(credit_cents - provider_cost_cents) / items`, and pages per $1 of provider cost `pages / (provider_cost_cents / 100)`. Refunded chat turns are excluded. Each item is counted once, when it first settles: usage it receives afterwards is not added, a run longer than the six-hour lookback counts only its recent usage, and a change of alert leader can repeat or skip one interval. Treat the counters as operational trends, not accounting; `usage_events` remains the ledger.
 
+## Provider cost by provider, metric and stage
+
+Every usage event that costs the operator something is counted once its write commits (the worker's run ledger checkpoint, or a run-less writer), with the same rule the cost reports use (`usageProviderCostCents` in `@docslurp/shared`): a model call's `metadata.providerCostCents`, failed and retried attempts included, and compute time at its provider cost. Price-card credits are not counted here.
+
+| Metric | Kind | Labels |
+| --- | --- | --- |
+| `docslurp.usage.provider_cost` | counter, cents | `provider`, `metric`, `stage`, `cost_class` (`model`, `compute`), `cost_source` (`provider` when the provider reported the charge, else `estimate`) |
+| `docslurp.usage.events` | counter | same labels |
+| `docslurp.usage.unrecorded_cost` | counter, cents | `provider`, `model`, `metric`, `reason`: provider time no run's ledger holds, such as a sandbox VM's probe, parked or scanner time (`probe`, `parked`, `scanner-idle`, `scanner-build`, `no-stage`) |
+| `docslurp.usage.unrecorded` | counter | same labels |
+
+`stage` is the pipeline stage that made the call (stamped on the event by the run ledger), else the stage that issues the metric, else `unattributed`. Sandbox VM time is recorded at its floor: the provider bills CPU and memory each at the higher of the request or actual use, and per-VM use is not reported, so `providerCostCents` prices both at the request and `metadata.costCeilingCents` prices both at the configured limits. A VM that bursts costs between the two.
+
 ## Stalled runs
 
 The alert evaluator (`ALERTS_ENABLED`) adds `processing-run-stalled`: a warning when a processing run has written no run event (page, document or stage progress) for `ALERT_STALLED_RUN_SECONDS` (default 1800). It complements `stale-leases`, which only sees a worker that stopped heartbeating: a worker can stay alive and make no progress. Runs with an expired lease are left to `stale-leases`. The alert carries a count; while it fires, a second stalled run changes the count without a new notification until the repeat interval.

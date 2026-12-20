@@ -423,9 +423,9 @@ Successful GET/POST `/v1/search` responses include `usage`. Batch responses expo
 | Field | Meaning |
 | --- | --- |
 | `inputTokens`, `outputTokens`, `totalTokens` | Recorded tokens for the retrieval request, including enabled AI enhancements |
-| `costCents` | Recorded AI cost in US cents; preserves fractional cents |
+| `costCents` | Credits the request charged (1 credit = 1 cent of the published price list). Hosts that predate this sent the recorded AI provider cost here |
 | `currency` | `USD` |
-| `costSource` | `provider`, `estimate`, `mixed`, `unknown`, or `none` when no AI usage was recorded |
+| `costSource` | `credits` on current hosts; older hosts sent `provider`, `estimate`, `mixed`, `unknown`, or `none` |
 | `scope` | `retrieval` |
 
 This is request metadata, not an invoice. It excludes ingestion, storage, and calls to your own model. Provider-reported costs and estimates remain distinguishable; zero recorded usage does not mean every service operation is free. Native chat's `usage` describes answer generation.

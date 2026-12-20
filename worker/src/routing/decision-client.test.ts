@@ -167,6 +167,37 @@ describe("decision client request shapes", () => {
     expect((parsed as Error).message).toContain("invalid-json");
     expect(JSON.stringify({ message: (parsed as Error).message, cause: String((parsed as Error).cause ?? "") })).not.toContain(marker);
   });
+
+  it("records the usage of a billed call whose answer is unusable, then fails; unbilled failures record nothing", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const model = catalogModel("perplexity/pplx-decider-v1.1-27b");
+    const onUsage = vi.fn();
+    const malformed = { answers: { p01_has_math: { type: "noul", noul: 7 } }, usage: { input_tokens: 900, output_tokens: 4, cost: 0.0002 } };
+    const client = createDecisionClient({ privacyMode: "standard", env, fetchImpl: mockFetch(malformed), retry, onUsage, ...proven });
+    await expect(inAllowingRun(() => client.ask(model, "s", questions))).rejects.toBeInstanceOf(DecisionRequestError);
+    expect(onUsage).toHaveBeenCalledTimes(1);
+    const [, result] = onUsage.mock.calls[0]!;
+    expect(result).toMatchObject({ outcome: "failed", answers: {}, usage: { inputTokens: 900, outputTokens: 4 }, costSource: "provider" });
+    expect(result.costCents).toBeCloseTo(0.02);
+
+    const ledger = new PipelineUsageEventLedger();
+    const event = recordDecisionUsage(ledger, model, result, { documentId: "doc-1", role: "triage" });
+    expect(event?.metadata).toMatchObject({ outcome: "failed", providerCostCents: expect.closeTo(0.02), billable: false });
+
+    const unbilled = vi.fn();
+    const failing = createDecisionClient({ privacyMode: "standard", env, fetchImpl: mockFetch({ error: "bad" }, 400), retry, onUsage: unbilled, ...proven });
+    await expect(inAllowingRun(() => failing.ask(model, "s", questions))).rejects.toMatchObject({ status: 400 });
+    expect(unbilled).not.toHaveBeenCalled();
+
+    // A 200 that is not JSON was billed but carries no readable usage: an input estimate is recorded.
+    const garbledUsage = vi.fn();
+    const garbled = createDecisionClient({ privacyMode: "standard", env, retry, onUsage: garbledUsage, ...proven,
+      fetchImpl: vi.fn(async () => new Response("<html>oops</html>", { status: 200 })) });
+    await expect(inAllowingRun(() => garbled.ask(model, "s", questions))).rejects.toBeInstanceOf(DecisionRequestError);
+    expect(garbledUsage).toHaveBeenCalledTimes(1);
+    expect(garbledUsage.mock.calls[0]![1]).toMatchObject({ outcome: "failed", usage: { outputTokens: 0 } });
+    expect(garbledUsage.mock.calls[0]![1].usage.inputTokens).toBeGreaterThan(0);
+  });
 });
 
 describe("privacy", () => {

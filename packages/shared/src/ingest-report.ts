@@ -493,6 +493,7 @@ export const ingestReportSchema = z.object({
     /** The run's vision attempt guard (page bound, rejection breaker, org attempt limit) refused these pages. */
     visionStoppedPages: count.optional(),
     nativeTextPages: count,
+    /** Credits the covered runs charged for Vision pages; null when unknown. Never a provider cost. */
     visionCents: nullableCount,
   }),
   searchability: z.object({
@@ -525,11 +526,11 @@ export const ingestReportSchema = z.object({
   media: z.object({ audioFiles: count, videoFiles: count, mediaSeconds: nullableCount, mediaFilesWithoutText: count }),
   tables: z.object({ pages: count, documents: count }),
   performance: z.object({
-    /** Run cost as run records report it: billed spend plus the flagged unbilled compute estimate. */
+    /** Run cost as run records report it: the credits the covered runs charged. */
     costCents: nullableCount,
     /** Billed spend only: what the run cost cap (`maxCostCents`) is enforced against. */
     billedCostCents: nullableCount.optional(),
-    /** True when costCents includes a worker-compute estimate. */
+    /** Always false: run cost is credits charged, an exact figure (kept for compatibility). */
     computeEstimated: z.boolean().optional(),
     pagesPerMinute: nullableCount,
     minutesPer100Pages: nullableCount,

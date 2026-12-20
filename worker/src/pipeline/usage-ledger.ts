@@ -1,4 +1,4 @@
-import { recordUsageReceipt, usageTraceContext } from "@docslurp/shared/observability";
+import { recordUsageCostTelemetry, recordUsageReceipt, usageTraceContext } from "@docslurp/shared/observability";
 import { currentPerfContext } from "../lib/perf-context.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -426,6 +426,8 @@ export class PipelineUsageEventLedger {
       commit: () => {
         if (committed) return;
         committed = true;
+        // Provider cost by provider, metric and stage, counted once the write has committed (telemetry.ts).
+        recordUsageCostTelemetry(events);
         const taken = new Set(events);
         const remaining = this.pending.filter((event) => !taken.has(event));
         this.pending.splice(0, this.pending.length, ...remaining);
@@ -453,7 +455,9 @@ export class PipelineUsageEventLedger {
     const strategy = context?.strategyAttempt && context.runId === this.runId && context.documentId &&
       named.metadata?.documentId === context.documentId
       ? { strategyAttempt: context.strategyAttempt, strategyStage: context.stageName } : {};
-    const stamped = { ...named, id: receiptId(named), metadata: { ...usageTraceContext(), ...named.metadata, ...strategy } };
+    // The stage whose work made the call, so cost reports split spend by stage (usageCostStage); an event's own wins.
+    const stage = context?.runId === this.runId && context?.stageName ? { stage: context.stageName } : {};
+    const stamped = { ...named, id: receiptId(named), metadata: { ...usageTraceContext(), ...stage, ...named.metadata, ...strategy } };
     recordUsageReceipt(stamped);
     this.pending.push(stamped);
     if (credit > 0) this.settleCredit.set(stamped, credit * speedBoostMultiplier(this.speedBoost));

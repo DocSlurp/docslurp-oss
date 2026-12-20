@@ -7,7 +7,7 @@ import { runSpentCents } from "../pipeline/checkpoints.js";
 import type { ProjectRun } from "../models.js";
 import type { MediaJournal, MediaReceipt } from "./types.js";
 import type { ArtifactStore } from "../tools/storage.js";
-import type { MediaVisionProvider, VisionResult } from "./vision.js";
+import { BilledVisionResponseError, type MediaVisionProvider, type VisionResult } from "./vision.js";
 vi.mock("@docslurp/shared/observability",async (importOriginal)=>({...await importOriginal<typeof import("@docslurp/shared/observability")>(),withObservation:(_:unknown,run:()=>unknown)=>run(),recordMediaTelemetry:vi.fn(),emitTelemetryLog:vi.fn()}));
 function fixture(){
   let receipt:MediaReceipt|undefined;let saved:VisionResult;
@@ -33,4 +33,14 @@ it("retries a failed checkpoint without resending visual inputs",async()=>{
 it("holds a lost visual response and refuses automatic resubmission",async()=>{
   const f=fixture();vi.mocked(f.provider.describe).mockRejectedValue(new Error("timeout"));
   await expect(describeVideoChunk(f)).rejects.toThrow("reconcile");await expect(describeVideoChunk(f)).rejects.toThrow("reconciliation");expect(f.provider.describe).toHaveBeenCalledTimes(1);
+});
+it("records a billed but unusable visual response at provider cost, without charging, and still holds the receipt",async()=>{
+  const f=fixture();vi.mocked(f.provider.describe).mockRejectedValue(new BilledVisionResponseError("Incomplete media vision response",.002,900,40,"req-1"));
+  await expect(describeVideoChunk(f)).rejects.toThrow("reconcile");
+  const events=f.state.usageLedger.snapshot();
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({metric:"media-vision",inputTokens:900,outputTokens:40,costCents:0,metadata:{providerCostCents:.2,billable:false,outcome:"failed"}});
+  expect(runSpentCents(f.state)).toBe(0);expect(f.journal.uncertain).toHaveBeenCalled();
+  // The receipt's own usage key stays unwritten, so a later reconciled success records its call too.
+  expect(f.state.artifactLedger.read("media-usage:vision-receipt")).toBeUndefined();
 });

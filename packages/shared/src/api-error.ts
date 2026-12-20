@@ -519,7 +519,7 @@ function formatCreditRange(credits: { low: number; high: number }): string {
   return low === high ? String(low) : `${low}-${high}`;
 }
 
-const CHAT_TURN_USAGE_NUMBERS = ["providerCostCents", "creditCents", "refundedCreditCents", "chargedCreditCents"] as const;
+const CHAT_TURN_USAGE_NUMBERS = ["creditCents", "refundedCreditCents", "chargedCreditCents"] as const;
 
 /**
  * A failed chat turn's usage (`details.usage`): server-computed cost and
@@ -537,6 +537,11 @@ function publicChatTurnUsage(value: unknown): Record<string, unknown> | undefine
     const number = usage[key];
     if (typeof number !== "number" || !Number.isFinite(number)) return undefined;
     safe[key] = number;
+  }
+  // Optional: older hosts sent the provider cost; current hosts omit it (customers never see provider cost).
+  if (usage.providerCostCents !== undefined) {
+    if (typeof usage.providerCostCents !== "number" || !Number.isFinite(usage.providerCostCents)) return undefined;
+    safe.providerCostCents = usage.providerCostCents;
   }
   return safe;
 }

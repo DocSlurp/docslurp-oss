@@ -1,6 +1,7 @@
 import { observabilityRuntimeKey } from "./telemetry-state.js";
 import { isCancellation } from "./cancellation.js";
 import { operationErrorAttributes, operationErrorSummary, spanSafeErrorAttributes } from "./operation-error.js";
+import { usageCostClass, usageCostStage, usageProviderCostCents, type UsageCostEvent } from "./usage-cost.js";
 import { logs as logsApi } from "@opentelemetry/api-logs";
 // Server-only runtime. One provider owns context; exporters never own app lifecycle.
 import { hostname } from "node:os";
@@ -470,6 +471,43 @@ export function recordUnrecordedUsageTelemetry(args: { provider: string; model: 
     meter.createCounter("docslurp.usage.unrecorded").add(1, labels);
     if (args.costCents > 0) meter.createCounter("docslurp.usage.unrecorded_cost", { unit: "cents" }).add(args.costCents, labels);
   });
+}
+
+/**
+ * Provider cost of usage events once they are persisted, as a counter in cents: `docslurp.usage.provider_cost`, plus
+ * `docslurp.usage.events` for their count. Labels are bounded categories: `provider`, `metric`, `stage`
+ * (usageCostStage), `cost_class` (`model` or `compute`) and `cost_source` (`provider` for a provider-reported charge,
+ * else `estimate`). Credits (price-card unit charges) are not counted here; settled credits against cost are the
+ * `docslurp.billing.*` counters. Call it after the write commits so retried checkpoints are not counted twice.
+ */
+export function recordUsageCostTelemetry(events: readonly UsageCostEvent[]): void {
+  const meter = getRuntime()?.metrics?.getMeter("docslurp.usage");
+  if (!meter || events.length === 0) return;
+  bestEffort(() => {
+    const cost = meter.createCounter("docslurp.usage.provider_cost", { unit: "cents" });
+    const count = meter.createCounter("docslurp.usage.events");
+    for (const event of events) {
+      const costClass = usageCostClass(event);
+      if (costClass === "credit") continue;
+      const source = event.metadata?.costSource;
+      const labels = {
+        provider: boundedLabel(event.provider),
+        metric: boundedLabel(event.metric ?? "unknown"),
+        stage: usageCostStage(event),
+        cost_class: costClass,
+        cost_source: source === "provider" ? "provider" : "estimate",
+      };
+      count.add(1, labels);
+      const cents = usageProviderCostCents(event);
+      if (cents > 0) cost.add(cents, labels);
+    }
+  });
+}
+
+/** A label value from a provider or metric name: lowercase identifier characters only, at most 64 of them. */
+function boundedLabel(value: string): string {
+  const cleaned = value.toLowerCase().replace(/[^a-z0-9_.:/-]/g, "_").slice(0, 64);
+  return cleaned || "unknown";
 }
 
 /**

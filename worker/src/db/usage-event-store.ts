@@ -1,5 +1,6 @@
 import { applySpeedBoostUnitCharge } from "@docslurp/shared";
 import { withModelProvenance } from "@docslurp/shared";
+import { recordUsageCostTelemetry } from "@docslurp/shared/observability";
 
 import type { JSONValue, PendingQuery, Sql } from "postgres";
 
@@ -359,6 +360,11 @@ export async function persistScopedUsageEvents(args: {
       queueDuplicateBilling(args.afterCommit, scope, skippedCharges(batch, total.inserted_ids.map((id) => ({ id }))));
     }
   }
+  // Run-less writers bypass the run ledger's commit hook: count their provider cost here (telemetry.ts), after the
+  // enclosing transaction commits when the caller supplies one. A replayed receipt (on conflict do nothing) is still
+  // counted again: the counter is a trend, never accounting (docs/pipeline-metrics.md).
+  if (args.afterCommit) args.afterCommit.callbacks.push(async () => recordUsageCostTelemetry(usageEvents));
+  else recordUsageCostTelemetry(usageEvents);
   return cost;
 }
 
