@@ -223,9 +223,8 @@ export async function embedPageImages(
     if (currentWindow.pages.length === 0) continue;
 
     const embedded = await deps.embedder.embedImages(currentWindow.jpegs.map((jpeg) => ({ jpeg })), signal);
-    if (embedded.vectors.length !== currentWindow.pages.length) {
-      throw new Error(`Embedder returned ${embedded.vectors.length} vectors for ${currentWindow.pages.length} pages`);
-    }
+    // The call was billed even when its answer is unusable: record it first (provider cost only), then fail.
+    const mismatch = embedded.vectors.length !== currentWindow.pages.length;
     deps.usage.record({
         provider: deps.embedder.provider,
         model: deps.embedder.model,
@@ -238,9 +237,11 @@ export async function embedPageImages(
           documentId: document.id, pages: currentWindow.pages.length, dims: deps.embedder.dims, tokenSource: "api",
           modelConfig: { inputType: "image", dimensions: deps.embedder.dims, batchSize: currentWindow.pages.length, renderDpi: RENDER_DPI },
           modelClass: { visualPagesRoute: deps.route ?? "auto" },
+          ...(mismatch ? { outcome: "failed" } : {}),
         },
       }
     );
+    if (mismatch) throw new Error(`Embedder returned ${embedded.vectors.length} vectors for ${currentWindow.pages.length} pages`);
     for (const pageNumber of currentWindow.pages) {
       deps.usage.chargeRichPage({ documentId: document.id, pageNumber, readBy: "page-image-embedding", model: deps.embedder.model });
     }

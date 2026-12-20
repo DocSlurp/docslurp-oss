@@ -6,7 +6,8 @@ export interface VideoFrame { seconds: number; bytes: Uint8Array; }
 export interface VisionResult { text: string; requestId?: string; inputTokens?: number; outputTokens?: number; costUsd: number; accounting: MediaAccounting; }
 /** A billed media vision response the pipeline cannot use: carries what the call cost so the spend is still recorded. */
 export class BilledVisionResponseError extends Error {
-  constructor(message: string, readonly costUsd: number, readonly inputTokens?: number, readonly outputTokens?: number, readonly requestId?: string) {
+  constructor(message: string, readonly costUsd: number, readonly inputTokens?: number, readonly outputTokens?: number, readonly requestId?: string,
+    readonly costSource: "provider" | "estimate" = "estimate") {
     super(message); this.name = "BilledVisionResponseError";
   }
 }
@@ -45,7 +46,7 @@ export class DeepInfraVisionProvider implements MediaVisionProvider {
     const recorded = recordedMediaCost(reported, estimatedUsd);
     // The provider billed the call even when its answer is unusable: the cost rides on the error so it is recorded.
     if (typeof text !== "string" || !text.trim() || text.length > 50000 || choice?.finish_reason !== "stop") {
-      throw new BilledVisionResponseError("Incomplete media vision response", recorded.costUsd, input, output, requestId);
+      throw new BilledVisionResponseError("Incomplete media vision response", recorded.costUsd, input, output, requestId, recorded.recordedFrom);
     }
     return { text, requestId, inputTokens: input, outputTokens: output, costUsd: recorded.costUsd,
       accounting: { state: disputed(reported, estimatedUsd) ? "disputed" : "estimated", basis: "tokens", recordedFrom: recorded.recordedFrom, rateVersion: MEDIA_RATE_VERSION,

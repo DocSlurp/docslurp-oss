@@ -440,6 +440,11 @@ export function createDecisionClient(options: DecisionClientOptions): DecisionCl
           body = JSON.parse(text);
         } catch {
           logProviderErrorDetail(`decision-${spec.provider}`, "decision request", "invalid-json", response.status, text);
+          // A 200 the router cannot read was still billed, and its usage is unreadable: record an input estimate (text
+          // bytes / 4 plus a typical image's tokens per image), marked as an estimate by the zero output.
+          const textBytes = Buffer.byteLength(payload.replace(/data:[^"]{0,64};base64,[A-Za-z0-9+/=]+/g, ""));
+          recordBilledFailure(model, provider, { usage: { input_tokens: Math.ceil(textBytes / 4) + images * ESTIMATED_IMAGE_INPUT_TOKENS, output_tokens: 0 } },
+            started, questionCount, images);
           throw new DecisionRequestError(`${model.id} returned invalid-json (${response.status})`, response.status);
         }
       }
@@ -518,6 +523,9 @@ export function recordDecisionUsage(
     },
   );
 }
+
+/** Input tokens assumed per image when a billed answer carries no usage (a typical vision tile). */
+const ESTIMATED_IMAGE_INPUT_TOKENS = 765;
 
 function safeJson(text: string): unknown {
   try {

@@ -188,6 +188,15 @@ describe("decision client request shapes", () => {
     const failing = createDecisionClient({ privacyMode: "standard", env, fetchImpl: mockFetch({ error: "bad" }, 400), retry, onUsage: unbilled, ...proven });
     await expect(inAllowingRun(() => failing.ask(model, "s", questions))).rejects.toMatchObject({ status: 400 });
     expect(unbilled).not.toHaveBeenCalled();
+
+    // A 200 that is not JSON was billed but carries no readable usage: an input estimate is recorded.
+    const garbledUsage = vi.fn();
+    const garbled = createDecisionClient({ privacyMode: "standard", env, retry, onUsage: garbledUsage, ...proven,
+      fetchImpl: vi.fn(async () => new Response("<html>oops</html>", { status: 200 })) });
+    await expect(inAllowingRun(() => garbled.ask(model, "s", questions))).rejects.toBeInstanceOf(DecisionRequestError);
+    expect(garbledUsage).toHaveBeenCalledTimes(1);
+    expect(garbledUsage.mock.calls[0]![1]).toMatchObject({ outcome: "failed", usage: { outputTokens: 0 } });
+    expect(garbledUsage.mock.calls[0]![1].usage.inputTokens).toBeGreaterThan(0);
   });
 });
 

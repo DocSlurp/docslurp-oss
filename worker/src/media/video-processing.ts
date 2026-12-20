@@ -58,12 +58,15 @@ export async function describeVideoChunk(args: { state: WorkflowState; scope: Me
     return result;
   } catch (error) {
     // A billed answer the pipeline could not use still cost money: record it (no charge), then reconcile the receipt.
-    if (error instanceof BilledVisionResponseError && !state.artifactLedger.read(`media-usage:${receipt.id}`)) {
-      state.usageLedger.enqueue(priceAiUsageEvent({ id: receipt.id, provider: provider.id, model: provider.model, metric: "media-vision", amount: frames.length, unit: "frames",
+    // Its own event id and ledger key: the receipt's success key (`media-usage:<id>`) stays unwritten, so a later reconciled
+    // success of the same receipt still records its own call.
+    const failedKey = `media-usage-failed:${receipt.id}:${error instanceof BilledVisionResponseError ? error.requestId ?? "unknown" : ""}`;
+    if (error instanceof BilledVisionResponseError && !state.artifactLedger.read(failedKey)) {
+      state.usageLedger.enqueue(priceAiUsageEvent({ id: `${receipt.id}:failed:${error.requestId ?? "unknown"}`, provider: provider.id, model: provider.model, metric: "media-vision", amount: frames.length, unit: "frames",
         inputTokens: error.inputTokens, outputTokens: error.outputTokens, costCents: error.costUsd*100,
-        metadata: { ...scope, mediaJobId: receipt.id, providerRequestId: error.requestId, outcome: "failed", costSource: "estimate" } }),
+        metadata: { ...scope, mediaJobId: receipt.id, providerRequestId: error.requestId, outcome: "failed", costSource: error.costSource } }),
         { logAiUsage: error.inputTokens !== undefined || error.outputTokens !== undefined });
-      state.artifactLedger.record(`media-usage:${receipt.id}`, resultKey);
+      state.artifactLedger.record(failedKey, "failed");
     }
     await journal.uncertain(receipt.id);
     recordMediaTelemetry({ provider: provider.id, model: provider.model, operation: "vision", outcome: "uncertain", durationSeconds: (Date.now()-started)/1000 });

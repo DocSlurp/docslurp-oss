@@ -41,4 +41,6 @@ it("records a billed but unusable visual response at provider cost, without char
   expect(events).toHaveLength(1);
   expect(events[0]).toMatchObject({metric:"media-vision",inputTokens:900,outputTokens:40,costCents:0,metadata:{providerCostCents:.2,billable:false,outcome:"failed"}});
   expect(runSpentCents(f.state)).toBe(0);expect(f.journal.uncertain).toHaveBeenCalled();
+  // The receipt's own usage key stays unwritten, so a later reconciled success records its call too.
+  expect(f.state.artifactLedger.read("media-usage:vision-receipt")).toBeUndefined();
 });
