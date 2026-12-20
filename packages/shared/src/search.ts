@@ -52,10 +52,13 @@ export const projectChatUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative().default(0),
   outputTokens: z.number().int().nonnegative().default(0),
   totalTokens: z.number().int().nonnegative().default(0),
-  /** Provider cost in USD cents (not customer credits). On agent turns: the agent's own model calls only. */
+  /**
+   * Credits the turn charged (1 credit = 1 cent of the published price list), with `costSource: "credits"`. Hosts that
+   * predate the change sent provider cost here; provider cost is never sent to customers.
+   */
   costCents: z.number().nonnegative().optional(),
   costSource: z.string().optional(),
-  /** Agent turns: provider cost (USD cents) the tools reported for their own work, such as query embeddings, rewrites and nested answers. */
+  /** Deprecated: older hosts sent the tools' provider cost here. Current hosts omit it. */
   toolCostCents: z.number().nonnegative().optional(),
 });
 export type ProjectChatUsage = z.infer<typeof projectChatUsageSchema>;
