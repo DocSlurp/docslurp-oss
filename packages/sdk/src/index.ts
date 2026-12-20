@@ -943,10 +943,11 @@ export type SearchUsage = {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  /** Recorded AI cost in US cents, not an invoice or total ingestion cost. */
+  /** Credits the search charged (1 credit = 1 cent of the published price list). Older hosts sent AI provider cost. */
   costCents: number;
   currency: "USD";
-  costSource: "provider" | "estimate" | "mixed" | "unknown" | "none";
+  /** `credits` on current hosts; the other values come from hosts that predate it. */
+  costSource: "credits" | "provider" | "estimate" | "mixed" | "unknown" | "none";
   scope: "retrieval";
 };
 
