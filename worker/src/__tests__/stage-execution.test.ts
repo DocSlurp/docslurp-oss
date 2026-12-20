@@ -294,17 +294,27 @@ describe("Stage Execution", () => {
 
   it("records the worker slot time a failed stage held as provider cost, never a charge", async () => {
     const store = new FakeStore();
+    // An immediate failure can take zero milliseconds. The ledger drops zero-usage events.
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
     let seen: WorkflowState | undefined;
-    const execution = createStageExecution({
-      store,
-      config,
-      stages: [stage("summarize", async (state) => { seen = state; throw new Error("model exploded"); })],
-    });
-
-    await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("model exploded");
+    try {
+      const execution = createStageExecution({
+        store,
+        config,
+        stages: [stage("summarize", async (state) => {
+          seen = state;
+          clock.mockReturnValue(start + 1000);
+          throw new Error("model exploded");
+        })],
+      });
+      await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("model exploded");
+    } finally {
+      clock.mockRestore();
+    }
     const compute = seen!.usageLedger.snapshot().filter((event) => event.metric === "worker-stage");
     expect(compute).toHaveLength(1);
-    expect(compute[0]).toMatchObject({ provider: "local-compute", metadata: { stage: "summarize", outcome: "failed", billable: false } });
+    expect(compute[0]).toMatchObject({ provider: "local-compute", metadata: { stage: "summarize", outcome: "failed", billable: false, resources: { wallTimeMs: 1000 } } });
     // Persisted at 0 credits: only price-card unit charges bill.
     expect(billableCents(compute[0]!)).toBe(0);
   });
