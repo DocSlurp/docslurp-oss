@@ -72,7 +72,7 @@ export const projectRunSchema = z.object({
    * `progress.usageTotals.costCents`; storage and network are excluded.
    */
   costCents: z.number().nonnegative().default(0),
-  /** True when costCents includes a worker-compute estimate rather than a billed charge. */
+  /** costCents is the credits the run charged, an exact figure; hosts send false (kept for compatibility). */
   computeEstimated: z.boolean().default(false),
   /**
    * Billed run spend: costCents without the unbilled worker-compute estimate.
