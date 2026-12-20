@@ -948,6 +948,11 @@ export type SearchUsage = {
   currency: "USD";
   /** `credits` on current hosts; the other values come from hosts that predate it. */
   costSource: "credits" | "provider" | "estimate" | "mixed" | "unknown" | "none";
+  /**
+   * `list-price`: `costCents` is the search's price at the price list; the debit, written after the response, can be
+   * lower (often 0 inside the monthly allowance). 0 for a search a chat turn ran. Absent on older hosts.
+   */
+  costBasis?: "list-price";
   scope: "retrieval";
 };
 
@@ -1108,6 +1113,7 @@ export type ChatResponse = {
   finishReason?: "stop" | "length" | "content-filter";
   citations: SearchResult[];
   availability: SearchAvailability | null;
+  /** `costCents` is the credits the turn charged (`costSource: "credits"`); older hosts sent provider cost. */
   usage: { inputTokens: number; outputTokens: number; totalTokens: number; costCents?: number; costSource?: string };
   runtime: { startedAt: string; completedAt: string; totalMs: number };
   /** Diagnostics. Search-agent turns report the modes they ran with; other fields may change between releases. */

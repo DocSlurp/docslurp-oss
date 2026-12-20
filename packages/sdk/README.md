@@ -96,7 +96,7 @@ const { usage } = await search; // Reuses the same request.
 console.log(usage.totalTokens, usage.costCents);
 ```
 
-`usage` has input, output and total tokens, and cost in fractional US cents. `costSource` is `provider`, `estimate`, `mixed`, `unknown` or `none` (no AI calls recorded). The cost covers AI used for retrieval only: not ingestion, storage, your own model, or your bill. Each batch result has its own usage. For chat, `usage` covers writing the answer.
+`usage` has input, output and total tokens, and `costCents`: the credits the search charged at list price (1 credit = 1 cent of the published price list; `costSource` is `credits`, `costBasis` is `list-price`). A search inside your monthly allowance is debited less, often 0. It covers retrieval only: not ingestion, storage or your own model. Each batch result has its own usage. For chat, `usage.costCents` is the credits the whole turn charged: the answer plus the searches and web pages its tools ran.
 
 ### Bring evidence to your existing LLM
 
@@ -795,9 +795,10 @@ Illustrative full search response with one hit (every hit field shown):
     "inputTokens": 20,
     "outputTokens": 0,
     "totalTokens": 20,
-    "costCents": 0.001,
+    "costCents": 0.05,
     "currency": "USD",
-    "costSource": "provider",
+    "costSource": "credits",
+    "costBasis": "list-price",
     "scope": "retrieval"
   },
   "results": [
@@ -877,8 +878,8 @@ Illustrative **excerpt** (each entry in `citations` is a search hit, shaped like
     "inputTokens": 500,
     "outputTokens": 30,
     "totalTokens": 530,
-    "costCents": 0.01,
-    "costSource": "provider"
+    "costCents": 2,
+    "costSource": "credits"
   },
   "runtime": {
     "startedAt": "2026-10-06T18:00:00.000Z",
