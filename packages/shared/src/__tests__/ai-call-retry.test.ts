@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { aiAttemptMetadata, failedAiCallAttempts, retryableAiCallStatus, withObservedAiRetries } from "../ai-call-retry.js";
+import { aiAttemptMetadata, aiRetryDelayMs, failedAiCallAttempts, retryableAiCallStatus, withObservedAiRetries } from "../ai-call-retry.js";
 
 const apiError = (statusCode: number | undefined, isRetryable: boolean) =>
   Object.assign(new Error(`HTTP ${statusCode}`), { name: "AI_APICallError", statusCode, isRetryable });
@@ -53,5 +53,16 @@ describe("withObservedAiRetries", () => {
     expect(retryableAiCallStatus({ name: "AI_RetryError", lastError: apiError(503, true) })).toBe(503);
     expect(retryableAiCallStatus(new Error("wrapped", { cause: apiError(undefined, true) }))).toBeNull();
     expect(retryableAiCallStatus(new Error("plain"))).toBeUndefined();
+  });
+});
+
+describe("aiRetryDelayMs", () => {
+  const throttled = (headers: Record<string, string>) => Object.assign(apiError(429, true), { responseHeaders: headers });
+  it("honours retry-after-ms and retry-after under 60 s, as the AI SDK does, else backs off", () => {
+    expect(aiRetryDelayMs(throttled({ "retry-after-ms": "750" }), 0)).toBe(750);
+    expect(aiRetryDelayMs(throttled({ "Retry-After": "20" }), 0)).toBe(20_000);
+    expect(aiRetryDelayMs(throttled({ "retry-after": "600" }), 1)).toBe(4_000);
+    expect(aiRetryDelayMs(apiError(503, true), 1)).toBe(4_000);
+    expect(aiRetryDelayMs({ name: "AI_RetryError", lastError: throttled({ "retry-after": "3" }) }, 0)).toBe(3_000);
   });
 });

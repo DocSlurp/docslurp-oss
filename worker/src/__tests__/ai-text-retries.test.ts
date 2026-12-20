@@ -27,7 +27,7 @@ it("retries a throttled pipeline text call itself, never through the AI SDK's hi
   const generations = send.mock.calls.filter(([url]) => !String(url).includes("/generation"));
   expect(generations).toHaveLength(2);
   expect(result.usage.metadata).toMatchObject({ attempts: 2, retriedStatuses: [429] });
-  expect(warn.mock.calls.some(([line]) => String(line).includes("[ai-retry] provider=openrouter operation=worker.text.document-summary attempt=1 status=429"))).toBe(true);
+  expect(warn.mock.calls.some(([line]) => String(line).includes("[ai-retry] provider=openrouter operation=worker.text.document-summary model=z-ai/glm-5.3-flash attempt=1 status=429"))).toBe(true);
 });
 
 it("does not retry a request the provider rejected as invalid", async () => {

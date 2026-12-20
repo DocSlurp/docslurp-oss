@@ -466,8 +466,32 @@ export function recordMediaTelemetry(args: { provider: string; model: string; op
 export function recordAiCallRetryTelemetry(args: { provider: string; operation: string; status: number | null }): void {
   const meter = getRuntime()?.metrics?.getMeter("docslurp.ai");
   if (!meter) return;
-  bestEffort(() => meter.createCounter("docslurp.ai.call_retries").add(1,
+  bestEffort(() => meter.createCounter("docslurp.ai.call_retries", { unit: "{retry}" }).add(1,
     { provider: args.provider, operation: args.operation, status: args.status === null ? "network" : String(args.status) }));
+}
+
+/** A model call that was retried, once it ends: `docslurp.ai.retried_calls{provider, operation, outcome}` (`succeeded`, `failed`). */
+export function recordAiRetriedCallTelemetry(args: { provider: string; operation: string; outcome: "succeeded" | "failed" }): void {
+  const meter = getRuntime()?.metrics?.getMeter("docslurp.ai");
+  if (!meter) return;
+  bestEffort(() => meter.createCounter("docslurp.ai.retried_calls", { unit: "{call}" }).add(1, { provider: args.provider, operation: args.operation, outcome: args.outcome }));
+}
+
+/**
+ * Chat answer failover, by outcome: `docslurp.chat.answer_failover{outcome}`. `attempted` (the first model failed before
+ * any text), `refused` (no failover model kept the margin), `unavailable` (none configured), `succeeded`, `exhausted`.
+ */
+export function recordChatAnswerFailoverTelemetry(outcome: "attempted" | "refused" | "unavailable" | "succeeded" | "exhausted"): void {
+  const meter = getRuntime()?.metrics?.getMeter("docslurp.chat");
+  if (!meter) return;
+  bestEffort(() => meter.createCounter("docslurp.chat.answer_failover", { unit: "{failover}" }).add(1, { outcome }));
+}
+
+/** Add an event to the active span (no-op without one). Attributes are made span-safe like every other attribute. */
+export function addActiveSpanEvent(name: string, attributes: Attributes): void {
+  const active = trace.getSpan(context.active());
+  if (!active) return;
+  bestEffort(() => active.addEvent(name, safeAttributes(attributes)));
 }
 
 /**

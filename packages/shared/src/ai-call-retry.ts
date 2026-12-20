@@ -1,22 +1,26 @@
-import { recordAiCallRetryTelemetry, setActiveSpanAttributes } from "./telemetry.js";
+import { addActiveSpanEvent, recordAiCallRetryTelemetry, recordAiRetriedCallTelemetry, setActiveSpanAttributes } from "./telemetry.js";
 
 /**
  * Retries of AI SDK model calls, made visible.
  *
  * The AI SDK retries a failed call on its own (`maxRetries`, default 2) and reports none of it: the extra requests,
  * their wait and their status never reach a log, a metric or the usage row. Callers pass `maxRetries: 0` to the SDK and
- * wrap the call in `withObservedAiRetries`, which applies the same policy (an `APICallError` the SDK marks retryable:
- * 408, 409, 429 or 5xx, or a dropped connection) and the same backoff (2 s, then 4 s), and counts every retry:
- * `docslurp.ai.call_retries{provider, operation, status}`, an `[ai-retry]` log line, and the attempt count on the
- * active span and in the returned `attempts`, which callers put on the usage row.
+ * wrap the call in `withObservedAiRetries`, which applies the SDK's policy: an `APICallError` the SDK marks retryable
+ * (408, 409, 429 or 5xx, a dropped connection, or a retryable error frame in a stream), backoff of 2 s then 4 s, and a
+ * `retry-after-ms` or `retry-after` header under 60 s when the error carries one. Each retry is counted:
+ * `docslurp.ai.call_retries{provider, operation, status}`, an `[ai-retry]` log line, an `ai.retry` event and
+ * `docslurp.ai.attempts` on the active span, and `attempts` in the result for the usage row; a retried call that ends
+ * counts once on `docslurp.ai.retried_calls{provider, operation, outcome}`.
  *
- * Retried responses are HTTP errors, which hosted providers do not bill; a provider that did bill one would show up as
- * provider spend with more requests than usage rows.
+ * Most retried failures are HTTP errors, which hosted providers do not bill. A stream that started before it failed
+ * was billed: the caller prices and records that attempt itself (the hosted chat answer path does).
  */
 export interface ObservedAiRetryOptions {
   provider: string;
   /** A bounded call label (`worker.text.summary`, `api.chat.documents`), never a prompt or id. */
   operation: string;
+  /** The model asked for, for the log line only (never a metric label). */
+  model?: string;
   signal?: AbortSignal;
   /** Retries after the first attempt. Default `AI_CALL_MAX_RETRIES`, else 2 (the AI SDK default). */
   maxRetries?: number;
@@ -62,6 +66,39 @@ export function retryableAiCallStatus(error: unknown): number | null | undefined
   return undefined;
 }
 
+/**
+ * The wait before retry `attempt` (0-based), as the AI SDK computes it: `retry-after-ms`, else `retry-after` (seconds
+ * or an HTTP date), from the error's response headers when it is between 0 and 60 s (or below the backoff), else the
+ * exponential backoff.
+ */
+export function aiRetryDelayMs(error: unknown, attempt: number): number {
+  const backoff = INITIAL_DELAY_MS * BACKOFF_FACTOR ** attempt;
+  const headers = responseHeadersOf(error);
+  if (!headers) return backoff;
+  let ms: number | undefined;
+  const retryAfterMs = headers["retry-after-ms"];
+  if (retryAfterMs) { const parsed = parseFloat(retryAfterMs); if (!Number.isNaN(parsed)) ms = parsed; }
+  const retryAfter = headers["retry-after"];
+  if (retryAfter && ms === undefined) {
+    const seconds = parseFloat(retryAfter);
+    ms = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1_000;
+  }
+  return ms !== undefined && !Number.isNaN(ms) && ms >= 0 && (ms < 60_000 || ms < backoff) ? ms : backoff;
+}
+
+function responseHeadersOf(error: unknown): Record<string, string> | undefined {
+  for (let current = error, depth = 0; current && typeof current === "object" && depth < 8; depth += 1) {
+    const candidate = current as { responseHeaders?: unknown; cause?: unknown; lastError?: unknown };
+    if (candidate.responseHeaders && typeof candidate.responseHeaders === "object") {
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(candidate.responseHeaders as Record<string, unknown>)) if (typeof value === "string") headers[key.toLowerCase()] = value;
+      return headers;
+    }
+    current = candidate.lastError ?? candidate.cause;
+  }
+  return undefined;
+}
+
 function defaultMaxRetries(): number {
   const value = Number(process.env.AI_CALL_MAX_RETRIES);
   return Number.isInteger(value) && value >= 0 ? value : 2;
@@ -84,7 +121,10 @@ export async function withObservedAiRetries<T>(options: ObservedAiRetryOptions, 
   for (let attempt = 0; ; attempt += 1) {
     try {
       const value = await call(attempt);
-      if (retries.length > 0) setActiveSpanAttributes({ "docslurp.ai.attempts": attempt + 1 });
+      if (retries.length > 0) {
+        setActiveSpanAttributes({ "docslurp.ai.attempts": attempt + 1 });
+        recordAiRetriedCallTelemetry({ provider: options.provider, operation: options.operation, outcome: "succeeded" });
+      }
       return { value, attempts: attempt + 1, retries };
     } catch (error) {
       const status = retryableAiCallStatus(error);
@@ -93,14 +133,17 @@ export async function withObservedAiRetries<T>(options: ObservedAiRetryOptions, 
       if (!retry) {
         if (retries.length > 0) {
           setActiveSpanAttributes({ "docslurp.ai.attempts": attempt + 1 });
+          recordAiRetriedCallTelemetry({ provider: options.provider, operation: options.operation, outcome: "failed" });
           attachAttempts(error, attempt + 1, retries);
         }
         throw error;
       }
-      const info: AiCallRetry = { attempt: attempt + 1, status: status ?? null, delayMs: INITIAL_DELAY_MS * BACKOFF_FACTOR ** attempt };
+      const info: AiCallRetry = { attempt: attempt + 1, status: status ?? null, delayMs: aiRetryDelayMs(error, attempt) };
       retries.push(info);
       recordAiCallRetryTelemetry({ provider: options.provider, operation: options.operation, status: info.status });
-      console.warn(`[ai-retry] provider=${options.provider} operation=${options.operation} attempt=${info.attempt} status=${info.status ?? "network"} delay_ms=${info.delayMs}`);
+      addActiveSpanEvent("ai.retry", { "docslurp.ai.attempt": info.attempt, "http.response.status_code": info.status ?? undefined,
+        "error.type": info.status === null ? "network" : String(info.status), "docslurp.ai.retry_delay_ms": info.delayMs });
+      console.warn(`[ai-retry] provider=${options.provider} operation=${options.operation}${options.model ? ` model=${options.model}` : ""} attempt=${info.attempt} status=${info.status ?? "network"} delay_ms=${info.delayMs}`);
       options.onRetry?.(info);
       await sleep(info.delayMs, options.signal);
     }
