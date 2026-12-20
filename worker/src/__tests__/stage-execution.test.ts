@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@docslurp/shared/observability", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@docslurp/shared/observability")>()),
+  recordUnrecordedUsageTelemetry: vi.fn(),
+}));
 import { MemoryPageBasisLedger } from "../pipeline/page-basis-memory.js";
 import { setVmIsolatedPageRangeStagesForTest } from "../pipeline/page-ranges.js";
 import { defaultPipelineFeatures, pricingVersion } from "@docslurp/shared";
@@ -8,6 +13,7 @@ import { RunPolicyRefusedError } from "../db/run-policy.js";
 import type { Document, StageState, ProjectRun, ProjectRunEvent } from "../models.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { billableCents } from "../pipeline/usage-ledger.js";
+import { recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
 import {
   createStageExecution,
   loadRunState,
@@ -313,6 +319,9 @@ describe("Stage Execution", () => {
 
     await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("WORKER_SHUTDOWN");
     expect(store.stageStatus.get("summarize")).toBe("processing");
+    // Nothing reaches the ledger on an interruption, but the slot time it held is counted as unrecorded cost.
+    expect(vi.mocked(recordUnrecordedUsageTelemetry)).toHaveBeenCalledWith(expect.objectContaining({
+      provider: "local-compute", metric: "worker-stage", reason: "stage-interruption" }));
   });
 
   it("heartbeats through the injected runtime while a stage runs", async () => {
