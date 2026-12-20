@@ -460,6 +460,17 @@ export function recordMediaTelemetry(args: { provider: string; model: string; op
 }
 
 /**
+ * One retry of a model call (`withObservedAiRetries`): `docslurp.ai.call_retries{provider, operation, status}`, status
+ * the failed attempt's HTTP status or `network`. Bounded labels only.
+ */
+export function recordAiCallRetryTelemetry(args: { provider: string; operation: string; status: number | null }): void {
+  const meter = getRuntime()?.metrics?.getMeter("docslurp.ai");
+  if (!meter) return;
+  bestEffort(() => meter.createCounter("docslurp.ai.call_retries").add(1,
+    { provider: args.provider, operation: args.operation, status: args.status === null ? "network" : String(args.status) }));
+}
+
+/**
  * Provider usage the worker could not record on a run's usage ledger (no stage context to hold it), so it never reaches
  * `usage_events`: a counter and its provider cost, for the loss alert. Labels are bounded provider/model/metric categories.
  */
