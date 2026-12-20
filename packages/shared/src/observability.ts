@@ -4,7 +4,7 @@ import { SpanStatusCode } from "@opentelemetry/api";
 import { performance } from "node:perf_hooks";
 import { isCancellation } from "./cancellation.js";
 import { initializeObservability, observationTelemetry, mapsObservationAiUsage, withDependencyScope } from "./telemetry.js";
-export { initializeObservability, flushObservability, shutdownObservability, installObservabilitySignalHandlers, emitTelemetryLog, exportsOtlpLogs, withHttpSpan, withBackgroundSpan, recordMediaTelemetry, recordUnrecordedUsageTelemetry, recordUsageCostTelemetry, recordFigureTelemetry, recordPipelineTelemetry, pageCountBucket, startTelemetrySpan, recordChatAgentTelemetry, evalBaggageAttributes, activeTraceparent, EVAL_BAGGAGE_KEYS, type TelemetrySpan } from "./telemetry.js";
+export { initializeObservability, flushObservability, shutdownObservability, installObservabilitySignalHandlers, emitTelemetryLog, exportsOtlpLogs, withHttpSpan, withBackgroundSpan, recordMediaTelemetry, recordUnrecordedUsageTelemetry, recordAiCallRetryTelemetry, recordAiRetriedCallTelemetry, recordChatAnswerFailoverTelemetry, recordUsageCostTelemetry, recordFigureTelemetry, recordPipelineTelemetry, pageCountBucket, startTelemetrySpan, recordChatAgentTelemetry, evalBaggageAttributes, activeTraceparent, EVAL_BAGGAGE_KEYS, type TelemetrySpan } from "./telemetry.js";
 import {
   LangfuseOtelSpanAttributes,
   startActiveObservation,
@@ -228,8 +228,9 @@ export function aiResultDetails(result: {
 }
 
 export { instrumentPostgres, type PostgresQueryHooks } from "./dependency-postgres.js";
-export { isTracingActive, startDependencySpan, withDependencySpan, setActiveSpanAttributes } from "./telemetry.js";
+export { isTracingActive, startDependencySpan, withDependencySpan, setActiveSpanAttributes, addActiveSpanEvent } from "./telemetry.js";
 export { instrumentFetch, InvalidProviderResponseError } from "./dependency-fetch.js";
+export { withObservedAiRetries, retryableAiCallStatus, failedAiCallAttempts, aiAttemptMetadata, aiRetryDelayMs, type ObservedAiRetryOptions, type ObservedAiResult, type AiCallRetry } from "./ai-call-retry.js";
 export { isRouteLevelProviderFailure, operationErrorAttributes, operationErrorSummary } from "./operation-error.js";
 export { instrumentS3Client } from "./dependency-s3.js";
 export { recordUsageReceipt, usageTraceContext } from "./dependency-usage.js";

@@ -1,7 +1,7 @@
 import { privateChatLayout } from "@docslurp/shared/org-prompt-salt";
 import { currentProviderPolicy } from "./provider-rate-limit.js";
 import { noRedirectFetch, speedBoostModel, assertProviderAllowed, authorizePrivateModelCall, isPrivateModelUri, type PrivacyMode, createOpenRouterUsageCapture, createOpenRouterReasoningFetch, createOpenRouterRoutingFetch, resolveOpenRouterUsage, servedTextModel, regionFallbackUsageMetadata, resolvePipelineTextGenerationOptions, resolveSupportedModelIdWithWarning, type TextGenerationConfig, type TextGenerationProfile, type ProviderTextUsage, type PipelineTextOperation } from "@docslurp/shared";
-import { withObservation, aiResultDetails, instrumentFetch } from "@docslurp/shared/observability";
+import { withObservation, aiResultDetails, instrumentFetch, withObservedAiRetries, aiAttemptMetadata } from "@docslurp/shared/observability";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { generateText, type OutputInterface } from "ai";
@@ -87,14 +87,19 @@ async function generatePrivateText(args: {
       const provider = createOpenAI({ apiKey: PRIVATE_ENDPOINT_API_KEY, baseURL: call.baseUrl, fetch: instrumentFetch("private", "inference", call.fetch) });
       const startedAt = Date.now();
       // Chat Completions is the OpenAI-compatible surface vLLM/SGLang/TGI all serve.
-      const result = await generateText({
+      // Retries are ours (withObservedAiRetries), not the SDK's hidden ones, so each one is counted.
+      // One deadline for the call and its retries (WORKER_AI_REQUEST_TIMEOUT_MS), as when the SDK retried inside it.
+      const signal = withRequestTimeout(args.signal);
+      const observed = await withObservedAiRetries({ provider: "private", operation, model: call.model, signal }, () => generateText({
         model: provider.chat(call.model),
         system,
         prompt: layout.prompt,
         maxOutputTokens: settings.maxOutputTokens,
-        abortSignal: withRequestTimeout(args.signal),
+        maxRetries: 0,
+        abortSignal: signal,
         ...(args.responseJsonSchema ? { output: jsonSchemaTextOutput(args.responseJsonSchema) } : {}),
-      });
+      }));
+      const result = observed.value;
       noteWorkProgress(`ai:${args.operation}`);
       const inputTokens = result.usage.inputTokens ?? 0;
       const outputTokens = result.usage.outputTokens ?? 0;
@@ -106,7 +111,7 @@ async function generatePrivateText(args: {
           inputTokens,
           outputTokens,
           costCents: cost.costCents,
-          metadata: { ...cost.metadata, provider: "private", servedModel: call.model, tokenUsageReported: result.usage.inputTokens !== undefined,
+          metadata: { ...cost.metadata, provider: "private", servedModel: call.model, tokenUsageReported: result.usage.inputTokens !== undefined, ...aiAttemptMetadata(observed),
             // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
             modelConfig: { operation: args.operation, maxOutputTokens: args.maxOutputTokens } },
         },
@@ -161,21 +166,25 @@ export async function generateOpenRouterText(args: {
         apiKey: args.apiKey,
         baseURL: OPENROUTER_BASE_URL,
       });
-      const result = await generateText({
+      // One deadline for the call and its retries (WORKER_AI_REQUEST_TIMEOUT_MS), as when the SDK retried inside it.
+      const signal = withRequestTimeout(args.signal);
+      const observed = await withObservedAiRetries({ provider: "openrouter", operation: `worker.text.${args.operation}`, model: args.model, signal }, () => generateText({
         model: provider(args.model),
         system,
         prompt: args.prompt,
         maxOutputTokens: settings.maxOutputTokens,
         providerOptions: settings.reasoningEffort ? { openai: { reasoningEffort: settings.reasoningEffort, forceReasoning: true } } : undefined,
+        maxRetries: 0,
         // Bounded per request (WORKER_AI_REQUEST_TIMEOUT_MS): a dead socket must not hold the stage for hours.
-        abortSignal: withRequestTimeout(args.signal),
-      });
+        abortSignal: signal,
+      }));
+      const result = observed.value;
 
       noteWorkProgress(`ai:${args.operation}`);
       // A restricted request may have been re-targeted at the open fallback model: price and record what ran.
       const served = servedTextModel(args.model, accounting.sentModel());
       const usage = await resolveOpenRouterUsage({ apiKey: args.apiKey, model: served.model, providerName: accounting.providerName(), generationId: result.response.id, receiptRetryDelaysMs: [0, 1_500], usage: { ...result.usage, raw: accounting.usage() ?? result.usage.raw } });
-      const recordedUsage: TextGenerationUsage = { ...usage, metadata: { ...usage.metadata, routedModel: served.model,
+      const recordedUsage: TextGenerationUsage = { ...usage, metadata: { ...usage.metadata, routedModel: served.model, ...aiAttemptMetadata(observed),
         // The settings this call ran with, recorded next to the model on its usage row (shared model-provenance.ts).
         modelConfig: { operation: args.operation, profile: settings.profile, reasoningEffort: settings.reasoningEffort ?? "none", maxOutputTokens: settings.maxOutputTokens },
         ...regionFallbackUsageMetadata(args.model, served),
@@ -211,14 +220,18 @@ export async function generateAnthropicText(args: {
         fetch: instrumentFetch("anthropic", "chat", noRedirectFetch()),
         apiKey: args.apiKey,
       });
-      const result = await generateText({
+      // One deadline for the call and its retries (WORKER_AI_REQUEST_TIMEOUT_MS), as when the SDK retried inside it.
+      const signal = withRequestTimeout(args.signal);
+      const observed = await withObservedAiRetries({ provider: "anthropic", operation: `worker.text.${args.operation}`, model: args.model, signal }, () => generateText({
         model: provider(args.model),
         system: args.system,
         prompt: args.prompt,
         maxOutputTokens: args.maxOutputTokens,
+        maxRetries: 0,
         // Bounded per request (WORKER_AI_REQUEST_TIMEOUT_MS): a dead socket must not hold the stage for hours.
-        abortSignal: withRequestTimeout(args.signal),
-      });
+        abortSignal: signal,
+      }));
+      const result = observed.value;
 
       noteWorkProgress(`ai:${args.operation}`);
       return {
@@ -226,6 +239,7 @@ export async function generateAnthropicText(args: {
         usage: {
           inputTokens: result.usage.inputTokens ?? 0,
           outputTokens: result.usage.outputTokens ?? 0,
+          ...(observed.retries.length > 0 ? { metadata: aiAttemptMetadata(observed) } : {}),
         },
       };
     },

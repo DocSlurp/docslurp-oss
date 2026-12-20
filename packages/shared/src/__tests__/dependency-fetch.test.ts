@@ -180,3 +180,13 @@ it("validates the explicitly selected password-range protocol independently of M
   const response = await instrumentFetch("openai", "chat", async () => new Response(range))("https://example.test");
   await expect(response.text()).rejects.toThrow("Invalid provider response");
 });
+
+it("keeps a provider's retry hint on an error response whose body it withholds", async () => {
+  const http = vi.fn(async () => new Response("rate limited: sentinel-private-diagnostic", { status: 429, headers: { "retry-after": "20", "retry-after-ms": "20000", "x-internal": "secret" } }));
+  const response = await instrumentFetch("test", "throttled", http as typeof fetch)("https://example.test");
+  expect(response.status).toBe(429);
+  expect(response.headers.get("retry-after")).toBe("20");
+  expect(response.headers.get("retry-after-ms")).toBe("20000");
+  expect(response.headers.get("x-internal")).toBeNull();
+  expect(await response.text()).not.toContain("sentinel");
+});

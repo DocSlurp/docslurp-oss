@@ -313,9 +313,13 @@ export function createOpenRouterUsageCapture(baseFetch: typeof fetch = fetch) {
   let providerName: string | undefined;
   let responseModel: string | undefined;
   let sentModel: string | undefined;
+  let generationId: string | undefined;
   const capture = (text: string) => {
     try {
-      const value = JSON.parse(text) as { provider?: string; model?: string; usage?: unknown; response?: { provider?: string; model?: string; usage?: unknown } };
+      const value = JSON.parse(text) as { id?: string; provider?: string; model?: string; usage?: unknown; response?: { id?: string; provider?: string; model?: string; usage?: unknown } };
+      // The generation id arrives in the first frame: a stream that fails later can still be priced from its receipt.
+      const id = value.response?.id ?? value.id;
+      if (typeof id === "string" && id) generationId = id;
       const provider = value.response?.provider ?? value.provider;
       if (typeof provider === "string" && provider) providerName = provider;
       // The routed build (e.g. a dated id behind an alias), not the requested slug.
@@ -330,6 +334,7 @@ export function createOpenRouterUsageCapture(baseFetch: typeof fetch = fetch) {
     providerName = undefined;
     responseModel = undefined;
     sentModel = undefined;
+    generationId = undefined;
     // The model this request actually asked for, after routing (a restricted fallback re-targets it).
     if (typeof init?.body === "string") {
       try { const model = (JSON.parse(init.body) as { model?: unknown }).model; if (typeof model === "string") sentModel = model; } catch { /* not JSON */ }
@@ -357,7 +362,7 @@ export function createOpenRouterUsageCapture(baseFetch: typeof fetch = fetch) {
       flush() { observe(decoder.decode()); if (streaming && buffer.startsWith("data:")) capture(buffer.slice(5).trim()); else if (!streaming) capture(buffer); },
     })), { status: response.status, statusText: response.statusText, headers: response.headers });
   };
-  return { fetch: trackedFetch, usage: () => captured, providerName: () => providerName, responseModel: () => responseModel, sentModel: () => sentModel };
+  return { fetch: trackedFetch, usage: () => captured, providerName: () => providerName, responseModel: () => responseModel, sentModel: () => sentModel, generationId: () => generationId };
 }
 
 /**
