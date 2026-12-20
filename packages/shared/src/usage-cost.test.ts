@@ -26,6 +26,9 @@ describe("usage provider cost", () => {
     expect(usageProviderCostCents(attribution)).toBe(0);
     // Rows written before persisted metadata carried providerCostCents fall back to the effective estimate.
     expect(usageProviderCostCents(slot)).toBe(0.05);
+    // Legacy rows (costs still in cost_cents): a billed slot's effective cost, else cost_cents. Hosts' SQL applies the same order.
+    expect(usageProviderCostCents({ ...slot, costCents: 0.74, metadata: { costRollup: "authoritative", billable: true, effectiveCostCents: 0.31 } })).toBe(0.31);
+    expect(usageProviderCostCents({ provider: "openrouter", metric: "document-summary", unit: "token", costCents: 0.0412, metadata: {} })).toBe(0.0412);
     // A host-time event from a plugin, recorded in cents, is compute.
     expect(usageCostClass({ provider: "gpu-host", metric: "page-reader-host", unit: "cent" })).toBe("compute");
   });

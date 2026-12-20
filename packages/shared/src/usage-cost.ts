@@ -60,9 +60,10 @@ export function usageProviderCostCents(event: UsageCostEvent): number {
   const recorded = finiteNonNegative(metadata.providerCostCents);
   if (recorded !== undefined) return recorded;
   const effective = finiteNonNegative(metadata.effectiveCostCents);
-  if (effective !== undefined && metadata.billable !== true) return effective;
-  // A model receipt not yet repriced (priceAiUsageEvent) still holds its provider cost in costCents.
-  return metadata.unitCharge === true ? 0 : Math.max(0, Number(event.costCents) || 0);
+  if (effective !== undefined) return effective;
+  // A row written before costs moved to metadata (and a model receipt not yet repriced by priceAiUsageEvent) holds its
+  // provider cost in costCents. Hosts' SQL twins apply this same order, so reports and counters agree on legacy rows.
+  return Math.max(0, Number(event.costCents) || 0);
 }
 
 /**
