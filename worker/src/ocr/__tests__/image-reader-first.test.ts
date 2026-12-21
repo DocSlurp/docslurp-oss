@@ -49,6 +49,7 @@ interface Setup {
   read?: Read;
   provider?: Partial<PageImageReaderProvider>;
   supportsRenderOnly?: boolean;
+  fit?: boolean;
   /** Fails a job by throwing; counts jobs from 1. */
   fail?: (job: SandboxedOcrJob, call: number) => unknown;
   input?: Partial<OcrDocumentInput>;
@@ -56,7 +57,7 @@ interface Setup {
 
 function setup(options: Setup = {}) {
   registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "vm", sandboxedOcr: {
-    id: "vm-ocr", supportsRenderOnly: options.supportsRenderOnly ?? true, maxSourceBytes: 1 << 20, assertConfigured: vi.fn(), run: vi.fn(), timeoutMs: () => 1,
+    id: "vm-ocr", readerPng: options.fit ?? false, supportsRenderOnly: options.supportsRenderOnly ?? true, maxSourceBytes: 1 << 20, assertConfigured: vi.fn(), run: vi.fn(), timeoutMs: () => 1,
   } });
   const read = vi.fn(options.read ?? answers);
   registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "reader", autoScanPageImageReader: {
@@ -85,7 +86,9 @@ function setup(options: Setup = {}) {
     raw.truncatedFrames = total > job.maxFrames;
     for (const frame of raw.frames) {
       Object.assign(frame, { width: job.maxLongEdge, height: job.maxLongEdge / 2 | 0, sourceWidth: 2400, sourceHeight: 1200 });
-      if (frame.image) await writeFile(path.join(job.imageDir, frame.image), Buffer.concat([pngHeader(frame.width, frame.height), Buffer.alloc(options.pngBytes?.(job.maxLongEdge) ?? 0)]));
+      if (job.readerPng && frame.image) frame.imageSize = { width: 1200, height: 600 };
+      const size = frame.imageSize ?? frame;
+      if (frame.image) await writeFile(path.join(job.imageDir, frame.image), Buffer.concat([pngHeader(size.width, size.height), Buffer.alloc(options.pngBytes?.(size.width) ?? 0)]));
     }
     await writeFile(job.output, JSON.stringify(raw));
     return reply;
@@ -289,6 +292,16 @@ describe("Auto images, reader first", () => {
 
   describe("an image over the reader's byte cap", () => {
     const oversized = { pngBytes: (edge: number) => (edge === 2000 ? 2 << 20 : 0) };
+
+    it.each([true, false])("fits at the small-print floor in the first VM, within cap: %s", async (fits) => {
+      const run = setup({ fit: true, pngBytes: (edge) => edge === 1200 && fits ? 128 : 2 << 20 });
+      const result = await ocrDocument(run.input);
+      expect(run.jobs[0]).toMatchObject({ renderOnly: true, readerPng: { maxBytes: 1 << 20 } });
+      expect(run.passes()).toEqual(fits ? ["render"] : ["render", "recognise"]);
+      expect(run.read).toHaveBeenCalledTimes(fits ? 1 : 0);
+      expect(result.pages[0]).toMatchObject({ text: fits ? READ : RECOGNISED, sourceWidth: 2400, sourceHeight: 1200 });
+      expect(run.charges()).toHaveLength(1);
+    });
 
     it("renders again at a size that fits and keeps the full-size facts", async () => {
       const run = setup(oversized);
