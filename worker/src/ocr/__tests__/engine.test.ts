@@ -197,6 +197,11 @@ describe("malformed results are refused", () => {
       result.frames[0]!.html = "<script>";
       await writeFile(job.output, JSON.stringify(result));
     }, /failed validation/],
+    ["an unsolicited fitted frame", async (job) => {
+      const result = valid(job, [{ frame: 1, text: "ok", image: true }]) as { frames: Array<Record<string, unknown>> };
+      result.frames[0]!.imageSize = { width: 50, height: 25 };
+      await writeFile(job.output, JSON.stringify(result));
+    }, /invalid fitted dimensions/],
     ["a repeated frame", async (job) => writeFile(job.output, JSON.stringify(valid(job, [{ frame: 1, text: "a" }, { frame: 1, text: "b" }]))), /repeats frame 1/, [1]],
     ["an unrequested page", async (job) => writeFile(job.output, JSON.stringify(valid(job, [{ frame: 3, text: "a" }]))), /unrequested frame 3/, [1, 2]],
     ["a frame past the frame cap", async (job) => writeFile(job.output, JSON.stringify(valid(job, [{ frame: 65, text: "a" }]))), /unrequested frame 65/],
@@ -237,6 +242,26 @@ describe("malformed results are refused", () => {
 });
 
 describe("escalation images", () => {
+  it("keeps a fitted PNG for escalation, including at the reader byte floor", async () => {
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-ocr-plugin", sandboxedOcr: {
+      id: "test-vm-ocr", readerPng: true, maxSourceBytes: 1 << 20, assertConfigured: () => undefined, run: vi.fn(), timeoutMs: () => 1_000,
+    } });
+    const readerPng = { maxLongEdge: 1500, maxBytes: 65536 };
+    const { runner } = runnerWriting(async (job) => {
+      expect(job.readerPng).toEqual(readerPng);
+      const result = ocrResultFor(job, [{ frame: 1, text: "blurry", meanConfidence: 0.5, image: true }]) as { frames: Array<Record<string, unknown>> };
+      Object.assign(result.frames[0]!, { width: 1600, height: 800, imageSize: { width: 1200, height: 600 } });
+      await writeFile(job.output, JSON.stringify(result));
+      await writeFile(path.join(job.imageDir, frameName(1)), Buffer.concat([pngHeader(1200, 600), Buffer.alloc(65536)]));
+    });
+    const outcome = await readWithOcr(runner, { source, kind: "image", escalation: true, keepFrames: "all", readerPng, env });
+    try {
+      expect(outcome.pages[0]!.image).toMatchObject({ width: 1200, height: 600 });
+      expect(outcome.pages[0]!.escalation).toMatchObject({ width: 1200, height: 600 });
+      expect(outcome.pages[0]!.text).toBe("blurry");
+    } finally { await outcome.dispose(); }
+  });
+
   async function readEscalating(frames: FakeFrame[], afterRun?: (job: SandboxedOcrJob) => Promise<void>, settings: { languageSetting?: string; escalation?: boolean } = {}) {
     const fake = fakeOcrRunner(() => frames);
     if (afterRun) {

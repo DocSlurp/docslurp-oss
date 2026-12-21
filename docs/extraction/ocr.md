@@ -166,8 +166,10 @@ shares the frame’s OCR charge and adds no Rich charge. The run’s [OCR billin
 still applies.
 
 The OCR VM reads each frame first. Only its checked
-PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. For a single-frame upload whose
-PNG exceeds the reader’s byte limit, the worker asks the OCR VM for one smaller render. It skips this retry if the target long edge would fall below 1,200 pixels or a reader with an active warm policy is not ready. Oversized frames alone do not start a reader under that policy. This uses an
+PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. A boundary that supports `readerPng` fits this copy before releasing the decoded frame.
+It checks the encoded bytes and can reduce the long edge twice, keeping at least 1,200 pixels when shrinking for bytes.
+The OCR lines, frame dimensions and visual-index rendition retain their original coordinates.
+For a single-frame upload from an older boundary whose PNG exceeds the reader’s byte limit, the worker asks the OCR VM for one smaller render. It skips this retry if the target long edge would fall below 1,200 pixels or a reader with an active warm policy is not ready. Oversized frames alone do not start a reader under that policy. This uses an
 extra VM pass and keeps the same reader limits and single OCR page charge. An unavailable reader,
 a frame that still exceeds the limits or an unusable answer leaves the original OCR in place. The organization list, warm threshold,
 privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.

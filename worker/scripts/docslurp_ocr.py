@@ -875,11 +875,27 @@ def check_image_dir(path):
         raise UsageError('image-dir-not-empty')
 
 
-def write_png(rgb, directory, name):
+def write_png(rgb, directory, name, max_edge=0, max_bytes=0):
+    """Fit only the reader copy, while OCR pixels are resident. Leave recognition and line coordinates intact."""
     fd = os.open(os.path.join(directory, name),
                               os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
     with os.fdopen(fd, 'wb') as handle:
-        rgb.save(handle, format='PNG')
+        from PIL import Image
+        edge = min(max(rgb.size), max_edge or max(rgb.size))
+        # Preserve the small-print floor. If the reader cannot take that PNG, its send guard skips
+        # the read but the independently guarded hosted escalation still has a usable frame.
+        for attempt in range(3):
+            size = _target_size(*rgb.size, edge)
+            image = rgb if size == rgb.size else rgb.resize(size, Image.Resampling.LANCZOS)
+            handle.seek(0)
+            handle.truncate()
+            image.save(handle, format='PNG')
+            length = handle.tell()
+            if not max_bytes or length <= max_bytes:
+                return image.size
+            if edge <= 1200:
+                return image.size
+            edge = 1200 if attempt else max(1200, int(edge * math.sqrt(max_bytes / length) * 0.9))
 
 
 # A rendition is raw 8-bit RGB behind a fixed header, never an encoded image: the host builds its pixels from these bytes
@@ -1024,6 +1040,8 @@ def parse_args(argv):
     parser.add_argument('--pdftoppm')
     parser.add_argument('--pdf-dpi', type=_bounded(int, 36, 600), default=150)
     parser.add_argument('--image-dir')
+    parser.add_argument('--reader-max-edge', type=_bounded(int, 256, 4000), default=0)
+    parser.add_argument('--reader-max-bytes', type=_bounded(int, 65536, 4 * 1024 * 1024), default=0)
     parser.add_argument('--escalate-below', type=_bounded(float, 0.0, 1.0), default=0.80)
     parser.add_argument('--escalate-recognisers', type=_csv, default=[])
     # A bounded, normalized rendition of every frame for visual indexing (the host never decodes the customer's own bytes):
@@ -1119,6 +1137,8 @@ def run(args):
         raise UsageError('image-frame-out-of-range')
     if args.image_dir:
         check_image_dir(args.image_dir)
+    if bool(args.reader_max_edge) != bool(args.reader_max_bytes) or (args.reader_max_edge and not args.image_dir):
+        raise UsageError('invalid-reader-png-bounds')
     if args.rendition_max_edge and not args.image_dir:
         raise UsageError('rendition-needs-image-dir')
     if args.render_only and (args.kind != 'image' or not args.image_dir):
@@ -1197,8 +1217,11 @@ def run(args):
                     or (not text and not blank)
                 ):
                     name = f'frame-{frame_no:04d}.png'
-                    write_png(rgb, args.image_dir, name)
-                    frame['image'] = name
+                    size = write_png(rgb, args.image_dir, name, args.reader_max_edge, args.reader_max_bytes)
+                    if size:
+                        frame['image'] = name
+                        if size != rgb.size:
+                            frame['imageSize'] = {'width': size[0], 'height': size[1]}
                 if args.table_rulings:
                     frame['rulings'] = {'horizontal': 0, 'vertical': 0} if blank else table_rulings(rt, rgb)
                 if args.rendition_max_edge:

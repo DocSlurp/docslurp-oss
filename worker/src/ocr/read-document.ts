@@ -3,6 +3,7 @@
  * (ledger.ts), then the optional page reader (page-reader.ts) and the escalation reads (escalation.ts). In `hosted` mode, a stored image's bytes go to the hosted reader
  * as uploaded. Every refusal throws; the caller fails the page or document and never substitutes another reader.
  */
+import { pageImageReaderProvider } from "../extractors/plugins.js";
 import { baseOcrCheckpoint, type OcrCheckpointStorage } from "./checkpoint.js";
 import { ocrMaxLongEdge } from "./engine.js";
 import { ocrOrientationPolicy } from "./orientation-policy.js";
@@ -116,11 +117,16 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   // Only primary image extraction can use the Auto scan reader. Recovery stays recogniser-only and
   // a capped ladder never enables hosted escalation, even when the image reader is on.
   const modelReadsForbidden = input.recogniserOnly === true || runForbidsModelReads(input.state.run);
-  const autoImage = input.kind === "image" && input.stage === "extract-markdown" && mode === "vm"
-    && !input.recogniserOnly && Boolean(autoImageReaderFor(input.state.run, env));
+  const autoReader = input.kind === "image" && input.stage === "extract-markdown" && mode === "vm"
+    && !input.recogniserOnly ? autoImageReaderFor(input.state.run, env) : null;
+  const autoImage = autoReader !== null;
   const pageReaderMode = modelReadsForbidden && !autoImage ? "off" : ocrPageReaderMode(env);
   const hostedEscalation = !modelReadsForbidden && Boolean(input.hostedReader) && ocrEscalationEnabled(env);
   const keepFrames = ocrPageReaderKeepFrames(pageReaderMode);
+  const reader = keepFrames && (modelReadsForbidden ? autoReader : pageImageReaderProvider());
+  const limits = reader ? pageReaderImageBounds(reader, env) : null;
+  const readerPng = limits && limits.maxBytes >= 65536 && limits.maxLongEdgePx >= 256
+    ? { maxLongEdge: limits.maxLongEdgePx, maxBytes: limits.maxBytes } : null;
   const budget = input.kind === "image" && input.frameBudget ? Math.max(1, Math.min(OCR_DEFAULT_MAX_FRAMES, await input.frameBudget(OCR_DEFAULT_MAX_FRAMES))) : null;
   const run = input.state.run;
   const orientation = mode === "vm" && input.kind === "pdf" ? ocrOrientationPolicy(input.pdfShape, env) : null;
@@ -128,7 +134,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
     storage: input.checkpointStorage, state: input.state, scope: [run.orgId ?? run.userId, run.userId, run.id],
     documentId: input.documentId, stage: input.stage, source: input.source, signal: input.signal,
     settings: { kind: input.kind, pages: input.pages ?? null, language: effectiveOcrLanguageSetting(input.languageSetting, env),
-      maxLongEdge: ocrMaxLongEdge(env), models: [...pinnedOcrModelEntries()], budget, hostedEscalation, pageReaderMode, keepFrames, rendition: input.rendition ?? null,
+      maxLongEdge: ocrMaxLongEdge(env), models: [...pinnedOcrModelEntries()], budget, hostedEscalation, pageReaderMode, keepFrames, readerPng, rendition: input.rendition ?? null,
       ...(orientation ? { orientation } : {}) },
   }) : null;
   try {
@@ -153,6 +159,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
         ...(input.pages ? { pages: input.pages } : {}),
         ...(input.languageSetting ? { languageSetting: input.languageSetting } : {}),
         escalation: hostedEscalation,
+        ...(readerPng ? { readerPng } : {}),
         ...(keepFrames ? { keepFrames } : {}),
         ...(input.rendition ? { rendition: input.rendition } : {}),
         ...(input.kind === "pdf" && input.pdfShape ? { pdfShape: input.pdfShape } : {}),
