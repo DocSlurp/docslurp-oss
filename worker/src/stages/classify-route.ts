@@ -203,6 +203,9 @@ export class ClassifyRouteStage implements Stage {
                 : isPageTranscription({ vision: state.run.pipeline.vision, outputSchema: state.run.pipeline.outputSchema })),
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
             encodingRouting: !ladderForbidsVision(state.run.pipeline) && readEncodingFactsRouting(),
+            // OCR may record strip evidence without authorizing Vision's encoding rescues.
+            ocrRasterMath: process.env.DOCSLURP_OCR_RASTER_MATH === "on" && readEncodingFactsRouting()
+              && effectiveLadder(state.run.pipeline).maxRung === "ocr",
             tableRescue: !ladderForbidsVision(state.run.pipeline),
           });
 
@@ -487,6 +490,8 @@ export function buildAdaptiveRoutingDecisionSurface(args: {
    * DOCSLURP_ENCODING_FACTS_ROUTING setting (routing/flags.ts readEncodingFactsRouting).
    */
   encodingRouting?: boolean;
+  /** Record raster strip evidence only for the separately enabled OCR reader. */
+  ocrRasterMath?: boolean;
   mixedRasterRegions?: boolean;
   /** Read the facts-routed table regions extraction attached to pages (`pageLayout` regions of kind `table`). */
   tableRegions?: boolean | "caption";
@@ -629,7 +634,7 @@ function buildEvidencePages(
     const marked = (entry: AdaptivePageRoutingEntry) => {
       const scanSignals = ocrLayerScan ? [OCR_LAYER_SCAN_SIGNAL] : [];
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
-      if (aligned && text.trim() && !fullPageScan && layout?.encodings?.mathFlags.includes("raster-strips")
+      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && layout?.encodings?.mathFlags.includes("raster-strips")
           && !layout.encodings.mathFlags.some((flag) => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
         scanSignals.push(RASTER_MATH_SIGNAL);
       }

@@ -765,12 +765,13 @@ describe("raster math on the OCR rung", () => {
   });
 
   it("selects only actual raster strips and reads with the OCR provider, with no hosted fallback", async () => {
-    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0]) => buildAdaptiveRoutingDecisionSurface({
+    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath = true) => buildAdaptiveRoutingDecisionSurface({
       documentId: "doc-1", filename: "MVIDIA.pdf", text: native, pageCount: 1, routingV2: true,
       evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
       pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
-        encodings: encodingRouteFromFlags(flags, [], false) }]]), encodingRouting: false, tableRescue: false,
+        encodings: encodingRouteFromFlags(flags, [], false) }]]), encodingRouting: false, ocrRasterMath, tableRescue: false,
     });
+    expect(surface(["raster-strips"], false).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex", "raster-strips"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     const routing = surface(["raster-strips"]);
