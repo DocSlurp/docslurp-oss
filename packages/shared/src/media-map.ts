@@ -38,6 +38,8 @@ export const embeddedImageSourceSchema = z.strictObject({
   components: int(1, 32).nullable(),
   bitsPerComponent: int(1, 32).nullable(),
   interpolate: z.boolean(),
+  /** Original width and height when an extracted raster was resized. */
+  originalSizePx: z.tuple([int(1, 30_000), int(1, 30_000)]).optional(),
   /** Resolution implied by the PDF's own placement, as poppler reports it. */
   ppi: z.tuple([int(0, 1_000_000).nullable(), int(0, 1_000_000).nullable()]),
   /** Stored stream size, rounded as the listing prints it. */

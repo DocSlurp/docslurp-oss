@@ -28,6 +28,11 @@ describe("embedded image facts schema", () => {
     expect(embeddedImageFactsSchema.safeParse(image()).success).toBe(true);
     expect(embeddedImageFactsSchema.safeParse({ ...image(), extra: 1 }).success).toBe(false);
     expect(embeddedImageFactsSchema.safeParse(image({ sha256: "xyz" })).success).toBe(false);
+    const fitted = image();
+    fitted.source.originalSizePx = [1600, 1200];
+    expect(embeddedImageFactsSchema.safeParse(fitted).success).toBe(true);
+    fitted.source.originalSizePx = [0, 30_001];
+    expect(embeddedImageFactsSchema.safeParse(fitted).success).toBe(false);
     const hostile = image();
     (hostile.placement as { coverage: number }).coverage = 7;
     expect(embeddedImageFactsSchema.safeParse(hostile).success).toBe(false);
