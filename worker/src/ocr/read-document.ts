@@ -16,7 +16,7 @@ import { OCR_DEFAULT_MAX_FRAMES, readWithOcr, type OcrReadOutcome } from "./engi
 import { escalateOcrPages, type EscalationSummary } from "./escalation.js";
 import { HOSTED_OCR_MAX_BYTES, HOSTED_OCR_MIME_TYPES, HostedOcrSkipped, ocrEscalationEnabled, type HostedOcrReader } from "./hosted-reader.js";
 import { imageTooManyFramesError } from "./image-frames.js";
-import { pageReaderReadyNow } from "./page-reader-warm.js";
+import { pageReaderReadyNow, pageReaderWarmPolicy } from "./page-reader-warm.js";
 import { recordOcrCompute, recordOcrReads } from "./ledger.js";
 import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import { OcrRefusedError, resolveOcrMode } from "./mode.js";
@@ -227,7 +227,7 @@ async function retryOversizedImage(
   const { documentId, state, signal } = input;
   signal?.throwIfAborted();
   const run = state.run;
-  if (provider.warm && (!run?.orgId || !pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]"))) return null;
+  if (pageReaderWarmPolicy(provider, env) && (!run?.orgId || !pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]"))) return null;
   let smaller: OcrReadOutcome;
   try {
     smaller = await readWithOcr(input.runner, {

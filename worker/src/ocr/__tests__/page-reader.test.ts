@@ -906,12 +906,14 @@ describe("ocrDocument with the page reader", () => {
       expect(state.usageLedger.snapshot().some(e => e.metric === "ingest-page-rich")).toBe(false);
     });
 
-    async function oversizedFrame(scenario: "cold" | "dense" | "storage" | "replay" | "ok" | "large" | "failed" | "wrong-source" | "truncated" | "multi" | "budget" | "declined") {
+    async function oversizedFrame(scenario: "warm-off" | "ready" | "cold" | "dense" | "storage" | "replay" | "ok" | "large" | "failed" | "wrong-source" | "truncated" | "multi" | "budget" | "declined") {
       const state = runState({ pipeline });
       const scan = reader(scenario === "declined" ? async job => ({
         results: job.pages.map(p => ({ key: p.key, status: "failed" as const, reason: "capacity" })), usage: [],
       }) : echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1,
-        ...(scenario === "cold" ? { warm: { minPages: 2, start: vi.fn(), status: () => ({ state: "none" as const }) } } : {}) });
+        ...(["cold", "warm-off", "ready"].includes(scenario) ? {
+          warm: { minPages: 2, start: vi.fn(), status: () => scenario === "ready" ? { state: "ready" as const } : { state: "none" as const } },
+        } : {}) });
       registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "scan", autoScanPageImageReader: scan });
       const { runner, jobs } = fakeOcrRunner(job => (scenario === "multi" ? [1, 2] : [1]).map(frame => ({
         frame, image: true, text: job.maxLongEdge === 2000 ? "original" : "smaller",
@@ -948,7 +950,9 @@ describe("ocrDocument with the page reader", () => {
       };
       const input = { runner, state, documentId: "doc-1", source, kind: "image" as const, stage: "extract-markdown",
         ...(scenario === "replay" || scenario === "storage" ? { checkpointStorage } : {}),
-        env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch, DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: scenario === "budget" ? "0" : "500" } };
+        env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch,
+          ...(scenario === "warm-off" ? { DOCSLURP_PAGE_READER_WARM_MIN_PAGES: "off" } : {}),
+          DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: scenario === "budget" ? "0" : "500" } };
       const result = await ocrDocument(input);
       if (scenario === "replay") {
         const replay = await ocrDocument({ ...input, state: runState({ pipeline }) });
@@ -970,6 +974,13 @@ describe("ocrDocument with the page reader", () => {
       expect(events.filter(e => e.metric === "ocr-compute")).toHaveLength(2);
       expect(events.some(e => e.metric === "ingest-page-rich")).toBe(false);
       for (const job of jobs) await expect(readFile(job.output)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it.each(["warm-off", "ready"] as const)("allows the resize under the effective reader policy (%s)", async scenario => {
+      const { jobs, result, scan } = await oversizedFrame(scenario);
+      expect(jobs).toHaveLength(2);
+      expect(result.pageReader?.replaced).toBe(1);
+      expect(scan.warm!.start).not.toHaveBeenCalled();
     });
 
     it("keeps the smaller PNG for a publication retry without repeating either VM pass", async () => {
