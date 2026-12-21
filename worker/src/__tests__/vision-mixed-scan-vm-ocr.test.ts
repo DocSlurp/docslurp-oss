@@ -122,6 +122,18 @@ describe("mixed-scan pages are read by the VM OCR engine", () => {
     expect(h.vision).not.toHaveBeenCalled();
   });
 
+  it("on the stage's last attempt a boundary that still cannot run skips the page as failed; no hosted model reads it instead", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    ocr.mode = "infra";
+    const h = harness();
+    const { runWithOcrFinalAttempt } = await import("../ocr/infrastructure-error.js");
+    const outputs = await runWithOcrFinalAttempt(true, () => h.read([2]));
+    expect(JSON.stringify(outputs ?? null)).not.toContain("OCR page 2");
+    expect(h.skips.get(2)).toMatchObject({ pageNumber: 2, outcome: "failed" });
+    expect(h.vision).not.toHaveBeenCalled();
+  });
+
   it("outside vm OCR mode the page keeps its existing reader", async () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "off");
     const h = harness();

@@ -30,6 +30,7 @@ import { findProviderRetryableError } from "../lib/provider-retry.js";
 import { isTransientDatabaseError, isTransientNetworkError } from "../lib/transient-errors.js";
 import { isWorkerShuttingDown } from "../lib/worker-lifecycle.js";
 import { findCommandTeardownError, findWorkerQuarantinedError } from "../sandbox/teardown-breaker.js";
+import { findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
 import { findSandboxInfrastructureError } from "../sandbox/types.js";
 
 export type ActivityErrorClass = "interruption" | "cancelled" | "throttled" | "hung" | "teardown" | "ordinary";
@@ -76,6 +77,8 @@ export function classifyActivityError(
   // deadline, a transport error): the stage retries on a fresh VM without a failure checkpoint, so no document is failed
   // first (real-Modal F5). Exhausted retries fail the run, which fails its unfinished documents (store.failRun). A
   // document's own staging violation (SandboxOutputError) is not infrastructure and stays a document failure.
+  // An ordinary stage failure marks every processing sibling failed before the retry can resume it.
+  if (findOcrInfrastructureError(error)) return "interruption";
   if (findSandboxInfrastructureError(error)) return "interruption";
   return "ordinary";
 }
@@ -92,9 +95,16 @@ function asApplicationFailure(error: unknown, type: string, nonRetryable: boolea
   });
 }
 
-/** Infrastructure interruption: retryable, short delay, never an ordinary attempt. */
-export function interruptionFailure(error: unknown): ApplicationFailure {
-  return asApplicationFailure(error, WORKER_INTERRUPTED, false, { nextRetryDelay: INTERRUPTION_RETRY_DELAY_MS });
+/**
+ * Infrastructure interruption: retryable, never an ordinary attempt. Work leaving a worker (shutdown, quarantine, a
+ * dropped connection) retries after a short fixed delay, since another worker can take it at once. An OCR outage is not
+ * cured by moving: it keeps the activity's own retry policy, whose backoff gives the outage minutes, not seconds, to pass.
+ */
+export function interruptionFailure(error: unknown, context: { shuttingDown?: () => boolean } = {}): ApplicationFailure {
+  const outage = findOcrInfrastructureError(error) !== null
+    && !findWorkerQuarantinedError(error)
+    && !(context.shuttingDown ?? isWorkerShuttingDown)();
+  return asApplicationFailure(error, WORKER_INTERRUPTED, false, outage ? {} : { nextRetryDelay: INTERRUPTION_RETRY_DELAY_MS });
 }
 
 /** A command whose processes may outlive it: final, never retried on another worker. */

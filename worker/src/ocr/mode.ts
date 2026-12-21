@@ -14,6 +14,7 @@
  *   it reads no OCR rather than refusing to start).
  */
 import { DEPLOYMENT_PROFILES, isDevelopmentEnvironment, normalizeEnvSetting, serviceProfileFromEnv, switchDisabled } from "@docslurp/shared";
+import { OcrInfrastructureError } from "./infrastructure-error.js";
 import { ocrOrientationEnabled } from "./orientation-policy.js";
 
 import { sandboxedOcrProvider } from "../extractors/plugins.js";
@@ -45,17 +46,7 @@ export class OcrBoundaryFailure extends Error {
   }
 }
 
-/**
- * OCR could not run for a reason that is not the input's: the VM could not be created, capacity, a deadline, a dropped
- * transfer, a provider that is not ready. Retrying later (Temporal backs off and retries the activity, possibly on another
- * worker) can succeed, so stages rethrow it instead of failing the page.
- */
-export class OcrInfrastructureError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "OcrInfrastructureError";
-  }
-}
+export { OcrInfrastructureError };
 
 /**
  * The boundary refused or rejected this input deterministically: a usage or model-pin refusal, hostile or undecodable

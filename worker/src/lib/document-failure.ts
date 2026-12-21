@@ -10,6 +10,7 @@ import { isShutdownMessage } from "../temporal/failure-classification.js";
 import { findArtifactReadError } from "./artifact-read-error.js";
 import { findHungWorkError, HungWorkError } from "./hung-work.js";
 import { findProviderRetryableError } from "./provider-retry.js";
+import { ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 
 /**
  * A Run-wide stop that is not the Document's fault: a spend cap reached, or a
@@ -80,6 +81,9 @@ export function isDocumentLevelFailure(error: unknown, signal?: AbortSignal): bo
   // stage reruns the document.
   const unreadable = findArtifactReadError(error);
   if (unreadable) return !unreadable.retryable;
+  // OCR was still unavailable on the stage's last attempt: no retry is coming, so this Document fails (retryable, as
+  // infrastructure_unavailable) and the rest of the Run goes on. A policy stop or a leaving worker keeps its own path.
+  if (ocrInfrastructureExhausted(error)) return !causeChain(error).some((link) => link instanceof Error && isShutdownMessage(link.message));
   for (const link of causeChain(error)) {
     if (!(link instanceof Error)) continue;
     if (link instanceof RunPolicyError) return false;

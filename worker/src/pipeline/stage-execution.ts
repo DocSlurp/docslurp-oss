@@ -1,4 +1,5 @@
 import { RUN_POLICY_LOCK_WAIT_FAILURE, RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
+import { errorCauseCode, runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
 import { boundWorkflowArtifacts } from "../temporal/workflow-artifacts.js";
 import { planDocumentShards, quarantineShardOptions } from "../temporal/document-shards.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
@@ -103,6 +104,12 @@ export interface StageRuntime {
   signal: AbortSignal;
   heartbeat(details: Record<string, unknown>): void;
   attempt?: number;
+  /**
+   * The orchestrator will not run this stage again after this attempt (its retry policy's last one). OCR that is still
+   * unavailable then fails the pages or the document it could not read instead of the stage (ocr/infrastructure-error.ts).
+   * Unset or false: such a failure interrupts the stage and is retried.
+   */
+  finalAttempt?: boolean;
   /** Defaults to 30s. */
   heartbeatIntervalMs?: number;
   /**
@@ -686,9 +693,9 @@ export function createStageExecution(deps: {
         // Run-level provider calls (graph extraction, community summaries) carry the run's org and China-provider
         // policy, as per-document stages do; without it they fail closed to non-China providers only.
         () => runWithProviderRateScope({ orgId: state.run.orgId, allowChinaProviders: state.run.allowChinaProviders, speedBoost: state.run.pipeline.speedBoost },
-          () => runWithProgressTracker(tracker, () => pageRanges
+          () => runWithProgressTracker(tracker, () => runWithOcrFinalAttempt(runtime.finalAttempt === true && !shard, () => pageRanges
             ? stage.runPageRanges!(state, pageRanges, stageSignal)
-            : stage.run(state, stageSignal)))));
+            : stage.run(state, stageSignal))))));
 
       const durationMs = Date.now() - startedAt;
       if (pageRanges) {
@@ -869,8 +876,9 @@ export function createStageExecution(deps: {
       if (classification === "interruption" || classification === "cancelled") {
         recordInterruptedStageCompute(classification);
         console.warn(
-          `[temporal] run=${runId} stage=${stageName} status=interrupted class=${classification} message=${message} ` +
-            `partialArtifacts=${partialArtifacts.length}`,
+          `[temporal] run=${runId} stage=${stageName} status=interrupted class=${classification} ` +
+            `cause=${errorCauseCode(error)} attempt=${runtime.attempt ?? "unknown"} final=${runtime.finalAttempt === true} ` +
+            `message=${message} partialArtifacts=${partialArtifacts.length}`,
         );
         throw error;
       }

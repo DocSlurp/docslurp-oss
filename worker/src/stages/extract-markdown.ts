@@ -126,6 +126,7 @@ import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, author
 import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
+import { errorCauseCode, findOcrInfrastructureError, noteOcrOutageDegraded, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { ocrDocumentParallelism } from "../ocr/engine.js";
 import { ocrDocument } from "../ocr/read-document.js";
@@ -251,16 +252,6 @@ export function ocrReadStats(
     scanFilledPages: scanFilled.size,
     ocrFailedPages: failedPages,
   };
-}
-
-/** The OcrInfrastructureError in an error's cause chain, if any. */
-function findOcrInfrastructureError(error: unknown): OcrInfrastructureError | null {
-  let current: unknown = error;
-  for (let depth = 0; current && depth < 8; depth++) {
-    if (current instanceof OcrInfrastructureError) return current;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return null;
 }
 
 /** Scan-fill stops after this many OCR batches in a row failed deterministically; the remaining pages fail unread. */
@@ -1687,6 +1678,8 @@ export class ExtractMarkdownStage implements Stage {
     const hostedReader = createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
     const failed: number[] = [];
     let consecutiveFailedBatches = 0;
+    // The outage behind pages failed on the last attempt: a document with no page read fails as retryable infrastructure.
+    let outage: OcrInfrastructureError | null = null;
     // Batches run DOCSLURP_OCR_DOC_PARALLEL at a time (default 1: one after another). Dispatch stays in document order and
     // serial: each batch's ladder record and balance check happen before its VM starts, in that order, so billing is as
     // before. Pages a batch reads are charged once per page per run by the ledger, whatever order batches finish in.
@@ -1734,16 +1727,21 @@ export class ExtractMarkdownStage implements Stage {
         if (signal?.aborted) throw error;
         // The boundary could not run (VM creation, capacity, a deadline): the activity fails retryably and Temporal backs
         // off, rather than failing pages that were never tried. Pages already read are charged once per page per run.
-        if (error instanceof OcrInfrastructureError) {
-          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${batch.join(",")} reason=${error.message.slice(0, 300)}`);
+        // On the stage's last attempt no retry is coming: these pages fail like refused ones, so the document keeps its
+        // text pages and the run's other documents finish, instead of the whole stage failing with them.
+        const exhausted = ocrInfrastructureExhausted(error);
+        if (error instanceof OcrInfrastructureError && !exhausted) {
+          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${batch.join(",")} cause=${errorCauseCode(error)} reason=${error.message.slice(0, 300)}`);
           throw error;
         }
         // A deterministic refusal (validation, model pin, hostile input, OCR refused by configuration): those pages fail,
         // loudly, without another read of the same bytes; the document's text pages stand. Nothing else reads them.
         failed.push(...batch);
+        outage ??= exhausted;
+        if (exhausted) noteOcrOutageDegraded(document.id);
         consecutiveFailedBatches += 1;
-        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} reason=${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
-        pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: ["ocr"], metadata: { documentId: document.id } });
+        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+        pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: exhausted ? ["ocr", "infrastructure-exhausted"] : ["ocr"], metadata: { documentId: document.id } });
         if (consecutiveFailedBatches >= OCR_MAX_CONSECUTIVE_FAILED_BATCHES && !stopped) {
           // The same refusal is coming back batch after batch (a refused document, a broken pin): stop spending VMs on it.
           // Counted in completion order; batches already in flight finish, the ones not yet sent fail unread.
@@ -1803,7 +1801,7 @@ export class ExtractMarkdownStage implements Stage {
       state.artifactLedger.record(`${OCR_FAILED_PAGES_KEY}:${args.contentHash}`, list);
     }
     // Every page is a scan and none could be read: the document has no text, so it fails rather than publishing nothing.
-    if (failed.length > 0 && failed.length === pageCount) throw new Error(`OCR failed for every page (${pageCount}) of a scanned document`);
+    if (failed.length > 0 && failed.length === pageCount) throw new Error(`OCR failed for every page (${pageCount}) of a scanned document`, outage ? { cause: outage } : undefined);
     if (read.length === 0) return null;
     // A form feed inside one page's OCR text would read as a page break and shift every later page's attribution (PII
     // page withholding, citations): each page's own form feeds become newlines before the pages are joined.
