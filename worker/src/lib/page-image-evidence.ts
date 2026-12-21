@@ -66,6 +66,12 @@ export interface PageImageEvidence {
   imageCoverage: number;
   /** Largest single significant image over page area, capped at 1. */
   largestImageCoverage: number;
+  /**
+   * Placed area of the significant, non-repeated images that are scan-like (bilevel, fax-encoded, a stencil mask, or
+   * compressing like ink on paper), over page area, capped at 1. Absent when the source does not measure it (the
+   * `pdfimages` probe): unknown, never zero.
+   */
+  scanLikeImageCoverage?: number;
 }
 
 export interface PageImageEvidenceArtifact {

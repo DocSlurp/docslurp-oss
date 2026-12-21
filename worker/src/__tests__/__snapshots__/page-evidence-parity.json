@@ -274,6 +274,7 @@
      "imageCount": 0,
      "imageCoverage": 0,
      "largestImageCoverage": 0,
+     "scanLikeImageCoverage": 0,
      "embeddedImageBytes": null
     }
    ],

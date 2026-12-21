@@ -757,11 +757,14 @@ struct ImageTotals {
     count: usize,
     coverage: f64,
     largest: f64,
+    /// The share of `coverage` held by scan-like images (bilevel, or compressing like ink on paper).
+    scan_like: f64,
 }
 
 impl PageStats {
     fn totals(&self, repeated: &HashSet<ObjectId>) -> ImageTotals {
         let mut totals = ImageTotals::default();
+        let scan_like_max_bytes_per_pixel = Rules::bundled().page_raster_routing.scan_like_max_bytes_per_pixel;
         for image in &self.images {
             if image.id.is_some_and(|id| repeated.contains(&id)) {
                 continue;
@@ -769,6 +772,9 @@ impl PageStats {
             totals.count += 1;
             totals.coverage = (totals.coverage + image.coverage).min(1.0);
             totals.largest = totals.largest.max(image.coverage);
+            if image.bilevel || image.bytes_per_pixel <= scan_like_max_bytes_per_pixel {
+                totals.scan_like = (totals.scan_like + image.coverage).min(1.0);
+            }
         }
         totals
     }
@@ -1214,13 +1220,15 @@ pub fn layout_pages(bytes: &[u8]) -> Vec<LayoutPage> {
 }
 
 /// `decidePageRaster` for the sampled page: a sparse page (fewer than `sparsePageWords` words) whose content is held by
-/// significant, non-repeated images is a full-page raster (a scan or a photo of the page).
+/// significant, non-repeated images is a full-page raster (a scan or a photo of the page), as is one whose scan-like
+/// images together cover `stampedScanMinImageCoverage` (running heads beside a spread of scanned pages).
 fn is_raster_page(routing: &PageRasterRouting, words: f64, images: &ImageTotals) -> bool {
     words < routing.sparse_page_words
         && ((words == 0.0
             && (images.largest >= routing.raster_page_min_largest_image_coverage || images.coverage >= routing.raster_page_min_total_image_coverage))
             || (words <= routing.stamp_text_max_words && images.largest >= routing.stamped_scan_min_image_coverage)
-            || images.largest >= routing.sparse_text_full_page_image_coverage)
+            || images.largest >= routing.sparse_text_full_page_image_coverage
+            || images.scan_like >= routing.stamped_scan_min_image_coverage)
 }
 
 struct Context<'a, 'f> {
@@ -1954,7 +1962,7 @@ mod tests {
     #[test]
     fn applies_the_page_raster_rule_like_the_worker_router() {
         let routing = routing();
-        let images = |count: usize, largest: f64, total: f64| ImageTotals { count, coverage: total, largest };
+        let images = |count: usize, largest: f64, total: f64| ImageTotals { count, coverage: total, largest, scan_like: 0.0 };
         assert!(is_raster_page(&routing, 0.0, &images(1, 0.9, 0.9)));
         assert!(is_raster_page(&routing, 8.0, &images(1, 0.6, 0.6)));
         assert!(is_raster_page(&routing, 25.0, &images(1, 0.9, 0.9)));
@@ -1966,6 +1974,12 @@ mod tests {
         assert!(!is_raster_page(&routing, 0.0, &images(1, 0.1, 0.1)));
         assert!(!is_raster_page(&routing, 0.0, &images(4, 0.1, 0.34)));
         assert!(is_raster_page(&routing, 0.0, &images(4, 0.1, 0.36)));
+        // Running heads beside two scanned pages on a spread: scan-like images that together hold half the page.
+        let scans = |scan_like: f64| ImageTotals { count: 2, coverage: 0.63, largest: 0.31, scan_like };
+        assert!(is_raster_page(&routing, 25.0, &scans(0.63)));
+        assert!(!is_raster_page(&routing, 25.0, &scans(0.0)));
+        assert!(!is_raster_page(&routing, 25.0, &scans(0.49)));
+        assert!(!is_raster_page(&routing, 30.0, &scans(0.63)));
     }
 
     #[test]

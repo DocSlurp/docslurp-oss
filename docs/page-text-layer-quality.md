@@ -27,6 +27,14 @@ city table matched the old single-pair Windows-1251 rule and scored 0.417 garble
 text; base64 appendices, PEM certificates, JWTs and part-number lists matched the old glyph-shift rule), so the sampled OCR
 cross-check decides them.
 
+A scan's invisible OCR layer gets one more check where page facts say it is one (text drawn invisibly over a page-sized
+image): **fragments**. With 20 or more tokens, of which fewer than 35 % are a run of three or more letters and digits or a
+number, the layer is `garbled` (`fragmentary-ocr-layer`). An OCR engine writes such a layer from a page it read turned
+upside down or on its side, and the page is then read from its image, where the orientation step turns it upright
+([image-orientation.md](image-orientation.md)). Over 588 extracted pages of public benchmark PDFs with 20 or more tokens,
+readable pages hold 49 % and above; the one upside-down scan held 24 %. The check never runs on a born-digital page, where
+a chart's axis labels read the same way.
+
 `suspect` never causes a paid read on its own. A consistent glyph substitution (a font whose code points were assigned in order of
 first use, so every mark the first layers look for is absent) is the case layer 4 exists for, and it is also the one case
 that needs the image to settle. The unchecked pages of a document take the sample's verdict when it is unanimous over at least

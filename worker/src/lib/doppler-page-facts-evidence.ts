@@ -10,11 +10,14 @@
  *   complete `images` list. Anything less is a refusal with a reason, and the caller keeps today's behaviour (no evidence);
  *   nothing is guessed or filled in.
  * - Same rules as the probes. Sparse pages, significant images and repeated page furniture follow page-image-evidence.ts and
- *   PAGE_RASTER_ROUTING; text-layer quality is assessed on the extracted page text, as the host does when it has no layer.
+ *   PAGE_RASTER_ROUTING. Text-layer quality is assessed on the extracted page text with its Markdown and HTML markup taken
+ *   out (`extractedPagePlainText`), and only an unreadable (`garbled`) layer is reported: see `garbledExtractedPages`.
  * - Never billing. Page counts stay the host's (pdfpagecount); the facts' own `pageCount` is never read. The per-page rows carry
  *   no size and no read, and no page charge reads page facts (page-base-fee.ts bills recorded reads only).
  */
-import { MIN_SIGNIFICANT_IMAGE_COVERAGE, MIN_SIGNIFICANT_IMAGE_PIXELS, SPARSE_PAGE_WORDS, pageEvidenceWordCount, type PageImageEvidence } from "./page-image-evidence.js";
+import { PAGE_RASTER_ROUTING, assessTextLayer } from "@docslurp/shared";
+
+import { MIN_SIGNIFICANT_IMAGE_COVERAGE, MIN_SIGNIFICANT_IMAGE_PIXELS, SPARSE_PAGE_WORDS, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "./page-image-evidence.js";
 import { dopplerPageFactsLowConfidence, type DopplerPageFacts, type DopplerPageFactsDocument } from "./doppler-page-facts.js";
 import { isFurnitureShare } from "./page-evidence.js";
 import { PAGE_FACTS_MAX_PAGES, plainTextBytes, type PageFactUpsert } from "../pipeline/page-facts.js";
@@ -79,6 +82,15 @@ function itemCoverage(item: CoveredPage["images"]["items"][number], page: Covere
   const [x0, y0, x1, y1] = item.bbox.map(clip) as [number, number, number, number];
   const boxShare = (Math.abs(x1 - x0) * Math.abs(y1 - y0)) / pageArea;
   return Math.max(0, Math.min(1, item.coverage, boxShare));
+}
+
+/**
+ * Scan-like as shared `scanLikeImage` judges a placed image: ink on paper rather than a photograph. A stencil mask
+ * (`imageMask`) is one bit per pixel by definition. An image whose stored size is unknown is not scan-like.
+ */
+function scanLikeItem(item: CoveredPage["images"]["items"][number]): boolean {
+  return item.imageMask || item.bpc === 1 || item.filter === "ccitt" || item.filter === "jbig2" ||
+    (typeof item.bytesPerPixel === "number" && item.bytesPerPixel <= PAGE_RASTER_ROUTING.scanLikeMaxBytesPerPixel);
 }
 
 /** Pages whose image listing the probe reads for furniture beyond the sparse pages (page-image-evidence.ts LISTING_SCOPE_PAGES). */
@@ -169,12 +181,90 @@ export function checkDopplerFactsEvidence(args: {
   return { ok: true, checked: { facts: args.facts!, pageCount: args.pageCount, pageTexts, ocrPages } };
 }
 
+/** Characters of a page the text-layer check reads at most (page-image-evidence.ts reads the same share of a layer). */
+const ASSESSED_PAGE_CHARS = 65_536;
+
+/**
+ * An extracted page as the text layer reads, for `assessTextLayer`: the converter's Markdown and HTML markup taken out
+ * (comments, image links, tags, table pipes and separator rows, heading, list and quote markers, emphasis, the backslash
+ * of an escaped mark). Only removes characters, so the punctuation share the check measures can only fall: a table or a
+ * formula is never called symbol soup for its markup. Linear in the text.
+ */
+export function extractedPagePlainText(markdown: string): string {
+  const bounded = markdown.length > ASSESSED_PAGE_CHARS ? markdown.slice(0, ASSESSED_PAGE_CHARS) : markdown;
+  return bounded
+    .replace(/<!--[^]*?(?:-->|$)/g, " ")
+    .replace(/!?\[([^\]\n]{0,400})\]\([^)\n]{0,2000}\)/g, "$1 ")
+    .replace(/<\/?[A-Za-z][^<>\n]{0,400}>/g, " ")
+    .replace(/^[ \t]*\|?[ \t:|-]*-[ \t:|-]*$/gm, " ")
+    .replace(/^[ \t]{0,3}(?:#{1,6}|[-*+]|>)[ \t]+/gm, "")
+    .replace(/\\([!-/:-@[-`{-~])/g, "$1")
+    .replace(/[|*_`]/g, " ");
+}
+
+/**
+ * An OCR layer that reads as fragments: of at least `minTokens` tokens, fewer than `maxWordShare` are a run of three or
+ * more letters and digits (a word, a part number) or a number. Measured 2026-12-21 over 588 extracted pages of public
+ * benchmark PDFs with 20 or more tokens (contracts, filings, forms, scans with an OCR layer): readable pages hold 0.49 and
+ * above, the one scan whose layer was written from the page turned upside down 0.24.
+ */
+export const FRAGMENTARY_OCR_LAYER = { minTokens: 20, maxWordShare: 0.35 } as const;
+/** The text-layer reason of a scan's OCR layer that reads as fragments (`fragmentaryOcrLayer`). */
+export const FRAGMENTARY_OCR_LAYER_REASON = "fragmentary-ocr-layer";
+
+const WORD_LIKE_TOKEN = /^[\p{P}\p{S}]*(?:[\p{L}\p{M}\p{N}]{3,}(?:-[\p{L}\p{M}\p{N}]+)*|\p{N}[\p{N}.,/:-]*)[\p{P}\p{S}]*$/u;
+
+/**
+ * Whether the text of a scan's OCR layer is fragments rather than words (`FRAGMENTARY_OCR_LAYER`): what an OCR engine
+ * writes when it reads a page turned on its side or upside down, or a scan too poor for it. Scripts written without
+ * spaces count as words (a run of three letters). `plain`: the page text without markup (`extractedPagePlainText`).
+ */
+export function fragmentaryOcrLayer(plain: string): boolean {
+  const tokens = plain.split(/\s+/u).filter(Boolean);
+  if (tokens.length < FRAGMENTARY_OCR_LAYER.minTokens) return false;
+  const words = tokens.filter((token) => WORD_LIKE_TOKEN.test(token)).length;
+  return words < tokens.length * FRAGMENTARY_OCR_LAYER.maxWordShare;
+}
+
+/**
+ * Pages whose extracted text is unreadable, by page number, with a `garbled` text-layer verdict:
+ * - `assessTextLayer` says `garbled` (unmapped glyphs, symbol soup, or letters far outside their script's pairs). A font
+ *   whose glyph codes map to the wrong characters extracts as such text although the page renders as prose, and nothing
+ *   else in the facts shows it: its glyphs all have a Unicode value;
+ * - a scan's invisible OCR layer (`text.invisibleOverFullPageImage`) that reads as fragments (`fragmentaryOcrLayer`).
+ *
+ * Read from the extracted text because the facts carry no layer text, under three limits that keep a table, a formula or
+ * OCR output from being called garbled:
+ * - markup is taken out first (`extractedPagePlainText`);
+ * - a page a model or the OCR engine read is skipped (its words came from the pixels, not the layer);
+ * - a `suspect` layer is not reported: nothing here can cross-check it, and unverified suspicion never authorizes a read.
+ */
+export function garbledExtractedPages(
+  pageTexts: readonly string[],
+  ocrPages: ReadonlySet<number> = new Set(),
+  facts?: DopplerPageFactsDocument,
+): Map<number, PageTextLayerEvidence> {
+  const garbled = new Map<number, PageTextLayerEvidence>();
+  for (const [index, text] of pageTexts.entries()) {
+    const pageNumber = index + 1;
+    if (ocrPages.has(pageNumber)) continue;
+    const plain = extractedPagePlainText(text);
+    const assessment = assessTextLayer(plain);
+    if (assessment.verdict === "garbled") {
+      garbled.set(pageNumber, { verdict: "garbled", reasons: assessment.reasons, source: "extracted" });
+    } else if (facts?.pages.get(pageNumber)?.text?.invisibleOverFullPageImage === true && fragmentaryOcrLayer(plain)) {
+      garbled.set(pageNumber, { verdict: "garbled", reasons: [FRAGMENTARY_OCR_LAYER_REASON], source: "extracted" });
+    }
+  }
+  return garbled;
+}
+
 /**
  * Page-image evidence for classify-route from facts that cover the document (`dopplerFactsCoverEvidence`), the same shape the
  * `pdfimages` probe writes: sparse pages (fewer than SPARSE_PAGE_WORDS words in the text layer, invisible OCR words
- * included, as `pdftotext` reads them) with their significant, non-repeated image totals. No text-layer verdict (the facts
- * carry no layer text). Null when the facts fail the check (`checkDopplerFactsEvidence`), or when no page needs evidence
- * (as the probe returns).
+ * included, as `pdftotext` reads them) with their significant, non-repeated image totals, and pages whose extracted text is
+ * unreadable (`garbledExtractedPages`), sparse or not, with a `garbled` text-layer verdict. Null when the facts fail the
+ * check (`checkDopplerFactsEvidence`), or when no page needs evidence (as the probe returns).
  */
 export function pageImageEvidenceFromDopplerFacts(args: {
   facts: DopplerPageFactsDocument | undefined;
@@ -190,19 +280,22 @@ export function pageImageEvidenceFromDopplerFacts(args: {
 export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts): PageImageEvidence[] | null {
   const { facts, pageCount } = checked;
   const sparse = [...facts.pages.values()].filter((page) => (page.text?.wordCount ?? 0) < SPARSE_PAGE_WORDS).map((page) => page.page);
-  if (sparse.length === 0) return null;
+  const garbled = garbledExtractedPages(checked.pageTexts, checked.ocrPages, facts);
+  if (sparse.length === 0 && garbled.size === 0) return null;
+  const evidencePages = [...new Set([...sparse, ...garbled.keys()])].sort((a, b) => a - b);
   // The probe's furniture rule and scope: significant placements only, over the pages it lists (the first 1,000, or up to the
   // last sparse page when that is later).
-  const scope = Math.min(Math.max(Math.max(...sparse), Math.min(pageCount, LISTING_SCOPE_PAGES)), pageCount);
+  const scope = Math.min(Math.max(evidencePages[evidencePages.length - 1]!, Math.min(pageCount, LISTING_SCOPE_PAGES)), pageCount);
   const repeated = repeatedSignificantObjects(facts, scope);
   const evidence = new Map<number, PageImageEvidence>();
-  for (const pageNumber of sparse.sort((a, b) => a - b)) {
+  for (const pageNumber of evidencePages) {
     const page = facts.pages.get(pageNumber) as CoveredPage;
     const words = page.text.wordCount;
     let imageCount = 0;
     let repeatedImageCount = 0;
     let coverage = 0;
     let largest = 0;
+    let scanLike = 0;
     for (const item of page.images.items) {
       // Significant as the probe judges a listed image: readable size in pixels and a placed share of the page.
       const share = significantShare(item, page);
@@ -211,6 +304,7 @@ export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts):
       imageCount += 1;
       coverage += share;
       largest = Math.max(largest, share);
+      if (scanLikeItem(item)) scanLike += share;
     }
     evidence.set(pageNumber, {
       pageNumber,
@@ -221,12 +315,12 @@ export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts):
       imageCount,
       imageCoverage: round(Math.min(1, coverage)),
       largestImageCoverage: round(Math.min(1, largest)),
+      scanLikeImageCoverage: round(Math.min(1, scanLike)),
       // Facts never read an image stream: its stored size is unknown, never zero.
       embeddedImageBytes: null,
+      ...(garbled.has(pageNumber) ? { textLayer: garbled.get(pageNumber)! } : {}),
     });
   }
-  // No text-layer verdict: the probe judges the PDF's own layer, which the facts do not carry, and judging the extracted
-  // Markdown or OCR text instead would call math, tables or OCR output garbled and authorize reads the probe never would.
   return [...evidence.values()].sort((a, b) => a.pageNumber - b.pageNumber);
 }
 

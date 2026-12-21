@@ -1,7 +1,10 @@
 import { decidePageRaster } from "@docslurp/shared";
 import { describe, expect, it } from "vitest";
 
-import { dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, pageFactRowsFromDopplerFacts, pageImageEvidenceFromDopplerFacts } from "./doppler-page-facts-evidence.js";
+import {
+  FRAGMENTARY_OCR_LAYER_REASON, dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, extractedPagePlainText, fragmentaryOcrLayer,
+  garbledExtractedPages, pageFactRowsFromDopplerFacts, pageImageEvidenceFromDopplerFacts,
+} from "./doppler-page-facts-evidence.js";
 import { parseDopplerPageFacts, type DopplerPageFactsDocument } from "./doppler-page-facts.js";
 import { buildPageImageEvidence, findSparsePages, summarizeImageListing } from "./page-image-evidence.js";
 import { buildPdfPageFacts } from "../pipeline/page-facts.js";
@@ -117,11 +120,98 @@ describe("Doppler page facts as page-image evidence", () => {
     expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 5, pageTexts: ["one"] })).toBeNull();
   });
 
-  it("gives no text-layer verdict (the facts carry no layer text) and nothing for a clean born-digital document", () => {
+  it("gives nothing for a clean born-digital document", () => {
     const clean = parse([docLine({ pageCount: 2 }), textPage(1), scanPage(2), runLine({ pagesEmitted: 2 })], 2);
     expect(pageImageEvidenceFromDopplerFacts({ facts: clean, pageCount: 2, pageTexts: ["Plain readable words here", "More readable words"] })).toBeNull();
-    // Markdown that reads as garbled (math, tables, OCR output) is never judged as if it were the PDF's layer.
-    expect(pageImageEvidenceFromDopplerFacts({ facts: clean, pageCount: 2, pageTexts: ["Plain readable words here", "\uFFFD".repeat(400)] })).toBeNull();
+  });
+
+  describe("unreadable extracted text", () => {
+    // MVIDIA handbook prose, and the same prose as a font whose glyph codes map 29 code points low extracts it
+    // ("Code" reads "&RGH"): every glyph has a Unicode value, so no font fact shows it.
+    const CLAUSE = "Section 4.2 of the MVIDIA handbook requires every bulk order of graphics processors and leather jackets to carry " +
+      "a shipping manifest signed by the export desk before the pallets leave the warehouse. The employee who signs the manifest " +
+      "confirms that the destination appears on the approved list and that the declared quantity matches the purchase order. ";
+    const PROSE = CLAUSE.repeat(3);
+    const shifted = (text: string) => Array.from(text, (char) => char === " " ? " " : String.fromCodePoint(char.codePointAt(0)! - 29)).join("");
+    const one = (pageFacts: Record<string, unknown>) => parse([docLine({ pageCount: 1 }), pageFacts, runLine({ pagesEmitted: 1 })], 1);
+    const build = (pageFacts: Record<string, unknown>, text: string, ocrPages?: ReadonlySet<number>) =>
+      pageImageEvidenceFromDopplerFacts({ facts: one(pageFacts), pageCount: 1, pageTexts: [text], ...(ocrPages ? { ocrPages } : {}) });
+
+    it("reports a page of shifted glyph codes as garbled, though it is not sparse, and routing reads it", () => {
+      const evidence = build(page(1, 410, []), `# ${shifted(PROSE)}`);
+      expect(evidence).toEqual([expect.objectContaining({ pageNumber: 1, wordCount: 410, textLayer: { verdict: "garbled", reasons: ["implausible-letter-pairs"], source: "extracted" } })]);
+      const decision = decidePageRaster({ nativeWords: 410, images: { count: 0, coverage: 0, largestCoverage: 0 }, textLayer: evidence![0]!.textLayer! });
+      expect(decision).toMatchObject({ read: true, kind: "garbled-text-layer" });
+      // The same page as it should extract: no evidence at all.
+      expect(build(page(1, 410, []), `# ${PROSE}`)).toBeNull();
+    });
+
+    it("reports symbol soup and unmapped glyphs", () => {
+      const soup = Array.from({ length: 120 }, (_, i) => "!\"#$%&'()*+,-./:;<=>?@"[i % 22]).join(" ");
+      expect(build(page(1, 410, []), soup)?.[0]?.textLayer).toMatchObject({ verdict: "garbled", reasons: ["symbol-soup"] });
+      expect(build(page(1, 410, []), "\uFFFD".repeat(400))?.[0]?.textLayer).toMatchObject({ verdict: "garbled", reasons: ["unmapped-glyphs"] });
+    });
+
+    it("never judges a page a model or the OCR engine read", () => {
+      expect(build(page(1, 410, []), shifted(PROSE), new Set([1]))).toBeNull();
+    });
+
+    it("does not call tables, numbers, formulas or code garbled for their markup", () => {
+      const row = (cells: string[]) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`;
+      const html = `<table>\n<tbody>\n${Array.from({ length: 30 }, (_, i) => row([`(${i},204.50)`, `$${i}8,113.07`, `${i}.4%`, `-`])).join("\n")}\n</tbody>\n</table>`;
+      const pipes = ["| Item | Qty | Unit | Total |", "| --- | ---: | :---: | --- |",
+        ...Array.from({ length: 30 }, (_, i) => `| GPU-${i} | ${i + 1} | $1,499.00 | $${(i + 1) * 1499}.00 |`)].join("\n");
+      const formulas = Array.from({ length: 30 }, (_, i) => `$$ x\\_{${i}} = \\frac{-b \\pm \\sqrt{b^{2} - 4ac}}{2a} $$`).join("\n\n");
+      const code = Array.from({ length: 30 }, (_, i) => `    if (order[${i}].qty >= 4 && !manifest?.signed) { throw new Error(\`hold #${i}\`); }`).join("\n");
+      for (const text of [html, pipes, formulas, code]) {
+        expect(garbledExtractedPages([text]).size).toBe(0);
+        expect(build(page(1, 410, []), text)).toBeNull();
+      }
+    });
+
+    it("takes markup out of the text it judges, and only removes characters", () => {
+      expect(extractedPagePlainText("## Title\n\n- one\n> two\n\n| a | b |\n| --- | ---: |\n| 1 | 2 |\n\n<td colspan=\"2\">x</td> ![logo](a.png) [link](https://docslurp.io) **bold** 3ROLF\\\\ <!-- note -->")
+        .replace(/\s+/g, " ").trim()).toBe("Title one two a b 1 2 x logo link bold 3ROLF\\");
+      const hostile = `${"<".repeat(50_000)}${"[".repeat(50_000)}${"<!--".repeat(20_000)}`;
+      const started = Date.now();
+      expect(extractedPagePlainText(hostile).length).toBeLessThanOrEqual(65_536);
+      expect(Date.now() - started).toBeLessThan(2_000);
+    });
+
+    it("reports a scan's OCR layer that reads as fragments, and only on such a scan", () => {
+      // What an OCR engine wrote from a slide turned upside down: stray letters and marks, hardly a word.
+      const fragments = "Iii.. 0 .5 ..Q ·- +... 0 oO u 0 a t'I - ts 0 1 ...C o' E t:: t'I g QJ QJ E §N) a Mu c! e llliiiiiiii .f t:: ' .. ~· ·-e 08 t:: ' •• Lu N) t";
+      expect(fragmentaryOcrLayer(fragments)).toBe(true);
+      expect(fragmentaryOcrLayer(PROSE)).toBe(false);
+      // Too few tokens to judge, numbers, and a script written without spaces are not fragments.
+      expect(fragmentaryOcrLayer("a b c d e f")).toBe(false);
+      // Part numbers and order lines are words: letters and digits together, hyphenated or not.
+      expect(fragmentaryOcrLayer(Array.from({ length: 40 }, (_, i) => `RTX${i} GPU-40${i} x${i + 100}`).join(" "))).toBe(false);
+      expect(fragmentaryOcrLayer(Array.from({ length: 40 }, (_, i) => `${i}.50`).join(" "))).toBe(false);
+      expect(fragmentaryOcrLayer(Array.from({ length: 40 }, () => "出口管制 适用于 云销售").join(" "))).toBe(false);
+      const layered = scanPage(1, { geometry: LETTER });
+      const evidence = build(layered, fragments);
+      expect(evidence?.[0]).toMatchObject({ pageNumber: 1, wordCount: 300, largestImageCoverage: 1, textLayer: { verdict: "garbled", reasons: [FRAGMENTARY_OCR_LAYER_REASON], source: "extracted" } });
+      // The same scan with a readable layer, and the same fragments on a born-digital page (a chart's axis labels): nothing.
+      expect(build(layered, PROSE)).toBeNull();
+      expect(build(page(1, 410, []), fragments)).toBeNull();
+    });
+  });
+
+  it("measures the share of a sparse page its scan-like images cover (bilevel, stencil, fax, ink-like), not photographs", () => {
+    const LEFT: Drawn = { px: [2273, 3300], dpi: 350, bbox: [30, 60, 290, 760], obj: 9, mask: true };
+    const RIGHT: Drawn = { px: [2273, 3300], dpi: 350, bbox: [322, 60, 582, 760], obj: 14, mask: true };
+    const PHOTO: Drawn = { px: [1600, 1200], dpi: 200, bbox: [30, 60, 582, 500], obj: 15 };
+    const one = (images: Drawn[]) => pageImageEvidenceFromDopplerFacts({
+      facts: parse([docLine({ pageCount: 1 }), page(1, 25, images), runLine({ pagesEmitted: 1 })], 1), pageCount: 1, pageTexts: ["Part 6 Financial data"],
+    })![0]!;
+    const spread = one([LEFT, RIGHT]);
+    expect(spread).toMatchObject({ wordCount: 25, imageCount: 2, imageCoverage: 0.751, largestImageCoverage: 0.3755, scanLikeImageCoverage: 0.751 });
+    expect(decidePageRaster({ nativeWords: spread.wordCount, images: { count: spread.imageCount, coverage: spread.imageCoverage, largestCoverage: spread.largestImageCoverage, scanLikeCoverage: spread.scanLikeImageCoverage } }))
+      .toMatchObject({ read: true, kind: "raster", signals: ["ocr-authorized:scan-images-with-sparse-text"] });
+    const photo = one([PHOTO]);
+    expect(photo.scanLikeImageCoverage).toBe(0);
+    expect(decidePageRaster({ nativeWords: 25, images: { count: 1, coverage: photo.imageCoverage, largestCoverage: photo.largestImageCoverage, scanLikeCoverage: 0 } })).toMatchObject({ read: false });
   });
 
   it("counts furniture as the probe does: significant placements only (a small icon elsewhere does not make a scan furniture)", () => {
