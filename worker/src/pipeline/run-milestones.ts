@@ -212,7 +212,7 @@ export function recordDocumentStageFailure(stage: string, code: string | undefin
 }
 
 /** Local strategy transitions only. Activity redelivery is tracked by Temporal. */
-export function recordStrategyOutcome(stage: string, outcome: "attempt_failed" | "scheduled" | "recovered" | "exhausted" | "interrupted", workload: Workload): void {
+export function recordStrategyOutcome(stage: string, outcome: "attempt_failed" | "scheduled" | "recovered" | "exhausted" | "infrastructure_exhausted" | "interrupted", workload: Workload): void {
   recordPipelineTelemetry("document.stage.strategy", 1, { stage: metricStage(stage), outcome, workload });
 }
 

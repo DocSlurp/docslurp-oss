@@ -95,9 +95,16 @@ function asApplicationFailure(error: unknown, type: string, nonRetryable: boolea
   });
 }
 
-/** Infrastructure interruption: retryable, short delay, never an ordinary attempt. */
-export function interruptionFailure(error: unknown): ApplicationFailure {
-  return asApplicationFailure(error, WORKER_INTERRUPTED, false, { nextRetryDelay: INTERRUPTION_RETRY_DELAY_MS });
+/**
+ * Infrastructure interruption: retryable, never an ordinary attempt. Work leaving a worker (shutdown, quarantine, a
+ * dropped connection) retries after a short fixed delay, since another worker can take it at once. An OCR outage is not
+ * cured by moving: it keeps the activity's own retry policy, whose backoff gives the outage minutes, not seconds, to pass.
+ */
+export function interruptionFailure(error: unknown, context: { shuttingDown?: () => boolean } = {}): ApplicationFailure {
+  const outage = findOcrInfrastructureError(error) !== null
+    && !findWorkerQuarantinedError(error)
+    && !(context.shuttingDown ?? isWorkerShuttingDown)();
+  return asApplicationFailure(error, WORKER_INTERRUPTED, false, outage ? {} : { nextRetryDelay: INTERRUPTION_RETRY_DELAY_MS });
 }
 
 /** A command whose processes may outlive it: final, never retried on another worker. */

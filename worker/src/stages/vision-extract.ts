@@ -23,6 +23,7 @@ import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
+import { errorCauseCode, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
 import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
@@ -2245,8 +2246,11 @@ export class VisionExtractStage implements Stage {
           stage: this.name, ...(signal ? { signal } : {}) });
       } catch (error) {
         if (recogniserOnly) rethrowIfTeardown(error);
-        if (signal?.aborted || error instanceof OcrInfrastructureError || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
-        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} reason=${toError(error).message.slice(0, 300)}`);
+        // An OCR boundary that could not run is retried; on the stage's last attempt its pages are skipped as failed
+        // (the document keeps its other pages) instead of failing the stage.
+        const exhausted = !recogniserOnly && ocrInfrastructureExhausted(error);
+        if (signal?.aborted || (error instanceof OcrInfrastructureError && !exhausted) || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
+        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${toError(error).message.slice(0, 300)}`);
         for (const page of batch) skip(page, "failed");
         continue;
       }

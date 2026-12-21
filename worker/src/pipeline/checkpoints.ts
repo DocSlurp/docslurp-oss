@@ -1,4 +1,4 @@
-import { findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
+import { errorCauseCode, findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
 import { cleanOcrCheckpoint } from "../ocr/checkpoint.js";
 import { trustedDocumentFailure } from "../lib/trusted-document-failure.js";
 import { disposePendingAssetLedger } from "../db/document-asset-ledger.js";
@@ -13,7 +13,8 @@ import { createHash } from "node:crypto";
 import type { Document } from "../models.js";
 import { runWithPerfContext } from "../lib/perf-context.js";
 import { latchedTeardownError, watchSandboxInfrastructure } from "../sandbox/session-context.js";
-import { SANDBOX_INFRASTRUCTURE_RETRIES, SandboxRepeatedFailureError } from "../sandbox/types.js";
+import { SANDBOX_INFRASTRUCTURE_RETRIES, SandboxRepeatedFailureError, findSandboxInfrastructureError } from "../sandbox/types.js";
+import { findCommandTeardownError } from "../sandbox/teardown-breaker.js";
 import { findQuarantinedSourceError } from "../sandbox/source-quarantine.js";
 import { assertParseSourceDecided } from "../lib/parse-source.js";
 import { noteWorkProgress } from "../lib/work-progress.js";
@@ -54,8 +55,10 @@ export async function runDocuments<T>(
         results[i] = await fn(doc);
       } catch (error) {
         // Let active peers commit before Temporal resumes the stage. Stop assigning new
-        // documents, and keep unrelated failures (including teardown) on their normal path.
-        if (!findOcrInfrastructureError(error)) throw error;
+        // documents, and keep unrelated failures on their normal path. A teardown failure
+        // ends the activity at once: this worker's processes may still be running.
+        if (findCommandTeardownError(error) || latchedTeardownError()) throw error;
+        if (!findOcrInfrastructureError(error) && !findSandboxInfrastructureError(error)) throw error;
         interrupted ??= { error };
       }
     }
@@ -541,8 +544,9 @@ export async function runDocumentStage(
 
       // A quarantined source fails the Document at once: another strategy would only try again.
       // So does a document over its sandbox strike limit: another strategy would break another VM.
+      // And one whose OCR never became available: another strategy is another reader, not the read that was asked for.
       if (!hasRemainingAttempts(attempt) || !isDocumentLevelFailure(error, signal) || findQuarantinedSourceError(error)
-        || error instanceof SandboxRepeatedFailureError) {
+        || error instanceof SandboxRepeatedFailureError || findOcrInfrastructureError(error)) {
         break;
       }
       recordStrategyOutcome(stageName, "scheduled", runWorkload(state.run));
@@ -565,7 +569,7 @@ export async function runDocumentStage(
     recordStrategyOutcome(stageName, "interrupted", runWorkload(state.run));
     console.warn(
       `[checkpoint-debug] document=${document.id} stage=${stageName} ` +
-        `interrupted=true reason=${finalMessage} signalAborted=${signal?.aborted === true}`,
+        `interrupted=true cause=${errorCauseCode(cause)} reason=${finalMessage} signalAborted=${signal?.aborted === true}`,
     );
     // Still checkpoint what the attempt spent: provider calls already made are
     // billed even though the Document reruns, and stage-execution's
@@ -584,6 +588,15 @@ export async function runDocumentStage(
   }
 
   if (attempts > 1 && !retry) recordStrategyOutcome(stageName, "exhausted", runWorkload(state.run));
+  // OCR that never became available through the stage's retries: the Document fails as retryable infrastructure,
+  // on its own. One line per Document, so the outage and what it cost are countable.
+  if (findOcrInfrastructureError(cause)) {
+    recordStrategyOutcome(stageName, "infrastructure_exhausted", runWorkload(state.run));
+    console.error(
+      `[ocr] document-infrastructure-exhausted run=${state.run.id} document=${document.id} stage=${stageName} ` +
+        `cause=${errorCauseCode(cause)} decision=document-failed-retryable reason=${finalMessage.slice(0, 300)}`,
+    );
+  }
   // All strategies exhausted on the Document's own input.
   console.error(
     `[checkpoint-error] document=${document.id} stage=${stageName} ` +

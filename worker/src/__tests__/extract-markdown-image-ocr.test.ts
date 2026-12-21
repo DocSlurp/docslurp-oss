@@ -1,3 +1,4 @@
+import { runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -611,6 +612,19 @@ describe("image documents are read by the OCR extractor", () => {
     } finally { await h.cleanup(); error.mockRestore(); }
   });
 
+  it("on the stage's last attempt an image whose OCR boundary still cannot run fails alone; no other reader stands in", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const h = await harness({ format: "image" });
+    h.runner.run.mockRejectedValue(new Error("vm create failed: capacity"));
+    try {
+      await runWithOcrFinalAttempt(true, () => h.stage.run(h.state));
+      expect(h.checkpoint()?.status).toBe("failed");
+      expect(h.attempted).not.toContain("image-textless");
+      expect(h.richIds()).toEqual([]);
+    } finally { await h.cleanup(); error.mockRestore(); }
+  });
+
   it("fails an image whose OCR result is malformed", async () => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     const h = await harness({ format: "image" });
@@ -924,6 +938,23 @@ describe("scanned PDF pages are filled by the OCR engine", () => {
         // The third batch was checked with both batches still in flight, before either was buffered, and refused.
         expect(funded.checks).toEqual([batchCredits, pageCredits("ocr", OCR_PDF_BATCH_PAGES * 2), pageCredits("ocr", OCR_PDF_BATCH_PAGES * 3)]);
       } finally { await h.cleanup(); }
+    });
+
+    it("on the stage's last attempt a batch whose VM still cannot run fails only its pages; the document keeps the rest", async () => {
+      vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+      vi.stubEnv("DOCSLURP_OCR_DOC_PARALLEL", "3");
+      vi.stubEnv("DOCSLURP_OCR_MAX_CONCURRENT", "12");
+      const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+      const pageCount = OCR_PDF_BATCH_PAGES * 6;
+      const h = await harness({ format: "pdf", pageCount, extract: scanText(pageCount) });
+      const stats = track(h, 20, (job) => job.pages![0] === 1 ? new Error("vm create failed: capacity") : null);
+      try {
+        await runWithOcrFinalAttempt(true, () => h.stage.run(h.state));
+        expect(stats.order).toHaveLength(6);
+        expect(h.checkpoint()?.status).not.toBe("failed");
+        expect(h.richEvents()).toHaveLength(OCR_PDF_BATCH_PAGES * 5); // the failed batch is never charged
+        expect(error.mock.calls.some(([line]) => /scanned-pages-failed .*infrastructureExhausted=true/.test(String(line)))).toBe(true);
+      } finally { await h.cleanup(); error.mockRestore(); }
     });
 
     it("lets batches in flight finish (charged once, kept for the retry) before an infrastructure failure fails the activity", async () => {
