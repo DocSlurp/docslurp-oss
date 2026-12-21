@@ -565,9 +565,38 @@ export async function readPageImagesWithProvider(
 type OcrReadOptions = Pick<PageImageReadUse, "ocrWarmMinPages" | "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
 const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reader" } as const;
 
+/** A recogniser read of at least this many words at this mean confidence is evidence of what the page holds. */
+export const READER_GUARD_MIN_WORDS = 50;
+export const READER_GUARD_MIN_CONFIDENCE = 0.9;
+/**
+ * A reader text holding less than this share of those words dropped part of the page. Measured 2026-12-21 on 67 uploaded
+ * images the reader read: the four that held 22%, 72%, 85% and 85% all scored below the recogniser's read, and every
+ * other read held at least 90%.
+ */
+export const READER_MIN_RECOGNISED_WORD_SHARE = 0.88;
+
+const guardWords = (text: string): string[] => text.replace(/<[^>]*>/g, " ").normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/**
+ * False when the reader's text lost a large share of the words a confident recogniser read on the same frame. Words count
+ * with their multiplicity and in any order, so a reader that reorders, reformats or adds text is never refused here.
+ */
+export function readerKeepsRecognisedWords(page: Pick<OcrPageRead, "text" | "meanConfidence">, read: string): boolean {
+  const recognised = guardWords(page.text);
+  if (recognised.length < READER_GUARD_MIN_WORDS || (page.meanConfidence ?? 0) < READER_GUARD_MIN_CONFIDENCE) return true;
+  const left = new Map<string, number>();
+  for (const word of guardWords(read)) left.set(word, (left.get(word) ?? 0) + 1);
+  let shared = 0;
+  for (const word of recognised) {
+    const count = left.get(word) ?? 0;
+    if (count > 0) { shared += 1; left.set(word, count - 1); }
+  }
+  return shared / recognised.length >= READER_MIN_RECOGNISED_WORD_SHARE;
+}
+
 /**
  * Read the outcome's candidate pages (each OCR'd page with a kept boundary PNG) with `provider`, replacing a page's text
- * (in `outcome.pages`) when the reader returned Markdown. Replaced pages leave hosted escalation candidacy; every other
+ * (in `outcome.pages`) when the reader returned Markdown that keeps the recogniser's words. Replaced pages leave hosted escalation candidacy; every other
  * page is left as the recogniser read it.
  */
 export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, options: OcrReadOptions = {}): Promise<PageReaderSummary> {
@@ -582,6 +611,8 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
   return await readPageImagesWithProvider(inputs, provider, ctx, {
     ...OCR_READ_USE,
     ...options,
+    // A page keeps the recogniser's text when the reader dropped a large share of it (counted with the empty reads).
+    acceptsText: (text, input) => options.acceptsText?.(text, input) !== false && readerKeepsRecognisedWords(byInput.get(input)!, text),
     onRead(input, read) {
       const page = byInput.get(input)!;
       page.text = read.text;

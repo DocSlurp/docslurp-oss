@@ -15,7 +15,7 @@ import type { OcrPageRead, OcrReadOutcome } from "../engine.js";
 import type { HostedOcrReader } from "../hosted-reader.js";
 import { assertOcrConfiguration } from "../mode.js";
 import {
-  assertOcrPageReaderConfiguration, DEFAULT_OCR_PAGE_READER_MAX_PAGES, ocrPageReaderMaxPages, ocrPageReaderMode, readPagesWithProvider, validatePageReadResults,
+  assertOcrPageReaderConfiguration, readerKeepsRecognisedWords, DEFAULT_OCR_PAGE_READER_MAX_PAGES, ocrPageReaderMaxPages, ocrPageReaderMode, readPagesWithProvider, validatePageReadResults,
   readOcrPagesWithConfiguredReader, MAX_PAGE_READER_TOKENS_PER_PAGE, PAGE_READER_MAX_RELEASES_PER_ORG_DAY, pageReaderPagesRemaining, readPageImagesWithProvider,
   resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
 } from "../page-reader.js";
@@ -371,6 +371,29 @@ describe("InMemoryPageReaderOrgBudget.releaseUnused", () => {
   });
 });
 
+describe("readerKeepsRecognisedWords", () => {
+  const manifest = Array.from({ length: 12 }, (_value, row) => `Pallet ${row + 1} MVIDIA GPU crate serial ${4400 + row} dock ${row % 3} cleared`).join("\n");
+  const page = { text: manifest, meanConfidence: 0.97 };
+
+  it("keeps a read that reorders, reformats or adds to the recogniser's words", () => {
+    const table = "| Pallet | Item | Serial | Dock | Status |\n|---|---|---|---|---|\n" +
+      manifest.split("\n").reverse().map((line) => `| ${line.replace(/ /g, " | ")} |`).join("\n") + "\n\nSigned by the leather-jacket procurement desk.";
+    expect(readerKeepsRecognisedWords(page, table)).toBe(true);
+    expect(readerKeepsRecognisedWords(page, manifest.toUpperCase().replace(/PALLET/g, "<b>Pallet</b>"))).toBe(true);
+  });
+
+  it("refuses a read that dropped a large share of a confident recogniser's words", () => {
+    expect(readerKeepsRecognisedWords(page, manifest.split("\n").slice(0, 8).join("\n"))).toBe(false);
+    expect(readerKeepsRecognisedWords(page, "# Shipping manifest")).toBe(false);
+  });
+
+  it("does not judge the reader against a short or unsure recogniser read", () => {
+    expect(readerKeepsRecognisedWords({ text: manifest, meanConfidence: 0.71 }, "# Shipping manifest")).toBe(true);
+    expect(readerKeepsRecognisedWords({ text: manifest, meanConfidence: null }, "# Shipping manifest")).toBe(true);
+    expect(readerKeepsRecognisedWords({ text: "Pallet 1 MVIDIA GPU crate", meanConfidence: 0.99 }, "# Other")).toBe(true);
+  });
+});
+
 describe("readPagesWithProvider", () => {
   it("replaces read pages, clears their escalation, records usage at 0 credits and logs ai-usage", async () => {
     const state = runState();
@@ -395,6 +418,20 @@ describe("readPagesWithProvider", () => {
     expect(state.usageLedger.pageChargeClass("doc-1", 1)).toBe("ocr");
     expect(state.usageLedger.snapshot().filter((event) => event.metric === "ingest-page-ocr" && event.metadata?.pageNumber === 1).map((event) => event.id)).toEqual(["ocr:run-1:doc-1:1"]);
     expect(state.usageLedger.richPagesCharged("doc-1", 1)).toBe(0);
+  });
+
+  it("keeps a confident recogniser read when the reader dropped most of its words", async () => {
+    const state = runState();
+    const manifest = Array.from({ length: 12 }, (_value, row) => `Pallet ${row + 1} MVIDIA GPU crate serial ${4400 + row} dock ${row % 3} cleared`).join("\n");
+    const outcome = await outcomeWith([{ pageNumber: 1, text: manifest }, { pageNumber: 2, text: manifest }]);
+    for (const page of outcome.pages) page.meanConfidence = 0.97;
+    const partial = reader(async (job) => ({
+      results: job.pages.map((page, index) => ({ key: page.key, status: "read" as const, markdown: index === 0 ? "# Shipping manifest" : `# Shipping manifest\n\n${manifest}`, inputTokens: 1, outputTokens: 1 })),
+      usage: [],
+    }));
+    const summary = await readPagesWithProvider(outcome, partial, ctx(state));
+    expect(summary).toMatchObject({ attempted: 2, replaced: 1, empty: 1 });
+    expect(outcome.pages.map((page) => [page.text.startsWith("# Shipping manifest"), page.recogniser])).toEqual([[false, "multi"], [true, "page-reader:test-page-reader"]]);
   });
 
   it("bounds estimated startup to the provider charge and drops untrusted fields", async () => {
