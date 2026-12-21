@@ -16,11 +16,13 @@ import { OCR_DEFAULT_MAX_FRAMES, readWithOcr, type OcrReadOutcome } from "./engi
 import { escalateOcrPages, type EscalationSummary } from "./escalation.js";
 import { HOSTED_OCR_MAX_BYTES, HOSTED_OCR_MIME_TYPES, HostedOcrSkipped, ocrEscalationEnabled, type HostedOcrReader } from "./hosted-reader.js";
 import { imageTooManyFramesError } from "./image-frames.js";
-import { recordOcrReads } from "./ledger.js";
+import { pageReaderReadyNow, pageReaderWarmPolicy } from "./page-reader-warm.js";
+import { recordOcrCompute, recordOcrReads } from "./ledger.js";
 import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import { OcrRefusedError, resolveOcrMode } from "./mode.js";
 import { ladderForbidsVision } from "@docslurp/shared";
-import { autoImageReaderFor, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
+import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import { autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
 
 export interface OcrDocumentInput {
   runner: Pick<CommandRunner, "run" | "sandboxedOcrRead" | "localOcrRead">;
@@ -156,9 +158,12 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       stage: input.stage, kind: input.kind, replay: reused,
     });
     // The page reader reads first, in its own VM; a page it read leaves escalation, the rest keep the recogniser's text.
-    const pageReader = pageReaderMode === "off" ? null : await readOcrPagesWithConfiguredReader(outcome, {
+    let pageReader = pageReaderMode === "off" ? null : await readOcrPagesWithConfiguredReader(outcome, {
       autoImage, state: input.state, documentId: input.documentId, ...(input.signal ? { signal: input.signal } : {}),
     }, env);
+    if (!reused && autoImage && pageReader?.skipped["image-refused"] && pageReader.attempted === 0) {
+      pageReader = await retryOversizedImage(input, outcome, env, checkpoint) ?? pageReader;
+    }
     const escalation = input.hostedReader && hostedEscalation && outcome.pages.some((page) => page.escalation)
       ? await escalateOcrPages(outcome, input.hostedReader, input.documentId, input.signal)
       : null;
@@ -192,6 +197,78 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
     };
   } finally {
     await outcome?.dispose();
+  }
+}
+
+/**
+ * One smaller render of a single uploaded image whose VM PNG was too large to send. PNG size varies with
+ * detail, so scale by the observed byte ratio with 10% edge headroom. The normal reader checks still apply.
+ * Only a successful model read replaces text. Keep the original OCR, dimensions, rulings and rendition otherwise.
+ */
+async function retryOversizedImage(
+  input: OcrDocumentInput,
+  original: OcrReadOutcome,
+  env: NodeJS.ProcessEnv,
+  checkpoint: Awaited<ReturnType<typeof baseOcrCheckpoint>> | null,
+): Promise<PageReaderSummary | null> {
+  const first = original.pages[0];
+  if (input.kind !== "image" || input.pages || original.mode !== "vm" || original.pages.length !== 1 ||
+      first?.pageNumber !== 1 || !first.image || !first.sourceWidth || !first.sourceHeight) return null;
+  const provider = autoImageReaderFor(input.state.run, env);
+  if (!provider) return null;
+  const { maxBytes, maxLongEdgePx } = pageReaderImageBounds(provider);
+  const edge = Math.max(first.image.width, first.image.height);
+  const file = await lstat(first.image.imagePath).catch(() => null);
+  if (!file?.isFile() || file.size <= maxBytes) return null;
+  const target = Math.floor(Math.min(maxLongEdgePx, edge * Math.sqrt(maxBytes / file.size) * 0.9));
+  // Avoid discarding small print on dense images just to meet a byte limit.
+  if (target < 1200 || target >= edge || target >= ocrMaxLongEdge(env)) return null;
+
+  const { documentId, state, signal } = input;
+  signal?.throwIfAborted();
+  const run = state.run;
+  if (pageReaderWarmPolicy(provider, env) && (!run?.orgId || !pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]"))) return null;
+  let smaller: OcrReadOutcome;
+  try {
+    smaller = await readWithOcr(input.runner, {
+      source: input.source, kind: "image", maxFrames: 1, keepFrames: "all", escalation: false,
+      ...(input.languageSetting ? { languageSetting: input.languageSetting } : {}),
+      ...(signal ? { signal } : {}), env: { ...env, DOCSLURP_OCR_MAX_LONG_EDGE: String(target) },
+    });
+  } catch (error) {
+    rethrowIfTeardown(error);
+    if (signal?.aborted) throw error;
+    console.warn(`[ocr] reader resize failed document=${documentId}; keeping original OCR`);
+    return null;
+  }
+  try {
+    recordOcrCompute(state.usageLedger, documentId, smaller, input, []);
+    const page = smaller.pages[0];
+    if (smaller.mode !== "vm" || smaller.truncatedFrames || smaller.pages.length !== 1 || page?.pageNumber !== 1 ||
+        !page.image || page.sourceWidth !== first.sourceWidth || page.sourceHeight !== first.sourceHeight) return null;
+    // A publication retry replays the original recogniser result with the smaller VM PNG. It never runs
+    // OCR again, even when this attempt could not fit the frame. No model response enters this checkpoint.
+    try {
+      await checkpoint?.save({ ...original, pages: [{ ...first, image: page.image }] });
+    } catch (error) {
+      rethrowIfTeardown(error);
+      signal?.throwIfAborted();
+      // The first checkpoint is durable. Do not make a reader call we cannot replay.
+      console.warn(`[ocr] resized checkpoint unavailable document=${documentId}, keeping original OCR`);
+      return null;
+    }
+    const result = await readOcrPagesWithConfiguredReader(smaller, {
+      autoImage: true, state, documentId, ...(signal ? { signal } : {}),
+    }, env);
+    if (result?.replaced === 1) {
+      first.text = page.text;
+      first.recogniser = page.recogniser;
+      first.escalation = null;
+    }
+    console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${result?.replaced ?? 0}`);
+    return result;
+  } finally {
+    await smaller.dispose();
   }
 }
 

@@ -27,7 +27,13 @@ export function recordOcrReads(ledger: OcrLedger, documentId: string, outcome: O
     ledger.chargeOcrPage({ documentId, pageNumber: page.pageNumber, readBy: "page-ocr", model: `ppocr:${page.recogniser}` });
     charged.push(page.pageNumber);
   }
-  if (context.replay) return charged;
+  if (!context.replay) recordOcrCompute(ledger, documentId, outcome, context, charged);
+  return charged;
+}
+
+/** A smaller VM render for the page reader consumes compute, but charges no additional customer pages. */
+export function recordOcrCompute(ledger: Pick<OcrLedger, "enqueue">, documentId: string, outcome: OcrReadOutcome,
+  context: { stage: string; kind: "image" | "pdf" }, charged: number[]): void {
   ledger.enqueue({
     provider: outcome.mode === "vm" ? `ocr-vm:${outcome.engine}` : "ocr-local-sandbox",
     model: "ppocr-v6-small",
@@ -54,5 +60,4 @@ export function recordOcrReads(ledger: OcrLedger, documentId: string, outcome: O
       escalationCandidates: outcome.pages.filter((page) => page.escalation).map((page) => ({ page: page.pageNumber, reason: page.escalation!.reason })),
     },
   });
-  return charged;
 }

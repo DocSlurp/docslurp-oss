@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -905,6 +905,98 @@ describe("ocrDocument with the page reader", () => {
       expect(state.usageLedger.snapshot().filter(e => e.metric === "ingest-page-ocr")).toHaveLength(n);
       expect(state.usageLedger.snapshot().some(e => e.metric === "ingest-page-rich")).toBe(false);
     });
+
+    async function oversizedFrame(scenario: "warm-off" | "ready" | "cold" | "dense" | "storage" | "replay" | "ok" | "large" | "failed" | "wrong-source" | "truncated" | "multi" | "budget" | "declined") {
+      const state = runState({ pipeline });
+      const scan = reader(scenario === "declined" ? async job => ({
+        results: job.pages.map(p => ({ key: p.key, status: "failed" as const, reason: "capacity" })), usage: [],
+      }) : echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1,
+        ...(["cold", "warm-off", "ready"].includes(scenario) ? {
+          warm: { minPages: 2, start: vi.fn(), status: () => scenario === "ready" ? { state: "ready" as const } : { state: "none" as const } },
+        } : {}) });
+      registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "scan", autoScanPageImageReader: scan });
+      const { runner, jobs } = fakeOcrRunner(job => (scenario === "multi" ? [1, 2] : [1]).map(frame => ({
+        frame, image: true, text: job.maxLongEdge === 2000 ? "original" : "smaller",
+      })));
+      const first = runner.run.getMockImplementation()!;
+      runner.run.mockImplementation(async plan => {
+        const job = plan.sandboxedOcr!;
+        const small = job.maxLongEdge < 2000;
+        if (small && scenario === "failed") throw new Error("VM unavailable");
+        const reply = await first(plan);
+        const raw = JSON.parse(await readFile(job.output, "utf8"));
+        for (const frame of raw.frames) {
+          frame.width = job.maxLongEdge;
+          frame.height = Math.floor(frame.width / 2);
+          frame.sourceWidth = small && scenario === "wrong-source" ? 2500 : 2400;
+          frame.sourceHeight = 1200;
+          const payload = small && scenario !== "large" ? 0 : (scenario === "dense" ? 4 : 2) * scan.maxImageBytes;
+          await writeFile(path.join(job.imageDir, frame.image), Buffer.concat([pngHeader(frame.width, frame.height), Buffer.alloc(payload)]));
+        }
+        raw.truncatedFrames = small && scenario === "truncated";
+        await writeFile(job.output, JSON.stringify(raw));
+        return reply;
+      });
+      const objects = new Map<string, Buffer>();
+      const checkpointStorage = {
+        getBytes: async (key: string) => {
+          const bytes = objects.get(key);
+          if (!bytes) throw Object.assign(new Error("absent"), { name: "NoSuchKey" });
+          return bytes;
+        },
+        putBytes: async (key: string, bytes: Uint8Array) => { if (scenario === "storage" && objects.has(key)) throw new Error("store unavailable");
+          objects.set(key, Buffer.from(bytes)); },
+        deleteKeys: async (keys: string[]) => { keys.forEach(key => objects.delete(key)); },
+      };
+      const input = { runner, state, documentId: "doc-1", source, kind: "image" as const, stage: "extract-markdown",
+        ...(scenario === "replay" || scenario === "storage" ? { checkpointStorage } : {}),
+        env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch,
+          ...(scenario === "warm-off" ? { DOCSLURP_PAGE_READER_WARM_MIN_PAGES: "off" } : {}),
+          DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: scenario === "budget" ? "0" : "500" } };
+      const result = await ocrDocument(input);
+      if (scenario === "replay") {
+        const replay = await ocrDocument({ ...input, state: runState({ pipeline }) });
+        expect(replay.pageReader?.replaced).toBe(1);
+      }
+      expect(runner.localOcrRead).not.toHaveBeenCalled();
+      return { state, result, jobs, scan, runner };
+    }
+
+    it("fits an oversized frame once in the VM and charges the original page once", async () => {
+      const { state, result, jobs, scan } = await oversizedFrame("ok");
+      expect(jobs.map(j => j.maxLongEdge)).toEqual([2000, 1272]);
+      expect(jobs[1]).toMatchObject({ kind: "image", input: source, maxFrames: 1 });
+      expect(scan.read).toHaveBeenCalledOnce();
+      expect(result.pages[0]).toMatchObject({ text: "# Read frame-0001.png", sourceWidth: 2400, sourceHeight: 1200 });
+      expect(result.pageReader).toMatchObject({ attempted: 1, replaced: 1 });
+      const events = state.usageLedger.snapshot();
+      expect(events.filter(e => e.metric === "ingest-page-ocr")).toHaveLength(1);
+      expect(events.filter(e => e.metric === "ocr-compute")).toHaveLength(2);
+      expect(events.some(e => e.metric === "ingest-page-rich")).toBe(false);
+      for (const job of jobs) await expect(readFile(job.output)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it.each(["warm-off", "ready"] as const)("allows the resize under the effective reader policy (%s)", async scenario => {
+      const { jobs, result, scan } = await oversizedFrame(scenario);
+      expect(jobs).toHaveLength(2);
+      expect(result.pageReader?.replaced).toBe(1);
+      expect(scan.warm!.start).not.toHaveBeenCalled();
+    });
+
+    it("keeps the smaller PNG for a publication retry without repeating either VM pass", async () => {
+      const { jobs, scan } = await oversizedFrame("replay");
+      expect(jobs).toHaveLength(2);
+      expect(scan.read).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["dense", "cold", "storage", "large", "failed", "wrong-source", "truncated", "multi", "budget", "declined"] as const)(
+      "preserves the first OCR read and never loops when resize is %s", async scenario => {
+        const { result, scan, runner } = await oversizedFrame(scenario);
+        expect(result.pages[0]!.text).toBe("original");
+        expect(runner.run).toHaveBeenCalledTimes(["multi", "budget", "cold", "dense"].includes(scenario) ? 1 : 2);
+        expect(scan.read).toHaveBeenCalledTimes(scenario === "declined" ? 1 : 0);
+      },
+    );
 
     it("uses the general reader without a dedicated scan reader and bills only one OCR page per frame", async () => {
       const state = runState({ pipeline });
