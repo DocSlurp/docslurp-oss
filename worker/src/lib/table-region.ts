@@ -337,7 +337,7 @@ export function imageScanTableRegion(ocrText: string, rulings?: OcrPageRulings):
  * (which may be animated, so the OCR and the read could see different frames) is left out, failing closed.
  */
 export const WHOLE_FRAME_IMAGE_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg"]);
-/** A whole-frame region read sends the original file; one larger than this is not sent (providers refuse such images). */
+/** Legacy staging ceiling for whole-frame reads without a fitter. */
 export const WHOLE_FRAME_IMAGE_MAX_BYTES = 15 * 1024 * 1024;
 
 /**

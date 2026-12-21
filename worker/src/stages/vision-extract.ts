@@ -32,7 +32,9 @@ import { ocrDocument } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
 import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, chooseOrientedVisionImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
-import { rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   privacyModeAllowsHosted,
   orgScopedCacheKey,
@@ -62,6 +64,7 @@ import {
 import { findProviderRetryableError } from "../lib/provider-retry.js";
 import type { Config } from "../config.js";
 import type { UsageEvent } from "../models.js";
+import { renderReaderRasters } from "../ocr/reader-rasters.js";
 import type { PdfRasterCache, RasterPageArtifact } from "../pipeline/pdf-asset-cache.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import {
@@ -1209,27 +1212,46 @@ export class VisionExtractStage implements Stage {
       }
       try {
         const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
+        // A compact upload read needs only the VM fit. Do not materialize or download the
+        // original first. The runtime needs a private output path before admission, but only
+        // prepareImage can supply input bytes, after both the margin and VM gates admit it.
+        if (longEdge !== undefined && longEdge <= 1_200 && region.kind === "table" && isWholeFrameRegion(region)
+            && !sniffedPdf(document) && pageNumber === 1 && WHOLE_FRAME_IMAGE_TYPES.has(document.mimeType)
+            && autoImageTableReadsEnabled() && compactTableReadEnabled(true, visionGuardFor(state).pageClass)
+            && imageDownscaleProvider() !== null) {
+          const scratch = await mkdtemp(join(tmpdir(), "docslurp-table-read-"));
+          try {
+            const output = await this.readTableRegion(state, document, selection, region,
+              { imagePath: join(scratch, "pending.jpg"), mimeType: "image/jpeg", pageNumber },
+              () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
+              { placement: "required", boundedTableRead: true,
+                boundImage: (gate) => this.fitImageForTableRead(state, document, pageNumber, longEdge, gate, signal) });
+            if (output) outputs.push(output);
+            else skip("rejected");
+          } finally {
+            await rm(scratch, { recursive: true, force: true });
+          }
+          continue;
+        }
         const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
           ...(longEdge !== undefined ? { maxLongEdgePx: longEdge } : {}) });
-        // An uploaded image's whole-frame table region: the read takes the customer's own frame as it is (or, for a compact
-        // read, the VM's fit of it), never decoded or cropped here (the same image a vision page read of it sends).
+        // Noncompact hosted reads use the runtime's VM image guard. Keep the legacy
+        // staging limit when there is no fitter capable of handling larger uploads.
         if (raster?.customerOriginal && region.kind === "table" && isWholeFrameRegion(region) && raster.mimeType && WHOLE_FRAME_IMAGE_TYPES.has(raster.mimeType)) {
-          const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document));
+          const sourceLimit = Math.max(WHOLE_FRAME_IMAGE_MAX_BYTES, imageDownscaleProvider()?.maxSourceBytes ?? 0);
+          if (raster.sizeBytes > sourceLimit) {
+            skip("unverified-render");
+            continue;
+          }
+          const image = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-", document), { maxBytes: sourceLimit });
           try {
-            // Size from the file system only: the bytes are not read here unless they are sent.
-            if ((await stat(image)).size > WHOLE_FRAME_IMAGE_MAX_BYTES) {
+            if ((await stat(image)).size > sourceLimit) {
               skip("unverified-render");
               continue;
             }
-            // DOCSLURP_AUTO_IMAGE_TABLE_READS=on: the compact read a scanned PDF page gets, of the image fitted in a VM to the
-            // same edge. Only where that read can be sent (compact reads on, an edge of at most 1,200 px, a fit provider), and
-            // the fit runs inside the read, after its admission: a read that is refused never pays for the VM.
-            const edge = longEdge;
-            const compactImage = edge !== undefined && edge <= 1_200 && autoImageTableReadsEnabled()
-              && compactTableReadEnabled(true, visionGuardFor(state).pageClass) && imageDownscaleProvider() !== null;
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
-              { placement: "required", ...(compactImage ? { boundedTableRead: true, boundImage: (gate) => this.fitImageForTableRead(state, document, pageNumber, edge, gate, signal) } : {}) });
+              { placement: "required" });
             if (output) outputs.push(output);
             else skip("rejected");
           } finally {
@@ -1345,8 +1367,8 @@ export class VisionExtractStage implements Stage {
       const [raster] = await this.rasters.renderSelectedPages({ document, runId: state.run.id, pageNumbers: [pageNumber], signal,
         maxLongEdgePx: edge, rasterFit: { boundToEdge: true } });
       if (!raster || raster.mimeType !== "image/jpeg" || raster.longEdgeBoundPx === undefined || raster.longEdgeBoundPx > edge) throw fail("unbounded");
-      const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-fit-", document));
-      if ((await stat(imagePath)).size > WHOLE_FRAME_IMAGE_MAX_BYTES) {
+      const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-region-fit-", document), { maxBytes: visionImageMaxBytes() });
+      if ((await stat(imagePath)).size > visionImageMaxBytes()) {
         await cleanupTempFile(imagePath);
         throw fail("bytes");
       }
@@ -2927,7 +2949,7 @@ export class VisionExtractStage implements Stage {
     // Pages this call settled: read by the reader, or read on the hosted route while a warm-started reader booted.
     const handled = new Set<number>();
     // Rendered within the reader's caps clamped to the global model image caps (ocr/page-reader.ts pageReaderImageBounds).
-    const maxLongEdgePx = pageReaderImageBounds(provider).maxLongEdgePx;
+    const { maxLongEdgePx, maxBytes } = pageReaderImageBounds(provider);
     let maxPages: number;
     let orgDailyMaxCostCents: number;
     try {
@@ -3013,13 +3035,13 @@ export class VisionExtractStage implements Stage {
       if (stopped) return;
       const temps: string[] = [];
       try {
-        const rasters = await this.rasters.renderSelectedPages({
-          document, runId: state.run.id, pageNumbers: batch, ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}), signal: batchSignal,
-        });
+        const rasters = await renderReaderRasters(this.rasters, {
+          document, runId: state.run.id, pageNumbers: batch, maxLongEdgePx, signal: batchSignal,
+        }, maxBytes);
         const inputs: Array<PageImageInput & { artifactUri: string }> = [];
         for (const raster of rasters) {
-          if (raster.mimeType !== "image/png" || !batch.includes(raster.pageNumber)) continue;
-          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document));
+          if (raster.mimeType !== "image/png" || raster.sizeBytes > maxBytes || !batch.includes(raster.pageNumber)) continue;
+          const imagePath = await this.storage.downloadToTempFile(raster.artifactKey, trustedTempDownloadPattern("docslurp-vision-reader-", document), { maxBytes });
           temps.push(imagePath);
           inputs.push({ pageNumber: raster.pageNumber, imagePath, artifactUri: raster.artifactUri });
         }

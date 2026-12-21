@@ -1,3 +1,4 @@
+import { renderReaderRasters } from "./reader-rasters.js";
 import { ocrPageHasWords } from "@docslurp/shared";
 
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
@@ -121,7 +122,7 @@ export async function readAutoPdfScanBatch(args: {
     const downloaded = new Map<number, PageImageInput>();
     const saves: Promise<void>[] = [];
     try {
-      const artifacts = readerReady ? await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: readerPages }) : [];
+      const artifacts = readerReady ? await renderReaderRasters(rasters, { ...rasterArgs, pageNumbers: readerPages }, bounds.maxBytes) : [];
       const replayOnlyPages = durable ? pages.slice(readerReady ? readerPages.length : 0) : [];
       if (replayOnlyPages.length) {
         artifacts.push(...await rasters.renderSelectedPages({ ...rasterArgs, pageNumbers: replayOnlyPages, cachedOnly: true }));
@@ -249,7 +250,7 @@ async function priorOutcomes(args: {
   const recorded = new Set(listed.keys.map((key) => Number(/^page-(\d+)-/.exec(key.slice(prefix.length))?.[1])).filter(Number.isSafeInteger));
   const candidates = args.pages.filter((pageNumber) => recorded.has(pageNumber));
   if (!candidates.length) return found;
-  const cached = await args.rasters.renderSelectedPages({ ...args.rasterArgs, pageNumbers: candidates, cachedOnly: true });
+  const cached = await renderReaderRasters(args.rasters, { ...args.rasterArgs, pageNumbers: candidates, cachedOnly: true }, args.maxBytes);
   await Promise.all(cached.map(async (raster) => {
     if (!candidates.includes(raster.pageNumber) || raster.customerOriginal || raster.mimeType !== "image/png" || raster.sizeBytes > args.maxBytes) return;
     const imagePath = await args.download(raster.artifactKey);

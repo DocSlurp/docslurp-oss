@@ -1108,7 +1108,7 @@ describe("facts-routed table regions through final page assembly", () => {
   // page does, on a VM fit made inside the read (image-table-read.test.ts); image-compact-unbounded: no fit provider, so
   // no compact read; image-compact-off: the flag off (the default), so no compact read; image-compact-figure: a compact
   // read of a photo with no table keeps nothing and gets no second read.
-  it.each(["fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1123,13 +1123,14 @@ describe("facts-routed table regions through final page assembly", () => {
     const scan = kind.startsWith("scan");
     const compact = kind.startsWith("scan-compact");
     const imageCompact = kind.startsWith("image-compact");
-    const imageBounded = kind === "image-compact" || kind === "image-compact-figure";
+    const largeFit = kind === "image-large-fit" || kind === "image-compact-large";
+    const imageBounded = kind === "image-compact-large" || kind === "image-compact" || kind === "image-compact-figure";
     vi.stubEnv("DOCSLURP_AUTO_COMPACT_TABLES", compact || imageCompact ? "on" : "off");
     if (imageCompact && kind !== "image-compact-off") vi.stubEnv("DOCSLURP_AUTO_IMAGE_TABLE_READS", "on");
     const { registerExtractorPlugin, resetExtractorPluginsForTest } = await import("../extractors/plugins.js");
     resetExtractorPluginsForTest();
-    if (imageCompact && kind !== "image-compact-unbounded") {
-      registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: 1 << 20, downscale: vi.fn() } } as never);
+    if (largeFit || (imageCompact && kind !== "image-compact-unbounded")) {
+      registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: largeFit ? 20 << 20 : 1 << 20, downscale: vi.fn() } } as never);
     }
     const capped = compact || imageCompact || ["scan", "scan-oversized", "scan-incomplete", "scan-second", "text", "image", "fastest"].includes(kind);
     if (capped) vi.stubEnv("DOCSLURP_AUTO_TABLE_READ_LONG_EDGE", "1200");
@@ -1174,7 +1175,7 @@ describe("facts-routed table regions through final page assembly", () => {
         putJson: async (key: string, value: unknown) => stored.set(key, value),
         putBytes: async (key: string, value: Buffer) => stored.set(key, value.toString("utf8")),
         downloadToTempFile: async () => {
-          if (kind !== "image-large") return download;
+          if (kind !== "image-large" && !largeFit) return download;
           // An original over the size cap (sparse: no bytes written).
           const large = join(dir, "large.jpg");
           await writeFile(large, "");
@@ -1239,7 +1240,8 @@ describe("facts-routed table regions through final page assembly", () => {
       // Auto's whole-page table reads (scan, text, an uploaded image's whole frame) ask for a smaller render
       // (autoTableReadLongEdge); every other read keeps the default render. An uploaded image's whole frame is still sent
       // as the customer's original, which the render does not resize.
-      if (reads) {
+      if (imageBounded) expect(renderSelectedPages).not.toHaveBeenCalled();
+      else if (reads) {
         const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number; rasterFit?: unknown }])[0];
         expect(asked.maxLongEdgePx).toBe(scan || kind === "text" || kind.startsWith("image") ? (capped ? 1_200 : 1_400) : undefined);
         // No VM fit before the read: an image's compact read fits its upload only once the read is admitted.
@@ -1282,7 +1284,7 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(page).not.toContain("| North | 12.4 |");
       } else if (scan || image) {
         // An image's frame is read as uploaded: never decoded or cropped on the host.
-        if (image) expect(images).toEqual([{ imagePath: download, mimeType: "image/jpeg", pageNumber: 1 }]);
+        if (image && !imageBounded) expect(images).toEqual([{ imagePath: largeFit ? join(dir, "large.jpg") : download, mimeType: "image/jpeg", pageNumber: 1 }]);
         expect(page).toContain("Station readings");
         expect(page).toContain("All stations reported.");
         expect(page).toContain("<td>West</td>");
