@@ -493,9 +493,14 @@ describe("readPagesWithProvider", () => {
     await writeFile(outcome.pages[0]!.image!.imagePath, Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(40)]));
     await writeFile(outcome.pages[1]!.image!.imagePath, pngHeader(4000, 50));
     await writeFile(outcome.pages[2]!.image!.imagePath, Buffer.concat([pngHeader(100, 50), Buffer.alloc(200)]));
+    const warning = vi.spyOn(console, "warn");
     const provider = reader(echo, { maxImageBytes: 100 });
     const summary = await readPagesWithProvider(outcome, provider, ctx(state));
     expect(summary.skipped).toEqual({ "image-refused": 3 });
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("page=1 reason=invalid-png"));
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("page=2 reason=dimension-mismatch"));
+    expect(warning).toHaveBeenCalledWith(expect.stringMatching(/page=3 reason=bytes bytes=\d+ width=100 height=50 maxBytes=100/));
+    warning.mockRestore();
     const sent = (provider.read.mock.calls[0]![0] as PageImageReadJob).pages.map((page) => path.basename(page.imagePath));
     expect(sent).toEqual(["frame-0004.png"]);
   });

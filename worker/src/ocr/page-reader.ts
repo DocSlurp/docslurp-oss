@@ -163,8 +163,17 @@ function bump(map: Record<string, number>, key: string, by = 1): void {
 
 /** A PNG's signature and IHDR size, within `maxBytes`, read without decoding pixels. Null when it is not that PNG. */
 export async function checkedPng(file: string, maxBytes: number): Promise<{ width: number; height: number } | null> {
+  const { bytes, png } = await inspectReaderPng(file);
+  return bytes !== undefined && bytes <= maxBytes ? png : null;
+}
+
+async function inspectReaderPng(file: string) {
   const info = await lstat(file).catch(() => null);
-  if (!info?.isFile() || info.size < 33 || info.size > maxBytes) return null;
+  const bytes = info?.isFile() ? info.size : undefined;
+  return { bytes, png: bytes !== undefined && bytes >= 33 ? await readReaderHeader(file) : null };
+}
+
+async function readReaderHeader(file: string) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
   if (!handle) return null;
   try {
@@ -172,7 +181,7 @@ export async function checkedPng(file: string, maxBytes: number): Promise<{ widt
     const { bytesRead } = await handle.read(head, 0, 24, 0);
     if (bytesRead < 24) return null;
     if (!head.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return null;
-    if (head.readUInt32BE(8) !== 13 || head.toString("ascii", 12, 16) !== "IHDR") return null;
+    if (head.readUInt32BE(8) !== 13 || head.toString("latin1", 12, 16) !== "IHDR") return null;
     return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
   } finally {
     await handle.close();
@@ -380,12 +389,18 @@ export async function readPageImagesWithProvider(
   const ready: PageImageInput[] = [];
   for (const page of pages) {
     // Re-checked here against those caps: still a PNG, of the size the host expects, within the edge, never decoded.
-    const png = await checkedPng(page.imagePath, bounds.maxBytes);
-    const fits = png && png.width >= 1 && png.height >= 1 && Math.max(png.width, png.height) <= maxEdge && png.width * png.height <= PAGE_READER_MAX_PIXELS
-      && (!page.expect || (png.width === page.expect.width && png.height === page.expect.height));
-    if (!fits) {
+    const { png, bytes } = await inspectReaderPng(page.imagePath);
+    const reason = bytes === undefined ? "unavailable"
+      : !png || !png.width || !png.height ? "invalid-png"
+      : page.expect && (png.width !== page.expect.width || png.height !== page.expect.height) ? "dimension-mismatch"
+      : png.width * png.height > PAGE_READER_MAX_PIXELS ? "pixels"
+      : Math.max(png.width, png.height) > maxEdge ? "edge"
+      : bytes > bounds.maxBytes ? "bytes" : null;
+    if (reason) {
       bump(summary.skipped, "image-refused");
-      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber}: not the expected PNG, over ${bounds.maxBytes} bytes or over ${maxEdge} px on its long edge`);
+      console.warn(`${use.logTag} image refused document=${ctx.documentId} page=${page.pageNumber} reason=${reason} ` +
+        `bytes=${bytes ?? "unknown"} width=${png?.width ?? "unknown"} height=${png?.height ?? "unknown"} ` +
+        `maxBytes=${bounds.maxBytes} maxEdge=${maxEdge} maxPixels=${PAGE_READER_MAX_PIXELS}`);
       continue;
     }
     ready.push(page);
