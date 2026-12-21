@@ -5,12 +5,9 @@ ALTER TABLE public.compute_job_fleets ADD COLUMN IF NOT EXISTS max_pages integer
   CHECK (max_pages IS NULL OR max_pages BETWEEN 1 AND 1000000);
 --> statement-breakpoint
 ALTER TABLE public.compute_job_fleets ADD COLUMN IF NOT EXISTS max_pages_per_org integer
-  CHECK (max_pages_per_org IS NULL OR max_pages_per_org BETWEEN 1 AND 1000000);
---> statement-breakpoint
--- An organization limit above the fleet's could never bind.
-ALTER TABLE public.compute_job_fleets DROP CONSTRAINT IF EXISTS compute_job_fleets_org_pages_within_fleet;
---> statement-breakpoint
-ALTER TABLE public.compute_job_fleets ADD CONSTRAINT compute_job_fleets_org_pages_within_fleet
+  CHECK (max_pages_per_org IS NULL OR max_pages_per_org BETWEEN 1 AND 1000000)
+  -- Both limits are new and nullable. Existing writers can keep omitting them.
+  CONSTRAINT compute_job_fleets_org_pages_within_fleet
   CHECK (max_pages IS NULL OR max_pages_per_org IS NULL OR max_pages_per_org <= max_pages);
 --> statement-breakpoint
 -- As 0186, with two additions. A fleet at max_pages admits nothing more, and an organization at max_pages_per_org is
