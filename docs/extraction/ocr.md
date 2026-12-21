@@ -166,8 +166,10 @@ shares the frame’s OCR charge and adds no Rich charge. The run’s [OCR billin
 still applies.
 
 The OCR VM reads each frame first. Only its checked
-PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. An unavailable reader, an
-oversized frame or an unusable answer leaves that frame’s OCR in place. The organization list, warm threshold,
+PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. For a single-frame upload whose
+PNG exceeds the reader’s byte limit, the worker asks the OCR VM for one smaller render. This uses an
+extra VM pass and keeps the same reader limits and single OCR page charge. An unavailable reader,
+a frame that still exceeds the limits or an unusable answer leaves the original OCR in place. The organization list, warm threshold,
 privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.
 
 To keep the reader’s HTML tables alongside headings and LaTeX, set `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`
