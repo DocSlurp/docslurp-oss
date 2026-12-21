@@ -127,7 +127,6 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   const limits = reader ? pageReaderImageBounds(reader, env) : null;
   const readerPng = limits && limits.maxBytes >= 65536 && limits.maxLongEdgePx >= 256
     ? { maxLongEdge: limits.maxLongEdgePx, maxBytes: limits.maxBytes } : null;
-  const fittedPng = readerPng && sandboxedOcrProvider()?.readerPng ? readerPng : null;
   const budget = input.kind === "image" && input.frameBudget ? Math.max(1, Math.min(OCR_DEFAULT_MAX_FRAMES, await input.frameBudget(OCR_DEFAULT_MAX_FRAMES))) : null;
   const run = input.state.run;
   const orientation = mode === "vm" && input.kind === "pdf" ? ocrOrientationPolicy(input.pdfShape, env) : null;
@@ -146,7 +145,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
     const readerFirst = !reused && autoImage && modelReadsForbidden && !input.pages && keepFrames === "all"
       && imageRenderFirstEnabled(env)
       && await autoImageReaderCanServe({ state: input.state, documentId: input.documentId }, env)
-      ? await readImageReaderFirst(input, env, fittedPng) : null;
+      ? await readImageReaderFirst(input, env, readerPng) : null;
     let chargedPages: number[] = [];
     let pageReader = readerFirst?.pageReader ?? null;
     if (readerFirst?.outcome) {
@@ -192,7 +191,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
         }, env);
       }
     }
-    if (!reused && autoImage && !fittedPng && !readerFirst?.readerTried && pageReader?.skipped["image-refused"] && pageReader.attempted === 0) {
+    if (!reused && autoImage && !readerFirst?.readerTried && pageReader?.skipped["image-refused"] && pageReader.attempted === 0) {
       pageReader = await retryOversizedImage(input, outcome, env, checkpoint) ?? pageReader;
     }
     const escalation = input.hostedReader && hostedEscalation && outcome.pages.some((page) => page.escalation)
@@ -297,7 +296,8 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     if (!page.image) return missed("no-image");
     const provider = autoImageReaderFor(state.run, env);
     if (!provider) return missed("no-reader");
-    const target = readerPng ? null : await smallerRenderEdge(page.image, provider, env);
+    // A provider can route to hosts that ignore the fitting hint. Check the returned pixels.
+    const target = await smallerRenderEdge(page.image, provider, env);
     if (target !== null) {
       smaller = await render({ ...env, DOCSLURP_OCR_MAX_LONG_EDGE: String(target) }, false);
       const fitted = smaller?.pages[0];
@@ -313,7 +313,7 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     const read = sent.pages[0]!;
     if (pageReader?.replaced !== 1 || !read.recogniser.startsWith("page-reader:")) {
       // Only a local refusal can leave a different, fitted recognition PNG worth offering.
-      const refusedLocally = readerPng && pageReader?.attempted === 0 && pageReader.skipped["image-refused"];
+      const refusedLocally = sandboxedOcrProvider()?.readerPng && readerPng && pageReader?.attempted === 0 && pageReader.skipped["image-refused"];
       return missed("not-read", !refusedLocally, pageReader);
     }
     // The full-size render keeps its dimensions, rulings and rendition; only the text comes from the smaller one.

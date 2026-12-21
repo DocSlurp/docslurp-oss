@@ -49,7 +49,7 @@ interface Setup {
   read?: Read;
   provider?: Partial<PageImageReaderProvider>;
   supportsRenderOnly?: boolean;
-  fit?: boolean;
+  fit?: boolean | "ignored";
   /** Fails a job by throwing; counts jobs from 1. */
   fail?: (job: SandboxedOcrJob, call: number) => unknown;
   input?: Partial<OcrDocumentInput>;
@@ -57,7 +57,7 @@ interface Setup {
 
 function setup(options: Setup = {}) {
   registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "vm", sandboxedOcr: {
-    id: "vm-ocr", readerPng: options.fit ?? false, supportsRenderOnly: options.supportsRenderOnly ?? true, maxSourceBytes: 1 << 20, assertConfigured: vi.fn(), run: vi.fn(), timeoutMs: () => 1,
+    id: "vm-ocr", readerPng: !!options.fit, supportsRenderOnly: options.supportsRenderOnly ?? true, maxSourceBytes: 1 << 20, assertConfigured: vi.fn(), run: vi.fn(), timeoutMs: () => 1,
   } });
   const read = vi.fn(options.read ?? answers);
   registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "reader", autoScanPageImageReader: {
@@ -86,7 +86,7 @@ function setup(options: Setup = {}) {
     raw.truncatedFrames = total > job.maxFrames;
     for (const frame of raw.frames) {
       Object.assign(frame, { width: job.maxLongEdge, height: job.maxLongEdge / 2 | 0, sourceWidth: 2400, sourceHeight: 1200 });
-      if (job.readerPng && frame.image) frame.imageSize = { width: 1200, height: 600 };
+      if (options.fit === true && job.readerPng && frame.image) frame.imageSize = { width: 1200, height: 600 };
       const size = frame.imageSize ?? frame;
       if (frame.image) await writeFile(path.join(job.imageDir, frame.image), Buffer.concat([pngHeader(size.width, size.height), Buffer.alloc(options.pngBytes?.(size.width) ?? 0)]));
     }
@@ -300,6 +300,19 @@ describe("Auto images, reader first", () => {
       expect(run.passes()).toEqual(fits ? ["render"] : ["render", "recognise"]);
       expect(run.read).toHaveBeenCalledTimes(fits ? 1 : 0);
       expect(result.pages[0]).toMatchObject({ text: fits ? READ : RECOGNISED, sourceWidth: 2400, sourceHeight: 1200 });
+      expect(run.charges()).toHaveLength(1);
+    });
+
+    it.each(["off", "on"])("retries an unfitted recognition from a host that ignored the hint, render-first %s", async (flag) => {
+      const run = setup({
+        ...oversized, fit: "ignored", env: { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: flag },
+        provider: { isReady: () => false },
+      });
+      expect((await ocrDocument(run.input)).pages[0]!.text).toBe(READ);
+      expect(run.jobs.find((job) => !job.renderOnly)?.readerPng).toBeDefined();
+      expect(run.passes()).toEqual(flag === "on" ? ["recognise", "render"] : ["recognise", "recognise"]);
+      expect(run.jobs.at(-1)!.maxLongEdge).toBe(1272);
+      expect(run.read).toHaveBeenCalledOnce();
       expect(run.charges()).toHaveLength(1);
     });
 
