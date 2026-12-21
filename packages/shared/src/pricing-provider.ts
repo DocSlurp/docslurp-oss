@@ -172,7 +172,7 @@ export type AutomaticCallValueInput = {
   pageClass?: PageMode;
   /**
    * Expected-use hook only. The worker verified a whole-page PDF table render at most 1,200 px on the long edge and
-   * selected the corresponding compact prompt for this read; the `-image-` profiles are the same reads of an uploaded
+   * selected the compact prompt for that page or an inset cropped from it. The `-image-` profiles read an uploaded
    * image that a VM fits to that edge before it is sent (the fit runs only after the read is admitted).
    */
   readProfile?: "compact-table-region-1200" | "compact-scan-tables-1200" | "compact-table-region-image-1200" | "compact-scan-tables-image-1200";

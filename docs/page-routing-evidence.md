@@ -126,7 +126,9 @@ host:
 
 Auto renders the page image of a whole-page region (scan, text) at a long edge of 1,400 px
 (`DOCSLURP_AUTO_TABLE_READ_LONG_EDGE`, 256-4000, or `off` for the page's default render): fewer image tokens per read
-at a small cost in table fidelity. Other regions keep the default render.
+at a small cost in table fidelity. With `DOCSLURP_AUTO_COMPACT_TABLES=on` and a configured edge of at most
+1,200 px, Auto also renders a bounded PDF page for raster, outlined and grid regions. It sends only the crop, appends new tables,
+skips tables already present and keeps the surrounding text. Other inset reads use the original crop.
 
 An uploaded single-frame image (PNG or JPEG) that the OCR engine read gets the same `scan` region over its whole frame when
 its OCR text reads like a flattened table. It has no page facts, so OCR rulings and Doppler facts play no part. By default
