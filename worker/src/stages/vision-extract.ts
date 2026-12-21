@@ -23,7 +23,7 @@ import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
-import { errorCauseCode, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
+import { errorCauseCode, noteOcrOutageDegraded, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
 import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
@@ -2251,6 +2251,7 @@ export class VisionExtractStage implements Stage {
         const exhausted = !recogniserOnly && ocrInfrastructureExhausted(error);
         if (signal?.aborted || (error instanceof OcrInfrastructureError && !exhausted) || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
         console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${toError(error).message.slice(0, 300)}`);
+        if (exhausted) noteOcrOutageDegraded(document.id);
         for (const page of batch) skip(page, "failed");
         continue;
       }

@@ -14,7 +14,8 @@ import { SandboxInfrastructureError, SandboxOutputError } from "../sandbox/types
 import { noteSandboxInfrastructureError } from "../sandbox/session-context.js";
 import { classifyActivityError, interruptionFailure } from "../temporal/failure-classification.js";
 import { WorkerQuarantinedError } from "../sandbox/teardown-breaker.js";
-import { runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
+import { noteOcrOutageDegraded, ocrInfrastructureExhausted, runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
+import { markWorkerShuttingDown, resetWorkerShutdownForTests } from "../lib/worker-lifecycle.js";
 import { isDocumentLevelFailure, RunPolicyError } from "../lib/document-failure.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -208,13 +209,47 @@ describe("sandbox infrastructure failures retry the stage without failing the do
     expect(await documentStages()).toEqual({ x: "completed", y: "failed" });
     const { rows: [row] } = await db.query<{ failure: { code: string; retryable: boolean } | null }>(`select failure from document_run_stage_states where document_id = 'y'`);
     expect(row!.failure).toMatchObject({ code: "infrastructure_unavailable", retryable: true });
-    expect(attempts.n).toBe(2); // no other reader was tried in OCR's place
+    expect(attempts.n).toBe(2);
     await execution.completeRun({ runId: "r1", executionGeneration: "g1" });
     expect((await run()).status).toBe("completed");
     expect(await visionEvents()).toBe(1); // x once; y never billed
   });
 
-  it("a last-attempt OCR outage does not hide a leaving worker or a policy stop", () => {
+  it("on the last attempt the OCR VM's own sandbox failure fails only its document, or only the pages the stage gave up on", async () => {
+    const vmGone = new SandboxInfrastructureError("modal sandbox command failed: VM terminated");
+    const stage: Stage = {
+      name: "extract",
+      run: async (state) => {
+        await runDocuments([...state.documents], 2, async (document) => {
+          await runDocumentStage(state, document, "extract", `${document.id}:extract`, "x", async () => {
+            // What the runner does with the OCR job's sandbox failure, before the OCR layer wraps it.
+            noteSandboxInfrastructureError(vmGone);
+            // y has nothing but scans: no page read. x recorded its unread pages as failed and kept its text pages.
+            if (document.id === "y") throw new OcrInfrastructureError("OCR VM could not run", { cause: vmGone });
+            if (ocrInfrastructureExhausted(new OcrInfrastructureError("OCR VM could not run", { cause: vmGone }))) noteOcrOutageDegraded(document.id);
+            else throw new OcrInfrastructureError("OCR VM could not run", { cause: vmGone });
+            state.usageLedger.record({ provider: "openrouter", model: "m", metric: "vision", inputTokens: 100, outputTokens: 10, costCents: 5, documentId: document.id } as never);
+            return { stats: {} };
+          });
+        });
+      },
+    };
+    const execution = createStageExecution({ store, stages: [stage], config: { ...config, workerDocConcurrency: 2 } as Config });
+    expect(classifyActivityError(await settle(execution.runStage(input, runtime(1))), { shuttingDown: () => false })).toBe("interruption");
+    expect(await documentStages()).toEqual({ x: "processing", y: "processing" });
+    expect(await settle(execution.runStage(input, { ...runtime(2), finalAttempt: true }))).toBeNull();
+    expect(await documentStages()).toEqual({ x: "completed", y: "failed" });
+    expect(await visionEvents()).toBe(1);
+  });
+
+  it("a sandbox failure the stage survived without an OCR outage is still retried on the last attempt", async () => {
+    const attempts = { n: 0 };
+    const execution = createStageExecution({ store, stages: [extractStage(() => new SandboxInfrastructureError("modal sandbox creation failed: capacity"), attempts)], config });
+    expect((await settle(execution.runStage(input, { ...runtime(1), finalAttempt: true })) as Error).name).toBe("SandboxInfrastructureError");
+    expect((await documentStages()).y).toBe("processing");
+  });
+
+  it("a last-attempt OCR outage does not hide a leaving worker, a policy stop or a checkpoint that could not be stored", () => {
     const outage = new OcrInfrastructureError("VM unavailable");
     const live = new AbortController().signal;
     expect(isDocumentLevelFailure(outage, live)).toBe(false);
@@ -223,6 +258,11 @@ describe("sandbox infrastructure failures retry the stage without failing the do
       expect(isDocumentLevelFailure(new OcrInfrastructureError("wrapper", { cause: new RunPolicyError("run cancelled") }), live)).toBe(false);
       expect(isDocumentLevelFailure(outage, AbortSignal.abort())).toBe(false);
       expect(isDocumentLevelFailure(new SandboxInfrastructureError("VM gone"), live)).toBe(false);
+      expect(isDocumentLevelFailure(new OcrInfrastructureError("OCR checkpoint write failed", { cause: new Error("storage reset"), retryOnly: true }), live)).toBe(false);
+      expect(isDocumentLevelFailure(new OcrInfrastructureError("wrapper", { cause: new CommandTeardownError("unverified") }), live)).toBe(false);
+      markWorkerShuttingDown("SIGTERM");
+      try { expect(isDocumentLevelFailure(outage, live)).toBe(false); }
+      finally { resetWorkerShutdownForTests(); }
     });
   });
 

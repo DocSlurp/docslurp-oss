@@ -57,7 +57,7 @@ export async function baseOcrCheckpoint(args: {
       catch (error) {
         const cause = (error as { cause?: { name?: string } }).cause ?? error;
         if (["NoSuchKey", "NotFound"].includes((cause as Error).name)) return null;
-        throw new OcrInfrastructureError("OCR checkpoint lookup failed", { cause: error });
+        throw new OcrInfrastructureError("OCR checkpoint lookup failed", { cause: error, retryOnly: true });
       }
       if (bytes.length > MAX_BYTES) throw new Error("OCR checkpoint exceeds bounded size");
       const envelope = JSON.parse(bytes.toString("utf8"));
@@ -101,7 +101,7 @@ export async function baseOcrCheckpoint(args: {
       if (bytes.length > MAX_BYTES) throw new Error("OCR checkpoint exceeds bounded size");
       args.signal?.throwIfAborted();
       try { await args.storage.putBytes(key, bytes, "application/json"); }
-      catch (error) { throw new OcrInfrastructureError("OCR checkpoint write failed", { cause: error }); }
+      catch (error) { throw new OcrInfrastructureError("OCR checkpoint write failed", { cause: error, retryOnly: true }); }
     },
   };
 }

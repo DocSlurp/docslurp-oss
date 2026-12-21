@@ -83,9 +83,7 @@ export function isDocumentLevelFailure(error: unknown, signal?: AbortSignal): bo
   if (unreadable) return !unreadable.retryable;
   // OCR was still unavailable on the stage's last attempt: no retry is coming, so this Document fails (retryable, as
   // infrastructure_unavailable) and the rest of the Run goes on. A policy stop or a leaving worker keeps its own path.
-  if (ocrInfrastructureExhausted(error)) {
-    return !causeChain(error).some((link) => link instanceof RunPolicyError || (link instanceof Error && isShutdownMessage(link.message)));
-  }
+  if (ocrInfrastructureExhausted(error)) return !causeChain(error).some((link) => link instanceof Error && isShutdownMessage(link.message));
   for (const link of causeChain(error)) {
     if (!(link instanceof Error)) continue;
     if (link instanceof RunPolicyError) return false;

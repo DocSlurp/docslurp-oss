@@ -1,4 +1,4 @@
-import { errorCauseCode, findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
+import { errorCauseCode, findOcrInfrastructureError, ocrInfrastructureExhausted, ocrOutageDegraded } from "../ocr/infrastructure-error.js";
 import { cleanOcrCheckpoint } from "../ocr/checkpoint.js";
 import { trustedDocumentFailure } from "../lib/trusted-document-failure.js";
 import { disposePendingAssetLedger } from "../db/document-asset-ledger.js";
@@ -435,7 +435,10 @@ export async function runDocumentStage(
           })
           : 0;
         if (strikes > SANDBOX_INFRASTRUCTURE_RETRIES) throw new SandboxRepeatedFailureError(strikes, watched.infrastructure.message);
-        throw watched.infrastructure;
+        // With no retry left for an OCR outage, the stage's own outcome stands: the document it could not read at all
+        // fails (below), and one whose unread pages it recorded as failed completes with the rest. Anything else the
+        // sandbox broke is still retried, whatever the stage made of it.
+        if ("error" in watched ? !ocrInfrastructureExhausted(watched.error) : !ocrOutageDegraded(document.id)) throw watched.infrastructure;
       }
       if ("error" in watched) throw watched.error;
       const result = watched.result!;

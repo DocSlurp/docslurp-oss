@@ -130,6 +130,7 @@ describe("mixed-scan pages are read by the VM OCR engine", () => {
     const { runWithOcrFinalAttempt } = await import("../ocr/infrastructure-error.js");
     const outputs = await runWithOcrFinalAttempt(true, () => h.read([2]));
     expect(JSON.stringify(outputs ?? null)).not.toContain("OCR page 2");
+    expect(h.skips.get(2)).toMatchObject({ pageNumber: 2, outcome: "failed" });
     expect(h.vision).not.toHaveBeenCalled();
   });
 

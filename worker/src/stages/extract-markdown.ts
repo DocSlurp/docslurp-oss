@@ -126,7 +126,7 @@ import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, author
 import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
-import { errorCauseCode, findOcrInfrastructureError, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
+import { errorCauseCode, findOcrInfrastructureError, noteOcrOutageDegraded, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { ocrDocumentParallelism } from "../ocr/engine.js";
 import { ocrDocument } from "../ocr/read-document.js";
@@ -1738,6 +1738,7 @@ export class ExtractMarkdownStage implements Stage {
         // loudly, without another read of the same bytes; the document's text pages stand. Nothing else reads them.
         failed.push(...batch);
         outage ??= exhausted;
+        if (exhausted) noteOcrOutageDegraded(document.id);
         consecutiveFailedBatches += 1;
         console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
         pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: exhausted ? ["ocr", "infrastructure-exhausted"] : ["ocr"], metadata: { documentId: document.id } });
