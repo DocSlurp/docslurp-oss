@@ -85,6 +85,15 @@ most `DOCSLURP_OCR_MAX_LONG_EDGE` (default 2000 px, 640 to 4000), which bounds t
 (default 1) caps concurrent OCR jobs per worker process; plan memory as that many calls on top of the worker. In `vm`
 mode the memory is the VM's, not the worker's.
 
+An uploaded image spends its extraction waiting on remote compute: the OCR VM, then a page reader when one is configured.
+By default each waiting image still holds one of the run's document slots (`WORKER_DOC_CONCURRENCY`), which are sized for
+host memory, so a run of images reaches the reader a few at a time. `DOCSLURP_EXTRACT_IMAGE_CONCURRENCY` (1 to 32, unset by
+default, `vm` mode only) gives single images of up to 32 MiB slots of their own, that many per extract activity. PDFs, Office
+files, multi-frame and larger images keep the ordinary slots. The lanes of all activities in a worker
+process share at most half of the memory it has free when the first starts, at 96 MiB an image; a lane does nothing when that is no wider than the ordinary slots. What it starts is still
+bounded by `DOCSLURP_OCR_MAX_CONCURRENT` for the process and by the provider's own admission. While it is on, a freed OCR slot
+goes to the waiting organization that holds the fewest, oldest first, so one run's images do not queue ahead of everyone else.
+
 A scanned PDF is read in 32-page batches. `DOCSLURP_OCR_DOC_PARALLEL` (default 1, 1 to 16) keeps that many of one
 document's batches in flight at once, still within `DOCSLURP_OCR_MAX_CONCURRENT` for the whole process. Batches are sent
 in document order, and each is authorized before its job starts against the run's balance, counting the pages of batches
@@ -180,8 +189,9 @@ serving and its budgets have room, the OCR VM only decodes the upload and return
 read returns, and the reader reads it. A reader’s accepted text is published and charged as one OCR page. Everything
 else takes the ordinary path above in a second VM pass: a failed render, a file with more than one frame, a blank image
 and a page the reader misses, declines, answers unusably or gives up on. The reader is not asked again for a page it
-missed. A render holds no text, so it is never published, charged or stored for a retry. An oversized PNG is rendered
-once more at the smaller size before the reader sees it. While no reader is serving, images are read by the recogniser
+missed. A render holds no text, so it is never published, charged or stored for a retry. The worker asks the VM to
+fit the reader copy during rendering. If a host ignores the hint, the worker checks the returned PNG and can retry
+an over-budget image at a smaller size while preserving the 1,200-pixel small-print floor. While no reader is serving, images are read by the recogniser
 first, so a lone upload never pays for both passes because the reader is cold. Each attempt logs
 `[ocr] reader-first document=… result=read|fallback` with the reason and duration.
 
@@ -575,6 +585,7 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_MAX_CONCURRENT` | `1` | Concurrent OCR jobs per worker process. |
+| `DOCSLURP_EXTRACT_IMAGE_CONCURRENCY` | unset | Single uploaded images one extract activity reads at once on slots of their own, 1 to 32 (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_DOC_PARALLEL` | `1` | OCR jobs (32-page batches) one scanned PDF keeps in flight at once, 1 to 16 (see [Sizing](#sizing)). |
 
 `DOCSLURP_OCR=off` no longer exists; use `DOCSLURP_OCR_MODE=off`.

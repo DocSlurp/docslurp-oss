@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin, resetExtractorPluginsForTest, type SandboxedOcrJob } from "../../extractors/plugins.js";
+import { currentPerfContext, runWithPerfContext } from "../../lib/perf-context.js";
 import type { CommandPlan } from "../../tools/runner.js";
 import { fakeOcrRunner, ocrResultFor, pngHeader, type FakeFrame } from "../../test/fake-ocr.js";
 import { OCR_DEFAULT_MAX_LONG_EDGE, OCR_RESULT_MAX_BYTES, escalationReason, ocrMaxConcurrent, ocrMaxLongEdge, readWithOcr } from "../engine.js";
@@ -144,6 +145,47 @@ describe("readWithOcr", () => {
       expect(fake.runner.run).toHaveBeenCalledTimes(3);
     });
   }
+
+  it("shares slots between organizations only while the image lane is on, and a cancelled waiter takes none", async () => {
+    for (const [setting, expected] of [[undefined, ["a0", "a1", "a2", "a3", "b1"]], ["8", ["a0", "a1", "b1", "a2", "a3"]]] as const) {
+      const order: string[] = [];
+      const finish = new Map<string, () => void>();
+      const fake = fakeOcrRunner(() => [{ frame: 1, text: "words" }]);
+      const write = fake.runner.run.getMockImplementation()!;
+      fake.runner.run.mockImplementation(async (plan: CommandPlan) => {
+        const id = currentPerfContext()!.documentId!;
+        order.push(id);
+        await new Promise<void>((resolve) => { finish.set(id, resolve); });
+        return await write(plan);
+      });
+      const limited = { ...env, DOCSLURP_OCR_MAX_CONCURRENT: "2", ...(setting ? { DOCSLURP_EXTRACT_IMAGE_CONCURRENCY: setting } : {}) };
+      const read = async (documentId: string, signal?: AbortSignal) => {
+        const orgId = documentId[0]!;
+        const work = runWithPerfContext(
+          { runId: `run-${orgId}`, orgId, documentId, scope: "document", stageName: "extract-markdown", pushPerformance: () => {} },
+          async () => await (await readWithOcr(fake.runner, { source, kind: "image", escalation: false, env: limited, ...(signal ? { signal } : {}) })).dispose());
+        work.catch(() => {});
+        // Its scratch directory is made before it asks for a slot: let it reach the queue before the next one starts.
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { work };
+      };
+      const abort = new AbortController();
+      const reads = [await read("a0"), await read("a1"), await read("a2"), await read("a3")];
+      const cancelled = await read("b0", abort.signal);
+      reads.push(await read("b1"));
+      expect(order).toEqual(["a0", "a1"]);
+      abort.abort(new Error("cancelled"));
+      await expect(cancelled.work).rejects.toThrow(/cancelled/);
+      // Organization A keeps a0's slot throughout; a1's is the one that is handed on.
+      for (const id of expected.slice(1)) {
+        await vi.waitFor(() => expect(finish.has(id)).toBe(true));
+        finish.get(id)!();
+      }
+      finish.get("a0")!();
+      await Promise.all(reads.map((entry) => entry.work));
+      expect(order).toEqual(expected);
+    }
+  });
 
   it("refuses a source over the provider's maxSourceBytes before any run", async () => {
     const run = vi.fn();

@@ -25,6 +25,8 @@ export const OCR_RESULT_MAX_BYTES = 64 * 1024 * 1024;
 export const OCR_ESCALATION_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 export { OCR_DEFAULT_MAX_LONG_EDGE, ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
 import { ocrMaxLongEdge } from "../lib/ocr-long-edge.js";
+import { currentPerfContext } from "../lib/perf-context.js";
+import { remoteImageConcurrency } from "../pipeline/remote-image-concurrency.js";
 /** A frame below this mean confidence is retried with the next recogniser in the plan. */
 export const OCR_RETRY_BELOW = 0.8;
 /** A frame below this mean confidence after every attempt is escalated (when escalation is on). */
@@ -137,29 +139,47 @@ export function ocrDocumentParallelism(env: NodeJS.ProcessEnv = process.env): nu
 const warnedParallel = new Set<string>();
 
 let active = 0;
-const waiting: Array<() => void> = [];
+interface OcrWaiter { org: string; grant: () => void }
+const waiting: OcrWaiter[] = [];
+const activeByOrg = new Map<string, number>();
+function countOrg(org: string, change: 1 | -1): void {
+  const next = (activeByOrg.get(org) ?? 0) + change;
+  if (next > 0) activeByOrg.set(org, next); else activeByOrg.delete(org);
+}
+/** The next waiter: the oldest, or with a wide image lane on, the oldest of the organization holding the fewest slots. */
+function nextWaiter(env: NodeJS.ProcessEnv): OcrWaiter | undefined {
+  if (waiting.length < 2 || remoteImageConcurrency(env) === null) return waiting.shift();
+  let best = 0;
+  for (let i = 1; i < waiting.length; i += 1) {
+    if ((activeByOrg.get(waiting[i]!.org) ?? 0) < (activeByOrg.get(waiting[best]!.org) ?? 0)) best = i;
+  }
+  return waiting.splice(best, 1)[0];
+}
 async function withOcrSlot<T>(env: NodeJS.ProcessEnv, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
+  const org = currentPerfContext()?.orgId ?? "";
   if (active >= ocrMaxConcurrent(env)) {
     // A cancelled job leaves the queue instead of starting a VM or process once a slot frees.
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
-        const index = waiting.indexOf(grant);
+        const index = waiting.indexOf(waiter);
         if (index >= 0) waiting.splice(index, 1);
         reject(signal!.reason instanceof Error ? signal!.reason : new Error("aborted"));
       };
-      const grant = () => { signal?.removeEventListener("abort", onAbort); resolve(); };
-      waiting.push(grant);
+      const waiter: OcrWaiter = { org, grant: () => { signal?.removeEventListener("abort", onAbort); countOrg(org, 1); resolve(); } };
+      waiting.push(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   } else {
     active += 1;
+    countOrg(org, 1);
   }
   try {
     return await fn();
   } finally {
-    const next = waiting.shift();
-    if (next) next();
+    countOrg(org, -1);
+    const next = nextWaiter(env);
+    if (next) next.grant();
     else active -= 1;
   }
 }
