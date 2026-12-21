@@ -16,6 +16,7 @@ import { OCR_DEFAULT_MAX_FRAMES, readWithOcr, type OcrReadOutcome } from "./engi
 import { escalateOcrPages, type EscalationSummary } from "./escalation.js";
 import { HOSTED_OCR_MAX_BYTES, HOSTED_OCR_MIME_TYPES, HostedOcrSkipped, ocrEscalationEnabled, type HostedOcrReader } from "./hosted-reader.js";
 import { imageTooManyFramesError } from "./image-frames.js";
+import { pageReaderReadyNow } from "./page-reader-warm.js";
 import { recordOcrCompute, recordOcrReads } from "./ledger.js";
 import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import { OcrRefusedError, resolveOcrMode } from "./mode.js";
@@ -220,10 +221,13 @@ async function retryOversizedImage(
   const file = await lstat(first.image.imagePath).catch(() => null);
   if (!file?.isFile() || file.size <= maxBytes) return null;
   const target = Math.floor(Math.min(maxLongEdgePx, edge * Math.sqrt(maxBytes / file.size) * 0.9));
-  if (target < 640 || target >= edge || target >= ocrMaxLongEdge(env)) return null;
+  // Avoid discarding small print on dense images just to meet a byte limit.
+  if (target < 1200 || target >= edge || target >= ocrMaxLongEdge(env)) return null;
 
   const { documentId, state, signal } = input;
   signal?.throwIfAborted();
+  const run = state.run;
+  if (provider.warm && (!run?.orgId || !pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]"))) return null;
   let smaller: OcrReadOutcome;
   try {
     smaller = await readWithOcr(input.runner, {
@@ -244,13 +248,22 @@ async function retryOversizedImage(
         !page.image || page.sourceWidth !== first.sourceWidth || page.sourceHeight !== first.sourceHeight) return null;
     // A publication retry replays the original recogniser result with the smaller VM PNG. It never runs
     // OCR again, even when this attempt could not fit the frame. No model response enters this checkpoint.
-    await checkpoint?.save({ ...original, pages: [{ ...first, image: page.image }] });
+    try {
+      await checkpoint?.save({ ...original, pages: [{ ...first, image: page.image }] });
+    } catch (error) {
+      rethrowIfTeardown(error);
+      signal?.throwIfAborted();
+      // The first checkpoint is durable. Do not make a reader call we cannot replay.
+      console.warn(`[ocr] resized checkpoint unavailable document=${documentId}, keeping original OCR`);
+      return null;
+    }
     const result = await readOcrPagesWithConfiguredReader(smaller, {
       autoImage: true, state, documentId, ...(signal ? { signal } : {}),
     }, env);
     if (result?.replaced === 1) {
       first.text = page.text;
       first.recogniser = page.recogniser;
+      first.escalation = null;
     }
     console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${result?.replaced ?? 0}`);
     return result;

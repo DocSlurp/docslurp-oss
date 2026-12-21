@@ -906,11 +906,12 @@ describe("ocrDocument with the page reader", () => {
       expect(state.usageLedger.snapshot().some(e => e.metric === "ingest-page-rich")).toBe(false);
     });
 
-    async function oversizedFrame(scenario: "replay" | "ok" | "large" | "failed" | "wrong-source" | "truncated" | "multi" | "budget" | "declined") {
+    async function oversizedFrame(scenario: "cold" | "dense" | "storage" | "replay" | "ok" | "large" | "failed" | "wrong-source" | "truncated" | "multi" | "budget" | "declined") {
       const state = runState({ pipeline });
       const scan = reader(scenario === "declined" ? async job => ({
         results: job.pages.map(p => ({ key: p.key, status: "failed" as const, reason: "capacity" })), usage: [],
-      }) : echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1 });
+      }) : echo, { hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1,
+        ...(scenario === "cold" ? { warm: { minPages: 2, start: vi.fn(), status: () => ({ state: "none" as const }) } } : {}) });
       registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "scan", autoScanPageImageReader: scan });
       const { runner, jobs } = fakeOcrRunner(job => (scenario === "multi" ? [1, 2] : [1]).map(frame => ({
         frame, image: true, text: job.maxLongEdge === 2000 ? "original" : "smaller",
@@ -927,7 +928,7 @@ describe("ocrDocument with the page reader", () => {
           frame.height = Math.floor(frame.width / 2);
           frame.sourceWidth = small && scenario === "wrong-source" ? 2500 : 2400;
           frame.sourceHeight = 1200;
-          const payload = small && scenario !== "large" ? 0 : 2 * scan.maxImageBytes;
+          const payload = small && scenario !== "large" ? 0 : (scenario === "dense" ? 4 : 2) * scan.maxImageBytes;
           await writeFile(path.join(job.imageDir, frame.image), Buffer.concat([pngHeader(frame.width, frame.height), Buffer.alloc(payload)]));
         }
         raw.truncatedFrames = small && scenario === "truncated";
@@ -941,11 +942,12 @@ describe("ocrDocument with the page reader", () => {
           if (!bytes) throw Object.assign(new Error("absent"), { name: "NoSuchKey" });
           return bytes;
         },
-        putBytes: async (key: string, bytes: Uint8Array) => { objects.set(key, Buffer.from(bytes)); },
+        putBytes: async (key: string, bytes: Uint8Array) => { if (scenario === "storage" && objects.has(key)) throw new Error("store unavailable");
+          objects.set(key, Buffer.from(bytes)); },
         deleteKeys: async (keys: string[]) => { keys.forEach(key => objects.delete(key)); },
       };
       const input = { runner, state, documentId: "doc-1", source, kind: "image" as const, stage: "extract-markdown",
-        ...(scenario === "replay" ? { checkpointStorage } : {}),
+        ...(scenario === "replay" || scenario === "storage" ? { checkpointStorage } : {}),
         env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch, DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: scenario === "budget" ? "0" : "500" } };
       const result = await ocrDocument(input);
       if (scenario === "replay") {
@@ -976,11 +978,11 @@ describe("ocrDocument with the page reader", () => {
       expect(scan.read).toHaveBeenCalledTimes(2);
     });
 
-    it.each(["large", "failed", "wrong-source", "truncated", "multi", "budget", "declined"] as const)(
+    it.each(["dense", "cold", "storage", "large", "failed", "wrong-source", "truncated", "multi", "budget", "declined"] as const)(
       "preserves the first OCR read and never loops when resize is %s", async scenario => {
         const { result, scan, runner } = await oversizedFrame(scenario);
         expect(result.pages[0]!.text).toBe("original");
-        expect(runner.run).toHaveBeenCalledTimes(scenario === "multi" || scenario === "budget" ? 1 : 2);
+        expect(runner.run).toHaveBeenCalledTimes(["multi", "budget", "cold", "dense"].includes(scenario) ? 1 : 2);
         expect(scan.read).toHaveBeenCalledTimes(scenario === "declined" ? 1 : 0);
       },
     );

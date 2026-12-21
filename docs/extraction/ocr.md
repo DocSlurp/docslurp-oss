@@ -167,7 +167,7 @@ still applies.
 
 The OCR VM reads each frame first. Only its checked
 PNG for that frame goes to the reader, including for WebP and multi-frame TIFF. For a single-frame upload whose
-PNG exceeds the reader’s byte limit, the worker asks the OCR VM for one smaller render. This uses an
+PNG exceeds the reader’s byte limit, the worker asks the OCR VM for one smaller render. It skips this retry if the target long edge would fall below 1,200 pixels or a reader with a warm policy is not ready. This uses an
 extra VM pass and keeps the same reader limits and single OCR page charge. An unavailable reader,
 a frame that still exceeds the limits or an unusable answer leaves the original OCR in place. The organization list, warm threshold,
 privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.
