@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   MIXED_SCAN_IMAGE_SIGNAL,
   PAGE_RASTER_ROUTING,
+  SPARSE_TEXT_SCAN_IMAGES_SIGNAL,
   decidePageRaster,
   mixedScanImage,
   pageWordCount,
@@ -46,6 +47,21 @@ describe("decidePageRaster", () => {
     expect(page(PAGE_RASTER_ROUTING.stampTextMaxWords, { count: 1, coverage: 0.6, largestCoverage: 0.6 })).toMatchObject({ read: true });
     expect(page(PAGE_RASTER_ROUTING.stampTextMaxWords + 1, { count: 1, coverage: 0.6, largestCoverage: 0.6 })).toMatchObject({ read: false });
     expect(page(20, { count: 1, coverage: 0.9, largestCoverage: 0.9 })).toMatchObject({ read: true });
+  });
+
+  it("running heads over scans that together hold half the page are read; photographs and unknown images are not", () => {
+    // A spread of two scanned pages: 25 words of running heads, two bilevel images of 31% each.
+    const spread = { count: 2, coverage: 0.63, largestCoverage: 0.31 };
+    const read = page(25, { ...spread, scanLikeCoverage: 0.63 });
+    expect(read).toMatchObject({ read: true, kind: "raster" });
+    expect(read.signals).toEqual([SPARSE_TEXT_SCAN_IMAGES_SIGNAL]);
+    // The same images as photographs, with their kind unknown, or covering less than half the page: a text page.
+    expect(page(25, { ...spread, scanLikeCoverage: 0 })).toMatchObject({ read: false, kind: "native-text" });
+    expect(page(25, { ...spread, scanLikeCoverage: null })).toMatchObject({ read: false });
+    expect(page(25, spread)).toMatchObject({ read: false });
+    expect(page(25, { ...spread, scanLikeCoverage: PAGE_RASTER_ROUTING.stampedScanMinImageCoverage - 0.01 })).toMatchObject({ read: false });
+    // Never a page with the sparse threshold of words: its scans are the mixed-scan rule's.
+    expect(page(PAGE_RASTER_ROUTING.sparsePageWords, { ...spread, scanLikeCoverage: 0.63 })).toMatchObject({ read: false, kind: "native-text" });
   });
 
   it("minor images do not make a text page a scan", () => {

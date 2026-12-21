@@ -427,6 +427,7 @@ function parsePageImageEvidence(value: unknown): PageImageEvidence | null {
     ...(entry.imagesKnown === false ? { imagesKnown: false } : {}),
     ...(number("anyImageCount") !== null ? { anyImageCount: number("anyImageCount")! } : {}),
     ...(number("repeatedImageCount") !== null ? { repeatedImageCount: number("repeatedImageCount")! } : {}),
+    ...(number("scanLikeImageCoverage", 1) !== null ? { scanLikeImageCoverage: number("scanLikeImageCoverage", 1)! } : {}),
     ...(textLayer ? { textLayer } : {}) };
 }
 
@@ -653,7 +654,7 @@ function buildEvidencePages(
     const textLayer = imageEvidence?.textLayer ??
       (complexity?.isGarbled ? { verdict: "garbled" as const, reasons: ["structured-parser-garbled"], source: "text-layer" as const } : null);
     const images = imageEvidence
-      ? imageEvidence.imagesKnown === false ? null : { count: imageEvidence.imageCount, coverage: imageEvidence.imageCoverage, largestCoverage: imageEvidence.largestImageCoverage }
+      ? imageEvidence.imagesKnown === false ? null : { count: imageEvidence.imageCount, coverage: imageEvidence.imageCoverage, largestCoverage: imageEvidence.largestImageCoverage, scanLikeCoverage: imageEvidence.scanLikeImageCoverage ?? null }
       : complexity
         ? { count: complexity.hasSubstantialImages ? 1 : 0, coverage: complexity.imageCoverage, largestCoverage: complexity.largestImageCoverage }
         : null;

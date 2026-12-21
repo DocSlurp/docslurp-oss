@@ -26,7 +26,11 @@ export const PAGE_RASTER_ROUTING = {
    */
   stampTextMaxWords: 10,
   stampedScanMinImageCoverage: 0.5,
-  /** A page with a little more native text (title, caption) needs an image this large to be a scan. */
+  /**
+   * A page with a little more native text (title, caption) needs an image this large to be a scan, or scan-like images
+   * (ink on paper: `scanLikeCoverage`) that together cover `stampedScanMinImageCoverage`: two scanned pages placed side by
+   * side on a spread hold the body as pixels while the running heads are text.
+   */
   sparseTextFullPageImageCoverage: 0.85,
   /**
    * Bytes per page above which a PDF with no extractable text holds drawn content. Blank pages need well under 1 KB;
@@ -88,6 +92,7 @@ export const DRAWN_CONTENT_SIGNAL = "ocr-authorized:drawn-content";
 export const RASTER_PAGE_SIGNAL = "ocr-authorized:raster-page-without-text";
 export const STAMPED_RASTER_SIGNAL = "ocr-authorized:stamped-raster-page";
 export const SPARSE_FULL_PAGE_IMAGE_SIGNAL = "ocr-authorized:full-page-image-with-sparse-text";
+export const SPARSE_TEXT_SCAN_IMAGES_SIGNAL = "ocr-authorized:scan-images-with-sparse-text";
 export const GARBLED_TEXT_LAYER_SIGNAL = "ocr-authorized:garbled-text-layer";
 export const TEXT_LAYER_DISAGREES_SIGNAL = "ocr-authorized:text-layer-disagrees-with-ocr";
 export const TEXT_LAYER_UNVERIFIED_SIGNAL = "ocr-not-authorized:text-layer-unverified";
@@ -145,6 +150,18 @@ export function mixedScanImage(images: readonly PageLayoutImage[] | null | undef
   return best;
 }
 
+/** A page's significant, non-repeated images, as totals over the page area. */
+export interface PageRasterImages {
+  count: number;
+  coverage: number;
+  largestCoverage: number;
+  /**
+   * The share of `coverage` held by scan-like images (bilevel, fax-encoded, a stencil mask, or compressing like ink on
+   * paper: `scanLikeMaxBytesPerPixel`). Absent or null when the source does not measure it: unknown, never zero.
+   */
+  scanLikeCoverage?: number | null;
+}
+
 export interface PageRasterFacts {
   /** Words in the PDF's own text layer (`pageWordCount`); null when the layer could not be read. Never read as 0. */
   nativeWords: number | null;
@@ -152,7 +169,7 @@ export interface PageRasterFacts {
    * Significant images drawn on the page, repeated page furniture left out; null when the image listing is missing
    * or ended before this page. Only needed (and only collected) for sparse pages.
    */
-  images: { count: number; coverage: number; largestCoverage: number } | null;
+  images: PageRasterImages | null;
   /** Quality of the text layer (`assessTextLayer`) and, for a suspect layer, whether an OCR of the page agrees. */
   textLayer?: { verdict: "empty" | "ok" | "suspect" | "garbled"; matchesOcr?: boolean | null } | null;
   /** The document's bytes say its pages are drawn (vector text, outlines) while it has no text layer. */
@@ -183,7 +200,7 @@ export interface PageRasterDecision {
 /** Raster rule over significant image coverage and native words (no text-layer quality). */
 export function rasterPageSignal(
   words: number,
-  images: { count: number; coverage: number; largestCoverage: number },
+  images: PageRasterImages,
   routing: typeof PAGE_RASTER_ROUTING = PAGE_RASTER_ROUTING,
 ): { confidence: number; signal: string } | null {
   if (words === 0 && (images.largestCoverage >= routing.rasterPageMinLargestImageCoverage ||
@@ -196,6 +213,10 @@ export function rasterPageSignal(
   if (words < routing.sparsePageWords && images.largestCoverage >= routing.sparseTextFullPageImageCoverage) {
     return { confidence: 0.9, signal: SPARSE_FULL_PAGE_IMAGE_SIGNAL };
   }
+  // Sparse text beside scans that together hold most of the page (a spread of two scanned pages, a tiled scan).
+  if (words < routing.sparsePageWords && (images.scanLikeCoverage ?? 0) >= routing.stampedScanMinImageCoverage) {
+    return { confidence: 0.86, signal: SPARSE_TEXT_SCAN_IMAGES_SIGNAL };
+  }
   return null;
 }
 
@@ -205,7 +226,8 @@ export function rasterPageSignal(
  * - The text layer is unreadable (`garbled`), or suspect and an OCR of the page disagrees: read. A suspect layer no
  *   OCR has checked is not read: it is not evidence on its own, and unknown is not zero.
  * - Otherwise a page with `sparsePageWords` or more native words is a text page: Fast.
- * - A sparse page is a scan when significant, non-repeated images hold its content (`rasterPageSignal`).
+ * - A sparse page is a scan when significant, non-repeated images hold its content (`rasterPageSignal`): one page-sized
+ *   image, or scan-like images that together cover half the page.
  * - No words and no significant image, with no drawn-content hint: blank, never rendered or read.
  * - A little real text and no scan-sized image: a text page, Fast.
  */

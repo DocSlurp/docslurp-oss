@@ -21,7 +21,12 @@ the offline estimator mirrors the thresholds from the estimate card (`packages/e
   furniture (logo, letterhead, slide background) and leaves the scan evidence; a scan is a different image on every page.
   Inline images have no object identity and are never repeated. The listing covers pages 1 to min(pages, 1000), so
   repetition is judged over the document, not over the sparse pages alone.
-- **Text-layer quality** (`assessTextLayer`, [page-text-layer-quality.md](page-text-layer-quality.md)).
+- **Text-layer quality** (`assessTextLayer`, [page-text-layer-quality.md](page-text-layer-quality.md)). A PDF the
+  sandboxed extractor read has no `pdftotext` layer on the host: its evidence comes from Doppler's page facts
+  (`worker/src/lib/doppler-page-facts-evidence.ts`), and the quality check reads the extracted page text with its Markdown
+  and HTML markup taken out. Only `garbled` is reported there, never for a page OCR or a model already read.
+- **Scan-like image coverage** (page facts only): the share of the page its significant, non-repeated images cover that
+  are bilevel, fax-encoded, a stencil mask, or compress like ink on paper (0.15 bytes per pixel or less).
 - **Drawn content:** a document with fewer than 3 native words per page whose bytes minus its embedded images are at least
   16 KiB per page, or a text-less page whose render OCRs to 10 or more words. This only nominates a page; vision-extract
   still skips it unless its render shows ink.
@@ -33,7 +38,8 @@ the offline estimator mirrors the thresholds from the estimate card (`packages/e
 3. 30 or more native words: a text page, Fast, unless its layout facts show a scan placed beside the text (a large,
    scan-like, non-furniture image with no native words over it): read. See [page-layout-facts.md](page-layout-facts.md).
 4. Sparse pages: no words and a largest image of 25 % (or images totalling 35 %): a scan. 10 words or fewer (a stamp, a page
-   number) and an image of 50 %: a scan. Fewer than 30 words and an image of 85 %: a scan.
+   number) and an image of 50 %: a scan. Fewer than 30 words and an image of 85 %, or scan-like images that together
+   cover 50 % (running heads beside two scanned pages on a spread): a scan.
 5. No words, no significant image, no drawn-content hint: **blank**, never rendered, never read. A page with a little real
    text and no scan-sized image is a native-text page, Fast. Minor images never make a scan.
 
