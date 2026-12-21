@@ -1003,7 +1003,6 @@ def _bounded(kind, low, high):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description='Offline PP-OCR (RapidOCR/onnxruntime) for one raster or PDF.')
     parser.add_argument('--input')
-    parser.add_argument('--render-only', action='store_true')
     parser.add_argument('--kind', choices=('image', 'pdf'))
     parser.add_argument('--output')
     parser.add_argument('--models', required=True)
@@ -1035,6 +1034,9 @@ def parse_args(argv):
     parser.add_argument('--normalize-orientation', action='store_true')
     # Per frame, counts of long horizontal and vertical ruling strokes (`rulings`), for the host's table routing.
     parser.add_argument('--table-rulings', action='store_true')
+    # Images: decode, bound and write each frame as a normal run would (--image-dir, --table-rulings, --rendition-*), without
+    # detection or recognition. Every frame comes back with no recogniser and no text.
+    parser.add_argument('--render-only', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     return parser.parse_args(argv)
 
@@ -1119,6 +1121,8 @@ def run(args):
         check_image_dir(args.image_dir)
     if args.rendition_max_edge and not args.image_dir:
         raise UsageError('rendition-needs-image-dir')
+    if args.render_only and (args.kind != 'image' or not args.image_dir):
+        raise UsageError('render-only-needs-image-dir')
     manifest = load_manifest(args.manifest)
     families = resolve_families(args, manifest)
     det, recs = verify_job_models(args, manifest, families)
@@ -1139,8 +1143,6 @@ def run(args):
     rt.Image.MAX_IMAGE_PIXELS = max(args.max_pixels, args.max_jpeg_pixels)
     rt.ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
-    if args.render_only and (args.kind != 'image' or not args.image_dir):
-        raise UsageError('render-only-needs-image')
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)
     escalate = set(args.escalate_recognisers)
     normalizer = load_orientation_normalizer() if args.normalize_orientation else None
@@ -1165,8 +1167,8 @@ def run(args):
             for frame_no, rgb, (source_w, source_h) in source:
                 blank = is_blank(rt, rgb)
                 if blank or args.render_only:
-                    # Nothing to read: skip detection, which also keeps a frame
-                    # bomb of empty pages cheap.
+                    # Nothing to read (or not asked to): skip detection, which
+                    # also keeps a frame bomb of empty pages cheap.
                     recogniser, attempts, lines, text, mean, text_truncated = None, [], [], '', None, False
                 else:
                     if normalizer is not None:

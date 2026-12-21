@@ -348,6 +348,53 @@ class HappyPathTest(OcrCliCase):
         proc, _, _ = self.run_cli(path, '--image-dir', images)
         self.assert_refused(proc, 2, 'usage', 'image-dir-not-empty')
 
+    def test_render_only_matches_a_full_read_without_recognising(self):
+        image = text_image(['Render this page'], size=(2600, 1300), font_size=90)
+        exif = image.getexif()
+        exif[274] = 6  # rotated, so the render must apply the same normalisation
+        path = self.save(image, 'render.jpg', exif=exif, quality=95)
+        frames = {}
+        for mode, extra in (('read', ['--escalate-below', '1']), ('render', ['--escalate-below', '1', '--render-only'])):
+            images = self.path(mode)
+            os.mkdir(images)
+            proc, result, _ = self.run_cli(path, '--image-dir', images, '--table-rulings', '--rendition-max-edge', '512', *extra)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            frame = result['frames'][0]
+            with Image.open(os.path.join(images, frame['image'])) as written:
+                pixels = sha256(written.tobytes()).hexdigest()
+            with open(os.path.join(images, frame['rendition']), 'rb') as handle:
+                rendition = sha256(handle.read()).hexdigest()
+            frames[mode] = (result, frame, pixels, rendition)
+        (_, read, *read_bytes), (result, render, *render_bytes) = frames['read'], frames['render']
+        self.assertIn('Render this page', read['text'])
+        self.assertEqual((render['recogniser'], render['attempts'], render['text'], render['lines'], render['meanConfidence']), (None, [], '', [], None))
+        self.assertEqual([m['id'] for m in result['models']], ['pp-ocrv6-det-small'])
+        self.assertEqual(read_bytes, render_bytes)
+        for key in ('width', 'height', 'sourceWidth', 'sourceHeight', 'rulings'):
+            self.assertEqual(read[key], render[key], key)
+
+    def test_render_only_reports_more_frames_without_rendering_them(self):
+        pages = [Image.new('RGB', (400, 300), 'white') for _ in range(3)]
+        for index, page in enumerate(pages):
+            ImageDraw.Draw(page).rectangle((20, 20, 100 + index * 20, 90), fill='black')
+        path = self.path('pages.tif')
+        pages[0].save(path, save_all=True, append_images=pages[1:])
+        images = self.path('images')
+        os.mkdir(images)
+        proc, result, _ = self.run_cli(path, '--image-dir', images, '--max-frames', '1', '--render-only')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(result['truncatedFrames'])
+        self.assertEqual(os.listdir(images), ['frame-0001.png'])
+
+    def test_render_only_refuses_pdfs_and_a_missing_image_dir(self):
+        path = self.save(text_image(['Render this page']), 'render.png')
+        proc, _, _ = self.run_cli(path, '--render-only')
+        self.assert_refused(proc, 2, 'usage', 'render-only-needs-image-dir')
+        images = self.path('images')
+        os.mkdir(images)
+        proc, _, _ = self.run_cli(path, '--render-only', '--image-dir', images, '--pages', '1', '--pdftoppm', '/bin/true', kind='pdf')
+        self.assert_refused(proc, 2, 'usage', 'render-only-needs-image-dir')
+
     def test_blank_page(self):
         path = self.save(Image.new('RGB', (800, 600), 'white'), 'blank.png')
         images = self.path('images')

@@ -81,6 +81,7 @@ export interface OcrReadOutcome {
 }
 
 export interface OcrReadInput {
+  /** Images on a VM provider with `supportsRenderOnly`: decode, bound and return the frames without reading them (no text). */
   renderOnly?: true;
   /** Absolute path to the stored file (a private temp copy). Never decoded here. */
   source: string;
@@ -217,6 +218,7 @@ export function checkResultAgainstJob(result: OcrResultRecord, job: SandboxedOcr
     }
     if (frame.recogniser !== null) used.add(frame.recogniser);
     if (frame.chars !== [...frame.text].length && frame.chars !== frame.text.length) throw new Error(`OCR frame ${frame.frame} reports ${frame.chars} chars for different text`);
+    if (job.renderOnly && (frame.recogniser !== null || frame.attempts.length || frame.chars > 0)) throw new Error(`OCR frame ${frame.frame} was read in a render-only job`);
     if (frame.recogniser === null && frame.chars > 0) throw new Error(`OCR frame ${frame.frame} has text but no recogniser`);
     if (frame.image !== null && frame.image !== `frame-${String(frame.frame).padStart(4, "0")}.png`) throw new Error(`OCR frame ${frame.frame} names another frame's image`);
     if (frame.width > job.maxLongEdge || frame.height > job.maxLongEdge) throw new Error(`OCR frame ${frame.frame} exceeds the long-edge cap`);

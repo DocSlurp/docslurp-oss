@@ -23,6 +23,17 @@ export function autoScanPageReaderEnabled(env: NodeJS.ProcessEnv = process.env, 
   return !switchDisabled(env, "page-reader") && !switchDisabled(env, "ocr");
 }
 
+/**
+ * `DOCSLURP_AUTO_IMAGE_RENDER_FIRST=on`: an uploaded image the Auto image reader can take now is only rendered in the OCR VM and
+ * sent to it, and is recognised only when the reader does not read it (read-document.ts). Off by default.
+ */
+export function autoImageRenderFirst(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.DOCSLURP_AUTO_IMAGE_RENDER_FIRST?.trim().toLowerCase();
+  if (!value || value === "off") return false;
+  if (value !== "on") throw new Error("DOCSLURP_AUTO_IMAGE_RENDER_FIRST must be on or off");
+  return true;
+}
+
 const ORG_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
@@ -193,6 +204,7 @@ export function assertOcrPageReaderConfiguration(env: NodeJS.ProcessEnv, ocrMode
   autoScanPageReaderWarmMinPages(env);
   autoScanPageReaderTableMode(env);
   autoScanPageReadReuseEnabled(env);
+  autoImageRenderFirst(env); // malformed stops the worker; without the image reader (or a capable VM provider) it does nothing
   const maxPages = ocrPageReaderMaxPages(env);
   const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents(env);
   pageReaderWarmMinPages(null, env); // an invalid value stops the worker even with the reader off

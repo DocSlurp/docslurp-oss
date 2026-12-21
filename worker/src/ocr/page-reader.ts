@@ -37,7 +37,7 @@ import type { WorkflowState } from "../pipeline/pipeline.js";
 import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
 import type { OcrPageRead, OcrReadOutcome } from "./engine.js";
 import { processPageReaderOrgBudget, type PageReaderOrgBudget } from "./page-reader-budget.js";
-import { logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation } from "./page-reader-warm.js";
+import { logPageReaderWarmSummary, pageReaderReadyNow, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation } from "./page-reader-warm.js";
 import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
 import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReadSetAside, autoScanReaderAllows, ocrPageReaderMaxPages, ocrPageReaderMode, ocrPageReaderOrgDailyMaxCostCents, OCR_PAGE_READER_METRIC, pageReaderAllowedForPrivacy, type OcrPageReaderMode } from "./page-reader-mode.js";
 
@@ -670,6 +670,22 @@ export function autoImageReaderFor(run: PageReaderContext["state"]["run"], env: 
   if (!run?.id || !run.orgId || !run.pipeline || !autoScanReaderAllows(run.pipeline, run.orgId, env, "image")) return null;
   const provider = autoScanPageImageReaderProvider();
   return provider && visionPageReaderRegionAllowed(provider) && readerAllowedForRun(provider, run) ? provider : null;
+}
+
+/**
+ * Whether the Auto image reader can take one page of this document now, for planning only (admission stays the authority): it
+ * is serving or gives no readiness signal, and the document's, run's and organization's reader budgets have room. Never
+ * starts or waits for a reader.
+ */
+export async function autoImageReaderCanServe(ctx: Pick<PageReaderContext, "state" | "documentId">, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const run = ctx.state.run;
+  const provider = autoImageReaderFor(run, env);
+  if (!provider || !run?.orgId) return false;
+  const ledger = ctx.state.usageLedger;
+  if (readerCapacityStopped(ledger, provider, ctx.documentId) || pageReaderPagesRemaining(ledger, ctx.documentId, ocrPageReaderMaxPages(env)) < 1
+    || isCostCapExceeded(ctx.state as WorkflowState)) return false;
+  if (pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]") === false) return false;
+  return await pageReaderOrgHasHeadroom(ctx.state, run.orgId, ocrPageReaderOrgDailyMaxCostCents(env));
 }
 
 /** Run the configured reader over an OCR outcome, when DOCSLURP_OCR_PAGE_READER is on; null when off. */
