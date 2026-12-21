@@ -628,6 +628,11 @@ function buildEvidencePages(
     const fullPageScan = ocrLayerScan || (nativeWordCount === 0 && largestImageCoverage >= OCR_LAYER_SCAN_MIN_COVERAGE);
     const marked = (entry: AdaptivePageRoutingEntry) => {
       const scanSignals = ocrLayerScan ? [OCR_LAYER_SCAN_SIGNAL] : [];
+      // Evidence only. OCR decides independently whether its own reader may read these pixels.
+      if (aligned && text.trim() && !fullPageScan && layout?.encodings?.mathFlags.includes("raster-strips")
+          && !layout.encodings.mathFlags.some((flag) => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
+        scanSignals.push(RASTER_MATH_SIGNAL);
+      }
       // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
       if (fullPageScan && (entry.route === "straightforward-text" || entry.route === "handwriting-or-degraded") &&
           !entry.specializedContent?.length && !layout?.encodings?.mathFlags.length && !layout?.mixedRasterRegion) {
@@ -842,6 +847,7 @@ export function readBudgetOf(page: { ocrDecision?: { authorized?: boolean; signa
 export function stricterReadBudget(a: "encoding-read" | "table-rescue" | null | undefined, b: "encoding-read" | "table-rescue" | null | undefined): "encoding-read" | "table-rescue" | null {
   return a === "encoding-read" || b === "encoding-read" ? "encoding-read" : a === "table-rescue" || b === "table-rescue" ? "table-rescue" : null;
 }
+export const RASTER_MATH_SIGNAL = "encoding-raster-math";
 export const ENCODING_MATH_GRID_SIGNAL = "encoding-math-grid";
 export const ENCODING_RASTER_TABLE_SIGNAL = "encoding-table-raster-candidate";
 const FLATTENED_MATH_SIGNAL = "encoding-math-read:flattened";

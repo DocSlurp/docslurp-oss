@@ -93,7 +93,9 @@ import {
   type CanonicalReconciliationDecision,
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
-import { DRAWN_CONTENT_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
+import { rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
+import { OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
+import { RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
   defaultVisionRequestWeightCents,
@@ -169,6 +171,7 @@ export interface VisionPageOutput {
   };
   pageNumber: number;
   ocrRulings?: import("../lib/table-region.js").OcrPageRulings;
+  rasterMathAgreement?: number;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
   regionTableRebuilt?: true;
@@ -505,7 +508,7 @@ function countSelected(pages: readonly number[], selected: readonly number[]): n
 const LADDER_TASK_PLANS = new Map<string, Promise<Set<number>>>();
 
 /** A page reader route's usage metric, log tag and warm-summary route name (readPagesWithPageReader). */
-interface ReaderRouteUse { metric: string; logTag: string; route: string; requireReady?: boolean }
+interface ReaderRouteUse { metric: string; logTag: string; route: string; requireReady?: boolean; acceptsText?: (text: string, page: PageImageInput) => boolean }
 const VISION_READER_USE: ReaderRouteUse = { metric: VISION_PAGE_READER_METRIC, logTag: "[vision-extract] page-reader", route: "vision" };
 const MATH_READER_USE: ReaderRouteUse = { metric: MATH_PAGE_READER_METRIC, logTag: "[vision-extract] math-page-reader", route: "math" };
 /**
@@ -613,7 +616,7 @@ export class VisionExtractStage implements Stage {
       if (!routing.needed) continue;
       // Pages the vision page reader will read are not fanned out: run() reads them in batched reader jobs (one job per
       // page would pay the reader's admission and reservation per page). The document's other pages still fan out.
-      const wholePages = routing.selectedPages.filter((page) => !routing.regions?.has(page));
+      const wholePages = routing.selectedPages.filter((page) => !routing.regions?.has(page) && !routing.rasterMath?.has(page));
       const readerPages = new Set(await this.plannedReaderPages(state, document, vision, wholePages, routing.hints));
       // The document pass batches mixed-scan OCR into VM jobs. Single-page tasks cannot share that dispatch.
       const batchOcr = resolveOcrMode() === "vm" || (resolveOcrMode() === "local" && ladderForbidsVision(state.run.pipeline));
@@ -722,7 +725,7 @@ export class VisionExtractStage implements Stage {
       allowed = this.checkNeedsVision(document, maxInt(1, document.pageCount), state).then((needs) => {
         // A plan made without page triage (a transient storage failure) is used once and not cached.
         if (!needs.routing) LADDER_TASK_PLANS.delete(key);
-        return new Set(needs.needed ? needs.selectedPages : []);
+        return new Set(needs.needed ? needs.selectedPages.filter((page) => !needs.rasterMath?.has(page)) : []);
       });
       LADDER_TASK_PLANS.set(key, allowed);
       allowed.catch(() => LADDER_TASK_PLANS.delete(key));
@@ -899,7 +902,7 @@ export class VisionExtractStage implements Stage {
                   state,
                   document,
                   selection,
-                  needsVision.selectedPages.filter((page) => !needsVision.regions?.has(page)),
+                  needsVision.selectedPages.filter((page) => !needsVision.regions?.has(page) && !needsVision.rasterMath?.has(page)),
                   signal,
                   key,
                   undefined,
@@ -908,6 +911,10 @@ export class VisionExtractStage implements Stage {
                   // page tasks always keep the hosted route they were planned on.
                   { hints: needsVision.hints, skips, pageReader: true, finalAttempt: true },
                 );
+                if (needsVision.rasterMath?.size) {
+                  outputs.push(...await this.readRasterMath(state, document, [...needsVision.rasterMath], skips, signal));
+                  outputs.sort((left, right) => left.pageNumber - right.pageNumber);
+                }
                 if (needsVision.regions?.size) {
                   outputs.push(...await this.readMixedRasterRegions(state, document, selection, needsVision.regions, skips, signal));
                   outputs.sort((left, right) => left.pageNumber - right.pageNumber);
@@ -1605,6 +1612,7 @@ export class VisionExtractStage implements Stage {
       dominantRoutes: string[];
     } | null;
     hints: LegacyPageHints;
+    rasterMath?: ReadonlySet<number>;
     regions?: ReadonlyMap<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>;
     /** The document's Auto ladder plan (auto quality on the triage path): each page's rung and why. */
     ladder?: { summary: Record<string, unknown>; decisions: LadderPlan["decisions"] };
@@ -1755,6 +1763,26 @@ export class VisionExtractStage implements Stage {
         needed = needed && (selectedPages.length > 0 || regions.size > 0);
       }
     }
+    // Never put OCR-only math in a hosted page task or a Vision fallback. A dedicated read replaces
+    // an inferred text-table repair, which cannot recover equations from the page's image strips.
+    const rasterMath = new Set<number>();
+    if (routingV2 && routing && pdf && transcription && rasterMathReader(state) && this.visionAllowed_(state, document.id)) {
+      const selected = new Set(selectedPages);
+      const limit = encodingReadPageCap(pageCount);
+      for (const page of routing.pages) {
+        if (rasterMath.size >= limit) break;
+        const n = page.pageNumber;
+        if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(RASTER_MATH_SIGNAL)
+            || (regions.has(n) && regions.get(n)?.source !== "text")) continue;
+        regions.delete(n);
+        rasterMath.add(n);
+      }
+      if (rasterMath.size) {
+        selectedPages.push(...rasterMath);
+        reason = "ocr-raster-math";
+        needed = true;
+      }
+    }
     if (needed && regions.size) selectedPages.push(...[...regions.keys()].filter((page) => !selectedPages.includes(page)));
 
     if (!needed) {
@@ -1789,6 +1817,7 @@ export class VisionExtractStage implements Stage {
       selectedPages,
       reason,
       hints: { ...hints, visionPages: selectedPages.length },
+      ...(rasterMath.size ? { rasterMath } : {}),
       ...(needed && regions.size ? { regions } : {}),
       ...(ladder ? { ladder } : {}),
       routing: routing
@@ -2830,6 +2859,41 @@ export class VisionExtractStage implements Stage {
       !hints.figurePages?.has(page) && !tables?.has(page));
   }
 
+  private async readRasterMath(
+    state: WorkflowState, document: import("../models.js").Document, pages: number[],
+    skips: Map<number, VisionPageSkip>, signal?: AbortSignal,
+  ): Promise<VisionPageOutput[]> {
+    // A reader can become unavailable between selection and dispatch. Every selected page has an outcome.
+    for (const pageNumber of pages) skips.set(pageNumber, { pageNumber, outcome: "failed", fallbackText: true });
+    const provider = rasterMathReader(state);
+    if (!provider || document.mimeType !== "application/pdf") return [];
+    const native = await this.canonicalPageTexts(state, document);
+    if (!native) return [];
+    const gates = new Map<number, VisionCallGate>();
+    try {
+      const admitted = await this.admitMathReaderPages(state, document, pages.filter(n => native.get(n)?.trim()), gates);
+      if (!admitted.length) return [];
+      const formulas = new Map<number, { text: string; agreement: number }>();
+      const read = await this.readPagesWithPageReader(state, document, provider, admitted, signal, undefined, {
+        metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: true,
+        acceptsText: (text, page) => {
+          const math = recoveredFormulas(native.get(page.pageNumber), text);
+          if (math) formulas.set(page.pageNumber, math);
+          else skips.set(page.pageNumber, { pageNumber: page.pageNumber, outcome: "rejected", fallbackText: true });
+          return Boolean(math);
+        },
+      });
+      for (const output of read.outputs) skips.delete(output.pageNumber);
+      return read.outputs.map((output) => {
+        const math = formulas.get(output.pageNumber)!;
+        return { ...output, rasterMathAgreement: math.agreement, text: math.text };
+      });
+    } finally {
+      // No hosted retry. Even a discarded transcription counts toward the durable distinct-page limit.
+      for (const gate of gates.values()) await gate.finish();
+    }
+  }
+
   /**
    * Admit the math reader's `pages` against the document's durable `encoding-read` distinct-page budget (the vision
    * attempt ledger, encodingReadPageCap), before any is rendered or sent: the budget their hosted reads draw on, so reads by
@@ -3055,6 +3119,7 @@ export class VisionExtractStage implements Stage {
             state, documentId: document.id, mode: "all", maxPages, orgDailyMaxCostCents, signal: batchSignal,
           }, {
             metric: use.metric,
+            acceptsText: use.acceptsText,
             logTag: use.logTag,
             requireCostEstimate: true,
             // Warm start: sent only because the reader reported ready; the provider never boots a reader for this job.
@@ -3991,7 +4056,7 @@ export class VisionExtractStage implements Stage {
       let markdown = caption
         ? "**Image description:** " + escapeMarkdownText(output.text.replace(/\s+/gu, " ").trim())
         : output.text;
-      let append = output.mixedRasterRegion !== undefined;
+      let append = output.rasterMathAgreement !== undefined || output.mixedRasterRegion !== undefined;
       if (output.mixedRasterRegion?.kind === "table") {
         const existing = pageText(output.pageNumber);
         // The read's tables are the ones its acceptance kept (new to the page, rebuilt in the VM): placed as they are.
@@ -4019,10 +4084,10 @@ export class VisionExtractStage implements Stage {
           model: output.model,
           // A table region's read is scoped by its own routing decision (classify-route's scoped read): its confidence is
           // that decision's, not the page route's, so Fastest's replacement gate weighs the evidence that asked for it.
-          confidence: output.mixedRasterRegion?.kind === "table"
+          confidence: output.rasterMathAgreement ?? (output.mixedRasterRegion?.kind === "table"
             ? Math.max(pageEvidence?.confidence ?? 0, pageEvidence?.ocrDecision?.confidence ?? 0)
-            : pageEvidence?.confidence ?? 0,
-          confidenceBasis: "page-triage",
+            : pageEvidence?.confidence ?? 0),
+          confidenceBasis: output.rasterMathAgreement !== undefined ? "specialist" : "page-triage",
           reason: output.fallbackReason?.startsWith("smartest-") ? output.fallbackReason : pageEvidence
             ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
             : "missing-page-triage-evidence",
