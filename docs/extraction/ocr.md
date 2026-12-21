@@ -222,7 +222,9 @@ before hosted escalation.
 
 A page the reader returns Markdown for takes that text (reader `page-reader:<provider id>`) and leaves hosted escalation.
 A page it fails, answers empty, or never reaches keeps the recogniser's text and stays an escalation candidate, so the
-hosted reader handles it exactly as it would without a page reader. Markdown tables in a read are rebuilt in the parser
+hosted reader handles it exactly as it would without a page reader. So does a page whose read dropped part of it: when
+the recogniser read 50 or more words at a mean confidence of 0.9 or higher and the reader's text holds under 88% of
+them (in any order or markup), the recogniser's text stays. Markdown tables in a read are rebuilt in the parser
 VM, as for escalation reads.
 
 Privacy modes: a `local-only` or `strict-privacy` project's pages go to the reader only when its provider declares an
