@@ -30,6 +30,7 @@ import { findProviderRetryableError } from "../lib/provider-retry.js";
 import { isTransientDatabaseError, isTransientNetworkError } from "../lib/transient-errors.js";
 import { isWorkerShuttingDown } from "../lib/worker-lifecycle.js";
 import { findCommandTeardownError, findWorkerQuarantinedError } from "../sandbox/teardown-breaker.js";
+import { findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
 import { findSandboxInfrastructureError } from "../sandbox/types.js";
 
 export type ActivityErrorClass = "interruption" | "cancelled" | "throttled" | "hung" | "teardown" | "ordinary";
@@ -76,6 +77,8 @@ export function classifyActivityError(
   // deadline, a transport error): the stage retries on a fresh VM without a failure checkpoint, so no document is failed
   // first (real-Modal F5). Exhausted retries fail the run, which fails its unfinished documents (store.failRun). A
   // document's own staging violation (SandboxOutputError) is not infrastructure and stays a document failure.
+  // An ordinary stage failure marks every processing sibling failed before the retry can resume it.
+  if (findOcrInfrastructureError(error)) return "interruption";
   if (findSandboxInfrastructureError(error)) return "interruption";
   return "ordinary";
 }

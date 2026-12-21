@@ -3,8 +3,11 @@ import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "../config.js";
+import type { Document } from "../models.js";
+import { CommandTeardownError } from "../sandbox/teardown.js";
+import { OcrDeterministicFailure, OcrInfrastructureError } from "../ocr/mode.js";
 import { Store } from "../db/store.js";
-import { runDocumentStage } from "../pipeline/checkpoints.js";
+import { runDocuments, runDocumentStage } from "../pipeline/checkpoints.js";
 import type { Stage } from "../pipeline/pipeline.js";
 import { createStageExecution } from "../pipeline/stage-execution.js";
 import { SandboxInfrastructureError, SandboxOutputError } from "../sandbox/types.js";
@@ -96,6 +99,48 @@ async function run(): Promise<{ status: string; failure_count: number }> {
 }
 
 describe("sandbox infrastructure failures retry the stage without failing the document (real-Modal F5)", () => {
+  it("drains already running peers and stops new dispatch on wrapped OCR interruptions", async () => {
+    const docs = ["a", "b", "c", "d", "queued"].map(id => ({ id } as Document));
+    const error = new Error("stage", { cause: new OcrInfrastructureError("VM unavailable") });
+    const started: string[] = [];
+    const completed: string[] = [];
+    const result = runDocuments(docs, 4, async ({ id }) => {
+      started.push(id);
+      if (id === "a") throw error;
+      await new Promise(resolve => setImmediate(resolve));
+      completed.push(id);
+    });
+    await expect(result).rejects.toBe(error);
+    expect(started).toEqual(["a", "b", "c", "d"]);
+    expect(completed).toEqual(["b", "c", "d"]);
+    expect(runtime(1).classifyError(error)).toBe("interruption");
+  });
+
+  it("preserves teardown precedence and leaves deterministic input failures alone", async () => {
+    const teardown = new CommandTeardownError("unverified");
+    const transient = new OcrInfrastructureError("VM unavailable");
+    expect(runtime(1).classifyError(new OcrInfrastructureError("wrapper", { cause: teardown }))).toBe("teardown");
+    expect(runtime(1).classifyError(new OcrDeterministicFailure("bad input", "input"))).toBe("ordinary");
+    await expect(runDocuments([{ id: "a" }, { id: "b" }] as Document[], 2, async ({ id }) => {
+      if (id === "a") throw transient;
+      throw teardown;
+    })).rejects.toBe(teardown);
+  });
+
+  it("keeps OCR work retryable through repeated infrastructure failures without replaying a completed sibling", async () => {
+    const attempts = { n: 0 };
+    const stage = extractStage(n => n <= 3 ? new OcrInfrastructureError("VM cleanup deadline") : null, attempts);
+    const execution = createStageExecution({ store, stages: [stage], config });
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      expect(await settle(execution.runStage(input, runtime(attempt)))).toBeInstanceOf(OcrInfrastructureError);
+      expect(await documentStages()).toEqual({ x: "completed", y: "processing" });
+      expect(await visionEvents()).toBe(1);
+    }
+    expect(await settle(execution.runStage(input, runtime(4)))).toBeNull();
+    expect(await documentStages()).toEqual({ x: "completed", y: "completed" });
+    expect(await visionEvents()).toBe(2);
+  });
+
   it("attempt 1's VM refusal leaves the document pending; attempt 2 completes it and bills once", async () => {
     const attempts = { n: 0 };
     const execution = createStageExecution({ store, stages: [extractStage((n) => (n === 1 ? new SandboxInfrastructureError("modal sandbox creation failed: parser VM kernel link protections could not be turned on") : null), attempts)], config });

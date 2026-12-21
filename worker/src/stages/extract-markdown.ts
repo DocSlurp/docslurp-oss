@@ -126,6 +126,7 @@ import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, author
 import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
+import { findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
 import { ocrDocumentParallelism } from "../ocr/engine.js";
 import { ocrDocument } from "../ocr/read-document.js";
@@ -251,16 +252,6 @@ export function ocrReadStats(
     scanFilledPages: scanFilled.size,
     ocrFailedPages: failedPages,
   };
-}
-
-/** The OcrInfrastructureError in an error's cause chain, if any. */
-function findOcrInfrastructureError(error: unknown): OcrInfrastructureError | null {
-  let current: unknown = error;
-  for (let depth = 0; current && depth < 8; depth++) {
-    if (current instanceof OcrInfrastructureError) return current;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return null;
 }
 
 /** Scan-fill stops after this many OCR batches in a row failed deterministically; the remaining pages fail unread. */

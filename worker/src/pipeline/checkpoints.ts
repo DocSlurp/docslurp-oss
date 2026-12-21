@@ -1,3 +1,4 @@
+import { findOcrInfrastructureError } from "../ocr/infrastructure-error.js";
 import { cleanOcrCheckpoint } from "../ocr/checkpoint.js";
 import { trustedDocumentFailure } from "../lib/trusted-document-failure.js";
 import { disposePendingAssetLedger } from "../db/document-asset-ledger.js";
@@ -42,18 +43,27 @@ export async function runDocuments<T>(
 
   const results: T[] = new Array(documents.length);
   let index = 0;
+  let interrupted: { error: unknown } | undefined;
 
   async function worker(): Promise<void> {
-    while (true) {
+    while (!interrupted) {
       const i = index++;
       if (i >= documents.length) return;
       const doc = documents[i]!;
-      results[i] = await fn(doc);
+      try {
+        results[i] = await fn(doc);
+      } catch (error) {
+        // Let active peers commit before Temporal resumes the stage. Stop assigning new
+        // documents, and keep unrelated failures (including teardown) on their normal path.
+        if (!findOcrInfrastructureError(error)) throw error;
+        interrupted ??= { error };
+      }
     }
   }
 
   const workers = Array.from({ length: Math.min(concurrency, documents.length) }, () => worker());
   await Promise.all(workers);
+  if (interrupted) throw interrupted.error;
   return results;
 }
 
