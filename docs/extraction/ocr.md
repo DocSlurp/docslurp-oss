@@ -189,8 +189,9 @@ serving and its budgets have room, the OCR VM only decodes the upload and return
 read returns, and the reader reads it. A reader’s accepted text is published and charged as one OCR page. Everything
 else takes the ordinary path above in a second VM pass: a failed render, a file with more than one frame, a blank image
 and a page the reader misses, declines, answers unusably or gives up on. The reader is not asked again for a page it
-missed. A render holds no text, so it is never published, charged or stored for a retry. An oversized PNG is rendered
-once more at the smaller size before the reader sees it. While no reader is serving, images are read by the recogniser
+missed. A render holds no text, so it is never published, charged or stored for a retry. The worker asks the VM to
+fit the reader copy during rendering. If a host ignores the hint, the worker checks the returned PNG and can retry
+an over-budget image at a smaller size while preserving the 1,200-pixel small-print floor. While no reader is serving, images are read by the recogniser
 first, so a lone upload never pays for both passes because the reader is cold. Each attempt logs
 `[ocr] reader-first document=… result=read|fallback` with the reason and duration.
 
