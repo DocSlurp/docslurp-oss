@@ -588,8 +588,10 @@ export interface PageImageReaderProvider {
    * Optional upper estimate of one job's provider cost in cents, for `pages` pages. The host reserves it against the
    * organization's daily reader budget before sending the job (DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS), so
    * concurrent jobs cannot pass the cap together; the job's recorded cost replaces it. Without it the host reserves 0.
+   * `requireReady` marks a job that never starts a VM, so its estimate need not cover one starting. `pages` 0 asks for
+   * the start alone.
    */
-  estimateJobCostCents?(pages: number): number;
+  estimateJobCostCents?(pages: number, options?: { requireReady?: boolean }): number;
   /**
    * Optional: the reader's composite on the page-OCR tier benchmark (0-1, tolerant-markdown@v1 `content`) from a recorded
    * run (`evalRef`). A tier word in DOCSLURP_OCR_PAGE_READER ranks the reader by it (@docslurp/shared selectOcrRoute);
@@ -617,7 +619,8 @@ export interface PageImageReaderProvider {
    * A rejection may carry a job-level `reason` from PAGE_IMAGE_READ_FAILURES: `capacity` (the reader is at its caps) makes
    * the host send the document's remaining pages in this run to its fallback instead. Set `pageReaderNoCompute: true`
    * (PAGE_READER_NO_COMPUTE_PROPERTY) only when the job gave way before any compute ran for it; the host then releases the
-   * job's reservation on the organization's daily reader budget.
+   * job's reservation on the organization's daily reader budget. Set `pageReaderCostComplete: true`
+   * (PAGE_READER_COST_COMPLETE_PROPERTY) when the carried usage is all the job is charged; the host then settles at it.
    * Either way the host keeps the recogniser's text for the job's pages: a page reader never fails a page or document.
    */
   read(job: PageImageReadJob, signal?: AbortSignal): Promise<{ results: PageImageReadResult[]; usage: UsageEvent[] }>;
@@ -647,6 +650,22 @@ export function pageReaderGaveWayBeforeCompute(error: unknown): boolean {
   if (record[PAGE_READER_NO_COMPUTE_PROPERTY] !== true || record.ocrRefused === true) return false;
   if (record[PAGE_READER_USAGE_PROPERTY] !== undefined && !(Array.isArray(record[PAGE_READER_USAGE_PROPERTY]) && (record[PAGE_READER_USAGE_PROPERTY] as unknown[]).length === 0)) return false;
   return record.usage === undefined;
+}
+
+/**
+ * The property a page reader's rejection sets to `true` when the usage it carries is everything the job is charged, across
+ * every attempt inside that `read()` call and including none: no VM start or request whose cost is still unknown. The host
+ * then settles the job's reservation at that usage. Without it a failed job keeps at least its reservation.
+ */
+export const PAGE_READER_COST_COMPLETE_PROPERTY = "pageReaderCostComplete";
+
+/** Whether a page reader rejection asserts its usage is complete: exactly `true`, with a well-formed usage list. */
+export function pageReaderCostComplete(error: unknown): boolean {
+  if (!error || (typeof error !== "object" && typeof error !== "function")) return false;
+  const record = error as Record<string, unknown>;
+  const usage = record[PAGE_READER_USAGE_PROPERTY];
+  return record[PAGE_READER_COST_COMPLETE_PROPERTY] === true && Array.isArray(usage) && pageReaderUsageOf(error).length === usage.length
+    && usage.every((event: UsageEvent) => typeof event.costCents === "number" && Number.isFinite(event.costCents) && event.costCents >= 0);
 }
 
 /** The job-level failure reason a page reader rejection carries (`reason`, one of PAGE_IMAGE_READ_FAILURES), or null. */

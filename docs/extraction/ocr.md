@@ -89,8 +89,8 @@ An uploaded image spends its extraction waiting on remote compute: the OCR VM, t
 By default each waiting image still holds one of the run's document slots (`WORKER_DOC_CONCURRENCY`), which are sized for
 host memory, so a run of images reaches the reader a few at a time. `DOCSLURP_EXTRACT_IMAGE_CONCURRENCY` (1 to 32, unset by
 default, `vm` mode only) gives single images of up to 32 MiB slots of their own, that many per extract activity. PDFs, Office
-files, multi-frame and larger images keep the ordinary slots. The lane uses at most half of the memory the worker has free when
-the stage starts, at 96 MiB an image, and does nothing when that is no wider than the ordinary slots. What it starts is still
+files, multi-frame and larger images keep the ordinary slots. The lanes of all activities in a worker
+process share at most half of the memory it has free when the first starts, at 96 MiB an image; a lane does nothing when that is no wider than the ordinary slots. What it starts is still
 bounded by `DOCSLURP_OCR_MAX_CONCURRENT` for the process and by the provider's own admission. While it is on, a freed OCR slot
 goes to the waiting organization that holds the fewest, oldest first, so one run's images do not queue ahead of everyone else.
 

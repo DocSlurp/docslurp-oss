@@ -633,6 +633,34 @@ describe("readPagesWithProvider", () => {
     expect(settle).toHaveBeenCalledWith(expect.any(String), 0.7);
   });
 
+  it("settles a failed or cancelled job at the usage its provider says is complete, and only then", async () => {
+    const usage = [{ provider: "x", model: "x", metric: "x", amount: 0, unit: "page", costCents: 0.7 }];
+    const settled = async (extra: Record<string, unknown>, cancel = false) => {
+      const state = runState();
+      const settle = vi.spyOn(state.pageReaderBudget as InMemoryPageReaderOrgBudget, "settle");
+      const abort = new AbortController();
+      const provider = reader(async () => { if (cancel) abort.abort(); throw Object.assign(new Error("deadline"), { reason: "timeout", ...extra }); }, { estimateJobCostCents: () => 4 });
+      await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(state, { signal: abort.signal })).catch(() => undefined);
+      return settle.mock.lastCall![1];
+    };
+    expect(await settled({ pageReaderUsage: usage, pageReaderCostComplete: true })).toBe(0.7);
+    expect(await settled({ pageReaderUsage: usage, pageReaderCostComplete: true }, true)).toBe(0.7);
+    expect(await settled({ pageReaderUsage: [], pageReaderCostComplete: true })).toBe(0);
+    // More than the reservation is still charged in full.
+    expect(await settled({ pageReaderUsage: [{ ...usage[0]!, costCents: 6 }], pageReaderCostComplete: true })).toBe(6);
+    // No assertion, a loose one, or usage that is missing or malformed: the reservation stands.
+    for (const extra of [{ pageReaderUsage: usage }, { pageReaderUsage: usage, pageReaderCostComplete: "true" }, { pageReaderCostComplete: true },
+      { pageReaderUsage: [{ ...usage[0]!, costCents: Number.NaN }], pageReaderCostComplete: true }]) expect(await settled(extra)).toBe(4);
+  });
+
+  it("tells the provider whether a job may start a VM when it asks for an estimate", async () => {
+    const estimate = vi.fn(() => 0.1);
+    const provider = reader(echo, { estimateJobCostCents: estimate });
+    await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(runState()));
+    await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(runState()), { requireReady: true });
+    expect(estimate.mock.calls).toEqual([[1, { requireReady: false }], [1, { requireReady: true }]]);
+  });
+
   describe("a capacity give-way", () => {
     /** A rejection like a reader at its caps: job-level reason `capacity`, optionally asserting no compute ran. */
     const capacityError = (extra: Record<string, unknown> = {}) => Object.assign(new Error("reader at its capacity"), { reason: "capacity", ...extra });

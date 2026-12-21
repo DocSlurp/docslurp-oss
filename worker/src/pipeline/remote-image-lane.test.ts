@@ -18,21 +18,21 @@ afterEach(() => { vi.restoreAllMocks(); });
 describe("remoteImageLane", () => {
   it("is off by default, on an invalid value, and wherever OCR runs on this host", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    expect(remoteImageLane(state(), env(), 64_000 * MB)).toBeUndefined();
-    expect(remoteImageLane(state(), env("16", "local"), 64_000 * MB)).toBeUndefined();
+    expect(remoteImageLane(state(), undefined, env(), 64_000 * MB)).toBeUndefined();
+    expect(remoteImageLane(state(), undefined, env("16", "local"), 64_000 * MB)).toBeUndefined();
     for (const bad of ["0", "33", "4.5", "wide"]) expect(remoteImageConcurrency(env(bad))).toBeNull();
     expect(warn).toHaveBeenCalledTimes(4);
-    expect(remoteImageLane(state(), env("16"), 64_000 * MB)?.concurrency).toBe(16);
+    expect(remoteImageLane(state(), undefined, env("16"), 64_000 * MB)?.concurrency).toBe(16);
   });
 
   it("takes at most half of the free memory, and gives way to the ordinary slots when that is no wider", () => {
-    expect(remoteImageLane(state(), env("16"), 2_000 * MB)?.concurrency).toBe(10);
-    expect(remoteImageLane(state(), env("16"), 800 * MB)).toBeUndefined();
-    expect(remoteImageLane(state(), env("4"), 64_000 * MB)).toBeUndefined();
+    expect(remoteImageLane(state(), undefined, env("16"), 2_000 * MB)?.concurrency).toBe(10);
+    expect(remoteImageLane(state(), undefined, env("16"), 800 * MB)).toBeUndefined();
+    expect(remoteImageLane(state(), undefined, env("4"), 64_000 * MB)).toBeUndefined();
   });
 
   it("holds only single images of a known, bounded size", () => {
-    const lane = remoteImageLane(state({ pdf: "pdf" }), env("16"), 64_000 * MB)!;
+    const lane = remoteImageLane(state({ pdf: "pdf" }), undefined, env("16"), 64_000 * MB)!;
     expect(lane.member(doc("image"))).toBe(true);
     expect(lane.member(doc("pdf"))).toBe(false);
     expect(lane.member(doc("frames", { pageCount: 2 }))).toBe(false);
@@ -84,5 +84,50 @@ describe("runDocuments with a lane", () => {
     }, lane(4))).rejects.toBe(failure);
     expect(started).toHaveLength(5);
     expect(finished).toHaveLength(4);
+  });
+});
+
+describe("the lane's process-wide memory budget", () => {
+  const images = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => doc(`${prefix}-${i}`));
+
+  it("bounds the images of all activities together, and still runs both", async () => {
+    // Half of 2,000 MB at 96 MB an image: ten, for the process.
+    const lanes = [0, 1].map(() => remoteImageLane(state(), undefined, env("16"), 2_000 * MB)!);
+    let running = 0, peak = 0;
+    const run = async (document: Document) => {
+      peak = Math.max(peak, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running -= 1;
+      return document.id;
+    };
+    const [a, b] = [images("a", 30), images("b", 30)];
+    const results = await Promise.all([runDocuments(a, 4, run, lanes[0]), runDocuments(b, 4, run, lanes[1])]);
+    expect(results).toEqual([a.map((document) => document.id), b.map((document) => document.id)]);
+    expect(peak).toBe(10);
+  });
+
+  it("a cancelled activity stops waiting at once, starts nothing more and leaves no place taken", async () => {
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => { finish = resolve; });
+    const first = runDocuments(images("first", 10), 4, () => held, remoteImageLane(state(), undefined, env("16"), 2_000 * MB));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const abort = new AbortController();
+    const started: string[] = [];
+    const cancelled = runDocuments(images("cancelled", 20), 4, async (document) => { started.push(document.id); }, remoteImageLane(state(), abort.signal, env("16"), 2_000 * MB));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const reason = new Error("cancelled");
+    abort.abort(reason);
+    await expect(cancelled).rejects.toBe(reason);
+    finish();
+    await first;
+    expect(started).toEqual([]);
+    // Every place is free again.
+    let running = 0, peak = 0;
+    await runDocuments(images("next", 30), 4, async () => {
+      peak = Math.max(peak, ++running);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      running -= 1;
+    }, remoteImageLane(state(), undefined, env("16"), 2_000 * MB));
+    expect(peak).toBe(10);
   });
 });

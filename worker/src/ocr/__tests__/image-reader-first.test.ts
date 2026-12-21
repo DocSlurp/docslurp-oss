@@ -243,6 +243,34 @@ describe("Auto images, reader first", () => {
     }
   });
 
+  it("cancelled just after the reader answered, neither recognises the image nor charges it twice on a retry", async () => {
+    const controller = new AbortController();
+    const run = setup({ input: { signal: controller.signal }, read: async (job) => { const reply = await answers(job); controller.abort(new Error("cancelled")); return reply; } });
+    const outcome = await ocrDocument(run.input).then((result) => result.pages[0]!.text, (error: Error) => error.message);
+    expect([READ, "cancelled"]).toContain(outcome);
+    expect(run.passes()).toEqual(["render"]);
+    const first = run.charges().map((event) => event.id);
+    expect(first.length).toBeLessThanOrEqual(1);
+    resetExtractorPluginsForTest();
+    const retry = setup();
+    await ocrDocument(retry.input);
+    expect(new Set([...first, ...retry.charges().map((event) => event.id)]).size).toBe(1);
+    expect(await run.leftovers()).toEqual([]);
+  });
+
+  it("read again by a fresh worker with an empty ledger, a page the reader read first is the same single charge", async () => {
+    const first = setup();
+    await ocrDocument(first.input);
+    resetExtractorPluginsForTest();
+    // Another process: nothing in memory, and a reader-first success leaves no checkpoint. The retry may even fall back.
+    const retry = setup({ read: async () => { throw new Error("deadline"); } });
+    await ocrDocument(retry.input);
+    expect(retry.passes()).toEqual(["render", "recognise"]);
+    const ids = [...first.charges(), ...retry.charges()].map((event) => event.id);
+    // Usage rows are keyed by this id, so the second insert adds nothing.
+    expect(ids).toEqual(["ocr:run-1:doc-1:1", "ocr:run-1:doc-1:1"]);
+  });
+
   it("refuses a malformed flag at startup, and starts with the image reader rolled back", () => {
     setup();
     const env = { DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_IMAGE_PAGE_READER: "on", DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on" };

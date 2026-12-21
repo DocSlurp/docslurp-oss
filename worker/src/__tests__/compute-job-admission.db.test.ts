@@ -115,6 +115,28 @@ describe("fleet-wide fair job admission", () => {
     expect(await worker().admit(f, a2, 60)).toBe("waiting");
   });
 
+  it("refuses an organization page limit above the fleet's", async () => {
+    const f = await fleet(100, 100);
+    await expect(sql`update compute_job_fleets set max_pages=48, max_pages_per_org=49 where id=${f}`).rejects.toThrow(/org_pages_within_fleet/);
+    await sql`update compute_job_fleets set max_pages=48, max_pages_per_org=48 where id=${f}`;
+    await sql`update compute_job_fleets set max_pages=null where id=${f}`;
+  });
+
+  it("with the recommended limits, an organization one page short of its own still leaves the fleet room for others", async () => {
+    // The largest job is 64 pages and may overshoot: the fleet limit has to be above the organization's plus 63.
+    for (const [pages, perOrg] of [[96, 12], [128, 24], [160, 48]] as const) {
+      const f = await fleet(pages, perOrg);
+      await sql`update compute_job_fleets set max_pages=${pages}, max_pages_per_org=${perOrg} where id=${f}`;
+      const greedy = [await enqueue(f, "a", perOrg - 1), await enqueue(f, "a", 64), await enqueue(f, "a", 64)];
+      const states = [] as string[];
+      for (const id of greedy) states.push(await worker().admit(f, id, 60));
+      expect(states).toEqual(["admitted", "admitted", "waiting"]);
+      const others = [] as string[];
+      for (let i = 0; i < 12; i++) others.push(await worker().admit(f, await enqueue(f, "b"), 60));
+      expect(new Set(others)).toEqual(new Set(["admitted"]));
+    }
+  });
+
   it("without page limits a fleet counts jobs only", async () => {
     const f = await fleet(2, 1);
     expect((await sql`select max_pages, max_pages_per_org from compute_job_fleets where id=${f}`)[0]).toEqual({ max_pages: null, max_pages_per_org: null });

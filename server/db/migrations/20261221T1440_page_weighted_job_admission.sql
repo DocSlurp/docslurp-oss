@@ -7,9 +7,16 @@ ALTER TABLE public.compute_job_fleets ADD COLUMN IF NOT EXISTS max_pages integer
 ALTER TABLE public.compute_job_fleets ADD COLUMN IF NOT EXISTS max_pages_per_org integer
   CHECK (max_pages_per_org IS NULL OR max_pages_per_org BETWEEN 1 AND 1000000);
 --> statement-breakpoint
+-- An organization limit above the fleet's could never bind.
+ALTER TABLE public.compute_job_fleets DROP CONSTRAINT IF EXISTS compute_job_fleets_org_pages_within_fleet;
+--> statement-breakpoint
+ALTER TABLE public.compute_job_fleets ADD CONSTRAINT compute_job_fleets_org_pages_within_fleet
+  CHECK (max_pages IS NULL OR max_pages_per_org IS NULL OR max_pages_per_org <= max_pages);
+--> statement-breakpoint
 -- As 0186, with two additions. A fleet at max_pages admits nothing more, and an organization at max_pages_per_org is
 -- passed over. Admission stops once the limit is reached, so the last job may pass it by its own size: a large job is
--- never locked out by small ones. With max_pages_per_org set, the organization holding the fewest admitted pages goes
+-- never locked out by small ones. Other organizations keep room only when max_pages is above max_pages_per_org plus the
+-- largest job. With max_pages_per_org set, the organization holding the fewest admitted pages goes
 -- first (otherwise the fewest jobs), oldest first within it. Both job caps still apply.
 CREATE OR REPLACE FUNCTION public.compute_job_admit(p_fleet text, p_ticket uuid, p_lease_seconds integer) RETURNS text
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$

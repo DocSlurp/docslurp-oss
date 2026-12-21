@@ -22,6 +22,7 @@ import {
   autoScanPageImageReaderProvider,
   PAGE_IMAGE_READ_FAILURES,
   pageImageReaderProvider,
+  pageReaderCostComplete,
   pageReaderGaveWayBeforeCompute,
   pageReaderJobFailureOf,
   pageReaderUsageOf,
@@ -435,7 +436,7 @@ export async function readPageImagesWithProvider(
       break;
     }
     // The organization's daily reader spend, fleet-wide: admitted atomically with this job's reservation, or not sent.
-    const admission = await admitJob(provider, ctx, run.orgId, chunk.length, use);
+    const admission = await admitJob(provider, ctx, run.orgId, chunk.length, use, requireReady === true);
     if ("skip" in admission) {
       bump(summary.skipped, admission.skip, ready.length - start);
       // Never sent: the pages go back to the document's budget (a later batch may send them once the cap allows).
@@ -445,11 +446,13 @@ export async function readPageImagesWithProvider(
     const { ticket, reservedCents } = admission;
     let jobCostCents = 0;
     // A job that throws may have run a VM it could not report (a lease that failed while booting, an abort): it keeps at
-    // least its reservation, so cancelling jobs never releases spend the ledger did not see.
+    // least its reservation (unless the provider asserts otherwise, below), so cancelling jobs never releases spend the ledger did not see.
     let jobFailed = true;
     // Set only when the provider asserted the job gave way before any compute ran and it carried no cost: the ticket is
     // released (settled at 0) instead. Anything unclear keeps the charge above.
     let gaveWayBeforeCompute = false;
+    // Set only when the provider asserted the failed job's usage is everything it is charged: it settles at that.
+    let costComplete = false;
     try {
       const byKey = new Map<string, PageImageInput>();
       const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(requireReady ? { requireReady: true } : {}),
@@ -467,6 +470,7 @@ export async function readPageImagesWithProvider(
       } catch (error) {
         const tokens = recordProviderUsage(pageReaderUsageOf(error), provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
         jobCostCents += tokens.costCents;
+        costComplete = pageReaderCostComplete(error);
         logAiUsage(provider, tokens, summary, use.metric);
         if (ctx.signal?.aborted) throw error;
         const capacity = pageReaderJobFailureOf(error) === "capacity";
@@ -529,7 +533,7 @@ export async function readPageImagesWithProvider(
         // Nothing was read: the pages go back to the document's page budget too.
         release(sent, ctx.documentId, chunk.length);
       } else {
-        await settleJob(ctx, ticket, jobFailed ? Math.max(reservedCents, jobCostCents) : jobCostCents, use);
+        await settleJob(ctx, ticket, jobFailed && !costComplete ? Math.max(reservedCents, jobCostCents) : jobCostCents, use);
       }
     }
   }
@@ -578,7 +582,7 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
  * when the day's committed cost plus this job's reservation would pass the cap, `budget-ledger-unavailable` when the ledger
  * cannot answer (fail closed: no answer, no job).
  */
-async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContext, orgId: string, pages: number, use: Pick<PageImageReadUse, "logTag" | "requireCostEstimate">): Promise<{ ticket: string; reservedCents: number } | { skip: "org-daily-cost-cap" | "budget-ledger-unavailable" | "no-cost-estimate" }> {
+async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContext, orgId: string, pages: number, use: Pick<PageImageReadUse, "logTag" | "requireCostEstimate">, requireReady: boolean): Promise<{ ticket: string; reservedCents: number } | { skip: "org-daily-cost-cap" | "budget-ledger-unavailable" | "no-cost-estimate" }> {
   const budget = ctx.state.pageReaderBudget === undefined ? processPageReaderOrgBudget : ctx.state.pageReaderBudget;
   if (!budget) {
     console.error(`${use.logTag} stopped document=${ctx.documentId}: no organization spend ledger`);
@@ -587,7 +591,7 @@ async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContex
   const capCents = ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents();
   let reserveCents = 0;
   try {
-    const estimate = provider.estimateJobCostCents?.(pages);
+    const estimate = provider.estimateJobCostCents?.(pages, { requireReady });
     reserveCents = typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0 ? estimate : 0;
   } catch (error) {
     console.warn(`${use.logTag} cost estimate failed provider=${provider.id}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);

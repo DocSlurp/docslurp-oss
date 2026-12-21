@@ -33,6 +33,8 @@ import {
 export interface DocumentLane {
   concurrency: number;
   member: (document: Document) => boolean;
+  /** Waits for a place shared with other calls before each document; the returned function gives it back. */
+  enter?: () => Promise<() => void>;
 }
 
 export async function runDocuments<T>(
@@ -56,10 +58,13 @@ export async function runDocuments<T>(
   const own = [...documents.keys()].filter((i) => inLane[i]);
   let interrupted: { error: unknown } | undefined;
 
-  async function worker(queue: number[]): Promise<void> {
+  async function worker(queue: number[], enter?: DocumentLane["enter"]): Promise<void> {
     while (!interrupted) {
-      const i = queue.shift();
-      if (i === undefined) return;
+      if (!queue.length) return;
+      const leave = await enter?.();
+      // The queue may have emptied, or the stage stopped, while this waited.
+      const i = interrupted ? undefined : queue.shift();
+      if (i === undefined) { leave?.(); return; }
       const doc = documents[i]!;
       try {
         results[i] = await fn(doc);
@@ -70,12 +75,14 @@ export async function runDocuments<T>(
         if (findCommandTeardownError(error) || latchedTeardownError()) throw error;
         if (!findOcrInfrastructureError(error) && !findSandboxInfrastructureError(error)) throw error;
         interrupted ??= { error };
+      } finally {
+        leave?.();
       }
     }
   }
 
-  const start = (queue: number[], slots: number) => Array.from({ length: Math.min(Math.max(1, slots), queue.length) }, () => worker(queue));
-  await Promise.all([...start(ordinary, concurrency), ...start(own, lane?.concurrency ?? 0)]);
+  const start = (queue: number[], slots: number, enter?: DocumentLane["enter"]) => Array.from({ length: Math.min(Math.max(1, slots), queue.length) }, () => worker(queue, enter));
+  await Promise.all([...start(ordinary, concurrency), ...start(own, lane?.concurrency ?? 0, lane?.enter)]);
   if (interrupted) throw interrupted.error;
   return results;
 }

@@ -353,7 +353,7 @@ export class ExtractMarkdownStage implements Stage {
   ): Promise<void> {
 
     // Single images wait on remote compute, not on this worker: they may run on slots of their own.
-    const imageLane = remoteImageLane(state);
+    const imageLane = remoteImageLane(state, signal);
     await runDocuments(
       healthyDocuments(state),
       state.docConcurrency,
