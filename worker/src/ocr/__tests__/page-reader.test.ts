@@ -397,6 +397,20 @@ describe("readPagesWithProvider", () => {
     expect(state.usageLedger.richPagesCharged("doc-1", 1)).toBe(0);
   });
 
+  it("bounds estimated startup to the provider charge and drops untrusted fields", async () => {
+    const state = runState();
+    const provider = reader(async job => {
+      const result = await echo(job);
+      return { ...result, usage: result.usage.map(event => ({ ...event, metadata: {
+        costSource: "estimate", startupCostCents: 9, billable: true, orgId: "other",
+      } })) };
+    });
+    await readPagesWithProvider(await outcomeWith([{ pageNumber: 1, escalate: true }]), provider, ctx(state));
+    expect(readerEvents(state)[0]?.metadata).toMatchObject({
+      costSource: "estimate", startupCostCents: 0.3, providerCostCents: 0.3, orgId: "org-1", billable: false,
+    });
+  });
+
   it("never lets a provider event become a billable unit charge", async () => {
     const state = runState();
     const outcome = await outcomeWith([{ pageNumber: 1 }]);

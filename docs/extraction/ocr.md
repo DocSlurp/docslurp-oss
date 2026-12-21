@@ -174,6 +174,17 @@ extra VM pass and keeps the same reader limits and single OCR page charge. An un
 a frame that still exceeds the limits or an unusable answer leaves the original OCR in place. The organization list, warm threshold,
 privacy and region policies, and reader budgets apply as for PDF scans. This option never enables hosted escalation.
 
+`DOCSLURP_AUTO_IMAGE_RENDER_FIRST=on` (off by default) skips the recogniser for images the reader reads. It needs
+`DOCSLURP_AUTO_IMAGE_PAGE_READER=on` and an OCR provider that declares `supportsRenderOnly`. While the reader is
+serving and its budgets have room, the OCR VM only decodes the upload and returns its bounded PNG, the same one a full
+read returns, and the reader reads it. A reader’s accepted text is published and charged as one OCR page. Everything
+else takes the ordinary path above in a second VM pass: a failed render, a file with more than one frame, a blank image
+and a page the reader misses, declines, answers unusably or gives up on. The reader is not asked again for a page it
+missed. A render holds no text, so it is never published, charged or stored for a retry. An oversized PNG is rendered
+once more at the smaller size before the reader sees it. While no reader is serving, images are read by the recogniser
+first, so a lone upload never pays for both passes because the reader is cold. Each attempt logs
+`[ocr] reader-first document=… result=read|fallback` with the reason and duration.
+
 To keep the reader’s HTML tables alongside headings and LaTeX, set `DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader`
 (shared with PDF scans). The default `ocr` keeps the recogniser’s text on table pages for the separate table
 region route. Only single-frame PNG and JPEG support that route. Their table evidence includes ruling counts

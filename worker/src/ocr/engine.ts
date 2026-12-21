@@ -81,6 +81,8 @@ export interface OcrReadOutcome {
 }
 
 export interface OcrReadInput {
+  /** Images on a VM provider with `supportsRenderOnly`: decode, bound and return the frames without reading them (no text). */
+  renderOnly?: true;
   /** Absolute path to the stored file (a private temp copy). Never decoded here. */
   source: string;
   kind: "image" | "pdf";
@@ -217,6 +219,7 @@ export function checkResultAgainstJob(result: OcrResultRecord, job: SandboxedOcr
     }
     if (frame.recogniser !== null) used.add(frame.recogniser);
     if (frame.chars !== [...frame.text].length && frame.chars !== frame.text.length) throw new Error(`OCR frame ${frame.frame} reports ${frame.chars} chars for different text`);
+    if (job.renderOnly && (frame.recogniser !== null || frame.attempts.length || frame.chars > 0)) throw new Error(`OCR frame ${frame.frame} was read in a render-only job`);
     if (frame.recogniser === null && frame.chars > 0) throw new Error(`OCR frame ${frame.frame} has text but no recogniser`);
     if (frame.image !== null && frame.image !== `frame-${String(frame.frame).padStart(4, "0")}.png`) throw new Error(`OCR frame ${frame.frame} names another frame's image`);
     if (frame.imageSize) {
@@ -334,6 +337,9 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
   const capped = Number.isSafeInteger(input.maxFrames) && input.maxFrames! >= 1 ? input.maxFrames! : OCR_DEFAULT_MAX_FRAMES;
   const maxFrames = Math.min(input.pages?.length ?? OCR_DEFAULT_MAX_FRAMES, OCR_DEFAULT_MAX_FRAMES, capped);
   const provider = mode === "vm" ? sandboxedOcrProvider() : null;
+  if (input.renderOnly && (input.kind !== "image" || !provider?.supportsRenderOnly || input.keepFrames !== "all")) {
+    throw new Error("Image rendering needs a capable OCR VM and all frames");
+  }
   if (provider) {
     const size = (await lstat(input.source)).size;
     if (size > provider.maxSourceBytes) throw new OcrRefusedError(`OCR source exceeds the provider's ${provider.maxSourceBytes}-byte limit`, "too-large");
@@ -346,6 +352,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
     const job: SandboxedOcrJob = {
       input: input.source,
       kind: input.kind,
+      ...(input.renderOnly ? { renderOnly: true as const } : {}),
       ...(input.pages?.length ? { pages: [...input.pages] } : {}),
       ...(input.kind === "pdf" && input.pdfShape ? { pdfShape: input.pdfShape } : {}),
       output: path.join(dir, "result.json"),

@@ -169,6 +169,9 @@ to start; it never moves OCR to the worker host or to a hosted model instead. Se
   accounting, fairness caps and placement hints.
 - `maxSourceBytes` refuses larger inputs before any VM work; `timeoutMs(frames)` bounds one run's wall time;
   `assertConfigured()` throws when the image, models or credentials are missing, which stops the worker at start.
+- A provider whose guest can run the CLI with `--render-only` sets `supportsRenderOnly: true`. The host then may send image
+  jobs with `renderOnly: true`, which must return the frames a full read would (PNG, sizes, rulings, rendition) with no
+  recogniser and no text; a frame with text fails the job. Without the declaration no such job is sent.
 - The host validates everything it gets back: the result against the shared OCR result schema, page numbers, sizes,
   and every PNG's bytes and dimensions. It refuses what does not validate, and a failed VM read fails the page. There
   is no fallback.

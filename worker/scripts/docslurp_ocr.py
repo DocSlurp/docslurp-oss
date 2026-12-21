@@ -1052,6 +1052,9 @@ def parse_args(argv):
     parser.add_argument('--normalize-orientation', action='store_true')
     # Per frame, counts of long horizontal and vertical ruling strokes (`rulings`), for the host's table routing.
     parser.add_argument('--table-rulings', action='store_true')
+    # Images: decode, bound and write each frame as a normal run would (--image-dir, --table-rulings, --rendition-*), without
+    # detection or recognition. Every frame comes back with no recogniser and no text.
+    parser.add_argument('--render-only', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     return parser.parse_args(argv)
 
@@ -1138,6 +1141,8 @@ def run(args):
         raise UsageError('invalid-reader-png-bounds')
     if args.rendition_max_edge and not args.image_dir:
         raise UsageError('rendition-needs-image-dir')
+    if args.render_only and (args.kind != 'image' or not args.image_dir):
+        raise UsageError('render-only-needs-image-dir')
     manifest = load_manifest(args.manifest)
     families = resolve_families(args, manifest)
     det, recs = verify_job_models(args, manifest, families)
@@ -1181,9 +1186,9 @@ def run(args):
             started = time.perf_counter()
             for frame_no, rgb, (source_w, source_h) in source:
                 blank = is_blank(rt, rgb)
-                if blank:
-                    # Nothing to read: skip detection, which also keeps a frame
-                    # bomb of empty pages cheap.
+                if blank or args.render_only:
+                    # Nothing to read (or not asked to): skip detection, which
+                    # also keeps a frame bomb of empty pages cheap.
                     recogniser, attempts, lines, text, mean, text_truncated = None, [], [], '', None, False
                 else:
                     if normalizer is not None:

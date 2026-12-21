@@ -33,10 +33,10 @@ export function recordOcrReads(ledger: OcrLedger, documentId: string, outcome: O
 
 /** A smaller VM render for the page reader consumes compute, but charges no additional customer pages. */
 export function recordOcrCompute(ledger: Pick<OcrLedger, "enqueue">, documentId: string, outcome: OcrReadOutcome,
-  context: { stage: string; kind: "image" | "pdf" }, charged: number[]): void {
+  context: { stage: string; kind: "image" | "pdf"; renderOnly?: boolean }, charged: number[]): void {
   ledger.enqueue({
     provider: outcome.mode === "vm" ? `ocr-vm:${outcome.engine}` : "ocr-local-sandbox",
-    model: "ppocr-v6-small",
+    model: context.renderOnly ? "image-render" : "ppocr-v6-small",
     metric: "ocr-compute",
     amount: outcome.pages.length,
     unit: "page",

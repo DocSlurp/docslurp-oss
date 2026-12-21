@@ -315,6 +315,11 @@ export interface ImageDownscaleProvider {
 export interface SandboxedOcrJob {
   input: string;
   kind: "image" | "pdf";
+  /**
+   * Images only, and only to a provider that declares `supportsRenderOnly`: return the frames (PNG, sizes, rulings, rendition)
+   * exactly as a read would, with no recognition: every frame has empty text and no recogniser.
+   */
+  renderOnly?: true;
   /** 1-based pages (PDF) or frames (multi-frame image) to read; absent reads every frame up to `maxFrames`. */
   pages?: number[];
   output: string;
@@ -438,6 +443,8 @@ export function runBacklogHint(scope: { orgId: string; runId: string }, now: () 
 export interface SandboxedOcrProvider {
   /** Stable id for telemetry and ledger metadata, chosen by the plugin. */
   id: string;
+  /** The provider's guest takes image jobs with `renderOnly`. Without it images are always read by the recogniser first. */
+  supportsRenderOnly?: boolean;
   /** The provider's guest returns frame renditions (SandboxedOcrJob.rendition). Without it image uploads get no visual index. */
   renditions?: boolean;
   /** The provider's guest counts frame rulings (SandboxedOcrJob.tableRulings). Without it a guest would refuse the key. */
