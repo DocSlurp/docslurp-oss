@@ -1211,7 +1211,13 @@ export class VisionExtractStage implements Stage {
         continue;
       }
       try {
-        const longEdge = autoLongEdge !== undefined && wholePageTableRegion(region) ? autoLongEdge : undefined;
+        // Render the same bounded page as a compact text table, but send only the
+        // mapped inset. The prompt asks for one table and another may be nearby.
+        const compactInset = autoLongEdge !== undefined && autoLongEdge <= 1_200 && region.kind === "table"
+          && (region.source === "raster" || region.source === "outlined" || region.source === "grid")
+          && sniffedPdf(document) && compactTableReadEnabled(true, pageClass)
+          && isPageTranscription({ vision: selection, outputSchema: state.run.pipeline.outputSchema });
+        const longEdge = compactInset || wholePageTableRegion(region) ? autoLongEdge : undefined;
         // A compact upload read needs only the VM fit. Do not materialize or download the
         // original first. The runtime needs a private output path before admission, but only
         // prepareImage can supply input bytes, after both the margin and VM gates admit it.
@@ -1277,6 +1283,8 @@ export class VisionExtractStage implements Stage {
             skip("unverified-render");
             continue;
           }
+          // A small crop alone cannot establish the compact render bound.
+          const boundedInset = compactInset && !!facts.widthPx && !!facts.heightPx && Math.max(facts.widthPx, facts.heightPx) <= 1_200;
           // A whole-frame crop of the VM-rendered PDF is the same image. Keep the isolated crop for
           // every partial region and when re-encoding may bring an oversized PNG under the send limit.
           const wholePdf = wholePageTableRegion(region) && sniffedPdf(document) && isWholeFrameRegion(region)
@@ -1285,7 +1293,7 @@ export class VisionExtractStage implements Stage {
           if (!direct) await chartSharp(image).extract(pixels).png().toFile(crop);
           const cropImage = { imagePath: direct ? image : crop, mimeType: "image/png", pageNumber, widthPx: pixels.width, heightPx: pixels.height };
           if (region.kind === "table") {
-            const boundedTableRead = wholePdf && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
+            const boundedTableRead = (boundedInset || wholePdf) && longEdge !== undefined && longEdge <= 1_200 && Math.max(pixels.width, pixels.height) <= 1_200;
             const texts = () => (pageTexts ??= this.canonicalPageTexts(state, document));
             // Source selects the prompt and padding rule. Never reuse across different placement evidence,
             // even for byte-identical renders. The accepted markup has already passed the VM table reader.
