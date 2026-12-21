@@ -342,6 +342,8 @@ export interface SandboxedOcrJob {
   normalizeOrientation?: true;
   /** Count each frame's long ruling strokes (OcrFrameRecord.rulings), table routing evidence for Auto. */
   tableRulings?: true;
+  /** Bound the retained PNG independently of OCR and its line coordinates. */
+  readerPng?: { maxLongEdge: number; maxBytes: number };
 }
 
 /** What a sandboxed OCR run returns: the command result. The host reads and validates `job.output` itself. */
@@ -440,6 +442,8 @@ export interface SandboxedOcrProvider {
   renditions?: boolean;
   /** The provider's guest counts frame rulings (SandboxedOcrJob.tableRulings). Without it a guest would refuse the key. */
   tableRulings?: boolean;
+  /** Supports reader PNG budgets and reports separately fitted dimensions. */
+  readerPng?: boolean;
   /** Largest source the provider accepts; larger files are refused before any VM work. */
   maxSourceBytes: number;
   /** Throw when the deployment is not ready (unpinned image, missing models or credentials). Never fall back. */

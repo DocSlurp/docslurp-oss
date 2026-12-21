@@ -45,6 +45,27 @@ except ImportError:
     HAVE_RUNTIME = False
 
 
+@unittest.skipUnless(Image, 'requires Pillow')
+class ReaderPngTest(unittest.TestCase):
+    def test_fit_preserves_source_and_keeps_a_fallback_at_the_floor(self):
+        spec = importlib.util.spec_from_file_location('ocr', SCRIPT)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        import random
+        rgb = Image.frombytes('RGB', (1600, 800), random.Random(1).randbytes(1600 * 800 * 3))
+        with tempfile.TemporaryDirectory() as directory:
+            size = cli.write_png(rgb, directory, 'reader.png', 1500, 3 * 1024 * 1024)
+            self.assertEqual(rgb.size, (1600, 800))
+            self.assertLess(size[0], 1500)
+            self.assertGreaterEqual(size[0], 1200)
+            self.assertLessEqual(os.stat(Path(directory, 'reader.png')).st_size, 3 * 1024 * 1024)
+            with Image.open(Path(directory, 'reader.png')) as png:
+                self.assertEqual(png.size, size)
+                png.verify()
+            self.assertEqual(cli.write_png(rgb, directory, 'fallback.png', 1500, 65536), (1200, 600))
+            self.assertEqual(cli.write_png(rgb, directory, 'edge.png', 1024, 3 * 1024 * 1024), (1024, 512))
+
+
 def read_json(path):
     with open(path) as handle:
         return json.load(handle)

@@ -100,6 +100,7 @@ export interface OcrReadInput {
   keepFrames?: "candidates" | "all";
   /** Ask the boundary for a bounded rendition of every frame (visual indexing of uploaded images). */
   rendition?: { maxLongEdge: number; maxBytes: number };
+  readerPng?: SandboxedOcrJob["readerPng"];
   /** The PDF's measured shape (SandboxedOcrJob.pdfShape), for host routing only. */
   pdfShape?: "scanned" | "mixed";
   signal?: AbortSignal;
@@ -218,6 +219,14 @@ export function checkResultAgainstJob(result: OcrResultRecord, job: SandboxedOcr
     if (frame.chars !== [...frame.text].length && frame.chars !== frame.text.length) throw new Error(`OCR frame ${frame.frame} reports ${frame.chars} chars for different text`);
     if (frame.recogniser === null && frame.chars > 0) throw new Error(`OCR frame ${frame.frame} has text but no recogniser`);
     if (frame.image !== null && frame.image !== `frame-${String(frame.frame).padStart(4, "0")}.png`) throw new Error(`OCR frame ${frame.frame} names another frame's image`);
+    if (frame.imageSize) {
+      const { width, height } = frame.imageSize;
+      if (!frame.image || !job.readerPng || width > frame.width || height > frame.height ||
+          Math.max(width, height) > job.readerPng.maxLongEdge ||
+          Math.abs(width * frame.height - height * frame.width) > Math.max(frame.width, frame.height)) {
+        throw new Error(`OCR frame ${frame.frame} has invalid fitted dimensions`);
+      }
+    }
     if (frame.width > job.maxLongEdge || frame.height > job.maxLongEdge) throw new Error(`OCR frame ${frame.frame} exceeds the long-edge cap`);
   }
   if (result.frames.length > job.maxFrames) throw new Error("OCR result exceeds the frame cap");
@@ -347,6 +356,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
       maxFrames,
       maxLongEdge: ocrMaxLongEdge(env),
       escalation: frameImagePolicy(input, language),
+      ...(input.readerPng && (mode === "local" || provider?.readerPng === true) ? { readerPng: input.readerPng } : {}),
       ...(mode === "vm" && input.kind === "pdf" && ocrOrientationPolicy(input.pdfShape, env) ? { normalizeOrientation: true } : {}),
       // Renditions only where the boundary makes them (local CLI, or a VM provider whose guest declares them).
       ...(input.rendition && input.kind === "image" && (mode === "local" || provider?.renditions === true) ? { rendition: { ...input.rendition } } : {}),
@@ -382,8 +392,9 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
       if (wanted && frame.image) {
         const imagePath = path.join(imageDir, frame.image);
         const dims = await pngDimensions(imagePath);
+        const expected = frame.imageSize ?? frame;
         // The PNG must be the frame the boundary read; anything else is dropped, never decoded here.
-        if (dims && dims.width === frame.width && dims.height === frame.height) {
+        if (dims && dims.width === expected.width && dims.height === expected.height) {
           if (reason) escalation = { reason, imagePath, width: dims.width, height: dims.height };
           if (input.keepFrames && (candidate || input.keepFrames === "all")) image = { imagePath, width: dims.width, height: dims.height };
         } else console.warn(`[ocr] frame=${frame.frame} escalation image refused (missing or not the frame read)`);
