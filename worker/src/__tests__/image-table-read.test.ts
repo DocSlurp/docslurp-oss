@@ -92,8 +92,10 @@ async function readRegion(fit: "ok" | "refused" | "unavailable" = "ok") {
       return [{ artifactKey: "fit", mimeType: "image/jpeg", customerOriginal: true, longEdgeBoundPx: 1_200 }];
     }),
   };
+  const downloads: string[] = [];
   const storage = {
     downloadToTempFile: async (key: string) => {
+      downloads.push(key);
       const path = join(dir, `${key}-${Math.random().toString(36).slice(2)}.jpg`);
       await writeFile(path, key === "fit" ? FIT : ORIGINAL);
       return path;
@@ -112,7 +114,7 @@ async function readRegion(fit: "ok" | "refused" | "unavailable" = "ok") {
   const outputs = await stage["readMixedRasterRegions"](state, document, pipeline.vision, regions, skips);
   const sentImages = bodies.map((body) => JSON.stringify(body).includes(FIT.toString("base64")) ? "fit"
     : JSON.stringify(body).includes(ORIGINAL.toString("base64")) ? "original" : "other");
-  return { outputs, skips, renders, sentImages };
+  return { outputs, skips, renders, sentImages, downloads };
 }
 
 describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READS)", () => {
@@ -131,8 +133,9 @@ describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READ
     registerFitProvider();
     const profiles: unknown[] = [];
     installTestPricing({ automaticCallValueUsd: () => 1, automaticCallExpectedUse: (call) => { profiles.push(call.readProfile); return null; } });
-    const { outputs, renders, sentImages } = await readRegion();
-    expect(renders).toEqual([{ maxLongEdgePx: 1_200 }, { maxLongEdgePx: 1_200, rasterFit: { boundToEdge: true } }]);
+    const { outputs, renders, sentImages, downloads } = await readRegion();
+    expect(downloads).toEqual(["fit"]);
+    expect(renders).toEqual([{ maxLongEdgePx: 1_200, rasterFit: { boundToEdge: true } }]);
     expect(sentImages).toEqual(["fit"]);
     expect(bodies).toHaveLength(1);
     expect(bodies[0]!.messages[1].content[0].text).toContain(COMPACT_PREFIX);
@@ -156,8 +159,9 @@ describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READ
   it("runs no VM fit for a read the margin gate refuses", async () => {
     registerFitProvider();
     installTestPricing({ automaticCallValueUsd: () => Number.NaN });
-    const { outputs, renders } = await readRegion();
-    expect(renders).toEqual([{ maxLongEdgePx: 1_200 }]);
+    const { outputs, renders, downloads } = await readRegion();
+    expect(downloads).toEqual([]);
+    expect(renders).toEqual([]);
     expect(bodies).toEqual([]);
     expect(outputs).toEqual([]);
   });
@@ -178,7 +182,7 @@ describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READ
   it.each(["refused", "unavailable"] as const)("keeps the OCR text when the VM fit is %s: no read, no stage failure, one warning", async (fit) => {
     registerFitProvider();
     const { outputs, skips, renders } = await readRegion(fit);
-    expect(renders).toHaveLength(2);
+    expect(renders).toHaveLength(1);
     expect(bodies).toEqual([]);
     expect(outputs).toEqual([]);
     expect(skips.get(1)).toMatchObject({ outcome: "failed", fallbackText: true });

@@ -96,8 +96,10 @@ function harness(options: { files?: Record<number, Buffer>; renderEdge?: number[
       return pageNumbers.map((pageNumber) => ({ pageNumber, artifactKey: `${runId}/p${pageNumber}`, artifactUri: `s3://b/${runId}/p${pageNumber}`, mimeType: "image/png" }));
     },
   };
+  const downloadCaps: number[] = [];
   const storage = {
-    async downloadToTempFile(key: string) {
+    async downloadToTempFile(key: string, _pattern: string, limits?: { maxBytes?: number }) {
+      if (limits?.maxBytes) downloadCaps.push(limits.maxBytes);
       const dir = await mkdtemp(path.join(scratch, "dl-"));
       const [runId, page] = key.split("/");
       const file = path.join(dir, `${runId}-${page}.png`);
@@ -119,7 +121,7 @@ function harness(options: { files?: Record<number, Buffer>; renderEdge?: number[
     hosted.push({ runId: state.run.id, page: image.pageNumber });
     return { pageNumber: image.pageNumber, runtime: "openai-compatible", model: "hosted", inputTokens: 100, outputTokens: 50, latencyMs: 1, text: `hosted ${image.pageNumber}` };
   });
-  return { stage, internals, rendered, hosted };
+  return { stage, internals, rendered, hosted, downloadCaps };
 }
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set(), triaged: true };
@@ -223,6 +225,7 @@ describe("which pages the reader reads", () => {
     const hints: LegacyPageHints = { inkCheckPages: new Set([4]), fallbackTextPages: new Set(), figurePages: new Set([3]), tableRescuePages: new Set([5]), triaged: true };
     const outputs = await extract(h, state, document, [1, 2, 3, 4, 5, 6], hints);
     expect(jobs).toEqual([{ scope: { orgId: "org-1", runId: "run-1" }, files: ["run-1-p1.png", "run-1-p2.png", "run-1-p6.png"] }]);
+    expect(h.downloadCaps).toEqual(Array(3).fill(provider.maxImageBytes));
     expect(h.rendered[0]).toEqual({ runId: "run-1", pages: [1, 2, 6], maxLongEdgePx: 2048 });
     expect(readerOutputs(outputs)).toEqual([1, 2, 6]);
     // Page 4 (drawn content) takes the hosted route's own ink check, which this fake render does not pass.

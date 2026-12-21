@@ -92,10 +92,10 @@ function reader(): PageImageReaderProvider & { pagesRead: number[][]; jobs: Page
   };
 }
 
-async function pass(provider: PageImageReaderProvider, orgId: string, runId: string) {
+async function pass(provider: PageImageReaderProvider, orgId: string, runId: string, cache = rasters(`user-${runId}/${runId}`)) {
   const state = runState(orgId, runId);
   const out = await readAutoPdfScanBatch({
-    state, document: documentOf(runId), pages: [1, 2, 3], rasters: rasters(`user-${runId}/${runId}`) as never, storage: storage as never,
+    state, document: documentOf(runId), pages: [1, 2, 3], rasters: cache as never, storage: storage as never,
     runner: { run: async () => { throw new Error("no VM call expected"); } } as never,
   });
   return { state, pages: out.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text, reader: page.reader })) };
@@ -122,6 +122,30 @@ afterEach(async () => {
 });
 
 describe("readAutoPdfScanBatch", () => {
+  it.each([false, true])("re-renders only over-budget pages once and reuses fitted bytes (still too big: %s)", async (tooBig) => {
+    const provider = reader();
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "auto-scan-test", autoScanPageImageReader: provider });
+    const normal = rasters("full");
+    const small = rasters("small");
+    const renderSelectedPages = vi.fn(async (args: { pageNumbers: number[]; cachedOnly?: boolean; maxLongEdgePx?: number }) => {
+      const retry = (args.maxLongEdgePx ?? 0) < 1024;
+      const pages = await (retry ? small : normal).renderSelectedPages(args);
+      return pages.map(page => page.pageNumber === 1 && (!retry || tooBig) ? { ...page, sizeBytes: provider.maxImageBytes + 1 } : page);
+    });
+    const cache = { ...normal, renderSelectedPages };
+    const first = await pass(provider, ORG_A, "run-a", cache);
+    expect(renderSelectedPages).toHaveBeenCalledTimes(2);
+    expect(renderSelectedPages.mock.calls[1]![0].pageNumbers).toEqual([1]);
+    expect(first.pages.map(p => p.pageNumber)).toEqual(tooBig ? [] : [1]);
+    expect(provider.pagesRead).toEqual([tooBig ? [3] : [1, 3]]);
+    if (!tooBig) {
+      const second = await pass(provider, ORG_A, "run-a", cache);
+      expect(second.pages).toEqual(first.pages);
+      expect(renderSelectedPages.mock.calls.slice(2).every(([args]) => args.cachedOnly)).toBe(true);
+      expect(provider.jobs).toHaveLength(1);
+    }
+  });
+
   it("offers table declines under the tables rule and reuses every outcome in a later pass of the same run", async () => {
     const provider = reader();
     registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "auto-scan-test", autoScanPageImageReader: provider });
