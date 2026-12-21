@@ -589,3 +589,9 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_DOC_PARALLEL` | `1` | OCR jobs (32-page batches) one scanned PDF keeps in flight at once, 1 to 16 (see [Sizing](#sizing)). |
 
 `DOCSLURP_OCR=off` no longer exists; use `DOCSLURP_OCR_MODE=off`.
+
+### OCR for raster formulas
+
+Set `DOCSLURP_OCR_RASTER_MATH=on` to let the OCR option recover formula images beside native PDF text. The default is off. This requires encoding routing, VM OCR, `DOCSLURP_OCR_PAGE_READER=all`, and the same provider registered for Auto scans and math with the math reader enabled. The scan and math organization filters both apply. The general PDF scan route can remain off.
+
+Only standard-privacy, plain transcription runs pinned to the flat OCR price without cost or share caps qualify. Reads use a ready instance only, under the encoding page limit and reader budgets. A formula read takes precedence over a table repair inferred from native text. Only explicit formulas from a transcription that agrees with the native prose are appended at page end. A missed read keeps the original page without a hosted retry.

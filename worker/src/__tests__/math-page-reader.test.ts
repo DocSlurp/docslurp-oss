@@ -15,6 +15,10 @@ import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOr
 import { pageReaderReadyNow, pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, RASTER_MATH_SIGNAL } from "../stages/classify-route.js";
+import { encodingRouteFromFlags } from "../lib/doppler-encoding-facts.js";
+import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
+import { rasterMathReader, recoveredFormulas } from "../stages/ocr-raster-math.js";
 import { isMathEncodingRead, mathPageReaderDecision } from "../stages/math-page-reader.js";
 import { VisionExtractStage, legacyPageHints, type LegacyPageHints } from "../stages/vision-extract.js";
 import { pngHeader } from "../test/fake-ocr.js";
@@ -696,5 +700,111 @@ describe("page task planning", () => {
     vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "on");
     const tasks = await h.stage.planPageTasks(state);
     expect(tasks.map((task) => task.pageNumber)).toEqual([1, 3, 5]);
+  });
+});
+
+describe("raster math on the OCR rung", () => {
+  const native = "The total for 36 MVIDIA GPUs follows the packing rule below.";
+  const recovered = native + "\n\n$$N = 6 \\times 6$$";
+  const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, visionFallback: true };
+  function setup() {
+    const doc = pdf("doc-1", 1);
+    const state = runState(doc, {}, pipeline);
+    state.usageLedger.optionPageClass = () => "ocr";
+    state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+    vi.stubEnv("DOCSLURP_OCR_RASTER_MATH", "on");
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("DOCSLURP_SERVICE_PROFILE", "service");
+    vi.stubEnv("DOCSLURP_ENCODING_FACTS_ROUTING", "on");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER", "all");
+    vi.stubEnv("DOCSLURP_MATH_PAGE_READER", "warm");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "off");
+    const { provider } = reader(async (job) => {
+      const result = await echo(job);
+      return { ...result, results: result.results.map((page) => ({ ...page, markdown: recovered })) };
+    }, { isReady: () => true });
+    registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "dual-reader", mathPageImageReader: provider, autoScanPageImageReader: provider });
+    return { provider, state, doc };
+  }
+
+  it("requires a formula and corroborating native content", () => {
+    const formula = "$$N = 6 \\times 6$$";
+    expect(recoveredFormulas(native, recovered)?.text).toBe(formula);
+    expect(recoveredFormulas(native, "$$a=b$$")).toBeNull();
+    expect(recoveredFormulas(native, native)).toBeNull();
+    expect(recoveredFormulas(native, recovered.replace("36", "39"))?.text).toBe(formula);
+    expect(recoveredFormulas(recovered, recovered)).toBeNull();
+    expect(recoveredFormulas(native, native + " $5 for $8")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x=<script>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x=\\href{bad}{link}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x=\\url{bad}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " \\(v_0\\) and \\[p=q\\]")?.text).toBe("\\(v_0\\)\n\n\\[p=q\\]");
+  });
+
+  it("respects the OCR pin, both org scopes, warm state, ladder, privacy and cost limits", () => {
+    const { state, provider } = setup();
+    expect(rasterMathReader(state)).toBe(provider);
+    for (const override of [{ privacyMode: "local-only" }, { privacyMode: undefined }, { maxCostCents: 2 },
+      { ladder: { maxRung: "fast" } }, { ladder: { maxRung: "intelligent" } },
+      { ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.2 } } }]) {
+      const other = runState(pdf(), {}, { ...pipeline, ...override });
+      other.usageLedger.optionPageClass = () => "ocr";
+      expect(rasterMathReader(other)).toBeNull();
+    }
+    for (const [key, value] of [["DOCSLURP_MATH_PAGE_READER_ORG_IDS", OTHER_ORG],
+      ["DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS", OTHER_ORG], ["DOCSLURP_OCR_RASTER_MATH", "off"],
+      ["DOCSLURP_OCR_PAGE_READER", "off"], ["DOCSLURP_MATH_PAGE_READER", "off"]]) {
+      expect(rasterMathReader(state, { ...process.env, [key!]: value })).toBeNull();
+    }
+    state.usageLedger.optionPageClass = () => null;
+    expect(rasterMathReader(state)).toBeNull();
+    state.usageLedger.optionPageClass = () => "ocr";
+    provider.isReady = () => false;
+    expect(rasterMathReader(state)).toBeNull();
+    expect(provider.read).not.toHaveBeenCalled();
+  });
+
+  it("selects only actual raster strips and reads with the OCR provider, with no hosted fallback", async () => {
+    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath = true) => buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-1", filename: "MVIDIA.pdf", text: native, pageCount: 1, routingV2: true,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags(flags, [], false) }]]), encodingRouting: false, ocrRasterMath, tableRescue: false,
+    });
+    expect(surface(["raster-strips"], false).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["actualtext-tex", "raster-strips"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    const routing = surface(["raster-strips"]);
+    expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    const { state, doc, provider } = setup();
+    const h = harness();
+    const stage = h.stage as any;
+    vi.spyOn(stage, "loadAdaptiveRouting").mockResolvedValue(routing);
+    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map([[1, native]]));
+    const plan = await stage.checkNeedsVision(doc, 1, state);
+    expect(plan.rasterMath).toEqual(new Set([1]));
+    expect(await h.stage.planPageTasks(state)).toEqual([]);
+    expect(await stage.ladderAllowsPageTask(state, doc, 1)).toBe(false);
+    const skips = new Map();
+    const result = await stage.readRasterMath(state, doc, [...plan.rasterMath], skips);
+    expect(skips.size).toBe(0);
+    expect(result).toMatchObject([{ text: "$$N = 6 \\times 6$$", rasterMathAgreement: 1 }]);
+    expect(provider.read.mock.calls[0]?.[0].requireReady).toBe(true);
+    expect(h.hosted).toEqual([]);
+    provider.isReady = () => false;
+    expect(await stage.readRasterMath(state, doc, [1], skips)).toEqual([]);
+    expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "failed", fallbackText: true });
+    expect(provider.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("accounts for uncorroborated transcriptions without replacing native content", async () => {
+    const { state, doc } = setup();
+    const h = harness();
+    const stage = h.stage as any;
+    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map([[1, "An unrelated MVIDIA leather jacket order"]]));
+    const skips = new Map();
+    expect(await stage.readRasterMath(state, doc, [1], skips)).toEqual([]);
+    expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "rejected", fallbackText: true });
+    expect(h.hosted).toEqual([]);
   });
 });

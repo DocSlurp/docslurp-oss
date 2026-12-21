@@ -430,7 +430,7 @@ export async function executeVisionRuntime(args: {
   captionOnly?: boolean;
   /** The worker selected its opt-in scan model for an already-authorized whole-page read. */
   automaticScanPage?: true;
-  /** Set only by the region reader on a verified whole-frame Auto table read at most 1,200 px: a PDF page it rendered, or an uploaded image the VM fits to that edge. */
+  /** Set only by the region reader on a verified Auto table read at most 1,200 px: a bounded PDF page or its crop, or an uploaded image the VM fits to that edge. */
   boundedTableRead?: true;
   /**
    * With `boundedTableRead`: the read is of an uploaded image the VM fits in `prepareImage` (after admission), so it is
