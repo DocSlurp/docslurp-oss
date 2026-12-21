@@ -1003,6 +1003,7 @@ def _bounded(kind, low, high):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description='Offline PP-OCR (RapidOCR/onnxruntime) for one raster or PDF.')
     parser.add_argument('--input')
+    parser.add_argument('--render-only', action='store_true')
     parser.add_argument('--kind', choices=('image', 'pdf'))
     parser.add_argument('--output')
     parser.add_argument('--models', required=True)
@@ -1138,6 +1139,8 @@ def run(args):
     rt.Image.MAX_IMAGE_PIXELS = max(args.max_pixels, args.max_jpeg_pixels)
     rt.ImageFile.LOAD_TRUNCATED_IMAGES = False
     warnings.simplefilter('error', rt.Image.DecompressionBombWarning)
+    if args.render_only and (args.kind != 'image' or not args.image_dir):
+        raise UsageError('render-only-needs-image')
     engines = OcrEngines(rt, det, recs, args.threads, args.max_long_edge)
     escalate = set(args.escalate_recognisers)
     normalizer = load_orientation_normalizer() if args.normalize_orientation else None
@@ -1161,7 +1164,7 @@ def run(args):
             started = time.perf_counter()
             for frame_no, rgb, (source_w, source_h) in source:
                 blank = is_blank(rt, rgb)
-                if blank:
+                if blank or args.render_only:
                     # Nothing to read: skip detection, which also keeps a frame
                     # bomb of empty pages cheap.
                     recogniser, attempts, lines, text, mean, text_truncated = None, [], [], '', None, False

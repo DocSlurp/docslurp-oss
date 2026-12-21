@@ -22,6 +22,7 @@ import { sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
 import { OcrRefusedError, resolveOcrMode } from "./mode.js";
 import { ladderForbidsVision } from "@docslurp/shared";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
+import { sandboxedOcrProvider } from "../extractors/plugins.js";
 import { autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
 
 export interface OcrDocumentInput {
@@ -127,7 +128,12 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
   try {
     outcome = await checkpoint?.load() ?? null;
     const reused = outcome !== null;
-    outcome ??= await readWithOcr(input.runner, {
+    // A render is never a recogniser checkpoint. Only a complete, accepted reader
+    // replacement can bypass recognition, and only on the single-image path.
+    const renderFirst = !reused && autoImage && modelReadsForbidden && !input.pages && keepFrames === "all"
+      && env.DOCSLURP_AUTO_IMAGE_RENDER_FIRST === "on" && sandboxedOcrProvider()?.supportsRenderOnly === true;
+    const read = (renderOnly: boolean) => readWithOcr(input.runner, {
+      ...(renderOnly ? { renderOnly: true as const } : {}),
       ...(budget !== null && budget < OCR_DEFAULT_MAX_FRAMES ? { maxFrames: budget } : {}),
       source: input.source,
       kind: input.kind,
@@ -140,6 +146,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       ...(input.signal ? { signal: input.signal } : {}),
       env,
     });
+    outcome ??= await read(renderFirst);
     // An image with more frames than one file may hold is refused before anything is charged: reading its first frames would
     // publish part of it under a bill that claims the whole file.
     if (input.kind === "image" && outcome.truncatedFrames) {
@@ -151,16 +158,37 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       throw imageTooManyFramesError(input.documentId);
     }
     await input.beforeCharging?.(outcome.pages.length);
-    if (!reused) await checkpoint?.save(outcome);
+    if (!reused && !renderFirst) await checkpoint?.save(outcome);
     // The recogniser's reads are billed first; an escalation read of the same page is the same Rich page (the ledger sums
     // readers per page), with its own provider cost.
-    const chargedPages = recordOcrReads(input.state.usageLedger, input.documentId, outcome, {
+    // A render alone is not a completed read. The reader charges accepted pages,
+    // otherwise the fallback recogniser charges only after it succeeds.
+    if (renderFirst) recordOcrCompute(input.state.usageLedger, input.documentId, outcome, { ...input, renderOnly: true }, []);
+    let chargedPages = renderFirst ? [] : recordOcrReads(input.state.usageLedger, input.documentId, outcome, {
       stage: input.stage, kind: input.kind, replay: reused,
     });
     // The page reader reads first, in its own VM; a page it read leaves escalation, the rest keep the recogniser's text.
-    let pageReader = pageReaderMode === "off" ? null : await readOcrPagesWithConfiguredReader(outcome, {
+    const runReader = (frames: OcrReadOutcome) => readOcrPagesWithConfiguredReader(frames, {
       autoImage, state: input.state, documentId: input.documentId, ...(input.signal ? { signal: input.signal } : {}),
     }, env);
+    const single = outcome.pages.length === 1 && outcome.pages[0]?.pageNumber === 1;
+    let pageReader = pageReaderMode === "off" || (renderFirst && !single) ? null : await runReader(outcome);
+    if (renderFirst && (!single || pageReader?.replaced !== 1 || !outcome.pages[0]?.recogniser.startsWith("page-reader:"))) {
+      input.signal?.throwIfAborted();
+      const rendered = outcome;
+      outcome = await read(false);
+      await rendered.dispose();
+      if (outcome.truncatedFrames || outcome.pages.length !== rendered.pages.length ||
+          outcome.pages.some((page, i) => page.pageNumber !== rendered.pages[i]?.pageNumber ||
+            page.sourceWidth !== rendered.pages[i]?.sourceWidth || page.sourceHeight !== rendered.pages[i]?.sourceHeight)) {
+        throw new Error("OCR fallback changed image frame geometry");
+      }
+      chargedPages = recordOcrReads(input.state.usageLedger, input.documentId, outcome, input);
+      await checkpoint?.save(outcome);
+      if (!single) pageReader = await runReader(outcome);
+    } else if (renderFirst) {
+      chargedPages = [1];
+    }
     if (!reused && autoImage && pageReader?.skipped["image-refused"] && pageReader.attempted === 0) {
       pageReader = await retryOversizedImage(input, outcome, env, checkpoint) ?? pageReader;
     }

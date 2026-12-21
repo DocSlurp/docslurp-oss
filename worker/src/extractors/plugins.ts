@@ -313,6 +313,8 @@ export interface ImageDownscaleProvider {
  * JSON result) and the PNGs it wrote into `imageDir`. Paths are absolute and distinct; `imageDir` exists and is empty.
  */
 export interface SandboxedOcrJob {
+  /** Image only. Return the same frames and geometry without running recognition. */
+  renderOnly?: true;
   input: string;
   kind: "image" | "pdf";
   /** 1-based pages (PDF) or frames (multi-frame image) to read; absent reads every frame up to `maxFrames`. */
@@ -434,6 +436,7 @@ export function runBacklogHint(scope: { orgId: string; runId: string }, now: () 
 }
 
 export interface SandboxedOcrProvider {
+  supportsRenderOnly?: boolean;
   /** Stable id for telemetry and ledger metadata, chosen by the plugin. */
   id: string;
   /** The provider's guest returns frame renditions (SandboxedOcrJob.rendition). Without it image uploads get no visual index. */

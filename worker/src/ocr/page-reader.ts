@@ -272,7 +272,9 @@ function recordProviderUsage(
         ...(poolMemberForBackend("ocr", provider.id) ? { poolMemberId: poolMemberForBackend("ocr", provider.id)!.id } : {}),
         pages: details.pages,
         outcome: details.outcome,
-        costSource: "provider",
+        costSource: event.metadata?.costSource === "estimate" ? "estimate" : "provider",
+        ...(event.metadata?.costSource === "estimate" && number(event.metadata.startupCostCents) > 0
+          ? { startupCostCents: Math.min(costCents, number(event.metadata.startupCostCents)) } : {}),
       },
     });
     ctx.state.usageLedger.enqueue({ ...priced, id: randomUUID() });

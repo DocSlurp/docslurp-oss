@@ -397,6 +397,20 @@ describe("readPagesWithProvider", () => {
     expect(state.usageLedger.richPagesCharged("doc-1", 1)).toBe(0);
   });
 
+  it("bounds estimated startup to the provider charge and drops untrusted fields", async () => {
+    const state = runState();
+    const provider = reader(async job => {
+      const result = await echo(job);
+      return { ...result, usage: result.usage.map(event => ({ ...event, metadata: {
+        costSource: "estimate", startupCostCents: 9, billable: true, orgId: "other",
+      } })) };
+    });
+    await readPagesWithProvider(await outcomeWith([{ pageNumber: 1, escalate: true }]), provider, ctx(state));
+    expect(readerEvents(state)[0]?.metadata).toMatchObject({
+      costSource: "estimate", startupCostCents: 0.3, providerCostCents: 0.3, orgId: "org-1", billable: false,
+    });
+  });
+
   it("never lets a provider event become a billable unit charge", async () => {
     const state = runState();
     const outcome = await outcomeWith([{ pageNumber: 1 }]);
@@ -875,6 +889,11 @@ describe("ocrDocument with the page reader", () => {
     const table = '<table><thead><tr><th colspan="2">MVIDIA</th></tr></thead><tbody><tr><td>GPU</td><td>12</td></tr></tbody></table>';
     const math = "# MVIDIA shipment\n\n$$12 \\times 4 = 48$$";
     async function image(mimeType: string, overrides: NodeJS.ProcessEnv = {}, run = {}, providerOptions: Partial<PageImageReaderProvider> = {}) {
+      if (overrides.DOCSLURP_AUTO_IMAGE_RENDER_FIRST === "on") {
+        registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "render-plugin", sandboxedOcr: {
+          id: "render", supportsRenderOnly: true, maxSourceBytes: 1024, assertConfigured: vi.fn(), run: vi.fn(), timeoutMs: () => 1,
+        } });
+      }
       const state = runState({ pipeline, ...run });
       const hosted = hostedReader();
       const general = reader(echo);
@@ -883,14 +902,68 @@ describe("ocrDocument with the page reader", () => {
       }), { id: "scan-reader", hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1, ...providerOptions });
       registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "readers", pageImageReader: general, autoScanPageImageReader: scan });
       const { runner, jobs } = fakeOcrRunner((job) => (mimeType === "image/tiff" ? [1, 2] : [1]).map((frame) => ({
-        frame, text: "MVIDIA GPU 12", image: !!job.escalation, meanConfidence: 0.1,
+        frame, text: job.renderOnly ? "" : "MVIDIA GPU 12", image: !!job.escalation, meanConfidence: 0.1,
       })));
-      const result = await ocrDocument({ runner, state, documentId: "doc-1", source, kind: "image", mimeType, stage: "extract-markdown",
-        hostedReader: hosted, env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch, ...overrides } });
+      const objects = new Map<string, Buffer>();
+      const input = { runner, state, documentId: "doc-1", source, kind: "image" as const, mimeType, stage: "extract-markdown",
+        hostedReader: hosted, env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch, ...overrides },
+        ...(overrides.DOCSLURP_AUTO_IMAGE_RENDER_FIRST === "on" ? { checkpointStorage: {
+          async getBytes(key: string) {
+            const bytes = objects.get(key);
+            if (!bytes) throw Object.assign(new Error("absent"), { name: "NoSuchKey" });
+            return bytes;
+          },
+          async putBytes(key: string, bytes: Uint8Array) { objects.set(key, Buffer.from(bytes)); },
+          async deleteKeys(keys: string[]) { keys.forEach(key => objects.delete(key)); },
+        } } : {}),
+      };
+      const result = await ocrDocument(input);
       expect(hosted.read).not.toHaveBeenCalled();
       expect(general.read).not.toHaveBeenCalled();
-      return { result, jobs, scan, state };
+      return { result, jobs, scan, state, input, objects };
     }
+
+    it("never replays a blank render after an accepted read and a later capacity miss", async () => {
+      const { input, objects, jobs, state } = await image("image/png", { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on" });
+      expect(objects.size).toBe(0);
+      const retry = { ...input, env: { ...input.env, DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: "0" } };
+      expect((await ocrDocument(retry)).pages[0]?.text).toBe("MVIDIA GPU 12");
+      expect(objects.size).toBe(1);
+      expect((await ocrDocument(retry)).pages[0]?.text).toBe("MVIDIA GPU 12");
+      expect(jobs.map(j => j.renderOnly)).toEqual([true, true, undefined]);
+      expect(state.usageLedger.snapshot().filter(e => e.metric === "ingest-page-ocr")).toHaveLength(1);
+    });
+
+    it("renders once and keeps accepted reader tables and math", async () => {
+      const { jobs, result, state } = await image("image/png", { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on" });
+      expect(result.chargedPages).toEqual([1]);
+      expect(state.usageLedger.snapshot().filter(e => e.metric === "ingest-page-ocr")).toHaveLength(1);
+      expect(state.usageLedger.snapshot().some(e => e.model === "ppocr-v6-small")).toBe(false);
+      expect(jobs.map(j => j.renderOnly)).toEqual([true]);
+      expect(result.pages[0]?.text).toContain(math);
+      expect(result.pages[0]?.text).toContain('colspan="2"');
+    });
+
+    it("restores original text when the table policy rejects a reader result", async () => {
+      const { jobs, result, scan } = await image("image/png", { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on", DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" });
+      expect(jobs.map(j => j.renderOnly)).toEqual([true, undefined]);
+      expect(scan.read).toHaveBeenCalledOnce();
+      expect(result.pages[0]?.text).toBe("MVIDIA GPU 12");
+    });
+
+    it("uses the full recogniser and reader path on multi-frame images", async () => {
+      const { jobs, result } = await image("image/tiff", { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on" });
+      expect(jobs.map(j => j.renderOnly)).toEqual([true, undefined]);
+      expect(result.pages).toHaveLength(2);
+      expect(result.pages.every(page => page.text.includes(math))).toBe(true);
+    });
+
+    it("restores recognition on unavailable reads with a single page charge", async () => {
+      const { jobs, result, state } = await image("image/png", { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: "on", DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS: "0" });
+      expect(jobs.map(j => j.renderOnly)).toEqual([true, undefined]);
+      expect(result.pages[0]?.text).toBe("MVIDIA GPU 12");
+      expect(state.usageLedger.snapshot().filter(e => e.metric === "ingest-page-ocr")).toHaveLength(1);
+    });
 
     it.each(["image/png", "image/jpeg", "image/webp", "image/tiff"])("keeps table spans and display math from the VM frames of %s", async (mime) => {
       const { result, scan, state } = await image(mime);

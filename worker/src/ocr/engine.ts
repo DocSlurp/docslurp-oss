@@ -81,6 +81,7 @@ export interface OcrReadOutcome {
 }
 
 export interface OcrReadInput {
+  renderOnly?: true;
   /** Absolute path to the stored file (a private temp copy). Never decoded here. */
   source: string;
   kind: "image" | "pdf";
@@ -325,6 +326,9 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
   const capped = Number.isSafeInteger(input.maxFrames) && input.maxFrames! >= 1 ? input.maxFrames! : OCR_DEFAULT_MAX_FRAMES;
   const maxFrames = Math.min(input.pages?.length ?? OCR_DEFAULT_MAX_FRAMES, OCR_DEFAULT_MAX_FRAMES, capped);
   const provider = mode === "vm" ? sandboxedOcrProvider() : null;
+  if (input.renderOnly && (input.kind !== "image" || !provider?.supportsRenderOnly || input.keepFrames !== "all")) {
+    throw new Error("Image rendering needs a capable OCR VM and all frames");
+  }
   if (provider) {
     const size = (await lstat(input.source)).size;
     if (size > provider.maxSourceBytes) throw new OcrRefusedError(`OCR source exceeds the provider's ${provider.maxSourceBytes}-byte limit`, "too-large");
@@ -337,6 +341,7 @@ export async function readWithOcr(runner: OcrRunner, input: OcrReadInput): Promi
     const job: SandboxedOcrJob = {
       input: input.source,
       kind: input.kind,
+      ...(input.renderOnly ? { renderOnly: true as const } : {}),
       ...(input.pages?.length ? { pages: [...input.pages] } : {}),
       ...(input.kind === "pdf" && input.pdfShape ? { pdfShape: input.pdfShape } : {}),
       output: path.join(dir, "result.json"),
