@@ -85,6 +85,15 @@ most `DOCSLURP_OCR_MAX_LONG_EDGE` (default 2000 px, 640 to 4000), which bounds t
 (default 1) caps concurrent OCR jobs per worker process; plan memory as that many calls on top of the worker. In `vm`
 mode the memory is the VM's, not the worker's.
 
+An uploaded image spends its extraction waiting on remote compute: the OCR VM, then a page reader when one is configured.
+By default each waiting image still holds one of the run's document slots (`WORKER_DOC_CONCURRENCY`), which are sized for
+host memory, so a run of images reaches the reader a few at a time. `DOCSLURP_EXTRACT_IMAGE_CONCURRENCY` (1 to 32, unset by
+default, `vm` mode only) gives single images of up to 32 MiB slots of their own, that many per extract activity. PDFs, Office
+files, multi-frame and larger images keep the ordinary slots. The lane uses at most half of the memory the worker has free when
+the stage starts, at 96 MiB an image, and does nothing when that is no wider than the ordinary slots. What it starts is still
+bounded by `DOCSLURP_OCR_MAX_CONCURRENT` for the process and by the provider's own admission. While it is on, a freed OCR slot
+goes to the waiting organization that holds the fewest, oldest first, so one run's images do not queue ahead of everyone else.
+
 A scanned PDF is read in 32-page batches. `DOCSLURP_OCR_DOC_PARALLEL` (default 1, 1 to 16) keeps that many of one
 document's batches in flight at once, still within `DOCSLURP_OCR_MAX_CONCURRENT` for the whole process. Batches are sent
 in document order, and each is authorized before its job starts against the run's balance, counting the pages of batches
@@ -573,6 +582,7 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_LANGUAGE` | `auto` | Default language for projects left on `auto`. |
 | `DOCSLURP_OCR_MAX_LONG_EDGE` | `2000` | Long-edge cap in pixels (640 to 4000). Above 2000 is an explicit opt-in (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_MAX_CONCURRENT` | `1` | Concurrent OCR jobs per worker process. |
+| `DOCSLURP_EXTRACT_IMAGE_CONCURRENCY` | unset | Single uploaded images one extract activity reads at once on slots of their own, 1 to 32 (see [Sizing](#sizing)). |
 | `DOCSLURP_OCR_DOC_PARALLEL` | `1` | OCR jobs (32-page batches) one scanned PDF keeps in flight at once, 1 to 16 (see [Sizing](#sizing)). |
 
 `DOCSLURP_OCR=off` no longer exists; use `DOCSLURP_OCR_MODE=off`.

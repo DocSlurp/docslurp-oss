@@ -15,6 +15,7 @@ beforeAll(async () => {
   const [{ exists }] = await workers[0]`select to_regclass('public.compute_fleets') is not null as exists`;
   if (!exists) await workers[0].unsafe(await readFile(testMigrationPath("0181_compute_fleet_admission.sql"), "utf8"));
   await workers[0].unsafe(await readFile(testMigrationPath("0186_compute_job_admission.sql"), "utf8"));
+  await workers[0].unsafe(await readFile(testMigrationPath("20261221T1440_page_weighted_job_admission.sql"), "utf8"));
 });
 afterAll(async () => { await Promise.all(workers.map((sql) => sql.end())); });
 const org = (name: string) => createHash("sha256").update(`pg-org:${name}`).digest("hex");
@@ -34,6 +35,23 @@ describe.skipIf(!url)("real PostgreSQL fair job admission", () => {
     expect((held[org("a")] ?? 0) + (held[org("b")] ?? 0)).toBe(8);
     expect(held[org("a")]).toBeLessThanOrEqual(5);
     expect(held[org("b")]).toBeGreaterThanOrEqual(3);
+  });
+
+  it("stops at the page limits, one job past them at most, under simultaneous polls from 8 workers", async () => {
+    const f = `concurrency-jobs:${randomUUID()}`;
+    await workers[0]`insert into compute_job_fleets(id,max_jobs,max_jobs_per_org,enabled,max_pages,max_pages_per_org) values(${f},1000,1000,true,40,24)`;
+    const tickets = Array.from({ length: 96 }, (_, i) => ({ id: randomUUID(), org: i % 4 === 0 ? "b" : "a", pages: i % 4 === 0 ? 3 : 1, worker: workers[i % 8] }));
+    await Promise.all(tickets.map((t) => computeJobAdmission(t.worker).register({ fleetId: f, ticketId: t.id, orgKey: org(t.org), pages: t.pages }, "waiting", 60)));
+    for (let round = 0; round < 2; round++) {
+      await Promise.all(tickets.map((t) => computeJobAdmission(t.worker).admit(f, t.id, 60)));
+    }
+    const rows = await workers[0]<{ org_key: string; n: number }[]>`select org_key, sum(pages)::int as n from compute_job_tickets
+      where fleet_id=${f} and state='admitted' group by org_key`;
+    const held = Object.fromEntries(rows.map((r) => [r.org_key, r.n]));
+    const a = held[org("a")] ?? 0, b = held[org("b")] ?? 0;
+    expect(a + b).toBeGreaterThanOrEqual(40);
+    expect(a + b).toBeLessThanOrEqual(42);
+    expect(Math.abs(a - b)).toBeLessThanOrEqual(5);
   });
 
   it("an operator disable stops admission on the next poll, whatever a worker saw earlier", async () => {

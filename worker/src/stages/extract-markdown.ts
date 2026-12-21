@@ -70,6 +70,7 @@ import {
   skipCompletedPages,
 } from "../pipeline/checkpoints.js";
 import { healthyDocuments } from "../pipeline/document-health.js";
+import { remoteImageLane } from "../pipeline/remote-image-lane.js";
 import { buildCanonicalDocumentFromMarkdown } from "../lib/canonical-document.js";
 import { dopplerImageLimits, figuresEnabled, ladderSkipsOcr, type CanonicalDocument } from "@docslurp/shared";
 import { enrichCanonicalDocumentWithPptx, enrichCanonicalDocumentWithXlsx } from "../lib/office-structure.js";
@@ -351,6 +352,8 @@ export class ExtractMarkdownStage implements Stage {
     signal?: AbortSignal,
   ): Promise<void> {
 
+    // Single images wait on remote compute, not on this worker: they may run on slots of their own.
+    const imageLane = remoteImageLane(state);
     await runDocuments(
       healthyDocuments(state),
       state.docConcurrency,
@@ -1547,6 +1550,7 @@ export class ExtractMarkdownStage implements Stage {
           this.textLayerListings.delete(this.imageListingKey(state, document));
         }
       },
+      imageLane,
     );
   }
 

@@ -29,12 +29,21 @@ import {
   recordPageProgress,
 } from "./run-ledger.js";
 
+/** Documents that run beside the ordinary ones, on slots of their own: `member` picks them, `concurrency` bounds them. */
+export interface DocumentLane {
+  concurrency: number;
+  member: (document: Document) => boolean;
+}
+
 export async function runDocuments<T>(
   documents: Document[],
   concurrency: number,
-  fn: (document: Document) => Promise<T>
+  fn: (document: Document) => Promise<T>,
+  lane?: DocumentLane,
 ): Promise<T[]> {
-  if (concurrency <= 1) {
+  const inLane = documents.map((document) => Boolean(lane && lane.concurrency >= 1 && lane.member(document)));
+  const laneCount = inLane.filter(Boolean).length;
+  if (concurrency <= 1 && laneCount === 0) {
     const results: T[] = [];
     for (const doc of documents) {
       results.push(await fn(doc));
@@ -43,13 +52,14 @@ export async function runDocuments<T>(
   }
 
   const results: T[] = new Array(documents.length);
-  let index = 0;
+  const ordinary = [...documents.keys()].filter((i) => !inLane[i]);
+  const own = [...documents.keys()].filter((i) => inLane[i]);
   let interrupted: { error: unknown } | undefined;
 
-  async function worker(): Promise<void> {
+  async function worker(queue: number[]): Promise<void> {
     while (!interrupted) {
-      const i = index++;
-      if (i >= documents.length) return;
+      const i = queue.shift();
+      if (i === undefined) return;
       const doc = documents[i]!;
       try {
         results[i] = await fn(doc);
@@ -64,8 +74,8 @@ export async function runDocuments<T>(
     }
   }
 
-  const workers = Array.from({ length: Math.min(concurrency, documents.length) }, () => worker());
-  await Promise.all(workers);
+  const start = (queue: number[], slots: number) => Array.from({ length: Math.min(Math.max(1, slots), queue.length) }, () => worker(queue));
+  await Promise.all([...start(ordinary, concurrency), ...start(own, lane?.concurrency ?? 0)]);
   if (interrupted) throw interrupted.error;
   return results;
 }
