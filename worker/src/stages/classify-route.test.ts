@@ -3,7 +3,8 @@ import { BLANK_PAGE_SIGNAL, DRAWN_CONTENT_SIGNAL, GARBLED_TEXT_LAYER_SIGNAL, TEX
 import { describe, expect, it } from "vitest";
 
 import type { PageImageEvidence } from "../lib/page-image-evidence.js";
-import { buildAdaptiveRoutingDecisionSurface, classifyAdaptivePage, pageReadReason, parsePageLayoutFacts, summarizeRoutingDecisions } from "./classify-route.js";
+import { FRAGMENTARY_OCR_LAYER_REASON } from "../lib/doppler-page-facts-evidence.js";
+import { FRAGMENTARY_OCR_LAYER_SIGNAL, buildAdaptiveRoutingDecisionSurface, classifyAdaptivePage, pageReadReason, parsePageLayoutFacts, summarizeRoutingDecisions } from "./classify-route.js";
 
 const page = (pageNumber: number, ocrDecision?: { authorized: boolean; signals: string[] }) =>
   ({ pageNumber, ocrDecision: ocrDecision && { confidence: 0.9, ...ocrDecision } }) as unknown as AdaptivePageRoutingEntry;
@@ -22,6 +23,15 @@ describe("whole-page scan evidence", () => {
     expect(scan({ imageCount: 1, largestImageCoverage: 0.95, wordCount: 20 }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
     expect(scan({ imageCount: 1, largestImageCoverage: 0.3 }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
     expect(scan({ imageCount: 1, largestImageCoverage: 0.95, imagesKnown: false }).signals).not.toContain(FULL_PAGE_SCAN_SIGNAL);
+  });
+
+  it("marks a scan whose OCR layer reads as fragments, so its OCR read turns the page upright first", () => {
+    const layer = (reasons: string[]) => scan({ wordCount: 300, imageCount: 1, largestImageCoverage: 1,
+      textLayer: { verdict: "garbled", reasons, source: "extracted" } });
+    expect(layer([FRAGMENTARY_OCR_LAYER_REASON]).signals).toContain(FRAGMENTARY_OCR_LAYER_SIGNAL);
+    // A garbled font map is not a turned scan: its read keeps the mixed-PDF shape.
+    expect(layer(["unmapped-glyphs"]).signals).not.toContain(FRAGMENTARY_OCR_LAYER_SIGNAL);
+    expect(scan({ wordCount: 300, imageCount: 1, largestImageCoverage: 1 }).signals).not.toContain(FRAGMENTARY_OCR_LAYER_SIGNAL);
   });
 });
 

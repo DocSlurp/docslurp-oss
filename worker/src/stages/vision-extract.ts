@@ -95,7 +95,7 @@ import {
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
 import { OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
-import { RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
+import { RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
   defaultVisionRequestWeightCents,
@@ -234,6 +234,12 @@ export interface LegacyPageHints {
    */
   vmOcrPages?: ReadonlySet<number>;
   /**
+   * Of `vmOcrPages`, scans whose invisible OCR layer reads as fragments (FRAGMENTARY_OCR_LAYER_SIGNAL): read as scanned
+   * pages, so the OCR VM checks the frame's orientation as it does for a scanned PDF. Such a layer is what an OCR engine
+   * writes from a page turned on its side or upside down.
+   */
+  scannedOcrPages?: ReadonlySet<number>;
+  /**
    * Pages authorized by table-leak signals alone (TABLE_LEAK_ONLY_SIGNAL): read under the guard's durable `table-rescue`
    * budget of tableLeakPageCap(pages) distinct pages per document, so retries and restarts cannot widen the cap.
    */
@@ -287,6 +293,7 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
   const inkCheckPages = new Set<number>();
   const fallbackTextPages = new Set<number>();
   const vmOcrPages = new Set<number>();
+  const scannedOcrPages = new Set<number>();
   const tableRescuePages = new Set<number>();
   const encodingReadPages = new Set<number>();
   const mathReadPages = new Set<number>();
@@ -307,11 +314,12 @@ export function legacyPageHints(pages: Array<{ pageNumber: number; textDensitySc
     if (isMathEncodingRead(page)) mathReadPages.add(page.pageNumber);
     if (page.ocrDecision?.signals.includes(DRAWN_CONTENT_SIGNAL)) inkCheckPages.add(page.pageNumber);
     if (page.ocrDecision?.signals.includes(MIXED_SCAN_IMAGE_SIGNAL)) vmOcrPages.add(page.pageNumber);
+    if (page.signals.includes(FRAGMENTARY_OCR_LAYER_SIGNAL)) scannedOcrPages.add(page.pageNumber);
     if (page.textDensityScore >= USABLE_FALLBACK_DENSITY && !page.signals.includes("garbled-text")) {
       fallbackTextPages.add(page.pageNumber);
     }
   }
-  return { inkCheckPages, fallbackTextPages, vmOcrPages, tableRescuePages, encodingReadPages, mathReadPages, figurePages, tablePages, tableReaderPages,
+  return { inkCheckPages, fallbackTextPages, vmOcrPages, scannedOcrPages, tableRescuePages, encodingReadPages, mathReadPages, figurePages, tablePages, tableReaderPages,
     cascadePages: cascadePages(pages, tablePages), fullPageScanPages, triaged: true };
 }
 
@@ -2282,7 +2290,8 @@ export class VisionExtractStage implements Stage {
    * Read `pages` of a PDF with the OCR engine in its VM boundary (the VM renders them from the stored PDF; the host renders
    * nothing): each batch's Rich pages authorized before its VM starts, every page read charged once by the OCR ledger.
    * A boundary that cannot run is retried (OcrInfrastructureError); a refused or unread page is skipped with the reason,
-   * never handed to a hosted model instead.
+   * never handed to a hosted model instead. `scanned` pages (LegacyPageHints.scannedOcrPages) are read in their own jobs
+   * as scanned pages, which turns their frames upright first; the rest as pages of a mixed PDF.
    */
   private async readPagesWithVmOcr(
     state: WorkflowState,
@@ -2291,17 +2300,22 @@ export class VisionExtractStage implements Stage {
     skip: (pageNumber: number, outcome: VisionPageSkip["outcome"]) => VisionPageSkip,
     signal?: AbortSignal,
     recogniserOnly = false,
+    scanned: ReadonlySet<number> = new Set(),
   ): Promise<VisionPageOutput[]> {
     const source = await this.rasters.sourcePath(document);
     const hostedReader = recogniserOnly ? null : createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
     const outputs: VisionPageOutput[] = [];
-    for (let start = 0; start < pages.length; start += OCR_PDF_BATCH_PAGES) {
-      const batch = pages.slice(start, start + OCR_PDF_BATCH_PAGES);
+    const jobs: Array<{ pdfShape: "mixed" | "scanned"; batch: number[] }> = [];
+    for (const pdfShape of ["mixed", "scanned"] as const) {
+      const group = pages.filter((page) => scanned.has(page) === (pdfShape === "scanned"));
+      for (let start = 0; start < group.length; start += OCR_PDF_BATCH_PAGES) jobs.push({ pdfShape, batch: group.slice(start, start + OCR_PDF_BATCH_PAGES) });
+    }
+    for (const { pdfShape, batch } of jobs) {
       await authorizeOcrRead(state, document.id, batch.length, "pdf-batch");
       const started = Date.now();
       let result: Awaited<ReturnType<typeof ocrDocument>>;
       try {
-        result = await ocrDocument({ checkpointStorage: this.storage, runner: this.runner, state, documentId: document.id, source, kind: "pdf", pages: batch, pdfShape: "mixed", hostedReader, recogniserOnly,
+        result = await ocrDocument({ checkpointStorage: this.storage, runner: this.runner, state, documentId: document.id, source, kind: "pdf", pages: batch, pdfShape, hostedReader, recogniserOnly,
           stage: this.name, ...(signal ? { signal } : {}) });
       } catch (error) {
         if (recogniserOnly) rethrowIfTeardown(error);
@@ -2329,7 +2343,8 @@ export class VisionExtractStage implements Stage {
       }
       for (const page of batch) if (!read.has(page)) skip(page, "failed");
     }
-    console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=vm`);
+    const scannedJobPages = jobs.filter((job) => job.pdfShape === "scanned").reduce((sum, job) => sum + job.batch.length, 0);
+    console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=vm${scannedJobPages ? ` scannedShapePages=${scannedJobPages}` : ""}`);
     return outputs;
   }
 
@@ -2524,7 +2539,7 @@ export class VisionExtractStage implements Stage {
     const engineReads = engineMode === "vm" || (engineMode === "local" && ladderForbidsVision(state.run.pipeline));
     const vmOcr = engineReads && document.mimeType === "application/pdf" ? missing.filter((page) => hints.vmOcrPages?.has(page)) : [];
     if (vmOcr.length > 0) {
-      completed.push(...await this.readPagesWithVmOcr(state, document, vmOcr, skip, signal));
+      completed.push(...await this.readPagesWithVmOcr(state, document, vmOcr, skip, signal, false, hints.scannedOcrPages));
       const rest = missing.filter((page) => !vmOcr.includes(page));
       if (rest.length === 0) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
       missing.splice(0, missing.length, ...rest);

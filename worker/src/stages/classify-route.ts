@@ -53,6 +53,7 @@ import { parsePageLayoutFacts, type PageLayoutFacts } from "../lib/page-layout-f
 import { pageEvidenceFromLayout, pageTableDecision, type PageTableDecision } from "../lib/page-evidence.js";
 import { encodingMathVisionFlags, TEXT_LAYER_TABLE_FLAGS, VISION_TABLE_FLAGS, type PageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
+import { FRAGMENTARY_OCR_LAYER_REASON } from "../lib/doppler-page-facts-evidence.js";
 import { SPARSE_PAGE_WORDS, pageAlignedTexts, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "../lib/page-image-evidence.js";
 import { pageTextYield } from "../lib/page-yield-evidence.js";
 import { resolveRunRoutingV2, routingVersion, type RoutingVersionOptions } from "../lib/vision-routing-v2.js";
@@ -79,6 +80,11 @@ function tableScanOf(text: string, scans: PageTableScans | undefined): HtmlTable
 
 /** A page whose extracted table is unreliable or leaked out of the tables (tableReliability): a model reads it, billed Rich. */
 export const TABLE_UNRELIABLE_SIGNAL = "ocr-authorized:table-unreliable";
+/**
+ * A scan whose invisible OCR layer reads as fragments (doppler-page-facts-evidence.ts fragmentaryOcrLayer), as an OCR
+ * engine writes it from a page turned on its side or upside down: its OCR read is a scanned-page read, with orientation.
+ */
+export const FRAGMENTARY_OCR_LAYER_SIGNAL = FRAGMENTARY_OCR_LAYER_REASON;
 /**
  * Authorized by leak signals alone (TABLE_LEAK_SIGNALS on a page that is not a table-heavy page with an unreliable table):
  * counted against the document's tableLeakPageCap here, and read under the guard's `table-rescue` page budget.
@@ -634,6 +640,8 @@ function buildEvidencePages(
     const fullPageScan = ocrLayerScan || (nativeWordCount === 0 && largestImageCoverage >= OCR_LAYER_SCAN_MIN_COVERAGE);
     const marked = (entry: AdaptivePageRoutingEntry) => {
       const scanSignals = ocrLayerScan ? [OCR_LAYER_SCAN_SIGNAL] : [];
+      // Its OCR layer reads as fragments: the OCR engine reads the scan again, upright (vision-extract scannedOcrPages).
+      if (imageEvidence?.textLayer?.reasons?.includes(FRAGMENTARY_OCR_LAYER_REASON)) scanSignals.push(FRAGMENTARY_OCR_LAYER_SIGNAL);
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
       if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && layout?.encodings?.mathFlags.includes("raster-strips")
           && !layout.encodings.mathFlags.some((flag) => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
