@@ -487,34 +487,25 @@ def page_skew(items):
 
 
 def _placement(item, cos, sin):
-    """An item's horizontal sort key, vertical centre and height in the level frame (the page turned back by its skew).
-    A level page keeps the upright box: its left edge orders a line, as it always has."""
+    """An item's horizontal sort key, vertical centre, height and box in the level frame (the page turned back by its
+    skew). A level page keeps the upright box: its left edge orders a line, as it always has."""
     points = _level_points(item['quad']) if sin != 0.0 and item.get('quad') is not None else None
     if points is None:
         x0, y0, x1, y1 = item['box']
-        return x0, (y0 + y1) / 2, max(1.0, y1 - y0)
+        return x0, (y0 + y1) / 2, max(1.0, y1 - y0), [x0, y0, x1, y1]
     level = [(x * cos + y * sin, -x * sin + y * cos) for x, y in points]
     cx = sum(p[0] for p in level) / len(level)
     cy = sum(p[1] for p in level) / len(level)
-    height = max(1.0, max(p[1] for p in level) - min(p[1] for p in level))
-    return cx, cy, height
+    xs, ys = [p[0] for p in level], [p[1] for p in level]
+    height = max(1.0, max(ys) - min(ys))
+    return cx, cy, height, [min(xs), min(ys), max(xs), max(ys)]
 
 
-def assemble(items, rtl):
-    """items: [{'text','confidence','box':[x0,y0,x1,y1]}, optionally 'quad': the detected box's four corners]. Groups
-    boxes into visual lines (top-to-bottom by centre, merged when centres sit within half a line height) and orders each
-    line left-to-right (right-to-left for RTL). On a tilted page (a photo taken at an angle) the boxes are placed in the
-    level frame first, turned back by the median tilt of their top edges, so a line's last word is not taken for the line
-    above. Returns (lines, text) where a vertical gap above ~0.8 line heights starts a new paragraph."""
-    if not items:
-        return [], ''
-    skew = page_skew(items)
-    cos, sin = (math.cos(math.radians(skew)), math.sin(math.radians(skew))) if skew else (1.0, 0.0)
-    placed = []
-    for item in items:
-        cx, cy, height = _placement(item, cos, sin)
-        placed.append({'item': item, 'cx': cx, 'cy': cy, 'height': height})
-    placed.sort(key=lambda it: (it['cy'], it['cx']))
+def _read_lines(placed, rtl, skew):
+    """One region's boxes as visual lines: top-to-bottom by centre, merged when centres sit within half a line height,
+    each line left-to-right (right-to-left for RTL). Returns (lines, text); a vertical gap above ~0.8 line heights
+    starts a new paragraph."""
+    placed = sorted(placed, key=lambda it: (it['cy'], it['cx']))
     rows = []
     for entry in placed:
         cy, height = entry['cy'], entry['height']
@@ -553,6 +544,210 @@ def assemble(items, rtl):
             parts.append('\n\n' if gap > 0.8 * median_height else '\n')
         parts.append(line['text'])
     return lines, ''.join(parts)
+
+
+# --- column reading order -------------------------------------------------------
+# Boxes are grouped into reading regions before they are grouped into lines: a page of parallel columns (a two-page
+# spread, a newsletter, a three-column notice) reads each column top to bottom instead of interleaving the columns line
+# by line. Every distance is measured in the page's median box height, so nothing depends on resolution, language or
+# document. A page with no accepted gutter stays one region and reads exactly as before.
+COLUMN_MIN_BOXES = 4         # a column holds at least this many boxes
+COLUMN_MIN_ASPECT = 6.0      # a column's median box is at least this many heights wide: prose lines, not table cells
+COLUMN_MAX_SHORT = 0.4       # at most this share of a column's boxes is shorter than COLUMN_SHORT_WIDTH heights
+COLUMN_SHORT_WIDTH = 3.0
+GUTTER_MIN_WIDTH = 0.7       # a gutter is at least this many heights wide
+GUTTER_MAX_CROSSING = 0.08   # share of boxes that may cross a gutter (full-width headings); they split the region in bands
+ROW_GAP = 0.6                # a vertical gap this many heights tall across every column is a row boundary
+ROW_MIN_BOUNDARIES = 2       # this many row boundaries make candidate columns a grid of rows (a table): read row by row
+BAND_GAP = 3.0               # a full-width vertical gap this many heights tall separates independent bands
+ORDER_MAX_DEPTH = 6
+# Past this many boxes a page keeps the line-by-line order: the gutter search is quadratic in the boxes allowed to cross.
+ORDER_MAX_BOXES = 4000
+
+
+def _gutters(entries, crossing, height):
+    """Gutter cores: in each stretch of x covered by at most `crossing` boxes, the widest part at the lowest coverage
+    that is at least GUTTER_MIN_WIDTH heights wide, kept when COLUMN_MIN_BOXES boxes lie wholly on each side of it."""
+    events = []
+    for entry in entries:
+        events.append((entry['box'][0], 1))
+        events.append((entry['box'][2], -1))
+    events.sort(key=lambda event: (event[0], -event[1]))
+    segments = []
+    cover = 0
+    for index, (x, delta) in enumerate(events[:-1]):
+        cover += delta
+        following = events[index + 1][0]
+        if following > x:
+            segments.append((x, following, cover))
+    gutters = []
+    index = 0
+    while index < len(segments):
+        if segments[index][2] > crossing:
+            index += 1
+            continue
+        end = index
+        while end < len(segments) and segments[end][2] <= crossing:
+            end += 1
+        group = segments[index:end]
+        index = end
+        best = None
+        for level in sorted({segment[2] for segment in group}):
+            current = None
+            for start, stop, covered in group + [(None, None, crossing + 1)]:
+                if covered <= level:
+                    current = (current[0], stop) if current else (start, stop)
+                    continue
+                if current and current[1] - current[0] >= GUTTER_MIN_WIDTH * height and (
+                        best is None or current[1] - current[0] > best[1] - best[0]):
+                    best = current
+                current = None
+            if best:
+                break
+        if not best:
+            continue
+        left, right = best
+        if (sum(entry['box'][2] <= left for entry in entries) >= COLUMN_MIN_BOXES
+                and sum(entry['box'][0] >= right for entry in entries) >= COLUMN_MIN_BOXES):
+            gutters.append(best)
+    return gutters
+
+
+def _median(values):
+    ordered = sorted(values)
+    count = len(ordered)
+    return ordered[count // 2] if count % 2 else (ordered[count // 2 - 1] + ordered[count // 2]) / 2
+
+
+def _columns(entries, height, crossing):
+    """(columns left to right, boxes crossing a gutter) when the region splits into prose columns, else None."""
+    gutters = _gutters(entries, crossing, height)
+    if not gutters:
+        return None
+    spanning = [entry for entry in entries if any(entry['box'][0] < left and entry['box'][2] > right for left, right in gutters)]
+    crossing_ids = {id(entry) for entry in spanning}
+    cuts = [(left + right) / 2 for left, right in gutters]
+    columns = [[] for _ in range(len(cuts) + 1)]
+    for entry in entries:
+        if id(entry) not in crossing_ids:
+            centre = (entry['box'][0] + entry['box'][2]) / 2
+            columns[sum(centre > cut for cut in cuts)].append(entry)
+    # A gutter next to an empty column (one only crossing boxes sat beside) is no gutter.
+    columns = [column for column in columns if column]
+    if len(columns) < 2:
+        return None
+    for column in columns:
+        widths = [entry['box'][2] - entry['box'][0] for entry in column]
+        if (len(column) < COLUMN_MIN_BOXES or _median(widths) < COLUMN_MIN_ASPECT * height
+                or sum(width < COLUMN_SHORT_WIDTH * height for width in widths) > COLUMN_MAX_SHORT * len(widths)):
+            return None
+    return columns, spanning
+
+
+def _split_at_gaps(entries, gap):
+    """The entries in top-to-bottom bands separated by full-width vertical gaps of at least `gap`."""
+    ordered = sorted(entries, key=lambda entry: entry['box'][1])
+    bands = [[ordered[0]]]
+    bottom = ordered[0]['box'][3]
+    for entry in ordered[1:]:
+        if entry['box'][1] - bottom >= gap:
+            bands.append([])
+        bands[-1].append(entry)
+        bottom = max(bottom, entry['box'][3])
+    return bands
+
+
+def _centre_y(entry):
+    return (entry['box'][1] + entry['box'][3]) / 2
+
+
+def _assign_to_rows(entries, rows):
+    """Every entry of a region (crossing boxes included) in the row whose vertical extent is nearest its centre."""
+    extents = [(min(entry['box'][1] for entry in row), max(entry['box'][3] for entry in row)) for row in rows]
+    assigned = [[] for _ in rows]
+    for entry in entries:
+        centre = _centre_y(entry)
+        nearest = min(range(len(extents)), key=lambda k: 0 if extents[k][0] <= centre <= extents[k][1]
+                      else min(abs(centre - extents[k][0]), abs(centre - extents[k][1])))
+        assigned[nearest].append(entry)
+    return [row for row in assigned if row]
+
+
+def _flatten(parts):
+    return [region for part in parts for region in part]
+
+
+def reading_regions(entries, rtl=False, height=None, depth=0):
+    """The page's boxes as a list of regions in reading order; each region is then read line by line. `entries` carry a
+    level-frame 'box' [x0, y0, x1, y1]. Columns read left to right (right to left for RTL scripts)."""
+    if len(entries) < 2 * COLUMN_MIN_BOXES or depth > ORDER_MAX_DEPTH or len(entries) > ORDER_MAX_BOXES:
+        return [entries] if entries else []
+    if height is None:
+        height = max(1.0, _median([entry['box'][3] - entry['box'][1] for entry in entries]))
+    # Bands separated by a wide full-width gap first: a grid of panels reads row by row.
+    bands = _split_at_gaps(entries, BAND_GAP * height)
+    if len(bands) > 1:
+        parts = [reading_regions(band, rtl, height, depth + 1) for band in bands]
+        if any(len(part) > 1 for part in parts):
+            return _flatten(parts)
+    found = _columns(entries, height, 0)
+    if found is None:
+        crossing = int(GUTTER_MAX_CROSSING * len(entries))
+        found = _columns(entries, height, crossing) if crossing else None
+    if found is None:
+        return [entries]
+    columns, spanning = found
+    if rtl:
+        columns.reverse()
+    inside = [entry for column in columns for entry in column]
+    rows = _split_at_gaps(inside, ROW_GAP * height)
+    if len(rows) - 1 >= ROW_MIN_BOUNDARIES:
+        # Rows that break across every column at once are a table's rows: keep them, look for columns only inside a row.
+        parts = [reading_regions(row, rtl, height, depth + 1) for row in _assign_to_rows(entries, rows)]
+        if all(len(part) == 1 for part in parts):
+            return [entries]
+        return _flatten(parts)
+    if not spanning:
+        return _flatten(reading_regions(column, rtl, height, depth + 1) for column in columns)
+    # Boxes crossing a gutter (headings, full-width figures' captions) cut the columns into bands read in turn.
+    spanning.sort(key=lambda entry: (entry['box'][1], entry['box'][0]))
+    spanning_ids = {id(entry) for entry in spanning}
+    regions = []
+    previous = float('-inf')
+    for spanner in spanning + [None]:
+        edge = _centre_y(spanner) if spanner else float('inf')
+        band = [entry for entry in inside if previous <= _centre_y(entry) < edge]
+        if band:
+            regions += reading_regions(band, rtl, height, depth + 1)
+        if spanner:
+            if regions and len(regions[-1]) == 1 and id(regions[-1][0]) in spanning_ids:
+                regions[-1] = regions[-1] + [spanner]   # consecutive crossing boxes read together
+            else:
+                regions.append([spanner])
+        previous = edge
+    return regions
+
+
+def assemble(items, rtl):
+    """items: [{'text','confidence','box':[x0,y0,x1,y1]}, optionally 'quad': the detected box's four corners]. Splits
+    the page into reading regions (parallel columns read one after another, see reading_regions), then groups each
+    region's boxes into visual lines (_read_lines). On a tilted page (a photo taken at an angle) the boxes are placed in
+    the level frame first, turned back by the median tilt of their top edges, so a line's last word is not taken for the
+    line above. Returns (lines, text); regions are separated by a paragraph break."""
+    if not items:
+        return [], ''
+    skew = page_skew(items)
+    cos, sin = (math.cos(math.radians(skew)), math.sin(math.radians(skew))) if skew else (1.0, 0.0)
+    placed = []
+    for item in items:
+        cx, cy, height, box = _placement(item, cos, sin)
+        placed.append({'item': item, 'cx': cx, 'cy': cy, 'height': height, 'box': box})
+    lines, texts = [], []
+    for region in reading_regions(placed, rtl):
+        region_lines, text = _read_lines(region, rtl, skew)
+        lines += region_lines
+        texts.append(text)
+    return lines, '\n\n'.join(texts)
 
 
 def clamp_text(text):

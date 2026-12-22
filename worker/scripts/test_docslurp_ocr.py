@@ -1100,5 +1100,77 @@ class AssembleSkewTest(unittest.TestCase):
         self.assertEqual(module.page_skew(self.receipt(-0.7)), 0.0)
 
 
+def _line(text, x0, x1, top, height=15):
+    return {'text': text, 'confidence': 0.9, 'box': [x0, top, x1, top + height]}
+
+
+class ColumnOrderTest(unittest.TestCase):
+    """Parallel columns read one after another; tables and single-column pages keep reading line by line."""
+
+    @staticmethod
+    def column(prefix, x0, x1, count, top=100, step=20):
+        return [_line(f'{prefix} line {index}', x0, x1, top + step * index) for index in range(count)]
+
+    def read(self, items, rtl=False):
+        return _load_module().assemble(items, rtl)[1]
+
+    def test_two_prose_columns_read_column_by_column(self):
+        text = self.read(self.column('left', 50, 330, 8) + self.column('right', 370, 650, 8))
+        left, right = text.index('left line 7'), text.index('right line 0')
+        self.assertLess(left, right)
+        self.assertEqual(text.split('\n\n'), ['\n'.join(f'{side} line {i}' for i in range(8)) for side in ('left', 'right')])
+
+    def test_three_columns_and_a_full_width_heading(self):
+        heading = [_line('Notice of proposed rulemaking', 50, 650, 60)]
+        columns = self.column('a', 50, 240, 6) + self.column('b', 260, 450, 6) + self.column('c', 470, 650, 6)
+        parts = self.read(heading + columns).split('\n\n')
+        self.assertEqual(parts[0], 'Notice of proposed rulemaking')
+        self.assertEqual([part.split('\n')[0] for part in parts[1:]], ['a line 0', 'b line 0', 'c line 0'])
+
+    def test_single_column_page_reads_as_one_region(self):
+        module = _load_module()
+        items = self.column('body', 50, 650, 12)
+        self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items])), 1)
+        self.assertEqual(self.read(items), '\n'.join(f'body line {i}' for i in range(12)))
+
+    def test_label_value_table_keeps_its_rows(self):
+        # Short cells beside values: no column is made of prose lines, so each row reads label then value.
+        rows = []
+        for index in range(10):
+            rows += [_line(f'Item {index}', 50, 110, 100 + 20 * index), _line(f'{index}.00', 500, 560, 100 + 20 * index)]
+        self.assertEqual(self.read(rows).split('\n'), [f'Item {i} {i}.00' for i in range(10)])
+
+    def test_rows_that_break_across_every_column_stay_rows(self):
+        # Two wide cells per row, rows separated by gaps across both: a table of prose cells, read row by row.
+        items = []
+        for row in range(4):
+            top = 100 + 70 * row
+            for line in range(2):
+                items += [_line(f'r{row} left {line}', 50, 330, top + 20 * line), _line(f'r{row} right {line}', 370, 650, top + 20 * line)]
+        lines = self.read(items).replace('\n\n', '\n').split('\n')
+        self.assertEqual(lines[0], 'r0 left 0 r0 right 0')
+
+    def test_right_to_left_columns_start_on_the_right(self):
+        text = self.read(self.column('left', 50, 330, 8) + self.column('right', 370, 650, 8), rtl=True)
+        self.assertLess(text.index('right line 7'), text.index('left line 0'))
+
+    def test_tilted_spread_still_splits_columns(self):
+        items = [_word(f'left line {i}', 50, 330, 100 + 20 * i, 15, -3.0) for i in range(10)]
+        items += [_word(f'right line {i}', 370, 650, 100 + 20 * i, 15, -3.0) for i in range(10)]
+        text = self.read(items)
+        self.assertLess(text.index('left line 9'), text.index('right line 0'))
+
+    def test_hostile_box_counts_finish_quickly(self):
+        module = _load_module()
+        # A dense grid of prose-width boxes and a page past the box bound: both return in well under a second.
+        grid = [_line(f'w{c}-{r}', 20 + 230 * c, 230 + 230 * c, 10 + 18 * r) for c in range(8) for r in range(600)]
+        for items in (grid, grid[:module.ORDER_MAX_BOXES]):
+            start = time.monotonic()
+            module.assemble(items, False)
+            self.assertLess(time.monotonic() - start, 5.0)
+        self.assertGreater(len(grid), module.ORDER_MAX_BOXES)
+        self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in grid])), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
