@@ -65,6 +65,15 @@ MAX_MANIFEST_BYTES = 1024 * 1024
 PDF_PAGE_TIMEOUT_S = 120
 # RapidOCR's default: recognitions below this score are dropped from the text.
 TEXT_SCORE = 0.5
+# A page the orientation model calls upside down is read both ways. The half turn is kept only when the turned read
+# holds this many characters at a confident mean, this many times the confidence-weighted characters of the unturned read, and a mean
+# confidence higher by this much: an upright page in a script the model misjudges reads no better turned over.
+UPSIDE_DOWN_MIN_CHARS = 20
+UPSIDE_DOWN_MIN_GAIN = 1.5
+UPSIDE_DOWN_MIN_MEAN_GAIN = 0.05
+# The turned read must also be a confident one in its own right: two poor reads of a page no recogniser can read
+# (a script without a bundled recogniser, a photograph) never justify a turn.
+UPSIDE_DOWN_MIN_MEAN = 0.8
 OCR_ORIENTATION_MODEL_SHA256 = 'bc9412fe8faad59239b0999c2ae8e0a11fb909bb52124597205bd84e0ade2ad1'
 # Below this share of letters and digits (of the non-space characters read), a recogniser's read looks like the
 # wrong script and the next recogniser in the plan is tried, whatever its confidence.
@@ -1084,6 +1093,35 @@ def verify_job_models(args, manifest, families):
     return det, recs
 
 
+def read_mass(lines):
+    """Confidence-weighted characters read: a few confident fragments cannot outvote a page of text."""
+    return sum(line['confidence'] * len(line['text']) for line in lines)
+
+
+def keeps_upside_down(upright, turned):
+    """Whether the read of the frame turned by 180 degrees replaces the unturned one. Both are ocr_frame results."""
+    _, _, lines, _, mean, _ = upright
+    _, _, turned_lines, turned_text, turned_mean, _ = turned
+    if turned_mean is None or turned_mean < UPSIDE_DOWN_MIN_MEAN or len(turned_text) < UPSIDE_DOWN_MIN_CHARS:
+        return False
+    return (read_mass(turned_lines) >= UPSIDE_DOWN_MIN_GAIN * max(read_mass(lines), 1.0)
+            and turned_mean >= (mean or 0.0) + UPSIDE_DOWN_MIN_MEAN_GAIN)
+
+
+def read_upright(rt, engines, rgb, families, args, normalizer):
+    """The frame as it was read and its ocr_frame result: turned when sideways, and when upside down and it reads better."""
+    orientation = None
+    if normalizer is not None:
+        rgb, orientation, _, _, _ = normalizer(rgb)
+    read = ocr_frame(rt, engines, rgb, families, args)
+    if orientation == 'upside-down':
+        turned = rgb.transpose(rt.Image.Transpose.ROTATE_180)
+        turned_read = ocr_frame(rt, engines, turned, families, args)
+        if keeps_upside_down(read, turned_read):
+            return turned, turned_read
+    return rgb, read
+
+
 def check_engine_version(rt, manifest):
     if rt.rapidocr_version != manifest['engine']['version']:
         raise ModelRefused('engine-version-mismatch')
@@ -1118,7 +1156,8 @@ def load_orientation_normalizer():
     try:
         spec.loader.exec_module(module)
         # Page direction alone cannot safely distinguish upside-down pages from
-        # some upright right-to-left forms. Only correct sideways pages in OCR.
+        # some upright right-to-left forms. Sideways pages are corrected here;
+        # an upside-down proposal is settled by reading the frame both ways.
         normalizer, _ = module.load_document_orientation(
             expected_digest=OCR_ORIENTATION_MODEL_SHA256, sideways_only=True)
     except (OSError, ValueError):
@@ -1191,9 +1230,8 @@ def run(args):
                     # also keeps a frame bomb of empty pages cheap.
                     recogniser, attempts, lines, text, mean, text_truncated = None, [], [], '', None, False
                 else:
-                    if normalizer is not None:
-                        rgb, _, _, _, _ = normalizer(rgb)
-                    recogniser, attempts, lines, text, mean, text_truncated = ocr_frame(rt, engines, rgb, families, args)
+                    rgb, read = read_upright(rt, engines, rgb, families, args, normalizer)
+                    recogniser, attempts, lines, text, mean, text_truncated = read
                 frame = {
                     'frame': frame_no,
                     'width': rgb.width,

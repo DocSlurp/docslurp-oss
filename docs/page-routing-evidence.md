@@ -127,7 +127,9 @@ host:
   whitespace or shaded-row table. The text layer has the cells, but its grid (row and column splits, header rows, spans)
   is inferred from placement. The region is the whole page; the read's tables replace the text-layer tables they cover
   (80% of a table's tokens), or the lines they flatten, and the rest of the page keeps its text layer. Unlike other
-  regions, a read table is kept even when the page already holds a similar table. `DOCSLURP_AUTO_TEXT_TABLE_READS=off`
+  regions, a read table is kept even when the page already holds a similar table. A read whose tables find no place
+  and repeat more than 20% of the page's own words beside them (a two-column page returned whole as one table, a
+  listing repeated beside itself) is discarded uncharged, and the page keeps its text layer. `DOCSLURP_AUTO_TEXT_TABLE_READS=off`
   (default `on`) stops these regions.
 
 Auto renders the page image of a whole-page region (scan, text) at a long edge of 1,400 px

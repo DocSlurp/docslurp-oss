@@ -73,7 +73,7 @@ def _build_document_orientation(model_path, *, sideways_only=False):
             return image, 'uncertain', 0, 0.0, 0.0
 
         proposed, confidence, margin, confident = classify(image)
-        if not confident or (sideways_only and proposed == 180):
+        if not confident:
             return image, 'uncertain', 0, confidence, margin
         if proposed == 0:
             return image, 'upright', 0, confidence, margin
@@ -84,6 +84,10 @@ def _build_document_orientation(model_path, *, sideways_only=False):
         rotated = image.transpose(transpose[proposed])
         check, _, _, accepted = classify(rotated)
         if check == 0 and accepted:
+            if sideways_only and proposed == 180:
+                # Page direction alone cannot tell an upside-down page from some upright right-to-left forms. The
+                # half turn is offered on the unturned image, for a caller that can read the page both ways.
+                return image, 'upside-down', 180, confidence, margin
             return rotated, 'corrected', proposed, confidence, margin
         return image, 'uncertain', 0, confidence, margin
 

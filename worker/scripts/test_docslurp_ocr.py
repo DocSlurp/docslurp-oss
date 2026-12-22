@@ -737,12 +737,78 @@ class DecodedFrames(unittest.TestCase):
             session.assert_called_once()
 
             session.return_value.run.reset_mock()
-            session.return_value.run.side_effect = [probabilities(180)]
+            session.return_value.run.side_effect = [probabilities(180), probabilities(0), probabilities(180), probabilities(90)]
             sideways_only, _ = orientation.load_document_orientation(model, sideways_only=True)
+            # The half turn is offered, never applied: the frame comes back as it was given.
+            unchanged, status, angle, _, _ = sideways_only(image)
+            self.assertIs(unchanged, image)
+            self.assertEqual((status, angle), ('upside-down', 180))
             unchanged, status, angle, _, _ = sideways_only(image)
             self.assertIs(unchanged, image)
             self.assertEqual((status, angle), ('uncertain', 0))
-            session.return_value.run.assert_called_once()
+
+
+class UpsideDownReadTest(unittest.TestCase):
+    """The half turn is kept only when the turned frame reads clearly better."""
+
+    def setUp(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import docslurp_ocr
+        finally:
+            sys.path.remove(SCRIPTS)
+        self.o = docslurp_ocr
+
+    def read(self, *lines):
+        items = [{'text': text, 'confidence': confidence} for text, confidence in lines]
+        text = '\n'.join(text for text, _ in lines)
+        mean = round(sum(c for _, c in lines) / len(lines), 4) if lines else None
+        return ('latin' if lines else None, [], items, text, mean, False)
+
+    def test_keeps_the_turn_for_a_page_that_only_reads_turned(self):
+        upright = self.read(('MVI', 0.61), ('71 \u0190', 0.55))
+        turned = self.read(('MVIDIA purchase order 4471', 0.99), ('Leather jackets, black, 2,000 units', 0.98))
+        self.assertTrue(self.o.keeps_upside_down(upright, turned))
+        self.assertTrue(self.o.keeps_upside_down(self.read(), turned))
+
+    def test_leaves_an_upright_page_that_reads_as_well_either_way(self):
+        # An upright right-to-left form: the unturned read is the confident one.
+        upright = self.read(('\u0637\u0644\u0628 \u0634\u0631\u0627\u0621 \u0631\u0642\u0645 4471 \u0645\u0646 \u0627\u0644\u0645\u0648\u0631\u062f', 0.97), ('\u0633\u062a\u0631\u0627\u062a \u062c\u0644\u062f\u064a\u0629 2000', 0.95))
+        turned = self.read(('4471', 0.71), ('0002', 0.66))
+        self.assertFalse(self.o.keeps_upside_down(upright, turned))
+        # More characters at no better confidence, or better confidence on a few characters, are not enough.
+        self.assertFalse(self.o.keeps_upside_down(self.read(('GPU manifest 88, pallets 1-40', 0.9)), self.read(('GPU manifest 88, pallets 1-40, dock 7 and more', 0.92))))
+        self.assertFalse(self.o.keeps_upside_down(self.read(('x', 0.5)), self.read(('MVIDIA', 0.99))))
+        self.assertFalse(self.o.keeps_upside_down(upright, self.read()))
+        # Two poor reads of a page no recogniser can read: the better of them is still not a reason to turn.
+        self.assertFalse(self.o.keeps_upside_down(self.read(('D97 n Din 7 97', 0.55)), self.read(('TLLAU UUAU ATUL ULCA 4C4 UAAILA LQGL', 0.71))))
+
+    def test_reads_the_turned_frame_only_for_an_upside_down_proposal_and_returns_the_frame_it_kept(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch as mock_patch
+
+        class Frame:
+            def __init__(self, name):
+                self.name = name
+
+            def transpose(self, how):
+                return Frame(f'{self.name}+{how}')
+
+        rt = SimpleNamespace(Image=SimpleNamespace(Transpose=SimpleNamespace(ROTATE_180='180')))
+        good = self.read(('MVIDIA purchase order 4471', 0.99), ('Leather jackets, black, 2,000 units', 0.98))
+        poor = self.read(('MVI', 0.61))
+        reads = {'page': poor, 'page+180': good, 'form': good, 'form+180': poor, 'side': good}
+        with mock_patch.object(self.o, 'ocr_frame', side_effect=lambda rt, engines, rgb, families, args: reads[rgb.name]) as ocr:
+            frame, read = self.o.read_upright(rt, None, Frame('page'), [], None, lambda rgb: (rgb, 'upside-down', 180, .92, .9))
+            self.assertEqual((frame.name, read), ('page+180', good))
+            frame, read = self.o.read_upright(rt, None, Frame('form'), [], None, lambda rgb: (rgb, 'upside-down', 180, .92, .9))
+            self.assertEqual((frame.name, read), ('form', good))
+            self.assertEqual(ocr.call_count, 4)
+            frame, read = self.o.read_upright(rt, None, Frame('x'), [], None, lambda rgb: (Frame('side'), 'corrected', 90, .92, .9))
+            self.assertEqual((frame.name, read), ('side', good))
+            frame, read = self.o.read_upright(rt, None, Frame('form'), [], None, None)
+            self.assertEqual((frame.name, read), ('form', good))
+            self.assertEqual(ocr.call_count, 6)
 
 class PageBoundsTest(unittest.TestCase):
     """--pages bounds, checked before any model or decoder is touched."""

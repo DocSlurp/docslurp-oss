@@ -11,3 +11,14 @@ Correction requires confidence >=0.90, margin >=0.50, and a second upright class
 Each image is one provider call. Compute usage, including failed jobs, is recorded in the scoped ledger. Vision admission precedes preprocessing. At most 64 orientation attempts are allowed per run state, including failed attempts, shared across both paths. After the allowance is exhausted, originals continue through ingestion with `skipped-limit` metadata and no further orientation calls; the count is saved with run stats at checkpoints. This allowance is not an exactly-once monetary budget: a crash before a checkpoint may replay attempts. Infrastructure compute is not customer-billable spend, so the customer credit cap alone does not bound it.
 
 This first integration does not change PDF vector/text rotation, native OCR-only paths, arbitrary skew, or linked-mask composition. A broader held-out false-rotation study and remote startup/cost measurements remain outstanding; the default was enabled at the operator’s explicit request.
+
+## OCR frames
+
+The OCR VM runs the same model on each frame it reads (`--normalize-orientation`). A sideways frame is turned before it is
+read. Page direction alone cannot tell an upside-down page from some upright right-to-left forms, so a half turn is never
+applied on the model's word: when the model proposes one and confirms it on the turned frame, the frame is read both ways
+and the turned read is kept only when it holds at least 20 characters at a mean confidence of 0.8 or more, 1.5 times the
+confidence-weighted characters of the unturned read, and a mean confidence at least 0.05 higher. An upright page reads no better turned over, so it stays.
+The second read costs one more recognition pass on those frames only. On an upside-down slide the unturned read held 94
+characters at 0.60 mean confidence and the turned one 192 at 0.996; upright English and Arabic pages kept their reads,
+and the same Arabic page turned over was corrected. No Hebrew recogniser is bundled, so a Hebrew page is left as it is.
