@@ -25,4 +25,6 @@ and the same Arabic page turned over was corrected. No Hebrew recogniser is bund
 
 Orientation is checked on the frames of a scanned PDF (every page a scan) and, in a mixed PDF, on a scan whose invisible
 OCR layer reads as fragments (`fragmentary-ocr-layer`, [text-layer quality](page-text-layer-quality.md)): such a page is
-read in its own OCR job as a scanned page. Other pages of a mixed PDF are read without the check.
+read in its own OCR job as a scanned page. That applies where the OCR engine reads the page: the OCR tier and Fastest
+with the OCR engine in its VM. Smartest reads such a page with the vision model. Other pages of a mixed PDF are read
+without the check, and a document with both kinds of pages makes one more OCR job.

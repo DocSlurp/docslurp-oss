@@ -170,6 +170,31 @@ describe("mixed-scan pages are read by the VM OCR engine", () => {
   });
 });
 
+it("on the OCR tier, a fragmentary-layer scan triage selected is read through the ladder as a scanned page, upright", async () => {
+  vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+  vi.spyOn(console, "log").mockImplementation(() => undefined);
+  const { stage, state, stored, vision } = harness(1);
+  Object.assign(state.run.pipeline, { quality: "auto", ladder: { maxRung: "ocr" } });
+  state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+  const id = "mixed-doc";
+  const layer = "aql ol lity CE000 3:0:-0m We 18 Fedl nar";
+  const canonical = buildCanonicalDocumentFromMarkdown({ documentId: id, text: layer, pageCount: 1, extractor: "fixture" });
+  const classification = scanClassification(id);
+  // As classify-route writes the page: a garbled-layer read, marked as a scan whose OCR layer reads as fragments.
+  classification.pages[0] = { ...classification.pages[0]!, textDensityScore: 0.4,
+    signals: [...classification.pages[0]!.signals, FRAGMENTARY_OCR_LAYER_SIGNAL, "garbled-text"],
+    ocrDecision: { authorized: true, confidence: 0.88, signals: ["ocr-authorized:garbled-text-layer"] } };
+  for (const [slot, value] of Object.entries({ "canonical-document": canonical, classification, "extraction-contract":
+    buildExtractionContract({ documentId: id, markdown: layer, extractor: "fixture", strategy: "test", extractionTimeMs: 1, pageCount: 1, canonicalDocument: canonical }) })) {
+    stored.set(slot, value);
+    state.artifactLedger.recordDocument(id, slot, "s3://b/" + slot);
+  }
+  await stage.run(state);
+  expect(state.documentStage(id, "vision-extract")?.status).toBe("completed");
+  expect(ocr.shapes).toEqual([[[1], "scanned"]]);
+  expect(vision).not.toHaveBeenCalled();
+});
+
 describe("Smartest automatic Auto recovery", () => {
   it.each(["length", "degenerate", "refusal"] as const)("dispatches one recovery only for an exhausted usable read: %s", async (outcome) => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");

@@ -2343,7 +2343,8 @@ export class VisionExtractStage implements Stage {
       }
       for (const page of batch) if (!read.has(page)) skip(page, "failed");
     }
-    console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=vm`);
+    const scannedJobPages = jobs.filter((job) => job.pdfShape === "scanned").reduce((sum, job) => sum + job.batch.length, 0);
+    console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=vm${scannedJobPages ? ` scannedShapePages=${scannedJobPages}` : ""}`);
     return outputs;
   }
 
