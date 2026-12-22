@@ -569,21 +569,40 @@ const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reade
 export const READER_GUARD_MIN_WORDS = 50;
 export const READER_GUARD_MIN_CONFIDENCE = 0.9;
 /**
- * A reader text holding less than this share of those words dropped part of the page. Measured 2026-12-21 on 67 uploaded
- * images the reader read: the four that held 22%, 72%, 85% and 85% all scored below the recogniser's read, and every
- * other read held at least 90%.
+ * A reader text holding less than this share of those words dropped part of the page. Measured 2026-12-21 on 67 public
+ * benchmark images a page reader read: the four that held 22%, 72%, 85% and 85% all scored below the recogniser's read,
+ * and every other read held at least 90%.
  */
 export const READER_MIN_RECOGNISED_WORD_SHARE = 0.88;
+/** The comparison reads at most this much of either text: a longer one is compared by its head. */
+const READER_GUARD_MAX_CHARS = 200_000;
+/** Scripts written without spaces between words: a run is one "word" per line, so they are compared by character. */
+const GUARD_UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const GUARD_UNSPACED_RUNS = /([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]+)/u;
 
-const guardWords = (text: string): string[] => text.replace(/<[^>]*>/g, " ").normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+function guardWords(text: string): string[] {
+  // `[^<>]` keeps the tag scan linear on text full of unclosed `<`. A word hyphenated across a line end is one word.
+  const plain = text.slice(0, READER_GUARD_MAX_CHARS).replace(/<[^<>]*>/g, " ").replace(/(\p{L})-\n\s*(?=\p{L})/gu, "$1").normalize("NFKC").toLowerCase();
+  const out: string[] = [];
+  for (const word of plain.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (!GUARD_UNSPACED.test(word)) { out.push(word); continue; }
+    for (const part of word.split(GUARD_UNSPACED_RUNS)) {
+      if (!part) continue;
+      if (GUARD_UNSPACED.test(part)) out.push(...part);
+      else out.push(part);
+    }
+  }
+  return out;
+}
 
 /**
  * False when the reader's text lost a large share of the words a confident recogniser read on the same frame. Words count
- * with their multiplicity and in any order, so a reader that reorders, reformats or adds text is never refused here.
+ * with their multiplicity and in any order, so a reader that reorders, reformats, rewraps or adds text is never refused here.
  */
 export function readerKeepsRecognisedWords(page: Pick<OcrPageRead, "text" | "meanConfidence">, read: string): boolean {
+  if ((page.meanConfidence ?? 0) < READER_GUARD_MIN_CONFIDENCE) return true;
   const recognised = guardWords(page.text);
-  if (recognised.length < READER_GUARD_MIN_WORDS || (page.meanConfidence ?? 0) < READER_GUARD_MIN_CONFIDENCE) return true;
+  if (recognised.length < READER_GUARD_MIN_WORDS) return true;
   const left = new Map<string, number>();
   for (const word of guardWords(read)) left.set(word, (left.get(word) ?? 0) + 1);
   let shared = 0;
@@ -612,7 +631,12 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
     ...OCR_READ_USE,
     ...options,
     // A page keeps the recogniser's text when the reader dropped a large share of it (counted with the empty reads).
-    acceptsText: (text, input) => options.acceptsText?.(text, input) !== false && readerKeepsRecognisedWords(byInput.get(input)!, text),
+    acceptsText: (text, input) => {
+      if (options.acceptsText?.(text, input) === false) return false;
+      if (readerKeepsRecognisedWords(byInput.get(input)!, text)) return true;
+      console.log(`${OCR_READ_USE.logTag} document=${ctx.documentId} page=${input.pageNumber} kept=recogniser reason=reader-dropped-words`);
+      return false;
+    },
     onRead(input, read) {
       const page = byInput.get(input)!;
       page.text = read.text;

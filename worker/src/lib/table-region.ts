@@ -608,20 +608,28 @@ export function ocrSupportsTable(pageText: string, table: string): boolean {
 }
 
 /**
- * A text-layer table read replaces tables the page already holds, so the page keeps about as many words. Measured
- * 2026-12-21 on 22 born-digital pages whose read was kept in one production run and not in another: reads that took
- * their tables' place left the page at 0.54 to 1.13 times its words, and reads that repeated the page beside its own
- * text (a two-column page returned whole as one table, a register page listed twice) at 1.21 to 1.86 times.
+ * A text-layer table read replaces tables the page already holds, so placing it repeats few of the page's words. The
+ * repeated words are counted against the page's own: only words the page held before, held more often after. Measured
+ * 2026-12-21 on 22 born-digital public benchmark pages whose read was kept in one run and not in another: reads that
+ * took their tables' place left the page at 0.54 to 1.13 times its words, and reads that repeated the page beside its
+ * own text (a two-column page returned whole as one table, a register page listed twice) at 1.21 to 1.86 times.
  */
-export const TEXT_TABLE_READ_MAX_GROWTH = 1.2;
-/** Pages shorter than this are not judged: a few added header cells move a short page's ratio too far. */
-export const TEXT_TABLE_READ_GROWTH_MIN_TOKENS = 40;
+export const TEXT_TABLE_READ_MAX_REPEATED_SHARE = 0.2;
+/** Pages shorter than this are not judged: a few repeated header cells move a short page's share too far. */
+export const TEXT_TABLE_READ_REPEAT_MIN_TOKENS = 40;
 
-/** True when placing a text-layer table read left the page holding its content twice: the page's own text then stays. */
+/**
+ * True when placing a text-layer table read left the page holding its own content twice: the page's text layer then
+ * stays. Words the read adds that the page never held (a table the text layer lacks) do not count.
+ */
 export function textTableReadRepeatsPage(pageText: string, placedText: string): boolean {
-  const before = tokens(pageText.slice(0, MAX_COMPARED_CHARS)).length;
-  if (before < TEXT_TABLE_READ_GROWTH_MIN_TOKENS) return false;
-  return tokens(placedText.slice(0, MAX_COMPARED_CHARS)).length > TEXT_TABLE_READ_MAX_GROWTH * before;
+  const before = bag(tokens(pageText));
+  const size = bagSize(before);
+  if (size < TEXT_TABLE_READ_REPEAT_MIN_TOKENS) return false;
+  const after = bag(tokens(placedText));
+  let repeated = 0;
+  for (const [token, count] of before) repeated += Math.max(0, (after.get(token) ?? 0) - count);
+  return repeated > TEXT_TABLE_READ_MAX_REPEATED_SHARE * size;
 }
 
 /** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */

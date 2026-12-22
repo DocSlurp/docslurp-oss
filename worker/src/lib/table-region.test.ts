@@ -509,6 +509,13 @@ describe("textTableReadRepeatsPage", () => {
     expect(textTableReadRepeatsPage(lines, replaceTextLayerTables(lines, [read]))).toBe(false);
   });
 
+  it("is false when the read adds a table the page's text never held", () => {
+    const rows = Array.from({ length: 30 }, (_value, row) => `<tr><td>Crate ${row + 1}</td><td>${7700 + row}</td><td>bay ${row % 5}</td></tr>`).join("");
+    const placed = replaceTextLayerTables(index, [`<table>${rows}</table>`]);
+    expect(placed).toContain("<td>7700</td>");
+    expect(textTableReadRepeatsPage(index, placed)).toBe(false);
+  });
+
   it("does not judge a short page", () => {
     expect(textTableReadRepeatsPage("Totals 4 5 6", "Totals 4 5 6\n\n<table><tr><td>Totals</td><td>4</td><td>5</td><td>6</td></tr></table>")).toBe(false);
   });

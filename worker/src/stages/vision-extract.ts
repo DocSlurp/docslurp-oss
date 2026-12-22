@@ -1465,6 +1465,13 @@ export class VisionExtractStage implements Stage {
         console.log(`[table-region] document=${document.id} page=${pageNumber} kept=none reason=unplaced`);
         return null;
       }
+      // A born-digital page's read whose tables find no place would sit beside the text they repeat: the page keeps its
+      // text layer, and the read is discarded (and not charged).
+      if (region.source === "text" && existing.trim() && textTableReadRepeatsPage(existing, replaceTextLayerTables(existing, kept))) {
+        missed = { reason: "refused", existing };
+        console.log(`[table-region] document=${document.id} page=${pageNumber} source=text kept=none reason=repeats-page`);
+        return null;
+      }
       return kept.join("\n\n");
     };
     const prompt = region.source === "scan" && isWholeFrameRegion(region) ? "scan-tables" : "table-region";
@@ -4078,11 +4085,6 @@ export class VisionExtractStage implements Stage {
         // A born-digital page's text-layer tables: the read's tables take the place of those they cover, the rest stays.
         if (output.mixedRasterRegion.source === "text" && existing.trim()) {
           markdown = replaceTextLayerTables(existing, tables);
-          // The read's tables found no place and sit beside the text they repeat: the page keeps its own text layer.
-          if (textTableReadRepeatsPage(existing, markdown)) {
-            console.log(`[vision] text table read set aside document=${document.id} page=${output.pageNumber} reason=repeats-page`);
-            continue;
-          }
           append = false;
         }
       }

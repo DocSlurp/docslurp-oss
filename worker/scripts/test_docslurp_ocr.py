@@ -780,6 +780,35 @@ class UpsideDownReadTest(unittest.TestCase):
         self.assertFalse(self.o.keeps_upside_down(self.read(('GPU manifest 88, pallets 1-40', 0.9)), self.read(('GPU manifest 88, pallets 1-40, dock 7 and more', 0.92))))
         self.assertFalse(self.o.keeps_upside_down(self.read(('x', 0.5)), self.read(('MVIDIA', 0.99))))
         self.assertFalse(self.o.keeps_upside_down(upright, self.read()))
+        # Two poor reads of a page no recogniser can read: the better of them is still not a reason to turn.
+        self.assertFalse(self.o.keeps_upside_down(self.read(('D97 n Din 7 97', 0.55)), self.read(('TLLAU UUAU ATUL ULCA 4C4 UAAILA LQGL', 0.71))))
+
+    def test_reads_the_turned_frame_only_for_an_upside_down_proposal_and_returns_the_frame_it_kept(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch as mock_patch
+
+        class Frame:
+            def __init__(self, name):
+                self.name = name
+
+            def transpose(self, how):
+                return Frame(f'{self.name}+{how}')
+
+        rt = SimpleNamespace(Image=SimpleNamespace(Transpose=SimpleNamespace(ROTATE_180='180')))
+        good = self.read(('MVIDIA purchase order 4471', 0.99), ('Leather jackets, black, 2,000 units', 0.98))
+        poor = self.read(('MVI', 0.61))
+        reads = {'page': poor, 'page+180': good, 'form': good, 'form+180': poor, 'side': good}
+        with mock_patch.object(self.o, 'ocr_frame', side_effect=lambda rt, engines, rgb, families, args: reads[rgb.name]) as ocr:
+            frame, read = self.o.read_upright(rt, None, Frame('page'), [], None, lambda rgb: (rgb, 'upside-down', 180, .92, .9))
+            self.assertEqual((frame.name, read), ('page+180', good))
+            frame, read = self.o.read_upright(rt, None, Frame('form'), [], None, lambda rgb: (rgb, 'upside-down', 180, .92, .9))
+            self.assertEqual((frame.name, read), ('form', good))
+            self.assertEqual(ocr.call_count, 4)
+            frame, read = self.o.read_upright(rt, None, Frame('x'), [], None, lambda rgb: (Frame('side'), 'corrected', 90, .92, .9))
+            self.assertEqual((frame.name, read), ('side', good))
+            frame, read = self.o.read_upright(rt, None, Frame('form'), [], None, None)
+            self.assertEqual((frame.name, read), ('form', good))
+            self.assertEqual(ocr.call_count, 6)
 
 class PageBoundsTest(unittest.TestCase):
     """--pages bounds, checked before any model or decoder is touched."""

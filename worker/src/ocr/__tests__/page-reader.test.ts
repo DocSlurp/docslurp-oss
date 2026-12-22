@@ -387,6 +387,23 @@ describe("readerKeepsRecognisedWords", () => {
     expect(readerKeepsRecognisedWords(page, "# Shipping manifest")).toBe(false);
   });
 
+  it("compares unspaced scripts by character and joins words hyphenated across lines", () => {
+    const sentence = "\u82f1\u4f1f\u8fbe\u82af\u7247\u516c\u53f8\u91c7\u8d2d\u4e24\u5343\u4ef6\u9ed1\u8272\u76ae\u5939\u514b\u548c\u516b\u5343\u4e2a\u56fe\u5f62\u5904\u7406\u5668";
+    const wrapped = { text: Array.from({ length: 8 }, () => `${sentence.slice(0, 13)}\n${sentence.slice(13)}`).join("\n"), meanConfidence: 0.97 };
+    expect(readerKeepsRecognisedWords(wrapped, Array.from({ length: 8 }, () => sentence).join(""))).toBe(true);
+    expect(readerKeepsRecognisedWords(wrapped, sentence)).toBe(false);
+    const narrow = { text: Array.from({ length: 30 }, (_value, row) => `MVIDIA proc-\nurement desk ${row}`).join("\n"), meanConfidence: 0.95 };
+    expect(readerKeepsRecognisedWords(narrow, Array.from({ length: 30 }, (_value, row) => `MVIDIA procurement desk ${row}`).join(" "))).toBe(true);
+  });
+
+  it("stays linear on text full of unclosed angle brackets", () => {
+    const hostile = "< ".repeat(400_000);
+    const started = performance.now();
+    expect(readerKeepsRecognisedWords({ text: `${manifest}\n${hostile}`, meanConfidence: 0.97 }, `${hostile}${manifest}`)).toBe(false);
+    expect(readerKeepsRecognisedWords({ text: hostile, meanConfidence: 0.2 }, hostile)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("does not judge the reader against a short or unsure recogniser read", () => {
     expect(readerKeepsRecognisedWords({ text: manifest, meanConfidence: 0.71 }, "# Shipping manifest")).toBe(true);
     expect(readerKeepsRecognisedWords({ text: manifest, meanConfidence: null }, "# Shipping manifest")).toBe(true);
