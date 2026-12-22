@@ -7,7 +7,7 @@ import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
-  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, textTableReadRepeatsPage, scanTableRegion, tableRegionReadsAllowed,
+  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
@@ -482,41 +482,5 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(out).toContain("An unrelated sentence here.");
     // Past the line that stays, a leftover-looking line is kept.
     expect(out).toContain("Customer Q1 Q2");
-  });
-});
-
-describe("textTableReadRepeatsPage", () => {
-  const entries = Array.from({ length: 16 }, (_value, index) => `MVIDIA handbook clause on leather jacket order ${index + 1} and export form, page ${101 + index}`);
-  const index = entries.join("\n");
-
-  it("is true when a page of lines comes back whole as one table that finds no place", () => {
-    // The read shifted every page number by a row, so no line is one of its rows and the table follows the text.
-    const read = `<table>${entries.map((entry, row) => `<tr><td>${entry.replace(/page \d+$/, "")}</td><td>${301 + row}</td></tr>`).join("")}</table>`;
-    const placed = replaceTextLayerTables(index, [read]);
-    expect(placed).toContain(entries[0]);
-    expect(placed).toContain(read);
-    expect(textTableReadRepeatsPage(index, placed)).toBe(true);
-  });
-
-  it("is false when the read takes the place of the table or the lines it covers", () => {
-    const rows = Array.from({ length: 12 }, (_value, row) => `<tr><td>GPU pallet ${row + 1}</td><td>${4400 + row}</td><td>dock ${row % 3}</td></tr>`).join("");
-    const read = `<table><tr><th>Pallet</th><th>Serial</th><th>Dock</th></tr>${rows}</table>`;
-    const page = `Shipping manifest for the quarter.\n\n<table>${rows}</table>\n\nSigned at the warehouse door.`;
-    const placed = replaceTextLayerTables(page, [read]);
-    expect(placed.match(/<table/g)?.length).toBe(1);
-    expect(textTableReadRepeatsPage(page, placed)).toBe(false);
-    const lines = `Shipping manifest for the quarter.\n${Array.from({ length: 12 }, (_value, row) => `GPU pallet ${row + 1} ${4400 + row} dock ${row % 3}`).join("\n")}\nSigned at the warehouse door.`;
-    expect(textTableReadRepeatsPage(lines, replaceTextLayerTables(lines, [read]))).toBe(false);
-  });
-
-  it("is false when the read adds a table the page's text never held", () => {
-    const rows = Array.from({ length: 30 }, (_value, row) => `<tr><td>Crate ${row + 1}</td><td>${7700 + row}</td><td>bay ${row % 5}</td></tr>`).join("");
-    const placed = replaceTextLayerTables(index, [`<table>${rows}</table>`]);
-    expect(placed).toContain("<td>7700</td>");
-    expect(textTableReadRepeatsPage(index, placed)).toBe(false);
-  });
-
-  it("does not judge a short page", () => {
-    expect(textTableReadRepeatsPage("Totals 4 5 6", "Totals 4 5 6\n\n<table><tr><td>Totals</td><td>4</td><td>5</td><td>6</td></tr></table>")).toBe(false);
   });
 });
