@@ -11,10 +11,12 @@ import { join } from "node:path";
 import { defaultPipelineFeatures, MIXED_SCAN_IMAGE_SIGNAL } from "@docslurp/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const ocr = vi.hoisted(() => ({ text: "", calls: [] as Array<{ pages: number[]; kind: string; source: string }>, mode: "read" as "read" | "refuse" | "infra" }));
+const ocr = vi.hoisted(() => ({ text: "", calls: [] as Array<{ pages: number[]; kind: string; source: string }>, shapes: [] as Array<[number[], string | undefined]>,
+  mode: "read" as "read" | "refuse" | "infra" }));
 vi.mock("../ocr/read-document.js", () => ({
-  ocrDocument: async (args: { pages: number[]; kind: string; source: string }) => {
+  ocrDocument: async (args: { pages: number[]; kind: string; source: string; pdfShape?: string }) => {
     ocr.calls.push({ pages: [...args.pages], kind: args.kind, source: args.source });
+    ocr.shapes.push([[...args.pages], args.pdfShape]);
     if (ocr.mode === "refuse") throw new Error("vm ocr: input refused (decode-failed)");
     if (ocr.mode === "infra") {
       const { OcrInfrastructureError } = await import("../ocr/mode.js");
@@ -26,6 +28,7 @@ vi.mock("../ocr/read-document.js", () => ({
 vi.mock("../ocr/hosted-reader.js", () => ({ createHostedOcrReader: () => null }));
 
 const { VisionExtractStage, legacyPageHints } = await import("../stages/vision-extract.js");
+const { FRAGMENTARY_OCR_LAYER_SIGNAL } = await import("../stages/classify-route.js");
 const { WorkflowState } = await import("../pipeline/pipeline.js");
 const { bindMemoryPageBasis } = await import("../pipeline/page-basis-memory.js");
 
@@ -41,7 +44,7 @@ function scanClassification(id: string) {
   return classification;
 }
 
-function harness(pageCount = 3) {
+function harness(pageCount = 3, withHints: (hints: ReturnType<typeof legacyPageHints>) => ReturnType<typeof legacyPageHints> = (hints) => hints) {
   const stored = new Map<string, unknown>();
   const rendered: number[] = [];
   const document = { id: "mixed-doc", filename: "mixed.pdf", mimeType: "application/pdf", sourceKey: "mixed.pdf", parseSourceDecision: "original", userId: "user-1", pageCount } as never;
@@ -73,16 +76,17 @@ function harness(pageCount = 3) {
   const internals = stage as unknown as { callVisionOnImage: (...args: any[]) => Promise<any>; extractVisionPagesFromCache: (...args: any[]) => Promise<any[]> };
   const vision = vi.spyOn(internals, "callVisionOnImage").mockImplementation(async (_state, _doc, _vision, image) =>
     ({ pageNumber: image.pageNumber, inputTokens: 100, outputTokens: 50, latencyMs: 1, text: `vision page ${image.pageNumber}` }));
-  const hints = legacyPageHints([
+  const hints = withHints(legacyPageHints([
     { pageNumber: 1, textDensityScore: 0, signals: [], ocrDecision: { signals: ["ocr-authorized:garbled-text-layer"] } },
     { pageNumber: 2, textDensityScore: 0.3, signals: [], ocrDecision: { signals: [MIXED_SCAN_IMAGE_SIGNAL] } },
-  ]);
+    { pageNumber: 3, textDensityScore: 0, signals: [FRAGMENTARY_OCR_LAYER_SIGNAL], ocrDecision: { signals: ["ocr-authorized:garbled-text-layer"] } },
+  ]));
   const skips = new Map();
   const read = (pages: number[]) => internals.extractVisionPagesFromCache(state, document, state.run.pipeline.vision, pages, undefined, undefined, undefined, false, { hints, skips });
   return { read, rendered, vision, skips, hints, stage, state, stored };
 }
 
-afterEach(() => { vi.unstubAllEnvs(); ocr.calls = []; ocr.text = ""; ocr.mode = "read"; vi.restoreAllMocks(); });
+afterEach(() => { vi.unstubAllEnvs(); ocr.calls = []; ocr.shapes = []; ocr.text = ""; ocr.mode = "read"; vi.restoreAllMocks(); });
 
 describe("mixed-scan pages are read by the VM OCR engine", () => {
   it("marks the scan-beside-text pages, and only those", () => {
@@ -100,6 +104,29 @@ describe("mixed-scan pages are read by the VM OCR engine", () => {
     expect(outputs.map((page) => [page.pageNumber, page.text])).toEqual([[1, "vision page 1"], [2, "OCR page 2"]]);
     expect(outputs[1].runtime).toBe("ocr-vm");
     expect(outputs[1]).toMatchObject({ costCents: 0, inputTokens: 0, usageSource: "ocr-ledger" });
+  });
+
+  it("marks a scan whose OCR layer reads as fragments for a scanned-page read", () => {
+    expect([...harness().hints.scannedOcrPages!]).toEqual([3]);
+  });
+
+  it("reads a fragmentary-layer scan in its own job as a scanned page (orientation on), the mixed scan as before", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    // The ladder lowers the fragmentary page to the OCR rung, which adds it to the VM OCR pages.
+    const h = harness(3, (hints) => ({ ...hints, vmOcrPages: new Set([2, 3]) }));
+    const outputs = await h.read([2, 3]);
+    expect(ocr.shapes).toEqual([[[2], "mixed"], [[3], "scanned"]]);
+    expect(h.vision).not.toHaveBeenCalled();
+    expect(outputs.map((page) => [page.pageNumber, page.runtime])).toEqual([[2, "ocr-vm"], [3, "ocr-vm"]]);
+  });
+
+  it("a fragmentary-layer page the ladder did not send to the OCR engine is not read by it", async () => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const h = harness();
+    await h.read([2]);
+    expect(ocr.shapes).toEqual([[[2], "mixed"]]);
   });
 
   it("a refused VM read skips the page; it is never handed to a hosted model instead", async () => {
