@@ -562,7 +562,7 @@ export async function readPageImagesWithProvider(
   return logSummary(summary, ctx, use);
 }
 
-type OcrReadOptions = Pick<PageImageReadUse, "ocrWarmMinPages" | "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
+type OcrReadOptions = { compareRecognisedWords?: boolean } & Pick<PageImageReadUse, "ocrWarmMinPages" | "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;
 const OCR_READ_USE = { metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] page-reader" } as const;
 
 /** A recogniser read of at least this many words at this mean confidence is evidence of what the page holds. */
@@ -615,7 +615,7 @@ export function readerKeepsRecognisedWords(page: Pick<OcrPageRead, "text" | "mea
 
 /**
  * Read the outcome's candidate pages (each OCR'd page with a kept boundary PNG) with `provider`, replacing a page's text
- * (in `outcome.pages`) when the reader returned Markdown that keeps the recogniser's words. Replaced pages leave hosted escalation candidacy; every other
+ * (in `outcome.pages`) when the reader returned accepted Markdown. Replaced pages leave hosted escalation candidacy; every other
  * page is left as the recogniser read it.
  */
 export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: PageImageReaderProvider, ctx: PageReaderContext, options: OcrReadOptions = {}): Promise<PageReaderSummary> {
@@ -633,7 +633,7 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
     // A page keeps the recogniser's text when the reader dropped a large share of it (counted with the empty reads).
     acceptsText: (text, input) => {
       if (options.acceptsText?.(text, input) === false) return false;
-      if (readerKeepsRecognisedWords(byInput.get(input)!, text)) return true;
+      if (options.compareRecognisedWords === false || readerKeepsRecognisedWords(byInput.get(input)!, text)) return true;
       console.log(`${OCR_READ_USE.logTag} document=${ctx.documentId} page=${input.pageNumber} kept=recogniser reason=reader-dropped-words`);
       return false;
     },
@@ -795,6 +795,8 @@ export async function readOcrPagesWithConfiguredReader(
     }
     const tables = autoImage ? autoScanPageReaderTableMode(env) : undefined;
     const options = tables ? {
+      // Match render-first acceptance for Auto images. Token overlap with plain OCR can reject complete tables and formulas.
+      compareRecognisedWords: false,
       requireCostEstimate: true,
       ...(tables === "ocr" ? { declineTables: true } : {}),
       acceptsText: (text: string) => autoScanReadSetAside(text, tables) === null,
