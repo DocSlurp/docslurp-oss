@@ -113,7 +113,9 @@ function renumber(document: CanonicalDocument, blocks: CanonicalBlock[]): Canoni
 
 // ---------------------------------------------------------------------------------------------
 
-interface SheetInfo { name: string; norm: string; firstRow: number; firstCol: number; headerRow: number; lastRow: number | null; dataRows: number[]; header: string[] }
+/** One table of a sheet, as the Markdown extractor writes it (scripts/xlsx_blocks.py): its header row, columns and data rows. */
+interface SheetTable { headerRow: number; firstCol: number; lastCol: number; lastRow: number; dataRows: number[] }
+interface SheetInfo { name: string; norm: string; firstRow: number; firstCol: number; headerRow: number; lastRow: number | null; dataRows: number[]; header: string[]; tables: SheetTable[] }
 /** Exact row numbers ride on every table block; beyond this a table is located as a whole instead. */
 const MAX_LOCATOR_ROWS = 50_000;
 
@@ -147,7 +149,12 @@ function readSheets(payload: unknown): SheetInfo[] {
     const header = (records[s.headerRow - 1] ?? []).slice(s.firstCol - 1, lastCol).map(norm);
     return [{ name: s.name, norm: norm(s.name), firstRow: s.firstRow, firstCol: s.firstCol, headerRow: s.headerRow, header,
       lastRow: typeof s.lastRow === "number" ? s.lastRow : null,
-      dataRows: s.truncated === true ? [] : Array.isArray(s.dataRows) ? s.dataRows.filter((n): n is number => typeof n === "number") : [] }];
+      dataRows: s.truncated === true ? [] : Array.isArray(s.dataRows) ? s.dataRows.filter((n): n is number => typeof n === "number") : [],
+      tables: s.truncated === true || !Array.isArray(s.tables) ? [] : s.tables.flatMap((raw): SheetTable[] => {
+        const t = raw as Record<string, unknown>;
+        if (typeof t.headerRow !== "number" || typeof t.firstCol !== "number" || typeof t.lastCol !== "number" || typeof t.lastRow !== "number" || !Array.isArray(t.dataRows)) return [];
+        return [{ headerRow: t.headerRow, firstCol: t.firstCol, lastCol: t.lastCol, lastRow: t.lastRow, dataRows: t.dataRows.filter((n): n is number => typeof n === "number") }];
+      }) }];
   });
 }
 
@@ -162,17 +169,59 @@ export function enrichCanonicalDocumentWithXlsx(document: CanonicalDocument, pay
   const sheets = readSheets(payload);
   if (!sheets.length) return document;
   const used = new Set<string>();
+  // The sidecar lists each sheet's tables in the order the Markdown writes them: the nth table under a sheet's heading is its nth.
+  const listed = sheets.some(s => s.tables.length > 0);
+  const nextTable = new Map<SheetInfo, number>();
+  const untrusted = new Set<SheetInfo>();
+  // Sheet headings come in workbook order: a heading is the exact-named sheet, else the first not yet headed whose
+  // normalised name matches, so two sheets whose names normalise alike each keep their own tables.
+  const sheetFor = (text: string, headed: Set<SheetInfo>) => {
+    const name = text.trim();
+    const key = norm(text);
+    return sheets.find(s => !headed.has(s) && s.name === name) ?? sheets.find(s => !headed.has(s) && s.norm === key)
+      ?? sheets.find(s => s.norm === key);
+  };
+  if (listed) {
+    // A sheet whose Markdown table count differs from its sidecar's has a block the two read differently: none of its
+    // tables is cited by row.
+    const counts = new Map<SheetInfo, number>();
+    const headed = new Set<SheetInfo>();
+    let open: SheetInfo | undefined;
+    for (const block of document.blocks) {
+      if (block.type === "heading") { open = sheetFor(block.text, headed); if (open) headed.add(open); }
+      else if (block.type === "table" && open && markdownTableShape(block.text)) counts.set(open, (counts.get(open) ?? 0) + 1);
+    }
+    for (const s of sheets) if ((counts.get(s) ?? 0) !== s.tables.length) untrusted.add(s);
+  }
+  const headed = new Set<SheetInfo>();
   let current: SheetInfo | undefined;
   let placed = 0;
   const blocks = document.blocks.map((block): CanonicalBlock => {
     if (block.type === "heading") {
-      const named = sheets.find(s => s.norm === norm(block.text));
-      if (named) { current = named; return withSheet(block, named, named.header.length || 1, null); }
+      const named = sheetFor(block.text, headed);
+      if (named) { headed.add(named); current = named; return withSheet(block, named, named.header.length || 1, null); }
+      // A heading that is no sheet (the formula and source-context appendix) ends the sheet: its tables are not sheet rows.
+      if (listed) current = undefined;
       return block;
     }
     if (block.type !== "table") return block;
     const table = markdownTableShape(block.text);
     if (!table) return block;
+    if (listed) {
+      if (!current) return block;
+      const index = nextTable.get(current) ?? 0;
+      const entry = current.tables[index];
+      if (!entry || untrusted.has(current)) return block;
+      // The nth table must be as wide as the nth sidecar table; if not, the two disagree about this sheet's tables, and
+      // no table of it is cited by row (a whole-sheet reading is safer than a citation to the wrong rows).
+      if (entry.lastCol - entry.firstCol + 1 !== table.header.length) { untrusted.add(current); return block; }
+      nextTable.set(current, index + 1);
+      placed++;
+      // Row numbers are exact when the Markdown kept every row of the block; otherwise the table is located as a whole.
+      const rowNumbers = entry.dataRows.length === table.bodyRows && table.bodyRows <= MAX_LOCATOR_ROWS ? entry.dataRows : null;
+      return withSheet(block, { ...current, headerRow: entry.headerRow, firstRow: entry.headerRow, firstCol: entry.firstCol, lastRow: entry.lastRow },
+        table.header.length, rowNumbers);
+    }
     const joined = table.header.join("|");
     const matches = (s: SheetInfo) => s.header.join("|") === joined;
     const sheet = (current && !used.has(current.name) && matches(current) ? current : undefined)

@@ -5,8 +5,9 @@
              body extraction omits (headers, footers, comments, link targets; office_context.py).
 --kind pptx  python-pptx: one page per slide, separated by form feeds so page alignment holds (slide count = pages).
              Slide title as a heading, body text, tables as GFM tables, speaker notes.
---kind xlsx  openpyxl (read-only, cached values, formulas never evaluated): one GFM table per sheet, then the formula
-             and source context appendix (office_context.py).
+--kind xlsx  openpyxl (read-only, cached values, formulas never evaluated): each sheet's cells as the sheet displays them
+             (xlsx_number_format.py), a title or note above a table as text, one GFM table per run of adjacent rows,
+             then the formula and source context appendix (office_context.py).
 
 Nothing here OCRs, renders, runs macros, evaluates formulas or follows links. Output is bounded.
 """
@@ -14,6 +15,7 @@ import argparse
 import os
 import subprocess
 import sys
+import unicodedata
 
 # The sibling modules (office_context.py, xlsx_formula_context.py) live next to this script, in the root-owned scripts
 # directory; resolve them from there even under `python3 -I`.
@@ -31,9 +33,11 @@ def cell(value):
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "<br>")
 
 
-def gfm_table(rows):
-    """Rows (lists of strings) as a GFM table, the first row as its header. Empty when there are no rows."""
-    rows = [row for row in rows if any(c.strip() for c in row)]
+def gfm_table(rows, keep_empty_rows=False):
+    """Rows (lists of strings) as a GFM table, the first row as its header. Empty when there are no rows. A sheet keeps a
+    row whose cells all display as nothing (`keep_empty_rows`), so its rows stay the rows the locator sidecar counts."""
+    if not keep_empty_rows:
+        rows = [row for row in rows if any(c.strip() for c in row)]
     if not rows:
         return ""
     width = max(len(row) for row in rows)
@@ -125,28 +129,115 @@ def pptx_markdown(path):
     return "\n\f\n".join(pages)
 
 
+# The appendix opens with one of these headings and its prose line (lib/office-page-count.ts, the SDK's text-first copy):
+# a cell must never write that pair, whatever the sheet it sits on is called.
+APPENDIX_PROSE = ("Formulas are source expressions", "Source-authored metadata")
+BLOCK_OPENERS = frozenset("#|`~<>-*+=_")
+INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060\u00ad"
+
+
+def paragraph(value):
+    """A lone sheet cell (a title or note above a table) as one line of text. Its first character is escaped when it could
+    open a block that is not a paragraph (a heading, a table row, a code fence, an HTML block), or when the text opens like
+    the appendix: sheet sections, tables and the appendix are found by their syntax (lib/office-page-count.ts,
+    lib/office-structure.ts), and no cell may forge one."""
+    text = "" if value is None else str(value)
+    # The reader NFC-normalises and trims each line (lib/canonical-document.ts), so the test runs on that form: invisible
+    # leading characters are dropped and compatibility forms that normalise to a backtick are caught.
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = text.lstrip(INVISIBLE + " \t\n").rstrip().replace("\n", "<br>")
+    if text[:1] in BLOCK_OPENERS or text.startswith(APPENDIX_PROSE):
+        return "\\" + text
+    return text
+
+
+def sheet_markdown(rows):
+    """A sheet's rows as Markdown blocks (xlsx_blocks.py): title and note cells as lines of text, each table as one GFM
+    table whose header is its own first row. `rows` yields (displayed cells, filled columns, has a non-text value) per
+    non-empty row and None for a run of empty rows. "Filled" is the stored value, as xlsx_extract.py reads it, so a number
+    whose format displays nothing still holds its place and the blocks here are the blocks the locator sidecar lists."""
+    from xlsx_blocks import MAX_LEAD_LINES, continues_table, lead_lines
+    parts, block, table = [], [], None
+
+    def flush_table():
+        if table is not None:
+            markdown = gfm_table([[cell(c) for c in row[table["first"]:]] for row in table["rows"]], keep_empty_rows=True)
+            if markdown:
+                parts.append(markdown)
+
+    def close_block():
+        nonlocal table
+        if block:
+            cells = [row for row, _, _ in block]
+            filled = [columns for _, columns, _ in block]
+            first = min(columns[0] for columns in filled)
+            if continues_table(table["first"] if table else None, first, len(cells), len(filled[0]), block[0][2]):
+                table["rows"] += cells
+            else:
+                flush_table()
+                lead = lead_lines([(columns[0], len(columns)) for columns in filled[:MAX_LEAD_LINES + 1]], first)
+                parts.extend(text for text in (paragraph(row[first]) for row in cells[:lead]) if text)
+                table = {"first": first, "rows": cells[lead:]} if cells[lead:] else None
+        del block[:]
+
+    for row in rows:
+        if row is None:
+            close_block()
+        else:
+            block.append(row)
+    close_block()
+    flush_table()
+    return parts
+
+
+def sheet_rows(sheet, display):
+    """Each non-empty row as (cells as the sheet shows them, filled columns, has a non-text value); None once for a run
+    of empty rows. A cell is filled when it stores a value (a string of only spaces is empty), as in xlsx_extract.py."""
+    empty = True
+    # Cells, not values_only: the number format applied to the stored value is what the sheet shows ("$1,234.50" and
+    # "5.5%", not 1234.5 and 0.055). A chart sheet has no cells.
+    for row in (sheet.iter_rows(min_row=1, min_col=1, max_col=MAX_SHEET_COLS) if hasattr(sheet, "iter_rows") else ()):
+        shown, filled, has_value = [], [], False
+        for index, c in enumerate(row):
+            value = c.value
+            if value is None:
+                shown.append("")
+                continue
+            if type(value) is str:
+                if value.strip() == "":
+                    shown.append("")
+                    continue
+                shown.append(value)
+            else:
+                try:
+                    code = c.number_format
+                except Exception:  # a style index or format id the workbook never defines
+                    code = "General"
+                shown.append(display(value, code))
+                has_value = True
+            filled.append(index)
+        if filled:
+            # Rows end at their last filled cell.
+            empty = False
+            yield shown[:filled[-1] + 1], filled, has_value
+        elif not empty:
+            # Empty rows are one break, however many there are: a stray cell far down the sheet must not become
+            # thousands of empty table rows.
+            empty = True
+            yield None
+
+
 def xlsx_markdown(path):
     import openpyxl
+    if SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, SCRIPTS_DIR)
+    from xlsx_number_format import display
 
     workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     sections = []
     for name in workbook.sheetnames:
-        sheet = workbook[name]
-        rows, empty_run = [], 0
-        for row in sheet.iter_rows(min_row=1, min_col=1, max_col=MAX_SHEET_COLS, values_only=True):
-            filled = [i for i, c in enumerate(row, start=1) if c is not None and (not isinstance(c, str) or c.strip() != "")]
-            if not filled:
-                empty_run += 1
-                continue
-            # A run of empty rows inside the data is one empty row, whatever its length: a stray cell far down the
-            # sheet must not become thousands of empty table rows. Rows end at their last non-empty cell.
-            if empty_run and rows:
-                rows.append([])
-            empty_run = 0
-            rows.append([cell(c) for c in row[:max(filled)]])
-        first = min((min(i for i, c in enumerate(row) if c.strip()) for row in rows if any(c.strip() for c in row)), default=0)
-        table = gfm_table([row[first:] for row in rows])
-        sections.append(f"## {heading_text(name)}" + (f"\n\n{table}" if table else ""))
+        parts = sheet_markdown(sheet_rows(workbook[name], display))
+        sections.append("\n\n".join([f"## {heading_text(name)}"] + parts))
     return "\n\n".join(sections)
 
 

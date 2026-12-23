@@ -22,7 +22,7 @@ extractor links an OCR engine.
 | Word `.docx` | `pandoc` | Sandboxed `office_markdown.py` running `pandoc --sandbox -f docx` | Appends headers, footers, comments and link targets (`office_context.py`). |
 | OpenDocument `.odt`, RTF | `pandoc` | Sandboxed `pandoc --sandbox` | Pandoc 3.1's ODT reader drops a table's header row; its RTF reader can drop the letter after an opening curly quote. |
 | PowerPoint `.pptx` | `pptx` | Sandboxed `office_markdown.py` (python-pptx) | One form-feed page per slide: title heading, bullets, tables, notes. |
-| Excel `.xlsx` | `xlsx` | Sandboxed `office_markdown.py` (openpyxl, read-only, cached values) | One table per sheet, then formulas and source context. |
+| Excel `.xlsx` | `xlsx` | Sandboxed `office_markdown.py` (openpyxl, read-only, cached values) | Per sheet: cells as displayed (currency, percent, dates), titles and notes as text, one table per block of rows; then filled formulas and source context. |
 | EPUB, HTML, Markdown, plain text, CSV/TSV, LaTeX | `pandoc` | Sandboxed `pandoc --sandbox` with the sniffed format's reader | `--sandbox` blocks file and network reads (LaTeX `\input`, remote images). |
 | JSON / JSONL | `json` | In-process JSON parsing | No native code. |
 | Images | `ocr` | The configured OCR boundary (`DOCSLURP_OCR_MODE`; a VM in production) | PP-OCR only. |

@@ -86,7 +86,9 @@ class OfficeContextTests(unittest.TestCase):
         })
         self.assertIn('| Values | A1 | =1/4 | 0.25 | n |', text)
         self.assertIn('Shared/array formula reference (not expanded) | 7', text)
-        self.assertIn('25.00%', text)
+        # Displayed values are the sheet's cells (office_markdown.py): the appendix does not repeat a line per formatted cell.
+        self.assertNotIn('number format', text)
+        self.assertNotIn('25.00%', text)
         self.assertLess(len(text), 5000)
         self.assertIn('have not been recalculated', text)
 

@@ -2,15 +2,21 @@
 """Extract sheets from XLSX as CSV using openpyxl.
 
 Default mode writes every sheet as CSV (the fallback spreadsheet extractor).
-`--structure-only` is the cheap sidecar used for citation locators: it records where the table sits (first/last row and
-column, header row, absolute data-row numbers) and only the header rows as CSV, with a bounded scan so a sheet whose
+`--structure-only` is the cheap sidecar used for citation locators: it records where the sheet's content sits (first/last
+row and column, header row, absolute data-row numbers), each table the Markdown extractor writes (`tables`: the same blocks
+of adjacent rows, by the same rule, xlsx_blocks.py) and only the header rows as CSV, with a bounded scan so a sheet whose
 declared dimension is A1:XFD1048576 cannot spin for the whole timeout.
 """
 import argparse
 import csv
 import io
 import json
+import os
 import sys
+
+# xlsx_blocks.py lives next to this script, in the root-owned scripts directory; resolve it from there under `python3 -I`.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from xlsx_blocks import MAX_LEAD_LINES, continues_table, lead_lines  # noqa: E402
 
 
 MAX_ROW_NUMBERS = 1_000_000
@@ -46,12 +52,30 @@ def main():
         data_rows = []
         truncated = False
         empty_run = 0
+        # Structure-only: the sheet's tables, in order, by the rule the Markdown extractor follows (xlsx_blocks.py).
+        tables, block_rows, block_profile, block_state = [], [], [], {"first": None, "last": 0, "value": False, "open": False}
+
+        def close_block():
+            if block_rows:
+                first, last = block_state["first"], block_state["last"]
+                table = tables[-1] if tables and block_state["open"] else None
+                if continues_table(table["firstCol"] if table else None, first, len(block_rows), block_profile[0][1], block_state["value"]):
+                    table["dataRows"] += block_rows
+                    table["lastRow"], table["lastCol"] = block_rows[-1], max(table["lastCol"], last)
+                else:
+                    rows = block_rows[lead_lines(block_profile, first):]
+                    block_state["open"] = bool(rows)
+                    if rows:
+                        tables.append({"headerRow": rows[0], "firstCol": first, "lastCol": last, "lastRow": rows[-1], "dataRows": rows[1:]})
+            del block_rows[:], block_profile[:]
+            block_state.update(first=None, last=0, value=False)
         kwargs = {"min_row": 1, "min_col": 1, "values_only": True}
         if args.structure_only:
             kwargs.update(max_row=STRUCTURE_MAX_ROWS, max_col=STRUCTURE_MAX_COLS)
         for row_number, row in enumerate(ws.iter_rows(**kwargs), start=1):
             filled = [i for i, c in enumerate(row, start=1) if c is not None and (not isinstance(c, str) or c.strip() != "")]
             if not filled:
+                close_block()
                 empty_run += 1
                 if args.structure_only and first_row is not None and empty_run >= STRUCTURE_MAX_EMPTY_RUN:
                     truncated = True
@@ -67,6 +91,14 @@ def main():
                     writer.writerow([""] * len(row))
                 continue
             empty_run = 0
+            if args.structure_only:
+                if not block_rows:
+                    block_state["value"] = any(c is not None and not isinstance(c, str) for c in row)
+                block_rows.append(row_number)
+                if len(block_profile) <= MAX_LEAD_LINES:
+                    block_profile.append((min(filled), len(filled)))
+                block_state["first"] = min(filled) if block_state["first"] is None else min(block_state["first"], min(filled))
+                block_state["last"] = max(block_state["last"], max(filled))
             first_row = row_number if first_row is None else first_row
             first_col = min(filled) if first_col is None else min(first_col, min(filled))
             last_row = row_number
@@ -81,6 +113,7 @@ def main():
                     data_rows.append(row_number)
                 else:
                     truncated = True
+        close_block()
         if args.structure_only and not truncated:
             # Rows past the scan limit exist when the sheet declares more than we looked at.
             declared = getattr(ws, "max_row", None)
@@ -95,6 +128,8 @@ def main():
             "headerRow": first_row,
             "dataRows": data_rows,
             "truncated": truncated,
+            # Row numbers past the limit, or a scan that stopped early, leave no table list: the consumer locates whole tables.
+            **({"tables": [] if truncated else tables} if args.structure_only else {}),
         })
 
     with open(args.output, "w") as f:
