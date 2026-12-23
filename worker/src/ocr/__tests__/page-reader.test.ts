@@ -975,7 +975,7 @@ describe("ocrDocument with the page reader", () => {
     const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
     const table = '<table><thead><tr><th colspan="2">MVIDIA</th></tr></thead><tbody><tr><td>GPU</td><td>12</td></tr></tbody></table>';
     const math = "# MVIDIA shipment\n\n$$12 \\times 4 = 48$$";
-    async function image(mimeType: string, overrides: NodeJS.ProcessEnv = {}, run = {}, providerOptions: Partial<PageImageReaderProvider> = {}) {
+    async function image(mimeType: string, overrides: NodeJS.ProcessEnv = {}, run = {}, providerOptions: Partial<PageImageReaderProvider> = {}, confidentOcr = false) {
       const state = runState({ pipeline, ...run });
       const hosted = hostedReader();
       const general = reader(echo);
@@ -984,7 +984,8 @@ describe("ocrDocument with the page reader", () => {
       }), { id: "scan-reader", hostCountry: "US", operatorCountry: "US", estimateJobCostCents: () => 0.1, ...providerOptions });
       registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "readers", pageImageReader: general, autoScanPageImageReader: scan });
       const { runner, jobs } = fakeOcrRunner((job) => (mimeType === "image/tiff" ? [1, 2] : [1]).map((frame) => ({
-        frame, text: "MVIDIA GPU 12", image: !!job.escalation, meanConfidence: 0.1,
+        frame, text: confidentOcr ? "MVIDIA GPU packing list ".repeat(20) : "MVIDIA GPU 12",
+        image: !!job.escalation, meanConfidence: confidentOcr ? 0.97 : 0.1,
       })));
       const result = await ocrDocument({ runner, state, documentId: "doc-1", source, kind: "image", mimeType, stage: "extract-markdown",
         hostedReader: hosted, env: { ...env, DOCSLURP_OCR_SCRATCH_DIR: scratch, ...overrides } });
@@ -994,7 +995,7 @@ describe("ocrDocument with the page reader", () => {
     }
 
     it.each(["image/png", "image/jpeg", "image/webp", "image/tiff"])("keeps table spans and display math from the VM frames of %s", async (mime) => {
-      const { result, scan, state } = await image(mime);
+      const { result, scan, state } = await image(mime, {}, {}, {}, true);
       const n = mime === "image/tiff" ? 2 : 1;
       expect(scan.read).toHaveBeenCalledOnce();
       expect(scan.read.mock.calls[0]![0].pages.map((page: { imagePath: string }) => path.basename(page.imagePath)))
