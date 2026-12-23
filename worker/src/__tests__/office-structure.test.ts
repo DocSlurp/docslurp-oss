@@ -107,6 +107,20 @@ describe("sheet locators", () => {
     expect(wrong.some(c => c.locator?.kind === "sheet" && /^[A-D](2|3)(:|$)/.test((c.locator as { range?: string }).range ?? ""))).toBe(false);
   });
 
+  it("keeps each sheet's tables when two sheet names normalise alike, and cites nothing on a sheet whose table count disagrees", () => {
+    const sheet = (name: string, headerRow: number) => ({ name, csv: "", firstRow: headerRow, firstCol: 1, lastRow: headerRow + 1, lastCol: 2, headerRow, dataRows: [headerRow + 1],
+      tables: [{ headerRow, firstCol: 1, lastCol: 2, lastRow: headerRow + 1, dataRows: [headerRow + 1] }] });
+    const text = "## Jacket_Orders\n\n| SKU | Qty |\n| --- | --- |\n| J1 | 4 |\n\n## Jacket Orders\n\n| SKU | Qty |\n| --- | --- |\n| J2 | 9 |\n";
+    const located = (payload: unknown) => enrichCanonicalDocumentWithXlsx(buildCanonicalDocumentFromMarkdown({ documentId: "j", text, pageCount: 1, extractor: "xlsx" }), payload)
+      .blocks.filter(b => b.type === "table").map(b => (b.metadata as { sheet?: { name: string; headerRow: number } }).sheet);
+    expect(located({ sheets: [sheet("Jacket_Orders", 1), sheet("Jacket Orders", 3)] })).toEqual([
+      expect.objectContaining({ name: "Jacket_Orders", headerRow: 1 }), expect.objectContaining({ name: "Jacket Orders", headerRow: 3 })]);
+    // The second sheet's sidecar lists two tables but the Markdown holds one: that sheet's table is not cited.
+    const extra = sheet("Jacket Orders", 3);
+    extra.tables.push({ headerRow: 6, firstCol: 1, lastCol: 2, lastRow: 7, dataRows: [7] });
+    expect(located({ sheets: [sheet("Jacket_Orders", 1), extra] })).toEqual([expect.objectContaining({ name: "Jacket_Orders" }), undefined]);
+  });
+
   it("parses quoted CSV records", () => {
     expect(csvRecords('a,"b,c"\n"x\ny",z\n', 5)).toEqual([["a", "b,c"], ["x\ny", "z"]]);
   });

@@ -126,6 +126,29 @@ class XlsxMarkdownTests(unittest.TestCase):
         self.assertNotIn('\n## Office source context\n\nSource-authored metadata', body)
         self.assertIn('\\Formulas are source expressions.', body)
 
+    def test_invisible_or_compatibility_characters_cannot_hide_a_fence(self):
+        for text in ('\ufeff```', '\u200b```', '\u1fef\u1fef\u1fef', ' \ufeff~~~'):
+            line = module.paragraph(text)
+            self.assertTrue(line.startswith('\\'), (text, line))
+
+    def test_an_undefined_style_or_format_id_shows_the_plain_value(self):
+        import zipfile
+        def build(book):
+            sheet = book.create_sheet('Orders')
+            sheet.append(['SKU', 'Qty'])
+            sheet.append(['H200', 4])
+        with tempfile.TemporaryDirectory() as directory:
+            good, bad = str(Path(directory) / 'good.xlsx'), str(Path(directory) / 'bad.xlsx')
+            book = openpyxl.Workbook(); book.remove(book.active); build(book); book.save(good)
+            with zipfile.ZipFile(good) as source, zipfile.ZipFile(bad, 'w') as target:
+                for item in source.infolist():
+                    data = source.read(item.filename)
+                    if item.filename == 'xl/worksheets/sheet1.xml':
+                        data = data.replace(b'<c r="B2" t="n"', b'<c r="B2" s="97" t="n"').replace(b'<c r="B2"><v>', b'<c r="B2" s="97"><v>')
+                        assert b's="97"' in data
+                    target.writestr(item, data)
+            self.assertIn('| H200 | 4 |', module.xlsx_markdown(bad))
+
     def test_lone_cells_cannot_open_a_code_fence_table_or_html_block(self):
         def build(book):
             sheet = book.create_sheet('Data')

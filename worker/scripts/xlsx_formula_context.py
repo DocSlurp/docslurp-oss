@@ -79,6 +79,10 @@ INTRO = ('\n\n## Spreadsheet formula source\n\nFormulas are source expressions. 
          'they have not been recalculated.')
 
 
+# Excel's own limit on formula length: a longer expression is not a real fill and is listed on its own line, unparsed.
+MAX_FILL_FORMULA = 8192
+
+
 def column_number(letters):
     number = 0
     for letter in letters:
@@ -94,6 +98,8 @@ def fill_pattern(expression, column, row):
         column_fixed, letters, row_fixed, digits = match.groups()
         return ('$' + letters if column_fixed else 'C[%d]' % (column_number(letters) - column)) + \
                ('$' + digits if row_fixed else 'R[%d]' % (int(digits) - row))
+    if len(expression) > MAX_FILL_FORMULA:
+        return None
     parts = QUOTED.split(expression)
     if any(WHOLE_LINE.search(part) for index, part in enumerate(parts) if index % 2 == 0):
         return None

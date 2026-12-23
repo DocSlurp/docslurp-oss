@@ -102,6 +102,12 @@ class FormulaContextTests(unittest.TestCase):
             '| Summary | D1:D2 | =A1*2 |  |  |',
         ])
 
+    def test_a_formula_past_the_excel_limit_is_listed_alone_and_never_parsed(self):
+        long_formula = '=' + 'A1+' * 5000 + '1'
+        self.assertIsNone(module.fill_pattern(long_formula, 2, 1))
+        rows = [['S', 'B1', long_formula, '1', 'n'], ['S', 'B2', '=' + 'A2+' * 5000 + '1', '1', 'n']]
+        self.assertEqual(len(module.formula_fills(rows)), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

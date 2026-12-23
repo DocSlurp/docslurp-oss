@@ -15,6 +15,7 @@ import argparse
 import os
 import subprocess
 import sys
+import unicodedata
 
 # The sibling modules (office_context.py, xlsx_formula_context.py) live next to this script, in the root-owned scripts
 # directory; resolve them from there even under `python3 -I`.
@@ -131,6 +132,8 @@ def pptx_markdown(path):
 # The appendix opens with one of these headings and its prose line (lib/office-page-count.ts, the SDK's text-first copy):
 # a cell must never write that pair, whatever the sheet it sits on is called.
 APPENDIX_PROSE = ("Formulas are source expressions", "Source-authored metadata")
+BLOCK_OPENERS = frozenset("#|`~<>-*+=_")
+INVISIBLE = "\ufeff\u200b\u200c\u200d\u2060\u00ad"
 
 
 def paragraph(value):
@@ -139,8 +142,11 @@ def paragraph(value):
     the appendix: sheet sections, tables and the appendix are found by their syntax (lib/office-page-count.ts,
     lib/office-structure.ts), and no cell may forge one."""
     text = "" if value is None else str(value)
-    text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "<br>")
-    if text[:1] in ("#", "|", "`", "~", "<") or text.startswith(APPENDIX_PROSE):
+    # The reader NFC-normalises and trims each line (lib/canonical-document.ts), so the test runs on that form: invisible
+    # leading characters are dropped and compatibility forms that normalise to a backtick are caught.
+    text = unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n"))
+    text = text.lstrip(INVISIBLE + " \t\n").rstrip().replace("\n", "<br>")
+    if text[:1] in BLOCK_OPENERS or text.startswith(APPENDIX_PROSE):
         return "\\" + text
     return text
 
@@ -203,7 +209,11 @@ def sheet_rows(sheet, display):
                     continue
                 shown.append(value)
             else:
-                shown.append(display(value, c.number_format))
+                try:
+                    code = c.number_format
+                except Exception:  # a style index or format id the workbook never defines
+                    code = "General"
+                shown.append(display(value, code))
                 has_value = True
             filled.append(index)
         if filled:
