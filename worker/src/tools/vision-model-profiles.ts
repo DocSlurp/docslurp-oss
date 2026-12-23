@@ -366,6 +366,23 @@ export function postProcessVisionText(model: string | undefined, text: string, p
   return prompt?.includes(FORMULA_INSTRUCTIONS) ? separateDisplayNumbers(markdown) : markdown;
 }
 
+/**
+ * `chat_template_kwargs` for models read on a host's own OpenAI-compatible API (DeepInfra), never sent to OpenRouter or
+ * OpenAI's API. Kept apart from VISION_MODEL_PROFILES, whose keys are OpenRouter models with OpenRouter host allowlists.
+ * - Qwen4 35B A3B, the OCR escalation fallback (ocr-escalation-routes.ts), thinks by default; DeepInfra takes
+ *   `enable_thinking=false` with an image and then returns no reasoning (2,100 public benchmark pages, 2026-12-22: median
+ *   975 output tokens, 7.9 s). The escalation prompt (markdown-transcription) is set by the reader.
+ */
+const DIRECT_HOST_CHAT_TEMPLATE_KWARGS: Readonly<Record<string, Readonly<Record<string, boolean>>>> = {
+  "Qwen/Qwen4-35B-A3B": { enable_thinking: false },
+};
+
+/** Request-body fragment with a direct-host model's `chat_template_kwargs`, or nothing. */
+export function visionChatTemplateParams(model: string | undefined): { chat_template_kwargs?: Record<string, boolean> } {
+  const kwargs = model ? DIRECT_HOST_CHAT_TEMPLATE_KWARGS[model] : undefined;
+  return kwargs ? { chat_template_kwargs: { ...kwargs } } : {};
+}
+
 /** Request-body fragment with the reasoning control for `model`: the profile's, else the shared verified floor. */
 export function visionReasoningParams(model: string | undefined): { reasoning?: OpenRouterReasoning } {
   const reasoning = visionModelProfile(model)?.reasoning;

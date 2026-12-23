@@ -13,8 +13,9 @@ describe("scanned-page OCR route tiers", () => {
 
   it("smart takes the best-scored reader for every page and keeps hosted escalation as the fallback", () => {
     expect(selectOcrRoute("smart", { pageReader: measured, hostedEscalation: true })).toEqual({ optionId: "scan-ocr/page-reader", pageReader: "all", hostedEscalation: true });
-    // A page reader that scores under the hosted escalation reader is not smart.
-    expect(selectOcrRoute("smart", { pageReader: { evalScore: 0.5 }, hostedEscalation: true })).toEqual({ optionId: "scan-ocr/hosted-escalation-glm", pageReader: "off", hostedEscalation: true });
+    // A page reader that scores under the hosted escalation readers is not smart: the best-scored hosted reader is.
+    const bestHosted = [...OCR_ROUTE_OPTIONS].filter((option) => option.reader === "hosted-escalation").sort((a, b) => b.evalScore! - a.evalScore!)[0]!;
+    expect(selectOcrRoute("smart", { pageReader: { evalScore: 0.5 }, hostedEscalation: true })).toEqual({ optionId: bestHosted.id, pageReader: "off", hostedEscalation: true });
   });
 
   it("never picks an unmeasured or missing page reader", () => {
@@ -32,7 +33,7 @@ describe("scanned-page OCR route tiers", () => {
   it("treats a hosted escalation model other than the measured one as unmeasured", () => {
     const other = { pageReader: null, hostedEscalation: true, hostedEscalationModel: "llm://openrouter/some/other-model" };
     expect(selectOcrRoute("smart", other).optionId).toBe("scan-ocr/recogniser");
-    expect(selectOcrRoute("smart", { ...other, hostedEscalationModel: "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct" }).optionId).toBe("scan-ocr/hosted-escalation");
+    expect(selectOcrRoute("smart", { ...other, hostedEscalationModel: "llm://deepinfra/Qwen/Qwen4-35B-A3B" }).optionId).toBe("scan-ocr/hosted-escalation");
     // A page reader measured above the recogniser still wins smart when the escalation model is unmeasured.
     expect(selectOcrRoute("smart", { ...other, pageReader: { evalScore: 0.6 } }).pageReader).toBe("all");
   });
@@ -42,10 +43,13 @@ describe("scanned-page OCR route tiers", () => {
     expect(hosted.map((option) => option.model)).toEqual(OCR_ESCALATION_ROUTES.map((route) => route.model));
     expect(hosted.map((option) => option.id)).toEqual(OCR_ESCALATION_ROUTES.map((route) => route.optionId));
     expect(DEFAULT_OCR_ESCALATION_MODEL).toBe("llm://openrouter/z-ai/glm-5.3-flash");
+    // Balanced takes the first measured escalation reader; smart the best-scored one (escalation-routes order is unchanged).
+    const bestHosted = [...hosted].sort((a, b) => b.evalScore! - a.evalScore!)[0]!.id;
+    expect(selectOcrRoute("balanced", { pageReader: null, hostedEscalation: true }).optionId).toBe("scan-ocr/hosted-escalation-glm");
+    expect(selectOcrRoute("smart", { pageReader: null, hostedEscalation: true }).optionId).toBe(bestHosted);
     for (const tier of ["balanced", "smart"] as const) {
-      expect(selectOcrRoute(tier, { pageReader: null, hostedEscalation: true }).optionId).toBe("scan-ocr/hosted-escalation-glm");
       expect(selectOcrRoute(tier, { pageReader: null, hostedEscalation: true, hostedEscalationModel: DEFAULT_OCR_ESCALATION_MODEL }).optionId).toBe("scan-ocr/hosted-escalation-glm");
-      expect(selectOcrRoute(tier, { pageReader: null, hostedEscalation: true, hostedEscalationModel: "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct" }).optionId).toBe("scan-ocr/hosted-escalation");
+      expect(selectOcrRoute(tier, { pageReader: null, hostedEscalation: true, hostedEscalationModel: "llm://deepinfra/Qwen/Qwen4-35B-A3B" }).optionId).toBe("scan-ocr/hosted-escalation");
     }
   });
 

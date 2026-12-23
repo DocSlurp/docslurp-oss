@@ -109,7 +109,7 @@ export function ocrEscalationModel(env: NodeJS.ProcessEnv = process.env): string
 
 /**
  * The hosted readers to try, in order (shared ocr-escalation-routes.ts): the configured model alone, or the default
- * chain (GLM 5.3 Flash under its price ceiling, then Qwen3-VL on DeepInfra).
+ * chain (GLM 5.3 Flash under its price ceiling, then Qwen4 35B A3B on DeepInfra).
  */
 export function ocrEscalationReaders(env: NodeJS.ProcessEnv = process.env): readonly OcrEscalationRoute[] {
   const configured = env.DOCSLURP_OCR_ESCALATION_MODEL?.trim();

@@ -142,11 +142,12 @@ export const OCR_ROUTE_OPTIONS: readonly OcrRouteOption[] = Object.freeze([
     // The last escalation reader, tried when the GLM route is refused or cannot serve.
     id: "scan-ocr/hosted-escalation",
     reader: "hosted-escalation",
-    model: "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct",
+    model: "llm://deepinfra/Qwen/Qwen4-35B-A3B",
     tiers: ["balanced", "smart"],
-    // Production route and prompt: composite 0.913 (tolerant text 0.922, tables 0.874, math 0.989).
-    evalScore: 0.913,
-    evalRef: "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261114-gpu-tier",
+    // Production route and prompt, thinking off: composite 0.943 (tolerant text 0.935, tables 0.925, math 1.000), against
+    // 0.913 for Qwen3-VL 30B A3B, the reader it replaced, re-scored in the same run.
+    evalScore: 0.943,
+    evalRef: "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261223-qwen4-deepinfra",
   },
   {
     id: "scan-ocr/page-reader",

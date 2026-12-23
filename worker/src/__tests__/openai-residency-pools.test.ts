@@ -20,7 +20,7 @@ const ATTESTED = { OPENAI_DATA_RESIDENCY: "us", OPENAI_BASE_URL: US_BASE, OPENAI
 const DIRECT = "llm://openai/gpt-6-luna";
 const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
 const LUNA_OPENROUTER = "llm://openrouter/openai/gpt-6-luna";
-const QWEN = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
+const QWEN = "llm://deepinfra/Qwen/Qwen4-35B-A3B";
 const quiet = () => undefined;
 const openAiResidencyOf = (env: Record<string, string>) => openAiResidency(env)!;
 const PROBE_MESSAGE_US = "Attempted to access resource with incorrect regional hostname. Please make your request to us.api.openai.com";
@@ -217,7 +217,7 @@ describe("the direct Luna step inside a run", () => {
   it.each([401, 403, 400, 404] as const)("steps on to Qwen, loudly, when OpenAI's API refuses the direct step with %s", async (status) => {
     direct = status;
     const result = await inAllowingRun(() => readPage());
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Qwen", poolMemberId: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us" } });
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Qwen", poolMemberId: "ocr.llm.qwen4-35b-a3b+deepinfra.us" } });
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`OpenAI direct step refused status=${status}`));
   });
 

@@ -1,0 +1,30 @@
+{
+  "source": "https://api.deepinfra.com/models/list",
+  "retrieved": "2026-12-23",
+  "note": "Raw pricing fields of the DeepInfra listing for vision routes the catalog prices from DeepInfra (cents per token).",
+  "models": [
+    {
+      "model_name": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+      "type": "text-generation",
+      "max_tokens": 262144,
+      "pricing": {
+        "type": "tokens",
+        "cents_per_input_token": 1.5e-05,
+        "cents_per_output_token": 6e-05,
+        "rate_per_service_tier_priority": 1.5,
+        "rate_per_service_tier_flex": 0.8
+      }
+    },
+    {
+      "model_name": "Qwen/Qwen4-35B-A3B",
+      "type": "text-generation",
+      "max_tokens": 1048576,
+      "pricing": {
+        "type": "tokens",
+        "cents_per_input_token": 6e-06,
+        "cents_per_output_token": 3.6e-05,
+        "rate_per_input_token_cached": 0.05
+      }
+    }
+  ]
+}

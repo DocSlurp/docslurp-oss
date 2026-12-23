@@ -186,6 +186,8 @@ const RULES: Record<string, (width: number, height: number) => number | null> = 
   "openai/gpt-6-luna": openAiTokens(2.46),
   "google/gemini-3.1-flash-lite": () => 2_240,
   "Qwen/Qwen3-VL-30B-A3B-Instruct": qwen3vlTokens,
+  // Qwen4 35B A3B publishes the same processor and settings (preprocessor_config.json and config.json, checked 2026-12-23).
+  "Qwen/Qwen4-35B-A3B": qwen3vlTokens,
 };
 
 const SIZES: Array<[number, number]> = [
@@ -229,7 +231,7 @@ describe("vision image-token bounds against each model's published image process
     expect(glm5NextTokens(14, 14)).toBeGreaterThanOrEqual(16);
     expect(qwen2vlTokens(14, 14)).toBeGreaterThanOrEqual(8_192 / 1_024);
     expect(qwen3vlTokens(14, 14)).toBeGreaterThanOrEqual(64);
-    for (const model of ["deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "Qwen/Qwen3-VL-30B-A3B-Instruct"]) {
+    for (const model of ["deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "Qwen/Qwen3-VL-30B-A3B-Instruct", "Qwen/Qwen4-35B-A3B"]) {
       expect(visionImageTokens(model, { widthPx: 14, heightPx: 14 })!).toBeGreaterThanOrEqual(RULES[model]!(14, 14)!);
     }
   });

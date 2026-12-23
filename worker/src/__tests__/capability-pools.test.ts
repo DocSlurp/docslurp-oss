@@ -74,7 +74,7 @@ describe("worker capability pools at startup", () => {
     initializeCapabilityPools({}, quiet.log);
     const GLM = "llm://openrouter/z-ai/glm-5.3-flash";
     const LUNA = "llm://openrouter/openai/gpt-6-luna";
-    const QWEN = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
+    const QWEN = "llm://deepinfra/Qwen/Qwen4-35B-A3B";
     const steps = (model: string, env: Record<string, string>, inherited = false) => visionFallbackLadder(model, env, undefined, inherited).map((member) => member.id);
     // The inherited default: GLM on its pool route's other hosts, then Luna on its probed US hosts, then the OCR pool's
     // Qwen (GLM's OCR routes are the same model, already in the ladder).

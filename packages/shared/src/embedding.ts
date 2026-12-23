@@ -602,6 +602,12 @@ assertNoAutomaticSelectionDenied("vision defaults", [DEFAULT_OPENROUTER_VISION_M
  * OpenRouter and OpenAI routes. DeepInfra list price checked 2026-11-04: $0.15/M input, $0.60/M output.
  */
 export const QWEN3_VL_30B_DEEPINFRA_VISION_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct";
+/**
+ * The OCR escalation fallback on DeepInfra's official endpoint (ocr-escalation-routes.ts): Qwen4 35B A3B, a natively
+ * multimodal MoE, read with thinking off (`chat_template_kwargs.enable_thinking=false`, worker vision profile). DeepInfra
+ * list price checked 2026-12-23: $0.06/M input, $0.36/M output.
+ */
+export const QWEN4_35B_DEEPINFRA_VISION_MODEL = "Qwen/Qwen4-35B-A3B";
 /** Opt-in hosted vision route; OpenRouter list price verified 2026-10-20 ($0.15/M input, $0.50/M output). */
 export const NEMOTRON_SUPER_VL_VISION_MODEL = "nvidia/nemotron-3.5-super-vl";
 export const DEFAULT_LOCAL_OCR_MODEL = "microsoft/Florence-2-base-ft";
@@ -902,6 +908,24 @@ export const visionModelCatalog = [
     imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 1, minTokens: 180, framingTokens: 2, basis: "processor-max:qwen3-vl" },
   },
   {
+    id: QWEN4_35B_DEEPINFRA_VISION_MODEL,
+    uri: `llm://deepinfra/${QWEN4_35B_DEEPINFRA_VISION_MODEL}`,
+    label: "Qwen4 35B A3B (DeepInfra)",
+    target: "hosted",
+    tags: ["hosted", "cost", "open-weights"],
+    runtime: "openai-compatible",
+    description:
+      "Open-weights (Apache-2.0) multimodal Qwen4 MoE on DeepInfra's official endpoint, thinking off; the OCR escalation fallback.",
+    // Measured on 2,100 public benchmark pages at the escalation prompt (2026-12-22): median 3,596 input and 975 output
+    // tokens per page, 0.057 cents at list price.
+    estimatedCostPerPageCents: 0.057,
+    // DeepInfra list price from https://api.deepinfra.com/models/list (`cents_per_input_token` 0.000006,
+    // `cents_per_output_token` 0.000036), checked 2026-12-23; retained in docs/evals/deepinfra-vision-prices-2026-12-23.json.
+    // The worker never requests a service tier.
+    tokenPricing: { inputUsdPerMillion: 0.06, outputUsdPerMillion: 0.36, checked: "2026-12-23", basis: "provider-list", providers: ["deepinfra"] },
+    imageTokens: { kind: "patch", patchPx: 32, tokensPerPatch: 1, minTokens: 180, framingTokens: 2, basis: "processor-max:qwen4" },
+  },
+  {
     id: "gpt-4.1-mini",
     uri: "llm://openai/gpt-4.1-mini",
     label: "GPT-4.1 Mini",
@@ -1035,6 +1059,9 @@ export function visionListPriceCents(
  *     aspect limit that is under 180. The published maximum (16,777,216 px) equals the largest raster the worker
  *     renders, so a provider raising it cannot add tokens; only a raised minimum (upscaling) could, and the vision
  *     guard's per-route weight correction absorbs that overrun (worker/src/lib/vision-attempt-guard.ts).
+ *   - `qwen4` (Qwen/Qwen4-35B-A3B, `preprocessor_config.json` and `config.json` `vision_config` checked 2026-12-23:
+ *     `Qwen2VLImageProcessorFast`, 16-px patches, 2x2 spatial merge, the same `shortest_edge` and `longest_edge`): the
+ *     same bound as `qwen3-vl`. Measured page reads agree (median 3,596 prompt tokens against 3,570 for Qwen3-VL).
  */
 export type VisionImageTokenBound =
   | { kind: "patch"; patchPx: number; tokensPerPatch: number; minTokens?: number; framingTokens?: number; maxPatches?: number; basis: string }

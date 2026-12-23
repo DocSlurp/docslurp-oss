@@ -24,6 +24,7 @@ import {
   visionOutputCapForModel,
   visionReasoningEffort,
   visionReasoningParams,
+  visionChatTemplateParams,
   visionPromptKeyForModel,
   visionTemperature,
   visionModelProfile,
@@ -1470,6 +1471,8 @@ export async function runVisionRequest(args: {
         ...(directReasoning ?? {}),
         // Per-model routing restricted to providers measured to transcribe faithfully.
         ...(isOpenRouter ? openRouterProviderParams(args.model) : {}),
+        // A hybrid-thinking model's thinking switch, on a host's own OpenAI-compatible API only (DeepInfra).
+        ...(!isOpenRouter && !directOpenAi ? visionChatTemplateParams(args.model) : {}),
       };
       if (isOpenRouter && args.providerOnly?.length) {
         const own = (body as { provider?: Record<string, unknown> }).provider ?? {};

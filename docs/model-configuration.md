@@ -290,7 +290,7 @@ DeepSeek, MiMo and GLM weights are MIT; Luna is proprietary-hosted.
 A page read that fails or is refused steps down a fallback ladder before it keeps
 only its text: the same model on its pool route's other providers (inherited GLM
 reads only), then the vision pool's other automatic members (GPT-6 Luna on its
-US hosts, or on OpenAI's regional API when the worker attests OpenAI data residency), then the OCR pool's second-read models not already tried (Qwen3-VL). This covers the main vision
+US hosts, or on OpenAI's regional API when the worker attests OpenAI data residency), then the OCR pool's second-read models not already tried (Qwen4 35B A3B). This covers the main vision
 stage, document-map OCR, and deferred materialization. A configured project
 fallback takes precedence and is the only step. The primary of a page read with
 a ladder is sent with no transport retries, so a failing host costs one request
