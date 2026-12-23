@@ -102,8 +102,8 @@ export function textBodyPages(bodies: readonly string[]): number {
 /**
  * Where the spreadsheet extractor's appendix (office_markdown.py: formula source, then source context) starts. Each opens with a
  * heading followed by a prose line; a sheet section is its `## name` heading, table rows (`| ...`) and lines of text from lone
- * cells, whose leading `#` the extractor escapes, so no sheet name or cell can write a heading, produce these markers and move
- * the cut.
+ * cells. The extractor escapes a lone cell that opens like a heading, a table row or either prose line (office_markdown.py
+ * `paragraph`), so even a sheet named like an appendix heading cannot be followed by its prose and move the cut.
  */
 const SHEET_APPENDIX_MARKERS = [
   "\n## Spreadsheet formula source\n\nFormulas are source expressions.",
@@ -138,11 +138,11 @@ export function sheetCellTexts(markdown: string): string[] {
     return at < 0 ? markdown.length : at;
   }));
   const sheets: string[][] = [];
-  let tableRows = 0;
+  let headings = 0;
   for (const line of markdown.slice(0, cut).split(/\r?\n/)) {
     const heading = line.startsWith("## ");
     if (heading || sheets.length === 0) sheets.push([]);
-    if (heading) continue;
+    if (heading) { headings += 1; continue; }
     const cells = gfmRowCells(line);
     if (!cells) {
       // A lone cell above a table (a title or a note) is written as a line of text, not a table row: it is sheet text too.
@@ -152,10 +152,10 @@ export function sheetCellTexts(markdown: string): string[] {
     }
     if (cells.every((cell) => /^:?-{3,}:?$/.test(cell) || cell === "")) continue;
     const text = cells.filter(Boolean).join(" ").replace(/<br>/g, "\n");
-    if (text) { sheets[sheets.length - 1]!.push(text); tableRows += 1; }
+    if (text) sheets[sheets.length - 1]!.push(text);
   }
-  // Output with no table row at all is not sheet tables: the caller counts it by the text rule.
-  if (tableRows === 0) return [];
+  // Output with no sheet heading is not the spreadsheet extractor's sheets: the caller counts it by the text rule.
+  if (headings === 0) return [];
   return sheets.map((rows) => rows.join("\n")).filter((text) => text.trim() !== "");
 }
 

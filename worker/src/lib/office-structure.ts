@@ -114,7 +114,7 @@ function renumber(document: CanonicalDocument, blocks: CanonicalBlock[]): Canoni
 // ---------------------------------------------------------------------------------------------
 
 /** One table of a sheet, as the Markdown extractor writes it (scripts/xlsx_blocks.py): its header row, columns and data rows. */
-interface SheetTable { headerRow: number; firstCol: number; lastRow: number; dataRows: number[] }
+interface SheetTable { headerRow: number; firstCol: number; lastCol: number; lastRow: number; dataRows: number[] }
 interface SheetInfo { name: string; norm: string; firstRow: number; firstCol: number; headerRow: number; lastRow: number | null; dataRows: number[]; header: string[]; tables: SheetTable[] }
 /** Exact row numbers ride on every table block; beyond this a table is located as a whole instead. */
 const MAX_LOCATOR_ROWS = 50_000;
@@ -152,8 +152,8 @@ function readSheets(payload: unknown): SheetInfo[] {
       dataRows: s.truncated === true ? [] : Array.isArray(s.dataRows) ? s.dataRows.filter((n): n is number => typeof n === "number") : [],
       tables: s.truncated === true || !Array.isArray(s.tables) ? [] : s.tables.flatMap((raw): SheetTable[] => {
         const t = raw as Record<string, unknown>;
-        if (typeof t.headerRow !== "number" || typeof t.firstCol !== "number" || typeof t.lastRow !== "number" || !Array.isArray(t.dataRows)) return [];
-        return [{ headerRow: t.headerRow, firstCol: t.firstCol, lastRow: t.lastRow, dataRows: t.dataRows.filter((n): n is number => typeof n === "number") }];
+        if (typeof t.headerRow !== "number" || typeof t.firstCol !== "number" || typeof t.lastCol !== "number" || typeof t.lastRow !== "number" || !Array.isArray(t.dataRows)) return [];
+        return [{ headerRow: t.headerRow, firstCol: t.firstCol, lastCol: t.lastCol, lastRow: t.lastRow, dataRows: t.dataRows.filter((n): n is number => typeof n === "number") }];
       }) }];
   });
 }
@@ -172,6 +172,7 @@ export function enrichCanonicalDocumentWithXlsx(document: CanonicalDocument, pay
   // The sidecar lists each sheet's tables in the order the Markdown writes them: the nth table under a sheet's heading is its nth.
   const listed = sheets.some(s => s.tables.length > 0);
   const nextTable = new Map<string, number>();
+  const untrusted = new Set<string>();
   let current: SheetInfo | undefined;
   let placed = 0;
   const blocks = document.blocks.map((block): CanonicalBlock => {
@@ -189,7 +190,10 @@ export function enrichCanonicalDocumentWithXlsx(document: CanonicalDocument, pay
       if (!current) return block;
       const index = nextTable.get(current.name) ?? 0;
       const entry = current.tables[index];
-      if (!entry) return block;
+      if (!entry || untrusted.has(current.name)) return block;
+      // The nth table must be as wide as the nth sidecar table; if not, the two disagree about this sheet's tables, and
+      // no table of it is cited by row (a whole-sheet reading is safer than a citation to the wrong rows).
+      if (entry.lastCol - entry.firstCol + 1 !== table.header.length) { untrusted.add(current.name); return block; }
       nextTable.set(current.name, index + 1);
       placed++;
       // Row numbers are exact when the Markdown kept every row of the block; otherwise the table is located as a whole.

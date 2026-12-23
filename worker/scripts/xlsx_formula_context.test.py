@@ -86,6 +86,22 @@ class FormulaContextTests(unittest.TestCase):
         table = [line for line in module.render_formula_rows(rows).splitlines() if line.startswith('| S |')]
         self.assertEqual(table, ['| S | B2:C2 | =A2+1 |  |  |', '| S | B3:C3 | =A3+1 |  |  |', '| S | B5 | =A5+1 | 5 | n |', '| S | B6 | =$A$5+1 | 6 | n |'])
 
+    def test_sheet_names_and_whole_lines_never_merge_different_formulas(self):
+        rows = [['Summary', f'B{n}', f'=Q{n}!$B$5', str(n), 'n'] for n in range(1, 5)]
+        rows += [['Summary', 'C1', "='Q1 x'!B8", '1', 'n'], ['Summary', 'C2', "='Q2 x'!B9", '2', 'n']]
+        rows += [['Summary', 'F1', '=SUM(A:A)', '3', 'n'], ['Summary', 'G1', '=SUM(A:A)', '3', 'n'],
+                 ['Summary', 'H1', '=SUM(1:1)', '4', 'n'], ['Summary', 'H2', '=SUM(1:1)', '4', 'n']]
+        rows += [['Summary', 'D1', '=A1*2', '2', 'n'], ['Summary', 'D2', '=A2*2', '4', 'n']]
+        table = [line for line in module.render_formula_rows(rows).splitlines() if line.startswith('| Summary |')]
+        self.assertEqual(table, [
+            '| Summary | B1 | =Q1!$B$5 | 1 | n |', '| Summary | B2 | =Q2!$B$5 | 2 | n |',
+            '| Summary | B3 | =Q3!$B$5 | 3 | n |', '| Summary | B4 | =Q4!$B$5 | 4 | n |',
+            "| Summary | C1 | ='Q1 x'!B8 | 1 | n |", "| Summary | C2 | ='Q2 x'!B9 | 2 | n |",
+            '| Summary | F1 | =SUM(A:A) | 3 | n |', '| Summary | G1 | =SUM(A:A) | 3 | n |',
+            '| Summary | H1 | =SUM(1:1) | 4 | n |', '| Summary | H2 | =SUM(1:1) | 4 | n |',
+            '| Summary | D1:D2 | =A1*2 |  |  |',
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

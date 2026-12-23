@@ -70,7 +70,10 @@ def formula_context(filename):
     return render_formula_rows(rows)
 
 
-REFERENCE = re.compile(r"(?<![A-Za-z0-9_.])(\$?)([A-Z]{1,3})(\$?)([0-9]{1,7})(?![A-Za-z0-9_(])")
+REFERENCE = re.compile(r"(?<![A-Za-z0-9_.])(\$?)([A-Z]{1,3})(\$?)([0-9]{1,7})(?![A-Za-z0-9_(!])")
+# Quoted text and quoted sheet names stay verbatim; whole columns and rows (A:A, 1:1) have no fill pattern.
+QUOTED = re.compile(r"(\"[^\"]*\"|'(?:[^']|'')*')")
+WHOLE_LINE = re.compile(r"(?<![A-Za-z0-9_.$])\$?(?:[A-Z]{1,3}:\$?[A-Z]{1,3}|[0-9]{1,7}:\$?[0-9]{1,7})(?![A-Za-z0-9_(!])")
 CELL = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
 INTRO = ('\n\n## Spreadsheet formula source\n\nFormulas are source expressions. Cached values were stored by the workbook author; '
          'they have not been recalculated.')
@@ -85,13 +88,16 @@ def column_number(letters):
 
 def fill_pattern(expression, column, row):
     """The formula with each relative reference written as an offset from its own cell, so a formula filled down or across
-    reads the same in every cell of the fill. Text in double quotes is left alone."""
+    reads the same in every cell of the fill; None when it has no such pattern (a whole column or row is referenced).
+    Quoted text and quoted sheet names are left alone, and a sheet name (`Q1!`) is never read as a cell."""
     def relative(match):
         column_fixed, letters, row_fixed, digits = match.groups()
         return ('$' + letters if column_fixed else 'C[%d]' % (column_number(letters) - column)) + \
                ('$' + digits if row_fixed else 'R[%d]' % (int(digits) - row))
-    parts = expression.split('"')
-    return '"'.join(part if index % 2 else REFERENCE.sub(relative, part) for index, part in enumerate(parts))
+    parts = QUOTED.split(expression)
+    if any(WHOLE_LINE.search(part) for index, part in enumerate(parts) if index % 2 == 0):
+        return None
+    return ''.join(part if index % 2 else REFERENCE.sub(relative, part) for index, part in enumerate(parts))
 
 
 def formula_fills(rows):
@@ -107,6 +113,9 @@ def formula_fills(rows):
         column, row = column_number(match[1]), int(match[2])
         pattern = fill_pattern(expression, column, row)
         fill = None
+        if pattern is None:
+            fills.append({'sheet': sheet, 'first': reference, 'last': reference, 'formula': expression, 'cached': cached, 'kind': kind})
+            continue
         for direction, candidate in (('down', below.get((sheet, column))), ('across', beside.get((sheet, row)))):
             at = (column, row - 1) if direction == 'down' else (column - 1, row)
             if candidate and candidate['at'] == at and candidate['pattern'] == pattern and candidate['direction'] in (None, direction):

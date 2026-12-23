@@ -65,6 +65,25 @@ class NumberFormatTests(unittest.TestCase):
                     (1234.5, '[', '1234.5'), (1234.5, '"unterminated', '1234.5'), (1234.5, '0.' + '0' * 200, '1234.5'),
                     (3, 'h:mm', '3'), (datetime.timedelta(hours=30, minutes=5), '[h]:mm', '30:05:00')])
 
+    def test_general_with_colour_spacing_or_literals_shows_the_number(self):
+        self.check([(1234.5678, '[Red]General', '1234.5678'), (1234.5678, 'General_)', '1234.5678'),
+                    (1234.5678, '[$-409]General', '1234.5678'), (1234.5678, 'General "kg"', '1234.5678'),
+                    (1234.5678, '"$"General', '1234.5678'), (-5, '0;General', '-5')])
+
+    def test_zero_shows_only_what_zero_placeholders_force(self):
+        accounting = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)'
+        self.check([(0, accounting, '-'), (0, '_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)', '$-'),
+                    (0, '_-* #,##0.00_-;-* #,##0.00_-;_-* "-"??_-;_-@_-', '-'), (0, '#', ''), (0, '#,###', ''), (0.4, '#', ''),
+                    (0, '0', '0'), (0, '#,##0', '0'), (0, '0.00', '0.00')])
+
+    def test_commas_before_the_point_scale(self):
+        self.check([(1234567.891, '0,.0', '1234.6'), (1234567.891, '0,,.0', '1.2'), (1234567.891, '#,##0,.00', '1,234.57'),
+                    (1234567.891, '#,##0.00', '1,234,567.89')])
+
+    def test_engineering_notation_and_dateless_times_fall_back(self):
+        self.check([(123456789.125, '##0.0E+0', '123456789.125'), (datetime.time(9, 7), 'm/d/yyyy', '09:07:00'),
+                    (datetime.time(9, 7), 'h:mm', '9:07')])
+
     def test_hostile_codes_never_raise(self):
         rng = random.Random(11)
         alphabet = '0#?.,%E+-;"[]$_*\\@/ ymdhsAMP()e'

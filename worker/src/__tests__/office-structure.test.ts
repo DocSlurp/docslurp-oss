@@ -90,6 +90,7 @@ describe("sheet locators", () => {
     // Rows 1-2 are a title and a note, the first table is rows 4-6, a second table sits at C9:D11 (scripts/xlsx_blocks.py).
     const titled = { sheets: [{ name: "Arrears", csv: "Loan arrears report\n", firstRow: 1, firstCol: 1, lastRow: 11, lastCol: 4, headerRow: 1, dataRows: [2, 4, 5, 6, 9, 10, 11],
       tables: [{ headerRow: 4, firstCol: 1, lastCol: 2, lastRow: 6, dataRows: [5, 6] }, { headerRow: 9, firstCol: 3, lastCol: 4, lastRow: 11, dataRows: [10, 11] }] }] };
+    const misaligned = { sheets: [{ ...titled.sheets[0]!, tables: [{ headerRow: 1, firstCol: 1, lastCol: 3, lastRow: 3, dataRows: [2, 3] }, ...titled.sheets[0]!.tables] }] };
     const text = "## Arrears\n\nLoan arrears report\n\nUS dollars.\n\n| Product | Balance |\n| --- | --- |\n| New auto | $1,204.00 |\n| Used auto | $980.50 |\n\n| Month | Rate |\n| --- | --- |\n| Oct 24 | 2.5% |\n| Nov 24 | 2.8% |\n\n"
       + "## Spreadsheet formula source\n\nFormulas are source expressions.\n\n| Sheet | Cell | Formula |\n| --- | --- | --- |\n| Arrears | B6 | =B5-1 |";
     const chunks = buildCanonicalChunksFromDocument(enrichCanonicalDocumentWithXlsx(buildCanonicalDocumentFromMarkdown({ documentId: "a", text, pageCount: 1, extractor: "xlsx" }), titled), "a.xlsx", { maxChars: 4000 });
@@ -99,6 +100,11 @@ describe("sheet locators", () => {
     expect(at(c => c.tableGranularity === "row" && c.text.includes("Nov 24"))).toEqual({ kind: "sheet", sheetName: "Arrears", range: "C11:D11", headerRow: 9 });
     // The appendix table is not a sheet table: it takes no rows of the sheet above it.
     expect(at(c => c.tableGranularity === "row" && c.text.includes("=B5-1"))).not.toMatchObject({ kind: "sheet" });
+
+    // A sidecar table list that disagrees with the Markdown (a three-column first table) cites no row of that sheet.
+    const wrong = buildCanonicalChunksFromDocument(enrichCanonicalDocumentWithXlsx(buildCanonicalDocumentFromMarkdown({ documentId: "b", text, pageCount: 1, extractor: "xlsx" }), misaligned), "b.xlsx", { maxChars: 4000 });
+    expect(wrong.find(c => c.tableGranularity === "row" && c.text.includes("Used auto"))?.locator).not.toMatchObject({ range: expect.stringMatching(/^A\d/) });
+    expect(wrong.some(c => c.locator?.kind === "sheet" && /^[A-D](2|3)(:|$)/.test((c.locator as { range?: string }).range ?? ""))).toBe(false);
   });
 
   it("parses quoted CSV records", () => {

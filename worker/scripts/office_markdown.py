@@ -32,9 +32,11 @@ def cell(value):
     return text.replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "<br>")
 
 
-def gfm_table(rows):
-    """Rows (lists of strings) as a GFM table, the first row as its header. Empty when there are no rows."""
-    rows = [row for row in rows if any(c.strip() for c in row)]
+def gfm_table(rows, keep_empty_rows=False):
+    """Rows (lists of strings) as a GFM table, the first row as its header. Empty when there are no rows. A sheet keeps a
+    row whose cells all display as nothing (`keep_empty_rows`), so its rows stay the rows the locator sidecar counts."""
+    if not keep_empty_rows:
+        rows = [row for row in rows if any(c.strip() for c in row)]
     if not rows:
         return ""
     width = max(len(row) for row in rows)
@@ -126,39 +128,49 @@ def pptx_markdown(path):
     return "\n\f\n".join(pages)
 
 
+# The appendix opens with one of these headings and its prose line (lib/office-page-count.ts, the SDK's text-first copy):
+# a cell must never write that pair, whatever the sheet it sits on is called.
+APPENDIX_PROSE = ("Formulas are source expressions", "Source-authored metadata")
+
+
 def paragraph(value):
-    """A lone sheet cell (a title or note above a table) as one line of text. A leading `#` is escaped so no cell can
-    write a heading: sheet sections and the appendix are found by their headings (lib/office-page-count.ts)."""
+    """A lone sheet cell (a title or note above a table) as one line of text. Its first character is escaped when it could
+    open a block that is not a paragraph (a heading, a table row, a code fence, an HTML block), or when the text opens like
+    the appendix: sheet sections, tables and the appendix are found by their syntax (lib/office-page-count.ts,
+    lib/office-structure.ts), and no cell may forge one."""
     text = "" if value is None else str(value)
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip().replace("\n", "<br>")
-    return "\\" + text if text.startswith("#") else text
+    if text[:1] in ("#", "|", "`", "~", "<") or text.startswith(APPENDIX_PROSE):
+        return "\\" + text
+    return text
 
 
 def sheet_markdown(rows):
     """A sheet's rows as Markdown blocks (xlsx_blocks.py): title and note cells as lines of text, each table as one GFM
-    table whose header is its own first row. `rows` yields (displayed cells, has a non-text value) per non-empty row and
-    None for a run of empty rows."""
+    table whose header is its own first row. `rows` yields (displayed cells, filled columns, has a non-text value) per
+    non-empty row and None for a run of empty rows. "Filled" is the stored value, as xlsx_extract.py reads it, so a number
+    whose format displays nothing still holds its place and the blocks here are the blocks the locator sidecar lists."""
     from xlsx_blocks import MAX_LEAD_LINES, continues_table, lead_lines
     parts, block, table = [], [], None
 
     def flush_table():
         if table is not None:
-            markdown = gfm_table([[cell(c) for c in row[table["first"]:]] for row in table["rows"]])
+            markdown = gfm_table([[cell(c) for c in row[table["first"]:]] for row in table["rows"]], keep_empty_rows=True)
             if markdown:
                 parts.append(markdown)
 
     def close_block():
         nonlocal table
-        filled = [[i for i, c in enumerate(row) if c.strip()] for row, _ in block]
-        if any(filled):
-            cells = [row for row, _ in block]
-            first = min(columns[0] for columns in filled if columns)
-            if continues_table(table["first"] if table else None, first, len(cells), len(filled[0]), block[0][1]):
+        if block:
+            cells = [row for row, _, _ in block]
+            filled = [columns for _, columns, _ in block]
+            first = min(columns[0] for columns in filled)
+            if continues_table(table["first"] if table else None, first, len(cells), len(filled[0]), block[0][2]):
                 table["rows"] += cells
             else:
                 flush_table()
-                lead = lead_lines([(columns[0] if columns else -1, len(columns)) for columns in filled[:MAX_LEAD_LINES + 1]], first)
-                parts.extend(paragraph(row[first]) for row in cells[:lead])
+                lead = lead_lines([(columns[0], len(columns)) for columns in filled[:MAX_LEAD_LINES + 1]], first)
+                parts.extend(text for text in (paragraph(row[first]) for row in cells[:lead]) if text)
                 table = {"first": first, "rows": cells[lead:]} if cells[lead:] else None
         del block[:]
 
@@ -173,13 +185,14 @@ def sheet_markdown(rows):
 
 
 def sheet_rows(sheet, display):
-    """Each non-empty row as (cells as the sheet shows them, has a non-text value); None once for a run of empty rows."""
+    """Each non-empty row as (cells as the sheet shows them, filled columns, has a non-text value); None once for a run
+    of empty rows. A cell is filled when it stores a value (a string of only spaces is empty), as in xlsx_extract.py."""
     empty = True
     # Cells, not values_only: the number format applied to the stored value is what the sheet shows ("$1,234.50" and
     # "5.5%", not 1234.5 and 0.055). A chart sheet has no cells.
     for row in (sheet.iter_rows(min_row=1, min_col=1, max_col=MAX_SHEET_COLS) if hasattr(sheet, "iter_rows") else ()):
-        shown, last, has_value = [], 0, False
-        for index, c in enumerate(row, start=1):
+        shown, filled, has_value = [], [], False
+        for index, c in enumerate(row):
             value = c.value
             if value is None:
                 shown.append("")
@@ -192,11 +205,11 @@ def sheet_rows(sheet, display):
             else:
                 shown.append(display(value, c.number_format))
                 has_value = True
-            last = index
-        if last:
-            # Rows end at their last non-empty cell.
+            filled.append(index)
+        if filled:
+            # Rows end at their last filled cell.
             empty = False
-            yield shown[:last], has_value
+            yield shown[:filled[-1] + 1], filled, has_value
         elif not empty:
             # Empty rows are one break, however many there are: a stray cell far down the sheet must not become
             # thousands of empty table rows.

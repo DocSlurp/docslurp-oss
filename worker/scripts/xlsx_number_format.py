@@ -93,7 +93,10 @@ def tokens(section):
     while index < len(section):
         char = section[index]
         low = lower[index]
-        if char == '"':
+        if lower.startswith("general", index):
+            out.append(("general", ""))
+            index += 7
+        elif char == '"':
             end = section.find('"', index + 1)
             if end < 0:
                 return None
@@ -169,7 +172,9 @@ def compiled(code):
         return None, ()
     first = parsed[0]
     if first == [("general", "")]:
-        return "general", ()
+        return "general", ()        # also "[Red]General", "General_)", "[$-409]General"
+    if any(kind == "general" for section in parsed for kind, _ in section):
+        return None, ()             # General next to literals or in a later section: the plain value
     if any(kind in ("date", "ampm") for kind, _ in first):
         if any(kind in ("digit", "exp", "percent", "text") for kind, _ in first):
             # a digit after seconds is fractional seconds; anything else mixes dates and numbers
@@ -219,6 +224,12 @@ def number_spec(section):
     whole, fraction = mask[:point], mask[point + 1:]
     if any(kind == "comma" for kind, _ in fraction):
         return None
+    # Commas right before the point scale by 1,000 each ("0,.0", "#,##0,.00"), as trailing ones do.
+    while whole and whole[-1][0] == "comma" and point < len(mask):
+        scale += 1
+        whole = whole[:-1]
+    if exponent is not None and sum(1 for kind, _ in whole if kind == "digit") > 1:
+        return None                 # engineering notation ("##0.0E+0") groups the exponent in threes: not rendered here
     grouping = any(kind == "comma" for kind, _ in whole)
     zeros = sum(1 for kind, text in whole if kind == "digit" and text == "0")
     allowed = len(fraction)
@@ -286,8 +297,10 @@ def render_number(value, spec, negative_sign):
     if grouping and len(whole) > 3:
         head = len(whole) % 3
         whole = ",".join(([whole[:head]] if head else []) + [whole[i:i + 3] for i in range(head, len(whole), 3)])
+    # Only `0` placeholders force a digit: `#` and `?` show nothing for a value that rounds to zero, and the zero section
+    # of an accounting format ("-"??) shows its dash alone.
     text = whole + ("." + fraction if fraction else "")
-    return ("-" if negative_sign else "") + prefix + (text or "0") + suffix
+    return ("-" if negative_sign else "") + prefix + text + suffix
 
 
 def render_date(value, section):
@@ -361,6 +374,8 @@ def display(value, code):
             return plain(value)
         kind, sections = compiled(code)
         if kind == "date":
+            if isinstance(value, datetime.time) and any(kind == "date" and text[0] in "yd" for kind, text in sections[0]):
+                return plain(value)     # a time of day has no calendar date to show
             if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
                 return shown_date(value, sections[0])
             return plain(value)

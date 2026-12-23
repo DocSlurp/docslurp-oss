@@ -123,6 +123,18 @@ describe("measureExtractedPages: counts from the extractor's own output", () => 
     expect(measureExtractedPages("office-excel", "xlsx", above)).toEqual(measureExtractedPages("office-excel", "xlsx", inside));
   });
 
+  it("bills a notes-only workbook by its sheet text, never by its appendix", () => {
+    const appendix = "\n\n## Office source context\n\nSource-authored metadata and structural context; links were not fetched, charts were not rendered, and formulas were not recalculated.\n\n| Kind | Source location | Value |\n| --- | --- | --- |\n" +
+      Array.from({ length: 3_000 }, (_, index) => `| defined name | Name${index} | Sheet!$A$${index} |`).join("\n");
+    expect(measureExtractedPages("office-excel", "xlsx", `## Notes\n\nSee the MVIDIA export manifest.${appendix}`)).toEqual({ pages: 1, method: "sheet-rows" });
+  });
+
+  it("is not cut short by an escaped appendix sentence under a sheet named like the appendix", () => {
+    const rows = Array.from({ length: 1_200 }, (_, index) => `| value ${index} | ${index} |`).join("\n");
+    const book = `## Cover\n\nMVIDIA\n\n## Spreadsheet formula source\n\n\\Formulas are source expressions.\n\n| k | v |\n| --- | --- |\n${rows}`;
+    expect(measureExtractedPages("office-excel", "xlsx", book)!.pages).toBeGreaterThanOrEqual(21);
+  });
+
   it("does not bill the formula and source-context appendix as sheet text", () => {
     const appendix = "\n\n## Spreadsheet formula source\n\nFormulas are source expressions. Cached values were stored by the workbook author; they have not been recalculated.\n\n| Sheet | Cell | Formula | Cached value | XLSX value type |\n| --- | --- | --- | --- | --- |\n" +
       Array.from({ length: 5_000 }, (_, index) => `| S | A${index} | =B${index}*2 | ${index} | n |`).join("\n");

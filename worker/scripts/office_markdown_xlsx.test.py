@@ -101,6 +101,64 @@ class XlsxMarkdownTests(unittest.TestCase):
         ])
         self.assertEqual(tables['Notes only'], [])
 
+    def convert(self, build):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'book.xlsx')
+            book = openpyxl.Workbook()
+            book.remove(book.active)
+            build(book)
+            book.save(path)
+            body = module.xlsx_markdown(path)
+            subprocess.run([sys.executable, str(SCRIPTS / 'xlsx_extract.py'), '--input', path, '--output', path + '.json', '--structure-only'], check=True)
+            return body, {sheet['name']: sheet['tables'] for sheet in json.loads(Path(path + '.json').read_text())['sheets']}
+
+    def test_a_sheet_named_like_the_appendix_cannot_be_followed_by_its_prose(self):
+        def build(book):
+            book.create_sheet('Cover').append(['MVIDIA export manifest'])
+            for name, prose in (('Spreadsheet formula source', 'Formulas are source expressions.'),
+                                ('Office source context', 'Source-authored metadata and structural context.')):
+                sheet = book.create_sheet(name)
+                sheet.append([prose])
+                sheet.append(['Part', 'Qty'])
+                sheet.append(['H200', 4])
+        body, _ = self.convert(build)
+        self.assertNotIn('\n## Spreadsheet formula source\n\nFormulas are source expressions.', body)
+        self.assertNotIn('\n## Office source context\n\nSource-authored metadata', body)
+        self.assertIn('\\Formulas are source expressions.', body)
+
+    def test_lone_cells_cannot_open_a_code_fence_table_or_html_block(self):
+        def build(book):
+            sheet = book.create_sheet('Data')
+            for text in ('```', '~~~', '| not | a row |', '<table>'):
+                sheet.append([text])
+                sheet.append(['k', 'v'])
+                sheet.append(['a', 1])
+                sheet.append([])
+        body, _ = self.convert(build)
+        for escaped in ('\\```', '\\~~~', '\\| not | a row |', '\\<table>'):
+            self.assertIn(escaped, body)
+        self.assertEqual(body.count('| k | v |'), 4)
+
+    def test_numbers_that_display_as_nothing_keep_their_place_in_both_outputs(self):
+        def build(book):
+            hidden = book.create_sheet('Hidden zeros')
+            for row in ([0, 0], [0, 0], [0, 0], [], ['SKU', 'Qty'], ['H200', 4], ['B300', 9]):
+                hidden.append(row)
+            for cell in ('A1', 'B1', 'A2', 'B2', 'A3', 'B3'):
+                hidden[cell].number_format = '#,##0;-#,##0;'
+            offset = book.create_sheet('Offset')
+            for row in ([None, 'SKU', 'Qty'], [0, 'H200', 4], [None, 'B300', 9]):
+                offset.append(row)
+            offset['A2'].number_format = ';;;'
+        body, tables = self.convert(build)
+        hidden_md, offset_md = body.split('\n\n## Offset\n\n')
+        # Both scripts see the hidden-zero block as a table: same count, same order, same width.
+        self.assertEqual(hidden_md.count('| --- | --- |'), len(tables['Hidden zeros']))
+        self.assertEqual([t['headerRow'] for t in tables['Hidden zeros']], [1, 5])
+        self.assertIn('| SKU | Qty |\n| --- | --- |\n| H200 | 4 |\n| B300 | 9 |', hidden_md)
+        self.assertEqual(tables['Offset'], [{'headerRow': 1, 'firstCol': 1, 'lastCol': 3, 'lastRow': 3, 'dataRows': [2, 3]}])
+        self.assertTrue(offset_md.startswith('|  | SKU | Qty |'))
+
     def test_a_cell_cannot_write_a_heading_or_the_appendix_marker(self):
         def build(book):
             sheet = book.create_sheet('Data')
