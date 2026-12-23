@@ -1,3 +1,4 @@
+import { ProviderRetryableError } from "../lib/provider-retry.js";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -103,9 +104,12 @@ async function run(): Promise<{ status: string; failure_count: number }> {
 }
 
 describe("sandbox infrastructure failures retry the stage without failing the document (real-Modal F5)", () => {
-  it("drains already running peers and stops new dispatch on wrapped OCR interruptions", async () => {
+  it.each([
+    ["interruption", new OcrInfrastructureError("VM unavailable")],
+    ["throttled", new ProviderRetryableError("rate limited", "embedding", 429, 1000, 5)],
+  ] as const)("drains active peers and stops new dispatch on wrapped %s errors", async (classification, cause) => {
     const docs = ["a", "b", "c", "d", "queued"].map(id => ({ id } as Document));
-    const error = new Error("stage", { cause: new OcrInfrastructureError("VM unavailable") });
+    const error = new Error("stage", { cause });
     const started: string[] = [];
     const completed: string[] = [];
     const result = runDocuments(docs, 4, async ({ id }) => {
@@ -117,7 +121,7 @@ describe("sandbox infrastructure failures retry the stage without failing the do
     await expect(result).rejects.toBe(error);
     expect(started).toEqual(["a", "b", "c", "d"]);
     expect(completed).toEqual(["b", "c", "d"]);
-    expect(runtime(1).classifyError(error)).toBe("interruption");
+    expect(runtime(1).classifyError(error)).toBe(classification);
   });
 
   it("preserves teardown precedence and leaves deterministic input failures alone", async () => {

@@ -263,3 +263,29 @@ it.each(["interruption", "completion"])("clears previous failure through restart
   expect(row?.failure).toBeNull();
   expect(row?.status).toBe(ending === "completion" ? "completed" : "failed");
 });
+
+it("resumes every in-flight embedding checkpoint after provider throttling", async () => {
+  const run = "embed-throttle";
+  await seedRun(run);
+  const ids = [run + "-bad", run + "-mid"];
+  await withStore(async store => {
+    const state = await loadRunState(store, run, { adoptCurrentExecution: true });
+    await store.startRunStage(state, "embed");
+    for (const id of ids) await store.startDocumentStage(state, id, "embed");
+    expect(await store.failRunStage(state, "embed", "provider 429", {
+      countFailure: false, preserveProcessingDocuments: true,
+    })).toBe(0);
+    for (const id of ids) expect(state.documentStages.get(id)?.get("embed")?.status).toBe("processing");
+  });
+  await withStore(async store => {
+    const retry = await loadRunState(store, run, { adoptCurrentExecution: true });
+    await store.startRunStage(retry, "embed");
+    for (const id of ids) {
+      expect(retry.documentStages.get(id)?.get("embed")?.status).toBe("processing");
+      await store.startDocumentStage(retry, id, "embed");
+      await store.completeDocumentStage(retry, id, "embed", "s3://result", {});
+    }
+  });
+  const rows = await db.query("select status from document_run_stage_states where run_id=$1", [run]);
+  expect(rows.rows).toEqual([{ status: "completed" }, { status: "completed" }]);
+});

@@ -319,6 +319,22 @@ describe("Stage Execution", () => {
     expect(billableCents(compute[0]!)).toBe(0);
   });
 
+  it("keeps in-flight documents retryable when a provider throttles the stage", async () => {
+    const store = new FakeStore();
+    const failure = vi.spyOn(store, "failRunStage");
+    const execution = createStageExecution({
+      store,
+      config,
+      stages: [stage("embed", async () => { throw new Error("provider 429"); })],
+    });
+    await expect(execution.runStage(input("embed"), {
+      ...runtime().runtime, classifyError: () => "throttled",
+    })).rejects.toThrow("provider 429");
+    expect(failure).toHaveBeenCalledWith(expect.anything(), "embed", "provider 429", {
+      countFailure: false, preserveProcessingDocuments: true,
+    });
+  });
+
   it("leaves the stage resumable when the worker is interrupted", async () => {
     const store = new FakeStore();
     const execution = createStageExecution({
