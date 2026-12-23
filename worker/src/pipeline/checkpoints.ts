@@ -1,3 +1,4 @@
+import { findProviderRetryableError } from "../lib/provider-retry.js";
 import { errorCauseCode, findOcrInfrastructureError, ocrInfrastructureExhausted, ocrOutageDegraded } from "../ocr/infrastructure-error.js";
 import { cleanOcrCheckpoint } from "../ocr/checkpoint.js";
 import { trustedDocumentFailure } from "../lib/trusted-document-failure.js";
@@ -73,7 +74,7 @@ export async function runDocuments<T>(
         // documents, and keep unrelated failures on their normal path. A teardown failure
         // ends the activity at once: this worker's processes may still be running.
         if (findCommandTeardownError(error) || latchedTeardownError()) throw error;
-        if (!findOcrInfrastructureError(error) && !findSandboxInfrastructureError(error)) throw error;
+        if (!findOcrInfrastructureError(error) && !findSandboxInfrastructureError(error) && !findProviderRetryableError(error)) throw error;
         interrupted ??= { error };
       } finally {
         leave?.();

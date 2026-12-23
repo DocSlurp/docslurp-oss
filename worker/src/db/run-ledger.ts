@@ -1812,7 +1812,7 @@ export class PostgresRunLedger implements CheckpointStore {
     state: WorkflowState,
     stage: string,
     message: string,
-    options: { countFailure?: boolean } = {},
+    options: { countFailure?: boolean; preserveProcessingDocuments?: boolean } = {},
   ): Promise<number> {
     const increment = options.countFailure === false ? 0 : 1;
     // Only the run's own execution fails its stage and the documents in flight in it: a superseded execution's late failure
@@ -1834,10 +1834,12 @@ export class PostgresRunLedger implements CheckpointStore {
           )
       returning coalesce((stats->>'ordinaryFailures')::int, 0) as ordinary_failures
     `,
-      ...failProcessingDocumentStagesStatements(client, state.run.id, stage, message, client`true`),
+      ...failProcessingDocumentStagesStatements(client, state.run.id, stage, message,
+        options.preserveProcessingDocuments ? client`false` : client`true`),
     ] as const)).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
 
-    for (const stages of state.documentStages.values()) {
+    // A provider throttle leaves unfinished checkpoints resumable on the next attempt.
+    for (const stages of options.preserveProcessingDocuments ? [] : state.documentStages.values()) {
       const stageState = stages.get(stage);
       if (stageState?.status !== "processing") {
         continue;

@@ -39,7 +39,7 @@ export interface CheckpointStore {
     options?: { readControlState?: boolean },
   ): Promise<{ controlRequested?: boolean } | void>;
   /** Returns the stage's ordinary failure total when the store tracks it. */
-  failRunStage(state: WorkflowState, stage: string, message: string, options?: { countFailure?: boolean }): Promise<number | void>;
+  failRunStage(state: WorkflowState, stage: string, message: string, options?: { countFailure?: boolean; preserveProcessingDocuments?: boolean }): Promise<number | void>;
   /**
    * Starts a document stage under a fresh attempt token (WorkflowState.stageAttemptTokens). A completed stage is reopened only
    * with reopenCompleted, and only the completion this state read: anything else is a StaleExecutionError.
