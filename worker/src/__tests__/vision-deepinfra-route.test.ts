@@ -7,6 +7,7 @@ import {
   DEEPINFRA_VISION_BASE_URL,
   OPENROUTER_BASE_URL,
   QWEN3_VL_30B_DEEPINFRA_VISION_MODEL,
+  QWEN4_35B_DEEPINFRA_VISION_MODEL,
   resolveVisionRoute,
   visionConfigSchema,
   visionImageTokens,
@@ -214,9 +215,19 @@ describe("DeepInfra vision requests", () => {
     expect(JSON.stringify(call.headers)).not.toContain("or-key");
     expect(JSON.stringify(call.headers)).not.toContain("sk-test");
     expect(call.body.model).toBe(MODEL);
-    for (const key of ["provider", "max_price", "reasoning", "transforms", "models"]) expect(call.body, key).not.toHaveProperty(key);
+    for (const key of ["provider", "max_price", "reasoning", "transforms", "models", "chat_template_kwargs"]) expect(call.body, key).not.toHaveProperty(key);
     expect(result).toMatchObject({ inputTokens: 2_179, outputTokens: 746, usageSource: "provider", route: { provider: "deepinfra", model: MODEL, billing: "deepinfra", baseUrl: DEEPINFRA_VISION_BASE_URL } });
     expect(result.costCents).toBeCloseTo(0.077, 10);
+  });
+
+  it("turns Qwen4's thinking off on DeepInfra's own API, and never sends the switch through OpenRouter", async () => {
+    stubFetch({ prompt_tokens: 3_596, completion_tokens: 975 });
+    const result = await read(visionConfigSchema.parse({ modelUri: `llm://deepinfra/${QWEN4_35B_DEEPINFRA_VISION_MODEL}` }));
+    expect(calls[0]!.url).toBe("https://api.deepinfra.com/v1/openai/chat/completions");
+    expect(calls[0]!.body).toMatchObject({ model: QWEN4_35B_DEEPINFRA_VISION_MODEL, chat_template_kwargs: { enable_thinking: false } });
+    expect(calls[0]!.body).not.toHaveProperty("reasoning");
+    expect(priceVisionServedUsage(result.route, cfg, result)).toBeCloseTo(visionListPriceCents(QWEN4_35B_DEEPINFRA_VISION_MODEL, { inputTokens: 3_596, outputTokens: 975 })!, 12);
+    expect(visionListPriceCents(QWEN4_35B_DEEPINFRA_VISION_MODEL, { inputTokens: 1_000_000, outputTokens: 1_000_000 })).toBeCloseTo(42, 10);
   });
 
   it("without a reported charge, leaves the tokens to be priced at list on the served route", async () => {

@@ -120,7 +120,7 @@ covers (for example Hebrew, Bengali, Tamil) are read by `multi` and always escal
 After a `vm` or `local` read, some pages get an extra hosted read: degraded and low-confidence pages, pages read with
 the Arabic or Devanagari (Hindi) recogniser, and pages in a script no recogniser covers.
 
-- The reader is `DOCSLURP_OCR_ESCALATION_MODEL`, default `llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct`.
+- The readers are GLM 5.3 Flash, then Qwen4 35B A3B on DeepInfra (below). `DOCSLURP_OCR_ESCALATION_MODEL` names one reader instead.
 - `DOCSLURP_OCR_ESCALATION=on` turns it on; it is off unless set. The model must be a hosted, priced route
   (DeepInfra, OpenRouter or OpenAI); a local or private one is refused.
 - It has its own per-document page budget (`DOCSLURP_OCR_ESCALATION_MAX_PAGES`, default 25), its own ledger entries,
@@ -446,7 +446,8 @@ runs on per-read pricing (started earlier, or with `DOCSLURP_OPTION_PAGE_PRICING
   add no Vision pages), and an escalation that returned no text charges nothing more (the page stays Scan); its usage
   is still recorded.
 - Escalation readers, tried in order: GLM 5.3 Flash on OpenRouter, restricted to Wafer's US endpoint and only when it
-  is listed at or under the request's price ceiling (`max_price`), then Qwen3-VL 30B A3B on DeepInfra (US-hosted).
+  is listed at or under the request's price ceiling (`max_price`), then Qwen4 35B A3B on DeepInfra (US-hosted), read with
+  thinking off.
   Both send pages only to US-hosted endpoints. Each is checked on its own before it is
   used; when no host can serve a reader under its ceiling, the next one is tried, and with none left the page keeps its
   OCR read (recorded as skipped). `DOCSLURP_OCR_ESCALATION_MODEL` names a single reader instead.
@@ -574,7 +575,7 @@ not install unstructured at all; it comes with the `unstructured` vendor bundle.
 | `DOCSLURP_OCR_PYTHON` | `/opt/docslurp/ocr-venv/bin/python3` | OCR venv interpreter (`local`). |
 | `DOCSLURP_OCR_MODEL_DIR` | `/opt/docslurp/ocr-models` | Directory holding the pinned models (`local`). |
 | `DOCSLURP_OCR_ESCALATION` | off | `on` to enable escalation reads. |
-| `DOCSLURP_OCR_ESCALATION_MODEL` | `llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct` | Hosted reader for escalation and `hosted` mode. |
+| `DOCSLURP_OCR_ESCALATION_MODEL` | unset: `llm://openrouter/z-ai/glm-5.3-flash`, then `llm://deepinfra/Qwen/Qwen4-35B-A3B` | Hosted reader for escalation and `hosted` mode. |
 | `DOCSLURP_OCR_ESCALATION_MAX_PAGES` | `25` | Hosted reads per document. |
 | `DOCSLURP_OCR_ESCALATION_MAX_ATTEMPTS` | pages + a fifth (`30`) | Hosted requests per document, every page and retry included, counted in the durable vision attempt ledger. |
 | `DOCSLURP_OCR_PAGE_READER` | `off` | `escalation` or `all` to read pages with the page image reader plugin first, or a tier word (`fastest`, `balanced`, `smart`) resolved by the OCR route options (see [Page reader](#page-reader)). |

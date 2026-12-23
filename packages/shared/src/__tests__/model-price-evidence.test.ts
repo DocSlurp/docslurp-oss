@@ -26,7 +26,7 @@ const hostSetRouteEvidence = JSON.parse(readFileSync(new URL("../../../../docs/e
   endpoints: Record<string, { tag: string; pricing: { prompt: string; completion: string } }[]>;
 };
 /** DeepInfra's /models/list pricing for vision routes priced from a direct provider's list (`basis: "provider-list"`). */
-const deepInfraEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/deepinfra-vision-prices-2026-11-04.json", import.meta.url), "utf8")) as {
+const deepInfraEvidence = JSON.parse(readFileSync(new URL("../../../../docs/evals/deepinfra-vision-prices-2026-12-23.json", import.meta.url), "utf8")) as {
   models: { model_name: string; pricing: { cents_per_input_token: number; cents_per_output_token: number } }[];
 };
 /** OpenAI's own list price and data-residency uplift for vision routes on OpenAI's regional API (`provider-list`, `openai`). */

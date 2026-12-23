@@ -17,7 +17,7 @@
  * over with only these defaults. Prices, margins and multipliers are not part of a pool: the margin gate asks the
  * pricing provider at call time.
  *
- * Every member has a stable, public-safe id, `<capability>.<kind>.<engine>.<region>` (`ocr.llm.qwen3-vl-30b-a3b+deepinfra.us`,
+ * Every member has a stable, public-safe id, `<capability>.<kind>.<engine>.<region>` (`ocr.llm.qwen4-35b-a3b+deepinfra.us`,
  * `text.service.vm-pdf.us`), that is stamped wherever a member serves a page (read results, usage metadata), so a
  * per-page extract record can say what produced it. It never names a private fork, a host credential or a price.
  */
@@ -219,15 +219,15 @@ function llmMember(spec: {
 }
 
 const GLM_WAFER_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261116-glm-wafer";
-const QWEN_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261114-gpu-tier";
+const QWEN_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261223-qwen4-deepinfra";
 const US_HOSTS_RUN = "tier-benchmark-v1/page-ocr/development/dev-page-ocr-20261204-luna-us-pareto-particle";
 
 /** Engine labels of the OCR second-read routes, by OCR route option id (OCR_ESCALATION_ROUTES). */
 const SECOND_READ_MEASUREMENTS: Readonly<Record<string, { engine: string; quality: PoolMeasurement | null; pagesPerDollar: PoolMeasurement | null }>> = {
   // Pinned wafer/us, markdown-transcription (the escalation prompt): composite 0.932 (text 0.918, tables 0.927, math 1.000).
   "scan-ocr/hosted-escalation-glm": { engine: "glm-5.3-flash+wafer", quality: { value: 0.932, evalRef: GLM_WAFER_RUN }, pagesPerDollar: { value: 3454, evalRef: GLM_WAFER_RUN } },
-  // Production route and prompt: composite 0.913 (text 0.922, tables 0.874, math 0.989).
-  "scan-ocr/hosted-escalation": { engine: "qwen3-vl-30b-a3b+deepinfra", quality: { value: 0.913, evalRef: QWEN_RUN }, pagesPerDollar: null },
+  // Production route and prompt, thinking off: composite 0.943 (text 0.935, tables 0.925, math 1.000), 2,317 pages per $1.
+  "scan-ocr/hosted-escalation": { engine: "qwen4-35b-a3b+deepinfra", quality: { value: 0.943, evalRef: QWEN_RUN }, pagesPerDollar: { value: 2317, evalRef: QWEN_RUN } },
 };
 
 /** The OCR second-read members: the escalation routes, in order, each its own member. */

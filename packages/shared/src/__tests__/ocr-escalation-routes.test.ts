@@ -22,10 +22,10 @@ function installUpgradeValue() {
 
 describe("OCR escalation readers", () => {
   it("tries GLM under its price ceiling on its measured US and EU hosts first, then Qwen; a configured model keeps only its own routes", () => {
-    expect(OCR_ESCALATION_ROUTES.map((route) => route.model)).toEqual(["llm://openrouter/z-ai/glm-5.3-flash", "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    expect(OCR_ESCALATION_ROUTES.map((route) => route.model)).toEqual(["llm://openrouter/z-ai/glm-5.3-flash", "llm://deepinfra/Qwen/Qwen4-35B-A3B"]);
     expect(ocrEscalationRoutes("llm://openrouter/z-ai/glm-5.3-flash").map((route) => route.optionId)).toEqual(["scan-ocr/hosted-escalation-glm"]);
     expect(ocrEscalationRoutes(null)).toBe(OCR_ESCALATION_ROUTES);
-    expect(ocrEscalationRoutes("llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct").map((route) => route.optionId)).toEqual(["scan-ocr/hosted-escalation"]);
+    expect(ocrEscalationRoutes("llm://deepinfra/Qwen/Qwen4-35B-A3B").map((route) => route.optionId)).toEqual(["scan-ocr/hosted-escalation"]);
     expect(ocrEscalationRoutes("llm://openrouter/some/model")).toEqual([{ optionId: "scan-ocr/hosted-escalation-configured", model: "llm://openrouter/some/model", priceCeiling: null }]);
     // The capped reader sends pages only to hosts whose region is stated; a second reader keeps escalation available.
     expect(OCR_ESCALATION_ROUTES[0]!.priceCeiling!.hosts).toEqual([...VISION_GLM_HOSTS]);

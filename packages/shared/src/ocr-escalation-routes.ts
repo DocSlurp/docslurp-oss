@@ -13,7 +13,10 @@
  *   ceiling, OpenRouter refuses the request (nothing billed) and the next reader is tried.
  * - (Morph's US endpoint was the second GLM host until it stopped listing GLM 5.3 Flash, 2026-12-03/04; the GLM route
  *   above now spans every measured GLM host under the best band.)
- * - Qwen3-VL 30B A3B on DeepInfra's own API, at its list price.
+ * - Qwen4 35B A3B on DeepInfra's own API, at its list price, thinking off. It replaced Qwen3-VL 30B A3B on 2026-12-23:
+ *   on the same 2,100 public benchmark pages and prompt it scored 4.7 points higher on OmniDocBench, failed 7 pages
+ *   against 43, read about 1.9x as many pages per $1 and answered in a quarter of the time, and read every Arabic,
+ *   Farsi and Hindi spot-check page.
  *
  * Each route is one member of the `ocr` capability pool's second-read stage (capability-pools.ts), in this order.
  */
@@ -21,7 +24,7 @@ import { visionAutomaticRoute, type AutomaticCallRoute } from "./automatic-call-
 import { GLM_53_FLASH_HOST_SET, liveVisionHostRoute, visionBandCeiling, visionHostSet, visionLiveHostsEnabled } from "./vision-host-sets.js";
 
 export const OCR_ESCALATION_GLM_MODEL = "llm://openrouter/z-ai/glm-5.3-flash";
-export const OCR_ESCALATION_QWEN_MODEL = "llm://deepinfra/Qwen/Qwen3-VL-30B-A3B-Instruct";
+export const OCR_ESCALATION_QWEN_MODEL = "llm://deepinfra/Qwen/Qwen4-35B-A3B";
 
 /** A per-request price ceiling: USD per million prompt and completion tokens, USD per image, and the hosts allowed. */
 export interface OcrEscalationPriceCeiling {

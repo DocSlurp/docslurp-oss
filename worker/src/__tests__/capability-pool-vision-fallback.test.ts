@@ -204,8 +204,8 @@ describe("vision capability pool: the deployment's default fallback", () => {
     lunaDown = true;
     installTestPricing({ automaticCallValueUsd: () => 1 });
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
-    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "ocr.llm.qwen3-vl-30b-a3b+deepinfra.us" } });
-    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Page", poolMemberId: "ocr.llm.qwen4-35b-a3b+deepinfra.us" } });
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen4-35B-A3B"]);
   });
 
   // Owner 2026-12-09: the default read is never limited to one host. Sent at GLM's list price, it reaches every
@@ -239,7 +239,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
     const { result } = await readPage({ pageRead: true, visionModelFromProfile: true }, defaultVisionConfig);
     expect(result).toBeInstanceOf(VisionLadderExhaustedError);
     expect(shouldFailOpenVisionError(result)).toBe(true);
-    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen3-VL-30B-A3B-Instruct"]);
+    expect(bodies.map((body) => body.model)).toEqual(["z-ai/glm-5.3-flash", "openai/gpt-6-luna", "Qwen/Qwen4-35B-A3B"]);
   });
 
   it("serves the inherited default from GLM's other hosts when its profile is refused on margin (no drop to text)", async () => {
