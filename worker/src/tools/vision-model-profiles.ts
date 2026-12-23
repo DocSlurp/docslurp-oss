@@ -153,11 +153,6 @@ export interface VisionModelProfile {
    * never changes how the same model reasons in chat. Models without one fall back to `openRouterReasoningParams`.
    */
   reasoning?: OpenRouterReasoning;
-  /**
-   * `chat_template_kwargs` sent on an OpenAI-compatible host's own API (DeepInfra), never on OpenRouter or OpenAI's API:
-   * how a hybrid-thinking open-weights model is told not to reason (`{ enable_thinking: false }`).
-   */
-  chatTemplateKwargs?: Readonly<Record<string, boolean | string | number>>;
   /** OpenAI-style `image_url.detail` sent with the page image. Unset sends no `detail`. */
   imageDetail?: "low" | "high" | "auto";
   /**
@@ -196,10 +191,6 @@ export interface VisionModelImageLimits {
 
 /** Add a model with one entry; add a template to `visionPromptTemplates` only if it needs a new prompt. */
 export const VISION_MODEL_PROFILES: Readonly<Record<string, VisionModelProfile>> = {
-  // The OCR escalation fallback on DeepInfra's own API (ocr-escalation-routes.ts). Qwen4 thinks by default; DeepInfra takes
-  // `chat_template_kwargs.enable_thinking=false` with an image and then returns no reasoning (2,100 public benchmark pages,
-  // 2026-12-22: median 975 output tokens, 7.9 s). The escalation prompt (markdown-transcription) is set by the reader.
-  "Qwen/Qwen4-35B-A3B": { chatTemplateKwargs: { enable_thinking: false } },
   // Routing-only profiles (2026-11-17): models a project may choose for page reads, kept to hosts with a stated US or EU
   // region (capability-pools.ts poolHostRegion; docs/evals/vision-route-prices-2026-11-17.json); requests otherwise generic.
   // Haiku: untagged and global endpoints may process anywhere. Composite 0.936 (Bedrock us-east-1) and 0.933 (Vertex us)
@@ -375,9 +366,20 @@ export function postProcessVisionText(model: string | undefined, text: string, p
   return prompt?.includes(FORMULA_INSTRUCTIONS) ? separateDisplayNumbers(markdown) : markdown;
 }
 
-/** Request-body fragment with the profile's `chat_template_kwargs`, or nothing. Only for an OpenAI-compatible host's own API. */
-export function visionChatTemplateParams(model: string | undefined): { chat_template_kwargs?: Record<string, boolean | string | number> } {
-  const kwargs = visionModelProfile(model)?.chatTemplateKwargs;
+/**
+ * `chat_template_kwargs` for models read on a host's own OpenAI-compatible API (DeepInfra), never sent to OpenRouter or
+ * OpenAI's API. Kept apart from VISION_MODEL_PROFILES, whose keys are OpenRouter models with OpenRouter host allowlists.
+ * - Qwen4 35B A3B, the OCR escalation fallback (ocr-escalation-routes.ts), thinks by default; DeepInfra takes
+ *   `enable_thinking=false` with an image and then returns no reasoning (2,100 public benchmark pages, 2026-12-22: median
+ *   975 output tokens, 7.9 s). The escalation prompt (markdown-transcription) is set by the reader.
+ */
+const DIRECT_HOST_CHAT_TEMPLATE_KWARGS: Readonly<Record<string, Readonly<Record<string, boolean>>>> = {
+  "Qwen/Qwen4-35B-A3B": { enable_thinking: false },
+};
+
+/** Request-body fragment with a direct-host model's `chat_template_kwargs`, or nothing. */
+export function visionChatTemplateParams(model: string | undefined): { chat_template_kwargs?: Record<string, boolean> } {
+  const kwargs = model ? DIRECT_HOST_CHAT_TEMPLATE_KWARGS[model] : undefined;
   return kwargs ? { chat_template_kwargs: { ...kwargs } } : {};
 }
 

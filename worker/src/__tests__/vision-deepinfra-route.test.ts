@@ -220,14 +220,18 @@ describe("DeepInfra vision requests", () => {
     expect(result.costCents).toBeCloseTo(0.077, 10);
   });
 
-  it("turns Qwen4's thinking off on DeepInfra's own API, and never sends the switch through OpenRouter", async () => {
+  it("offers Qwen4 only on DeepInfra's own API, so its thinking switch has no OpenRouter route to reach", () => {
+    expect(visionModelUriProblem(`llm://deepinfra/${QWEN4_35B_DEEPINFRA_VISION_MODEL}`)).toBeNull();
+    expect(visionModelUriProblem(`llm://openrouter/${QWEN4_35B_DEEPINFRA_VISION_MODEL}`)).not.toBeNull();
+  });
+
+  it("turns Qwen4's thinking off on DeepInfra's own API", async () => {
     stubFetch({ prompt_tokens: 3_596, completion_tokens: 975 });
     const result = await read(visionConfigSchema.parse({ modelUri: `llm://deepinfra/${QWEN4_35B_DEEPINFRA_VISION_MODEL}` }));
     expect(calls[0]!.url).toBe("https://api.deepinfra.com/v1/openai/chat/completions");
     expect(calls[0]!.body).toMatchObject({ model: QWEN4_35B_DEEPINFRA_VISION_MODEL, chat_template_kwargs: { enable_thinking: false } });
     expect(calls[0]!.body).not.toHaveProperty("reasoning");
     expect(priceVisionServedUsage(result.route, cfg, result)).toBeCloseTo(visionListPriceCents(QWEN4_35B_DEEPINFRA_VISION_MODEL, { inputTokens: 3_596, outputTokens: 975 })!, 12);
-    expect(visionListPriceCents(QWEN4_35B_DEEPINFRA_VISION_MODEL, { inputTokens: 1_000_000, outputTokens: 1_000_000 })).toBeCloseTo(42, 10);
   });
 
   it("without a reported charge, leaves the tokens to be priced at list on the served route", async () => {

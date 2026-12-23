@@ -81,9 +81,7 @@ export function initializeCapabilityPools(env: Env = process.env, log: (line: st
   }
   // Every vision profile's host allowlist (a project may choose any of these models) must be stated US or EU hosts.
   for (const model of Object.keys(VISION_MODEL_PROFILES)) {
-    // A profile of a model read only on a direct provider's own API (Qwen4 on DeepInfra) is checked as that route.
-    const direct = visionModelCatalog.find((entry) => entry.id === model && entry.target === "hosted" && !entry.uri.startsWith("llm://openrouter/"));
-    const problem = direct ? visionPageRouteRegionProblem(direct.uri) : visionRouteRegionProblem(model, profileHosts(model));
+    const problem = visionRouteRegionProblem(model, profileHosts(model));
     if (problem) problems.push(`vision profile: ${problem}`);
   }
   // Every catalog model a project can select (not refused) and every preset must reach only stated US or EU hosts (or
