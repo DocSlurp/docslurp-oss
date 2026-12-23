@@ -1148,7 +1148,7 @@ class ColumnOrderTest(unittest.TestCase):
             for line in range(2):
                 items += [_line(f'r{row} left {line}', 50, 330, top + 20 * line), _line(f'r{row} right {line}', 370, 650, top + 20 * line)]
         lines = self.read(items).replace('\n\n', '\n').split('\n')
-        self.assertEqual(lines[0], 'r0 left 0 r0 right 0')
+        self.assertEqual(lines, [f'r{row} left {line} r{row} right {line}' for row in range(4) for line in range(2)])
 
     def test_right_to_left_columns_start_on_the_right(self):
         text = self.read(self.column('left', 50, 330, 8) + self.column('right', 370, 650, 8), rtl=True)
@@ -1164,12 +1164,39 @@ class ColumnOrderTest(unittest.TestCase):
         module = _load_module()
         # A dense grid of prose-width boxes and a page past the box bound: both return in well under a second.
         grid = [_line(f'w{c}-{r}', 20 + 230 * c, 230 + 230 * c, 10 + 18 * r) for c in range(8) for r in range(600)]
-        for items in (grid, grid[:module.ORDER_MAX_BOXES]):
+        # Narrow boxes in one row leave a gutter candidate between every pair of boxes.
+        narrow = [_line('x', 10 * i, 10 * i + 3, 0, 10) for i in range(module.ORDER_MAX_BOXES - 1)]
+        for items in (grid, grid[:module.ORDER_MAX_BOXES], narrow):
             start = time.monotonic()
             module.assemble(items, False)
             self.assertLess(time.monotonic() - start, 5.0)
         self.assertGreater(len(grid), module.ORDER_MAX_BOXES)
         self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in grid])), 1)
+
+    def test_every_box_is_read_exactly_once(self):
+        module = _load_module()
+        heading = [_line('Heading across both columns', 50, 650, 80)]
+        middle = [_line('A heading halfway down', 50, 650, 330)]
+        table = [_line(f'r{row} {side}', x0, x0 + 280, 450 + 70 * row + 20 * line)
+                 for row in range(3) for line in range(2) for side, x0 in (('left', 50), ('right', 370))]
+        page = heading + self.column('left', 50, 330, 8, top=110) + self.column('right', 370, 650, 8, top=110) + middle + table
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                regions = module.reading_regions([dict(item) for item in page], rtl)
+                self.assertGreater(len(regions), 1)
+                self.assertTrue(all(regions))
+                self.assertEqual(sorted(entry['text'] for region in regions for entry in region), sorted(item['text'] for item in page))
+                text = self.read(page, rtl)
+                self.assertEqual(sorted(text.split()), sorted(' '.join(item['text'] for item in page).split()))
+                self.assertLess(text.index('Heading across'), text.index('left line 0'))
+                self.assertLess(text.index('left line 7'), text.index('A heading halfway down'))
+
+    def test_coordinates_that_are_not_finite_keep_the_line_order(self):
+        module = _load_module()
+        items = self.column('left', 50, 330, 8) + self.column('right', 370, 650, 8) + [_line('Spanner', 40, 700, 0)]
+        items[-1]['box'][1] = float('nan')
+        self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items])), 1)
+        self.assertEqual(len(module.assemble(items, False)[1].split()), 3 * 16 + 1)
 
 
 if __name__ == '__main__':

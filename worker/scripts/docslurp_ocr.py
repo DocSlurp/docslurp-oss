@@ -25,6 +25,7 @@ Usage:
     python3 -I docslurp_ocr.py --self-test --models DIR --manifest worker/ocr-models.json
 """
 import argparse
+import bisect
 import hashlib
 import json
 import math
@@ -573,6 +574,8 @@ def _gutters(entries, crossing, height):
         events.append((entry['box'][0], 1))
         events.append((entry['box'][2], -1))
     events.sort(key=lambda event: (event[0], -event[1]))
+    lefts = sorted(entry['box'][0] for entry in entries)
+    rights = sorted(entry['box'][2] for entry in entries)
     segments = []
     cover = 0
     for index, (x, delta) in enumerate(events[:-1]):
@@ -607,8 +610,8 @@ def _gutters(entries, crossing, height):
         if not best:
             continue
         left, right = best
-        if (sum(entry['box'][2] <= left for entry in entries) >= COLUMN_MIN_BOXES
-                and sum(entry['box'][0] >= right for entry in entries) >= COLUMN_MIN_BOXES):
+        if (bisect.bisect_right(rights, left) >= COLUMN_MIN_BOXES
+                and len(lefts) - bisect.bisect_left(lefts, right) >= COLUMN_MIN_BOXES):
             gutters.append(best)
     return gutters
 
@@ -624,14 +627,19 @@ def _columns(entries, height, crossing):
     gutters = _gutters(entries, crossing, height)
     if not gutters:
         return None
-    spanning = [entry for entry in entries if any(entry['box'][0] < left and entry['box'][2] > right for left, right in gutters)]
-    crossing_ids = {id(entry) for entry in spanning}
+    # Gutters are disjoint and in x order: a box crosses one when the first gutter starting right of its left edge ends
+    # before its right edge.
+    starts = [left for left, _ in gutters]
     cuts = [(left + right) / 2 for left, right in gutters]
+    spanning = []
     columns = [[] for _ in range(len(cuts) + 1)]
     for entry in entries:
-        if id(entry) not in crossing_ids:
-            centre = (entry['box'][0] + entry['box'][2]) / 2
-            columns[sum(centre > cut for cut in cuts)].append(entry)
+        x0, x1 = entry['box'][0], entry['box'][2]
+        first = bisect.bisect_right(starts, x0)
+        if first < len(gutters) and gutters[first][1] < x1:
+            spanning.append(entry)
+        else:
+            columns[bisect.bisect_left(cuts, (x0 + x1) / 2)].append(entry)
     # A gutter next to an empty column (one only crossing boxes sat beside) is no gutter.
     columns = [column for column in columns if column]
     if len(columns) < 2:
@@ -682,6 +690,8 @@ def reading_regions(entries, rtl=False, height=None, depth=0):
     level-frame 'box' [x0, y0, x1, y1]. Columns read left to right (right to left for RTL scripts)."""
     if len(entries) < 2 * COLUMN_MIN_BOXES or depth > ORDER_MAX_DEPTH or len(entries) > ORDER_MAX_BOXES:
         return [entries] if entries else []
+    if depth == 0 and not all(math.isfinite(v) for entry in entries for v in entry['box']):
+        return [entries]   # coordinates that cannot be compared keep the line-by-line order
     if height is None:
         height = max(1.0, _median([entry['box'][3] - entry['box'][1] for entry in entries]))
     # Bands separated by a wide full-width gap first: a grid of panels reads row by row.
