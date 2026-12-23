@@ -113,6 +113,16 @@ describe("measureExtractedPages: counts from the extractor's own output", () => 
     expect(csvCellText('"pipe | inside","two\nlines"')).toBe("pipe | inside two\nlines");
   });
 
+  it("counts a title or note written above a sheet's table as that sheet's text, and not the sheet's own heading", () => {
+    const book = "## Arrears\n\nLoan arrears report\n\nUS dollars.<br>Unaudited.\n\n| Product | Balance |\n| --- | --- |\n| New auto | $1,204.00 |\n\n\\## not a heading";
+    expect(sheetCellTexts(book)).toEqual(["Loan arrears report\nUS dollars.\nUnaudited.\nProduct Balance\nNew auto $1,204.00\n## not a heading"]);
+    // The same cells bill the same whether the title sits above the table or in its first row.
+    const titled = (rows: number) => Array.from({ length: rows }, (_, index) => [`row ${index}`, String(index)]);
+    const above = `## S\n\nTitle\n\n${sheet("S", [["k", "v"], ...titled(600)]).split("\n").slice(2).join("\n")}`;
+    const inside = sheet("S", [["Title"], ["k", "v"], ...titled(600)]);
+    expect(measureExtractedPages("office-excel", "xlsx", above)).toEqual(measureExtractedPages("office-excel", "xlsx", inside));
+  });
+
   it("does not bill the formula and source-context appendix as sheet text", () => {
     const appendix = "\n\n## Spreadsheet formula source\n\nFormulas are source expressions. Cached values were stored by the workbook author; they have not been recalculated.\n\n| Sheet | Cell | Formula | Cached value | XLSX value type |\n| --- | --- | --- | --- | --- |\n" +
       Array.from({ length: 5_000 }, (_, index) => `| S | A${index} | =B${index}*2 | ${index} | n |`).join("\n");

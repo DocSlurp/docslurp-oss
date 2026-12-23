@@ -9,7 +9,6 @@ import posixpath
 import re
 import zipfile
 from defusedxml import ElementTree as ET
-from decimal import Decimal, DecimalException
 from xlsx_formula_context import render_formula_rows, MAX_FORMULAS
 
 MAX_PART_BYTES = 32 * 1024 * 1024
@@ -86,15 +85,6 @@ def spreadsheet_context(context, names):
     owner = 'xl/workbook.xml'
     workbook = context.read(owner)
     links = relationships(context, owner)
-    formats = {9: '0%', 10: '0.00%'}
-    cell_formats = []
-    if 'xl/styles.xml' in names:
-        styles = context.read('xl/styles.xml')
-        for item in styles.findall('{%s}numFmts/{%s}numFmt' % (S, S)):
-            formats[int(item.attrib['numFmtId'])] = item.attrib.get('formatCode', '')
-        cell_formats = [formats.get(int(item.attrib.get('numFmtId', '0')), '')
-                        for item in styles.findall('{%s}cellXfs/{%s}xf' % (S, S))]
-    has_number_formats = any(cell_formats)
     for item in workbook.findall('{%s}definedNames/{%s}definedName' % (S, S)):
         context.emit('defined name', item.attrib.get('name', ''), item.text)
     for sheet in workbook.findall('{%s}sheets/{%s}sheet' % (S, S)):
@@ -129,26 +119,6 @@ def spreadsheet_context(context, names):
                                 cell.attrib.get('t', 'n')])
                             if len(context.formula_rows) > MAX_FORMULAS:
                                 raise ValueError('Workbook exceeds formula context limit')
-                        if not has_number_formats:
-                            continue
-                        style = int(cell.attrib.get('s', '0'))
-                        code = cell_formats[style] if 0 <= style < len(cell_formats) else ''
-                        value = cell.find(value_tag)
-                        if code and value is not None and value.text:
-                            location = title + '!' + cell.attrib.get('r', '')
-                            context.emit('number format', location, code)
-                            percent = re.fullmatch(r'0(?:\.(0+))?%', code)
-                            if percent and len(percent.group(1) or '') <= 12:
-                                try:
-                                    number = Decimal(value.text)
-                                    # Excel numbers fit IEEE doubles. Do not expand
-                                    # hostile XML such as 1e999999 into huge text.
-                                    if not number.is_finite() or abs(number.adjusted()) > 308:
-                                        continue
-                                    display = format(number * 100, '.' + str(len(percent.group(1) or '')) + 'f') + '%'
-                                    context.emit('formatted percentage from stored value', location, display)
-                                except DecimalException:
-                                    pass
                     node.clear()
                 elif node.tag == '{%s}hyperlink' % S:
                     link = sheet_links.get(node.attrib.get('{%s}id' % R), {})

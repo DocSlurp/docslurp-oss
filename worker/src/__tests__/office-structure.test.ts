@@ -86,6 +86,21 @@ describe("sheet locators", () => {
     const md2 = "## Tall\n\n| a |\n| --- |\n" + rows.slice(0, 3).map(() => "| x |").join("\n");
     expect(() => buildCanonicalChunksFromDocument(enrichCanonicalDocumentWithXlsx(buildCanonicalDocumentFromMarkdown({ documentId: "t", text: md2, pageCount: 1, extractor: "k" }), tall), "t")).not.toThrow();
   });
+  it("cites each table of a sheet by its own header and rows when the sheet has a title, a note and two tables", () => {
+    // Rows 1-2 are a title and a note, the first table is rows 4-6, a second table sits at C9:D11 (scripts/xlsx_blocks.py).
+    const titled = { sheets: [{ name: "Arrears", csv: "Loan arrears report\n", firstRow: 1, firstCol: 1, lastRow: 11, lastCol: 4, headerRow: 1, dataRows: [2, 4, 5, 6, 9, 10, 11],
+      tables: [{ headerRow: 4, firstCol: 1, lastCol: 2, lastRow: 6, dataRows: [5, 6] }, { headerRow: 9, firstCol: 3, lastCol: 4, lastRow: 11, dataRows: [10, 11] }] }] };
+    const text = "## Arrears\n\nLoan arrears report\n\nUS dollars.\n\n| Product | Balance |\n| --- | --- |\n| New auto | $1,204.00 |\n| Used auto | $980.50 |\n\n| Month | Rate |\n| --- | --- |\n| Oct 24 | 2.5% |\n| Nov 24 | 2.8% |\n\n"
+      + "## Spreadsheet formula source\n\nFormulas are source expressions.\n\n| Sheet | Cell | Formula |\n| --- | --- | --- |\n| Arrears | B6 | =B5-1 |";
+    const chunks = buildCanonicalChunksFromDocument(enrichCanonicalDocumentWithXlsx(buildCanonicalDocumentFromMarkdown({ documentId: "a", text, pageCount: 1, extractor: "xlsx" }), titled), "a.xlsx", { maxChars: 4000 });
+    const at = (predicate: (c: (typeof chunks)[number]) => boolean) => chunks.find(predicate)?.locator;
+    expect(at(c => c.tableGranularity === "table" && c.text.includes("Product"))).toEqual({ kind: "sheet", sheetName: "Arrears", range: "A4:B6", headerRow: 4 });
+    expect(at(c => c.tableGranularity === "cell" && c.text.includes("Balance: $980.50"))).toEqual({ kind: "sheet", sheetName: "Arrears", range: "B6", headerRow: 4 });
+    expect(at(c => c.tableGranularity === "row" && c.text.includes("Nov 24"))).toEqual({ kind: "sheet", sheetName: "Arrears", range: "C11:D11", headerRow: 9 });
+    // The appendix table is not a sheet table: it takes no rows of the sheet above it.
+    expect(at(c => c.tableGranularity === "row" && c.text.includes("=B5-1"))).not.toMatchObject({ kind: "sheet" });
+  });
+
   it("parses quoted CSV records", () => {
     expect(csvRecords('a,"b,c"\n"x\ny",z\n', 5)).toEqual([["a", "b,c"], ["x\ny", "z"]]);
   });

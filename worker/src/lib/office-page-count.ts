@@ -101,8 +101,9 @@ export function textBodyPages(bodies: readonly string[]): number {
 
 /**
  * Where the spreadsheet extractor's appendix (office_markdown.py: formula source, then source context) starts. Each opens with a
- * heading followed by a prose line; a sheet section is only its `## name` heading and table rows (`| ...`), so no sheet name or
- * cell can produce these markers and move the cut.
+ * heading followed by a prose line; a sheet section is its `## name` heading, table rows (`| ...`) and lines of text from lone
+ * cells, whose leading `#` the extractor escapes, so no sheet name or cell can write a heading, produce these markers and move
+ * the cut.
  */
 const SHEET_APPENDIX_MARKERS = [
   "\n## Spreadsheet formula source\n\nFormulas are source expressions.",
@@ -126,8 +127,9 @@ function gfmRowCells(line: string): string[] | null {
 }
 
 /**
- * The text each sheet's table holds, one entry a sheet, from the spreadsheet extractor's Markdown: each row's non-empty cells joined
- * by a space (a cell's line breaks, written `<br>`, stay line breaks), the header separator row and the appendix not read. The same
+ * The text each sheet holds, one entry a sheet, from the spreadsheet extractor's Markdown: each table row's non-empty cells joined
+ * by a space (a cell's line breaks, written `<br>`, stay line breaks) and each line of text above or between tables (a lone title
+ * or note cell), the sheet's own `## name` heading, the header separator row and the appendix not read. The same
  * text the CSV rule read (csvCellText), so a sheet bills by what its cells hold.
  */
 export function sheetCellTexts(markdown: string): string[] {
@@ -136,13 +138,24 @@ export function sheetCellTexts(markdown: string): string[] {
     return at < 0 ? markdown.length : at;
   }));
   const sheets: string[][] = [];
+  let tableRows = 0;
   for (const line of markdown.slice(0, cut).split(/\r?\n/)) {
-    if (line.startsWith("## ") || sheets.length === 0) sheets.push([]);
+    const heading = line.startsWith("## ");
+    if (heading || sheets.length === 0) sheets.push([]);
+    if (heading) continue;
     const cells = gfmRowCells(line);
-    if (!cells || cells.every((cell) => /^:?-{3,}:?$/.test(cell) || cell === "")) continue;
+    if (!cells) {
+      // A lone cell above a table (a title or a note) is written as a line of text, not a table row: it is sheet text too.
+      const text = line.trim().replace(/^\\#/, "#").replace(/<br>/g, "\n");
+      if (text) sheets[sheets.length - 1]!.push(text);
+      continue;
+    }
+    if (cells.every((cell) => /^:?-{3,}:?$/.test(cell) || cell === "")) continue;
     const text = cells.filter(Boolean).join(" ").replace(/<br>/g, "\n");
-    if (text) sheets[sheets.length - 1]!.push(text);
+    if (text) { sheets[sheets.length - 1]!.push(text); tableRows += 1; }
   }
+  // Output with no table row at all is not sheet tables: the caller counts it by the text rule.
+  if (tableRows === 0) return [];
   return sheets.map((rows) => rows.join("\n")).filter((text) => text.trim() !== "");
 }
 

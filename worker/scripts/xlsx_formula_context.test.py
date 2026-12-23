@@ -62,6 +62,30 @@ class FormulaContextTests(unittest.TestCase):
             self.assertIn('| Revenue | D4 | =1/0 | #DIV/0! | e |', context)
             self.assertIn('have not been recalculated', context)
 
+    def test_a_filled_formula_is_one_line_and_distinct_formulas_stay_apart(self):
+        rows = [['S', f'{column}{row}', formula, '1', 'n'] for row in range(2, 1002)
+                for column, formula in (('C', f'=A{row}*B{row}'), ('D', f'=C{row}/$B$1'), ('E', f'=IF(A{row}>0,"A1",C{row})'))]
+        rows += [['S', f'{column}1002', f'=SUM({column}2:{column}1001)', '9', 'n'] for column in 'CDE']
+        rows += [['S', 'G5', '=C5*2', '4', 'n'], ['S', 'G6', '=C6*3', '6', 'n'], ['T', 'C2', '=A2*B2', 'Not cached', 'n']]
+        context = module.render_formula_rows(rows)
+        table = [line for line in context.splitlines() if line.startswith('| ') and not line.startswith('| ---')][1:]
+        self.assertEqual(table, [
+            '| S | C2:C1001 | =A2*B2 |  |  |',
+            '| S | D2:D1001 | =C2/$B$1 |  |  |',
+            '| S | E2:E1001 | =IF(A2>0,"A1",C2) |  |  |',
+            '| S | C1002:E1002 | =SUM(C2:C1001) |  |  |',
+            '| S | G5 | =C5*2 | 4 | n |',
+            '| S | G6 | =C6*3 | 6 | n |',
+            '| T | C2 | =A2*B2 | Not cached | n |',
+        ])
+        self.assertLess(len(context), 1000)
+
+    def test_a_fill_runs_one_way_and_needs_adjacent_cells(self):
+        rows = [['S', 'B2', '=A2+1', '1', 'n'], ['S', 'C2', '=B2+1', '2', 'n'], ['S', 'B3', '=A3+1', '3', 'n'],
+                ['S', 'C3', '=B3+1', '4', 'n'], ['S', 'B5', '=A5+1', '5', 'n'], ['S', 'B6', '=$A$5+1', '6', 'n']]
+        table = [line for line in module.render_formula_rows(rows).splitlines() if line.startswith('| S |')]
+        self.assertEqual(table, ['| S | B2:C2 | =A2+1 |  |  |', '| S | B3:C3 | =A3+1 |  |  |', '| S | B5 | =A5+1 | 5 | n |', '| S | B6 | =$A$5+1 | 6 | n |'])
+
 
 if __name__ == '__main__':
     unittest.main()

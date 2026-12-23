@@ -2,6 +2,7 @@
 """Preserve XLSX formula source and cached values; never recalculate formulas."""
 import argparse
 import posixpath
+import re
 import zipfile
 from defusedxml import ElementTree as ET
 
@@ -69,10 +70,70 @@ def formula_context(filename):
     return render_formula_rows(rows)
 
 
+REFERENCE = re.compile(r"(?<![A-Za-z0-9_.])(\$?)([A-Z]{1,3})(\$?)([0-9]{1,7})(?![A-Za-z0-9_(])")
+CELL = re.compile(r"([A-Z]{1,3})([0-9]{1,7})")
+INTRO = ('\n\n## Spreadsheet formula source\n\nFormulas are source expressions. Cached values were stored by the workbook author; '
+         'they have not been recalculated.')
+
+
+def column_number(letters):
+    number = 0
+    for letter in letters:
+        number = number * 26 + ord(letter) - 64
+    return number
+
+
+def fill_pattern(expression, column, row):
+    """The formula with each relative reference written as an offset from its own cell, so a formula filled down or across
+    reads the same in every cell of the fill. Text in double quotes is left alone."""
+    def relative(match):
+        column_fixed, letters, row_fixed, digits = match.groups()
+        return ('$' + letters if column_fixed else 'C[%d]' % (column_number(letters) - column)) + \
+               ('$' + digits if row_fixed else 'R[%d]' % (int(digits) - row))
+    parts = expression.split('"')
+    return '"'.join(part if index % 2 else REFERENCE.sub(relative, part) for index, part in enumerate(parts))
+
+
+def formula_fills(rows):
+    """Formula cells grouped into fills: [sheet, first cell, last cell, formula, cached value, type of the first cell]. A cell directly below
+    (or directly right of) a fill's last cell, holding the same formula relative to itself, joins that fill; a fill runs
+    one way. Everything else starts a fill of its own. Order of first appearance is kept; one pass over the cells."""
+    fills, below, beside = [], {}, {}
+    for sheet, reference, expression, cached, kind in rows:
+        match = CELL.fullmatch(reference or '')
+        if not match or not expression.startswith('='):
+            fills.append({'sheet': sheet, 'first': reference, 'last': reference, 'formula': expression, 'cached': cached, 'kind': kind})
+            continue
+        column, row = column_number(match[1]), int(match[2])
+        pattern = fill_pattern(expression, column, row)
+        fill = None
+        for direction, candidate in (('down', below.get((sheet, column))), ('across', beside.get((sheet, row)))):
+            at = (column, row - 1) if direction == 'down' else (column - 1, row)
+            if candidate and candidate['at'] == at and candidate['pattern'] == pattern and candidate['direction'] in (None, direction):
+                fill = candidate
+                fill['direction'], fill['last'] = direction, reference
+                break
+        if fill is None:
+            fill = {'sheet': sheet, 'first': reference, 'last': reference, 'formula': expression, 'cached': cached, 'kind': kind,
+                    'pattern': pattern, 'direction': None}
+            fills.append(fill)
+        fill['at'] = (column, row)
+        below[(sheet, column)] = beside[(sheet, row)] = fill
+    return [[fill['sheet'], fill['first'], fill['last'], fill['formula'], fill['cached'], fill['kind']] for fill in fills]
+
+
 def render_formula_rows(rows):
+    """The formula appendix: one line per fill, not per cell. A column of 10,000 totals is one line (`G6:G10005`, the
+    formula as written in G6), so the appendix stays small next to the sheet it describes. A formula in a single cell
+    keeps its cached value and type; the values of a fill are the cells of the sheet above."""
     if not rows:
         return ''
-    return '\n\n## Spreadsheet formula source\n\nFormulas are source expressions. Cached values were stored by the workbook author; they have not been recalculated.\n\n| Sheet | Cell | Formula | Cached value | XLSX value type |\n| --- | --- | --- | --- | --- |\n' + '\n'.join('| ' + ' | '.join(escape(value) for value in row) + ' |' for row in rows)
+    lines = []
+    for sheet, first, last, expression, cached, kind in formula_fills(rows):
+        values = [sheet, first, expression, cached, kind] if first == last else [sheet, first + ':' + last, expression, '', '']
+        lines.append('| ' + ' | '.join(escape(value) for value in values) + ' |')
+    return (INTRO + ' A range of cells is one formula filled through them, shown as written in its first cell; their values are in the sheet.'
+            '\n\n| Sheet | Cell | Formula | Cached value | XLSX value type |\n| --- | --- | --- | --- | --- |\n' + '\n'.join(lines))
 
 
 if __name__ == '__main__':
