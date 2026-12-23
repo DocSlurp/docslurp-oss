@@ -899,6 +899,7 @@ export function createStageExecution(deps: {
       // Throttling waits out Retry-After; it is not a document failure.
       const ordinaryFailures = await store.failRunStage(state, stageName, message, {
         countFailure: classification !== "throttled",
+        preserveProcessingDocuments: classification === "throttled",
       }).catch(async (failure: unknown) => {
         // A run that ended records no stage failure (migration 0205); what it spent is still charged once.
         if (failure instanceof StaleExecutionError) await settleUsageAfterStaleExecution(state, `run=${runId} stage=${stageName}`);
