@@ -202,7 +202,7 @@ describe("automatic call margin gate", () => {
     expect(parsed[0]).toMatchObject({ endpoint: "pricey", priced: true, inputUsdPerMTok: 100, outputUsdPerMTok: 200 });
   });
 
-  it("accepts any margin on a page-read fallback step by default (never above the main margin)", () => {
+  it("accepts any margin on a vision fallback ladder step by default (never above the main margin)", () => {
     expect(DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN).toBe(0);
     expect(automaticFallbackMinMargin({})).toBe(0);
     expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.6" })).toBe(0.6);
@@ -217,8 +217,9 @@ describe("automatic call margin gate", () => {
     expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "fallback" })).toMatchObject({ allowed: true, minMargin: 0 });
     // Other call kinds keep the main margin as fallbacks.
     expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, role: "fallback" }).minMargin).toBe(2.5);
-    // A later reader in an escalation ladder (the OCR second read after its first route) is a fallback step too.
-    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0 });
+    // A later reader in an escalation ladder (the OCR second read after its first route) keeps a bounded-loss floor of 0.8.
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0.8 });
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env: { ...env, DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.1" }, role: "escalation", fallbackStep: true }).minMargin).toBe(0.8);
     expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: false })).toMatchObject({ allowed: false, minMargin: 2.5 });
     expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, fallbackStep: true }).minMargin).toBe(2.5);
   });
@@ -340,10 +341,11 @@ describe("automatic call margin gate", () => {
       // The stated ratio decides: a value just under 1.2 x the expected cost is refused.
       install(() => EXPECTED, ((1_000 * 0.15 + 200 * 0.6) / 1e6) * 1.19);
       expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} })).toMatchObject({ allowed: false, costBasis: "expected", reason: "below the minimum margin" });
-      // A ladder step keeps the fallback margin (any margin by default), not the stated ratio: even a tenth of the cost is sent.
+      // A vision ladder step keeps the fallback margin (any margin by default), not the stated ratio: even a tenth of the cost is sent.
       install(() => EXPECTED, ((1_000 * 0.15 + 200 * 0.6) / 1e6) * 0.1);
       expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, role: "fallback" })).toMatchObject({ allowed: true, costBasis: "expected", minMargin: 0 });
-      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0 });
+      // An OCR second read keeps the stated ratio.
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: false, minMargin: 1.2 });
       expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: { DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.5" }, role: "fallback" })).toMatchObject({ allowed: false, minMargin: 0.5 });
       // An unknown price still refuses a ladder step.
       setEndpointPricesForTests(null);

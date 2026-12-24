@@ -570,7 +570,7 @@ route-tier pick, a chat failover or a Speed boost swap) is margin-checked at the
   planning tokens and the model's largest page image, and the stated ratio (at least 1) replaces the defaults below. No
   answer, an invalid one or a failure keeps the planning worst case. An admitted expected-size call logs an overrun
   only when it loses money, not when a page is merely above the average.
-- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a page-read fallback step, or an OCR second reader after the first, uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0 (any margin), 0 to 100, never above the main margin, and not raised by a provider's stated ratio). A
+- **Rule:** allowed when billed value / worst-case cost is at least `DOCSLURP_AUTOMATIC_MIN_MARGIN` (default 1.3; a vision fallback ladder step uses `DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN`, default 0 (any margin), 0 to 100, never above the main margin, and not raised by a provider's stated ratio; an OCR second reader after the first is held to 0.8 and the provider's stated ratio). A
   refused candidate is skipped (`[automatic-margin] skipped ... reason=...`) and the next one is tried. An unknown or
   stale price, or a deployment that must price but whose provider states no value, refuses the call (fail closed).
   Operator private routes (`llm://private/...`) are the operator's own cost and are not checked.

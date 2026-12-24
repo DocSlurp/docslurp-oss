@@ -58,14 +58,18 @@ export const AUTOMATIC_CALL_PLANNING_TOKENS: Readonly<Record<AutomaticCallKind, 
 /** Billed value / worst-case cost an automatic call must reach. */
 export const DEFAULT_AUTOMATIC_MIN_MARGIN = 1.3;
 /**
- * The same ratio for a page-read fallback step (`page-transcription`, `role: "fallback"`, or any page read made as a later
- * step of a ladder, `fallbackStep`): a vision read that would otherwise keep only the page's text, or an OCR second read
- * whose earlier readers were refused or could not serve (the page would otherwise keep its poor first read).
- * Zero (owner, 2026-12-24): any margin is acceptable. A loss on one page beats dropping it to plain text, so a ladder
- * step is sent whenever its price is known, and a provider's stated ratio (automaticCallExpectedUse) does not raise it.
- * An unknown price still refuses (fail closed), and every route keeps its price ceiling.
+ * The same ratio for a vision fallback ladder step (`page-transcription`, `role: "fallback"`): a read that would otherwise
+ * keep only the page's text. Zero (owner, 2026-12-24): any margin is acceptable. A loss on one page beats dropping it to
+ * plain text, so a step is sent whenever its price is known, and a provider's stated ratio (automaticCallExpectedUse)
+ * does not raise it. An unknown price still refuses (fail closed), and every route keeps its price ceiling.
  */
 export const DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN = 0;
+/**
+ * A later page read of another ladder (`fallbackStep` with another role: an OCR second read whose earlier readers were
+ * refused or could not serve). The page keeps its first read either way, so this keeps a bounded loss (owner,
+ * 2026-12-03) and the provider's stated ratio, and never goes above the main margin.
+ */
+export const DEFAULT_AUTOMATIC_SECOND_READ_MIN_MARGIN = 0.8;
 /** A price listing older than this is not used (minutes). */
 export const DEFAULT_AUTOMATIC_PRICE_MAX_AGE_MINUTES = 60;
 
@@ -466,8 +470,11 @@ export function automaticCallMarginDecision(
   const now = options.now ?? Date.now();
   const at = options.at ?? new Date(now);
   const env = options.env ?? processEnv();
-  const ladderStep = options.role === "fallback" || options.fallbackStep === true;
-  const minMargin = ladderStep && kind === "page-transcription" ? automaticFallbackMinMargin(env) : automaticMinMargin(env);
+  const pageRead = kind === "page-transcription";
+  const visionLadderStep = pageRead && options.role === "fallback";
+  const secondRead = pageRead && !visionLadderStep && options.fallbackStep === true;
+  const minMargin = visionLadderStep ? automaticFallbackMinMargin(env)
+    : secondRead ? Math.min(DEFAULT_AUTOMATIC_SECOND_READ_MIN_MARGIN, automaticMinMargin(env)) : automaticMinMargin(env);
   const model = policyModelId(route.model);
   if (!AUTOMATIC_CALL_KINDS.includes(kind)) {
     return { kind, model, minMargin, at: at.toISOString(), inputTokens: 0, outputTokens: 0, costBasis: "planning", allowed: false, reason: "unknown call kind",
@@ -500,8 +507,8 @@ export function automaticCallMarginDecision(
   const priced = expected
     ? { inputTokens: Math.max(expected.inputTokens, positive(options.tokens?.inputTokens)), outputTokens: Math.max(expected.outputTokens, positive(options.tokens?.outputTokens)) }
     : tokens;
-  // A page-read ladder step keeps the fallback margin even when the provider states its own ratio.
-  const threshold = expected && !(ladderStep && kind === "page-transcription") ? expected.minMargin : minMargin;
+  // A vision ladder step keeps the fallback margin even when the provider states its own ratio.
+  const threshold = expected && !visionLadderStep ? expected.minMargin : minMargin;
   const sized = expected
     ? { inputTokens: priced.inputTokens, outputTokens: priced.outputTokens, costBasis: "expected" as const, minMargin: threshold }
     : {};
