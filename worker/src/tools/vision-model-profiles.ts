@@ -112,7 +112,7 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false);
 export const IMAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(true);
 /**
  * The page-table-grid prompt for a Smartest math page read (lib/math-page-vision.ts): the same text, formula and table
- * rules, with figure text transcribed and never described. Measured 2026-12-24 on bench645 with every other rule
+ * rules, with figure text transcribed and never described. Measured 2026-12-24 on a 645-page regression panel with every other rule
  * unchanged: on the 73 pages the setting adds, the diagram rules wrote figure descriptions ("(Circuit diagram: battery
  * V1 = 24 V, ...)") that are no text of the page, on textbook pages whose figures are mostly physics diagrams.
  */
