@@ -9,6 +9,7 @@ import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
 import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
+import { MATH_PAGE_READ_REASON, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
 import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
@@ -1719,6 +1720,17 @@ export class VisionExtractStage implements Stage {
         needed = true;
       }
     }
+    // Smartest reads every page with math evidence whole (lib/math-page-vision.ts), so a text layer's flattened equations
+    // come back as LaTeX: the run's own vision read, and a failed read keeps the text layer. After the OCR-layer pages.
+    let mathPageReads: number[] = [];
+    if (routingV2 && routing !== null && pdf && transcription && smartestMathVisionAllowed(state.run.pipeline)) {
+      mathPageReads = smartestMathPageReads(routing.pages, { exclude: new Set(selectedPages), pageCount });
+      if (mathPageReads.length) {
+        selectedPages = [...selectedPages, ...mathPageReads];
+        if (!needed) reason = MATH_PAGE_READ_REASON;
+        needed = true;
+      }
+    }
     const mixedRegions = routingV2 && mixedRasterRegionsEnabled() && routing !== null && pdf &&
       ladderSkipsOcr(state.run.pipeline) && !effectiveLadder(state.run.pipeline).active && transcription;
     // Facts-routed table regions (lib/table-region.ts) are read in Smartest and, with DOCSLURP_TABLE_REGION_READS on, in
@@ -1831,6 +1843,7 @@ export class VisionExtractStage implements Stage {
         routingVersion: routingVersion(routingV2),
         ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
         ...(ocrLayerPageReads.length ? { ocrLayerPageReads: countSelected(ocrLayerPageReads, selectedPages) } : {}),
+        ...(mathPageReads.length ? { mathPageReads: countSelected(mathPageReads, selectedPages) } : {}),
       },
     });
 
