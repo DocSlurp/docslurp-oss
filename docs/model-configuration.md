@@ -380,6 +380,22 @@ adds none) caps the pages one document adds, in page order. Routing stats count
 them as `ocr-layer-page`; vision-extract records `ocrLayerPageReads`. A failed
 read keeps the layer, and each page bills as the option's page.
 
+Vision also reads whole every born-digital page with math evidence, so its
+equations come back as LaTeX instead of the flattened text layer (a fraction's
+terms on their own lines, subscripts as plain digits). Evidence is any one of:
+the page's text encodings place math (`encoding-math:text`), its text fonts draw
+four or more math characters (signal `encoding-math-text-chars`), or its text
+routes it as formula-heavy. A page whose math is carried as TeX or MathML source
+(`encoding-math:source`) keeps the text layer that copies it, and glyph outlines
+or raster strips alone (`encoding-math:vision`) are left to routing's own capped
+encoding reads. Table pages stay with the table page reader.
+`DOCSLURP_SMARTEST_MATH_VISION=off` (default `on`; an unknown value reads as
+`off`) serves the text layer instead. `DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES`
+(default 1000, at most 20000, `0` adds none) caps the pages one document adds,
+in page order. Routing stats count them as `math-page`; vision-extract records
+`mathPageReads`. A failed read keeps the text layer, and each page bills as the
+option's page. Measurement: [smartest-math-pages.md](extraction/smartest-math-pages.md).
+
 `DOCSLURP_SMARTEST_SCAN_VISION_MODEL=gemini-3.1-flash-lite` opts in to
 Gemini 3.1 Flash Lite for already-selected whole-page reads of scanned PDFs
 with the default Smartest vision profile. The existing bounded Vertex US/EU

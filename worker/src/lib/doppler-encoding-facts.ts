@@ -151,6 +151,12 @@ export interface PageEncodingRoute {
   mathRead: boolean;
   /** encodingCounts' `unreadableMathGlyphs` log2 bucket (0..15): orders capped reads, gates `math-font-no-unicode`. */
   unreadableMathGlyphs: number;
+  /**
+   * encodingCounts' `plainUnicodeMath` log2 bucket (0..15): math characters (arrows, operators, relations) drawn by text
+   * fonts. Present on a page whose equations a text layer flattens even when no math flag is set (TEXT_MATH_CHARS_MIN_BUCKET).
+   * 0 on a route stored before it was kept.
+   */
+  plainUnicodeMath: number;
   /** The page's flags in bit order (for signals and the ingest report). */
   mathFlags: DopplerMathFlag[];
   tableFlags: DopplerTableFlag[];
@@ -183,11 +189,13 @@ export function pageEncodingRoute(page: DopplerPageFacts, options: { mathRead?: 
   const table = decodeDopplerFlags(page.tableBits, DOPPLER_TABLE_FLAGS);
   if (math.unknownBits !== 0 || table.unknownBits !== 0) return { status: "unknown", reason: "unknown-bits" };
   if (math.flags.includes("analysis-truncated") || table.flags.includes("analysis-truncated")) return { status: "unknown", reason: "truncated" };
-  return { status: "known", route: encodingRouteFromFlags(math.flags, table.flags, options.mathRead === true, dopplerEncodingNibble(page.encodingCounts, "unreadableMathGlyphs")) };
+  return { status: "known", route: encodingRouteFromFlags(math.flags, table.flags, options.mathRead === true,
+    dopplerEncodingNibble(page.encodingCounts, "unreadableMathGlyphs"), dopplerEncodingNibble(page.encodingCounts, "plainUnicodeMath")) };
 }
 
 /** The route the flags name (pageEncodingRoute's rules; the flags are complete and not truncated). */
-export function encodingRouteFromFlags(mathFlags: readonly DopplerMathFlag[], tableFlags: readonly DopplerTableFlag[], mathRead: boolean, unreadableMathGlyphs = 0): PageEncodingRoute {
+export function encodingRouteFromFlags(mathFlags: readonly DopplerMathFlag[], tableFlags: readonly DopplerTableFlag[], mathRead: boolean, unreadableMathGlyphs = 0,
+  plainUnicodeMath = 0): PageEncodingRoute {
   const hasTable = (set: readonly DopplerTableFlag[]) => tableFlags.some((flag) => set.includes(flag));
   const hasMath = (set: readonly DopplerMathFlag[]) => mathFlags.some((flag) => set.includes(flag));
   const table: EncodingTableRoute = hasTable(TEXT_LAYER_TABLE_FLAGS) ? "text-layer" : hasTable(VISION_TABLE_FLAGS) ? "vision" : "none";
@@ -204,6 +212,7 @@ export function encodingRouteFromFlags(mathFlags: readonly DopplerMathFlag[], ta
     math,
     mathRead,
     unreadableMathGlyphs,
+    plainUnicodeMath,
     mathFlags: DOPPLER_MATH_FLAGS.filter((flag) => mathFlags.includes(flag)),
     tableFlags: DOPPLER_TABLE_FLAGS.filter((flag) => tableFlags.includes(flag)),
   };
@@ -216,7 +225,7 @@ export function encodingMathVisionFlags(route: PageEncodingRoute): DopplerMathFl
 }
 
 /**
- * Parse a stored PageEncodingRoute (page-layout-facts JSON). Only the flags, `mathRead` and the unreadable-glyph bucket are read, as closed
+ * Parse a stored PageEncodingRoute (page-layout-facts JSON). Only the flags, `mathRead` and the two count buckets are read, as closed
  * vocabularies; the route is derived from them again (encodingRouteFromFlags), so a stored route can never say more than
  * its flags. A truncated flag, or anything malformed, is unknown.
  */
@@ -226,11 +235,14 @@ export function parsePageEncodingRoute(value: unknown): PageEncodingRoute | unde
   if (typeof v.mathRead !== "boolean") return undefined;
   const unreadable = v.unreadableMathGlyphs;
   if (typeof unreadable !== "number" || !Number.isSafeInteger(unreadable) || unreadable < 0 || unreadable > 15) return undefined;
+  // Kept since the Smartest math page reader; a route stored before has none (0). Malformed is unknown, as for `unreadable`.
+  const plain = v.plainUnicodeMath ?? 0;
+  if (typeof plain !== "number" || !Number.isSafeInteger(plain) || plain < 0 || plain > 15) return undefined;
   const names = <T extends string>(list: unknown, vocabulary: readonly T[]): T[] | undefined =>
     Array.isArray(list) && list.length <= vocabulary.length && list.every((item) => (vocabulary as readonly unknown[]).includes(item))
       ? list as T[] : undefined;
   const mathFlags = names(v.mathFlags, DOPPLER_MATH_FLAGS);
   const tableFlags = names(v.tableFlags, DOPPLER_TABLE_FLAGS);
   if (!mathFlags || !tableFlags || mathFlags.includes("analysis-truncated") || tableFlags.includes("analysis-truncated")) return undefined;
-  return encodingRouteFromFlags(mathFlags, tableFlags, v.mathRead, unreadable);
+  return encodingRouteFromFlags(mathFlags, tableFlags, v.mathRead, unreadable, plain);
 }
