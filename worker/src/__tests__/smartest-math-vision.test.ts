@@ -49,7 +49,7 @@ function runState(document: Document, pipeline: Record<string, unknown> = {}): W
   return state;
 }
 
-type Needs = { needed: boolean; selectedPages: number[]; reason: string };
+type Needs = { needed: boolean; selectedPages: number[]; reason: string; hints: { mathPages?: ReadonlySet<number> } };
 
 function needs(triage: AdaptivePageRoutingEntry[], state: WorkflowState, document: Document): Promise<Needs> {
   const stage = new VisionExtractStage({} as CommandRunner, {} as ArtifactStore, {} as Config, {} as never);
@@ -78,6 +78,8 @@ describe("Smartest reads math pages whole", () => {
     const state = runState(document);
     const result = await needs(PAGES, state, document);
     expect(result).toMatchObject({ needed: true, selectedPages: [3, 1, 4] });
+    // Only the pages added as math reads get the figure-text prompt; the scan keeps the run's own.
+    expect([...(result.hints.mathPages ?? [])]).toEqual([1, 4]);
     const perf = state.pendingPerformance.find((entry) => entry.metric === "vision-text-density-score");
     expect(perf?.metadata).toMatchObject({ mathPageReads: 2 });
   });

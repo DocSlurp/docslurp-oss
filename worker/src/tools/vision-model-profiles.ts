@@ -70,7 +70,7 @@ export const PAGE_MARKDOWN_LATEX_VISION_PROMPT = [
  * numbers landed in every page's Markdown and every chunk built from it. The prompt now leaves running headers, footers
  * and page numbers out, and keeps letterheads, address blocks and footnotes, which carry page content.
  */
-function tableGridPrompt(upload: boolean): string {
+function tableGridPrompt(upload: boolean, math = false): string {
   return [
     "Transcribe this document page into Markdown, exactly as printed and in natural reading order (in multi-column layouts, finish each column before starting the next). Copy every visible word verbatim in its original language. Do not summarize, translate, correct or add commentary.",
     "",
@@ -95,9 +95,14 @@ function tableGridPrompt(upload: boolean): string {
     "4. Write an empty <td></td> for each blank cell. Keep one <tr> per printed row; a section label that runs across the whole table is a single cell with colspan over every column.",
     "Copy cell text exactly; leader dots after a label may be dropped.",
     "",
-    "Charts and diagrams",
-    "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
-    "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
+    ...(math ? [
+      "Figures, charts and diagrams",
+      "- Transcribe only the text printed inside them (labels, symbols, axis titles, tick labels, legends), each label once, in reading order, then the caption. Do not describe, summarise or explain a figure, list its parts, or write what its arrows show.",
+    ] : [
+      "Charts and diagrams",
+      "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
+      "- Diagrams: write one line per visible relationship (for example \"A → B: label\"), keeping arrow direction, containment and labels; mark an unclear endpoint, label or direction \"uncertain\".",
+    ]),
     "",
     "Output only the transcription, with no code fence.",
   ].join("\n");
@@ -105,6 +110,13 @@ function tableGridPrompt(upload: boolean): string {
 
 export const PAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false);
 export const IMAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(true);
+/**
+ * The page-table-grid prompt for a Smartest math page read (lib/math-page-vision.ts): the same text, formula and table
+ * rules, with figure text transcribed and never described. Measured 2026-12-24 on bench645 with every other rule
+ * unchanged: on the 73 pages the setting adds, the diagram rules wrote figure descriptions ("(Circuit diagram: battery
+ * V1 = 24 V, ...)") that are no text of the page, on textbook pages whose figures are mostly physics diagrams.
+ */
+export const PAGE_MATH_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false, true);
 
 export type VisionProfilePromptKey = "markdown-latex" | "markdown-transcription" | "page-markdown-latex" | "page-table-grid";
 

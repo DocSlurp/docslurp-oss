@@ -382,6 +382,11 @@ export interface VisionPageTask {
    */
   tableReader?: boolean;
   /**
+   * A Smartest math page read (lib/math-page-vision.ts): its read is sent the math variant of the page prompt, which
+   * transcribes figure text without describing figures. Absent (older payloads, every other page): the run's own prompt.
+   */
+  mathPage?: boolean;
+  /**
    * The page may escalate to the table page reader when its read holds a complex table (lib/table-escalation.ts): `scan`
    * (no text layer to route on) or `neighbour` (next to a table page, with rows of figures). Only which model may read the
    * page again; it never adds a read the page bills. Absent (older payloads): no escalation.

@@ -14,6 +14,7 @@ import {
   MARKDOWN_TRANSCRIPTION_VISION_PROMPT,
   PAGE_MARKDOWN_LATEX_VISION_PROMPT,
   PAGE_TABLE_GRID_VISION_PROMPT,
+  PAGE_MATH_TABLE_GRID_VISION_PROMPT,
   IMAGE_TABLE_GRID_VISION_PROMPT,
   contentFilterRetryProvider,
   liveHostRoute,
@@ -476,6 +477,12 @@ export async function executeVisionRuntime(args: {
   /** A full page from a raster upload, distinct from a rendered PDF or region. */
   uploadedImagePage?: true;
   /**
+   * A Smartest math page read (lib/math-page-vision.ts): a page on the default page-table-grid prompt is sent its math
+   * variant (PAGE_MATH_TABLE_GRID_VISION_PROMPT), which transcribes figure text without describing figures. Other prompts
+   * are sent unchanged.
+   */
+  mathPage?: true;
+  /**
    * Retries after a failure that may have been billed (5xx, network, timeout) inside one attempt; unset: the provider
    * retry default. Unbilled throttles (429, 503/529) keep their backoff. A page read with a fallback ladder sends its
    * primary with none, so a failing host costs one request and the ladder takes over.
@@ -516,8 +523,9 @@ export async function executeVisionRuntime(args: {
   const profile = compact ? { readProfile: args.imageTableRead
     ? template === "scan-tables" ? "compact-scan-tables-image-1200" as const : "compact-table-region-image-1200" as const
     : template === "scan-tables" ? "compact-scan-tables-1200" as const : "compact-table-region-1200" as const } : {};
-  const pagePrompt = args.uploadedImagePage && isPageTranscription(args) && normalized.prompt === PAGE_TABLE_GRID_VISION_PROMPT
-    ? IMAGE_TABLE_GRID_VISION_PROMPT : normalized.prompt;
+  const gridPage = isPageTranscription(args) && normalized.prompt === PAGE_TABLE_GRID_VISION_PROMPT;
+  const pagePrompt = gridPage && args.uploadedImagePage ? IMAGE_TABLE_GRID_VISION_PROMPT
+    : gridPage && args.mathPage ? PAGE_MATH_TABLE_GRID_VISION_PROMPT : normalized.prompt;
   const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : pagePrompt);
   const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));

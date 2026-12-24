@@ -277,6 +277,8 @@ export interface LegacyPageHints {
   cascadePages?: ReadonlyMap<number, CascadeReason>;
   /** Pages of the document vision reads (sizes the per-document escalation cap); absent: the document's page count. */
   visionPages?: number;
+  /** Smartest math page reads (lib/math-page-vision.ts): read with the math variant of the page prompt. */
+  mathPages?: ReadonlySet<number>;
 }
 
 export { VisionGuardStopError } from "../lib/vision-attempt-guard.js";
@@ -381,7 +383,7 @@ export function taskReadPurpose(hints: Pick<LegacyPageHints, "tableRescuePages" 
  * so the page is admitted as the document's own run would admit it (budgetedReadPurpose).
  */
 export function pageTaskHints(
-  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableReader" | "tableCascade" | "fullPageScan"> &
+  task: Pick<import("../temporal/shared.js").VisionPageTask, "pageNumber" | "inkCheck" | "fallbackText" | "vmOcr" | "readPurpose" | "payloadVersion" | "tablePage" | "tableReader" | "tableCascade" | "fullPageScan" | "mathPage"> &
     Partial<Pick<import("../temporal/shared.js").VisionPageTask, "pageCount" | "visionPages">>,
   trusted: "encoding-read" | "table-rescue" | null = null,
 ): LegacyPageHints {
@@ -399,6 +401,7 @@ export function pageTaskHints(
     tablePages: page(task.tablePage),
     // A payload from before the reader's page setting carries no `tableReader`: its table page keeps the reader.
     tableReaderPages: page(task.tablePage && task.tableReader !== false),
+    ...(task.mathPage === true ? { mathPages: page(true) } : {}),
     // A table page is read by the table page reader directly; it never also escalates.
     cascadePages: new Map(task.tableCascade && !task.tablePage && CASCADE_REASONS.has(task.tableCascade) ? [[task.pageNumber, task.tableCascade]] : []),
     ...(typeof task.visionPages === "number" && Number.isInteger(task.visionPages) && task.visionPages > 0 ? { visionPages: Math.min(task.visionPages, MAX_TASK_VISION_PAGES) }
@@ -492,6 +495,8 @@ type VisionReaderChoice = {
   caption?: true;
   optimizeCaption?: boolean;
   automaticScanPage?: true;
+  /** A Smartest math page read: the math variant of the page prompt (executeVisionRuntime `mathPage`). */
+  mathPage?: true;
 };
 
 /**
@@ -645,6 +650,7 @@ export class VisionExtractStage implements Stage {
           ...(routing.hints.vmOcrPages?.has(pageNumber) ? { vmOcr: true } : {}),
           ...(routing.hints.tablePages?.has(pageNumber)
             ? { tablePage: true, tableReader: tableReaderOf(routing.hints, pageNumber) } : {}),
+          ...(routing.hints.mathPages?.has(pageNumber) ? { mathPage: true } : {}),
           ...(cascadeReasonFor(routing.hints, pageNumber)
             ? { tableCascade: cascadeReasonFor(routing.hints, pageNumber)!, visionPages: routing.selectedPages.length } : {}),
           // The budgeted purpose travels with the task (payload version 2); runPageTask checks it against the plan data.
@@ -1775,6 +1781,7 @@ export class VisionExtractStage implements Stage {
     let hints: LegacyPageHints = routing ? legacyPageHints(routing.pages) : NO_HINTS;
     // Set before the ladder below, so a frame it lowers to the OCR rung never escalates.
     hints = withImageScanCandidates(hints, document, pageCount);
+    if (mathPageReads.length) hints = { ...hints, mathPages: new Set(mathPageReads) };
     // Smartest has no OCR step: a mixed scan triage would send to the OCR engine is read by the vision model. A page an
     // above-ocr share cap lowers gets the OCR hint back from the ladder plan below.
     if (ladderSkipsOcr(state.run.pipeline) && hints.vmOcrPages?.size) hints = { ...hints, vmOcrPages: new Set<number>() };
@@ -2773,7 +2780,10 @@ export class VisionExtractStage implements Stage {
           if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
             selected = vision;
           }
-          const reader: VisionReaderChoice = selected !== vision ? { automaticScanPage: true } : {};
+          const reader: VisionReaderChoice = {
+            ...(selected !== vision ? { automaticScanPage: true as const } : {}),
+            ...(!tableRead && hints.mathPages?.has(page.pageNumber) ? { mathPage: true as const } : {}),
+          };
           readingPage = true;
           output = tableRead
             ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
@@ -3493,6 +3503,7 @@ export class VisionExtractStage implements Stage {
           ...(reader.boundImage ? { singleAttempt: true, billedRetries: 0, maxOutputTokens: IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS, imageTableRead: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
           ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
+          ...(reader.mathPage ? { mathPage: true } : {}),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
           ...(reader.boundedTableRead ? { boundedTableRead: true } : {}),
