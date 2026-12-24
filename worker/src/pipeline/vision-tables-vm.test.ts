@@ -179,6 +179,11 @@ describe("raster table reconstruction from seeded bounds", () => {
       // Sub-header labels with no column group above them: which columns they head is a guess.
       "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th><th>Q3</th></tr><tr><th>a</th><th>b</th></tr></thead>" +
         "<tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td></tr></tbody></table>",
+      // Extending a column group would move its own sub-labels under the next group (second review of #809).
+      '<table><thead><tr><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th></tr></thead>' +
+        "<tbody><tr><td>1</td><td>2</td><td>3</td><td>4</td></tr></tbody></table>",
+      '<table><thead><tr><th>Item</th><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th></tr></thead>' +
+        "<tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td><td>4</td></tr></tbody></table>",
       // A row span past the table's last row: the read may have left out a row.
       '<table><thead><tr><th>Group</th><th>Qty</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td></tr><tr><th rowspan="2">Jackets</th>' +
         "<td>4</td></tr></tbody></table>",

@@ -394,7 +394,7 @@ const isBlankCell = (cell: VisionTableRow["cells"][number]) => !cell.t.trim();
  *   row the read put in the body).
  * - A header cell's row span past the end of the header ends there (the body row below holds its own cell).
  * - A row wider than most rows loses empty cells at its end, down to that width.
- * - A header row short of the table's width: the leftmost header or blank cells ending on the row above span one more
+ * - A header row short of the table's width: the leftmost single-column header or blank cells ending on the row above span one more
  *   row when that exactly fills the gap and puts every label of the row under a header spanning several columns (a
  *   corner the read gave one row span too few).
  * - A header row of numbers (years) one cell short, over a body whose first column holds no numbers: an empty header
@@ -459,7 +459,8 @@ function repairRegionRows(input: VisionTableRow[]): VisionTableRow[] | null {
     if (++tries > REPAIR_MAX_ROWS) break;
     const fits = (again: ReturnType<typeof place>) => again !== null && again.width === width && again.filled[r] === width;
     // Leftmost header or blank cells ending on the row above, filling the gap exactly.
-    const ending = current.placed.filter((p) => p.row + p.rs === r && (p.cell.h || isBlankCell(p.cell))).sort((a, b) => a.col - b.col);
+    // A column group (colspan) is never extended: its own sub-labels would move under the next group.
+    const ending = current.placed.filter((p) => p.row + p.rs === r && p.cs === 1 && (p.cell.h || isBlankCell(p.cell))).sort((a, b) => a.col - b.col);
     let sum = 0;
     let take = 0;
     while (take < ending.length && sum < missing) sum += ending[take++]!.cs;
