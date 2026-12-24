@@ -1,11 +1,13 @@
 # Vision reads born-digital math pages
 
-A born-digital page's text layer flattens display math. A fraction's numerator and denominator drop onto their own lines
-(`%H = × 100%`), vector arrows and hats print apart from their letter, and subscripts become plain digits (`C1V1`).
-Routing already sends a few such pages a document to the vision model (the encoding-read cap, 3 pages plus 5% of the
-document, at most 20), and serves the rest as text. Vision now reads every born-digital page with math evidence whole, as
-it reads every table page. The selector is `smartestMathPageReads` in `worker/src/lib/math-page-vision.ts`; the settings
-are in [model configuration](../model-configuration.md).
+A born-digital page's text layer flattens display math. In the MVIDIA thermal handbook, the jacket heat-load fraction
+loses its bar (`P = × 100%`, with `watts per jacket` and `jackets per rack` on their own lines), vector arrows and hats
+print apart from their letter, and subscripts become plain digits (`P1V1`). Routing already sends a few such pages a
+document to the vision model (the encoding-read cap: 3 pages plus 5% of the document, at most 20) and serves the rest as
+text. With `DOCSLURP_SMARTEST_MATH_VISION=on`, Vision reads every born-digital page with math evidence whole, as it
+reads every table page. The setting is off by default until a measured run shows no score component regresses. The
+selector is `smartestMathPageReads` in `worker/src/lib/math-page-vision.ts`; the settings are in
+[model configuration](../model-configuration.md).
 
 ## Evidence
 
@@ -17,34 +19,44 @@ A page is a math page when any one of these holds, all of them computed by routi
 - its own text routes it as formula-heavy.
 
 A page whose math is carried as TeX or MathML source keeps the text layer that copies it. Glyph outlines or raster
-strips with no math in the text (`encoding-math:vision` alone) are not evidence here.
+strips with no math in the text (`encoding-math:vision` alone) are not evidence here. Table pages and OCR-layer scans
+belong to their own readers.
+
+Known gap: a page of aligned equations that routing marks as a table goes to the table page reader only, so with
+that reader off or its cap spent, it stays text.
 
 ## Measurement (2026-12-24)
 
-Selection was replayed over the routing inputs of 500 pages from five open-licence textbook excerpts (chemistry,
-biology and two physics volumes). Formula presence and scoring came from LaTeX transcribed from the page renders. Of
-412 pages that are not table pages, 83 hold a formula.
+Selection was replayed over the routing inputs of 500 pages: five 100-page excerpts from four open-licence textbooks
+(chemistry, biology, and two volumes of physics). Formula presence and scores came from LaTeX transcribed from the
+page renders.
 
-| Evidence | Pages selected | With a formula |
+**Selection**, over the 412 pages that are not table pages, 83 of which hold a formula. Counts include pages routing
+already reads for their encodings:
+
+| Evidence | Pages | With a formula |
 |---|---:|---:|
 | `encoding-math:vision` alone | 63 | 4 |
 | `encoding-math:text` | 50 | 24 |
 | text-font math characters, bucket ≥ 3 | 98 | 48 |
 | formula-heavy route | 57 | 34 |
-| **Union of the three, bucket ≥ 5** | 84 | 46 |
-| **Union of the three, bucket ≥ 4** | 95 | 50 |
+| Union of the three, bucket ≥ 5 | 84 | 46 |
+| Union of the three, bucket ≥ 4 | 95 | 50 |
 | **Union of the three, bucket ≥ 3 (shipped)** | 111 | 57 |
 
-The shipped union finds 57 of the 83 formula pages (69%). It selects no biology page.
+The shipped union finds 57 of the 83 formula pages (69%), and no biology page.
 
-Math score (scorer v5.9, authored formula gold) of the Vision option on the 57 selected pages:
+**Math score of the Vision option**, over the 57 selected formula pages:
 
-- Before: 13 of the pages were already read by routing's encoding reads and scored 99.7; the 44 served as text scored 54.8.
-- After: if the 44 new reads score like the 13, Vision's textbook math rises from 76.7 to about 93 over all 118 scored
-  pages. This is a projection, not a run.
-- Missed: 26 formula pages carry no evidence above and stay text (mean math score 71.4 there).
+- 13 are already read through routing's encoding reads, and score 99.7.
+- The other 44 are served as text today, and score 54.8. These are the pages the setting adds.
+- 26 formula pages carry none of the evidence above and stay text (71.4).
 
-On a 67-file panel of born-digital business and government documents (222 pages), the selector adds 11 pages (5% of
-pages). Spot checks found no displayed math on them: Doppler's text-math flag fired on 8, and URL query strings
-(`?y=2017&n=517311`) looked like assignments to the formula route on 3. A page read this way still returns its text,
-so the cost is the extra read, not lost content.
+Over all 118 pages scored for math (table pages included), Vision scores 76.7 today. If the 44 new reads score like
+the 13, that rises to about 93. This is a projection, not a run: the 13 were chosen by routing's encoding-read order,
+not at random. The text and table scores of the newly read pages have not been measured.
+
+**Business and government documents:** on 67 born-digital files (222 pages), the selector adds 11 pages (5%), none
+with displayed math on a spot check. Doppler's text-math flag fired on 8 of them, and on 3 the formula route came from
+URL query strings (`?y=2017&n=517311`) that look like assignments. Their text and table scores under a vision read
+have not been measured.

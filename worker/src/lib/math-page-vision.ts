@@ -1,7 +1,7 @@
 /**
  * Smartest math page reads: a born-digital page whose text layer holds equations is served as text, and a text layer
- * flattens display math: a fraction's numerator and denominator drop onto their own lines (`%H = × 100%`), vector arrows
- * and hats print apart from their letter, and subscripts become plain digits (`C1V1`). Routing already reads the pages
+ * flattens display math: a fraction's numerator and denominator drop onto their own lines (`P = × 100%`), vector arrows
+ * and hats print apart from their letter, and subscripts become plain digits (`P1V1`). Routing already reads the pages
  * whose math no text layer holds (raster strips, glyph outlines) and pages it finds flattened, but only a few a document
  * (encodingReadPageCap: 8 of 100 pages), and leaves the rest as text; a page the cap drops keeps its `encoding-math`
  * signal, so it is selected here. Smartest reads every page with math evidence whole with the run's vision model, as it reads
@@ -23,7 +23,8 @@
  */
 import { effectiveLadder, ladderSkipsOcr, type AdaptivePageRoutingEntry } from "@docslurp/shared";
 
-import { isTablePage } from "./table-page-reader.js";
+import { OCR_LAYER_SCAN_SIGNAL } from "./ocr-layer-page-reader.js";
+import { isSmartestTablePage } from "./table-page-reader.js";
 
 /** The signal classify-route puts on a page whose text fonts draw at least TEXT_MATH_CHARS_MIN_BUCKET's math characters. */
 export const TEXT_MATH_CHARS_SIGNAL = "encoding-math-text-chars";
@@ -33,10 +34,10 @@ export const TEXT_MATH_CHARS_MIN_BUCKET = 3;
 export const MATH_PAGE_READ_REASON = "math-page";
 
 /**
- * DOCSLURP_SMARTEST_MATH_VISION: whether Smartest reads every page with math evidence whole with its vision model (`on`,
- * the default) or serves the text layer as before (`off`). DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: the most such pages
- * one document adds (default 1,000; 0 adds none). An unknown setting reads as off and a malformed cap as the default,
- * logged once.
+ * DOCSLURP_SMARTEST_MATH_VISION: whether Smartest reads every page with math evidence whole with its vision model (`on`)
+ * or serves the text layer as before (`off`, the default until a measured run shows no component regresses).
+ * DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: the most such pages one document adds (default 1,000, at most 20,000; 0 adds
+ * none). An unknown setting reads as off, logged once; a malformed cap reads as the default.
  */
 export const SMARTEST_MATH_VISION_ENV = "DOCSLURP_SMARTEST_MATH_VISION";
 export const SMARTEST_MATH_VISION_MAX_PAGES_ENV = "DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES";
@@ -47,7 +48,7 @@ const warned = new Set<string>();
 
 export function readSmartestMathVision(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env[SMARTEST_MATH_VISION_ENV]?.trim().toLowerCase();
-  if (!value) return true;
+  if (!value) return false;
   if (value === "off" || value === "0" || value === "false") return false;
   if (value === "on" || value === "1" || value === "true") return true;
   if (!warned.has(value)) {
@@ -83,14 +84,16 @@ type MathPage = Pick<AdaptivePageRoutingEntry, "pageNumber" | "signals" | "ocrDe
 /** Whether routing found math on the page (the evidence in this module's header). Pure. */
 export function isMathPage(page: MathPage): boolean {
   const signals = page.signals ?? [];
-  if (signals.includes("encoding-math:source")) return false;
+  // TeX or MathML source: the text layer copies it. An OCR-layer scan is the OCR-layer reader's (its switch and cap).
+  if (signals.includes("encoding-math:source") || signals.includes(OCR_LAYER_SCAN_SIGNAL)) return false;
   if (signals.includes("encoding-math:text") || signals.includes(TEXT_MATH_CHARS_SIGNAL)) return true;
   return page.route === "formula-heavy" || page.specializedContent?.some((entry) => entry.kind === "formula") === true;
 }
 
 /**
  * The math pages (isMathPage) a Smartest run adds as whole-page vision reads: pages no read was authorized for, not in
- * `exclude` (already selected), not table pages (the table page reader's own selection and cap decide those), within the
+ * `exclude` (already selected), not table pages (isSmartestTablePage: the table page reader's own selection, switch and cap
+ * decide those), within the
  * document's page count, in page order, at most the per-document cap. Pure.
  */
 export function smartestMathPageReads(
@@ -104,7 +107,7 @@ export function smartestMathPageReads(
     if (selected.length >= cap) break;
     if (page.ocrDecision?.authorized === true || options.exclude?.has(page.pageNumber)) continue;
     if (options.pageCount !== undefined && page.pageNumber > options.pageCount) continue;
-    if (isMathPage(page) && !isTablePage(page, options.env)) selected.push(page.pageNumber);
+    if (isMathPage(page) && !isSmartestTablePage(page, options.env)) selected.push(page.pageNumber);
   }
   return selected;
 }

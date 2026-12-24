@@ -4,6 +4,7 @@ import { classifyAdaptivePage } from "../stages/classify-route.js";
 import { encodingRouteFromFlags, parsePageEncodingRoute, pageEncodingRoute } from "./doppler-encoding-facts.js";
 import { isMathPage, smartestMathPageReads, TEXT_MATH_CHARS_MIN_BUCKET, TEXT_MATH_CHARS_SIGNAL } from "./math-page-vision.js";
 
+const ON = { DOCSLURP_SMARTEST_MATH_VISION: "on" };
 const page = (pageNumber: number, signals: string[], extra: Record<string, unknown> = {}) =>
   ({ pageNumber, signals, ocrDecision: { authorized: false, confidence: 0.9, signals: [] }, route: "straightforward-text", ...extra }) as any;
 
@@ -20,6 +21,8 @@ describe("isMathPage", () => {
     expect(isMathPage(page(1, [], { specializedContent: [{ kind: "formula", confidence: 0.8, signals: [] }] }))).toBe(true);
     expect(isMathPage(page(1, ["encoding-math:source", TEXT_MATH_CHARS_SIGNAL]))).toBe(false);
     expect(isMathPage(page(1, ["dense-prose"]))).toBe(false);
+    // An OCR-layer scan is the OCR-layer reader's, whatever its layer's characters.
+    expect(isMathPage(page(1, ["ocr-layer-scan", TEXT_MATH_CHARS_SIGNAL]))).toBe(false);
     expect(isMathPage(page(1, [], { specializedContent: [{ kind: "source-code", confidence: 0.8, signals: [] }] }))).toBe(false);
   });
 });
@@ -32,15 +35,16 @@ describe("smartestMathPageReads", () => {
   ];
 
   it("selects math pages no read was authorized for, in order, within the page count, minus excluded and table pages", () => {
-    expect(smartestMathPageReads(pages, { pageCount: 8, exclude: new Set([5]), env: {} })).toEqual([1, 3]);
+    expect(smartestMathPageReads(pages, { pageCount: 8, exclude: new Set([5]), env: ON })).toEqual([1, 3]);
   });
 
-  it("honours the per-document cap and the off switch; an unknown setting is off", () => {
-    expect(smartestMathPageReads(pages, { pageCount: 8, env: { DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "2" } })).toEqual([1, 3]);
-    expect(smartestMathPageReads(pages, { pageCount: 8, env: { DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "0" } })).toEqual([]);
+  it("honours the per-document cap and the off switch; unset or an unknown setting is off", () => {
+    expect(smartestMathPageReads(pages, { pageCount: 8, env: {} })).toEqual([]);
+    expect(smartestMathPageReads(pages, { pageCount: 8, env: { ...ON, DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "2" } })).toEqual([1, 3]);
+    expect(smartestMathPageReads(pages, { pageCount: 8, env: { ...ON, DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "0" } })).toEqual([]);
     expect(smartestMathPageReads(pages, { pageCount: 8, env: { DOCSLURP_SMARTEST_MATH_VISION: "off" } })).toEqual([]);
     expect(smartestMathPageReads(pages, { pageCount: 8, env: { DOCSLURP_SMARTEST_MATH_VISION: "maybe" } })).toEqual([]);
-    expect(smartestMathPageReads(pages, { pageCount: 8, env: { DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "lots" } })).toEqual([1, 3, 5]);
+    expect(smartestMathPageReads(pages, { pageCount: 8, env: { ...ON, DOCSLURP_SMARTEST_MATH_VISION_MAX_PAGES: "lots" } })).toEqual([1, 3, 5]);
   });
 });
 
