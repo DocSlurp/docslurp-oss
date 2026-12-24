@@ -352,17 +352,158 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
  * RENDER_MAX_CHARS and RENDER_MAX_TAGS bounds. Larger ordinary tables use the established repair/GFM fallback.
  */
 function renderExactTable(rows: VisionTableRow[]): string | null {
-  const rendered = renderRegionTable(rows, false);
+  const rendered = renderSections(rows, false);
   return "markup" in rendered ? rendered.markup : null;
 }
 
 /**
- * A region table's rows as markup. Exact (`padShortRows` false): every row of both sections fills the same width. With
- * `padShortRows`, a row that ends short of the table's width is closed with empty cells at its end, the only change: no
- * cell, span, row or section of the read is dropped, moved or merged. Spans that overlap, a rowspan past its section and a
- * header row after the body still refuse the table. Null when refused or past the renderer's bounds.
+ * A region table's rows as markup: exactly as read when every row of both sections fills the same width, else with the
+ * header slips a read makes repaired (repairRegionRows) when that makes it exact. With `padShortRows`, a table still
+ * uneven has its short rows closed with empty cells at their end (renderSections). The refusal is the as-read one.
  */
 function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean):
+  { rows: VisionTableRow[]; markup: string; padded: boolean; repaired?: true } | { refused: RegionTableRefusal } {
+  const exact = renderSections(rows, false);
+  if (!("refused" in exact)) return exact;
+  const repaired = repairRegionRows(rows);
+  if (repaired) {
+    const rendered = renderSections(repaired, false);
+    if (!("refused" in rendered)) return { ...rendered, repaired: true };
+  }
+  if (!padShortRows) return exact;
+  if (repaired) {
+    const rendered = renderSections(repaired, true);
+    if (!("refused" in rendered)) return { ...rendered, repaired: true };
+  }
+  const padded = renderSections(rows, true);
+  return "refused" in padded ? exact : padded;
+}
+
+/** At most this many short rows are tried in one table (repairRegionRows); past them the table is left as read. */
+const REPAIR_MAX_ROWS = 16;
+/** Tables past this many slots are never repaired: the repairs re-place the table, and a refusal is safe. */
+const REPAIR_MAX_SLOTS = 4000;
+
+const isBlankCell = (cell: VisionTableRow["cells"][number]) => !cell.t.trim();
+
+/**
+ * A region table's rows with the header slips a vision read makes repaired, or null when none applies. A repair moves a
+ * header label to where the read's own spans put it, or drops an empty cell; a data row is never moved. Applied only to
+ * a table that does not render as read:
+ * - Rows of header cells right after the header join it while a header cell's row span reaches them (a sub-header
+ *   row the read put in the body).
+ * - A header cell's row span past the end of the header ends there (the body row below holds its own cell).
+ * - A row wider than most rows loses empty cells at its end, down to that width.
+ * - A header row short of the table's width: the leftmost single-column header or blank cells ending on the row above span one more
+ *   row when that exactly fills the gap and puts every label of the row under a header spanning several columns (a
+ *   corner the read gave one row span too few).
+ * - A header row of numbers (years) one cell short, over a body whose first column holds no numbers: an empty header
+ *   cell starts it (the corner the read left out).
+ */
+function repairRegionRows(input: VisionTableRow[]): VisionTableRow[] | null {
+  const slots = input.reduce((sum, row) => sum + row.cells.reduce((cells, cell) => cells + cell.rs * cell.cs, 0), 0);
+  if (slots > REPAIR_MAX_SLOTS) return null;
+  let changed = false;
+  const rows = input.map((row) => ({ head: row.head, cells: row.cells.map((cell) => ({ ...cell })) }));
+  let firstBody = rows.findIndex((row) => !row.head);
+  if (firstBody > 0) {
+    // A header cell's span still reaching past the header's end says the header goes on.
+    const reach = () => Math.max(...rows.slice(0, firstBody).flatMap((row, index) => row.cells.map((cell) => index + cell.rs)));
+    while (firstBody < rows.length && reach() > firstBody && rows[firstBody]!.cells.length > 0 && rows[firstBody]!.cells.every((cell) => cell.h)) {
+      rows[firstBody]!.head = true;
+      firstBody += 1;
+      changed = true;
+    }
+  }
+  const sectionsOf = () => {
+    const body = rows.findIndex((row) => !row.head);
+    return body < 0 ? [rows, [] as VisionTableRow[]] : [rows.slice(0, body), rows.slice(body)];
+  };
+  // Only the header's: past the body's end, a span may mean the read left out a row.
+  const [head, rest] = sectionsOf();
+  if (rest!.length) head!.forEach((row, index) => row.cells.forEach((cell) => {
+    if (cell.rs > head!.length - index) { cell.rs = head!.length - index; changed = true; }
+  }));
+  const placeAll = () => sectionsOf().map((section) => place(section, true));
+  let placed = placeAll();
+  if (placed.some((section) => !section)) return changed ? rows : null;
+  // Over-wide rows: trailing empty cells beyond the width most rows fill.
+  const filled = placed.flatMap((section) => section!.filled);
+  const counts = new Map<number, number>();
+  for (const width of filled) counts.set(width, (counts.get(width) ?? 0) + 1);
+  const modal = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] ?? 0;
+  let trimmed = false;
+  filled.forEach((width, r) => {
+    const cells = rows[r]!.cells;
+    let excess = width - modal;
+    while (excess > 0 && cells.length > 1) {
+      const last = cells.at(-1)!;
+      if (!isBlankCell(last) || last.rs !== 1 || last.cs > excess) break;
+      cells.pop();
+      excess -= last.cs;
+      trimmed = true;
+    }
+  });
+  if (trimmed) {
+    changed = true;
+    placed = placeAll();
+    if (placed.some((section) => !section)) return rows;
+  }
+  const width = Math.max(...placed.map((section) => section!.width));
+  const header = sectionsOf()[0]!;
+  let current = placed[0]!;
+  let tries = 0;
+  for (let r = 0; r < header.length; r++) {
+    const missing = width - current.filled[r]!;
+    if (missing <= 0) continue;
+    if (++tries > REPAIR_MAX_ROWS) break;
+    const fits = (again: ReturnType<typeof place>) => again !== null && again.width === width && again.filled[r] === width;
+    // Leftmost header or blank cells ending on the row above, filling the gap exactly.
+    // A column group (colspan) is never extended: its own sub-labels would move under the next group.
+    const ending = current.placed.filter((p) => p.row + p.rs === r && p.cs === 1 && (p.cell.h || isBlankCell(p.cell))).sort((a, b) => a.col - b.col);
+    let sum = 0;
+    let take = 0;
+    while (take < ending.length && sum < missing) sum += ending[take++]!.cs;
+    if (sum === missing && take > 0) {
+      const chosen = ending.slice(0, take);
+      for (const p of chosen) p.cell.rs += 1;
+      const again = place(header, true);
+      if (fits(again) && underGroups(again!.placed, r)) {
+        current = again!;
+        changed = true;
+        continue;
+      }
+      for (const p of chosen) p.cell.rs -= 1;
+    }
+    // A header row of numbers missing its corner: an empty header cell starts it.
+    const row = header[r]!;
+    const body = rows.filter((other) => !other.head && other.cells.length > 0);
+    if (missing === 1 && row.cells.length > 0 && NUMERIC_CELL.test(row.cells[0]!.t.trim()) && body.length > 0 &&
+        body.every((other) => !NUMERIC_CELL.test(other.cells[0]!.t.trim()))) {
+      const before = row.cells;
+      row.cells = [{ h: true, rs: 1, cs: 1, t: "" }, ...before];
+      const again = place(header, true);
+      if (fits(again)) {
+        current = again!;
+        changed = true;
+      } else row.cells = before;
+    }
+  }
+  return changed ? rows : null;
+}
+
+/** Every cell of header row `r` lies under one header cell of an earlier row spanning several columns (a column group). */
+function underGroups(placed: Placed[], r: number): boolean {
+  const groups = placed.filter((p) => p.row < r && p.cs > 1);
+  return placed.filter((p) => p.row === r).every((p) => groups.some((g) => g.col <= p.col && p.col + p.cs <= g.col + g.cs));
+}
+
+/**
+ * Rows as markup. Exact (`padShortRows` false): every row of both sections fills the same width. With `padShortRows`, a
+ * row that ends short of the table's width is closed with empty cells at its end, the only change. Spans that overlap, a
+ * rowspan past its section and a header row after the body refuse the table, as does a table past the renderer's bounds.
+ */
+function renderSections(rows: VisionTableRow[], padShortRows: boolean):
   { rows: VisionTableRow[]; markup: string; padded: boolean } | { refused: RegionTableRefusal } {
   const firstBody = rows.findIndex((row) => !row.head);
   let sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
@@ -612,6 +753,8 @@ export interface VisionRegionTable {
   markup: string;
   /** Short rows were closed with empty cells (`padShortRows`); `rows` are the padded rows. */
   padded?: true;
+  /** Header slips were repaired (repairRegionRows); `rows` are the repaired rows. */
+  repaired?: true;
 }
 
 /** Cheap envelope check only. The parser VM decides whether the response really is one table. */
@@ -621,7 +764,9 @@ export function isStandaloneVisionTable(text: string): boolean {
 }
 
 /**
- * Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. With `padShortRows`,
+ * Rebuild a single table from a region transcription, refusing lossy geometry or surrounding prose. A table that does not
+ * render as read first has the header slips a read makes repaired (repairRegionRows: a sub-header row in the body, a
+ * corner cell one row span short, empty cells past the table's width), never moving a data row. With `padShortRows`,
  * a table whose rows end at different widths (a header cell's colspan one short, a row that left out its trailing blank
  * cells: about two in three of the Auto table reads this refused on 2026-12-09) is kept with those rows closed by empty
  * cells at their end (renderRegionTable); every other refusal stays.
@@ -658,7 +803,10 @@ export async function readVisionRegionTable(
     }));
     const rendered = renderRegionTable(rows, options.padShortRows === true);
     if ("refused" in rendered) return refuse(rendered.refused, regionTableShape(rows));
-    return rendered.padded ? { rows: rendered.rows, markup: rendered.markup, padded: true } : { rows, markup: rendered.markup };
+    return {
+      rows: rendered.rows, markup: rendered.markup,
+      ...(rendered.padded ? { padded: true as const } : {}), ...(rendered.repaired ? { repaired: true as const } : {}),
+    };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;
     console.error("[vision-tables] invalid region table rows; table refused");

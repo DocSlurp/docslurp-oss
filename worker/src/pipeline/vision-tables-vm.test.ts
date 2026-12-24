@@ -124,6 +124,81 @@ describe("raster table reconstruction from seeded bounds", () => {
     expect(guest.hostCalls).toBe(0);
   });
 
+  describe("header slips a read makes are repaired without padding (shapes refused in production 2026-12-24)", () => {
+    const read = async (html: string) => readVisionRegionTable(html, vmRunner());
+    const cells = (rows: Array<{ head: boolean; cells: Array<{ t: string; rs: number }> }>) =>
+      rows.map((row) => `${row.head ? "h" : "b"}:${row.cells.map((cell) => cell.t + (cell.rs > 1 ? `^${cell.rs}` : "")).join(",")}`);
+
+    it("moves a sub-header row the read put in the body into the header", async () => {
+      const result = await read('<table><thead><tr><th rowspan="2">Item</th><th colspan="2">2026</th><th rowspan="2">Total</th></tr></thead>' +
+        "<tbody><tr><th>Q1</th><th>Q2</th></tr><tr><td>GPUs</td><td>1</td><td>2</td><td>3</td></tr></tbody></table>");
+      expect(result?.repaired).toBe(true);
+      expect(cells(result!.rows)).toEqual(["h:Item^2,2026,Total^2", "h:Q1,Q2", "b:GPUs,1,2,3"]);
+      expect(result!.markup).toMatch(/<thead>[\s\S]*Q2[\s\S]*<\/thead>/);
+    });
+
+    it("gives corner header cells the row span they were one short of", async () => {
+      const result = await read("<table><thead><tr><th>Item</th><th>Code</th><th colspan=\"3\">2026</th><th rowspan=\"2\">Total</th>" +
+        '<th rowspan="2">Note</th></tr><tr><th>Q1</th><th>Q2</th><th>Q3</th></tr></thead>' +
+        "<tbody><tr><td>GPUs</td><td>A</td><td>1</td><td>2</td><td>3</td><td>6</td><td>x</td></tr></tbody></table>");
+      expect(cells(result!.rows)).toEqual(["h:Item^2,Code^2,2026,Total^2,Note^2", "h:Q1,Q2,Q3", "b:GPUs,A,1,2,3,6,x"]);
+    });
+
+    it("starts a year row that left out its corner with an empty header cell", async () => {
+      const result = await read('<table><thead><tr><th colspan="3">Revenue</th></tr><tr><th>2025</th><th>2026</th></tr></thead>' +
+        "<tbody><tr><td>GPUs</td><td>1</td><td>2</td></tr><tr><td>Jackets</td><td>3</td><td>4</td></tr></tbody></table>");
+      expect(cells(result!.rows)).toEqual(["h:Revenue", "h:,2025,2026", "b:GPUs,1,2", "b:Jackets,3,4"]);
+    });
+
+    it("drops empty cells that make a label row wider than the rest", async () => {
+      const result = await read("<table><thead><tr><th></th><th>2025</th><th>2026</th></tr></thead><tbody>" +
+        "<tr><td>Assets</td><td></td><td></td><td></td></tr><tr><td>Cash</td><td>1</td><td>2</td></tr><tr><td>Debt</td><td>3</td><td>4</td></tr></tbody></table>");
+      expect(cells(result!.rows)).toEqual(["h:,2025,2026", "b:Assets,,", "b:Cash,1,2", "b:Debt,3,4"]);
+    });
+
+    it.each([
+      // The header covers five columns and the body six: which one is missing is unknown.
+      '<table><thead><tr><th rowspan="2">Item</th><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th><th>b1</th>' +
+        "<th>b2</th></tr></thead><tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></tbody></table>",
+      // A data row short of a value.
+      "<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td><td>5</td></tr></table>",
+      // A body row one cell short is never moved, even under a row span or a blank, or as header cells (review of #809).
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td><td>2</td></tr>" +
+        "<tr><th>Jackets</th><th>5</th><th>6</th></tr><tr><th>7</th><th>8</th></tr></tbody></table>",
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><td></td><td>x</td><td>3</td></tr>" +
+        "<tr><th>y</th><th>4</th></tr></tbody></table>",
+      "<table><thead><tr><th>Group</th><th>Item</th><th>Qty</th><th>Price</th></tr></thead><tbody>" +
+        '<tr><th rowspan="2">GPUs</th><td>A</td><td>1</td><td>10</td></tr><tr><td>B</td><td>2</td><td>20</td></tr>' +
+        "<tr><td>Jackets</td><td>3</td><td>30</td></tr></tbody></table>",
+      // Header-cell rows after a header that declares no continuation stay in the body.
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><th>GPUs</th><th>1</th><th>2</th></tr>" +
+        "<tr><th>7</th><th>8</th></tr><tr><td>X</td><td>1</td><td>2</td></tr></tbody></table>",
+      // A year row two cells short: where the missing columns go is unknown.
+      "<table><thead><tr><th>2025</th><th>2026</th><th>2027</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td><td>2</td>" +
+        "<td>3</td><td>6</td></tr><tr><td>Jackets</td><td>1</td><td>2</td><td>3</td><td>6</td></tr></tbody></table>",
+      // Sub-header labels with no column group above them: which columns they head is a guess.
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th><th>Q3</th></tr><tr><th>a</th><th>b</th></tr></thead>" +
+        "<tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td></tr></tbody></table>",
+      // Extending a column group would move its own sub-labels under the next group (second review of #809).
+      '<table><thead><tr><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th></tr></thead>' +
+        "<tbody><tr><td>1</td><td>2</td><td>3</td><td>4</td></tr></tbody></table>",
+      '<table><thead><tr><th>Item</th><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th></tr></thead>' +
+        "<tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td><td>4</td></tr></tbody></table>",
+      // A row span past the table's last row: the read may have left out a row.
+      '<table><thead><tr><th>Group</th><th>Qty</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td></tr><tr><th rowspan="2">Jackets</th>' +
+        "<td>4</td></tr></tbody></table>",
+    ])("leaves an ambiguous table refused (%#)", async (html) => {
+      expect(await read(html)).toBeNull();
+    });
+
+    it("does not try to repair a table past the repair bound", async () => {
+      const wide = "<table>" + '<tr><td colspan="100">1</td></tr>'.repeat(1999) + '<tr><td colspan="99">1</td></tr></table>';
+      const started = Date.now();
+      expect(await read(wide)).toBeNull();
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+  });
+
   it("reports why a region table was refused and its shape without its text", async () => {
     const ragged = '<table><thead><tr><th>Item</th><th colspan="2">2026</th></tr></thead>' +
       "<tbody><tr><td>Rent</td><td>$1,200</td></tr><tr><td></td><td>4.5%</td><td>Note</td></tr></tbody></table>";
