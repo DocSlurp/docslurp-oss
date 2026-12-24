@@ -49,8 +49,8 @@ export const mapsObservationAiUsage = () => !getRuntime()?.nativeAiTelemetry;
 function bestEffort(run: () => void): void { try { run(); } catch { /* Telemetry never changes application outcomes. */ } }
 const timeoutMillis = 5000;
 /**
- * Scopes whose plain spans (database, storage, HTTP and background work) go to SigNoz only. Langfuse is for model calls:
- * these were about 99% of its rows (13.7M a day against 30K model calls) and filled the telemetry host's disk.
+ * Scopes whose plain spans (database, storage, HTTP and background work) go to the OTLP trace backend only. Langfuse is
+ * for model calls; these spans outnumber them by orders of magnitude and only fill its storage.
  */
 const SIGNOZ_ONLY_SCOPES = new Set(["docslurp.dependencies", "docslurp.background", "docslurp.http"]);
 
