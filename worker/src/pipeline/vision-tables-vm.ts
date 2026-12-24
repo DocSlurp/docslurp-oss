@@ -352,7 +352,8 @@ function renderGfm(width: number, sections: Placed[][], rowCounts: number[]): st
  * RENDER_MAX_CHARS and RENDER_MAX_TAGS bounds. Larger ordinary tables use the established repair/GFM fallback.
  */
 function renderExactTable(rows: VisionTableRow[]): string | null {
-  return renderRegionTable(rows, false)?.markup ?? null;
+  const rendered = renderRegionTable(rows, false);
+  return "markup" in rendered ? rendered.markup : null;
 }
 
 /**
@@ -361,18 +362,22 @@ function renderExactTable(rows: VisionTableRow[]): string | null {
  * cell, span, row or section of the read is dropped, moved or merged. Spans that overlap, a rowspan past its section and a
  * header row after the body still refuse the table. Null when refused or past the renderer's bounds.
  */
-function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean): { rows: VisionTableRow[]; markup: string; padded: boolean } | null {
+function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean):
+  { rows: VisionTableRow[]; markup: string; padded: boolean } | { refused: RegionTableRefusal } {
   const firstBody = rows.findIndex((row) => !row.head);
   let sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
-  if (!rows.length || sections[1]!.some((row) => row.head)) return null;
-  if (sections.some((section) => section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index)))) return null;
+  if (!rows.length) return { refused: "empty" };
+  if (sections[1]!.some((row) => row.head)) return { refused: "head-after-body" };
+  if (sections.some((section) => section.some((row, index) => row.cells.some((cell) => cell.rs > section.length - index)))) {
+    return { refused: "rowspan-past-section" };
+  }
   let placed = sections.map((section) => place(section, true));
-  if (placed.some((section) => !section)) return null;
+  if (placed.some((section) => !section)) return { refused: "overlapping-spans" };
   const width = Math.max(...placed.map((section) => section!.width));
-  if (!width) return null;
+  if (!width) return { refused: "empty" };
   let padded = false;
   if (placed.some((section) => section!.filled.some((count) => count !== width))) {
-    if (!padShortRows) return null;
+    if (!padShortRows) return { refused: "uneven-rows" };
     // Placement fills a row's first free slots, so empty cells appended to a short row close it at the right edge.
     sections = sections.map((section, s) => section.map((row, r) => {
       const missing = width - placed[s]!.filled[r]!;
@@ -381,11 +386,40 @@ function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean): { row
       return missing > 0 ? { head: row.head, cells: [...row.cells, ...Array.from({ length: missing }, () => ({ h, rs: 1, cs: 1, t: "" }))] } : row;
     }));
     placed = sections.map((section) => place(section, true));
-    if (placed.some((section, s) => !section || (sections[s]!.length > 0 && section.width !== width) || section.filled.some((count) => count !== width))) return null;
+    if (placed.some((section, s) => !section || (sections[s]!.length > 0 && section.width !== width) || section.filled.some((count) => count !== width))) {
+      return { refused: "uneven-rows" };
+    }
     padded = true;
   }
   const markup = renderHtml(placed.map((section) => section!.placed), sections.map((section) => section.length));
-  return markup === null ? null : { rows: [...sections[0]!, ...sections[1]!], markup, padded };
+  return markup === null ? { refused: "too-large" } : { rows: [...sections[0]!, ...sections[1]!], markup, padded };
+}
+
+/** At most this many rows are described in a refused table's shape (regionTableShape); the rest are counted. */
+const SHAPE_MAX_ROWS = 40;
+const NUMERIC_CELL = /^[\s$€£¥(+\-−–]*\d[\d.,%\s)]*$/u;
+
+/**
+ * A refused region table's shape without its text, for the refusal log: one entry per row, `h` (thead) or `b` (body),
+ * each cell `_` (empty), `n` (a number) or `t` (other text), upper case for a header cell, then `:colspan` and `^rowspan`
+ * past 1, and `=filled/width` when the row's placed width falls short of the table's.
+ */
+export function regionTableShape(rows: VisionTableRow[]): string {
+  const firstBody = rows.findIndex((row) => !row.head);
+  const sections = firstBody < 0 ? [rows, []] : [rows.slice(0, firstBody), rows.slice(firstBody)];
+  const placed = sections.map((section) => place(section, true));
+  const width = Math.max(0, ...placed.map((section) => section?.width ?? 0));
+  const filled = placed.flatMap((section, s) => section ? section.filled : sections[s]!.map(() => -1));
+  const described = rows.slice(0, SHAPE_MAX_ROWS).map((row, r) => {
+    const cells = row.cells.map((cell) => {
+      const text = cell.t.trim();
+      const kind = !text ? "_" : NUMERIC_CELL.test(text) ? "n" : "t";
+      return (cell.h ? kind.toUpperCase() : kind) + (cell.cs > 1 ? `:${cell.cs}` : "") + (cell.rs > 1 ? `^${cell.rs}` : "");
+    }).join(",");
+    const short = filled[r]! >= 0 && filled[r]! !== width ? `=${filled[r]}/${width}` : "";
+    return `${row.head ? "h" : "b"}[${cells}]${short}`;
+  });
+  return `w${width} ${described.join(" ")}${rows.length > SHAPE_MAX_ROWS ? ` +${rows.length - SHAPE_MAX_ROWS}` : ""}`;
 }
 
 function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
@@ -567,6 +601,11 @@ export async function readVisionTableShape(
   return { shape: validShape(result), vmMs };
 }
 
+/** Why readVisionRegionTable kept no table. */
+export type RegionTableRefusal =
+  | "too-long" | "not-one-table" | "not-only-a-table" | "invalid-rows" | "empty" | "head-after-body"
+  | "rowspan-past-section" | "overlapping-spans" | "uneven-rows" | "too-large";
+
 export interface VisionRegionTable {
   rows: VisionTableRow[];
   /** An allow-listed HTML table rendered from the validated rows. */
@@ -591,18 +630,26 @@ export async function readVisionRegionTable(
   transcription: string,
   runner: Pick<CommandRunner, "run">,
   signal?: AbortSignal,
-  options: { padShortRows?: boolean } = {},
+  options: {
+    padShortRows?: boolean;
+    /** Called once when no table is kept: the reason and, for a table whose rows were read, its shape (regionTableShape). */
+    onRefused?: (refusal: { reason: RegionTableRefusal; shape?: string }) => void;
+  } = {},
 ): Promise<VisionRegionTable | null> {
   signal?.throwIfAborted();
-  if (transcription.length > VISION_TABLE_MAX_REGION_CHARS) return null;
+  const refuse = (reason: RegionTableRefusal, shape?: string): null => {
+    options.onRefused?.(shape === undefined ? { reason } : { reason, shape });
+    return null;
+  };
+  if (transcription.length > VISION_TABLE_MAX_REGION_CHARS) return refuse("too-long");
   const text = neutralizeReservedMarkers(transcription.trim());
-  if (!isStandaloneVisionTable(text)) return null;
+  if (!isStandaloneVisionTable(text)) return refuse("not-one-table");
   const [result] = await runGuest([text], runner, signal, true);
   signal?.throwIfAborted();
-  if (!Array.isArray(result) || result.length !== 1) return null;
+  if (!Array.isArray(result) || result.length !== 1) return refuse("not-one-table");
   const segment = result[0];
   if (segment?.k !== "table" || segment.from !== 0 || segment.to !== text.length ||
-      !Array.isArray(segment.extra) || segment.extra.length !== 0) return null;
+      !Array.isArray(segment.extra) || segment.extra.length !== 0) return refuse("not-only-a-table");
 
   try {
     const rows = validRows(segment.rows).map(({ head, cells }) => ({
@@ -610,12 +657,12 @@ export async function readVisionRegionTable(
       cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
     }));
     const rendered = renderRegionTable(rows, options.padShortRows === true);
-    if (!rendered) return null;
+    if ("refused" in rendered) return refuse(rendered.refused, regionTableShape(rows));
     return rendered.padded ? { rows: rendered.rows, markup: rendered.markup, padded: true } : { rows, markup: rendered.markup };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;
     console.error("[vision-tables] invalid region table rows; table refused");
-    return null;
+    return refuse("invalid-rows");
   }
 }
 

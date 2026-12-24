@@ -1441,7 +1441,12 @@ export class VisionExtractStage implements Stage {
         // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup. A
         // read with short rows is kept closed with empty cells, except on a born-digital page (source `text`), whose own
         // text-layer table it would replace: a scan's or an image's alternative is its rows flattened into lines.
-        const rebuilt = await readVisionRegionTable(table, this.runner, signal, { padShortRows: region.source !== "text" });
+        const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
+          padShortRows: region.source !== "text",
+          // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
+          onRefused: ({ reason, shape }) => console.log(`[table-region] document=${document.id} page=${pageNumber} ` +
+            `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),
+        });
         if (!rebuilt) continue;
         kept.push(rebuilt.markup);
         // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
