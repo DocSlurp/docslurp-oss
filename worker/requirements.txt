@@ -1,2 +1,4 @@
 -r requirements-base.txt
 -r requirements-heavy.txt
+
+pypdf>=7.2.0  # GHSA-vxwm-8m4v-3m2w

@@ -6,6 +6,7 @@
 # langdetect (pure Python) publishes only an sdist; everything else must be a wheel.
 # docslurp: allow-sdist langdetect
 unstructured[pdf,docx,pptx,xlsx,doc,odt,epub,md,rtf]>=0.27
+pypdf>=7.2.0  # GHSA-vxwm-8m4v-3m2w
 torch
 torchvision
 filelock>=4.3.3  # transitive via torch/huggingface-hub; GHSA-22wc-j8c9-7gxg and related

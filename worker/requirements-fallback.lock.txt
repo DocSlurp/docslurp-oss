@@ -2461,10 +2461,11 @@ pyparsing==3.3.3 \
     --hash=sha256:928ae7e20211f3b6f3915a72f06a0cfd29ab9d24279dd6346b6b1a7146397d36 \
     --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
     # via matplotlib
-pypdf==6.21.4 \
-    --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c \
-    --hash=sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163
+pypdf==7.4.2 \
+    --hash=sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7 \
+    --hash=sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59
     # via
+    #   -r worker/requirements-fallback.txt
     #   unstructured
     #   unstructured-client
 pypdfium2==5.14.0 \
@@ -3295,9 +3296,9 @@ tzlocal==5.4.4 \
     --hash=sha256:8dbb8660838688a7b6ba4fed31d18dedf842afb4d47ca050d6d891c2c15f3be4 \
     --hash=sha256:aae09f0126a8a86fa736be266eb4a471380d26a0de3bc14844e7821fee3e2a15
     # via dateparser
-unstructured==0.27.37 \
-    --hash=sha256:27c31aa319a245fdd800dd5569654f358c7823f37cbba8271933d2b534a7cde2 \
-    --hash=sha256:97945cebd168957f96d4d42976cdd62f1d204d3bd2d13afcb16e5fd6c8921393
+unstructured==0.27.40 \
+    --hash=sha256:9a706cbe79344e44b240390b32f93fac98dbf500ee6678a7d6d80c87ed577b43 \
+    --hash=sha256:f24d844ee674b3b4229f172417b260929cbd5fd93392744595386e14c9dcaa22
     # via -r worker/requirements-fallback.txt
 unstructured-client==0.46.4 \
     --hash=sha256:5fac534f60cb64f212890f33cc9a80940582e7343ed940d4571a9a7770fd6f62 \
