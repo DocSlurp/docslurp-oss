@@ -34,8 +34,8 @@ Reducers reject obsolete generations and duplicate/stale revisions.
 Register the listener before capturing a snapshot. Coalesce invalidations during
 the read and repeat at a bounded rate until clean. Never advertise a snapshot
 boundary that includes a change absent from its payload. Overflow forces resync.
-NOTIFY is a wake-up signal: a shared server reconciliation mechanism must detect
-missed wake-ups without browser polling. Authorization is checked before reads
+A shared server sweep of committed revisions finds every change without browser
+polling; the database sends no NOTIFY wake-up. Authorization is checked before reads
 and again before delivery; blocked or revoked subscriptions drop their buffers.
 
 ## Operation seam
@@ -143,9 +143,11 @@ Migration `0114_chat_operations` owns the durable queue; `0115_realtime_revision
 adds dashboard publication; `0116_realtime_viewer_suggestions` adds the remaining
 viewer/suggestion sources and ensures triggers read scope columns only. Dashboard revisions update in the writer's transaction
 and roll back with it. Multiple writes to the same organization in one transaction
-produce one revision. PostgreSQL delivers the shared notification only at commit.
-One batched organization-revision query per second per active host reconciles even
-when every notification is lost. Expensive projections run only on changed revisions
+produce one revision, visible at commit. One batched organization-revision query
+per second per active host finds every committed change. Revisions send no NOTIFY:
+a transaction that notifies takes PostgreSQL's single global notify lock at commit
+and holds it through the WAL flush, which made every ingestion write that moved a
+revision commit one at a time. Expensive projections run only on changed revisions
 or fresh subscriptions, keyed by user and resource; eight execute concurrently.
 The organization revision row serializes concurrent writers for that organization;
 production contention and latency must be measured before canary promotion.
@@ -171,7 +173,7 @@ runs' created-to-updated wall time (includes queue/retry time), not CPU time or 
 parser throughput. Economics usage is all-time attributed project spend.
 
 `/metrics` exports fixed-label realtime connection/subscription gauges, queued bytes,
-projection reads/time, revision queries, notifications, shared-read coalescing,
+projection reads/time, revision queries, shared-read coalescing,
 resyncs, errors, fixed disconnect reasons and rejected admission counts.
 REST recovery requests should send `X-Docslurp-Realtime-Fallback: 1` to increment
 the authenticated fallback-request counter. It retains the existing metrics bearer
@@ -330,8 +332,7 @@ no longer update a shared organization row. A nonblocking advisory try-lock allo
 one publisher to fold up to 256 already-committed counters into a checkpoint;
 other publishers append without waiting. Active transaction rows are invisible to
 that compactor, and committed rows are never written again by their producer.
-All counter changes and NOTIFY remain transactional, so rollback removes both the
-change and notification. Readers see a monotonic committed sum, including when
+All counter changes remain transactional, so rollback removes the change. Readers see a monotonic committed sum, including when
 transactions commit out of order. Normal sequential publication retains only the
 checkpoint and current transaction counter. Long transactions can defer compaction;
 monitor outstanding counter rows and include them in capacity testing rather than
