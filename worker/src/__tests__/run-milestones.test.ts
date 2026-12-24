@@ -146,6 +146,11 @@ describe("run milestones", () => {
 
   it("labels only configured workload IDs, without trusting user labels", () => {
     try {
+      vi.stubEnv("DOCSLURP_BENCHMARK_PROJECT_IDS", "");
+      vi.stubEnv("DOCSLURP_BENCHMARK_API_KEY_IDS", "");
+      expect(runWorkload({ stats: { apiKeyId: "k2", benchmarkKey: true } })).toBe("benchmark");
+      expect(runWorkload({ stats: { apiKeyId: "k2", benchmarkKey: "true" } })).toBe("unclassified");
+      expect(runWorkload({ stats: { benchmarkKey: true } })).toBe("unclassified");
       vi.stubEnv("DOCSLURP_BENCHMARK_PROJECT_IDS", " p1, p2 ");
       vi.stubEnv("DOCSLURP_BENCHMARK_API_KEY_IDS", " k1 ");
       expect(runWorkload({ projectId: "p2" })).toBe("benchmark");
