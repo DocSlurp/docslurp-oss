@@ -11,7 +11,7 @@ import { extendDbTraceLabel } from "../lib/db-trace.js";
 import { compilePipelinePlan, deferredProfilesEnabled, getPipelineStageOrder, DOCUMENT_FAILURE_MARKERS, isRunPolicyAdmissionRefusal, requireMarkdownExtraction } from "@docslurp/shared";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { noteRunMilestone, noteRunOutcome, workerStartKind } from "./run-milestones.js";
-import { withObservation, flushObservability, recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
+import { withObservation, recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
 import { ApplicationFailure } from "@temporalio/common";
 
 import type { Config } from "../config.js";
@@ -910,7 +910,8 @@ export function createStageExecution(deps: {
       throw error;
     } finally {
       clearInterval(heartbeatTimer);
-      await flushObservability();
+      // The telemetry SDK batches exports and flushes on shutdown. Forcing a
+      // process-wide export here makes every stage wait on the collector.
     }
   }
 
