@@ -75,7 +75,7 @@ UPSIDE_DOWN_MIN_MEAN_GAIN = 0.05
 # The turned read must also be a confident one in its own right: two poor reads of a page no recogniser can read
 # (a script without a bundled recogniser, a photograph) never justify a turn.
 UPSIDE_DOWN_MIN_MEAN = 0.8
-OCR_ORIENTATION_MODEL_SHA256 = 'bc9412fe8faad59239b0999c2ae8e0a11fb909bb52124597205bd84e0ade2ad1'
+OCR_ORIENTATION_MODEL_SHA256 = 'af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92'
 # Below this share of letters and digits (of the non-space characters read), a recogniser's read looks like the
 # wrong script and the next recogniser in the plan is tried, whatever its confidence.
 MIN_LETTER_SHARE = 0.5
