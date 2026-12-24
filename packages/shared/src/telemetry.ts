@@ -48,6 +48,20 @@ let warnedMissingOtlp = false;
 export const mapsObservationAiUsage = () => !getRuntime()?.nativeAiTelemetry;
 function bestEffort(run: () => void): void { try { run(); } catch { /* Telemetry never changes application outcomes. */ } }
 const timeoutMillis = 5000;
+/**
+ * Scopes whose plain spans (database, storage, HTTP and background work) go to SigNoz only. Langfuse is for model calls:
+ * these were about 99% of its rows (13.7M a day against 30K model calls) and filled the telemetry host's disk.
+ */
+const SIGNOZ_ONLY_SCOPES = new Set(["docslurp.dependencies", "docslurp.background", "docslurp.http"]);
+
+/** Langfuse receives model-call spans: the SDK's defaults, our own model and chat scopes, and any span with model attributes. */
+export function langfuseExportsSpan(span: { instrumentationScope: { name: string }; attributes: Attributes }): boolean {
+  if (isDefaultExportSpan(span as Parameters<typeof isDefaultExportSpan>[0])) return true;
+  const scope = span.instrumentationScope.name;
+  if (!scope.startsWith("docslurp.")) return false;
+  if (!SIGNOZ_ONLY_SCOPES.has(scope)) return true;
+  return Object.keys(span.attributes).some((key) => key.startsWith("gen_ai.") || key.startsWith("langfuse."));
+}
 const correlationKeys = new Set(["requestId", "runId", "documentId", "projectId", "orgId", "stageName", "scope"]);
 
 function numberSetting(value: string | undefined, fallback: number, min: number, max: number): number {
@@ -182,7 +196,7 @@ export function initializeObservability(options: ObservabilityOptions = {}): boo
     if (langfuse) processors.push(new LangfuseSpanProcessor({
       publicKey: process.env.LANGFUSE_PUBLIC_KEY!.trim(), secretKey: process.env.LANGFUSE_SECRET_KEY!.trim(),
       baseUrl: process.env.LANGFUSE_BASE_URL!.trim(), timeout: 5, flushAt: 32, flushInterval: 2,
-      shouldExportSpan: ({ otelSpan }) => isDefaultExportSpan(otelSpan) || otelSpan.instrumentationScope.name.startsWith("docslurp."),
+      shouldExportSpan: ({ otelSpan }) => langfuseExportsSpan(otelSpan),
       mediaUploadEnabled: false, additionalHeaders: { "x-langfuse-ingestion-version": "4" },
       environment: process.env.LANGFUSE_TRACING_ENVIRONMENT ?? process.env.NODE_ENV ?? "development",
     }));
