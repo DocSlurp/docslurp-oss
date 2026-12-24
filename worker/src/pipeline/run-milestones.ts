@@ -140,13 +140,14 @@ export function resetRunMilestoneMemory(): void {
 type WorkloadSource = Partial<Pick<WorkflowState["run"], "projectId" | "stats">>;
 type Workload = "benchmark" | "other" | "unclassified";
 
-/** Only operator-selected project and API key IDs classify traffic. Emit no identifiers. */
+/** The server stamps registered API keys at admission. Legacy ID lists still apply. Emit no identifiers. */
 export function runWorkload(run: WorkloadSource): Workload {
   const list = (raw?: string) => (raw ?? "").split(",").map(value => value.trim()).filter(Boolean);
   const projects = list(process.env.DOCSLURP_BENCHMARK_PROJECT_IDS);
   const keys = list(process.env.DOCSLURP_BENCHMARK_API_KEY_IDS);
-  if (!projects.length && !keys.length) return "unclassified";
   const key = run.stats?.apiKeyId;
+  if (typeof key === "string" && key && run.stats?.benchmarkKey === true) return "benchmark";
+  if (!projects.length && !keys.length) return "unclassified";
   return (run.projectId && projects.includes(run.projectId)) || (typeof key === "string" && keys.includes(key))
     ? "benchmark" : "other";
 }

@@ -126,3 +126,7 @@ describe("public error policy", () => {
     })).toEqual({ strategy: "kreuzberg-solo", extractor: "kreuzberg", extractionMs: 120 });
   });
 });
+
+it("keeps benchmark classification out of public run diagnostics", () => {
+  expect(publicDiagnostics({ stats: { benchmarkKey: true, pages: 2 } })).toEqual({ stats: { pages: 2 } });
+});

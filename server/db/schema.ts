@@ -1315,6 +1315,7 @@ export const apiKeys = pgTable(
   {
     id: text().primaryKey().notNull(),
     userId: text("user_id").notNull(),
+    benchmarkTelemetry: boolean("benchmark_telemetry").default(false).notNull(),
     keyHash: text("key_hash").notNull(),
     name: text().notNull(),
     keyType: text("key_type").default("server").notNull(),

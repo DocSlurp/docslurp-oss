@@ -86,6 +86,7 @@ export function publicDiagnostics(value: unknown): unknown {
   const rawReasonCode: unknown = entries.find(([key]) => key === "reasonCode")?.[1];
   const reasonCode = isPublicReasonCode(rawReasonCode) ? rawReasonCode : null;
   return Object.fromEntries(entries.flatMap(([key, item]) => {
+    if (key === "benchmarkKey") return [];
     if (key === "reasonCode") {
       if (reasonCode) return [[key, reasonCode]];
       return [[key, item === null || item === undefined || item === "" ? item : "Diagnostic details withheld."]];
