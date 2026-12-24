@@ -1438,9 +1438,10 @@ export class VisionExtractStage implements Stage {
           held += 1;
           continue;
         }
-        // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup. A
-        // read with short rows is kept closed with empty cells, except on a born-digital page (source `text`), whose own
-        // text-layer table it would replace: a scan's or an image's alternative is its rows flattened into lines.
+        // Only a table the VM table reader rebuilds from validated rows is kept; anything else would be inert markup. Header
+        // slips are repaired on every page. A read still short of cells is kept closed with empty cells at the end of its
+        // rows, except on a born-digital page (source `text`), whose own text-layer table it would replace: a scan's or an
+        // image's alternative is its rows flattened into lines.
         const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
           padShortRows: region.source !== "text",
           // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
@@ -1448,6 +1449,7 @@ export class VisionExtractStage implements Stage {
             `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),
         });
         if (!rebuilt) continue;
+        if (rebuilt.repaired) console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} repaired=header`);
         kept.push(rebuilt.markup);
         // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
         if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {
