@@ -2,8 +2,12 @@
 
 import argparse
 import json
+import os
 import sys
 import time
+
+# Only load the native code shipped in hash-verified wheels.
+os.environ["USE_HUB_KERNELS"] = "NO"
 
 
 def parse_args() -> argparse.Namespace:

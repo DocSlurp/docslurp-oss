@@ -10,6 +10,9 @@ import urllib.request
 from dataclasses import dataclass
 from hashlib import sha256
 
+# Only load the native code shipped in hash-verified wheels.
+os.environ["USE_HUB_KERNELS"] = "NO"
+
 
 LOCAL_MODEL_ALIASES = {
     "Xenova/all-MiniLM-L6-v2": "sentence-transformers/all-MiniLM-L6-v2",
