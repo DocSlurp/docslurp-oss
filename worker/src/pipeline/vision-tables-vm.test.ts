@@ -124,6 +124,20 @@ describe("raster table reconstruction from seeded bounds", () => {
     expect(guest.hostCalls).toBe(0);
   });
 
+  it("reports why a region table was refused and its shape without its text", async () => {
+    const ragged = '<table><thead><tr><th>Item</th><th colspan="2">2026</th></tr></thead>' +
+      "<tbody><tr><td>Rent</td><td>$1,200</td></tr><tr><td></td><td>4.5%</td><td>Note</td></tr></tbody></table>";
+    const refusals: unknown[] = [];
+    expect(await readVisionRegionTable(ragged, vmRunner(), undefined, { onRefused: (refusal) => refusals.push(refusal) })).toBeNull();
+    expect(refusals).toEqual([{ reason: "uneven-rows", shape: "w3 h[T,N:2] b[t,n]=2/3 b[_,n,t]" }]);
+    refusals.length = 0;
+    expect(await readVisionRegionTable("Prose " + table, vmRunner(), undefined, { onRefused: (refusal) => refusals.push(refusal) })).toBeNull();
+    expect(refusals).toEqual([{ reason: "not-one-table" }]);
+    refusals.length = 0;
+    expect(await readVisionRegionTable(table, vmRunner(), undefined, { onRefused: (refusal) => refusals.push(refusal) })).not.toBeNull();
+    expect(refusals).toEqual([]);
+  });
+
   it.each([
     "Unrelated prose " + table,
     table + table,
