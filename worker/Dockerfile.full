@@ -154,7 +154,7 @@ RUN cmake -S /src/doppler -B /src/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     && printf 'Doppler (GPL-2.0-or-later). Corresponding source: https://github.com/DocSlurp/doppler/tree/67945ee5be0789fd1947d22068336c284d8de292 (tarball: https://github.com/DocSlurp/doppler/releases/download/docslurp-67945ee/doppler-67945ee-src.tar.gz)\n' > /out/usr/lib/doppler/share/doc/doppler/SOURCE \
     && for tool in pdftotext pdftohtml pdfinfo pdfimages pdftoppm pdfseparate pdfunite pdfpagecount; do test -x "/out/usr/lib/doppler/bin/$tool"; done
 
-FROM mirror.gcr.io/library/rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS doppler-md
+FROM mirror.gcr.io/library/rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS doppler-md
 COPY --from=doppler-src /src/doppler/docslurp/ /src/
 # From the crate's directory, so cargo reads its .cargo/config.toml (glibc linked statically, +crt-static).
 WORKDIR /src/doppler-md
