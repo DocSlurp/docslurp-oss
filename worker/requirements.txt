@@ -2,3 +2,6 @@
 -r requirements-heavy.txt
 
 pypdf>=7.2.0  # GHSA-vxwm-8m4v-3m2w
+
+transformers>=5.25.0  # GHSA-p9cj-vqc4-6qf6
+kernels==0.19.3
