@@ -156,27 +156,41 @@ describe("raster table reconstruction from seeded bounds", () => {
       expect(cells(result!.rows)).toEqual(["h:,2025,2026", "b:Assets,,", "b:Cash,1,2", "b:Debt,3,4"]);
     });
 
-    it("extends a body row span one short only when the row's values then sit under values of their kind", async () => {
-      const result = await read("<table><thead><tr><th>Group</th><th>Item</th><th>Qty</th></tr></thead><tbody>" +
-        '<tr><th rowspan="2">GPUs</th><td>A</td><td>1</td></tr><tr><td>B</td><td>2</td></tr><tr><td>C</td><td>3</td></tr>' +
-        '<tr><th>Jackets</th><td>D</td><td>4</td></tr></tbody></table>');
-      expect(cells(result!.rows)).toEqual(["h:Group,Item,Qty", "b:GPUs^3,A,1", "b:B,2", "b:C,3", "b:Jackets,D,4"]);
-      // A label under the span would land in a column of numbers: refused, not moved.
-      expect(await read('<table><tr><th rowspan="2">Domain</th><td>27.3</td><td>16.8</td></tr><tr><td>42.1</td><td>3.3</td></tr>' +
-        "<tr><td>Economics</td><td>42.9</td></tr></table>")).toBeNull();
-    });
-
     it.each([
       // The header covers five columns and the body six: which one is missing is unknown.
       '<table><thead><tr><th rowspan="2">Item</th><th colspan="2">A</th><th colspan="2">B</th></tr><tr><th>a1</th><th>a2</th><th>b1</th>' +
         "<th>b2</th></tr></thead><tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td><td>4</td><td>5</td></tr></tbody></table>",
       // A data row short of a value.
       "<table><tr><th>A</th><th>B</th><th>C</th></tr><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td><td>5</td></tr></table>",
+      // A body row one cell short is never moved, even under a row span or a blank, or as header cells (review of #809).
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td><td>2</td></tr>" +
+        "<tr><th>Jackets</th><th>5</th><th>6</th></tr><tr><th>7</th><th>8</th></tr></tbody></table>",
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><td></td><td>x</td><td>3</td></tr>" +
+        "<tr><th>y</th><th>4</th></tr></tbody></table>",
+      "<table><thead><tr><th>Group</th><th>Item</th><th>Qty</th><th>Price</th></tr></thead><tbody>" +
+        '<tr><th rowspan="2">GPUs</th><td>A</td><td>1</td><td>10</td></tr><tr><td>B</td><td>2</td><td>20</td></tr>' +
+        "<tr><td>Jackets</td><td>3</td><td>30</td></tr></tbody></table>",
+      // Header-cell rows after a header that declares no continuation stay in the body.
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th></tr></thead><tbody><tr><th>GPUs</th><th>1</th><th>2</th></tr>" +
+        "<tr><th>7</th><th>8</th></tr><tr><td>X</td><td>1</td><td>2</td></tr></tbody></table>",
+      // A year row two cells short: where the missing columns go is unknown.
+      "<table><thead><tr><th>2025</th><th>2026</th><th>2027</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td><td>2</td>" +
+        "<td>3</td><td>6</td></tr><tr><td>Jackets</td><td>1</td><td>2</td><td>3</td><td>6</td></tr></tbody></table>",
+      // Sub-header labels with no column group above them: which columns they head is a guess.
+      "<table><thead><tr><th>Item</th><th>Q1</th><th>Q2</th><th>Q3</th></tr><tr><th>a</th><th>b</th></tr></thead>" +
+        "<tbody><tr><td>X</td><td>1</td><td>2</td><td>3</td></tr></tbody></table>",
       // A row span past the table's last row: the read may have left out a row.
       '<table><thead><tr><th>Group</th><th>Qty</th></tr></thead><tbody><tr><td>GPUs</td><td>1</td></tr><tr><th rowspan="2">Jackets</th>' +
         "<td>4</td></tr></tbody></table>",
     ])("leaves an ambiguous table refused (%#)", async (html) => {
       expect(await read(html)).toBeNull();
+    });
+
+    it("does not try to repair a table past the repair bound", async () => {
+      const wide = "<table>" + '<tr><td colspan="100">1</td></tr>'.repeat(1999) + '<tr><td colspan="99">1</td></tr></table>';
+      const started = Date.now();
+      expect(await read(wide)).toBeNull();
+      expect(Date.now() - started).toBeLessThan(3000);
     });
   });
 
