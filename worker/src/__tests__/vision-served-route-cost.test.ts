@@ -121,6 +121,8 @@ describe("vision usage priced on the served route", () => {
 
   it("a fallback that misses the automatic-call margin is never sent: the primary's error stands", async () => {
     vi.stubEnv("DOCSLURP_ALLOW_TENANT_LOCAL_MODEL_ENDPOINTS", "true");
+    // The default fallback margin is 0 (any margin); an operator floor still refuses.
+    vi.stubEnv("DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN", "0.8");
     stubFetch((route) => (route === "loopback" ? badRequest() : answer("stop")));
     // A billed value no page read on the fallback's list price covers by the minimum margin.
     installTestPricing({ automaticCallValueUsd: () => 1e-9 });

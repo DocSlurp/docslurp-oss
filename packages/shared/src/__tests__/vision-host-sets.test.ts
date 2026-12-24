@@ -165,12 +165,14 @@ describe("vision host sets", () => {
   });
 
   it("sends a fallback step under the widest ceiling the gate admits, then the best band", () => {
+    // An operator floor: the default fallback margin (0) admits any priced step.
+    const FLOOR = { DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.8" };
     const glm = resolveCapabilityPools({ env: {} }).vision.find((member) => member.engine === "glm-5.3-flash") as LlmPoolMember;
     const [wide, best] = poolMemberCeilings(glm);
     expect(wide).toMatchObject(GLM_53_FLASH_HOST_SET.wide);
     expect(best).toMatchObject(GLM_53_FLASH_HOST_SET.best);
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.0012 });
-    const decide = (ceiling: typeof wide) => automaticCallMarginDecision("page-transcription", poolMemberAutomaticRoute(glm, ceiling!), { role: "fallback", env: {} });
+    const decide = (ceiling: typeof wide) => automaticCallMarginDecision("page-transcription", poolMemberAutomaticRoute(glm, ceiling!), { role: "fallback", env: FLOOR });
     expect(decide(wide).allowed).toBe(false);
     expect(decide(best).allowed).toBe(true);
     // An escalation member keeps its one route.

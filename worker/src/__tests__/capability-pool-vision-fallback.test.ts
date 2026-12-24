@@ -252,6 +252,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
   });
 
   it("narrows a fallback step the gate refuses at the model's list price to its best band before moving on", async () => {
+    vi.stubEnv("DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN", "0.8"); // an operator floor (the default accepts any margin)
     // A fallback valued below GLM's list-price worst case (a billed primary, say): refused there, admitted under the best band.
     glmOutage = false;
     const values: Array<{ role: string; primaryBilled?: boolean }> = [];
@@ -364,6 +365,7 @@ describe("vision capability pool: the deployment's default fallback", () => {
   });
 
   it("admits the fallback member only through the margin gate: a value that does not cover it refuses the failover", async () => {
+    vi.stubEnv("DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN", "0.8"); // an operator floor (the default accepts any margin)
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.000_001 });
     const { result } = await readPage({ pageRead: true });
     expect(result).toBeInstanceOf(Error);
