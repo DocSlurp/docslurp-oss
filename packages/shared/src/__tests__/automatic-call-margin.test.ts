@@ -202,22 +202,23 @@ describe("automatic call margin gate", () => {
     expect(parsed[0]).toMatchObject({ endpoint: "pricey", priced: true, inputUsdPerMTok: 100, outputUsdPerMTok: 200 });
   });
 
-  it("holds a page-read fallback step to a lower bar (default 0.8, never above the main margin)", () => {
-    expect(DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN).toBe(0.8);
-    expect(automaticFallbackMinMargin({})).toBe(0.8);
+  it("accepts any margin on a page-read fallback step by default (never above the main margin)", () => {
+    expect(DEFAULT_AUTOMATIC_FALLBACK_MIN_MARGIN).toBe(0);
+    expect(automaticFallbackMinMargin({})).toBe(0);
     expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.6" })).toBe(0.6);
+    expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0" })).toBe(0);
     expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "5" })).toBe(1.3);
-    for (const bad of ["0.4", "-1", "abc", "Infinity", "1000"]) expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: bad }), bad).toBe(0.8);
+    for (const bad of ["-0.4", "-1", "abc", "Infinity", "1000"]) expect(automaticFallbackMinMargin({ DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: bad }), bad).toBe(0);
     listing([{ endpoint: "deepseek", input: 0.15, output: 0.6, overrides: SCHEDULE_OVERRIDES }]);
-    // Page at peak: ratio 2.1. A pick at a 2.5 bar is refused; the same read as a fallback is held to 0.8.
+    // Page at peak: ratio 2.1. A pick at a 2.5 bar is refused; the same read as a fallback is held to 0.
     const env = { DOCSLURP_AUTOMATIC_MIN_MARGIN: "2.5" };
     const route = { model: MODEL, hosts: ["deepseek"] };
     expect(decide("page-transcription", route, PEAK, env)).toMatchObject({ allowed: false, minMargin: 2.5 });
-    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "fallback" })).toMatchObject({ allowed: true, minMargin: 0.8 });
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "fallback" })).toMatchObject({ allowed: true, minMargin: 0 });
     // Other call kinds keep the main margin as fallbacks.
     expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, role: "fallback" }).minMargin).toBe(2.5);
     // A later reader in an escalation ladder (the OCR second read after its first route) is a fallback step too.
-    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0.8 });
+    expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0 });
     expect(automaticCallMarginDecision("page-transcription", route, { at: PEAK, now: NOW, env, role: "escalation", fallbackStep: false })).toMatchObject({ allowed: false, minMargin: 2.5 });
     expect(automaticCallMarginDecision("chat-answer", route, { at: PEAK, now: NOW, env, fallbackStep: true }).minMargin).toBe(2.5);
   });
@@ -339,6 +340,14 @@ describe("automatic call margin gate", () => {
       // The stated ratio decides: a value just under 1.2 x the expected cost is refused.
       install(() => EXPECTED, ((1_000 * 0.15 + 200 * 0.6) / 1e6) * 1.19);
       expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {} })).toMatchObject({ allowed: false, costBasis: "expected", reason: "below the minimum margin" });
+      // A ladder step keeps the fallback margin (any margin by default), not the stated ratio: even a tenth of the cost is sent.
+      install(() => EXPECTED, ((1_000 * 0.15 + 200 * 0.6) / 1e6) * 0.1);
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, role: "fallback" })).toMatchObject({ allowed: true, costBasis: "expected", minMargin: 0 });
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: {}, role: "escalation", fallbackStep: true })).toMatchObject({ allowed: true, minMargin: 0 });
+      expect(automaticCallMarginDecision("page-transcription", glm(), { at: OFF_PEAK, now: NOW, env: { DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.5" }, role: "fallback" })).toMatchObject({ allowed: false, minMargin: 0.5 });
+      // An unknown price still refuses a ladder step.
+      setEndpointPricesForTests(null);
+      expect(automaticCallMarginDecision("page-transcription", { model: MODEL, hosts: ["deepseek"] }, { at: OFF_PEAK, now: NOW, env: {}, role: "fallback" })).toMatchObject({ allowed: false, reason: expect.stringMatching(/^price unknown/) });
     });
 
     it("tells the provider when the price is the request's cap, and never asks for other kinds", () => {

@@ -155,10 +155,10 @@ describe("capability pools: admission per member", () => {
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.000_001 });
     expect([wafer!, qwen!].every((member) => poolMemberAdmission(member, "escalation", { env: {}, now })!.allowed === false)).toBe(true);
     const luna = pools.vision[0] as LlmPoolMember;
-    expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(false);
+    expect(poolMemberAdmission(luna, "fallback", { env: { DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.8" }, now })?.allowed).toBe(false);
     // Priced at its ceiling with no per-image fee, Luna's fallback is admitted where its bills cover it.
     installTestPricing({ ...DISTINCT_TEST_PRICING, automaticCallValueUsd: () => 0.002 });
-    expect(poolMemberAdmission(luna, "fallback", { env: {}, now })?.allowed).toBe(true);
+    expect(poolMemberAdmission(luna, "fallback", { env: { DOCSLURP_AUTOMATIC_FALLBACK_MIN_MARGIN: "0.8" }, now })?.allowed).toBe(true);
     expect(poolMemberAdmission({ ...luna, admission: "none" }, "pick")).toBeNull();
   });
 });
