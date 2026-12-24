@@ -1,4 +1,4 @@
-const OCR_ORIENTATION_POLICY = "pp-lcnet-quarter-turn@3:bc9412fe8faad59239b0999c2ae8e0a11fb909bb52124597205bd84e0ade2ad1";
+const OCR_ORIENTATION_POLICY = "pp-lcnet-quarter-turn@4:af9a0a4f317ff0709ce752067807f819cb15d883f8ecad89f28df1c6ee2d9c92";
 
 export function ocrOrientationEnabled(env: NodeJS.ProcessEnv): boolean {
   const value = env.DOCSLURP_OCR_NORMALIZE_ORIENTATION ?? "off";
