@@ -4,7 +4,7 @@
  * and hats print apart from their letter, and subscripts become plain digits (`P1V1`). Routing already reads the pages
  * whose math no text layer holds (raster strips, glyph outlines) and pages it finds flattened, but only a few a document
  * (encodingReadPageCap: 8 of 100 pages), and leaves the rest as text; a page the cap drops keeps its `encoding-math`
- * signal, so it is selected here. Smartest reads every page with math evidence whole with the run's vision model, as it reads
+ * signal, so it is selected here. With DOCSLURP_SMARTEST_MATH_VISION on (off by default), Smartest reads every page with math evidence whole with the run's vision model, as it reads
  * every table page, so its equations come back as LaTeX.
  *
  * Math evidence (any one), all computed by routing already:

@@ -31,32 +31,30 @@ Selection was replayed over the routing inputs of 500 pages: five 100-page excer
 (chemistry, biology, and two volumes of physics). Formula presence and scores came from LaTeX transcribed from the
 page renders.
 
-**Selection**, over the 412 pages that are not table pages, 83 of which hold a formula. Counts include pages routing
-already reads for their encodings:
+**Selection**, over the 371 pages that neither the table page reader nor the OCR-layer reader takes, 67 of which
+hold a formula. Counts include pages routing already reads for their encodings:
 
 | Evidence | Pages | With a formula |
 |---|---:|---:|
-| `encoding-math:vision` alone | 63 | 4 |
-| `encoding-math:text` | 50 | 24 |
-| text-font math characters, bucket ≥ 3 | 98 | 48 |
-| formula-heavy route | 57 | 34 |
-| Union of the three, bucket ≥ 5 | 84 | 46 |
-| Union of the three, bucket ≥ 4 | 95 | 50 |
-| **Union of the three, bucket ≥ 3 (shipped)** | 111 | 57 |
+| `encoding-math:vision` alone | 64 | 4 |
+| `encoding-math:text` | 38 | 18 |
+| text-font math characters, bucket ≥ 3 | 77 | 37 |
+| **Any of the three kinds of evidence (shipped)** | 89 | 46 |
 
-The shipped union finds 57 of the 83 formula pages (69%), and no biology page.
+The shipped selection finds 46 of the 67 formula pages (69%), and no biology page. Bucket 3 was chosen over 4 and 5
+because each step up lost formula pages faster than it dropped pages without one.
 
-**Math score of the Vision option**, over the 57 selected formula pages:
+**Math score of the Vision option**, over the 46 selected formula pages:
 
-- 13 are already read through routing's encoding reads, and score 99.7.
+- 2 are already read through routing's encoding reads, and score 100.
 - The other 44 are served as text today, and score 54.8. These are the pages the setting adds.
-- 26 formula pages carry none of the evidence above and stay text (71.4).
+- 21 formula pages carry none of the evidence above and stay text (64.6).
 
-Over all 118 pages scored for math (table pages included), Vision scores 76.7 today. If the 44 new reads score like
-the 13, that rises to about 93. This is a projection, not a run: the 13 were chosen by routing's encoding-read order,
-not at random. The text and table scores of the newly read pages have not been measured.
+Over all 118 pages scored for math (table pages included, which the table page reader handles), Vision scores 76.7
+today. If the 44 new reads score like the formula pages Vision already reads whole (99.7 to 100), that rises to about 93. This is a
+projection, not a run. The text and table scores of the newly read pages have not been measured.
 
 **Business and government documents:** on 67 born-digital files (222 pages), the selector adds 11 pages (5%), none
 with displayed math on a spot check. Doppler's text-math flag fired on 8 of them, and on 3 the formula route came from
-URL query strings (`?y=2017&n=517311`) that look like assignments. Their text and table scores under a vision read
+URL query strings (`?order=4&rack=12`) that look like assignments. Their text and table scores under a vision read
 have not been measured.

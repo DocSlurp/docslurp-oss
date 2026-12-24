@@ -96,15 +96,15 @@ describe("Smartest reads math pages whole", () => {
   });
 
   it.each([
-    ["Fastest", { ladder: { maxRung: "ocr" } }],
-    ["Fastest with Read scans off", { ladder: { maxRung: "fast" } }],
-    ["Auto with a share cap", { ladder: { maxRung: "intelligent", maxEscalationShare: { aboveFast: 0.5 } } }],
-  ])("%s adds no math page read", async (_label, pipeline) => {
+    ["Fastest", { ladder: { maxRung: "ocr" } }, [3]],
+    ["Fastest with Read scans off", { ladder: { maxRung: "fast" } }, []],
+    ["Auto with a share cap", { ladder: { maxRung: "intelligent", maxEscalationShare: { aboveFast: 0.5 } } }, [3]],
+  ])("%s adds no math page read", async (_label, pipeline, expected) => {
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
     const document = pdf(4);
     const result = await needs([page(1, "math"), page(2, "text"), page(3, "scan"), page(4, "formula")], runState(document, pipeline), document);
-    expect(result.selectedPages).not.toContain(1);
-    expect(result.selectedPages).not.toContain(4);
+    // Where the option reads scans the scan is still selected, so the harness reached selection; math pages never are.
+    expect(result.selectedPages).toEqual(expected);
   });
 });
 
