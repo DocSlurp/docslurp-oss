@@ -60,7 +60,9 @@ export function langfuseExportsSpan(span: { instrumentationScope: { name: string
   const scope = span.instrumentationScope.name;
   if (!scope.startsWith("docslurp.")) return false;
   if (!SIGNOZ_ONLY_SCOPES.has(scope)) return true;
-  return Object.keys(span.attributes).some((key) => key.startsWith("gen_ai.") || key.startsWith("langfuse."));
+  // Model calls and their usage receipts (provider cost). Not any `langfuse.` key: the processor stamps
+  // `langfuse.environment` (and release) on every span before this filter runs.
+  return Object.keys(span.attributes).some((key) => key.startsWith("gen_ai.") || key.startsWith("langfuse.observation.") || key.startsWith("docslurp.usage."));
 }
 const correlationKeys = new Set(["requestId", "runId", "documentId", "projectId", "orgId", "stageName", "scope"]);
 

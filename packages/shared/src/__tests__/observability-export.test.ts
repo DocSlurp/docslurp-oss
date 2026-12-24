@@ -54,7 +54,9 @@ it("exports a complete v4 root, generation and child span through the real SDK",
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.every(request => request.version === "4")).toBe(true);
     const spans = requests.flatMap(request => request.body.resourceSpans.flatMap(resource => resource.scopeSpans.flatMap(scope => scope.spans)));
-    expect(spans).toHaveLength(5);
+    // The S3 dependency span stays out of Langfuse (OTLP only); the usage receipt inside it is exported.
+    expect(spans).toHaveLength(4);
+    expect(spans.some(span => span.name === "s3.GetObject")).toBe(false);
     const root = spans.find(span => span.name === "canary-root");
     if (!root) throw new Error("Missing root observation");
     for (const span of spans) {
@@ -63,16 +65,7 @@ it("exports a complete v4 root, generation and child span through the real SDK",
       expect(attrs["langfuse.trace.name"]).toBe("canary-root");
       expect(attrs["user.id"]).toBe("user");
       expect(attrs["session.id"]).toBe("session");
-      if (span !== root) expect(span.parentSpanId).toBe(
-        span.name === "usage.receipt" ? spans.find(item => item.name === "s3.GetObject")!.spanId : root.spanId,
-      );
-      if (span.name === "s3.GetObject") {
-        expect(attrs["docslurp.dependency.provider"]).toBe("backblaze");
-        expect(attrs["server.address"]).toBe("s3.example.test");
-        expect(attrs["aws.requestId"]).toBe("provider-request");
-        expect(attrs["docslurp.runId"]).toBe("run-123");
-        expect(attrs.authorization).toBeUndefined();
-      }
+      if (span !== root && span.name !== "usage.receipt") expect(span.parentSpanId).toBe(root.spanId);
       if (span.name === "usage.receipt") {
         expect(attrs["docslurp.usage.event_id"]).toBe("usage-123");
         expect(attrs["docslurp.dependency.provider"]).toBe("deepinfra");
