@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("@docslurp/shared/observability", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@docslurp/shared/observability")>()),
   recordUnrecordedUsageTelemetry: vi.fn(),
+  flushObservability: vi.fn(async () => {}),
 }));
 import { MemoryPageBasisLedger } from "../pipeline/page-basis-memory.js";
 import { setVmIsolatedPageRangeStagesForTest } from "../pipeline/page-ranges.js";
@@ -13,7 +14,7 @@ import { RunPolicyRefusedError } from "../db/run-policy.js";
 import type { Document, StageState, ProjectRun, ProjectRunEvent } from "../models.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { billableCents } from "../pipeline/usage-ledger.js";
-import { recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
+import { flushObservability, recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
 import {
   createStageExecution,
   loadRunState,
@@ -268,7 +269,9 @@ describe("Stage Execution", () => {
       })],
     });
 
+    vi.mocked(flushObservability).mockClear();
     const output = await execution.runStage(input("summarize"), rt);
+    expect(flushObservability).not.toHaveBeenCalled();
 
     // The stage gets the orchestrator signal combined with the stall detector (OP-08).
     expect(receivedSignal).toBeInstanceOf(AbortSignal);
@@ -288,7 +291,9 @@ describe("Stage Execution", () => {
       stages: [stage("summarize", async () => { throw new Error("model exploded"); })],
     });
 
+    vi.mocked(flushObservability).mockClear();
     await expect(execution.runStage(input("summarize"), runtime().runtime)).rejects.toThrow("model exploded");
+    expect(flushObservability).not.toHaveBeenCalled();
     expect(store.stageStatus.get("summarize")).toBe("failed:model exploded");
   });
 
