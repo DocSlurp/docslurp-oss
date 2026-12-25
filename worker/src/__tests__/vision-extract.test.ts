@@ -1067,7 +1067,7 @@ describe("facts-routed table regions through final page assembly", () => {
         await texts();
         calls.push(image.pageNumber);
         paths.push(image.imagePath);
-        if (kind === "rejected" && image.pageNumber === 1) return null;
+        if (kind === "rejected" && image.pageNumber === 1) return "rejected";
         state.usageLedger.chargeRichPage({ documentId: document.id, pageNumber: image.pageNumber,
           model: "fixture", readBy: "page-analysis", outputTokens: 2_400 });
         return { ...output(image.pageNumber, scanTable), outputTokens: 2_400, mixedRasterRegion: region, regionTableRebuilt: true,

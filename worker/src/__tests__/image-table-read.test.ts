@@ -10,6 +10,7 @@ import { registerExtractorPlugin, resetExtractorPluginsForTest } from "../extrac
 import { RasterFitRefusedError } from "../lib/raster-fit.js";
 import { imageScanTableRegion } from "../lib/table-region.js";
 import type { Document } from "../models.js";
+import { visionStatusForOutcome } from "../pipeline/page-facts.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { readVisionTablesBatch } from "../pipeline/vision-tables-guest.js";
 import { SandboxInfrastructureError } from "../sandbox/types.js";
@@ -35,9 +36,18 @@ const ORIGINAL = jpegWithSize(2400, 1800, 4096);
 const FIT = jpegWithSize(1200, 900, 2048);
 const COMPACT_PREFIX = "Use only HTML start tags";
 
-type Answer = "table" | "empty" | "length";
+const answers = {
+  table: [scanTable, "stop"],
+  empty: ["", "stop"],
+  prose: ["There are no data tables.", "stop"],
+  length: ["<table><tr><td>North<td>12.4", "length"],
+  unclosed: ["<table><tr><td>North</td><td>12.4</td>", "stop"],
+  unrelated: [scanTable.replace(/North|South|West/g, "Depot").replace(/12\.4|9\.8|7\.1/g, "88").replace(/Station|Reading|Change|Rank/g, "Crate"), "stop"],
+} as const;
+type Answer = keyof typeof answers;
 let answer: Answer;
 let bodies: Array<Record<string, any>>;
+let documents = 0;
 
 beforeEach(() => {
   answer = "table";
@@ -55,7 +65,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     bodies.push(body);
-    const [content, finish] = answer === "empty" ? ["", "stop"] : answer === "length" ? ["<table><tr><td>North<td>12.4", "length"] : [scanTable, "stop"];
+    const [content, finish] = answers[answer];
     return new Response(JSON.stringify({ model: body.model, provider: "Host A", choices: [{ message: { content }, finish_reason: finish }],
       usage: { prompt_tokens: 1_600, completion_tokens: finish === "length" ? 3_072 : 300 } }), { headers: { "content-type": "application/json" } });
   }));
@@ -75,9 +85,10 @@ function registerFitProvider() {
 }
 
 /** One image upload's whole-frame table region, read by the stage. `fit` is what the VM fit does when it is asked. */
-async function readRegion(fit: "ok" | "refused" | "unavailable" = "ok") {
+async function readRegion(fit: "ok" | "refused" | "unavailable" = "ok", pageText = flattened) {
   const dir = await mkdtemp(join(tmpdir(), "image-table-read-"));
-  const document = { id: "doc", userId: "user", filename: "manifest.jpg", mimeType: "image/jpeg", pageCount: 1,
+  // Its own document: the attempt guard counts a page's attempts across the reads of one process.
+  const document = { id: `doc-${++documents}`, userId: "user", filename: "manifest.jpg", mimeType: "image/jpeg", pageCount: 1,
     sourceKey: "manifest.jpg", sourceSha256: "a".repeat(64), parseSourceDecision: "original" } as Document;
   const pipeline = { ...normalizePipelineFeatures({ visionFallback: true, ladder: { maxRung: "ocr" } }), visionModelFromProfile: true };
   const state = WorkflowState.create({ id: "run", orgId: "org", userId: "user", storagePrefix: "user/run", pipeline } as never, [document]);
@@ -108,7 +119,7 @@ async function readRegion(fit: "ok" | "refused" | "unavailable" = "ok") {
     return { stdout: "", stderr: "" };
   }) };
   const stage = new VisionExtractStage(runner as unknown as CommandRunner, storage as unknown as ArtifactStore, cfg, rasters as never);
-  stage["canonicalPageTexts"] = async () => new Map([[1, flattened]]);
+  stage["canonicalPageTexts"] = async () => new Map([[1, pageText]]);
   const regions = new Map<number, NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>>([[1, imageScanTableRegion(flattened)!]]);
   const skips = new Map<number, VisionPageSkip>();
   const outputs = await stage["readMixedRasterRegions"](state, document, pipeline.vision, regions, skips);
@@ -154,6 +165,34 @@ describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READ
     expect(bodies).toHaveLength(1);
     expect(outputs).toEqual([]);
     expect(skips.get(1)?.fallbackText).toBe(true);
+  });
+
+  it.each<[Answer, string]>([
+    ["empty", "a complete empty answer"],
+    ["prose", "a complete answer in words"],
+  ])("records %s (%s) as no-new-table, which the ingest report does not warn about", async (given) => {
+    registerFitProvider();
+    answer = given;
+    const { outputs, skips } = await readRegion();
+    expect(outputs).toEqual([]);
+    expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "no-new-table", fallbackText: true });
+    expect(visionStatusForOutcome(skips.get(1)!)).toBe("not-selected");
+  });
+
+  it("records a table the page already holds as no-new-table", async () => {
+    registerFitProvider();
+    const { outputs, skips } = await readRegion("ok", `Station readings\n\n${scanTable}`);
+    expect(outputs).toEqual([]);
+    expect(skips.get(1)?.outcome).toBe("no-new-table");
+  });
+
+  it.each<Answer>(["length", "unclosed", "unrelated"])("still warns when a table may be missing (%s)", async (given) => {
+    registerFitProvider();
+    answer = given;
+    const { outputs, skips } = await readRegion();
+    expect(outputs).toEqual([]);
+    expect(skips.get(1)?.outcome).toBe("rejected");
+    expect(visionStatusForOutcome(skips.get(1)!)).toBe("rejected");
   });
 
   it("runs no VM fit for a read the margin gate refuses", async () => {

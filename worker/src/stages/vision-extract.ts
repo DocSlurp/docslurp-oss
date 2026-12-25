@@ -20,7 +20,7 @@ import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
 import { disagreesWithScanOcr, MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
-import { recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
+import { pageExtractFinishReason, recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
 import { runUsesOcrPageClass } from "../pipeline/ocr-page-class.js";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import { recordOcrReads } from "../ocr/ledger.js";
@@ -1035,9 +1035,12 @@ export class VisionExtractStage implements Stage {
               : null;
 
             const skippedDecorations = [...skips.values()].filter((page) => page.outcome === "caption-decoration").length;
-            const failedPages = [...skips.values()].filter((page) => page.outcome !== "caption-decoration").sort((left, right) => left.pageNumber - right.pageNumber);
+            // A table check that found nothing the page lacks leaves the page complete: not a failed page.
+            const checkedTablePages = [...skips.values()].filter((page) => page.outcome === "no-new-table").length;
+            const failedPages = [...skips.values()].filter((page) => page.outcome !== "caption-decoration" && page.outcome !== "no-new-table").sort((left, right) => left.pageNumber - right.pageNumber);
             const guardStop = visionGuardFor(state).stop;
-            this.recordVisionOutcomeTelemetry(state, document, outputs.length, failedPages, guardStop, routingV2);
+            this.recordVisionOutcomeTelemetry(state, document, outputs.length + checkedTablePages, failedPages, guardStop, routingV2);
+            recordPageEscalation("vision", "no-new-table", checkedTablePages);
 
             const inputTokens = outputs.reduce(
               (sum, page) => sum + page.inputTokens,
@@ -1271,8 +1274,8 @@ export class VisionExtractStage implements Stage {
               () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
               { placement: "required", boundedTableRead: true,
                 boundImage: (gate) => this.fitImageForTableRead(state, document, pageNumber, longEdge, gate, signal) });
-            if (output) outputs.push(output);
-            else skip("rejected");
+            if (typeof output !== "string") outputs.push(output);
+            else skip(output);
           } finally {
             await rm(scratch, { recursive: true, force: true });
           }
@@ -1297,8 +1300,8 @@ export class VisionExtractStage implements Stage {
             const output = await this.readTableRegion(state, document, selection, region,
               { imagePath: image, mimeType: raster.mimeType, pageNumber }, () => (pageTexts ??= this.canonicalPageTexts(state, document)), signal,
               { placement: "required" });
-            if (output) outputs.push(output);
-            else skip("rejected");
+            if (typeof output !== "string") outputs.push(output);
+            else skip(output);
           } finally {
             await cleanupTempFile(image);
           }
@@ -1353,12 +1356,12 @@ export class VisionExtractStage implements Stage {
               }
             }
             const output = await this.readTableRegion(state, document, selection, region, cropImage, texts, signal, { boundedTableRead });
-            if (key && output?.regionTableRebuilt && output.finishReason === "stop" && !output.fallbackUsed && !output.modelSwap
+            if (key && typeof output !== "string" && output.regionTableRebuilt && output.finishReason === "stop" && !output.fallbackUsed && !output.modelSwap
                 && (!imageOrientationEnabled() || output.orientation?.status === "upright")) tableReads.set(key, output);
             // Mixed raster regions are read only outside the Auto ladder (checkNeedsVision), table regions only inside it: a
             // read that keeps no table has no mixed read to fall back to.
-            if (output) outputs.push(output);
-            else skip("rejected");
+            if (typeof output !== "string") outputs.push(output);
+            else skip(output);
             continue;
           }
           const output = await this.callVisionOnImage(state, document, { ...selection, prompt: "mixed-raster-region" }, cropImage, signal, undefined, "region");
@@ -1385,7 +1388,9 @@ export class VisionExtractStage implements Stage {
   }
 
   /**
-   * One table region read (the `table-region` prompt): the output with the tables the page keeps, or null when it keeps none.
+   * One table region read (the `table-region` prompt): the output with the tables the page keeps, or why it keeps none.
+   * `no-new-table`: a complete answer found no table, or only ones the page already holds, so nothing is missing from the
+   * page. `rejected`: a table may be missing (refused, unplaceable or cut off, or no page text to weigh it against).
    * What the page keeps is decided before the read is recorded, so a read it does not keep charges nothing (callVisionOnImage).
    */
   /**
@@ -1438,13 +1443,15 @@ export class VisionExtractStage implements Stage {
     pageTexts: () => Promise<Map<number, string> | null>,
     signal?: AbortSignal,
     options: { placement?: "required" | "ocr-supported"; documentAttemptLimit?: number; boundedTableRead?: boolean; boundImage?: BoundImage } = {},
-  ): Promise<VisionPageOutput | null> {
+  ): Promise<VisionPageOutput | "no-new-table" | "rejected"> {
     const pageNumber = image.pageNumber;
+    let outcome: "no-new-table" | "rejected" = "rejected";
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
     let missed: { reason: "no-table" | "refused"; existing: string } | null = null;
     let tableDescription: string | undefined;
-    const accept = async (text: string): Promise<string | null> => {
+    const accept = async (text: string, finishReason?: string | null): Promise<string | null> => {
       missed = null;
+      outcome = "rejected";
       tableDescription = undefined;
       // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
       const texts = await pageTexts();
@@ -1484,6 +1491,10 @@ export class VisionExtractStage implements Stage {
         }
       }
       if (!kept.length) {
+        // A cut-off, refused or failed answer, or table markup that never closed, says nothing about the page's tables.
+        const finish = pageExtractFinishReason(finishReason);
+        const complete = (finish === null || finish === "stop" || finish === "empty") && (tables.length > 0 || !/<table\b/i.test(text));
+        if (complete && held === tables.length) outcome = "no-new-table";
         // Why the read kept nothing, for the rejection rate: no table in the answer (the figure guard's empty response), or
         // tables the VM table reader refused.
         if (held < tables.length || !tables.length) {
@@ -1549,9 +1560,11 @@ export class VisionExtractStage implements Stage {
         tableRegionRetryEnabled() && ocrTextHasTableRun(first.existing) && !isCostCapExceeded(state) && !visionGuardFor(state).stop) {
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read after=${first.reason}`);
       output = await read({ avoidProvider: output.servedProvider });
+      // One host saw a table that could not be rebuilt: the other's "no table" does not settle that none is missing.
+      if (first.reason === "refused") outcome = "rejected";
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read kept=${output.text.trim() ? "table" : "none"}`);
     }
-    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, tableDescription } : null;
+    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, tableDescription } : outcome;
   }
 
   /** Each page's text in the document's canonical document, or null when it is unavailable (placement then decides alone). */
@@ -2434,7 +2447,7 @@ export class VisionExtractStage implements Stage {
       }
       const table = await this.readTableRegion(state, document, vision, region, { imagePath: regionPath ?? imagePath, mimeType: regionPath ? "image/png" : page.mimeType, pageNumber: 1 },
         async () => new Map([[1, ocr.text]]), signal, { placement: "ocr-supported", documentAttemptLimit: 1 });
-      if (table) {
+      if (typeof table !== "string") {
         return { ...output, model: table.model, runtime: table.runtime, usageSource: table.usageSource,
           prompt: table.prompt, baseUrl: table.baseUrl, provider: table.provider, text: replaceFlattenedRows(ocr.text, htmlTables(table.text)),
           costCents: table.costCents, latencyMs: ocr.latencyMs + table.latencyMs, inputTokens: table.inputTokens,
@@ -3403,7 +3416,7 @@ export class VisionExtractStage implements Stage {
      * Decides, before the read is recorded, what of its text the page keeps: the text to keep, or null to keep nothing. A
      * discarded read is recorded for its provider cost with outcome `discarded` and charges the customer nothing.
      */
-    accept?: (text: string) => Promise<string | null>,
+    accept?: (text: string, finishReason?: string | null) => Promise<string | null>,
     /** The reader choice (lib/table-page-reader.ts): a table page read, or the run's own read after one failed. */
     reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
@@ -3482,7 +3495,7 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     usageSink?: (event: UsageEvent | null, pageNumber: number) => void,
     prepareImage?: Parameters<typeof executeVisionRuntime>[0]["prepareImage"],
-    accept?: (text: string) => Promise<string | null>,
+    accept?: (text: string, finishReason?: string | null) => Promise<string | null>,
     reader: VisionReaderChoice = {},
   ): Promise<VisionPageOutput> {
     const { imagePath, outputPath } = image;
@@ -3568,7 +3581,7 @@ export class VisionExtractStage implements Stage {
       if (discarded) output.text = "";
       if (accept && !discarded) {
         try {
-          const kept = await accept(result.text);
+          const kept = await accept(result.text, result.finishReason);
           discarded = kept === null;
           output.text = kept ?? "";
         } catch (error) {
@@ -3686,13 +3699,14 @@ export class VisionExtractStage implements Stage {
   private recordVisionOutcomeTelemetry(
     state: WorkflowState,
     document: import("../models.js").Document,
-    extractedPages: number,
+    /** Pages whose read finished: extracted, or a table check that found nothing the page lacks. */
+    readPages: number,
     failedPages: VisionPageSkip[],
     guardStop: VisionGuardStop | null,
     routingV2: boolean,
   ): void {
     const rejected = failedPages.filter((page) => page.outcome === "rejected").length;
-    const attempted = extractedPages + failedPages.filter((page) => page.outcome === "rejected" || page.outcome === "failed").length;
+    const attempted = readPages + failedPages.filter((page) => page.outcome === "rejected" || page.outcome === "failed").length;
     const orgId = state.run.orgId ?? null;
     if (attempted > 0) {
       const rate = rejected / attempted;
