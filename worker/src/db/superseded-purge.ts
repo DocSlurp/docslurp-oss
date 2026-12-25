@@ -320,8 +320,10 @@ export const deleteLanceDbDocumentRows: DeleteVectorRows = async ({ uri, table: 
         }
         return;
       } catch (error) {
-        if (attempt >= 4 || !/incompatible transaction|commit conflict/i.test(String(error))) throw error;
-        await delay(50 * 2 ** attempt);
+        // Concurrent sweeps of one project now delete from the same table at once (they no longer queue on the graph
+        // lock), so conflicts are retried a little longer, with jitter so the retries do not collide again.
+        if (attempt >= 7 || !/incompatible transaction|commit conflict/i.test(String(error))) throw error;
+        await delay(50 * 2 ** Math.min(attempt, 5) * (0.5 + Math.random()));
       } finally {
         table.close();
       }
@@ -959,11 +961,6 @@ async function cleanDeletedDocuments(
   options: SupersededPurgeOptions,
   rows: CleanupRow[],
 ): Promise<void> {
-  // Queue rows are independent of graph writers; lock all project graphs
-  // in a stable order before refreshing their shared nodes and edges.
-  for (const projectId of [...new Set(rows.map((row) => row.project_id))].sort()) {
-    await lockProjectGraph(client, projectId);
-  }
   // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
   const storage = forgettingEmbeddingReuseRefs(client, rawStorage);
   const deleteVectorRows = options.deleteVectorRows ?? deleteLanceDbDocumentRows;
@@ -1071,6 +1068,14 @@ async function cleanDeletedDocuments(
   await storage.deleteKeys([...keys]);
   await reclaimReusedArtifacts(client, storage, [...foreignUris]);
 
+  // The graph lock guards only the refresh of shared nodes and edges, so it is taken here, after the LanceDB and storage
+  // I/O above (seconds per batch: S3 listings and batch deletes). Taken first, it made every worker's sweep of the same
+  // project queue behind that I/O: waits up to 342 s, each waiter holding a connection and an open transaction. Nothing
+  // above touches the graph, and no graph-lock holder waits on the queue, reuse-ref or storage-queue rows this
+  // transaction holds, so taking it late adds no wait cycle. Projects are locked in a stable order.
+  for (const projectId of [...new Set(rows.map((row) => row.project_id))].sort()) {
+    await lockProjectGraph(client, projectId);
+  }
   await refreshKnowledgeGraphNodes(client, [...new Set(rows.flatMap((row) => row.kg_node_ids))]);
   await client`delete from document_cleanup_queue where document_id = any(${client.array(rows.map((row) => row.document_id))})`;
 }
