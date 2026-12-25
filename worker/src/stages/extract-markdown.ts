@@ -1,3 +1,4 @@
+import { autoScanPageReaderTableMode } from "../ocr/page-reader-mode.js";
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { discoverTableRegion, imageScanTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion } from "../lib/table-region.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
@@ -1153,7 +1154,7 @@ export class ExtractMarkdownStage implements Stage {
                   const vmLayoutFacts = factsEvidence?.layoutFacts ?? winningCandidate.layoutFacts;
                   // An image has no PDF page facts. Its OCR text and VM ruling counts can still identify a table.
                   const imageLayoutFacts = format === "image" && winningCandidate.ocrCharged && resolveRunRoutingV2(state)
-                    ? imageTableRegionLayout(state, document, winningText, winningCandidate.imageRulings) : null;
+                    ? imageTableRegionLayout(state, document, winningText, winningCandidate.imageRulings, winningCandidate.imageReaderTables) : null;
                   const pageLayoutFactsUri = imageLayoutFacts ? await this.storePageLayoutFacts(document, state, imageLayoutFacts, "image-ocr")
                     : !isPdf || !resolveRunRoutingV2(state) ? null
                     : hostPdfProbes === "ran" ? await this.recordPageLayoutFacts(document, tempFile, winningText, state, signal)
@@ -2379,8 +2380,10 @@ export class ExtractMarkdownStage implements Stage {
     try {
       await writeFile(outputPath, markdown, "utf8");
       const candidate = await this.uploadMarkdownFileCandidate(extractor, textKey, outputPath);
-      const imageRulings = result.pages.length === 1 ? result.pages[0]?.rulings : undefined;
-      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true, ...(imageRulings ? { imageRulings } : {}) };
+      const frame = result.pages.length === 1 ? result.pages[0] : undefined;
+      const imageRulings = frame?.rulings;
+      const trustTables = frame?.reader.startsWith("page-reader:") && autoScanPageReaderTableMode() === "reader";
+      return { ...candidate, ocrPages: result.chargedPages, ocrCharged: true, ...(trustTables ? { imageReaderTables: true as const } : {}), ...(imageRulings ? { imageRulings } : {}) };
     } catch (error) {
       await rm(scratchDir, { recursive: true, force: true });
       throw error;
@@ -4304,12 +4307,13 @@ export function imageTableRegionLayout(
   document: Pick<import("../models.js").Document, "id" | "pageCount">,
   ocrText: string,
   rulings?: OcrPageRulings,
+  readerTables = false,
 ): Map<number, import("../lib/page-layout-facts.js").PageLayoutFacts> | null {
   const pipeline = state.run.pipeline;
   if (!tableRegionReadsAllowed(pipeline) || !pipeline.visionFallback || !ladderForbidsVision(pipeline)) return null;
   // A multi-frame image (TIFF) has no single frame to read whole.
   if (Math.max(1, document.pageCount) !== 1 || ocrText.includes("\f")) return null;
-  const region = imageScanTableRegion(ocrText, rulings);
+  const region = imageScanTableRegion(ocrText, rulings, readerTables);
   if (!region) return null;
   console.log(`[table-region] document=${document.id} regions={"image-scan":1}`);
   return new Map([[1, { images: null, tables: null, words: null, grids: null, tableCoverage: null, mixedRasterRegion: region }]]);
