@@ -480,7 +480,6 @@ function findImageTableFitError(error: unknown): ImageTableFitError | null {
 /** The table page reader's label on a page's records (DOCSLURP_TABLE_PAGE_READER value). */
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
-/** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 /**
  * The reader choice of a whole-page read on the run's route: an automatic scan route, and a Smartest math page
  * (`hints.mathPages`) read with the math variant of the page prompt unless the table page reader reads it.
@@ -498,6 +497,7 @@ export function pageReadRuntimeOptions(reader: Pick<VisionReaderChoice, "automat
   return { ...(reader.automaticScanPage ? { automaticScanPage: true } : {}), ...(reader.mathPage ? { mathPage: true } : {}) };
 }
 
+/** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
   boundedTableRead?: true;
   /**

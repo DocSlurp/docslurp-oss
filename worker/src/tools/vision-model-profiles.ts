@@ -113,7 +113,7 @@ export const IMAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(true);
 /**
  * The page-table-grid prompt for a Smartest math page read (lib/math-page-vision.ts): the same text, formula and table
  * rules, with figure text transcribed and never described. Why: in a paired run of the setting (2026-12-24, before this
- * variant), the default diagram rules wrote descriptions of physics diagrams ("(Diagram: MVIDIA rack with arrows ...)")
+ * variant), the default diagram rules wrote descriptions of physics diagrams (of the kind "(Diagram: rack with arrows ...)")
  * that are no text of the page. Not yet measured itself: the setting stays off until it is.
  */
 export const PAGE_MATH_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false, true);

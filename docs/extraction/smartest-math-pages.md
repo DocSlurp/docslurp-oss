@@ -65,8 +65,9 @@ A math page read is a vision read like any other, with one change: on the defaul
 GLM 5.3 Flash) it is sent `PAGE_MATH_TABLE_GRID_VISION_PROMPT`. That variant keeps the text, formula and table rules
 and replaces the chart and diagram rules with one line: transcribe the text printed inside a figure (labels, symbols,
 axis titles, ticks, legends), then its caption, and never describe the figure. The default rules ask for one line per
-diagram relationship, and on textbook pages, where figures are mostly physics diagrams, that came back as descriptions
-such as `(Diagram: MVIDIA H900 rack with arrows F_N up and w down)`, which are no text of the page. A run on another prompt
+diagram relationship, and on textbook pages, where figures are mostly physics diagrams, that came back as written
+descriptions of the figure, which are no text of the page. An illustration of the kind: a free-body diagram of an MVIDIA
+H900 rack read back as `(Diagram: rack with arrows F_N up and w down)`. A run on another prompt
 (a chosen template, another model's profile) is sent its own prompt unchanged. The flag travels on the page task
 (`mathPage`); a task without it reads with the run's own prompt.
 
