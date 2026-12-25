@@ -89,6 +89,8 @@ describe("which pages are table pages", () => {
     expect([...hints.tablePages!]).toEqual([1]);
     expect([...pageTaskHints({ pageNumber: 3, tablePage: true }).tablePages!]).toEqual([3]);
     expect([...pageTaskHints({ pageNumber: 3 }).tablePages!]).toEqual([]);
+    expect([...pageTaskHints({ pageNumber: 3, mathPage: true }).mathPages!]).toEqual([3]);
+    expect(pageTaskHints({ pageNumber: 3 }).mathPages).toBeUndefined();
   });
 });
 

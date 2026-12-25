@@ -22,7 +22,7 @@ afterEach(() => {
   setEndpointPricesForTests(null);
 });
 
-async function requestBody(model: string, prompt?: string, extra: { uploadedImagePage?: true; priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
+async function requestBody(model: string, prompt?: string, extra: { uploadedImagePage?: true; mathPage?: true; priceCeiling?: VisionPriceCeiling; response?: () => Response; avoidProvider?: string } = {}) {
   const bodies: Array<Record<string, any>> = [];
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     bodies.push(JSON.parse(String(init.body)));
@@ -40,6 +40,7 @@ async function requestBody(model: string, prompt?: string, extra: { uploadedImag
     runner: new CommandRunner(),
     privacyMode: "standard",
     ...(extra.uploadedImagePage ? { uploadedImagePage: true } : {}),
+    ...(extra.mathPage ? { mathPage: true } : {}),
     ...(extra.priceCeiling ? { priceCeiling: extra.priceCeiling } : {}),
     ...(extra.avoidProvider ? { avoidProvider: extra.avoidProvider } : {}),
   }));
@@ -108,6 +109,18 @@ describe("GLM 5.3 Flash vision profile", () => {
     expect(image).toContain("Never insert blank cells in slots it covers");
     expect(prompt(await requestBody(GLM))).toBe(visionPromptTemplates["page-table-grid"]);
     expect(prompt(await requestBody(GLM, "scan-tables", { uploadedImagePage: true }))).toBe(visionPromptTemplates["scan-tables"]);
+  });
+
+  it("sends a math page the figure-text variant of the default prompt, and every other prompt unchanged", async () => {
+    const prompt = (body: Awaited<ReturnType<typeof requestBody>>) => body.messages[1].content[0].text;
+    const math = prompt(await requestBody(GLM, undefined, { mathPage: true }));
+    expect(math).toContain("Do not describe, summarise or explain a figure");
+    expect(math).not.toContain("one line per visible relationship");
+    // The text, formula and table rules are the default prompt's own.
+    const grid = visionPromptTemplates["page-table-grid"];
+    expect(math.slice(0, grid.indexOf("Charts and diagrams"))).toBe(grid.slice(0, grid.indexOf("Charts and diagrams")));
+    expect(prompt(await requestBody(GLM, "layout", { mathPage: true }))).toBe(visionPromptTemplates.layout);
+    expect(prompt(await requestBody(GLM, undefined, { mathPage: true, uploadedImagePage: true }))).toContain("independent headers in separate <table> elements");
   });
 
   it("matches the golden default-prompt request body", async () => {

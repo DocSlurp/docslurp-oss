@@ -58,3 +58,33 @@ projection, not a run. The text and table scores of the newly read pages have no
 with displayed math on a spot check. Doppler's text-math flag fired on 8 of them, and on 3 the formula route came from
 URL query strings (`?order=4&rack=12`) that look like assignments. Their text and table scores under a vision read
 have not been measured.
+
+## Prompt
+
+A math page read is a vision read like any other, with one change: on the default page prompt (`page-table-grid`,
+GLM 5.3 Flash) it is sent `PAGE_MATH_TABLE_GRID_VISION_PROMPT`. That variant keeps the text, formula and table rules
+and replaces the chart and diagram rules with one line: transcribe the text printed inside a figure (labels, symbols,
+axis titles, ticks, legends), then its caption, and never describe the figure. The default rules ask for one line per
+diagram relationship, and on textbook pages, where figures are mostly physics diagrams, that came back as written
+descriptions of the figure, which are no text of the page. An illustration of the kind: a free-body diagram of an MVIDIA
+H900 rack read back as `(Diagram: rack with arrows F_N up and w down)`. A run on another prompt
+(a chosen template, another model's profile) is sent its own prompt unchanged. The flag travels on the page task
+(`mathPage`); a task without it reads with the run's own prompt.
+
+## Paired run (2026-12-24)
+
+Both arms ran the same regression panel on the same release, one with the setting off and one with it on,
+before the prompt above. The setting added 73 Vision pages, all in the three physics and chemistry excerpts. Scored
+with figure text inside images as optional and formulas compared the same way on both sides:
+
+| Component | Off | On | Change |
+|---|---:|---:|---:|
+| math, textbook pages | 76.6 | 91.7 | +15.1 |
+| quality, all pages | 96.6 | 97.2 | +0.6 |
+| tables | 100 | 100 | 0 |
+| content | 99.0 | 98.7 | −0.3 |
+| critical values | 98.3 | 98.0 | −0.3 |
+
+Every other document scored the same in both arms. The content and critical-value loss sits on the three excerpts,
+where the outputs carry figure descriptions; this prompt is meant to remove them, and has not been measured yet. The
+setting stays off until a run with it shows no component down.
