@@ -47,6 +47,11 @@ export interface VisionPageOutcome {
     /** Outside the document's Auto ladder plan (pipeline.ladder): no model reads the page. */
     | "ladder-capped"
     /**
+     * An optional table check of a page that already has its text finished and found no table the page lacks: the page is
+     * complete as it stands, so this is neither a failed nor a rejected read and the customer is not warned.
+     */
+    | "no-new-table"
+    /**
      * The run's vision model (or its fallback) is refused (not admitted, or no host with a stated US or EU region): nothing
      * was sent, and the page keeps its own text. The ingest report recommends choosing another vision model.
      */
@@ -79,6 +84,7 @@ export function visionStatusForOutcome(outcome: VisionPageOutcome): PageVisionSt
     case "blank-render":
     case "unverified-render":
     case "ladder-capped":
+    case "no-new-table":
       return "not-selected";
     default:
       return "failed";

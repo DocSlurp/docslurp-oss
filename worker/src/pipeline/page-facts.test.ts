@@ -80,6 +80,14 @@ describe("page facts", () => {
       .map((row) => row.visionStatus)).toEqual(["cost-cap", "cost-cap"]);
   });
 
+  it("records a page whose table check found no table it lacks as not selected, never as a failed or rejected read", () => {
+    const rows = buildVisionPageFacts({
+      documentId: "doc", runId: "run", pageCount: 2, selected: [1, 2], processed: [],
+      outcomes: new Map([[1, { outcome: "no-new-table", fallbackText: true }], [2, { outcome: "rejected", fallbackText: true }]]),
+    });
+    expect(rows.map((row) => row.visionStatus)).toEqual(["not-selected", "rejected"]);
+  });
+
   it("records a page another reader filled after its vision read failed as that failed read, not extracted", () => {
     const rows = buildVisionPageFacts({
       documentId: "doc", runId: "run", pageCount: 2, selected: [1, 2],

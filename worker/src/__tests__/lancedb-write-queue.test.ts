@@ -14,6 +14,7 @@ import {
   VectorIndexWriteFailed,
   lanceTableKey,
   markLanceDbHistoryPruneDue,
+  withLanceWriteLease,
   type LanceDbWriteQueueDeps,
   type VectorOutboxRow,
 } from "../stages/lancedb-write-queue.js";
@@ -180,6 +181,60 @@ describe("LanceDbWriteQueue", () => {
     expect(outcome.drains).toBe(1);
     expect(await tableRows()).toHaveLength(2);
   }, 30_000);
+
+  describe("a delete under the table's write lease", () => {
+    // The suite's one connection seen as a pool: nothing here holds a transaction, so statements only take turns on it.
+    const pool = () => new Proxy(sql, { get: (target, key) => key === "options" ? { ...target.options, max: 4 } : Reflect.get(target, key) });
+    const lease = async () => (await sql<{ write_holder: string | null; free: boolean }[]>`
+      select write_holder, write_expires_at < clock_timestamp() as free from vector_index_tables where table_key = ${lanceTableKey(dir, TABLE)}`)[0];
+
+    it("holds the lease only while it runs, and deletes of one table take turns", async () => {
+      let running = 0;
+      let most = 0;
+      await Promise.all(Array.from({ length: 5 }, () => withLanceWriteLease(pool(), { uri: dir, table: TABLE }, async () => {
+        most = Math.max(most, ++running);
+        expect((await lease())?.write_holder).toContain(":delete:");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        running -= 1;
+      })));
+      expect(most).toBe(1);
+      expect(await lease()).toMatchObject({ write_holder: null });
+    }, 30_000);
+
+    it("an ingest write waits for a running delete, then commits", async () => {
+      const order: string[] = [];
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => { started = resolve; });
+      const deleting = withLanceWriteLease(pool(), { uri: dir, table: TABLE }, async () => {
+        started();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        order.push("deleted");
+      });
+      await running;
+      await queue({ write: async (uri, table, records) => { order.push("wrote"); await writeLanceDbRecords(uri, table, records); } })
+        .indexDocument(job("after-delete", makeDocument("after-delete", 2), 2));
+      await deleting;
+      expect(order).toEqual(["deleted", "wrote"]);
+    }, 30_000);
+
+    it("goes ahead without a lease that stays busy, and leaves it with its holder", async () => {
+      await sql`insert into vector_index_tables (table_key, write_holder, write_expires_at)
+        values (${lanceTableKey(dir, TABLE)}, 'drainer', now() + interval '1 minute')`;
+      const work = vi.fn(async () => "done");
+      expect(await withLanceWriteLease(pool(), { uri: dir, table: TABLE, waitMs: 50 }, work)).toBe("done");
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(await lease()).toMatchObject({ write_holder: "drainer", free: false });
+    }, 30_000);
+
+    it("releases the lease when the delete fails, and runs the delete once when the lease cannot be read", async () => {
+      await expect(withLanceWriteLease(pool(), { uri: dir, table: TABLE }, async () => { throw new Error("commit conflict"); })).rejects.toThrow("commit conflict");
+      expect(await lease()).toMatchObject({ write_holder: null });
+      const broken = Object.assign(() => Promise.reject(new Error("pooler gone")), { options: { max: 4 } }) as unknown as typeof sql;
+      const work = vi.fn(async () => undefined);
+      await withLanceWriteLease(broken, { uri: dir, table: TABLE }, work);
+      expect(work).toHaveBeenCalledTimes(1);
+    }, 30_000);
+  });
 
   it("elects one maintenance run per table and resets its counters", async () => {
     const maintain = vi.fn(async () => {

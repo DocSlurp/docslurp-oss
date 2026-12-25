@@ -25,6 +25,7 @@ describe("vision page public reasons", () => {
     ["unscoped-run", undefined, "limit"],
     ["blank-render", undefined, "not-selected"],
     ["ladder-capped", undefined, "not-selected"],
+    ["no-new-table", undefined, "not-selected"],
     ["something-new", undefined, "failed"],
   ] as const)("maps outcome %s with cause %s to %s", (outcome, cause, expected) => {
     expect(visionPagePublicReason(outcome, cause)).toBe(expected);

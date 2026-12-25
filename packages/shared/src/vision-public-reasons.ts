@@ -32,7 +32,7 @@ const LIMIT_OUTCOMES: ReadonlySet<string> = new Set([
   "cost-cap", "page-attempt-limit", "org-attempt-limit", "org-share-limit", "unscoped-run", "no-attempt-ledger",
   "route-overrun", "overrun-unreconciled", "document-page-limit", "document-attempt-limit",
 ]);
-const NOT_SELECTED_OUTCOMES: ReadonlySet<string> = new Set(["caption-decoration", "blank-render", "unverified-render", "ladder-capped"]);
+const NOT_SELECTED_OUTCOMES: ReadonlySet<string> = new Set(["caption-decoration", "blank-render", "unverified-render", "ladder-capped", "no-new-table"]);
 
 /** The public reason of one failed page from its internal outcome (VisionPageOutcome) and refusal cause. */
 export function visionPagePublicReason(outcome: string, cause?: string | null): VisionPagePublicReason {
