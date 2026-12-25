@@ -197,6 +197,90 @@ export async function markLanceDbHistoryPruneDue(
       updated_at = now()`;
 }
 
+/** Takes a table's write lease if it is free. Also records where the table lives, so the maintenance sweep can find it. */
+async function tryAcquireLanceWriteLease(sql: Sql, tableKey: string, holder: string, uri: string, table: string, ttlMs: number): Promise<boolean> {
+  const rows = await sql`
+    insert into vector_index_tables (table_key, lance_uri, lance_table, write_holder, write_expires_at, updated_at)
+    values (${tableKey}, ${uri}, ${table}, ${holder}, now() + (${ttlMs} * interval '1 millisecond'), now())
+    on conflict (table_key) do update set
+      write_holder = excluded.write_holder, write_expires_at = excluded.write_expires_at,
+      lance_uri = excluded.lance_uri, lance_table = excluded.lance_table, updated_at = now()
+    where vector_index_tables.write_expires_at < now()
+    returning table_key`;
+  return rows.length > 0;
+}
+
+async function renewLanceWriteLease(sql: Sql, tableKey: string, holder: string, ttlMs: number): Promise<boolean> {
+  const rows = await sql`
+    update vector_index_tables
+    set write_expires_at = now() + (${ttlMs} * interval '1 millisecond'), updated_at = now()
+    where table_key = ${tableKey} and write_holder = ${holder}
+    returning table_key`;
+  return rows.length > 0;
+}
+
+async function releaseLanceWriteLease(sql: Sql, tableKey: string, holder: string): Promise<void> {
+  await sql`
+    update vector_index_tables set write_holder = null, write_expires_at = now(), updated_at = now()
+    where table_key = ${tableKey} and write_holder = ${holder}`;
+}
+
+/** Longer than a drainer leads (maxLeadMs), so a waiting delete gets a turn when the drainer hands the lease back. */
+export const LANCE_DELETE_LEASE_WAIT_MS = 30_000;
+/** Steady and shorter than the drainers' own polls, so a delete is next in line rather than starved by them. */
+const LANCE_DELETE_LEASE_POLL_MS = 200;
+
+/**
+ * Runs one Lance commit that is not an ingest batch (a cleanup delete) under the table's write lease, so it takes turns
+ * with the fleet's drainer and with other workers' deletes instead of spending retries on commit conflicts.
+ *
+ * Like the queue's own lease this is only a performance device: when the lease is still busy after `waitMs`, or cannot be
+ * read, the work runs without it and relies on its conflict retries. An erasure never fails or waits forever on ingest.
+ *
+ * `sql` must be the root connection, never the caller's transaction: the drainer renews this same row, so a long
+ * transaction holding it would block ingest. A pool of one connection cannot lend a second one, and skips the lease.
+ */
+export async function withLanceWriteLease<T>(
+  sql: Sql,
+  target: { uri: string; table: string; waitMs?: number; ttlMs?: number },
+  work: () => Promise<T>,
+): Promise<T> {
+  if (Number(sql.options?.max ?? 0) < 2) return await work();
+  const tableKey = lanceTableKey(target.uri, target.table);
+  const ttlMs = target.ttlMs ?? DEFAULT_QUEUE_SETTINGS.leaseTtlMs;
+  const holder = `${process.env.FLY_MACHINE_ID ?? `local-${process.pid}`}:delete:${randomUUID()}`;
+  const deadline = Date.now() + (target.waitMs ?? LANCE_DELETE_LEASE_WAIT_MS);
+  let held = false;
+  try {
+    for (;;) {
+      // Read first: a refused upsert still locks the row the drainer renews.
+      const [busy] = await sql`select 1 from vector_index_tables where table_key = ${tableKey} and write_expires_at >= now()`;
+      held = !busy && await tryAcquireLanceWriteLease(sql, tableKey, holder, target.uri, target.table, ttlMs);
+      if (held) break;
+      if (Date.now() >= deadline) {
+        console.warn(`[lancedb-queue] delete proceeds without the write lease table=${target.table} reason=busy`);
+        break;
+      }
+      await delay(Math.round(LANCE_DELETE_LEASE_POLL_MS * (0.5 + Math.random())));
+    }
+  } catch (error) {
+    console.warn(`[lancedb-queue] delete proceeds without the write lease table=${target.table} reason=${errorText(error)}`);
+  }
+  if (!held) return await work();
+  const renew = setInterval(() => {
+    renewLanceWriteLease(sql, tableKey, holder, ttlMs)
+      .catch((error) => console.warn(`[lancedb-queue] lease renew failed table=${target.table}: ${errorText(error)}`));
+  }, Math.max(1_000, Math.floor(ttlMs / 3)));
+  renew.unref?.();
+  try {
+    return await work();
+  } finally {
+    clearInterval(renew);
+    await releaseLanceWriteLease(sql, tableKey, holder).catch((error) =>
+      console.warn(`[lancedb-queue] lease release failed table=${target.table}: ${errorText(error)}`));
+  }
+}
+
 function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 1_000);
 }
@@ -416,32 +500,16 @@ export class LanceDbWriteQueue {
     };
   }
 
-  /** Also records where the table lives, so the maintenance sweep can find it without the outbox. */
-  private async tryAcquireWriteLease(tableKey: string, holder: string, uri: string, table: string): Promise<boolean> {
-    const rows = await this.sql`
-      insert into vector_index_tables (table_key, lance_uri, lance_table, write_holder, write_expires_at, updated_at)
-      values (${tableKey}, ${uri}, ${table}, ${holder}, now() + (${this.settings.leaseTtlMs} * interval '1 millisecond'), now())
-      on conflict (table_key) do update set
-        write_holder = excluded.write_holder, write_expires_at = excluded.write_expires_at,
-        lance_uri = excluded.lance_uri, lance_table = excluded.lance_table, updated_at = now()
-      where vector_index_tables.write_expires_at < now()
-      returning table_key`;
-    return rows.length > 0;
+  private tryAcquireWriteLease(tableKey: string, holder: string, uri: string, table: string): Promise<boolean> {
+    return tryAcquireLanceWriteLease(this.sql, tableKey, holder, uri, table, this.settings.leaseTtlMs);
   }
 
-  private async renewWriteLease(tableKey: string, holder: string): Promise<boolean> {
-    const rows = await this.sql`
-      update vector_index_tables
-      set write_expires_at = now() + (${this.settings.leaseTtlMs} * interval '1 millisecond'), updated_at = now()
-      where table_key = ${tableKey} and write_holder = ${holder}
-      returning table_key`;
-    return rows.length > 0;
+  private renewWriteLease(tableKey: string, holder: string): Promise<boolean> {
+    return renewLanceWriteLease(this.sql, tableKey, holder, this.settings.leaseTtlMs);
   }
 
-  private async releaseWriteLease(tableKey: string, holder: string): Promise<void> {
-    await this.sql`
-      update vector_index_tables set write_holder = null, write_expires_at = now(), updated_at = now()
-      where table_key = ${tableKey} and write_holder = ${holder}`;
+  private releaseWriteLease(tableKey: string, holder: string): Promise<void> {
+    return releaseLanceWriteLease(this.sql, tableKey, holder);
   }
 
   /** Drain pending documents of one table while holding its write lease. */

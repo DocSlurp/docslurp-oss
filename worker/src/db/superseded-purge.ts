@@ -20,10 +20,10 @@ import { lockProjectGraph, refreshGraphElements } from "../graph/graph-store.js"
 import { appendProjectRunEvent } from "./run-event-store.js";
 import { keyFromStorageUri } from "../tools/storage.js";
 import { connectLanceDb } from "../stages/lancedb-connection.js";
-import { deleteLanceDbRecords } from "../stages/lancedb-writer.js";
+import { deleteLanceDbRecords, isRetryableLanceCommitError } from "../stages/lancedb-writer.js";
 import { legacyEmbeddingLocations, legacyOrgTable } from "../stages/lancedb-legacy-layout.js";
 import { lanceDbMaintenanceSettings, requestLanceDbMaintenance, requireLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
-import { markLanceDbHistoryPruneDue } from "../stages/lancedb-write-queue.js";
+import { markLanceDbHistoryPruneDue, withLanceWriteLease } from "../stages/lancedb-write-queue.js";
 
 /**
  * Superseded-version purge.
@@ -293,7 +293,29 @@ export function purgeConfig(): SupersededPurgeOptions & { intervalMs: number } {
 }
 
 /** Deletes documents' rows from a LanceDB table, retrying commit conflicts with concurrent writers. */
-export const deleteLanceDbDocumentRows: DeleteVectorRows = async ({ uri, table: tableName, documentIds, purgeHistory }) => {
+export const deleteLanceDbDocumentRows: DeleteVectorRows = (args) => deleteDocumentRows(args);
+
+/**
+ * How long a superseded version's delete waits for the table's write lease: it holds the project graph lock that
+ * extraction waits on, so it soon goes ahead without the lease.
+ */
+const SUPERSEDED_DELETE_LEASE_WAIT_MS = 5_000;
+
+/**
+ * The cleanup sweeps' delete: each table's delete commit takes the table's fleet-wide write lease, in turn with ingest.
+ * `sql` is the root connection (see withLanceWriteLease).
+ *
+ * It runs no compaction of its own for an ordinary delete. The sweep notes every such table (scheduleHistoryPrune), and
+ * the maintenance sweep compacts and prunes it once under the table's maintenance lease. Compacting here as well would
+ * hold the cleanup transaction open for a full pass and preempt other workers' compactions and index builds.
+ */
+const leasedDocumentRowDelete = (sql: Sql<Record<string, unknown>>, waitMs?: number): DeleteVectorRows => (args) =>
+  deleteDocumentRows(args, (work) => withLanceWriteLease(sql, { uri: args.uri, table: args.table, ...(waitMs === undefined ? {} : { waitMs }) }, work));
+
+async function deleteDocumentRows(
+  { uri, table: tableName, documentIds, purgeHistory }: Parameters<DeleteVectorRows>[0],
+  lease?: (work: () => Promise<void>) => Promise<void>,
+): Promise<void | "missing"> {
   if (documentIds.length === 0) return;
   for (const documentId of documentIds) {
     if (!SAFE_DOCUMENT_ID.test(documentId)) throw new Error(`Unsafe document id for LanceDB delete: ${documentId}`);
@@ -302,7 +324,8 @@ export const deleteLanceDbDocumentRows: DeleteVectorRows = async ({ uri, table: 
   try {
     // Nothing was deleted, so there is no history to prune.
     if (!(await db.tableNames()).includes(tableName)) return "missing";
-    for (let attempt = 0; ; attempt += 1) {
+    // Opened inside the lease: another writer may have committed while this one waited for its turn.
+    const commit = async () => {
       const table = await db.openTable(tableName);
       try {
         // Deletes are visible to readers immediately (deletion vectors);
@@ -311,27 +334,43 @@ export const deleteLanceDbDocumentRows: DeleteVectorRows = async ({ uri, table: 
           const ids = documentIds.slice(index, index + VECTOR_DELETE_CHUNK).map((id) => `'${id}'`).join(", ");
           await table.delete(`"documentId" IN (${ids})`);
         }
+      } finally {
+        table.close();
+      }
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        // The lease covers the commits only: compaction runs beside writes and must not hold up ingest.
+        if (lease) await lease(commit);
+        else await commit();
         const maintenance = lanceDbMaintenanceSettings(resolveLanceDbConfig().params);
         if (purgeHistory) {
           // Keep the durable cleanup row unless compaction and history pruning actually succeed.
           await requireLanceDbMaintenance(uri, tableName, { ...maintenance, versionRetentionMs: 0 });
-        } else if (maintenance.enabled) {
+        } else if (maintenance.enabled && !lease) {
           await requestLanceDbMaintenance(uri, tableName, maintenance);
         }
         return;
       } catch (error) {
-        // Concurrent sweeps of one project now delete from the same table at once (they no longer queue on the graph
-        // lock), so conflicts are retried a little longer, with jitter so the retries do not collide again.
-        if (attempt >= 7 || !/incompatible transaction|commit conflict/i.test(String(error))) throw error;
+        // Writers that do not take the lease (compaction, summary rows, a delete that gave up waiting) can still conflict.
+        if (attempt >= 7 || !isRetryableLanceCommitError(error)) throw error;
         await delay(50 * 2 ** Math.min(attempt, 5) * (0.5 + Math.random()));
-      } finally {
-        table.close();
       }
     }
   } finally {
     db.close();
   }
-};
+}
+
+/** The sweeps' LanceDB deletes under the write lease, unless the caller supplies its own. */
+function withLeasedDeletes(sql: Sql<Record<string, unknown>>, options: SupersededPurgeOptions, waitMs?: number): SupersededPurgeOptions {
+  return {
+    ...options,
+    deleteVectorRows: options.deleteVectorRows ?? leasedDocumentRowDelete(sql, waitMs),
+    deleteVectorIds: options.deleteVectorIds ?? (({ uri, table, ids }) =>
+      withLanceWriteLease(sql, { uri, table, ...(waitMs === undefined ? {} : { waitMs }) }, () => deleteLanceDbRecords(uri, table, ids))),
+  };
+}
 
 export const dropLanceDbTable: DropVectorTable = async ({ uri, table }) => {
   const db = await connectLanceDb(uri);
@@ -411,8 +450,9 @@ async function existingTables(
 export async function purgeSupersededDocuments(
   sql: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
-  options: SupersededPurgeOptions,
+  sweepOptions: SupersededPurgeOptions,
 ): Promise<SupersededPurgeResult> {
+  const options = withLeasedDeletes(sql, sweepOptions, SUPERSEDED_DELETE_LEASE_WAIT_MS);
   const deleteVectorRows = options.deleteVectorRows ?? deleteLanceDbDocumentRows;
   const tables = await existingTables(sql);
   const result: SupersededPurgeResult = { purged: 0, failed: 0 };
@@ -841,9 +881,10 @@ const locationKey = (location: VectorLocation) => `${location.uri}#${location.ta
 export async function drainDocumentCleanupQueue(
   sql: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
-  options: SupersededPurgeOptions,
+  sweepOptions: SupersededPurgeOptions,
 ): Promise<SupersededPurgeResult> {
   if (!(await tableExists(sql, "document_cleanup_queue"))) return { purged: 0, failed: 0 };
+  const options = withLeasedDeletes(sql, sweepOptions);
   const result: SupersededPurgeResult = { purged: 0, failed: 0 };
   const claimSize = Math.max(1, options.cleanupBatchSize ?? 200);
 
@@ -1401,9 +1442,10 @@ const SAFE_RUN_PREFIX = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_-]+\/$/;
 export async function drainStorageCleanupQueue(
   sql: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
-  options: SupersededPurgeOptions,
+  sweepOptions: SupersededPurgeOptions,
 ): Promise<SupersededPurgeResult> {
   if (!(await tableExists(sql, "storage_cleanup_queue"))) return { purged: 0, failed: 0 };
+  const options = withLeasedDeletes(sql, sweepOptions);
   const dropVectorTable = options.dropVectorTable ?? dropLanceDbTable;
   const result: SupersededPurgeResult = { purged: 0, failed: 0 };
 
