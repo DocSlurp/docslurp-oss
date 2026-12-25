@@ -272,12 +272,12 @@ const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%]?$/u;
  * that each hold three or more tokens, two or more of them numbers (a row of figures; label-only rows such as a section
  * heading inside the table may sit between them). Prose rarely packs rows of figures that densely; a table of figures does.
  */
-export function ocrTextHasTableRun(text: string, minRows = 3, window = 6): boolean {
+export function ocrTextHasTableRun(text: string, minRows = 3, window = 6, numericTail = false): boolean {
   const rows: boolean[] = [];
   for (const line of text.split(/\r?\n/)) {
     const tokens = line.trim().split(/\s+/).filter(Boolean);
     if (!tokens.length) continue;
-    const numbers = tokens.filter((token) => NUMERIC_TOKEN.test(token)).length;
+    const numbers = (numericTail ? tokens.slice(-2) : tokens).filter((token) => NUMERIC_TOKEN.test(token)).length;
     rows.push(tokens.length >= 3 && numbers >= 2);
     if (rows.length > window) rows.shift();
     if (rows.filter(Boolean).length >= minRows) return true;
@@ -327,8 +327,14 @@ const IMAGE_FRAME = { widthPt: 612, heightPt: 792 } as const;
  * The whole frame of an uploaded single-frame image as a table region, when its OCR text or ruling counts suggest a table and
  * holds no table already: the image counterpart of scanTableRegion (an image has no page facts to measure).
  */
-export function imageScanTableRegion(ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
-  if (pageHoldsAnyTable(ocrText) || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
+export function imageScanTableRegion(ocrText: string, rulings?: OcrPageRulings, readerTables = false): TableRegion | null {
+  // A table-aware reader already saw the layout. Notebook rulings, numbered
+  // contents and prose with figures alone do not warrant replacing its words.
+  // Still rescue flattened data where rows end in adjacent numeric columns.
+  if (pageHoldsAnyTable(ocrText)) return null;
+  const grid = rulings && rulings.horizontal >= RULED_PAGE_MIN_RULES && rulings.vertical >= RULED_PAGE_MIN_RULES;
+  const requireNumericTail = readerTables && !grid;
+  if (!ocrTextHasTableRun(ocrText, 3, 6, requireNumericTail) && (readerTables || !ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: IMAGE_FRAME.widthPt, height: IMAGE_FRAME.heightPt }, ...IMAGE_FRAME, kind: "table", source: "scan" };
 }
 

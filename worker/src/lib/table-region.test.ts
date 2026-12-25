@@ -164,6 +164,23 @@ describe("scanned pages", () => {
     expect(tableRegionDocument(null)).toBe(false);
   });
 
+  it("requires numeric columns before rereading a table-aware image transcription", () => {
+    const rules = { horizontal: 12, vertical: 0 };
+    for (const text of [
+      "Inventory\nunlit   dark\nunused   spare",
+      "1. Export rules 12\n2. Shipments 15\n3. Leather jackets 19",
+      "We sold 8 GPUs in 2 days.\nWe sold 9 GPUs in 3 days.\nWe sold 7 GPUs in 4 days.",
+    ]) {
+      expect(imageScanTableRegion(text, rules, true)).toBeNull();
+      expect(imageScanTableRegion(text, rules)).not.toBeNull();
+    }
+    const withStatus = "Port GPUs Jackets Status\nOakland 12 20 Held\nTacoma 6 11 Sent\nBoston 14 7 Held";
+    expect(imageScanTableRegion(withStatus, { horizontal: 5, vertical: 4 }, true)?.kind).toBe("table");
+    const manifest = "Port GPUs Jackets\nOakland 12 20\nTacoma 6 11\nBoston 14 7";
+    expect(imageScanTableRegion(manifest, undefined, true)?.kind).toBe("table");
+    expect(imageScanTableRegion("<table><tr><td>GPU</td></tr></table>\n" + manifest, rules, true)).toBeNull();
+  });
+
   it("gives an image a table region only in a run that reads no page with a vision model, with table region reads on", () => {
     const run = (pipeline: Record<string, unknown>) => ({ run: { pipeline: normalizePipelineFeatures(pipeline) } }) as never;
     const auto = { visionFallback: true, ladder: { maxRung: "ocr" } };
@@ -172,6 +189,9 @@ describe("scanned pages", () => {
       vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
       expect(imageTableRegionLayout(run(auto), doc, flattened)?.get(1)?.mixedRasterRegion).toEqual(imageScanTableRegion(flattened));
       expect(imageTableRegionLayout(run(auto), doc, "Just a caption.")).toBeNull();
+      const ruled = { horizontal: 8, vertical: 0 };
+      expect(imageTableRegionLayout(run(auto), doc, "MVIDIA jacket index", ruled, true)).toBeNull();
+      expect(imageTableRegionLayout(run(auto), doc, "MVIDIA jacket index", ruled)?.has(1)).toBe(true);
       // Several frames (a TIFF): no single frame to read whole.
       expect(imageTableRegionLayout(run(auto), { id: "doc", pageCount: 2 }, flattened)).toBeNull();
       expect(imageTableRegionLayout(run(auto), doc, `${flattened}\f${flattened}`)).toBeNull();

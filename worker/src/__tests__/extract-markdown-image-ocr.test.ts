@@ -1,3 +1,4 @@
+import * as ocr from "../ocr/read-document.js";
 import { runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -216,6 +217,25 @@ describe("image documents are read by the OCR extractor", () => {
       expect(h.richIds()).toEqual(["ocr:run-1:doc-1:1"]);
       expect(h.richEvents()[0]?.metadata).toMatchObject({ readBy: "page-ocr" });
     } finally { await h.cleanup(); }
+  });
+
+  it.each(["reader", "ocr"])("uses the accepted image reader's table policy (%s) on ruled text", async (mode) => {
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("DOCSLURP_TABLE_REGION_READS", "on");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES", mode);
+    const h = await harness({ format: "image", pipeline: { visionFallback: true },
+      frames: () => [{ frame: 1, text: "MVIDIA jacket index\nExport rules 7", rulings: { horizontal: 12, vertical: 0 } }] });
+    const read = ocr.ocrDocument;
+    const spy = vi.spyOn(ocr, "ocrDocument").mockImplementation(async input => {
+      const result = await read(input);
+      return { ...result, pages: result.pages.map(page => ({ ...page, reader: "page-reader:test" })) };
+    });
+    try {
+      pinRunRoutingVersion(h.state);
+      await h.stage.run(h.state);
+      expect(h.text()).toContain("MVIDIA jacket index\nExport rules 7");
+      expect([...h.manifests.values()].some(m => m.source === "image-ocr")).toBe(mode === "ocr");
+    } finally { spy.mockRestore(); await h.cleanup(); }
   });
 
   it("routes a ruled image even when the recogniser read no numeric rows", async () => {
