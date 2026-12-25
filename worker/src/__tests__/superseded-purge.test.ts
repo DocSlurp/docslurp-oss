@@ -518,6 +518,44 @@ describe("superseded version purge", () => {
     expect(await sql`select document_id from document_cleanup_queue`).toEqual([]);
   });
 
+  it("takes the project graph lock only after the LanceDB and storage I/O of a cleanup batch", async () => {
+    await seedRun("run-1");
+    await sql`insert into kg_nodes (id, project_id, run_id, user_id, canonical_name, normalized_name, entity_type, mention_count)
+      values ('gone', 'w', 'run-1', 'u1', 'gone', 'gone', 'thing', 2)`;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids)
+      values ('deleted', 'o1', 'u1', 'w', 'run-1', 'u1/src/raw/deleted.pdf', true, false,
+        '[{"backend":"lancedb","embeddingModel":"model/x","dimension":4}]'::jsonb,
+        array['s3://b/u1/run-1/markdown/deleted.md'], array['gone'])
+    `;
+    // Every statement and I/O call in order: the lock must come after the slow I/O, so concurrent sweeps of one
+    // project wait only for the graph refresh, never for each other's S3 and LanceDB calls.
+    const events: string[] = [];
+    const { storage: base } = fakeStorage(["u1/run-1/images/deleted/page-1.png"]);
+    const storage = {
+      ...base,
+      async listKeys(args: { prefix: string }) { events.push("io:list"); return base.listKeys(args); },
+      async deleteKeys(keys: string[]) { events.push("io:delete"); return base.deleteKeys(keys); },
+    };
+    const debug = sql.options.debug;
+    sql.options.debug = (_connection: number, query: string) => {
+      if (query.includes("pg_advisory_xact_lock")) events.push("lock");
+      if (query.includes("from kg_community_members")) events.push("refresh");
+    };
+    try {
+      expect(await drainDocumentCleanupQueue(sql, storage, options(async () => { events.push("io:vectors"); })))
+        .toEqual({ purged: 1, failed: 0 });
+    } finally {
+      sql.options.debug = debug;
+    }
+    const lock = events.indexOf("lock");
+    expect(lock).toBeGreaterThan(-1);
+    expect(events.slice(lock).filter((event) => event.startsWith("io:"))).toEqual([]);
+    expect(events.indexOf("refresh")).toBeGreaterThan(lock);
+    expect(await sql`select id from kg_nodes`).toEqual([]);
+  });
+
   it("compacts LanceDB history away when an expired extract's vectors are deleted", async () => {
     const ext = `ext_${"d".repeat(32)}`;
     await sql`
