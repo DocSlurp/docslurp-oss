@@ -481,6 +481,23 @@ function findImageTableFitError(error: unknown): ImageTableFitError | null {
 const TABLE_PAGE_READER_LABEL = "luna-low";
 
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
+/**
+ * The reader choice of a whole-page read on the run's route: an automatic scan route, and a Smartest math page
+ * (`hints.mathPages`) read with the math variant of the page prompt unless the table page reader reads it.
+ */
+export function pageReadChoice(hints: Pick<LegacyPageHints, "mathPages">, pageNumber: number, options: { automaticScan: boolean; tableRead: boolean }):
+  Pick<VisionReaderChoice, "automaticScanPage" | "mathPage"> {
+  return {
+    ...(options.automaticScan ? { automaticScanPage: true as const } : {}),
+    ...(!options.tableRead && hints.mathPages?.has(pageNumber) ? { mathPage: true as const } : {}),
+  };
+}
+
+/** The executeVisionRuntime options a page read's reader choice carries for its route and prompt. */
+export function pageReadRuntimeOptions(reader: Pick<VisionReaderChoice, "automaticScanPage" | "mathPage">): { automaticScanPage?: true; mathPage?: true } {
+  return { ...(reader.automaticScanPage ? { automaticScanPage: true } : {}), ...(reader.mathPage ? { mathPage: true } : {}) };
+}
+
 type VisionReaderChoice = {
   boundedTableRead?: true;
   /**
@@ -2780,10 +2797,7 @@ export class VisionExtractStage implements Stage {
           if (selected !== vision && !(await allowHostedCall(state, visionCall(resolveVisionRoute(selected)), [document.id]))) {
             selected = vision;
           }
-          const reader: VisionReaderChoice = {
-            ...(selected !== vision ? { automaticScanPage: true as const } : {}),
-            ...(!tableRead && hints.mathPages?.has(page.pageNumber) ? { mathPage: true as const } : {}),
-          };
+          const reader = pageReadChoice(hints, page.pageNumber, { automaticScan: selected !== vision, tableRead: tableRead !== null });
           readingPage = true;
           output = tableRead
             ? await this.readTablePage(state, document, vision, tableRead, pageImage, signal, usageSink, purpose, limits)
@@ -3502,8 +3516,7 @@ export class VisionExtractStage implements Stage {
           // An image's compact table read is one billed request: no resend on an empty or cut-off answer, output capped.
           ...(reader.boundImage ? { singleAttempt: true, billedRetries: 0, maxOutputTokens: IMAGE_TABLE_READ_MAX_OUTPUT_TOKENS, imageTableRead: true } : {}),
           visionModelFromProfile: state.run.pipeline.visionModelFromProfile,
-          ...(reader.automaticScanPage ? { automaticScanPage: true } : {}),
-          ...(reader.mathPage ? { mathPage: true } : {}),
+          ...pageReadRuntimeOptions(reader),
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
           ...(reader.boundedTableRead ? { boundedTableRead: true } : {}),

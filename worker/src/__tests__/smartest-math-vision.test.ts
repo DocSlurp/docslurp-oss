@@ -8,7 +8,7 @@ import { MATH_PAGE_READ_REASON, TEXT_MATH_CHARS_SIGNAL } from "../lib/math-page-
 import { OCR_LAYER_SCAN_SIGNAL } from "../lib/ocr-layer-page-reader.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
 import { summarizeRoutingDecisions } from "../stages/classify-route.js";
-import { VisionExtractStage } from "../stages/vision-extract.js";
+import { pageReadChoice, pageReadRuntimeOptions, VisionExtractStage } from "../stages/vision-extract.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 
@@ -52,6 +52,10 @@ function runState(document: Document, pipeline: Record<string, unknown> = {}): W
 type Needs = { needed: boolean; selectedPages: number[]; reason: string; hints: { mathPages?: ReadonlySet<number> } };
 
 function needs(triage: AdaptivePageRoutingEntry[], state: WorkflowState, document: Document): Promise<Needs> {
+  return stubbed(triage).checkNeedsVision(document, document.pageCount ?? triage.length, state);
+}
+
+function stubbed(triage: AdaptivePageRoutingEntry[]) {
   const stage = new VisionExtractStage({} as CommandRunner, {} as ArtifactStore, {} as Config, {} as never);
   const internals = stage as unknown as {
     checkNeedsVision: (document: Document, pageCount: number, state: WorkflowState) => Promise<Needs>;
@@ -64,7 +68,7 @@ function needs(triage: AdaptivePageRoutingEntry[], state: WorkflowState, documen
   });
   vi.spyOn(internals, "loadRoutedExecution").mockResolvedValue(null);
   vi.spyOn(internals, "visionAllowed").mockResolvedValue(true);
-  return internals.checkNeedsVision(document, document.pageCount ?? triage.length, state);
+  return Object.assign(internals, { stage });
 }
 
 /** The MVIDIA jacket thermal handbook: 1 key equations, 2 prose, 3 a scan, 4 a rack-load formula, 5 a table, 6 an OCR-layer scan. */
@@ -82,6 +86,23 @@ describe("Smartest reads math pages whole", () => {
     expect([...(result.hints.mathPages ?? [])]).toEqual([1, 4]);
     const perf = state.pendingPerformance.find((entry) => entry.metric === "vision-text-density-score");
     expect(perf?.metadata).toMatchObject({ mathPageReads: 2 });
+  });
+
+  it("puts the math page flag on exactly the math pages' durable page tasks", async () => {
+    vi.stubEnv("DOCSLURP_SMARTEST_TABLE_VISION", "off");
+    vi.stubEnv("DOCSLURP_SMARTEST_OCR_LAYER_VISION", "off");
+    const document = pdf(6);
+    const state = runState(document);
+    const tasks = await stubbed(PAGES).stage.planPageTasks(state);
+    expect(tasks.map((task) => [task.pageNumber, task.mathPage === true])).toEqual([[1, true], [3, false], [4, true]]);
+  });
+
+  it("sends the math prompt flag on a math page's own read only, never on a table page reader's read", () => {
+    const hints = { mathPages: new Set([4]) };
+    expect(pageReadRuntimeOptions(pageReadChoice(hints, 4, { automaticScan: false, tableRead: false }))).toEqual({ mathPage: true });
+    expect(pageReadRuntimeOptions(pageReadChoice(hints, 4, { automaticScan: false, tableRead: true }))).toEqual({});
+    expect(pageReadRuntimeOptions(pageReadChoice(hints, 2, { automaticScan: true, tableRead: false }))).toEqual({ automaticScanPage: true });
+    expect(pageReadRuntimeOptions(pageReadChoice({}, 4, { automaticScan: false, tableRead: false }))).toEqual({});
   });
 
   it("a document whose only reads are math pages is read for that reason", async () => {

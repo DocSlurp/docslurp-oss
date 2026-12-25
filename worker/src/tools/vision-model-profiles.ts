@@ -97,7 +97,7 @@ function tableGridPrompt(upload: boolean, math = false): string {
     "",
     ...(math ? [
       "Figures, charts and diagrams",
-      "- Transcribe only the text printed inside them (labels, symbols, axis titles, tick labels, legends), each label once, in reading order, then the caption. Do not describe, summarise or explain a figure, list its parts, or write what its arrows show.",
+      "- Transcribe only the text printed inside them (labels, symbols, axis titles, tick labels, legends) as printed, in reading order, then the caption. Do not describe, summarise or explain a figure, list its parts, or write what its arrows show.",
     ] : [
       "Charts and diagrams",
       "- Charts: keep the title, axis labels, units, tick labels and legend, and write the plotted data as a table with one row per category and one column per series. Write printed values as printed; a value read off the plot is labelled \"approximate\", and an illegible one \"unreadable\". Never guess hidden values.",
@@ -112,9 +112,9 @@ export const PAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false);
 export const IMAGE_TABLE_GRID_VISION_PROMPT = tableGridPrompt(true);
 /**
  * The page-table-grid prompt for a Smartest math page read (lib/math-page-vision.ts): the same text, formula and table
- * rules, with figure text transcribed and never described. Measured 2026-12-24 on a 645-page regression panel with every other rule
- * unchanged: on the 73 pages the setting adds, the diagram rules wrote figure descriptions ("(Circuit diagram: battery
- * V1 = 24 V, ...)") that are no text of the page, on textbook pages whose figures are mostly physics diagrams.
+ * rules, with figure text transcribed and never described. Why: in a paired run of the setting (2026-12-24, before this
+ * variant), the default diagram rules wrote descriptions of physics diagrams ("(Diagram: MVIDIA rack with arrows ...)")
+ * that are no text of the page. Not yet measured itself: the setting stays off until it is.
  */
 export const PAGE_MATH_TABLE_GRID_VISION_PROMPT = tableGridPrompt(false, true);
 

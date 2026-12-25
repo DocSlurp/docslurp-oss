@@ -66,13 +66,13 @@ GLM 5.3 Flash) it is sent `PAGE_MATH_TABLE_GRID_VISION_PROMPT`. That variant kee
 and replaces the chart and diagram rules with one line: transcribe the text printed inside a figure (labels, symbols,
 axis titles, ticks, legends), then its caption, and never describe the figure. The default rules ask for one line per
 diagram relationship, and on textbook pages, where figures are mostly physics diagrams, that came back as descriptions
-such as `(Circuit diagram: battery V1 = 24 V, resistors ...)`, which are no text of the page. A run on another prompt
+such as `(Diagram: MVIDIA H900 rack with arrows F_N up and w down)`, which are no text of the page. A run on another prompt
 (a chosen template, another model's profile) is sent its own prompt unchanged. The flag travels on the page task
 (`mathPage`); a task without it reads with the run's own prompt.
 
 ## Paired run (2026-12-24)
 
-Both arms ran the same 645-page regression panel on the same release, one with the setting off and one with it on,
+Both arms ran the same regression panel on the same release, one with the setting off and one with it on,
 before the prompt above. The setting added 73 Vision pages, all in the three physics and chemistry excerpts. Scored
 with figure text inside images as optional and formulas compared the same way on both sides:
 
@@ -82,8 +82,8 @@ with figure text inside images as optional and formulas compared the same way on
 | quality, all pages | 96.6 | 97.2 | +0.6 |
 | tables | 100 | 100 | 0 |
 | content | 99.0 | 98.7 | −0.3 |
-| critical values | 98.5 | 98.0 | −0.4 |
+| critical values | 98.3 | 98.0 | −0.3 |
 
-Every other document scored the same in both arms. The content and critical-value loss sits on the three excerpts and
-comes mostly from the figure descriptions this prompt removes; the setting stays off until a run with it shows no
-component down.
+Every other document scored the same in both arms. The content and critical-value loss sits on the three excerpts,
+where the outputs carry figure descriptions; this prompt is meant to remove them, and has not been measured yet. The
+setting stays off until a run with it shows no component down.
