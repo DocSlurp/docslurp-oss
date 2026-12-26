@@ -14,6 +14,18 @@ import { lanceTableKey } from "../stages/lancedb-write-queue.js";
 import { writeLanceDbRecords } from "../stages/lancedb-writer.js";
 import type { ArtifactStore } from "../tools/storage.js";
 
+const compaction = vi.hoisted(() => ({ delayMs: 0 }));
+vi.mock("../stages/lancedb-maintenance.js", async (original) => {
+  const real = await original<typeof import("../stages/lancedb-maintenance.js")>();
+  return {
+    ...real,
+    requireLanceDbMaintenance: async (...args: Parameters<typeof real.requireLanceDbMaintenance>) => {
+      if (compaction.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, compaction.delayMs));
+      return await real.requireLanceDbMaintenance(...args);
+    },
+  };
+});
+
 // Real Postgres: the lease is taken on a second connection beside the open cleanup transaction (PGlite serves one).
 const url = process.env.NATIVE_PG_TESTS === "1" ? process.env.DATABASE_URL : undefined;
 
@@ -32,7 +44,7 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
 
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), "purge-lease-"));
-    pg = postgres(url!, { max: 4, prepare: false, onnotice: () => undefined });
+    pg = postgres(url!, { max: 12, prepare: false, onnotice: () => undefined });
     await wipe();
     await pg`insert into "user" (id, name, email) values ('purgelease-user', 'U', 'purgelease@example.com')`;
     await pg`insert into organizations (id, name, slug, created_by_user_id) values ('purgelease-org', 'O', 'purgelease-org', 'purgelease-user')`;
@@ -105,5 +117,50 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
     db.close();
     const [lease] = await pg`select write_holder, maint_holder from vector_index_tables where table_key = ${lanceTableKey(uri, table)}`;
     expect(lease).toEqual({ write_holder: null, maint_holder: null });
+  }, 60_000);
+
+  it("shares passes between sweeps that overlap for longer than the lease wait", async () => {
+    const { uri, table } = VectorNamespaceManager.getEmbeddingLocation(root, "purgelease-org", "purgelease-ws", "model/z", 4);
+    const ids = Array.from({ length: 8 }, (_, index) => `purgelease-z${index}`);
+    for (const documentId of [...ids, "purgelease-stays"]) {
+      await writeLanceDbRecords(uri, table, Array.from({ length: 50 }, (_, index) => ({
+        id: `${documentId}-${index}`, documentId, chunkIndex: index, text: `${documentId} ${index}`, vector: [index, 2, 3, 4], metadata: { documentId },
+      })) as unknown as VectorBackendRecord[]);
+    }
+    for (const documentId of ids) {
+      await pg`
+        insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key,
+          delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, created_at)
+        values (${documentId}, 'purgelease-org', 'purgelease-user', 'purgelease-ws', null, ${`extracts/${documentId}`}, false, false,
+          '[{"backend":"lancedb","embeddingModel":"model/z","dimension":4}]'::jsonb, '{}', '{}', '2000-01-01')`;
+    }
+    const storage = { bucket: "bucket", listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
+    const warn = vi.spyOn(console, "warn");
+    warn.mockClear();
+    const log = vi.spyOn(console, "log");
+    log.mockClear();
+    compaction.delayMs = 1_000;
+    try {
+      // Eight passes of a second each cannot take turns within two seconds; shared ones can.
+      const results = await Promise.all(ids.map(() => drainDocumentCleanupQueue(pg, storage, {
+        graceSeconds: 0, batchSize: 1, cleanupBatchSize: 1, vectorLeaseWaitMs: 2_000, deleteSources: false, lancedbRoot: root,
+      })));
+      expect(results.reduce((sum, result) => sum + result.purged, 0)).toBe(8);
+      expect(results.reduce((sum, result) => sum + result.failed, 0)).toBe(0);
+    } finally {
+      compaction.delayMs = 0;
+    }
+    expect(warn.mock.calls.map(([line]) => String(line)).filter((line) => /maintenance failed|proceeds without/.test(line))).toEqual([]);
+    const passes = log.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[lancedb] erasure table="));
+    expect(passes.length).toBeLessThanOrEqual(3);
+    const db = await connect(uri);
+    const opened = await db.openTable(table);
+    expect(await opened.countRows()).toBe(50);
+    // Nor in any older version the table still has.
+    for (const { version } of await opened.listVersions()) {
+      await opened.checkout(version);
+      expect(await opened.countRows()).toBe(50);
+    }
+    db.close();
   }, 60_000);
 });
