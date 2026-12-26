@@ -14,7 +14,7 @@ import {
   VectorIndexWriteFailed,
   lanceTableKey,
   markLanceDbHistoryPruneDue,
-  withLanceWriteLease,
+  withLanceMaintenanceLease, withLanceWriteLease,
   type LanceDbWriteQueueDeps,
   type VectorOutboxRow,
 } from "../stages/lancedb-write-queue.js";
@@ -233,6 +233,62 @@ describe("LanceDbWriteQueue", () => {
       const work = vi.fn(async () => undefined);
       await withLanceWriteLease(broken, { uri: dir, table: TABLE }, work);
       expect(work).toHaveBeenCalledTimes(1);
+    }, 30_000);
+
+    /** Runs `first`, starts `second` while it is running, and returns the order they did their work in. */
+    const order = async (first: (work: () => Promise<void>) => Promise<unknown>, second: (work: () => Promise<void>) => Promise<unknown>) => {
+      const events: string[] = [];
+      let started!: () => void;
+      const running = new Promise<void>((resolve) => { started = resolve; });
+      const one = first(async () => { started(); await new Promise((resolve) => setTimeout(resolve, 300)); events.push("first"); });
+      await running;
+      const two = second(async () => { events.push("second"); });
+      await Promise.all([one, two]);
+      return events;
+    };
+    const target = () => ({ uri: dir, table: TABLE });
+    const deletes = (work: () => Promise<void>) => withLanceWriteLease(pool(), target(), work);
+    const compacts = (work: () => Promise<void>) => withLanceMaintenanceLease(pool(), target(), work);
+    const sweeps = (work: () => Promise<void>) => queue({ maintain: async () => {
+      await work();
+      return { ok: true, rows: 1, optimizedMs: 1, indexCreated: false };
+    } }).maybeMaintain(lanceTableKey(dir, TABLE), dir, TABLE);
+    const due = () => sql`insert into vector_index_tables (table_key, lance_uri, lance_table, rows_since_optimize)
+      values (${lanceTableKey(dir, TABLE)}, ${dir}, ${TABLE}, 1000000)`;
+
+    it("deletes and compactions of one table wait for each other", async () => {
+      expect(await order(compacts, deletes)).toEqual(["first", "second"]);
+      expect(await order(deletes, compacts)).toEqual(["first", "second"]);
+      expect(await order(compacts, compacts)).toEqual(["first", "second"]);
+    }, 30_000);
+
+    it("a delete and an erasure's compaction wait for the maintenance sweep's pass", async () => {
+      await due();
+      expect(await order(sweeps, deletes)).toEqual(["first", "second"]);
+      await sql`update vector_index_tables set rows_since_optimize = 1000000, last_optimized_at = null`;
+      expect(await order(sweeps, compacts)).toEqual(["first", "second"]);
+    }, 30_000);
+
+    it("the sweep leaves a table to its next check while a delete or an erasure's compaction runs", async () => {
+      await due();
+      expect(await order(deletes, sweeps)).toEqual(["first"]);
+      expect(await order(compacts, sweeps)).toEqual(["first"]);
+      const ran = vi.fn(async () => undefined);
+      await sweeps(ran);
+      expect(ran).toHaveBeenCalledTimes(1);
+    }, 30_000);
+
+    it("an ingest write does not wait for a compaction, and a failed pass's back-off holds up no delete", async () => {
+      expect(await order(compacts, async (work) => {
+        await queue({ write: async (uri, table, records) => { await work(); await writeLanceDbRecords(uri, table, records); } })
+          .indexDocument(job("beside-compaction", makeDocument("beside-compaction", 2), 2));
+      })).toEqual(["second", "first"]);
+      await sql`update vector_index_tables set maint_holder = null, maint_expires_at = now() + interval '5 minutes'`;
+      const work = vi.fn(async () => undefined);
+      const began = performance.now();
+      await deletes(work);
+      expect(work).toHaveBeenCalledTimes(1);
+      expect(performance.now() - began).toBeLessThan(2_000);
     }, 30_000);
   });
 
