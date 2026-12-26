@@ -33,6 +33,7 @@ import {
 } from "../extractors/plugins.js";
 import type { UsageEvent } from "../models.js";
 import { modelImageTarget } from "../lib/raster-fit.js";
+import { collapseRunawayRepeats } from "../lib/runaway-repeats.js";
 import { isCostCapExceeded } from "../pipeline/checkpoints.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
@@ -531,7 +532,8 @@ export async function readPageImagesWithProvider(
           use.onDeclined?.(page);
           continue;
         }
-        const text = stripControlCharacters(result.markdown).trim();
+        const { text, removedChars } = collapseRunawayRepeats(stripControlCharacters(result.markdown).trim());
+        if (removedChars) console.warn(`${use.logTag} runaway repeat cut document=${ctx.documentId} page=${page.pageNumber} removed_chars=${removedChars}`);
         if (!text || use.acceptsText?.(text, page) === false) { summary.empty += 1; continue; }
         use.onRead(page, { text, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0 });
         // The OCR route's reader bills one OCR page, once per run: the recogniser's read of the page usually charged it
