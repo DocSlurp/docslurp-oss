@@ -98,11 +98,11 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
       webpEffort: quality === "reader" ? publishedPageWebpEffort(row.run_retention_days) : undefined, signal })).finally(() => sources.clear());
     await settleSandboxSession();
   } catch (error) {
-    usage.close();
+    usage.abandon("page-render-failed");
     throw error;
   }
   if (!page) {
-    usage.close();
+    usage.abandon("page-render-failed");
     throw new Error("Requested page was not rendered");
   }
   // The page is rendered: a failure to price it is logged and skipped, never a failed (and replayed) render.
@@ -119,36 +119,42 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   });
   const batch = ledger.checkpoint();
   usage.close();
-  signal?.throwIfAborted();
-  await sql.begin(async tx => {
-    const client = tx as unknown as typeof sql;
-    // The run row first, then the document: the order checkpoints and stage completions take them in (run-ledger.ts),
-    // so a render never holds the document while it waits for a checkpoint that waits for the document.
-    const [run] = await client<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id=${input.runId} for no key update`;
-    if (!run) throw new Error("Document page is unavailable");
-    const live = await client<{ status: string | null; metadata: unknown; withheld: boolean; indexing_mode: string | null }[]>`select d.status, d.metadata, d.indexing_mode,
-      coalesce(jsonb_array_length(d.metadata->'pii'->'withheldArtifactUris'),0) > 0 as withheld
-      from documents d
-      where d.id=${document.id} and d.run_id=${input.runId} and d.status='completed' for update of d`;
-    // Rechecked under the lock: a rescan that withheld this page between the read and the write wins.
-    if (!live[0] || pageRenderWithheld(live[0], input.pageNumber)) throw new Error("Document page is unavailable");
+  try {
     signal?.throwIfAborted();
-    const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
-    // The new slots go through the artifact writer (write_run_artifacts), which records their file references from
-    // the slots themselves, not by the fallback trigger comparing the run's whole map. A completed run takes them
-    // (live_only off: rendering is for finished documents). A render belongs to no execution of the run: it is a fresh
-    // render of a completed document, rechecked against the document's withheld pages under the document's lock above,
-    // never a superseded attempt's snapshot. So it passes the run's current execution generation, read under the run
-    // row's lock taken at the head of this transaction (the writer's fence then always matches). A database still before that migration
-    // gets the plain update and leaves it to the trigger.
-    if (await artifactWriterPresent(client)) {
-      await client`select write_run_artifacts(${input.runId}, ${client.json(slots)}::jsonb, false, false, ${run.execution_generation}::text)`;
-    } else {
-      await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
-    }
-    await client`delete from document_page_renders where document_id=${document.id} and run_id=${input.runId} and page_number=${input.pageNumber} and quality=${quality} and dpi=${dpi}`;
-    await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
-  });
+    await sql.begin(async tx => {
+      const client = tx as unknown as typeof sql;
+      // The run row first, then the document: the order checkpoints and stage completions take them in (run-ledger.ts),
+      // so a render never holds the document while it waits for a checkpoint that waits for the document.
+      const [run] = await client<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id=${input.runId} for no key update`;
+      if (!run) throw new Error("Document page is unavailable");
+      const live = await client<{ status: string | null; metadata: unknown; withheld: boolean; indexing_mode: string | null }[]>`select d.status, d.metadata, d.indexing_mode,
+        coalesce(jsonb_array_length(d.metadata->'pii'->'withheldArtifactUris'),0) > 0 as withheld
+        from documents d
+        where d.id=${document.id} and d.run_id=${input.runId} and d.status='completed' for update of d`;
+      // Rechecked under the lock: a rescan that withheld this page between the read and the write wins.
+      if (!live[0] || pageRenderWithheld(live[0], input.pageNumber)) throw new Error("Document page is unavailable");
+      signal?.throwIfAborted();
+      const slots = { [slot]: page.artifactUri, ...(quality === "reader" ? { [`${document.id}:page-${input.pageNumber}`]: page.artifactUri } : {}) };
+      // The new slots go through the artifact writer (write_run_artifacts), which records their file references from
+      // the slots themselves, not by the fallback trigger comparing the run's whole map. A completed run takes them
+      // (live_only off: rendering is for finished documents). A render belongs to no execution of the run: it is a fresh
+      // render of a completed document, rechecked against the document's withheld pages under the document's lock above,
+      // never a superseded attempt's snapshot. So it passes the run's current execution generation, read under the run
+      // row's lock taken at the head of this transaction (the writer's fence then always matches). A database still before that migration
+      // gets the plain update and leaves it to the trigger.
+      if (await artifactWriterPresent(client)) {
+        await client`select write_run_artifacts(${input.runId}, ${client.json(slots)}::jsonb, false, false, ${run.execution_generation}::text)`;
+      } else {
+        await client`update project_runs set artifacts=coalesce(artifacts,'{}'::jsonb) || ${client.json(slots)}::jsonb where id=${input.runId}`;
+      }
+      await client`delete from document_page_renders where document_id=${document.id} and run_id=${input.runId} and page_number=${input.pageNumber} and quality=${quality} and dpi=${dpi}`;
+      await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
+    });
+  } catch (error) {
+    // Nothing was persisted: the VM time this render spent is reported, not lost with the ledger (a retry meters its own).
+    usage.abandon("page-render-failed");
+    throw error;
+  }
   batch.commit();
 }
 
@@ -157,18 +163,28 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
  * after that (a VM tail delivered late) has no ledger to reach, so it is logged and counted as unrecorded usage rather
  * than dropped without a trace.
  */
-export function renderUsageSink(ledger: PipelineUsageEventLedger, runId: string): { push: (event: UsageEvent) => void; close: () => void } {
+export function renderUsageSink(ledger: PipelineUsageEventLedger, runId: string): {
+  push: (event: UsageEvent) => void;
+  close: () => void;
+  /** The render failed before its ledger persisted: report every buffered provider event, then close. */
+  abandon: (reason: string) => void;
+} {
   let closed = false;
+  const report = (event: UsageEvent, reason: string, why: string) => {
+    const cents = Number(event.costCents) || Number(event.metadata?.providerCostCents) || 0;
+    console.error(`[usage-unrecorded] provider=${event.provider} model=${event.model} metric=${event.metric} costCents=${cents} run=${runId}: ${why}`);
+    recordUnrecordedUsageTelemetry({ provider: event.provider, model: event.model, metric: event.metric, costCents: cents, reason });
+  };
   return {
     push: (event) => {
-      if (!closed) {
-        ledger.enqueue(event);
-        return;
-      }
-      const cents = Number(event.costCents) || Number(event.metadata?.providerCostCents) || 0;
-      console.error(`[usage-unrecorded] provider=${event.provider} model=${event.model} metric=${event.metric} costCents=${cents} run=${runId}: page render usage after its ledger closed`);
-      recordUnrecordedUsageTelemetry({ provider: event.provider, model: event.model, metric: event.metric, costCents: cents, reason: "page-render-late" });
+      if (!closed) ledger.enqueue(event);
+      else report(event, "page-render-late", "page render usage after its ledger closed");
     },
     close: () => { closed = true; },
+    abandon: (reason) => {
+      closed = true;
+      // The render's own receipt has a deterministic id and is written again by the retry; only provider meters are lost.
+      for (const event of ledger.snapshot()) if (event.metric !== "worker-page-render") report(event, reason, "page render failed before its usage persisted");
+    },
   };
 }

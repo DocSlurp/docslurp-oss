@@ -156,6 +156,18 @@ describe("page render VM usage", () => {
     expect(events.filter((event) => event.metric === "sandbox_compute").map((event) => event.metadata?.wallSeconds)).toEqual([2, 5]);
     expect(events.some((event) => event.metric === "worker-page-render")).toBe(true);
   });
+  it("reports the VM time of a render whose transaction failed instead of dropping it with the ledger", async () => {
+    mocks.render.mockImplementation(async ({ pageNumbers }: { pageNumbers: number[] }) => {
+      pushUsageEvent(vmEvent(2));
+      return [{ artifactUri: `s3://page-${pageNumbers[0]}`, cacheHit: false }];
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(renderDocumentPage(setup({ failCommit: true }).deps, { documentId: "doc", runId: "run", pageNumber: 1 })).rejects.toThrow("transaction failed");
+    const unrecorded = error.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[usage-unrecorded]"));
+    expect(unrecorded).toHaveLength(1);
+    expect(unrecorded[0]).toContain("metric=sandbox_compute costCents=0.01 run=run: page render failed before its usage persisted");
+    expect(mocks.persist).not.toHaveBeenCalled();
+  });
   it("logs usage that arrives after the ledger closed instead of dropping it", () => {
     const ledger = new PipelineUsageEventLedger();
     const sink = renderUsageSink(ledger, "run");
