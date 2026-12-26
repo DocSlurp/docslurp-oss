@@ -23,6 +23,7 @@ import { connectLanceDb } from "../stages/lancedb-connection.js";
 import { deleteLanceDbRecords, isRetryableLanceCommitError } from "../stages/lancedb-writer.js";
 import { legacyEmbeddingLocations, legacyOrgTable } from "../stages/lancedb-legacy-layout.js";
 import { lanceDbMaintenanceSettings, requestLanceDbMaintenance, requireLanceDbMaintenance } from "../stages/lancedb-maintenance.js";
+import { createErasureSharing } from "./shared-erasure.js";
 import { LANCE_DELETE_LEASE_WAIT_MS, markLanceDbHistoryPruneDue, withLanceMaintenanceLease, withLanceWriteLease } from "../stages/lancedb-write-queue.js";
 
 /**
@@ -124,6 +125,8 @@ export interface SupersededPurgeOptions {
   pruneVectorHistory?: (args: { uri: string; table: string }) => Promise<unknown>;
   /** Deletes LanceDB rows by id (`vector_rows` queue entries). Defaults to deleteLanceDbRecords. */
   deleteVectorIds?: (args: { uri: string; table: string; ids: string[] }) => Promise<void>;
+  /** How long the deleted-document and storage sweeps' LanceDB work waits for a table's lease (default 60 s). */
+  vectorLeaseWaitMs?: number;
   /** Cleanup-queue rows claimed per batch; vector and storage work is grouped per batch. */
   cleanupBatchSize?: number;
 }
@@ -310,22 +313,60 @@ const SUPERSEDED_DELETE_LEASE_WAIT_MS = 5_000;
  * hold the cleanup transaction open for a full pass and preempt other workers' compactions and index builds.
  */
 const leasedDocumentRowDelete = (sql: Sql<Record<string, unknown>>, waitMs = LANCE_DELETE_LEASE_WAIT_MS): DeleteVectorRows => (args) => {
-  // One wait budget for the delete, its compaction and every retry: the cleanup transaction is idle throughout.
+  if (args.documentIds.length === 0) return Promise.resolve();
+  if (args.purgeHistory) return eraseShared(sql, args, waitMs);
+  // One wait budget for the delete and every retry: the cleanup transaction is idle throughout.
   const deadline = Date.now() + waitMs;
-  const target = () => ({ uri: args.uri, table: args.table, waitMs: Math.max(0, deadline - Date.now()) });
   return deleteDocumentRows(args, {
-    write: (work) => withLanceWriteLease(sql, target(), work),
-    compaction: (work) => withLanceMaintenanceLease(sql, target(), work),
+    write: (work) => withLanceWriteLease(sql, { uri: args.uri, table: args.table, waitMs: Math.max(0, deadline - Date.now()) }, work),
   });
 };
 
-async function deleteDocumentRows(
-  { uri, table: tableName, documentIds, purgeHistory }: Parameters<DeleteVectorRows>[0],
-  lease?: Record<"write" | "compaction", (work: () => Promise<void>) => Promise<void>>,
+const sharedErasures = createErasureSharing();
+
+/**
+ * Deletes the documents' rows (none: history only) and prunes the table's older versions now, in one pass with the
+ * other sweeps' erasures of that table that are waiting. Strict: rejects unless the compaction and pruning succeeded.
+ */
+async function eraseShared(
+  sql: Sql<Record<string, unknown>>, { uri, table, documentIds }: { uri: string; table: string; documentIds: string[] }, waitMs: number,
 ): Promise<void | "missing"> {
-  if (documentIds.length === 0) return;
+  // Before joining: a refused id must fail its own caller only.
+  assertSafeDocumentIds(documentIds);
+  return await sharedErasures.erase(`${uri}#${table}`, documentIds, waitMs, async (batch) => {
+    const began = Date.now();
+    // One wait budget for the delete, the compaction and every retry: the callers' cleanup transactions idle throughout.
+    const target = () => ({ uri, table, waitMs: Math.max(0, began + batch.waitMs() - Date.now()) });
+    let closed: string[] | undefined;
+    const outcome = await deleteDocumentRows({ uri, table, documentIds: () => (closed ??= batch.close()), purgeHistory: true }, {
+      write: (work) => withLanceWriteLease(sql, target(), work),
+      compaction: (work) => withLanceMaintenanceLease(sql, target(), work),
+    });
+    if (outcome !== "missing") {
+      console.log(`[lancedb] erasure table=${table} callers=${batch.callers()} documents=${closed?.length ?? 0} total_ms=${Date.now() - began}`);
+    }
+    return outcome;
+  });
+}
+
+function assertSafeDocumentIds(documentIds: readonly string[]): void {
   for (const documentId of documentIds) {
     if (!SAFE_DOCUMENT_ID.test(documentId)) throw new Error(`Unsafe document id for LanceDB delete: ${documentId}`);
+  }
+}
+
+type LeasedWork = (work: () => Promise<void>) => Promise<void>;
+
+async function deleteDocumentRows(
+  { uri, table: tableName, documentIds, purgeHistory }: Omit<Parameters<DeleteVectorRows>[0], "documentIds"> & {
+    /** A function is read once the write lease is held, just before the delete. */
+    documentIds: string[] | (() => string[]);
+  },
+  lease?: { write: LeasedWork; compaction?: LeasedWork },
+): Promise<void | "missing"> {
+  if (Array.isArray(documentIds)) {
+    if (documentIds.length === 0) return;
+    assertSafeDocumentIds(documentIds);
   }
   const db = await connectLanceDb(uri);
   try {
@@ -333,51 +374,55 @@ async function deleteDocumentRows(
     if (!(await db.tableNames()).includes(tableName)) return "missing";
     // Opened inside the lease: another writer may have committed while this one waited for its turn.
     const commit = async () => {
+      const all = Array.isArray(documentIds) ? documentIds : documentIds();
+      if (all.length === 0) return;
       const table = await db.openTable(tableName);
       try {
         // Deletes are visible to readers immediately (deletion vectors);
         // maintenance then compacts them out of the table and its index.
-        for (let index = 0; index < documentIds.length; index += VECTOR_DELETE_CHUNK) {
-          const ids = documentIds.slice(index, index + VECTOR_DELETE_CHUNK).map((id) => `'${id}'`).join(", ");
+        for (let index = 0; index < all.length; index += VECTOR_DELETE_CHUNK) {
+          const ids = all.slice(index, index + VECTOR_DELETE_CHUNK).map((id) => `'${id}'`).join(", ");
           await table.delete(`"documentId" IN (${ids})`);
         }
       } finally {
         table.close();
       }
     };
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        // The write lease covers the commits only: compaction runs beside ingest and must not hold it up.
-        if (lease) await lease.write(commit);
-        else await commit();
-        const maintenance = lanceDbMaintenanceSettings(resolveLanceDbConfig().params);
-        if (purgeHistory) {
-          // Keep the durable cleanup row unless compaction and history pruning actually succeed.
-          const compact = () => requireLanceDbMaintenance(uri, tableName, { ...maintenance, versionRetentionMs: 0 });
-          if (lease) await lease.compaction(compact);
-          else await compact();
-        } else if (maintenance.enabled && !lease) {
-          await requestLanceDbMaintenance(uri, tableName, maintenance);
-        }
-        return;
-      } catch (error) {
-        // Writers that do not take a lease (summary rows, a delete that gave up waiting) can still conflict.
-        if (attempt >= 7 || !isRetryableLanceCommitError(error)) throw error;
-        await delay(50 * 2 ** Math.min(attempt, 5) * (0.5 + Math.random()));
-      }
+    // The write lease covers the commits only: compaction runs beside ingest and must not hold it up.
+    await retryLanceCommit(() => lease ? lease.write(commit) : commit());
+    const maintenance = lanceDbMaintenanceSettings(resolveLanceDbConfig().params);
+    if (purgeHistory) {
+      // Keep the durable cleanup row unless compaction and history pruning actually succeed. The delete is committed by
+      // now, so a conflict repeats the compaction alone.
+      const compact = () => requireLanceDbMaintenance(uri, tableName, { ...maintenance, versionRetentionMs: 0 });
+      await retryLanceCommit(() => lease?.compaction ? lease.compaction(compact) : compact());
+    } else if (maintenance.enabled && !lease) {
+      await requestLanceDbMaintenance(uri, tableName, maintenance);
     }
   } finally {
     db.close();
   }
 }
 
+/** Writers that do not take a lease (summary rows, a delete that gave up waiting) can still conflict. */
+async function retryLanceCommit(work: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (attempt >= 7 || !isRetryableLanceCommitError(error)) throw error;
+      await delay(50 * 2 ** Math.min(attempt, 5) * (0.5 + Math.random()));
+    }
+  }
+}
+
 /** The sweeps' LanceDB deletes under the write lease, unless the caller supplies its own. */
-function withLeasedDeletes(sql: Sql<Record<string, unknown>>, options: SupersededPurgeOptions, waitMs?: number): SupersededPurgeOptions {
+function withLeasedDeletes(sql: Sql<Record<string, unknown>>, options: SupersededPurgeOptions, waitMs = options.vectorLeaseWaitMs): SupersededPurgeOptions {
   return {
     ...options,
     deleteVectorRows: options.deleteVectorRows ?? leasedDocumentRowDelete(sql, waitMs),
-    pruneVectorHistory: options.pruneVectorHistory ?? ((location) =>
-      withLanceMaintenanceLease(sql, { ...location, ...(waitMs === undefined ? {} : { waitMs }) }, () => pruneLanceDbHistory(location))),
+    pruneVectorHistory: options.pruneVectorHistory ?? (({ uri, table }) =>
+      eraseShared(sql, { uri, table, documentIds: [] }, waitMs ?? LANCE_DELETE_LEASE_WAIT_MS)),
     deleteVectorIds: options.deleteVectorIds ?? (({ uri, table, ids }) =>
       withLanceWriteLease(sql, { uri, table, ...(waitMs === undefined ? {} : { waitMs }) }, () => deleteLanceDbRecords(uri, table, ids))),
   };
