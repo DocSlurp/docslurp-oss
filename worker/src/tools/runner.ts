@@ -3202,7 +3202,9 @@ export function recordRemoteUsage(usage: UsageEvent, options: { stageLevel?: boo
       `[usage-unrecorded] provider=${usage.provider} model=${usage.model} metric=${usage.metric} amount=${usage.amount} ` +
         `unit=${usage.unit} costCents=${usage.costCents}: remote usage outside a stage context has no usage ledger`,
     );
-    recordUnrecordedUsageTelemetry({ provider: usage.provider, model: usage.model, metric: usage.metric, costCents: Number(usage.costCents) || 0, reason: "no-perf-context" });
+    // A sandbox meter carries its provider cost in metadata (costCents stays 0 on non-billable compute).
+    const cents = Number(usage.costCents) || Number(usage.metadata?.providerCostCents) || 0;
+    recordUnrecordedUsageTelemetry({ provider: usage.provider, model: usage.model, metric: usage.metric, costCents: cents, reason: "no-perf-context" });
     return;
   }
   const scoped = { ...usage, metadata: { ...usage.metadata, scope: context.scope, stage: context.stageName } };

@@ -1,6 +1,7 @@
 import { ApplicationFailure } from "@temporalio/common";
 import { DOCUMENT_FAILURE_MARKERS, PAGE_CHARGE_METRICS, pipelinePolicyCovers, projectPolicyReadable, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
+import { settleSandboxSession } from "../sandbox/session-context.js";
 import type { Sql } from "postgres";
 import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, normalizeStoredPipelineFeatures, clampRunLadder, qualityModeSchema, type PipelineFeatures, parseManagedPipelineOverrides, resolveManagedPipeline, type MaterializePagesInput } from "@docslurp/shared";
 
@@ -286,6 +287,9 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
       throw error;
     } finally {
       if (beat) clearInterval(beat);
+      // Idle pooled VMs stop now, so their remaining time reaches this run's ledger before the flush below rather than
+      // after the activity ends, when no ledger is left to record it.
+      await settleSandboxSession();
       // Persists buffered AI usage even when materialization threw. After a failure the flush is best-effort, so its own
       // error (a run deleted meanwhile has no row for the usage) never masks why the range stopped.
       const flushed = store.updateProgress(state);

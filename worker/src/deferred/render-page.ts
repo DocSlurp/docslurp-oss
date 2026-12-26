@@ -1,5 +1,8 @@
 import { ApplicationFailure } from "@temporalio/common";
 import { runWithPerfContext } from "../lib/perf-context.js";
+import { recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
+import type { UsageEvent } from "../models.js";
+import { settleSandboxSession } from "../sandbox/session-context.js";
 import { createHash } from "node:crypto";
 import type { RenderDocumentPageInput } from "@docslurp/shared";
 import { isPageImageWithheld, piiScanIncomplete, pageImagesOnSql, pageRenderSlot, pageRenderDpi, pageRenderWorkflowId, piiWithholding, isBillingEnforced } from "@docslurp/shared";
@@ -83,12 +86,25 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
   const sources = new PdfSourceCache(deps.storage);
   const cache = new PdfRasterCache(deps.runner, deps.storage, sources);
   // The render's parser commands carry this organization's run (one pooled VM for its commands, usage in its ledger).
-  const [page] = await runWithPerfContext({ runId: input.runId, orgId: row.org_id, projectId: row.project_id, documentId: document.id,
-    scope: "document", stageName: "page-render", pushPerformance: () => {} },
-  () => cache.renderSelectedPages({ document, runId: input.runId, pageNumbers: [input.pageNumber], dpi,
-    webpEffort: quality === "reader" ? publishedPageWebpEffort(row.run_retention_days) : undefined, signal })).finally(() => sources.clear());
-  if (!page) throw new Error("Requested page was not rendered");
+  // Their VM time is provider cost (not billable) and goes in this render's ledger; settling the session before the
+  // checkpoint delivers the VM's idle tail there too, instead of after the activity ends with no ledger to hold it.
   const ledger = new PipelineUsageEventLedger();
+  const usage = renderUsageSink(ledger, input.runId);
+  let page: Awaited<ReturnType<typeof cache.renderSelectedPages>>[number] | undefined;
+  try {
+    [page] = await runWithPerfContext({ runId: input.runId, orgId: row.org_id, projectId: row.project_id, documentId: document.id,
+      scope: "document", stageName: "page-render", pushPerformance: () => {}, pushUsage: usage.push },
+    () => cache.renderSelectedPages({ document, runId: input.runId, pageNumbers: [input.pageNumber], dpi,
+      webpEffort: quality === "reader" ? publishedPageWebpEffort(row.run_retention_days) : undefined, signal })).finally(() => sources.clear());
+    await settleSandboxSession();
+  } catch (error) {
+    usage.close();
+    throw error;
+  }
+  if (!page) {
+    usage.close();
+    throw new Error("Requested page was not rendered");
+  }
   // The page is rendered: a failure to price it is logged and skipped, never a failed (and replayed) render.
   attributeAfterWork("worker-page-render", () => {
     const profile = resolveWorkerDeploymentProfile();
@@ -102,6 +118,7 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     ledger.enqueue(event);
   });
   const batch = ledger.checkpoint();
+  usage.close();
   signal?.throwIfAborted();
   await sql.begin(async tx => {
     const client = tx as unknown as typeof sql;
@@ -133,4 +150,25 @@ export async function renderDocumentPage(deps: { store: Store; storage: Artifact
     await persistScopedUsageEvents({ client, userId: document.userId, scope: { orgId: row.org_id, projectId: row.project_id }, usageEvents: batch.events });
   });
   batch.commit();
+}
+
+/**
+ * The render's usage sink: events go in its ledger until the ledger is checkpointed (or the render failed). Anything
+ * after that (a VM tail delivered late) has no ledger to reach, so it is logged and counted as unrecorded usage rather
+ * than dropped without a trace.
+ */
+export function renderUsageSink(ledger: PipelineUsageEventLedger, runId: string): { push: (event: UsageEvent) => void; close: () => void } {
+  let closed = false;
+  return {
+    push: (event) => {
+      if (!closed) {
+        ledger.enqueue(event);
+        return;
+      }
+      const cents = Number(event.costCents) || Number(event.metadata?.providerCostCents) || 0;
+      console.error(`[usage-unrecorded] provider=${event.provider} model=${event.model} metric=${event.metric} costCents=${cents} run=${runId}: page render usage after its ledger closed`);
+      recordUnrecordedUsageTelemetry({ provider: event.provider, model: event.model, metric: event.metric, costCents: cents, reason: "page-render-late" });
+    },
+    close: () => { closed = true; },
+  };
 }

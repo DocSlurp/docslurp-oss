@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({ render: vi.fn(), persist: vi.fn(), clear: vi.fn(), receipts: [] as any[] }));
 vi.mock("../pipeline/pdf-asset-cache.js", async importOriginal => ({ publishedPageWebpEffort: (await importOriginal<typeof import("../pipeline/pdf-asset-cache.js")>()).publishedPageWebpEffort, PdfRasterCache: class { renderSelectedPages = mocks.render; }, PdfSourceCache: class { clear = mocks.clear; } }));
 vi.mock("../db/usage-event-store.js", () => ({ persistScopedUsageEvents: mocks.persist }));
-import { renderDocumentPage } from "./render-page.js";
+import { AsyncResource } from "node:async_hooks";
+import { renderDocumentPage, renderUsageSink } from "./render-page.js";
+import { pushUsageEvent } from "../lib/perf-context.js";
+import { sandboxScopeStorage } from "../sandbox/session-context.js";
+import { PipelineUsageEventLedger } from "../pipeline/usage-ledger.js";
 const document = { id: "doc", runId: "run", userId: "owner", mimeType: "application/pdf", status: "completed", pageCount: 3 };
 function setup(options: { withheld?: boolean; deleted?: boolean; failCommit?: boolean; existing?: string; metadata?: unknown; lockedMetadata?: unknown; pageImages?: boolean } = {}) {
   const artifacts: Record<string, string> = {};
@@ -133,4 +137,33 @@ it("separates 120 and 250 DPI export receipts for the same document page", async
   expect(mocks.receipts[0].usageEvents[0].id).not.toBe(
     mocks.receipts[1].usageEvents[0].id,
   );
+});
+describe("page render VM usage", () => {
+  const vmEvent = (wallSeconds: number) => ({ provider: "modal", model: "modal:docslurp-parsers", metric: "sandbox_compute", amount: 0.01, unit: "cent", costCents: 0,
+    costRollup: "included", metadata: { billable: false, providerCostCents: 0.01, wallSeconds } }) as never;
+  it("records the parser VM's command time and its settled idle tail in the render's ledger", async () => {
+    let tail: ((event: unknown) => void) | undefined;
+    mocks.render.mockImplementation(async ({ pageNumbers }: { pageNumbers: number[] }) => {
+      pushUsageEvent(vmEvent(2));
+      // A pooled VM's recorder is bound at command time and called when the session settles (runner.ts).
+      tail = AsyncResource.bind((event: unknown) => pushUsageEvent(event as never));
+      return [{ artifactUri: `s3://page-${pageNumbers[0]}`, cacheHit: false }];
+    });
+    const scope = { settle: vi.fn(async () => tail?.(vmEvent(5))) };
+    await sandboxScopeStorage.run(scope as never, () => renderDocumentPage(setup().deps, { documentId: "doc", runId: "run", pageNumber: 1 }));
+    expect(scope.settle).toHaveBeenCalledTimes(1);
+    const events = mocks.receipts[0].usageEvents as Array<{ metric: string; metadata?: { wallSeconds?: number } }>;
+    expect(events.filter((event) => event.metric === "sandbox_compute").map((event) => event.metadata?.wallSeconds)).toEqual([2, 5]);
+    expect(events.some((event) => event.metric === "worker-page-render")).toBe(true);
+  });
+  it("logs usage that arrives after the ledger closed instead of dropping it", () => {
+    const ledger = new PipelineUsageEventLedger();
+    const sink = renderUsageSink(ledger, "run");
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    sink.push(vmEvent(1));
+    sink.close();
+    sink.push(vmEvent(3));
+    expect(ledger.snapshot()).toHaveLength(1);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("[usage-unrecorded] provider=modal model=modal:docslurp-parsers metric=sandbox_compute costCents=0.01 run=run"));
+  });
 });
