@@ -197,8 +197,17 @@ export async function markLanceDbHistoryPruneDue(
       updated_at = now()`;
 }
 
-/** Takes a table's write lease if it is free. Also records where the table lives, so the maintenance sweep can find it. */
-async function tryAcquireLanceWriteLease(sql: Sql, tableKey: string, holder: string, uri: string, table: string, ttlMs: number): Promise<boolean> {
+/** A holder name says who holds the write lease; a compaction waits for a delete's, not for an ingest drainer's. */
+const DELETE_HOLDER = ":delete:";
+
+/**
+ * Takes a table's write lease if it is free. Also records where the table lives, so the maintenance sweep can find it.
+ * A delete also needs the maintenance lease free: Lance lets appends commit beside a compaction, but a delete makes the
+ * whole compaction fail. `maint_holder` is null while a failed pass backs off, which holds up nothing.
+ */
+async function tryAcquireLanceWriteLease(
+  sql: Sql, tableKey: string, holder: string, uri: string, table: string, ttlMs: number, betweenCompactions = false,
+): Promise<boolean> {
   const rows = await sql`
     insert into vector_index_tables (table_key, lance_uri, lance_table, write_holder, write_expires_at, updated_at)
     values (${tableKey}, ${uri}, ${table}, ${holder}, now() + (${ttlMs} * interval '1 millisecond'), now())
@@ -206,8 +215,27 @@ async function tryAcquireLanceWriteLease(sql: Sql, tableKey: string, holder: str
       write_holder = excluded.write_holder, write_expires_at = excluded.write_expires_at,
       lance_uri = excluded.lance_uri, lance_table = excluded.lance_table, updated_at = now()
     where vector_index_tables.write_expires_at < now()
+      ${betweenCompactions ? sql`and (vector_index_tables.maint_holder is null or vector_index_tables.maint_expires_at < now())` : sql``}
     returning table_key`;
   return rows.length > 0;
+}
+
+/** Takes a table's maintenance lease unless a compaction or a delete is running. A failed pass's back-off does not count. */
+async function tryAcquireLanceMaintenanceLease(sql: Sql, tableKey: string, holder: string, uri: string, table: string, ttlMs: number): Promise<boolean> {
+  const rows = await sql`
+    insert into vector_index_tables as t (table_key, lance_uri, lance_table, maint_holder, maint_expires_at, updated_at)
+    values (${tableKey}, ${uri}, ${table}, ${holder}, now() + (${ttlMs} * interval '1 millisecond'), now())
+    on conflict (table_key) do update set
+      maint_holder = excluded.maint_holder, maint_expires_at = excluded.maint_expires_at,
+      lance_uri = excluded.lance_uri, lance_table = excluded.lance_table, updated_at = now()
+    where (t.maint_holder is null or t.maint_expires_at < now()) and ${noDeleteRunning(sql)}
+    returning table_key`;
+  return rows.length > 0;
+}
+
+/** Over vector_index_tables "t": no delete holds the write lease, so a compaction starting now will not be preempted by one. */
+function noDeleteRunning(sql: Sql) {
+  return sql`(t.write_holder is null or t.write_expires_at < now() or position(${DELETE_HOLDER} in t.write_holder) = 0)`;
 }
 
 async function renewLanceWriteLease(sql: Sql, tableKey: string, holder: string, ttlMs: number): Promise<boolean> {
@@ -225,14 +253,22 @@ async function releaseLanceWriteLease(sql: Sql, tableKey: string, holder: string
     where table_key = ${tableKey} and write_holder = ${holder}`;
 }
 
-/** Longer than a drainer leads (maxLeadMs), so a waiting delete gets a turn when the drainer hands the lease back. */
-export const LANCE_DELETE_LEASE_WAIT_MS = 30_000;
+/**
+ * Longer than a drainer leads (maxLeadMs) and than an ordinary compaction runs, so a waiting delete gets its turn. The
+ * caller's cleanup transaction idles meanwhile, so it stays well inside a pooler's idle-in-transaction limit.
+ */
+export const LANCE_DELETE_LEASE_WAIT_MS = 60_000;
 /** Steady and shorter than the drainers' own polls, so a delete is next in line rather than starved by them. */
-const LANCE_DELETE_LEASE_POLL_MS = 200;
+const LANCE_LEASE_POLL_MS = 200;
+/** A compaction outside the maintenance sweep renews its lease, so a crash holds up deletes no longer than this. */
+const LANCE_COMPACTION_LEASE_TTL_MS = 60_000;
+
+type LanceLeaseTarget = { uri: string; table: string; waitMs?: number; ttlMs?: number };
 
 /**
  * Runs one Lance commit that is not an ingest batch (a cleanup delete) under the table's write lease, so it takes turns
- * with the fleet's drainer and with other workers' deletes instead of spending retries on commit conflicts.
+ * with the fleet's drainer, with other workers' deletes and with compactions instead of spending retries on commit
+ * conflicts.
  *
  * Like the queue's own lease this is only a performance device: when the lease is still busy after `waitMs`, or cannot be
  * read, the work runs without it and relies on its conflict retries. An erasure never fails or waits forever on ingest.
@@ -240,44 +276,80 @@ const LANCE_DELETE_LEASE_POLL_MS = 200;
  * `sql` must be the root connection, never the caller's transaction: the drainer renews this same row, so a long
  * transaction holding it would block ingest. A pool of one connection cannot lend a second one, and skips the lease.
  */
-export async function withLanceWriteLease<T>(
+export async function withLanceWriteLease<T>(sql: Sql, target: LanceLeaseTarget, work: () => Promise<T>): Promise<T> {
+  const tableKey = lanceTableKey(target.uri, target.table);
+  const ttlMs = target.ttlMs ?? DEFAULT_QUEUE_SETTINGS.leaseTtlMs;
+  const holder = `${processName()}${DELETE_HOLDER}${randomUUID()}`;
+  return await withLanceLease(sql, target, ttlMs, "delete", {
+    // Read first: a refused upsert still locks the row the drainer renews.
+    busy: async () => (await sql`select 1 from vector_index_tables t where table_key = ${tableKey}
+      and (write_expires_at >= now() or (maint_holder is not null and maint_expires_at >= now()))`).length > 0,
+    acquire: () => tryAcquireLanceWriteLease(sql, tableKey, holder, target.uri, target.table, ttlMs, true),
+    renew: () => renewLanceWriteLease(sql, tableKey, holder, ttlMs),
+    release: () => releaseLanceWriteLease(sql, tableKey, holder),
+  }, work);
+}
+
+/**
+ * Runs one compaction outside the maintenance sweep (an erasure that must prune history now) under the table's
+ * maintenance lease: the sweep and other erasures' compactions wait for it, and so do deletes. Ingest does not. Same
+ * terms as withLanceWriteLease: a busy or unreadable lease delays the work, never prevents it.
+ */
+export async function withLanceMaintenanceLease<T>(sql: Sql, target: LanceLeaseTarget, work: () => Promise<T>): Promise<T> {
+  const tableKey = lanceTableKey(target.uri, target.table);
+  const ttlMs = target.ttlMs ?? LANCE_COMPACTION_LEASE_TTL_MS;
+  const holder = `${processName()}:erasure:${randomUUID()}`;
+  return await withLanceLease(sql, target, ttlMs, "compaction", {
+    busy: async () => (await sql`select 1 from vector_index_tables t where table_key = ${tableKey}
+      and ((maint_holder is not null and maint_expires_at >= now()) or not ${noDeleteRunning(sql)})`).length > 0,
+    acquire: () => tryAcquireLanceMaintenanceLease(sql, tableKey, holder, target.uri, target.table, ttlMs),
+    renew: () => sql`update vector_index_tables set maint_expires_at = now() + (${ttlMs} * interval '1 millisecond')
+      where table_key = ${tableKey} and maint_holder = ${holder}`,
+    release: () => sql`update vector_index_tables set maint_holder = null, maint_expires_at = now(), updated_at = now()
+      where table_key = ${tableKey} and maint_holder = ${holder}`,
+  }, work);
+}
+
+function processName(): string {
+  return process.env.FLY_MACHINE_ID ?? `local-${process.pid}`;
+}
+
+async function withLanceLease<T>(
   sql: Sql,
-  target: { uri: string; table: string; waitMs?: number; ttlMs?: number },
+  target: LanceLeaseTarget,
+  ttlMs: number,
+  what: "delete" | "compaction",
+  lease: { busy: () => Promise<boolean>; acquire: () => Promise<boolean>; renew: () => PromiseLike<unknown>; release: () => PromiseLike<unknown> },
   work: () => Promise<T>,
 ): Promise<T> {
   if (Number(sql.options?.max ?? 0) < 2) return await work();
-  const tableKey = lanceTableKey(target.uri, target.table);
-  const ttlMs = target.ttlMs ?? DEFAULT_QUEUE_SETTINGS.leaseTtlMs;
-  const holder = `${process.env.FLY_MACHINE_ID ?? `local-${process.pid}`}:delete:${randomUUID()}`;
   const deadline = Date.now() + (target.waitMs ?? LANCE_DELETE_LEASE_WAIT_MS);
   let held = false;
   try {
     for (;;) {
-      // Read first: a refused upsert still locks the row the drainer renews.
-      const [busy] = await sql`select 1 from vector_index_tables where table_key = ${tableKey} and write_expires_at >= now()`;
-      held = !busy && await tryAcquireLanceWriteLease(sql, tableKey, holder, target.uri, target.table, ttlMs);
+      held = !(await lease.busy()) && await lease.acquire();
       if (held) break;
       if (Date.now() >= deadline) {
-        console.warn(`[lancedb-queue] delete proceeds without the write lease table=${target.table} reason=busy`);
+        console.warn(`[lancedb-queue] ${what} proceeds without its lease table=${target.table} reason=busy`);
         break;
       }
-      await delay(Math.round(LANCE_DELETE_LEASE_POLL_MS * (0.5 + Math.random())));
+      await delay(Math.round(LANCE_LEASE_POLL_MS * (0.5 + Math.random())));
     }
   } catch (error) {
-    console.warn(`[lancedb-queue] delete proceeds without the write lease table=${target.table} reason=${errorText(error)}`);
+    console.warn(`[lancedb-queue] ${what} proceeds without its lease table=${target.table} reason=${errorText(error)}`);
   }
   if (!held) return await work();
   const renew = setInterval(() => {
-    renewLanceWriteLease(sql, tableKey, holder, ttlMs)
-      .catch((error) => console.warn(`[lancedb-queue] lease renew failed table=${target.table}: ${errorText(error)}`));
+    void Promise.resolve(lease.renew())
+      .catch((error) => console.warn(`[lancedb-queue] ${what} lease renew failed table=${target.table}: ${errorText(error)}`));
   }, Math.max(1_000, Math.floor(ttlMs / 3)));
   renew.unref?.();
   try {
     return await work();
   } finally {
     clearInterval(renew);
-    await releaseLanceWriteLease(sql, tableKey, holder).catch((error) =>
-      console.warn(`[lancedb-queue] lease release failed table=${target.table}: ${errorText(error)}`));
+    await Promise.resolve(lease.release()).catch((error) =>
+      console.warn(`[lancedb-queue] ${what} lease release failed table=${target.table}: ${errorText(error)}`));
   }
 }
 
@@ -401,7 +473,7 @@ export class LanceDbWriteQueue {
     // Inline and direct-write deployments maintain after writes only, except for due history
     // prunes: deleted rows must leave a table nobody writes to again.
     const due = historyPruneOnly
-      ? this.sql`t.maint_expires_at < now() and t.history_prune_due_at <= now()`
+      ? this.sql`t.maint_expires_at < now() and ${noDeleteRunning(this.sql)} and t.history_prune_due_at <= now()`
       : this.dueSql();
     // The table's own location; the outbox only for rows registered before migration 0083.
     const rows = await this.sql<{ table_key: string; lance_uri: string; lance_table: string }[]>`
@@ -420,7 +492,7 @@ export class LanceDbWriteQueue {
   }
 
   /**
-   * lanceDbMaintenanceDue() over vector_index_tables "t", plus a free maintenance lease. A due
+   * lanceDbMaintenanceDue() over vector_index_tables "t", plus a free maintenance lease and no delete running. A due
    * history prune (set by deletes) makes the table due whatever its write counters say.
    */
   private dueSql() {
@@ -428,7 +500,7 @@ export class LanceDbWriteQueue {
     if (policy.mode === "inline") {
       // The trigger before the cadence policy, unchanged.
       return this.sql`
-        t.maint_expires_at < now()
+        t.maint_expires_at < now() and ${noDeleteRunning(this.sql)}
         and (t.history_prune_due_at <= now()
           or t.rows_since_optimize > 0
           and (t.rows_since_optimize >= ${policy.optimizeEveryRows}
@@ -438,7 +510,7 @@ export class LanceDbWriteQueue {
     const everyCommits = policy.optimizeEveryCommits ?? 2_147_483_647;
     const minIntervalMs = policy.optimizeMinIntervalMs ?? 0;
     return this.sql`
-      t.maint_expires_at < now()
+      t.maint_expires_at < now() and ${noDeleteRunning(this.sql)}
       and (t.history_prune_due_at <= now()
         or t.rows_since_optimize > 0
         and (t.last_optimized_at is null

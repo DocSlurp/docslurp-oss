@@ -21,6 +21,7 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
   let pg: postgres.Sql<Record<string, unknown>>;
   let root: string;
 
+  // Queue rows are dated 2000: a drain takes the oldest first, and other native tests leave rows of their own.
   const wipe = async () => {
     await pg`delete from document_cleanup_queue where org_id = 'purgelease-org'`;
     await pg`delete from vector_index_tables where lance_uri like ${`${root}%`}`;
@@ -52,9 +53,9 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
     })) as unknown as VectorBackendRecord[]);
     await pg`
       insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key,
-        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids)
+        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, created_at)
       values ('purgelease-old', 'purgelease-org', 'purgelease-user', 'purgelease-ws', null, null, false, false,
-        '[{"backend":"lancedb","embeddingModel":"model/x","dimension":4}]'::jsonb, '{}', '{}')`;
+        '[{"backend":"lancedb","embeddingModel":"model/x","dimension":4}]'::jsonb, '{}', '{}', '2000-01-01')`;
     await pg`insert into vector_index_tables (table_key, lance_uri, lance_table, write_holder, write_expires_at)
       values (${key}, ${uri}, ${table}, 'drainer', now() + interval '1 second')
       on conflict (table_key) do update set write_holder = excluded.write_holder, write_expires_at = excluded.write_expires_at`;
@@ -74,4 +75,35 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
     expect(lease).toEqual({ write_holder: null, prune_due: true });
     expect(maintain).not.toHaveBeenCalled();
   }, 30_000);
+
+  it("runs concurrent extract erasures and maintenance passes of one table without a preempted compaction", async () => {
+    const { uri, table } = VectorNamespaceManager.getEmbeddingLocation(root, "purgelease-org", "purgelease-ws", "model/y", 4);
+    const ids = Array.from({ length: 6 }, (_, index) => `purgelease-x${index}`);
+    for (const documentId of [...ids, "purgelease-stays"]) {
+      await writeLanceDbRecords(uri, table, Array.from({ length: 200 }, (_, index) => ({
+        id: `${documentId}-${index}`, documentId, chunkIndex: index, text: `${documentId} ${index}`, vector: [index, 2, 3, 4], metadata: { documentId },
+      })) as unknown as VectorBackendRecord[]);
+    }
+    for (const documentId of ids) {
+      await pg`
+        insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key,
+          delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, created_at)
+        values (${documentId}, 'purgelease-org', 'purgelease-user', 'purgelease-ws', null, ${`extracts/${documentId}`}, false, false,
+          '[{"backend":"lancedb","embeddingModel":"model/y","dimension":4}]'::jsonb, '{}', '{}', '2000-01-01')`;
+    }
+    const storage = { bucket: "bucket", listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
+    const warn = vi.spyOn(console, "warn");
+    const drain = () => drainDocumentCleanupQueue(pg, storage, { graceSeconds: 0, batchSize: 10, cleanupBatchSize: 1, deleteSources: false, lancedbRoot: root });
+    const results = await Promise.all([drain(), drain(), drain()]);
+
+    expect(results.reduce((sum, result) => sum + result.failed, 0)).toBe(0);
+    expect(warn.mock.calls.map(([line]) => String(line)).filter((line) => /maintenance failed|proceeds without/.test(line))).toEqual([]);
+    const db = await connect(uri);
+    const opened = await db.openTable(table);
+    expect(await opened.countRows()).toBe(200);
+    expect(await opened.countRows("\"documentId\" = 'purgelease-stays'")).toBe(200);
+    db.close();
+    const [lease] = await pg`select write_holder, maint_holder from vector_index_tables where table_key = ${lanceTableKey(uri, table)}`;
+    expect(lease).toEqual({ write_holder: null, maint_holder: null });
+  }, 60_000);
 });
