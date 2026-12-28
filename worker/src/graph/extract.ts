@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   effectiveGraphEntityTypes,
   graphDepthProfiles,
@@ -164,10 +165,8 @@ export async function extractDocumentGraph(args: {
           result = await request(maxOutputTokens);
         } catch (error) {
           if (context.signal?.aborted) throw error;
-          // Status and type only: provider error bodies may contain document content.
-          // generateOpenRouterText's observation sends the full telemetry to SigNoz.
           const failure = operationErrorAttributes(error);
-          console.warn(`[graph-extract] model=${context.model} window=${index + 1}/${windows.length} outcome=provider-error ${operationErrorSummary(failure)}`);
+          console.warn(`[graph-extract] model=${context.model} window=${index + 1}/${windows.length} outcome=provider-error ${operationErrorSummary(failure)}`, formatLogError(error));
           // The SDK already retried 429s and 5xx. A route-level refusal (an
           // unservable model or route, auth, credit) fails every later window too.
           if (isRouteLevelProviderFailure(failure)) { stoppedEarly = index < windows.length - 1; break windowLoop; }
@@ -192,7 +191,7 @@ export async function extractDocumentGraph(args: {
         } catch (error) {
           if (context.signal?.aborted) throw error;
           const expand = result.finishReason === "length" && maxOutputTokens < MAX_EXPANDED_OUTPUT_TOKENS;
-          console.warn(`[graph-extract] model=${context.model} window=${index + 1}/${windows.length} outcome=invalid-json finishReason=${result.finishReason} outputTokens=${result.usage.outputTokens}${expand ? " retry=expanded" : ""}`);
+          console.warn(`[graph-extract] model=${context.model} window=${index + 1}/${windows.length} outcome=invalid-json finishReason=${result.finishReason} outputTokens=${result.usage.outputTokens}${expand ? " retry=expanded" : ""}`, formatLogError(error));
           if (!expand) break;
           maxOutputTokens = Math.min(MAX_EXPANDED_OUTPUT_TOKENS, maxOutputTokens * 2);
         }

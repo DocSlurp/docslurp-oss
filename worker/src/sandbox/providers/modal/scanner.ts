@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
@@ -555,7 +556,7 @@ export function registerScannerDrain(hook: () => Promise<void>): void {
 
 export async function drainScannerHooks(): Promise<void> {
   await Promise.all([...scannerDrainHooks].map((hook) => hook().catch((error: unknown) =>
-    console.warn(`[quarantine] status=scanner-pool-drain-failed: ${error instanceof Error ? error.message : String(error)}`))));
+    console.warn(`[quarantine] status=scanner-pool-drain-failed: ${formatLogError(error)}`))));
 }
 
 /** DOCSLURP_QUARANTINE_SCANNER_CANARY_RATE (default 0.05, 0 to 1): share of scans followed by an EICAR canary on that VM. */
@@ -609,7 +610,7 @@ export async function signatureNameHashes(files: readonly string[]): Promise<Flo
         hashes = await fileSignatureNameHashes(file);
       } catch (error) {
         // Never a partial index (council #602 r4 M-2): the whole build fails, is not cached, and is retried.
-        console.error(`[quarantine] status=signature-names-unreadable file=${path.basename(file)}: ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`[quarantine] status=signature-names-unreadable file=${path.basename(file)}: ${formatLogError(error)}`);
         throw error;
       }
       fileNameHashes.set(key, hashes);

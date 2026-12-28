@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { SandboxCommand } from "../sandbox/types.js";
 
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -149,6 +150,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+  console.error(formatLogError(error));
   process.exit(1);
 });

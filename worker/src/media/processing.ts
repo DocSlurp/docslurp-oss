@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mediaRichPages, pageCredits, priceAiUsageEvent } from "@docslurp/shared";
 import { emitTelemetryLog } from "./telemetry.js";
 import { createHash } from "node:crypto";
@@ -71,9 +72,9 @@ export async function transcribeChunk(args: {
   const failed = async (error: unknown, billed?: Transcription): Promise<never> => {
     recordMediaTelemetry({ provider: provider.id, model: provider.model, operation, outcome: "uncertain", durationSeconds: (Date.now() - started) / 1000 });
     // A billed-but-unusable (or unpersistable) response must still reach the usage ledger: the money is spent.
-    if (billed) await recordUsage(billed).catch(() => emitTelemetryLog({ severityText: "error", body: "media.usage.record_failed", attributes: { ...scope, mediaJobId: id, provider: provider.id } }));
+    if (billed) await recordUsage(billed).catch((usageError) => emitTelemetryLog({ severityText: "error", body: "media.usage.record_failed", attributes: { error: formatLogError(usageError), ...scope, mediaJobId: id, provider: provider.id } }));
     await journal.uncertain(id);
-    emitTelemetryLog({ severityText: "error", body: "media.request.failed_or_uncertain", attributes: { ...scope, mediaJobId: id, provider: provider.id, operation, durationMs: Date.now() - started } });
+    emitTelemetryLog({ severityText: "error", body: "media.request.failed_or_uncertain", attributes: { error: formatLogError(error), ...scope, mediaJobId: id, provider: provider.id, operation, durationMs: Date.now() - started } });
     // Never log response bodies, transcription, source paths or credentials.
     throw new Error(`Remote media request ${id} failed; inspect its durable receipt before retry`, { cause: error });
   };

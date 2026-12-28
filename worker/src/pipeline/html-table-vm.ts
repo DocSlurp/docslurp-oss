@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { HTML_TABLE_MAX_SOURCE_CHARS, HTML_TABLE_MAX_CELLS, HTML_TABLE_MAX_BATCH_BYTES } from "./html-table-limits.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -258,7 +259,7 @@ export async function prepareHtmlTableCells(sources: string[], runner: Pick<Comm
     // When stored cells push the document over its budget, parse the selected tables again in source order.
     if (!(error instanceof HtmlTableBudgetError) || signal?.aborted) throw error;
     options.retention?.release();
-    console.warn(`[table-cells] stored cells exceed the document budget (${error.message}); parsing every table in a VM`);
+    console.warn(`[table-cells] stored cells exceed the document budget (${formatLogError(error)}); parsing every table in a VM`);
     return await prepareOnce(sources, runner, signal, { retention: options.retention });
   }
 }
@@ -352,7 +353,7 @@ async function prepareOnce(sources: string[], runner: Pick<CommandRunner, "run">
           } catch (error) {
             // One table larger than the per-table cap is unparseable (null cells), never a document failure.
             if (!batch.single || !isOutputLimit(error) || signal?.aborted) throw error;
-            console.warn(`[table-cells] table output over its ${batch.cap}-byte cap; chunked as source text`);
+            console.warn(`[table-cells] table output over its ${batch.cap}-byte cap; chunked as source text`, formatLogError(error));
             overCap++;
             prepared.set(batch.sources[0]!, null);
             continue;
@@ -378,7 +379,7 @@ async function prepareOnce(sources: string[], runner: Pick<CommandRunner, "run">
             } catch (error) {
               if (!(error instanceof HtmlTableBudgetError) || options.cached?.size) throw error;
               documentBudgetExceeded = true;
-              console.warn(`[table-cells] ${error.message}; remaining tables chunked as source text`);
+              console.warn(`[table-cells] ${formatLogError(error)}; remaining tables chunked as source text`);
               break;
             }
             if (options.retention && !options.retention.retain(cells)) {

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { assertTenantModelBaseUrlAllowed, canonicalModelBaseUrl, noRedirectFetch } from "@docslurp/shared";
 import { configuredOpenAiBaseUrl } from "../lib/vision-pricing.js";
 import { platformModelKey } from "../lib/platform-model-keys.js";
@@ -1215,7 +1216,7 @@ async function localEmbeddingBatchRunner(
       if (!localEmbeddingThreadFallbackLogged) {
         localEmbeddingThreadFallbackLogged = true;
         console.warn(
-          `[embed] local embedding thread unavailable, running in-process: ${error instanceof Error ? error.message : String(error)}`,
+          `[embed] local embedding thread unavailable, running in-process: ${formatLogError(error)}`,
         );
       }
       return await inProcessBatchRunner(model, normalize, pooling);

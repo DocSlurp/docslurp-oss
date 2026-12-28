@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { LANCEDB_SUMMARIES_TABLE } from "@docslurp/shared";
 import { vectorIndexConfig } from "./lancedb-vector-index.js";
 import { Index, type Connection, type Table } from "@lancedb/lancedb";
@@ -400,7 +401,7 @@ export async function ensureChunkTextFtsIndex(
   // Only now is the older analyzer's index redundant. A failed drop leaves a spare index and is retried next pass.
   for (const stale of indices.filter((index) => isTextFtsIndex(index) && index.name !== name)) {
     if (stale.name) await table.dropIndex(stale.name).catch((error: unknown) => console.warn(
-      `[lancedb] could not drop the old fts index ${stale.name}: ${error instanceof Error ? error.message : String(error)}`));
+      `[lancedb] could not drop the old fts index ${stale.name}: ${formatLogError(error)}`));
   }
   return { rebuilt: true, ms: Math.round(performance.now() - started) };
 }
@@ -503,8 +504,7 @@ export async function runLanceDbMaintenance(
     const message = error instanceof Error ? error.message : String(error);
     console.warn(
       `[lancedb] maintenance failed table=${tableName} rows=${rows ?? "?"} ` +
-        `total_ms=${Math.round(performance.now() - started)} error=${message.split("\n")[0]}`,
-    );
+        `total_ms=${Math.round(performance.now() - started)} error=${message.split("\n")[0]}`, formatLogError(error));
     return { ok: false, rows, optimizedMs, indexCreated, consolidated, error: message };
   } finally {
     table?.close();

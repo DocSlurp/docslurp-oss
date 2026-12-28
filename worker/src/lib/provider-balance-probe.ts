@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -93,7 +94,7 @@ export async function providerBalanceProbe(
       console.log("[provider-balance] probe loaded");
       return probe;
     } catch (error) {
-      console.error(`[provider-balance] ${PROVIDER_BALANCE_PROBE_ENV} could not be loaded; jobs that check it will park: ${error instanceof Error ? error.message.split("\n")[0] : "error"}`);
+      console.error(`[provider-balance] ${PROVIDER_BALANCE_PROBE_ENV} could not be loaded; jobs that check it will park: ${formatLogError(error)}`);
       return unavailableProbe;
     }
   })();
@@ -114,7 +115,7 @@ export async function readProviderBalance(probe: ProviderBalanceProbe, request: 
     return { sufficient: reading.sufficient, ...(typeof retry === "number" && Number.isFinite(retry) && retry > 0 ? { retryAfterSeconds: retry } : {}) };
   } catch (error) {
     // The error's first line only; a probe's message may name an account.
-    console.warn(`[provider-balance] probe failed purpose=${request.purpose}: ${error instanceof Error ? error.name : "error"}`);
+    console.warn(`[provider-balance] probe failed purpose=${request.purpose}: ${formatLogError(error)}`);
     return { sufficient: false };
   } finally {
     clearTimeout(timer);

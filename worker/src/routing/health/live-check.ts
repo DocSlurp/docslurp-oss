@@ -5,6 +5,7 @@
  * separate noul and choice verdicts. Each probe is appended to the persisted health history
  * (`--history <file>`, else DOCSLURP_DECISION_HEALTH_HISTORY, else in memory); the line also reports 3-day re-entry status.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -60,6 +61,6 @@ for (const id of ids) {
     console.log(JSON.stringify({ model: id, endpoint: model.endpoint, healthy: r.healthy, noul: r.noul, choice: r.choice, reentry, reason: r.reason, reading: r.reading, latencyMs: r.latencyMs, inputTokens: r.inputTokens, costUsd: r.costCents / 100 }));
   } catch (error) {
     history.recordError(id, error instanceof Error ? error.message : String(error));
-    console.log(JSON.stringify({ model: id, endpoint: model.endpoint, healthy: false, error: (error instanceof Error ? error.message : String(error)).slice(0, 200) }));
+    console.log(JSON.stringify({ model: id, endpoint: model.endpoint, healthy: false, error: formatLogError(error) }));
   }
 }

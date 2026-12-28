@@ -59,6 +59,10 @@ describe("artifact processor CLI", () => {
   });
 
   it("withholds the result if staging cleanup fails", async () => {
-    await expect(invoke("fail-cleanup")).rejects.toMatchObject({ stdout: "", stderr: "cleanup refused\n", code: 1 });
+    const failure = await invoke("fail-cleanup").catch((error: unknown) => error);
+    expect(failure).toMatchObject({ stdout: "", code: 1, stderr: expect.any(String) });
+    expect(JSON.parse((failure as { stderr: string }).stderr)).toMatchObject({
+      type: "Error", message: "cleanup refused", stacktrace: expect.stringContaining("adapters.mjs"),
+    });
   });
 });

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { hasVmHtmlTableWork, TableCellRetention, withPreparedHtmlTables } from "../pipeline/html-table-vm.js";
 import { embedHtmlTableSources, readTableCellsArtifact, reportUnknownGuest, tableCellsArtifactKey, tableCellsCacheActive, tableCellsGeneration, tableCellsGuestVersion, type TableCellsLookup } from "../pipeline/html-table-cells-cache.js";
 import { recordDocumentMilestone } from "../pipeline/run-milestones.js";
@@ -795,7 +796,7 @@ export class EmbedStage implements Stage {
     try {
       await store.recordEmbeddingReuseRefs(state.run.orgId, refs);
     } catch (error) {
-      console.warn(`[embed-reuse] ref write failed run=${state.run.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[embed-reuse] ref write failed run=${state.run.id}: ${formatLogError(error)}`);
     }
   }
 
@@ -911,7 +912,7 @@ export class EmbedStage implements Stage {
         recordDocumentMilestone(state.run, "lexical_indexed", document.pageCount);
       } catch (error) {
         if (!controller.signal.aborted) {
-          console.warn(`[embed] text rows not written to LanceDB document=${document.id}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+          console.warn(`[embed] text rows not written to LanceDB document=${document.id}: ${formatLogError(error)}`);
         }
       } finally {
         signal?.removeEventListener("abort", abort);

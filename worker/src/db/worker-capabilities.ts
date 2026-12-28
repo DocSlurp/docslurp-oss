@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Sql } from "postgres";
 import { withBackgroundSpan } from "@docslurp/shared/observability";
 
@@ -249,7 +250,7 @@ export class WorkerCapabilityRegistry {
           this.log("[worker-capabilities] worker_capabilities table missing (migration 0055 not applied); the app treats this worker as supporting no gated features");
         }
       } else {
-        this.log(`[worker-capabilities] heartbeat failed: ${error instanceof Error ? error.message : String(error)}`);
+        this.log(`[worker-capabilities] heartbeat failed: ${formatLogError(error)}`);
       }
       return false;
     }

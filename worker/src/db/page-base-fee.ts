@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { PendingQuery, Sql } from "postgres";
 import {
   BILLABLE_UNIT_METRICS,
@@ -829,6 +830,6 @@ export async function logRunOptionUsage(sql: Sql<Record<string, unknown>>, state
     console.log(`[option-pricing] run-usage run=${state.run.id} class=${optionClass} billed_credits=${billed.toFixed(4)} provider_cents=${provider.toFixed(4)}`
       + ` page_reads=${reads || "none"}`);
   } catch (error) {
-    console.warn(`[option-pricing] run-usage run=${state.run.id} unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+    console.warn(`[option-pricing] run-usage run=${state.run.id} unavailable: ${formatLogError(error)}`);
   }
 }

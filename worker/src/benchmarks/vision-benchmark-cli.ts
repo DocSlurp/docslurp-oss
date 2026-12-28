@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { fromEnv } from "../config.js";
 import { runVisionBenchmarks, writeVisionBenchmarkReport } from "./vision-benchmark.js";
 
@@ -37,6 +38,6 @@ async function main(): Promise<void> {
 }
 
 void main().catch((error) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+  console.error(formatLogError(error));
   process.exitCode = 1;
 });

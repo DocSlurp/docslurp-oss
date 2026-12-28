@@ -33,6 +33,7 @@
  * rows and turns a current stored row whose object is confirmed missing (HEAD 404) or of another size into a resumable
  * `aborted` image; a truncated listing is never read as "missing".
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -489,7 +490,7 @@ async function resumeClaimed(deps: FigureResumeDeps, row: ClaimedLevel): Promise
     // at once, never three more VMs (R2-L4).
     else if (rule === "resume-rewrite" || rule === "manifest-resume-rewrite") { outcome = "blocked"; blocked = "refused"; }
     else outcome = "retry";
-    console.warn(`[doppler-figures] resume ${outcome === "blocked" ? "stale" : "failed"} doc=${row.document_id} rule=${rule}`);
+    console.warn(`[doppler-figures] resume ${outcome === "blocked" ? "stale" : "failed"} doc=${row.document_id} rule=${rule}`, formatLogError(error));
   } finally {
     if (outcome !== "lost") {
       // Progress (L1): work closed (a unit, a gap, resumable images settled) or files added, at least the minimum gain
@@ -500,7 +501,7 @@ async function resumeClaimed(deps: FigureResumeDeps, row: ClaimedLevel): Promise
       const progressed = !!before && !!after
         && figureResumeProgressed({ before: before.work, after: after.work, added, addedBytes, units: Math.max(1, row.shards + row.gap_count) }, figureResumeBudgetConfig(deps.env ?? process.env));
       await release(deps.sql, row, outcome, blocked, exhausted, unitKey, { launched, progressed, otherUnits }, deps.env ?? process.env)
-        .catch((error) => console.warn(`[doppler-figures] resume release-failed doc=${row.document_id} error=${error instanceof Error ? error.name : typeof error}`));
+        .catch((error) => console.warn(`[doppler-figures] resume release-failed doc=${row.document_id} error=${formatLogError(error)}`));
     }
   }
   // The attempt's own outcome (L1), never the level another writer left.
@@ -689,7 +690,7 @@ async function resumeUnit(
     } finally {
       wall = Date.now() - vmStarted;
       await recordResumeVmTime(deps.sql, row, wall, vmOutcome, timeoutMs)
-        .catch((error) => console.warn(`[doppler-figures] resume vm-cost-unrecorded doc=${row.document_id} error=${error instanceof Error ? error.name : typeof error}`));
+        .catch((error) => console.warn(`[doppler-figures] resume vm-cost-unrecorded doc=${row.document_id} error=${formatLogError(error)}`));
       // The measured pass against the budget's estimate (M3): what DOCSLURP_FIGURE_RESUME_VM_MS_PER_PAGE and _PER_LAUNCH are
       // tuned from before the runner is switched on.
       const config = figureResumeBudgetConfig(env);
@@ -749,7 +750,7 @@ async function resumeUnit(
       });
       // After the commit: the manifests at their places, and (unsharded) the index with the stored Markdown's markers.
       await storeDopplerFolderManifests({ storage: deps.storage, set, document, runId: row.run_id, phase: "publish", signal });
-      if (!unit.shard) await rebuildIndex(deps, set, document, row.run_id).catch((error) => console.warn(`[doppler-figures] resume index-not-rebuilt doc=${row.document_id} error=${error instanceof Error ? error.name : typeof error}`));
+      if (!unit.shard) await rebuildIndex(deps, set, document, row.run_id).catch((error) => console.warn(`[doppler-figures] resume index-not-rebuilt doc=${row.document_id} error=${formatLogError(error)}`));
       // The new files are served: their slots join the document's run, only while this claim still holds the lease (a
       // crash here is repaired by the next claim or the audit: repairFigureSlots, R2-L1).
       const slots: Record<string, string> = {};
@@ -769,7 +770,7 @@ async function resumeUnit(
     if (lost.signal.aborted && !deps.signal?.aborted) return { outcome: "lost", vmMs: 0, added: 0 };
     // The staged bytes are not the decided parse source (swapped object, the original of a scanned copy): refused, no VM.
     if (error instanceof SourceRefusalError) {
-      console.warn(`[doppler-figures] resume refused doc=${row.document_id} reason=${error.name}`);
+      console.warn(`[doppler-figures] resume refused doc=${row.document_id} reason=${error.name}`, formatLogError(error));
       recordFigureTelemetry("resume.parse_source_refused", 1, { reason: "integrity" });
       return { outcome: "blocked", blocked: "refused", vmMs: 0, added: 0 };
     }
@@ -869,7 +870,7 @@ export async function auditFigureStorage(deps: { sql: Client; storage: FigureRes
     result.documents += 1;
     await deps.sql`update document_extraction_levels set audited_at = now() where document_id = ${doc.document_id} and org_id = ${doc.org_id}`;
     await auditDocument(deps, doc, now, writes, deletes, result).catch((error) => {
-      console.warn(`[figure-audit] doc=${doc.document_id} failed error=${error instanceof Error ? error.name : typeof error}`);
+      console.warn(`[figure-audit] doc=${doc.document_id} failed error=${formatLogError(error)}`);
     });
   }
   // Housekeeping (R2-L10): the per-org daily resume budget rows older than five weeks.

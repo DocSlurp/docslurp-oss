@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 
 import type { JSONValue, Sql } from "postgres";
@@ -257,7 +258,7 @@ export class RunEventPublisher {
     this.timer = setTimeout(() => {
       this.timer = null;
       this.flush().catch((error) => {
-        console.warn(`[run-events] flush failed pending=${this.buffer.length}: ${error instanceof Error ? error.message : String(error)}`);
+        console.warn(`[run-events] flush failed pending=${this.buffer.length}: ${formatLogError(error)}`);
       });
     }, this.options.flushMs);
     this.timer.unref?.();
@@ -273,7 +274,7 @@ export class RunEventPublisher {
       for (const event of batch) {
         await insertProjectRunEvents({ sql: this.sql, events: [event], notify: false }).catch((rowError) => {
           if (!isIntegrityError(rowError)) throw rowError;
-          console.warn(`[run-events] dropped event run=${event.runId} type=${event.eventType}: ${String(rowError)}`);
+          console.warn(`[run-events] dropped event run=${event.runId} type=${event.eventType}: ${formatLogError(rowError)}`);
         });
       }
       await this.hint(batch.map((event) => event.runId));

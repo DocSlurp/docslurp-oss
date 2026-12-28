@@ -11,6 +11,7 @@
  *   (document_page_facts, through upsertPageFacts); `use`
  *   also lets them stand in for layout facts when the provider returned none.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { parseDopplerPageFacts, dopplerPageFactsJsonl, dopplerPageFactsMode, withoutWalkerParityFacts, type DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts } from "../lib/page-evidence-doppler.js";
 import type { PageLayoutFacts } from "../lib/page-layout-facts.js";
@@ -41,9 +42,9 @@ export function acceptSandboxedPdfPageFacts(job: Job, raw: unknown, pages: numbe
   let parsed: ReturnType<typeof parseDopplerPageFacts>;
   try {
     parsed = parseDopplerPageFacts(raw, { pageCount: pages });
-  } catch {
+  } catch (caughtError) {
     // The reader does not throw on bytes; an exotic object a plugin built might. Unknown, never a refused run.
-    console.warn("[vm-pdf] page facts refused reason=unreadable; continuing without them");
+    console.warn("[vm-pdf] page facts refused reason=unreadable; continuing without them", formatLogError(caughtError));
     return;
   }
   if (!parsed.ok) {

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { PAGE_RASTER_ROUTING, type BBox } from "@docslurp/shared";
@@ -209,7 +210,7 @@ export async function prepareCaptionImage(
     if (output) await rm(output, { force: true }).catch(() => undefined);
     rethrowIfTeardown(error);
     signal?.throwIfAborted();
-    console.warn("[caption-image] optional image preparation failed");
+    console.warn("[caption-image] optional image preparation failed", formatLogError(error));
     return unchanged;
   }
 }

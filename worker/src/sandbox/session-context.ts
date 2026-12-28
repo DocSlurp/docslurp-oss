@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { findSandboxInfrastructureError, type SandboxInfrastructureError, type SandboxSession } from "./types.js";
@@ -96,7 +97,7 @@ export function latchedTeardownError(): Error | null {
  */
 export async function settleSandboxSession(): Promise<void> {
   await sandboxScopeStorage.getStore()?.settle().catch((error: unknown) =>
-    console.warn(`[parser-sandbox] settle failed: ${error instanceof Error ? error.message : String(error)}`));
+    console.warn(`[parser-sandbox] settle failed: ${formatLogError(error)}`));
 }
 
 export function runWithSandboxScope<T>(scope: SandboxSessionScope, fn: () => Promise<T>): Promise<T> {
@@ -137,12 +138,12 @@ export async function closeSandboxQuietly(
       console.error(`[parser-sandbox] status=close-timeout ${label} timeout_ms=${timeoutMs}`);
       closing.catch((error: unknown) => {
         const reason = error instanceof Error ? error.message : String(error);
-        console.warn(`[parser-sandbox] session close failed ${label}: ${reason}`);
+        console.warn(`[parser-sandbox] session close failed ${label}: ${reason}`, formatLogError(error));
       });
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    console.warn(`[parser-sandbox] session close failed ${label}: ${reason}`);
+    console.warn(`[parser-sandbox] session close failed ${label}: ${reason}`, formatLogError(error));
   } finally {
     clearTimeout(timer);
   }

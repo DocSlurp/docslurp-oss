@@ -6,6 +6,7 @@
  * `calibrateShardProfile`. Calibration is advisory: a missing store, a failed query or too few
  * samples returns the prior, so planning never fails because measurements are unavailable.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { currentPerfContext } from "../lib/perf-context.js";
 import type { JsonMap } from "../models.js";
 import { calibrateShardProfile, type ShardCostProfile, type ShardObservation } from "../temporal/page-shards.js";
@@ -109,7 +110,7 @@ export async function calibratedShardProfile(
     const last = warned.get(key);
     if (last === undefined || now - last >= SHARD_CALIBRATION_TTL_MS) {
       warned.set(key, now);
-      console.warn(`[shard-calibration] profile=${key} using prior: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[shard-calibration] profile=${key} using prior: ${formatLogError(error)}`);
     }
   }
   cache.set(key, { at: now, profile });

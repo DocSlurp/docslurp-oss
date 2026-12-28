@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 import { assertParseSourceDecided } from "../lib/parse-source.js";
 import { constants, createReadStream } from "node:fs";
@@ -319,8 +320,8 @@ export class PdfSourceCache {
     try {
       await cleanupTempFile(source.path);
       unregisterReadOnlySource(source.path);
-    } catch {
-      console.warn("[pdf-source-cache] failed to remove staged source");
+    } catch (caughtError) {
+      console.warn("[pdf-source-cache] failed to remove staged source", formatLogError(caughtError));
     }
   }
 
@@ -334,7 +335,7 @@ export class PdfSourceCache {
       registerReadOnlySource(filePath);
       return { path: filePath, sha256, sizeBytes: fileStat.size };
     } catch (error) {
-      await cleanupTempFile(filePath).catch(() => console.warn("[pdf-source-cache] failed to remove incomplete staged source"));
+      await cleanupTempFile(filePath).catch((caughtError) => console.warn("[pdf-source-cache] failed to remove incomplete staged source", formatLogError(caughtError)));
       throw error;
     }
   }
@@ -580,7 +581,7 @@ export class PdfRasterCache {
       const name = error instanceof Error ? error.name : "unknown";
       const status = (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
       if (name !== "NoSuchKey" && name !== "NotFound" && status !== 404) {
-        console.warn(`[raster-page-sizes] document=${documentId} source=pdfinfo status=read-failed error=${name}`);
+        console.warn(`[raster-page-sizes] document=${documentId} source=pdfinfo status=read-failed error=${name}`, formatLogError(error));
       }
       return null;
     }
@@ -599,7 +600,7 @@ export class PdfRasterCache {
       await this.storage.putBytes(pageSizesArtifactKey(binding), serializePageSizes(binding, sizes), "application/json");
     } catch (error) {
       if (isCommandTeardownError(error)) throw error;
-      console.warn(`[raster-page-sizes] document=${documentId} source=pdfinfo status=store-failed error=${error instanceof Error ? error.name : "unknown"}`);
+      console.warn(`[raster-page-sizes] document=${documentId} source=pdfinfo status=store-failed error=${formatLogError(error)}`);
     }
   }
 

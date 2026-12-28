@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 /**
  * HTML tables in extracted page Markdown, for born-digital table repair (extract-markdown) and table routing
  * (classify-route): scanned in the parser VM, validated on the host.
@@ -180,7 +181,7 @@ export async function scanDocumentTables(
       unread(invalid, "invalid guest result");
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      unread(batch, `parser VM failed: ${error instanceof Error ? error.message : String(error)}`);
+      unread(batch, `parser VM failed: ${formatLogError(error)}`);
     } finally {
       stats.vmMs += Date.now() - started;
       stats.vmCalls += 1;

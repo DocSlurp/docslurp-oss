@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { Context } from "@temporalio/activity";
 import type { Sql } from "postgres";
 
@@ -235,7 +236,7 @@ export async function enforceRunSpend(
     if (!reason) return { blocked: false, paused: false };
     return await pauseRunForSpend(client, run, reason, trigger, Number(row?.available ?? 0));
   } catch (error) {
-    console.error(`[spend-check] run=${run.id} check failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`[spend-check] run=${run.id} check failed: ${formatLogError(error)}`);
     return { blocked: false, paused: false };
   }
 }
@@ -277,7 +278,7 @@ export async function enforceRunSpendForCharge(
     if (!reason) return { blocked: false, paused: false };
     result = await pauseRunForSpend(client, run, reason, trigger, available, credits);
   } catch (error) {
-    console.error(`[spend-check] run=${run.id} charge check failed, refusing the charge: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`[spend-check] run=${run.id} charge check failed, refusing the charge: ${formatLogError(error)}`);
     pushSpendCheckFailure(run, "check-failed");
     throw new SpendCheckUnavailableError(`spend check for a ${credits.toFixed(2)}-credit charge failed`, { cause: error });
   }
@@ -379,11 +380,11 @@ export async function pauseRunForSpend(
       )
       select pg_notify(${RUN_EVENTS_CHANNEL}, json_build_object('runIds', json_build_array(inserted.run_id))::text)
       from inserted
-    `.catch((error) => console.warn(`[spend-check] pause event: ${String(error)}`));
+    `.catch((error) => console.warn(`[spend-check] pause event: ${formatLogError(error)}`));
     await signalPause(run.id);
     return { blocked: true, paused: true, reason, available };
   } catch (error) {
-    console.error(`[spend-check] run=${run.id} pause failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`[spend-check] run=${run.id} pause failed: ${formatLogError(error)}`);
     return { blocked: true, paused: false, reason, available, pauseFailed: true };
   }
 }
@@ -397,6 +398,6 @@ async function signalPause(runId: string): Promise<void> {
   try {
     await Context.current().client.workflow.getHandle(`${WORKFLOW_ID_PREFIX}${runId}`).signal("pause");
   } catch (error) {
-    console.warn(`[spend-check] run=${runId} pause signal deferred to sweep: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[spend-check] run=${runId} pause signal deferred to sweep: ${formatLogError(error)}`);
   }
 }

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { ChildProcess } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -70,8 +71,7 @@ export function spawnOwned(
     } catch (error) {
       console.error(
         `[parser-sandbox] status=owner-write-failed dir=${dir} pid=${child.pid} owner=${process.pid} ` +
-          `error=${JSON.stringify((error as Error).message)}`,
-      );
+          `error=${JSON.stringify((error as Error).message)}`, formatLogError(error));
     }
   }
   return child;
@@ -151,7 +151,7 @@ export function sweepStaleSandboxScratch(root: string, options: SweepOptions = {
       rmSync(ownerFile, { force: true });
       removed.push(dir);
     } catch (error) {
-      console.warn(`[parser-sandbox] status=sweep-failed dir=${dir} error=${(error as Error).message}`);
+      console.warn(`[parser-sandbox] status=sweep-failed dir=${dir} error=${(error as Error).message}`, formatLogError(error));
     }
   }
   if (removed.length > 0) console.warn(`[parser-sandbox] status=swept-stale-scratch root=${root} count=${removed.length}`);

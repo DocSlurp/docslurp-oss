@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { emitTelemetryLog } from "../telemetry.js";
 import "../../env.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -27,9 +28,9 @@ async function main() {
         emitTelemetryLog({ severityText: outstanding.some(row => row.deadline <= Date.now()) ? "error" : "info",
           body: "media.capacity.watchdog", attributes: { outstanding: outstanding.length,
             overdue: outstanding.filter(row => row.deadline <= Date.now()).length } });
-      } catch { emitTelemetryLog({ severityText: "error", body: "media.capacity.watchdog_failed" }); }
+      } catch (error) { emitTelemetryLog({ severityText: "error", body: "media.capacity.watchdog_failed", attributes: { error: formatLogError(error) } }); }
       await delay(10000, undefined, { signal: abort.signal }).catch(() => {});
     }
   } finally { await store.close(); await shutdownObservability(); }
 }
-main().catch(() => { console.error("[media-watchdog] failed; inspect configuration and control-plane access"); process.exitCode = 1; });
+main().catch((caughtError) => { console.error("[media-watchdog] failed; inspect configuration and control-plane access", formatLogError(caughtError)); process.exitCode = 1; });

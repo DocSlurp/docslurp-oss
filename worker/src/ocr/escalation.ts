@@ -3,6 +3,7 @@
  * read. It is an additional read with its own budget and ledger entry, never a substitute for OCR that could not run: a
  * page reaches here only with the boundary's own read and PNG. A skipped or failed escalation keeps the recogniser's text.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { recordPageEscalation } from "../pipeline/run-milestones.js";
 import type { OcrReadOutcome } from "./engine.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
@@ -81,7 +82,7 @@ export async function escalateOcrPages(
       // A balance check that could not decide is retried with the activity (retryable), never read as a failed escalation.
       if (error instanceof SpendCheckUnavailableError) throw error;
       summary.failed += 1;
-      console.warn(`[ocr] escalation failed document=${documentId} page=${page.pageNumber}: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
+      console.warn(`[ocr] escalation failed document=${documentId} page=${page.pageNumber}: ${formatLogError(error)}`);
     }
   }
   summary.capped = capped.length;

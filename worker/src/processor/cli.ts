@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -40,6 +41,6 @@ async function main([input, ...targets]: string[]): Promise<void> {
 }
 
 main(process.argv.slice(2)).catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : "Document processing failed");
+  console.error(formatLogError(error));
   process.exitCode = 1;
 });

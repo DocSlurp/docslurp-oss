@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { autoScanPageReaderTableMode } from "../ocr/page-reader-mode.js";
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { discoverTableRegion, imageScanTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion } from "../lib/table-region.js";
@@ -855,7 +856,7 @@ export class ExtractMarkdownStage implements Stage {
                         furnitureSplit = { textUri: this.storage.uri(textKey), furniture, stored };
                       } catch (error) {
                         rethrowIfTeardown(error);
-                        console.warn(`[extract-markdown] furniture body not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+                        console.warn(`[extract-markdown] furniture body not stored document=${document.id}: ${formatLogError(error)}`);
                         // The body keeps its furniture: put the furniture file back to what the reader alone returned.
                         await this.storeDopplerFurnitureFile(document, state.run.id, base ?? { lines: [], truncated: false, linesDropped: 0, complete: true });
                       }
@@ -1482,8 +1483,7 @@ export class ExtractMarkdownStage implements Stage {
                 console.error(
                   `[extract-error] stage=${this.name} document=${document.id} ` +
                     `message=${message} partialArtifact=${partialArtifactUri || "none"} ` +
-                    `partialStats=${JSON.stringify(partialStats)}`,
-                );
+                    `partialStats=${JSON.stringify(partialStats)}`, formatLogError(error));
                 // Rethrow interruptions untouched so they keep their AbortError/cancellation identity.
                 // OCR could not run (VM creation, capacity, a deadline): the activity retries; the document is not at fault.
                 const ocrInfrastructure = findOcrInfrastructureError(error);
@@ -1604,7 +1604,7 @@ export class ExtractMarkdownStage implements Stage {
       const written = await state.store.records.setDocumentTitleIfAbsent({ orgId: state.run.orgId ?? null, runId: state.run.id, documentId: document.id }, derived);
       console.log(`[extract-debug] document=${document.id} title-source=${derived.source} title-written=${written}`);
     } catch (error) {
-      console.warn(`[extract-markdown] title derivation failed document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[extract-markdown] title derivation failed document=${document.id}: ${formatLogError(error)}`);
     }
   }
 
@@ -1736,7 +1736,7 @@ export class ExtractMarkdownStage implements Stage {
         // text pages and the run's other documents finish, instead of the whole stage failing with them.
         const exhausted = ocrInfrastructureExhausted(error);
         if (error instanceof OcrInfrastructureError && !exhausted) {
-          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${batch.join(",")} cause=${errorCauseCode(error)} reason=${error.message.slice(0, 300)}`);
+          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${batch.join(",")} cause=${errorCauseCode(error)} reason=${formatLogError(error)}`);
           throw error;
         }
         // A deterministic refusal (validation, model pin, hostile input, OCR refused by configuration): those pages fail,
@@ -1745,7 +1745,7 @@ export class ExtractMarkdownStage implements Stage {
         outage ??= exhausted;
         if (exhausted) noteOcrOutageDegraded(document.id);
         consecutiveFailedBatches += 1;
-        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
         pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: exhausted ? ["ocr", "infrastructure-exhausted"] : ["ocr"], metadata: { documentId: document.id } });
         if (consecutiveFailedBatches >= OCR_MAX_CONSECUTIVE_FAILED_BATCHES && !stopped) {
           // The same refusal is coming back batch after batch (a refused document, a broken pin): stop spending VMs on it.
@@ -1753,7 +1753,7 @@ export class ExtractMarkdownStage implements Stage {
           stopped = true;
           const rest = batches.slice(dispatched).flat();
           failed.push(...rest);
-          console.error(`[ocr] scanned-pages-stopped document=${document.id} after=${consecutiveFailedBatches} failed batches; ${rest.length} remaining pages failed unread`);
+          console.error(`[ocr] scanned-pages-stopped document=${document.id} after=${consecutiveFailedBatches} failed batches; ${rest.length} remaining pages failed unread`, formatLogError(error));
           if (rest.length) pushPerfMetric({ metric: "ocr-pages-failed", value: rest.length, unit: "count", tags: ["ocr", "stopped"], metadata: { documentId: document.id } });
         }
         return;
@@ -2003,7 +2003,7 @@ export class ExtractMarkdownStage implements Stage {
       rethrowIfTeardown(error);
       if (signal?.aborted) throw error;
       console.warn(
-        `[extract-markdown] page image evidence unavailable document=${document.id}: ${error instanceof Error ? error.message : String(error)}`,
+        `[extract-markdown] page image evidence unavailable document=${document.id}: ${formatLogError(error)}`,
       );
       return null;
     }
@@ -2063,7 +2063,7 @@ export class ExtractMarkdownStage implements Stage {
     } catch (error) {
       rethrowIfTeardown(error);
       if (signal?.aborted) throw signal.reason ?? error;
-      console.warn("[extract-markdown] output fingerprint unavailable");
+      console.warn("[extract-markdown] output fingerprint unavailable", formatLogError(error));
       return { uri: candidate.textUri, sha256: null, bytes: null };
     }
     return { uri: candidate.textUri, sha256: hash.digest("hex"), bytes };
@@ -2086,7 +2086,7 @@ export class ExtractMarkdownStage implements Stage {
       return { uri: this.storage.uri(key), sha256: createHash("sha256").update(body).digest("hex"), bytes: body.byteLength };
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[extract-markdown] page facts not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[extract-markdown] page facts not stored document=${document.id}: ${formatLogError(error)}`);
       return null;
     }
   }
@@ -2108,7 +2108,7 @@ export class ExtractMarkdownStage implements Stage {
       return { uri: this.storage.uri(key) };
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[extract-markdown] furniture not stored document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[extract-markdown] furniture not stored document=${document.id}: ${formatLogError(error)}`);
       return null;
     }
   }
@@ -2178,7 +2178,7 @@ export class ExtractMarkdownStage implements Stage {
       }
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[doppler-page-facts] document=${document.id} page-image evidence not stored: ${error instanceof Error ? error.name : typeof error}`);
+      console.warn(`[doppler-page-facts] document=${document.id} page-image evidence not stored: ${formatLogError(error)}`);
       evidenceReason = "store-failed";
     }
     // A run without a page billing pin gets no facts rows for one more release: an earlier release's worker completing it would
@@ -2300,7 +2300,7 @@ export class ExtractMarkdownStage implements Stage {
       await recordPageFacts(state, rows);
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[page-facts] skipped document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[page-facts] skipped document=${document.id}: ${formatLogError(error)}`);
     }
   }
 
@@ -3064,7 +3064,7 @@ export class ExtractMarkdownStage implements Stage {
         : enrichCanonicalDocumentWithXlsx(args.document, payload);
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[extract-markdown] skipped office structure sidecar kind=${kind} document=${args.documentId} reason=${toError(error).message}`);
+      console.warn(`[extract-markdown] skipped office structure sidecar kind=${kind} document=${args.documentId} reason=${formatLogError(error)}`);
       return args.document;
     }
   }
@@ -3164,8 +3164,7 @@ export class ExtractMarkdownStage implements Stage {
       } catch (error) {
         rethrowIfTeardown(error);
         console.warn(
-          `[extract-markdown] skipped optional parser artifact parser=${job.parser} document=${document.id} reason=${toError(error).message}`,
-        );
+          `[extract-markdown] skipped optional parser artifact parser=${job.parser} document=${document.id} reason=${formatLogError(error)}`);
       }
     }
 
@@ -3198,8 +3197,7 @@ export class ExtractMarkdownStage implements Stage {
       } catch (error) {
         rethrowIfTeardown(error);
         console.warn(
-          `[extract-markdown] skipped pdf region extraction document=${document.id} reason=${toError(error).message}`,
-        );
+          `[extract-markdown] skipped pdf region extraction document=${document.id} reason=${formatLogError(error)}`);
       }
     }
 
@@ -3654,7 +3652,7 @@ export class ExtractMarkdownStage implements Stage {
       });
       console.log(`[doppler-figures] salvaged doc=${context.document.id} files=${String(salvaged.figures.stats.files ?? 0)}`);
     } catch (error) {
-      console.warn(`[doppler-figures] salvage-not-stored doc=${context.document.id} error=${error instanceof Error ? error.name : typeof error}`);
+      console.warn(`[doppler-figures] salvage-not-stored doc=${context.document.id} error=${formatLogError(error)}`);
     }
   }
 
@@ -3691,7 +3689,7 @@ export class ExtractMarkdownStage implements Stage {
     } catch (error) {
       if (args.signal?.aborted) throw error;
       if (!(error instanceof DopplerFigureRejection)) return { figures: this.dopplerFiguresFailed(args.document.id, "read-failed", imagesConfined, error) };
-      console.warn(`[doppler-figures] document=${args.document.id} status=rejected rule=${error.rule} confined=${imagesConfined}`);
+      console.warn(`[doppler-figures] document=${args.document.id} status=rejected rule=${error.rule} confined=${imagesConfined}`, formatLogError(error));
       pushPerfMetric({ metric: "doppler-figures-failed", value: 1, unit: "count", tags: ["doppler-figures", "rejected"], metadata: { documentId: args.document.id, rule: error.rule } });
       return { figures: { slots: [], stats: { status: "rejected", rule: error.rule, imagesConfined } } };
     }
@@ -3712,7 +3710,7 @@ export class ExtractMarkdownStage implements Stage {
       await disposeDopplerFigureSet(validated);
       if (args.signal?.aborted) throw error;
       if (error instanceof DopplerFigureRejection) {
-        console.warn(`[doppler-figures] document=${args.document.id} status=rejected rule=${error.rule} confined=${imagesConfined}`);
+        console.warn(`[doppler-figures] document=${args.document.id} status=rejected rule=${error.rule} confined=${imagesConfined}`, formatLogError(error));
         pushPerfMetric({ metric: "doppler-figures-failed", value: 1, unit: "count", tags: ["doppler-figures", "rejected"], metadata: { documentId: args.document.id, rule: error.rule } });
         return { figures: { slots: [], stats: { status: "rejected", rule: error.rule, imagesConfined } } };
       }
@@ -3752,7 +3750,7 @@ export class ExtractMarkdownStage implements Stage {
         ? { status: "ok", figures: charts.figures.length, visuals, ms: charts.ms, missing: charts.missing, ...(shards.length ? { refusedShards: shards.length } : {}) }
         : { status: "refused", reason: charts.reason, missing: charts.missing };
     } catch (error) {
-      console.warn(`[doppler-figures] document=${documentId} charts=failed error=${error instanceof Error ? error.name : "error"}`);
+      console.warn(`[doppler-figures] document=${documentId} charts=failed error=${formatLogError(error)}`);
       return { status: "failed", reason: "store" };
     }
   }

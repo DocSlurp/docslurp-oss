@@ -1,3 +1,4 @@
+import { isCredentialField, diagnosticJson, exceptionDetails, safeErrorText } from "./error-details.js";
 import { observabilityRuntimeKey } from "./telemetry-state.js";
 import { isCancellation } from "./cancellation.js";
 import { operationErrorAttributes, operationErrorSummary, spanSafeErrorAttributes } from "./operation-error.js";
@@ -72,31 +73,23 @@ function numberSetting(value: string | undefined, fallback: number, min: number,
   return result;
 }
 
+// Escaped control characters can use six bytes for each of the 16,000 diagnostic characters.
+const MAX_EXCEPTION_JSON = 120_000;
+
 /** Preserve integration/correlation attributes; strip credentials and explicit content payloads. */
 function safeAttributes(attributes: Attributes): Attributes {
   return Object.fromEntries(Object.entries(attributes).filter(([key, value]) =>
-    value !== undefined && !/(authorization|cookie|password|secret|api[._-]?key|access[._-]?token|refresh[._-]?token)/i.test(key)
+    value !== undefined && !isCredentialField(key) && !/(authorization|cookie|password|secret|api[._-]?key|access[._-]?token|refresh[._-]?token)/i.test(key)
       && !/^(langfuse\.observation\.(input|output)|gen_ai\.(input|output)\.messages|ai\.(prompt|response\.text))$/.test(key),
-  ).map(([key, value]) => [key, typeof value === "string" ? safeErrorText(value, 16000) : value]));
-}
-
-/** Credentials and secrets that can appear in error text, provider responses or attributes. */
-const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, "$1 [redacted]"],
-  [/\b(dslp_(?:priv|pub)_|dslp_|sk_live_|sk_test_|rk_live_|rk_test_|whsec_|sk-or-v1-|sk-ant-[a-z0-9]*-?|sk-proj-|sk-|re_|fm[12]_|AKIA|ASIA)[A-Za-z0-9_-]{6,}/g, "$1[redacted]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[redacted-jwt]"],
-  [/(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s"']+/gi, "$1[redacted]"],
-  [/((?:password|passwd|secret|secret_access_key|api[._-]?key|access[._-]?token|refresh[._-]?token|session[._-]?token|token|cookie|set-cookie|authorization)["'\s]*[:=]\s*["']?)[^\s"',;&]+/gi, "$1[redacted]"],
-  [/(\b[a-z][a-z0-9+.-]*:\/\/[^:/@\s]*:)[^@\s/]+@/gi, "$1[redacted]@"],
-  // The Lance S3 proxy's per-process caller secret: Lance prints request URLs in its storage errors.
-  [/(\bhttp:\/\/127\.0\.0\.1:\d+\/)[0-9a-f]{64}/g, "$1[redacted]"],
-];
-
-/** Text for spans and logs: credentials scrubbed, length capped. Messages and stacks are what support needs to act on a failure. */
-function safeErrorText(value: unknown, max: number): string {
-  let text = String(value ?? "");
-  for (const [pattern, replacement] of SECRET_PATTERNS) text = text.replace(pattern, replacement);
-  return text.slice(0, max);
+  ).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    if (key === "exception.details" || (key === "error" && value.startsWith("{"))) {
+      if (value.length > MAX_EXCEPTION_JSON) return [key, '{"truncated":true}'];
+      try { return [key, diagnosticJson(JSON.parse(value), MAX_EXCEPTION_JSON)]; }
+      catch { return [key, '{"unreadable":true}']; }
+    }
+    return [key, safeErrorText(value, 16000)];
+  }));
 }
 
 /** Postgres repeats offending input in messages (`invalid input syntax for type uuid: "…"`): keep the message, drop the literals. */
@@ -115,7 +108,7 @@ function recordSpanError(span: { recordException(exception: Exception): void; se
   // Scrubbed here as well as on export, so no processor ever sees a credential;
   // Postgres errors also lose quoted literals, which can be user input.
   const literal = isPostgresError(error) ? withoutQuotedLiterals : (text: string) => text;
-  const message = safeErrorText(literal(error instanceof Error ? error.message : String(error)), 2000);
+  const message = safeErrorText(literal(error instanceof Error ? error.message : String(error)), 4000);
   const exception: Exception = { name: error instanceof Error ? error.name : "Error", message,
     ...(error instanceof Error && error.stack ? { stack: safeErrorText(literal(error.stack), 8000) } : {}) };
   span.recordException(exception);
@@ -145,7 +138,7 @@ class PrivateTraceExporter implements SpanExporter {
       events: span.events.filter(event => event.name === "exception").map(event => ({
         ...event, attributes: {
           "exception.type": event.attributes?.["exception.type"] ?? "Error",
-          ...(event.attributes?.["exception.message"] ? { "exception.message": safeErrorText(event.attributes["exception.message"], 2000) } : {}),
+          ...(event.attributes?.["exception.message"] ? { "exception.message": safeErrorText(event.attributes["exception.message"], 4000) } : {}),
           ...(event.attributes?.["exception.stacktrace"] ? { "exception.stacktrace": safeErrorText(event.attributes["exception.stacktrace"], 8000) } : {}),
         },
       })),
@@ -254,10 +247,9 @@ export function initializeObservability(options: ObservabilityOptions = {}): boo
     process.once("beforeExit", () => { void shutdownObservability(); });
     console.info(`[observability] enabled destinations=${destinations.join(",") || "none"}`);
     return true;
-  } catch {
+  } catch (error) {
     initializationFailed = true;
-    // SDK error objects can contain endpoint credentials. Never log their body.
-    console.warn("[observability] initialization failed; application continues without telemetry");
+    console.warn("[observability] initialization failed; application continues without telemetry", JSON.stringify(exceptionDetails(error)));
     return false;
   }
 }
@@ -319,7 +311,7 @@ export function emitTelemetryLog(args: { severityText: "info" | "warn" | "error"
   if (!runtime || runtime.shutdown) return;
   bestEffort(() => runtime.logs?.getLogger("docslurp.application").emit({
     severityNumber: args.severityText === "error" ? 17 : args.severityText === "warn" ? 13 : 9,
-    severityText: args.severityText.toUpperCase(), body: args.body.slice(0, 1000),
+    severityText: args.severityText.toUpperCase(), body: args.body.slice(0, 4000),
     ...(args.eventName ? { eventName: args.eventName } : {}),
     // Mirrored as an attribute: SigNoz filters on attributes, not the LogRecord event_name field.
     attributes: safeAttributes({ ...(args.attributes ?? {}), ...(args.eventName ? { "event.name": args.eventName } : {}) }),
@@ -349,13 +341,26 @@ export function observationTelemetry(name: string, type: string, durationSeconds
   // Retrieval run by the chat search agent links back to its conversation.
   const chat = typeof metadata.chatSessionId === "string" ? { "docslurp.chat.session_id": metadata.chatSessionId } : {};
   for (const [key, value] of Object.entries({ ...correlations, ...media, ...chat })) bestEffort(() => active?.setAttribute(key, value));
-  const errorAttributes = failed && error !== undefined ? operationErrorAttributes(error) : undefined;
+  let errorAttributes: ReturnType<typeof operationErrorAttributes> | undefined;
+  if (failed && error !== undefined) {
+    try { errorAttributes = operationErrorAttributes(error); }
+    catch { errorAttributes = { "exception.type": "Error" }; }
+  }
   if (errorAttributes) bestEffort(() => active?.setAttributes(spanSafeErrorAttributes(errorAttributes)));
+  // Rich diagnostics belong to the configured OTLP log sink only. Spans and
+  // analytics processors retain the existing restricted operation attributes.
+  const details = failed && runtime.otlpLogs ? exceptionDetails(error) : undefined;
   if (outcome !== "ok" || name.startsWith("worker.stage.")) emitTelemetryLog({
     eventName: "docslurp.operation.completed", severityText: failed ? "error" : "info",
     body: `${name.slice(0, 200)} ${failed ? "failed" : outcome === "cancelled" ? "cancelled" : "completed"} in ${Math.round(durationSeconds * 1000)}ms`
       + (errorAttributes ? ` ${operationErrorSummary(errorAttributes)}` : ""),
-    attributes: { ...attributes, ...correlations, ...errorAttributes, duration_ms: Math.round(durationSeconds * 1000) },
+    attributes: { ...attributes, ...correlations, ...errorAttributes, ...(failed ? { ...media, ...chat } : {}),
+      ...(details ? {
+        "exception.message": String(details.message ?? errorAttributes?.["exception.message"] ?? ""),
+        "exception.stacktrace": String(details.stacktrace ?? ""),
+        "exception.details": JSON.stringify(details),
+        ...(details.code !== undefined && !errorAttributes?.["docslurp.error.code"] ? { "docslurp.error.code": String(details.code) } : {}),
+      } : {}), duration_ms: Math.round(durationSeconds * 1000) },
   });
 }
 
@@ -643,8 +648,8 @@ export function startDependencySpan(name: string, attributes: Attributes) {
     end(error?: unknown): void {
       if (ended) return;
       ended = true;
-      const errorType = error instanceof Error ? error.name : error ? "Error" : undefined;
       bestEffort(() => {
+        const errorType = error instanceof Error ? error.name : error ? "Error" : undefined;
         if (errorType) { recordSpanError(span, error); span?.setAttribute("error.type", errorType); }
         // IDs, server names and model names belong on spans, never metric labels.
         const labels = Object.fromEntries(Object.entries(attributes).filter(([key]) =>

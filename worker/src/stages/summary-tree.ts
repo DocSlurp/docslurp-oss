@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   BILLABLE_UNIT_METRICS,
   isPrivateModelUri,
@@ -627,7 +628,7 @@ export class SummaryTreeStage implements Stage {
           await flush();
         } catch (error) {
           if (!(error instanceof StaleExecutionError)) {
-            console.warn(`[summary-tree] run=${state.run.id} stale-usage-settlement-failed error=${error instanceof Error ? error.name : "error"}`);
+            console.warn(`[summary-tree] run=${state.run.id} stale-usage-settlement-failed error=${formatLogError(error)}`);
             throw new StaleExecutionError({ cause: error });
           }
         }

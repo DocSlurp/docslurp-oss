@@ -104,18 +104,25 @@ it("worker exceptions reuse the shared protobuf exporter and its shutdown", asyn
   try {
     const runtime = new URL("../../dist/telemetry.js", import.meta.url).href;
     const errors = new URL("../../dist/error-reporting.js", import.meta.url).href;
-    await execute(process.execPath, ["--input-type=module", "-e", `
-      import { initializeObservability, shutdownObservability } from ${JSON.stringify(runtime)};
+    const { stderr } = await execute(process.execPath, ["--input-type=module", "-e", `
+      import { initializeObservability, observationTelemetry, shutdownObservability } from ${JSON.stringify(runtime)};
       import { initializeWorkerErrorReporting, reportException } from ${JSON.stringify(errors)};
       initializeObservability({ serviceName: "docslurp-worker" });
       initializeWorkerErrorReporting();
+      observationTelemetry("provider.call", "span", 0.1, "error", { providerRequestId: "provider-link", leaseId: "lease-link", chatSessionId: "chat-link" }, Object.assign(
+        new Error("invalid ".repeat(400) + "provider-message-tail api_key=private-exception-key"),
+        { statusCode: 422, code: "INVALID_PROVIDER_INPUT", requestId: "upstream-request-123" },
+      ));
       reportException(new Error("shared-worker-exception api_key=private-exception-key"), { runId: "worker-test-run" });
       await shutdownObservability();
     `], { env: { ...environment(sink.endpoint), NODE_ENV: "development" }, timeout: 15000 });
     const logs = sink.requests.filter(request => request.path === "/v1/logs");
+    expect(stderr).not.toContain("shared-worker-exception");
     expect(logs).toHaveLength(1);
     expect(logs[0]!.contentType).toContain("protobuf");
-    expect(logs[0]!.bytes.includes(Buffer.from("shared-worker-exception"))).toBe(true);
+    for (const field of ["shared-worker-exception", "provider-message-tail", "INVALID_PROVIDER_INPUT", "upstream-request-123", "provider-link", "lease-link", "chat-link"]) {
+      expect(logs[0]!.bytes.includes(Buffer.from(field)), field).toBe(true);
+    }
     expect(logs[0]!.bytes.includes(Buffer.from("worker-test-run"))).toBe(true);
     expect(logs[0]!.bytes.includes(Buffer.from("private-exception-key"))).toBe(false);
   } finally { await sink.close(); }

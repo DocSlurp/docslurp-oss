@@ -29,6 +29,7 @@
  * Unset, the threshold is the provider's own `warm.minPages` (its cost model), else 500; `off` restores the blocking
  * behaviour (jobs wait for the reader).
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { PageImageReaderProvider, PageReaderWarmStatus } from "../extractors/plugins.js";
 import { processPageReaderOrgBudget, type PageReaderOrgBudget } from "./page-reader-budget.js";
 
@@ -158,7 +159,7 @@ async function settleUnusedReservation(entry: RunWarm, costCents: number, why: s
     console.log(`[page-reader] warm reservation settled run=${entry.scope.runId} reason=${why} unusedCostCents=${costCents.toFixed(3)} settled=${settled}`);
     return settled;
   } catch (error) {
-    console.error(`[page-reader] warm reservation settle failed run=${entry.scope.runId}; it stands for the day: ${String(error).slice(0, 200)}`);
+    console.error(`[page-reader] warm reservation settle failed run=${entry.scope.runId}; it stands for the day: ${formatLogError(error)}`);
     return false;
   }
 }
@@ -171,7 +172,7 @@ function statusOf(provider: PageImageReaderProvider, scope: Scope, owned: RunWar
   try {
     status = provider.warm!.status({ ...scope });
   } catch (error) {
-    console.warn(`${logTag} warm-status failed run=${scope.runId}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    console.warn(`${logTag} warm-status failed run=${scope.runId}: ${formatLogError(error)}`);
     return "failed";
   }
   const state = (["none", "booting", "ready", "failed", "refused"] as const).find((value) => value === status?.state) ?? "failed";
@@ -287,7 +288,7 @@ async function startReader(provider: PageImageReaderProvider, ctx: PageReaderWar
     try {
       admission = await budget.admit({ orgId: scope.orgId, reserveCents, capCents: ctx.orgDailyMaxCostCents });
     } catch (error) {
-      console.error(`${ctx.logTag} warm refused run=${scope.runId}: organization spend ledger failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+      console.error(`${ctx.logTag} warm refused run=${scope.runId}: organization spend ledger failed: ${formatLogError(error)}`);
       return "unavailable";
     }
     if (!admission.admitted) {
@@ -300,7 +301,7 @@ async function startReader(provider: PageImageReaderProvider, ctx: PageReaderWar
       const status = provider.warm.start({ ...scope });
       started = (["none", "booting", "ready", "failed", "refused"] as const).find((value) => value === status?.state) ?? "failed";
     } catch (error) {
-      console.warn(`${ctx.logTag} warm-start failed run=${scope.runId}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+      console.warn(`${ctx.logTag} warm-start failed run=${scope.runId}: ${formatLogError(error)}`);
       started = "failed";
     }
     console.log(`${ctx.logTag} warm-start run=${scope.runId} provider=${provider.id} demand=${entry.demand} minPages=${ctx.minPages} launch=${entry.launches + 1} state=${started} reservedCents=${reserveCents.toFixed(3)}`);
@@ -341,7 +342,7 @@ export function pageReaderReadyNow(provider: PageImageReaderProvider, scope: Sco
   try {
     return provider.isReady({ ...scope }) === true;
   } catch (error) {
-    console.warn(`${logTag} ready-probe failed run=${scope.runId}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+    console.warn(`${logTag} ready-probe failed run=${scope.runId}: ${formatLogError(error)}`);
     return false;
   }
 }
@@ -364,7 +365,7 @@ export async function releasePageReaderWarmReservation(provider: ProviderRef, sc
   if (!entry || !reservation || reservation.provider !== provider) return;
   entry.reservation = null;
   await reservation.budget.settle(reservation.ticket, 0).catch((error) => {
-    console.error(`[page-reader] warm reservation settle failed run=${scope.runId}; it stands for the day: ${String(error).slice(0, 200)}`);
+    console.error(`[page-reader] warm reservation settle failed run=${scope.runId}; it stands for the day: ${formatLogError(error)}`);
   });
 }
 

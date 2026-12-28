@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { closeSandboxQuietly, SandboxSessionScope } from "../sandbox/session-context.js";
 import { SandboxInfrastructureError, type SandboxSession, type ScannerSessionSpec } from "../sandbox/types.js";
 
@@ -40,7 +41,7 @@ export interface ScannerPoolDeps {
 export const BACKGROUND_FAILURE_ALERT = 3;
 
 function quietly(promise: Promise<unknown>, log: (line: string) => void, what: string): void {
-  promise.catch((error: unknown) => log(`[quarantine] status=scanner-pool-${what}-failed: ${error instanceof Error ? error.message : String(error)}`));
+  promise.catch((error: unknown) => log(`[quarantine] status=scanner-pool-${what}-failed: ${formatLogError(error)}`));
 }
 
 export class PooledScanner {
@@ -69,7 +70,7 @@ export class PooledScanner {
     if (!this.retired || this.refs > 0) return undefined;
     this.closing ??= (async () => {
       await closeSandboxQuietly(() => this.scope.close(), `scanner-pool signature_set=${this.spec.signatureSetHash.slice(0, 16)}`);
-      try { await this.staged.release(); } catch (error) { this.log(`[quarantine] status=scanner-pool-release-failed: ${error instanceof Error ? error.message : String(error)}`); }
+      try { await this.staged.release(); } catch (error) { this.log(`[quarantine] status=scanner-pool-release-failed: ${formatLogError(error)}`); }
       this.log(`[quarantine] status=scanner-session-closed documents=${this.leases} age_s=${Math.round((Date.now() - this.openedAt) / 1000)} signature_set=${this.spec.signatureSetHash.slice(0, 16)}`);
     })();
     return this.closing;
@@ -174,7 +175,7 @@ export class ScannerSessionPool {
       return this.lease(entry);
     }
     entry = new PooledScanner(key, candidate.header, spec, candidate.staged, this.deps.openSession, this.now(), (failed, error) => {
-      this.log(`[quarantine] status=scanner-session-open-failed metric=scanner_session_open_failed signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`);
+      this.log(`[quarantine] status=scanner-session-open-failed metric=scanner_session_open_failed signature_set=${spec.signatureSetHash.slice(0, 16)}: ${formatLogError(error)}`);
       this.retire(failed, "open-failed");
     }, this.log);
     this.current = entry;
@@ -247,7 +248,7 @@ export class ScannerSessionPool {
         const count = this.failure?.key === key ? this.failure.count + 1 : 1;
         const delay = Math.min(30 * 60_000, (this.deps.backoffMs ?? 60_000) * 2 ** (count - 1));
         this.failure = { key, count, until: this.now() + delay };
-        const line = `status=scanner-snapshot-background-failed metric=scanner_snapshot_background_failed failures=${count} retry_in_ms=${delay} signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`;
+        const line = `status=scanner-snapshot-background-failed metric=scanner_snapshot_background_failed failures=${count} retry_in_ms=${delay} signature_set=${spec.signatureSetHash.slice(0, 16)}: ${formatLogError(error)}`;
         // The current set keeps serving while fresh; repeated failures are an alert (council #602 adversarial L1).
         if (count >= BACKGROUND_FAILURE_ALERT) console.error(`[quarantine] ${line} (new signatures are not being served)`);
         else this.log(`[quarantine] ${line}`);

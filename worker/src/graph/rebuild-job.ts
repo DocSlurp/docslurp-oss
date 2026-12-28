@@ -1,4 +1,5 @@
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Sql } from "postgres";
 import {
   calculateAiUsageCostCents,
@@ -112,7 +113,7 @@ export async function runGraphJobs(sql: Client, options: GraphJobRunnerOptions):
       () => runWithProviderRateScope(providers, () => runClaimedJob(sql, job, options, leaseMs)));
   } catch (error) {
     const message = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
-    console.error(`[graph-job] failed job=${job.id} project=${job.project_id} error=${message}`);
+    console.error(`[graph-job] failed job=${job.id} project=${job.project_id} error=${message}`, formatLogError(error));
     await sql`
       update graph_jobs
       set status = 'failed', error = ${message.slice(0, 2000)}, finished_at = now(), updated_at = now(),
@@ -245,7 +246,7 @@ async function runClaimedJob(sql: Client, job: GraphJobRow, options: GraphJobRun
           }
         } catch (error) {
           progress.failed += 1;
-          console.warn(`[graph-job] document failed job=${job.id} document=${document.id} error=${error instanceof Error ? error.message : String(error)}`);
+          console.warn(`[graph-job] document failed job=${job.id} document=${document.id} error=${formatLogError(error)}`);
         }
       }));
       await persistJobUsage(sql, job, usage);

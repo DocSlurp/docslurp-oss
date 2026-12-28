@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { GEMINI_SCAN_MODEL } from "../lib/scan-vision-model.js";
 import { assertTenantModelBaseUrlAllowed, visionImageTokens, canonicalModelBaseUrl, defaultLocalModelBaseUrl, modelEndpointUrl, TenantModelEndpointRefusedError, tenantModelEndpointProblem, type TenantModelEndpointRefusal, type VisionRefusalCause } from "@docslurp/shared";
 import { marginPageClass } from "../pipeline/option-page-class.js";
@@ -664,7 +665,7 @@ export async function executeVisionRuntime(args: {
     // The reason a tenant sees is a stable code; the primary's error text (it can quote the remote's response body)
     // goes to the worker log only.
     const fallbackReason = visionFallbackReasonCode(error, args.signal);
-    console.warn(`[vision-fallback] reason=${fallbackReason} from=${selected.provider} detail=${JSON.stringify((error instanceof Error ? error.message : String(error)).slice(0, 500))}`);
+    console.warn(`[vision-fallback] reason=${fallbackReason} from=${selected.provider} detail=${formatLogError(error)}`);
     // The primary's requests may have been billed (a rejected output, a stream cut off): kept for the caller to
     // record on the primary's own route, whatever the fallback does.
     const servedPrimary = findVisionServedRoute(error);
@@ -785,7 +786,7 @@ export async function executeVisionRuntime(args: {
           ? findVisionRequestStatus(stepError, DIRECT_OPENAI_UNAVAILABLE_STATUSES)
           : null;
         if (directRefusal !== null) {
-          console.error(`[vision-ladder] OpenAI direct step refused status=${directRefusal} member=${stepMember ?? "none"}; check OPENAI_API_KEY belongs to the project OPENAI_DATA_RESIDENCY attests`);
+          console.error(`[vision-ladder] OpenAI direct step refused status=${directRefusal} member=${stepMember ?? "none"}; check OPENAI_API_KEY belongs to the project OPENAI_DATA_RESIDENCY attests`, formatLogError(stepError));
         }
         const stepOutage = directRefusal !== null ? "unavailable" : fromPool ? visionOutageReason(stepError, args.signal) : null;
         if (!stepOutage || billed || findVisionGuardStop(stepError) || args.signal?.aborted) {
@@ -808,7 +809,7 @@ export async function executeVisionRuntime(args: {
           outputTokens: fallback.outputTokens,
         }, "vision fallback model");
       }
-      if (index > 0) console.warn(`[vision-ladder] served model=${step.uri.slice(0, 120)} step=${index + 1} after=${steps.join(",")}`);
+      if (index > 0) console.warn(`[vision-ladder] served model=${step.uri.slice(0, 120)} step=${index + 1} after=${steps.join(",")}`, formatLogError(error));
       return {
         ...fallback,
         ...(primaryFailure ? { primaryFailure } : {}),
@@ -973,7 +974,7 @@ async function runRouteVisionRequest(
       const smaller = await args.imageFits.bound(original, smallerImageBounds(bounds), args.signal).catch(() => null);
       if (!smaller) throw error;
       if (smaller.imagePath === image.imagePath || smaller.imagePath === original.imagePath) throw error;
-      console.warn(`[vision-image-guard] model=${model} refused the image for its size (${error instanceof Error ? error.message.slice(0, 120) : "error"}); retrying once smaller`);
+      console.warn(`[vision-image-guard] model=${model} refused the image for its size (${formatLogError(error)}); retrying once smaller`);
       result = await send(smaller);
     }
     return { ...result, route: served };

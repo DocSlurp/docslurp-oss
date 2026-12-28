@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 
@@ -160,7 +161,7 @@ export class DocumentMapStage implements Stage {
     const source = await this.sources.get(document);
     // A corrupt or encrypted PDF degrades to text-only mapping instead of failing the stage.
     const structure = await ops.readStructure(source.path).catch((error): PdfStructure => {
-      console.warn(`[document-map] structure read failed document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[document-map] structure read failed document=${document.id}: ${formatLogError(error)}`);
       return { pageCount: Math.max(1, document.pageCount), outline: [], pageLabels: null };
     });
     const pageCount = structure.pageCount;
@@ -368,7 +369,7 @@ export class DocumentMapStage implements Stage {
           if (outcome.stoppedBy) console.warn(`[document-map] coarse page embedding stopped by ${outcome.stoppedBy} document=${document.id} embedded=${outcome.embeddedPages.length}`);
         } catch (error) {
           if (signal?.aborted) throw error;
-          console.warn(`[document-map] coarse page embedding failed document=${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+          console.warn(`[document-map] coarse page embedding failed document=${document.id}: ${formatLogError(error)}`);
         }
       }
     }
@@ -482,7 +483,7 @@ export class DocumentMapStage implements Stage {
         pageTexts.push(guarded.result.text);
       } catch (error) {
         if (!isVisionModelRefusal(error)) throw error;
-        console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`);
+        console.warn(`[document-map] document=${document.id} page=${pageNumber} ocr refused: model-refused`, formatLogError(error));
         // A route-level refusal applies to this OCR window. A later window can retry admission.
         break;
       } finally {

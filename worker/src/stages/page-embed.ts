@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { recordPoolFailover } from "../lib/capability-pools.js";
 import type postgres from "postgres";
 import sharp from "../tools/isolated-image.js";
@@ -146,7 +147,7 @@ export async function embedPageImages(
     } catch (error) {
       if (!isVmRefusal(error)) throw error;
       console.error(`[page-embed] ALERT refused page image run=${run.id} document=${document.id} page=${pageNumber}: no parser VM to convert it; ` +
-        "skipped (never decoded on the worker host)");
+        "skipped (never decoded on the worker host)", formatLogError(error));
       (result.skippedWithoutVm ??= []).push(pageNumber);
       return null;
     }

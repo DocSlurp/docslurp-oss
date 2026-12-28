@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { renderReaderRasters } from "./reader-rasters.js";
 import { ocrPageHasWords } from "@docslurp/shared";
 
@@ -88,7 +89,7 @@ export async function readAutoPdfScanBatch(args: {
   } catch (error) {
     rethrowIfTeardown(error);
     if (signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
-    console.warn(`${logTag} document=${document.id} reuse lookup interrupted; the pages are read again`);
+    console.warn(`${logTag} document=${document.id} reuse lookup interrupted; the pages are read again`, formatLogError(error));
   }
   if (pages.length) await readFreshPages(pages);
   if (result.pages.length) {
@@ -220,7 +221,7 @@ export async function readAutoPdfScanBatch(args: {
     } catch (error) {
       rethrowIfTeardown(error);
       if (signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
-      console.warn(`${logTag} document=${document.id} batch interrupted; remaining scans go to VM OCR`);
+      console.warn(`${logTag} document=${document.id} batch interrupted; remaining scans go to VM OCR`, formatLogError(error));
     } finally {
       await Promise.all(saves);
       for (const { imagePath } of downloaded.values()) await cleanupTempFile(imagePath);

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { dopplerFurnitureRequested } from "../lib/doppler-furniture.js";
 import { authorizeComputeCohort, runBacklogHint } from "../extractors/plugins.js";
 import { firstPassResultGlyphs, serveFirstPassResult } from "../pipeline/first-pass.js";
@@ -1650,7 +1651,7 @@ export class CommandRunner {
         failed = true;
         parent?.latchTeardown(leased.teardownError);
       }
-      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
+      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${formatLogError(error)}`));
     }
   }
 
@@ -1691,7 +1692,7 @@ export class CommandRunner {
       if (signal?.aborted) throw error;
       const infrastructure = findSandboxInfrastructureError(error);
       if (infrastructure?.sessionLevel) failed = true;
-      console.warn(`[quarantine] status=scan-batch-failed files=${items.length}: ${error instanceof Error ? error.message.slice(0, 160) : "error"}; scanning each file on its own`);
+      console.warn(`[quarantine] status=scan-batch-failed files=${items.length}: ${formatLogError(error)}; scanning each file on its own`);
     } finally {
       const finishedAt = performance.now();
       const leaseEnd = timing.admittedAt ?? finishedAt;
@@ -1701,7 +1702,7 @@ export class CommandRunner {
         failed = true;
         parent?.latchTeardown(leased.teardownError);
       }
-      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${error instanceof Error ? error.message : String(error)}`));
+      await lease.release(failed).catch((error: unknown) => console.warn(`[quarantine] status=scanner-lease-release-failed: ${formatLogError(error)}`));
     }
     const rescans = settled.filter((result) => result === null).length;
     console.log(`[quarantine] status=scan-batch metric=quarantine_scan_batch files=${items.length} settled=${items.length - rescans} rescans=${rescans} ms=${Math.max(0, Math.round(performance.now() - started))}`);
@@ -2814,7 +2815,7 @@ function assertVmSession(session: SandboxSession, plan: CommandPlan): void {
   if (refusal === null) return;
   console.error(
     `[parser-sandbox] status=refused provider=${JSON.stringify(session.providerId)} location=${session.isolation.location} reason=no-vm-boundary ` +
-      `binary=${JSON.stringify(path.basename(plan.binary))} detail=${JSON.stringify(refusal instanceof Error ? refusal.message : String(refusal))}`,
+      `binary=${JSON.stringify(path.basename(plan.binary))} detail=${formatLogError(refusal)}`,
   );
   const policy = refusal instanceof SandboxPolicyError ? refusal : new SandboxPolicyError(refusal instanceof Error ? refusal.message : String(refusal));
   // The worker's wiring, never the document: no strike (afterCommand unset), and the watching stage cannot swallow it.

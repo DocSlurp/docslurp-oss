@@ -4,6 +4,7 @@
  * tooling, and the vision stage's own per-image model call (usage ledger, cost, privacy gate).
  */
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import { assertLocalCliReaderAllowed } from "../../lib/vm-only-parsing.js";
 import { randomUUID } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
@@ -294,11 +295,11 @@ export function createProductionExecutorDeps(input: ProductionExecutorDepsInput)
       } catch (error) {
         if (signal?.aborted) throw error;
         if (mode === "vm" || mode === "local") {
-          console.error(`[ocr] page=${pageNumber} router OCR failed in the ${mode} boundary: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}`);
+          console.error(`[ocr] page=${pageNumber} router OCR failed in the ${mode} boundary: ${formatLogError(error)}`);
           throw new OcrBoundaryFailure(`OCR of page ${pageNumber} failed in the ${mode} boundary`, { cause: error });
         }
         if (!(error instanceof OcrRefusedError)) throw error;
-        console.error(`[ocr] page=${pageNumber} router OCR refused (${error.reason}): ${error.message}`);
+        console.error(`[ocr] page=${pageNumber} router OCR refused (${error.reason}): ${formatLogError(error)}`);
         return { text: "", latencyMs: Date.now() - started, model: OCR_MODEL };
       }
       try {

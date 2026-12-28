@@ -35,6 +35,7 @@
  * rebuilds tables from its own parse5 allow-list; artifacts are served as text/markdown or under `default-src 'none'`;
  * the SDK widget uses textContent). Do not describe or rely on this pass as a general HTML sanitizer.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -665,7 +666,7 @@ export function renderVisionTablePages(
       return renderPage(text, results[index] as VisionTablePageResult, stats, textLayers?.[index]);
     } catch (error) {
       if (!(error instanceof InvalidResult)) throw error;
-      console.error(`[vision-tables] invalid guest result page-index=${index} reason=${error.message}; table tags escaped`);
+      console.error(`[vision-tables] invalid guest result page-index=${index} reason=${formatLogError(error)}; table tags escaped`);
       stats.escapedPages += 1;
       return escapeVisionTableTags(text);
     }
@@ -809,7 +810,7 @@ export async function readVisionRegionTable(
     };
   } catch (error) {
     if (!(error instanceof InvalidResult)) throw error;
-    console.error("[vision-tables] invalid region table rows; table refused");
+    console.error("[vision-tables] invalid region table rows; table refused", formatLogError(error));
     return refuse("invalid-rows");
   }
 }
@@ -866,7 +867,7 @@ export async function sanitizeVisionPageTables(
       batch.forEach(({ index }, i) => { out[index] = rendered[i]!; });
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      fallback(batch, `parser VM failed: ${error instanceof Error ? error.message : String(error)}`);
+      fallback(batch, `parser VM failed: ${formatLogError(error)}`);
     } finally {
       stats.vmMs += Date.now() - started;
       stats.vmCalls += 1;

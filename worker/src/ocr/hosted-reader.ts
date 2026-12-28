@@ -8,6 +8,7 @@
  * by signature and size only), and a hosted-mode image is the stored file as uploaded. Neither is a substitute for a
  * missing VM: escalation only follows a VM (or self-hosted) read, and hosted mode is its own operator setting.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { admitAutomaticCall, ladderForbidsVision, DEFAULT_OCR_ESCALATION_MODEL, isAutomaticSelectionDenied, ocrEscalationAutomaticRoute, ocrEscalationRoutes, prepareAutomaticCallPrices, reportAutomaticCallOutcome, switchDisabled, type OcrEscalationRoute } from "@docslurp/shared";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
@@ -278,7 +279,7 @@ export function createHostedOcrReader(args: {
             if (failed.some((event) => event !== null)) await persist("failed", null, candidate.route.model, failed);
             const stop = findVisionGuardStop(error);
             if (stop?.reason === "document-page-limit" || stop?.reason === "document-attempt-limit") {
-              console.warn(`[ocr] ${purpose} budget spent document=${page.documentId} page=${page.pageNumber} max=${maxPages}`);
+              console.warn(`[ocr] ${purpose} budget spent document=${page.documentId} page=${page.pageNumber} max=${maxPages}`, formatLogError(error));
               throw new HostedOcrSkipped("budget", `${purpose} page budget spent for this document`);
             }
             if (stop) throw new HostedOcrSkipped("guard", toMessage(error));
@@ -323,7 +324,7 @@ export function createHostedOcrReader(args: {
           // The route's own timeout fired (not the caller's abort): the request was sent and may have been billed. No
           // fall-through to the next reader (it would read and bill the page again); the page keeps its first read.
           if (routeTimeout?.aborted && !signal?.aborted) {
-            console.warn(`[ocr] ${purpose} reader=${candidate.route.optionId} document=${page.documentId} page=${page.pageNumber} timed out (possibly billed)`);
+            console.warn(`[ocr] ${purpose} reader=${candidate.route.optionId} document=${page.documentId} page=${page.pageNumber} timed out (possibly billed)`, formatLogError(error));
             recordPoolFailover("ocr", candidate.memberId, null, "timeout");
             // The possible charge stays visible: a usage event of unknown cost, flagged, on the route that was sent.
             const unknown = state.usageLedger.enqueue({
@@ -342,7 +343,7 @@ export function createHostedOcrReader(args: {
           // A refusal after an attempt of this reader was served and billed (its output rejected, then the retry refused):
           // that read happened, so the page is not read again by the next reader; it fails like any rejected read.
           if (findVisionBilledUsage(error) || findVisionOutputRejected(error)) throw error;
-          console.warn(`[ocr] ${purpose} reader=${candidate.route.optionId} document=${page.documentId} page=${page.pageNumber} no host under its price ceiling`);
+          console.warn(`[ocr] ${purpose} reader=${candidate.route.optionId} document=${page.documentId} page=${page.pageNumber} no host under its price ceiling`, formatLogError(error));
           // Nothing was billed: a routing refusal is a failover, never a breaker failure (the guard handed it back).
           recordPoolFailover("ocr", candidate.memberId, candidates[index + 1]?.memberId ?? null, "routing");
           if (index === candidates.length - 1) throw new HostedOcrSkipped("margin", `${purpose}: no host can serve the read under its price ceiling`);

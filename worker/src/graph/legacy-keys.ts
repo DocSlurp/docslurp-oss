@@ -13,6 +13,7 @@
  * rebuild the user asks for still re-extracts them properly. It is idempotent and runs once per project per
  * worker process, before the first graph write (`replaceDocumentGraph`).
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Sql } from "postgres";
 
 import { graphEdgeEndpoints, normalizeName } from "./extract.js";
@@ -161,7 +162,7 @@ export function healLegacyGraphKeysOnce(sql: Client, projectId: string): Promise
       return legacy?.legacy ? await healLegacyGraphKeys(sql, projectId) : null;
     })().catch((error: unknown) => {
       healed.delete(projectId);
-      console.warn(`[graph] legacy key heal failed project=${projectId}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+      console.warn(`[graph] legacy key heal failed project=${projectId}: ${formatLogError(error)}`);
       return null;
     });
     healed.set(projectId, pending);

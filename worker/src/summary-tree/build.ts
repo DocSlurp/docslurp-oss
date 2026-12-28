@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 import { SUMMARY_TREE_BUILD_HEARTBEAT_MS, SUMMARY_TREE_BUILD_STALE_MS, SUMMARY_TREE_CORRECTED_SKIP_REASON, summaryTreeNodeCap, type SummaryRow, type SummaryTreeSkipReason } from "@docslurp/shared";
 import type { Sql } from "postgres";
@@ -463,7 +464,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
       console.log(`[summary-tree] document=${documentId} removed=build-leftovers standing=${standing} artifacts=${keys.length}`);
     } catch (error) {
       // The error's name only. The queued removal does it again.
-      console.warn(`[summary-tree] document=${documentId} removal=queued standing=${standing} error=${error instanceof Error ? error.name : "error"}`);
+      console.warn(`[summary-tree] document=${documentId} removal=queued standing=${standing} error=${formatLogError(error)}`);
     }
   };
 
@@ -1044,7 +1045,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
     if (error instanceof StaleExecutionError || deps.stopReason?.() === "run-replaced") {
       await deps.flushUsage?.().catch((flushError: unknown) => {
         if (!(flushError instanceof StaleExecutionError)) {
-          console.warn(`[summary-tree] document=${documentId} stale-usage-settlement-failed error=${flushError instanceof Error ? flushError.name : "error"}`);
+          console.warn(`[summary-tree] document=${documentId} stale-usage-settlement-failed error=${formatLogError(flushError)}`);
         }
       });
       throw error instanceof StaleExecutionError ? error : new StaleExecutionError();
@@ -1078,7 +1079,7 @@ export async function buildDocumentSummaryTree(deps: SummaryTreeBuildDeps, input
         stats.summaryTreeStatus = "partial";
         stats.summaryTreeReason = reason;
       } catch (stateError) {
-        console.warn(`[summary-tree] document=${documentId} state=building-left reason=${reason} error=${stateError instanceof Error ? stateError.name : "error"}`);
+        console.warn(`[summary-tree] document=${documentId} state=building-left reason=${reason} error=${formatLogError(stateError)}`);
       }
     }
     await deps.flushUsage?.().catch(() => undefined);

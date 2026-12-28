@@ -127,3 +127,10 @@ it("scrubs credentials and Postgres literals from recorded errors", async () => 
   expect(JSON.stringify(pgEvent)).not.toContain("my-secret-doc-name");
 });
 
+
+it("preserves the original dependency rejection even if its name getter throws", async () => {
+  const { withDependencySpan } = await import("../telemetry.js");
+  const original = Object.defineProperty(new Error("original"), "name", { get() { throw new Error("getter"); } });
+  const caught = await withDependencySpan("lookup", {}, async () => { throw original; }).catch(error => error);
+  expect(caught === original).toBe(true);
+});

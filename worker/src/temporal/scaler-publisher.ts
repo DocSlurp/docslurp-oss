@@ -16,6 +16,7 @@
  * recovery, stays awake for exactly as long as there is work.
  */
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   TargetHold,
   formatWorkerScalerMetricLines,
@@ -89,7 +90,7 @@ export class ScalerPublisher {
     try {
       work = hasWork(await this.snapshot());
     } catch (error) {
-      console.warn(`[scaler] demand read failed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[scaler] demand read failed: ${formatLogError(error)}`);
       return { work: false, pinged: false };
     }
     const url = this.deps.keepAliveUrl?.trim();
@@ -102,7 +103,7 @@ export class ScalerPublisher {
       const now = this.now();
       if (now - this.lastKeepAliveError > 10 * 60_000) {
         this.lastKeepAliveError = now;
-        console.warn(`[scaler] app keep-alive ${url} failed: ${error instanceof Error ? error.message : String(error)}`);
+        console.warn(`[scaler] app keep-alive ${url} failed: ${formatLogError(error)}`);
       }
       return { work, pinged: false };
     }

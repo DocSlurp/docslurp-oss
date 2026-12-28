@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -336,12 +337,12 @@ async function withLanceLease<T>(
       await delay(Math.round(LANCE_LEASE_POLL_MS * (0.5 + Math.random())));
     }
   } catch (error) {
-    console.warn(`[lancedb-queue] ${what} proceeds without its lease table=${target.table} reason=${errorText(error)}`);
+    console.warn(`[lancedb-queue] ${what} proceeds without its lease table=${target.table} reason=${errorText(error)}`, formatLogError(error));
   }
   if (!held) return await work();
   const renew = setInterval(() => {
     void Promise.resolve(lease.renew())
-      .catch((error) => console.warn(`[lancedb-queue] ${what} lease renew failed table=${target.table}: ${errorText(error)}`));
+      .catch((error) => console.warn(`[lancedb-queue] ${what} lease renew failed table=${target.table}: ${errorText(error)}`, formatLogError(error)));
   }, Math.max(1_000, Math.floor(ttlMs / 3)));
   renew.unref?.();
   try {
@@ -349,7 +350,7 @@ async function withLanceLease<T>(
   } finally {
     clearInterval(renew);
     await Promise.resolve(lease.release()).catch((error) =>
-      console.warn(`[lancedb-queue] ${what} lease release failed table=${target.table}: ${errorText(error)}`));
+      console.warn(`[lancedb-queue] ${what} lease release failed table=${target.table}: ${errorText(error)}`, formatLogError(error)));
   }
 }
 
@@ -593,7 +594,7 @@ export class LanceDbWriteQueue {
     const renew = setInterval(() => {
       this.renewWriteLease(tableKey, holder)
         .then((alive) => { if (!alive) leaseLost = true; })
-        .catch((error) => console.warn(`[lancedb-queue] lease renew failed table=${table}: ${errorText(error)}`));
+        .catch((error) => console.warn(`[lancedb-queue] lease renew failed table=${table}: ${errorText(error)}`, formatLogError(error)));
     }, Math.max(1_000, Math.floor(this.settings.leaseTtlMs / 3)));
     renew.unref?.();
     try {
@@ -636,7 +637,7 @@ export class LanceDbWriteQueue {
     } finally {
       clearInterval(renew);
       await this.releaseWriteLease(tableKey, holder).catch((error) =>
-        console.warn(`[lancedb-queue] lease release failed table=${table}: ${errorText(error)}`));
+        console.warn(`[lancedb-queue] lease release failed table=${table}: ${errorText(error)}`, formatLogError(error)));
     }
     return { batches, documents };
   }
@@ -683,7 +684,7 @@ export class LanceDbWriteQueue {
           await this.recordFailure(group[0]!.row, error);
         } else {
           // Isolate a poison document: write the batch one document at a time.
-          console.warn(`[lancedb-queue] batch write failed table=${table} documents=${group.length}; retrying per document: ${errorText(error)}`);
+          console.warn(`[lancedb-queue] batch write failed table=${table} documents=${group.length}; retrying per document: ${errorText(error)}`, formatLogError(error));
           for (const item of group) {
             try {
               await write([item]);
@@ -756,7 +757,7 @@ export class LanceDbWriteQueue {
     const renew = setInterval(() => {
       this.sql`update vector_index_tables set maint_expires_at = now() + (${ttlMs} * interval '1 millisecond')
                where table_key = ${tableKey} and maint_holder = ${holder}`
-        .catch((error) => console.warn(`[lancedb-queue] maintenance lease renew failed table=${table}: ${errorText(error)}`));
+        .catch((error) => console.warn(`[lancedb-queue] maintenance lease renew failed table=${table}: ${errorText(error)}`, formatLogError(error)));
     }, Math.max(5_000, Math.floor(ttlMs / 3)));
     renew.unref?.();
     let result: LanceDbMaintenanceResult;

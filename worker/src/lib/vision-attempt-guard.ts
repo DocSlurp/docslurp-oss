@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 import type { PageMode } from "@docslurp/shared";
 
@@ -686,7 +687,7 @@ async function writeOverrunWithRetry(backend: VisionAttemptBackend, request: Vis
     } catch (error) {
       console.error(
         `[vision-guard] run=${request.runId} overrun reconciliation failed ticket=${request.ticketId} attempt=${attempt + 1}/${delays.length + 1}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
+          `${formatLogError(error)}`,
       );
       if (attempt >= delays.length) return null;
       await new Promise<void>((resolve) => setTimeout(resolve, delays[attempt]));
@@ -854,7 +855,7 @@ export class VisionRunGuard {
     try {
       await this.backend.release({ runId: this.run.id, target, ticketId });
     } catch (error) {
-      console.warn(`[vision-guard] run=${this.run.id} release failed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[vision-guard] run=${this.run.id} release failed: ${formatLogError(error)}`);
     }
   }
 
@@ -868,7 +869,7 @@ export class VisionRunGuard {
       });
     } catch (error) {
       // Unsettled requests stay counted as uncharged: stricter, never looser.
-      console.warn(`[vision-guard] run=${this.run.id} settle failed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[vision-guard] run=${this.run.id} settle failed: ${formatLogError(error)}`);
     }
   }
 }

@@ -65,9 +65,10 @@ describe("deterministic chart extraction: parser VM boundary", () => {
     vi.stubEnv("NODE_ENV", "production");
     await withInput(genericBar(["a", "b"], [1, 2], 4), async (input) => {
       const logs: string[] = [];
-      const run = vi.fn(async () => { throw new Error("no parser VM provider (secret-token-123)"); });
+      const run = vi.fn(async () => { throw new Error("no parser VM provider (token=secret-token-123)"); });
       await expect(extractDeterministicVisualsFile({ inputPath: input, kind: "svg", runner: { run } as never, log: (m) => logs.push(m) })).rejects.toThrow(/guest-unavailable/);
       expect(logs.join("\n")).toContain("reason=guest-unavailable");
+      expect(logs.join("\n")).toContain("no parser VM provider");
       expect(logs.join("\n")).not.toContain("secret-token-123");
     });
   });

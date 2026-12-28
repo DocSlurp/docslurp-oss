@@ -66,7 +66,7 @@ describe("KeyedTaskPool", () => {
     const log = vi.fn();
     const pool = new KeyedTaskPool({ concurrency: 1, log });
     await expect(pool.request("t", async () => { throw new Error("commit conflict"); })).resolves.toBeUndefined();
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("task failed key=t: commit conflict"));
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/task failed key=t: .*"message":"commit conflict"/));
     let ran = false;
     await pool.request("t", async () => { ran = true; });
     expect(ran).toBe(true);

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomBytes, randomUUID } from "node:crypto";
 import { pricing } from "@docslurp/shared";
 import { recordUnrecordedUsageTelemetry } from "@docslurp/shared/observability";
@@ -683,7 +684,7 @@ function recordModalPlatformUsage(build: UsageEvent | (() => UsageEvent), reason
   try {
     event = typeof build === "function" ? build() : build;
   } catch (error) {
-    console.warn(`[sandbox-usage] provider=modal status=platform reason=${reason} unpriced=${error instanceof Error ? error.message.slice(0, 120) : "error"}`);
+    console.warn(`[sandbox-usage] provider=modal status=platform reason=${reason} unpriced=${formatLogError(error)}`);
     return;
   }
   const cents = Number(event.metadata?.providerCostCents ?? 0);
@@ -881,7 +882,7 @@ export async function buildScannerSnapshot(
     console.log(`[parser-sandbox] provider=modal status=scanner-snapshot-built signature_version=${spec.expectedVersion} signature_set=${spec.signatureSetHash.slice(0, 16)} build_ms=${Date.now() - started} ${steps.join(" ")}`);
     return { snapshot, listing: jobRootsListingDigest(after) };
   } catch (error) {
-    console.error(`[parser-sandbox] provider=modal status=scanner-snapshot-failed signature_set=${spec.signatureSetHash.slice(0, 16)} ${steps.join(" ")}: ${safeMessage(config, error)}`);
+    console.error(`[parser-sandbox] provider=modal status=scanner-snapshot-failed signature_set=${spec.signatureSetHash.slice(0, 16)} ${steps.join(" ")}: ${safeMessage(config, formatLogError(error))}`);
     if (!vm && createRequest) {
       // A transport failure can hide a VM Modal made. Both late arrival and
       // lookup try to stop it, and a missing name leaves its lease held.
@@ -919,7 +920,7 @@ async function terminateBuildVm(sdk: ModalSdk, config: ModalConfig, vm: import("
     await stopVm(new sdk.Sandbox(fresh, vm.sandboxId), !!config.workspaceAdmission);
     return true;
   } catch (error) {
-    console.error(`[parser-sandbox] provider=modal status=scanner-build-terminate-unconfirmed: ${safeMessage(config, error)}; its lifetime bound still applies`);
+    console.error(`[parser-sandbox] provider=modal status=scanner-build-terminate-unconfirmed: ${safeMessage(config, formatLogError(error))}; its lifetime bound still applies`);
     return false;
   } finally {
     fresh?.close();
@@ -928,7 +929,7 @@ async function terminateBuildVm(sdk: ModalSdk, config: ModalConfig, vm: import("
 
 function meterBuildVm(config: ModalConfig, onUsage: (event: UsageEvent | undefined) => void, wallSeconds: number): void {
   try { onUsage(buildModalUsageEvent(config, "scanner-snapshot-build", wallSeconds)); }
-  catch (error) { console.error(`[sandbox-usage] provider=modal status=unrecorded reason=meter-failed kind=scanner-build: ${safeMessage(config, error)}`); }
+  catch (error) { console.error(`[sandbox-usage] provider=modal status=unrecorded reason=meter-failed kind=scanner-build: ${safeMessage(config, formatLogError(error))}`); }
 }
 
 /**
@@ -1016,7 +1017,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       console.log(`[parser-sandbox] provider=modal status=scanner-snapshot-shared metric=scanner_registry_hit age_s=${Math.round((Date.now() - record.builtAt) / 1000)} partition=${scannerRegistryPartition(key).slice(0, 12)}`);
       return { snapshot, listing: record.listing };
     } catch (error) {
-      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=lookup: ${safeMessage(config, error)}; building locally`);
+      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=lookup: ${safeMessage(config, formatLogError(error))}; building locally`);
       return undefined;
     }
   }
@@ -1027,7 +1028,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       const queue = await withDeadline(client.queues.fromName(config.scannerRegistry, { createIfMissing: true }), 10_000);
       await withDeadline(queue.put(scannerRegistryRecord(config.scannerRegistryKey, config.scannerRegistryScope ?? config.scannerRegistry, key, built.snapshot.snapshotId, built.listing), { partition: scannerRegistryPartition(key), partitionTtlMs: SCANNER_REGISTRY_TTL_MS, timeoutMs: 5_000 }), 10_000);
     } catch (error) {
-      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=publish: ${safeMessage(config, error)}`);
+      console.warn(`[parser-sandbox] provider=modal status=scanner-registry-unavailable op=publish: ${safeMessage(config, formatLogError(error))}`);
     }
   }
 
@@ -1139,7 +1140,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       await stopVm(new entry.sdk.Sandbox(fresh, entry.sandboxId), !!entry.workspaceLease);
       stopped = true;
     } catch (error) {
-      console.warn(`[parser-sandbox] provider=modal status=parked-vm-terminate-unconfirmed reason=${reason}: ${safeMessage(entry.config, error)}`);
+      console.warn(`[parser-sandbox] provider=modal status=parked-vm-terminate-unconfirmed reason=${reason}: ${safeMessage(entry.config, formatLogError(error))}`);
     } finally {
       fresh.close();
     }
@@ -1229,7 +1230,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       } finally {
         // A slow terminate never decides the probe: close() has asked Modal to stop the VM (and retried with a fresh client),
         // and the probe VM's short lifetime ends it otherwise.
-        await session?.close().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal probe VM terminate: ${safeMessage(config, error)}`));
+        await session?.close().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal probe VM terminate: ${safeMessage(config, formatLogError(error))}`));
       }
     },
     async drain() {
@@ -1282,7 +1283,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           await stopVm(new sdk.Sandbox(cleanupClient, created.sandboxId), !!config.workspaceAdmission);
           return true;
         }
-        catch { console.warn("[parser-sandbox] late VM cleanup failed; provider lifetime limit remains enforced"); return false; }
+        catch (caughtError) { console.warn("[parser-sandbox] late VM cleanup failed; provider lifetime limit remains enforced", formatLogError(caughtError)); return false; }
         finally { if (cleanupClient !== client) cleanupClient.close(); }
       }
 
@@ -1509,7 +1510,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
           try {
             adopted = await withDeadline(client.sandboxes.fromId(entry.sandboxId), 10_000);
           } catch (error) {
-            console.warn(`[parser-sandbox] provider=modal status=parked-vm-reattach-failed activity=${context.activityId}: ${safeMessage(config, error)}`);
+            console.warn(`[parser-sandbox] provider=modal status=parked-vm-reattach-failed activity=${context.activityId}: ${safeMessage(config, formatLogError(error))}`);
             void terminateParked(entry, "reattach-failed", vmBudget);
             return false;
           }
@@ -1521,7 +1522,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             const proc = await adopted.exec(resetArgv(parserJobRoots()), { timeoutMs: RESET_DEADLINE_MS });
             wiped = (await withDeadline(proc.wait(), RESET_DEADLINE_MS + 5_000)) === 0;
           } catch (error) {
-            console.warn(`[parser-sandbox] provider=modal status=parked-vm-wipe-failed activity=${context.activityId}: ${safeMessage(config, error)}`);
+            console.warn(`[parser-sandbox] provider=modal status=parked-vm-wipe-failed activity=${context.activityId}: ${safeMessage(config, formatLogError(error))}`);
           }
           if (!wiped || sandbox || creating || lane.dead || closed) { void terminateParked(entry, wiped ? "adopt-abandoned" : "wipe-failed", vmBudget); return false; }
           if (holdsToken) vmBudget.release(); // the parked VM brings its own token
@@ -1599,7 +1600,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               }
             }
           } catch (error) {
-            console.error(`[sandbox-usage] provider=modal status=unrecorded reason=meter-failed activity=${context.activityId}: ${safeMessage(config, error)}`);
+            console.error(`[sandbox-usage] provider=modal status=unrecorded reason=meter-failed activity=${context.activityId}: ${safeMessage(config, formatLogError(error))}`);
           }
         }
 
@@ -1612,10 +1613,10 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
               if (!workspaceLease || !(await terminateLate(orphan, true))) throw error;
             }
             await workspaceLease?.release();
-            console.error(`[parser-sandbox] provider=modal status=orphan-vm-terminated activity=${context.activityId} after a failed create: ${safeMessage(config, createError)}`);
+            console.error(`[parser-sandbox] provider=modal status=orphan-vm-terminated activity=${context.activityId} after a failed create: ${safeMessage(config, formatLogError(createError))}`);
           } catch (lookup) {
             if (typeof sdk.NotFoundError === "function" && lookup instanceof sdk.NotFoundError) return;
-            console.warn(`[parser-sandbox] provider=modal status=orphan-vm-lookup-failed activity=${context.activityId}: ${safeMessage(config, lookup)}`);
+            console.warn(`[parser-sandbox] provider=modal status=orphan-vm-lookup-failed activity=${context.activityId}: ${safeMessage(config, formatLogError(lookup))}`);
           }
         }
 
@@ -1720,7 +1721,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 const volume = await withDeadline(client.volumes.fromName(config.clamDefinitionsVolume), 10_000);
                 clamMount = { hash, volume: volume.withMountOptions({ readOnly: true, subPath: `/${hash}` }) };
               } catch (error) {
-                console.warn(`[parser-sandbox] provider=modal status=clam-volume-unavailable; staging signatures per VM: ${safeMessage(config, error)}`);
+                console.warn(`[parser-sandbox] provider=modal status=clam-volume-unavailable; staging signatures per VM: ${safeMessage(config, formatLogError(error))}`);
               }
             }
             const ownSnapshot = scanner
@@ -1756,7 +1757,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 // through the existing orphan teardown and cannot start another VM under this worker token.
                 if (!clamMount || closed || lane.dead || typeof sdk.NotFoundError !== "function" || !(error instanceof sdk.NotFoundError)) throw error;
                 clamMount = undefined;
-                console.warn("[parser-sandbox] provider=modal status=clam-volume-mount-missing; staging signatures per VM");
+                console.warn("[parser-sandbox] provider=modal status=clam-volume-mount-missing; staging signatures per VM", formatLogError(error));
                 return createPlainVm();
               });
             const createRequest = workspaceLease ? workspaceLease.runCreate(start) : start();
@@ -1889,7 +1890,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             const killer = await sandbox!.exec(killArgv(control), { timeoutMs: KILL_SETTLE_MS });
             await killer.wait();
           } catch (error) {
-            console.warn(`[parser-sandbox] provider=modal kill failed: ${safeMessage(config, error)}`);
+            console.warn(`[parser-sandbox] provider=modal kill failed: ${safeMessage(config, formatLogError(error))}`);
           }
           let timer: NodeJS.Timeout | undefined;
           await Promise.race([
@@ -1943,7 +1944,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             } catch (error) {
               // Partial outputs that could not be removed must never reach a later command's download: the VM is
               // terminated instead, and the next command gets a fresh one (recheck Q #8).
-              console.error(`[parser-sandbox] provider=modal discard failed; terminating the VM: ${safeMessage(config, error)}`);
+              console.error(`[parser-sandbox] provider=modal discard failed; terminating the VM: ${safeMessage(config, formatLogError(error))}`);
               pendingDiscards.length = 0;
               await terminate().catch(() => {});
             }
@@ -1962,7 +1963,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             const proc = await sandbox!.exec(KILL_PARSER_USER_ARGV, { timeoutMs: KILL_SETTLE_MS * 3 });
             code = await withDeadline(proc.wait(), KILL_SETTLE_MS * 3 + 5_000);
           } catch (error) {
-            console.error(`[parser-sandbox] provider=modal leftover kill failed: ${safeMessage(config, error)}`);
+            console.error(`[parser-sandbox] provider=modal leftover kill failed: ${safeMessage(config, formatLogError(error))}`);
             // A kill that ran out of time, Modal's exec timeout or our own deadline, was held up inside the VM (a stopped
             // or flooding leftover): that is the job's (council X #2), never a transport error.
             if (!isExecTimeout(sdk, error) && !isControlDeadline(error)) transport = error;
@@ -2005,7 +2006,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
             const proc = await sandbox!.exec(resetArgv(parserJobRoots(), keep), { timeoutMs: RESET_DEADLINE_MS });
             code = await withDeadline(proc.wait(), RESET_DEADLINE_MS + 5_000);
           } catch (error) {
-            console.error(`[parser-sandbox] provider=modal reset failed: ${safeMessage(config, error)}`);
+            console.error(`[parser-sandbox] provider=modal reset failed: ${safeMessage(config, formatLogError(error))}`);
             // A wipe that outlives its deadline (a command that left millions of files) is that command's doing (council
             // X #2): it must not pass for a transport error and dodge the strike.
             if (isExecTimeout(sdk, error) || isControlDeadline(error)) overran = true;
@@ -2341,7 +2342,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
       const pendingReaps = new Set<Promise<void>>();
       function reap(lane: Lane, park = true): Promise<void> {
         const terminated = park && lane.park() ? Promise.resolve()
-          : lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal idle VM terminate: ${safeMessage(config, error)}`));
+          : lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal idle VM terminate: ${safeMessage(config, formatLogError(error))}`));
         // settle() awaits these too, so a reaped VM's last metered stretch lands before the stage's checkpoint.
         pendingReaps.add(terminated);
         void terminated.finally(() => pendingReaps.delete(terminated));
@@ -2517,7 +2518,7 @@ export function createModalProvider(loadSdk: () => Promise<ModalSdk>): ParserSan
                 console.log(`[parser-sandbox] provider=modal status=scanner-vm-recycled metric=scanner_vm_recycled reason=${recycle} lane=${lane.id} activity=${context.activityId}`);
                 // Marked dead at once; the terminate is not awaited, so the verdict and the lane are not held (council #602 r3 L-6).
                 // Tracked, so settle() and close() wait for it before the client closes (council #602 r4 L-1).
-                const stopping = lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal scanner VM terminate: ${safeMessage(config, error)}`));
+                const stopping = lane.terminate().catch((error: unknown) => console.warn(`[parser-sandbox] provider=modal scanner VM terminate: ${safeMessage(config, formatLogError(error))}`));
                 pendingReaps.add(stopping);
                 void stopping.finally(() => pendingReaps.delete(stopping));
               }

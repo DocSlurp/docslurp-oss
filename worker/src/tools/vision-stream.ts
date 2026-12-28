@@ -8,6 +8,7 @@
  * `[ai-usage]` line) and summed into the returned totals, so a discarded attempt
  * is still billed honestly; the caller logs the single `[ai-usage]` total.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { applyOpenRouterProviderPolicy, CHINA_PROVIDER_SLUGS, currentOpenRouterProviderPolicy, readPromptCacheTokens, readProviderCharge, resolveOpenRouterUsage } from "@docslurp/shared";
 
 import { fetchWithProviderRetry, isRoutingExclusion, ProviderRoutingExclusionError, readBoundedResponseBody } from "../lib/provider-retry.js";
@@ -524,8 +525,8 @@ function parseJsonAttempt(body: string, status: number, guardTranscription = fal
   let payload: Record<string, any>;
   try {
     payload = JSON.parse(body) as Record<string, any>;
-  } catch {
-    console.warn(`[provider-error] label="vision response" code=invalid-json status=${status} detail=${JSON.stringify(body.replace(/\s+/g, " ").slice(0, 500))}`);
+  } catch (caughtError) {
+    console.warn(`[provider-error] label="vision response" code=invalid-json status=${status} detail=${JSON.stringify(body.replace(/\s+/g, " ").slice(0, 500))}`, formatLogError(caughtError));
     throw new Error("vision response was not valid JSON");
   }
   attempt.id = readRemoteLabel(payload.id);
@@ -782,7 +783,7 @@ async function attachGenerationReceipt(args: GuardedCompletionArgs, attempt: Vis
       prompt_tokens: receipt.inputTokens, completion_tokens: receipt.outputTokens, generation_receipt: true };
     attempt.provider = readRemoteLabel(receipt.metadata.providerName) ?? attempt.provider;
   } catch (error) {
-    console.warn(`[vision-stream] model=${args.model} generation=${attempt.id} receipt lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[vision-stream] model=${args.model} generation=${attempt.id} receipt lookup failed: ${formatLogError(error)}`);
   }
 }
 
@@ -802,7 +803,7 @@ async function observeUsage(args: GuardedCompletionArgs, attempt: VisionAttempt 
   try {
     await args.gate.observed({ inputTokens, outputTokens, ...(charge.costCents !== undefined ? { costCents: charge.costCents } : {}), servedProvider: attempt.provider });
   } catch (error) {
-    console.warn(`[vision-weight] usage check failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[vision-weight] usage check failed: ${formatLogError(error)}`);
   }
 }
 
@@ -870,11 +871,11 @@ export async function runGuardedChatCompletion(args: GuardedCompletionArgs): Pro
           logAttempt(summary, args.model);
         }
         // Endpoint rejects or fails streaming before the first chunk: one non-streaming retry of the same attempt.
-        console.warn(`[vision-stream] streaming unavailable (${error.message}); retrying without streaming`);
+        console.warn(`[vision-stream] streaming unavailable (${formatLogError(error)}); retrying without streaming`);
         streaming = false;
         attempt = await runAttempt(current, body, false, log);
         if (error instanceof StreamUnsupportedError && noteStreamingUnsupported(streamingKey(args), error.status)) {
-          console.warn(`[vision-stream] model=${args.model} streaming unsupported by this endpoint (${error.status}); non-streaming for ${STREAM_MEMO_TTL_MS / 60_000} min in this process`);
+          console.warn(`[vision-stream] model=${args.model} streaming unsupported by this endpoint (${error.status}); non-streaming for ${STREAM_MEMO_TTL_MS / 60_000} min in this process`, formatLogError(error));
         }
       }
     } catch (error) {

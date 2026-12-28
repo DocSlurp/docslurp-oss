@@ -12,6 +12,7 @@
 //
 // Disable with DOCSLURP_PYTHON_LAZY_INSTALL=false (e.g. air-gapped hosts).
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -309,7 +310,7 @@ export async function ensurePythonDistributions(
   if (!pending) {
     // Never let provisioning failures mask the command's original error.
     pending = installDistributions(wanted, options.venvBin).catch((error: unknown) => {
-      console.warn(`[python-deps] cannot install ${wanted.join(",")}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[python-deps] cannot install ${wanted.join(",")}: ${formatLogError(error)}`);
       return false;
     });
     attempted.set(key, pending);

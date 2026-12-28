@@ -122,11 +122,14 @@ describe("retryTransaction conflict logging", () => {
     expect(lines[1]).toMatch(/^\[db-retry\] checkpoint run=r1 attempt=2\/2 code=40P01 exhausted waits=/);
   });
 
-  it("keeps the retry line unchanged for an error with no conflict fields, and logs nothing for other errors", async () => {
+  it("includes the failure details for an error with no conflict fields, and logs nothing for other errors", async () => {
     const lines: string[] = [];
     let calls = 0;
     await retryTransaction("t", async () => { if (++calls < 2) throw pgError("40001"); return 1; }, { ...base, log: (line) => lines.push(line) });
-    expect(lines).toEqual(["[db-retry] t attempt=1/4 code=40001 retryInMs=20"]);
+    expect(lines).toHaveLength(1);
+    const [prefix, details] = lines[0]!.split(" error=");
+    expect(prefix).toBe("[db-retry] t attempt=1/4 code=40001 retryInMs=20");
+    expect(JSON.parse(details!)).toMatchObject({ code: "40001", message: "40001", stacktrace: expect.any(String) });
     lines.length = 0;
     await expect(retryTransaction("t", async () => { throw pgError("23505"); }, { ...base, log: (line) => lines.push(line) })).rejects.toBeDefined();
     expect(lines).toEqual([]);

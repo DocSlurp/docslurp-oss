@@ -23,6 +23,7 @@
  * usage ledger, which also writes the `[ai-usage]` log line.
  */
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import { poolHostRegion } from "@docslurp/shared";
 import { spawn } from "node:child_process";
 import {
@@ -358,7 +359,7 @@ export function createDecisionClient(options: DecisionClientOptions): DecisionCl
           options.onUsage?.(failed, { answers: {}, usage, latencyMs: Math.round(now() - at), costCents: cost.costCents, costSource: cost.costSource,
             model: failed.id, provider: served, request: { questions: asked, images: sent }, outcome: "failed" });
         } catch (error) {
-          console.warn(`[decision] failed-call usage not recorded: ${error instanceof Error ? error.message : String(error)}`);
+          console.warn(`[decision] failed-call usage not recorded: ${formatLogError(error)}`);
         }
       };
 

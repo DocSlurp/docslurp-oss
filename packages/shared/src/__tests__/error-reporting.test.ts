@@ -5,7 +5,7 @@ const setStatus = vi.hoisted(() => vi.fn());
 const setAttribute = vi.hoisted(() => vi.fn());
 vi.mock("@opentelemetry/api-logs", () => ({ logs: { getLogger: () => ({ emit }) } }));
 vi.mock("@opentelemetry/api", () => ({ trace: { getActiveSpan: () => ({ recordException, setStatus, setAttribute }) }, SpanStatusCode: { ERROR: 2 } }));
-import { exceptionDetails, isCancellation, reportException } from "../error-reporting.js";
+import { emitEventLog, exceptionDetails, isCancellation, reportException } from "../error-reporting.js";
 
 describe("exception reporting", () => {
   it("retains real nested causes and stacks in OTLP with credentials removed", () => {
@@ -15,7 +15,7 @@ describe("exception reporting", () => {
     reportException(error, { requestId: "request-123", runId: "run-456" });
     const event = emit.mock.calls.at(-1)![0];
     expect(event.attributes).toMatchObject({ requestId: "request-123", runId: "run-456", "exception.type": "Error", "exception.message": "Provider unavailable" });
-    expect(event.attributes["exception.causes"]).toContain("insufficient credits");
+    expect(JSON.parse(event.attributes["exception.details"]).cause.message).toContain("insufficient credits");
     expect(event.attributes["exception.stacktrace"]).toContain("error-reporting.test.ts");
     expect(JSON.stringify(event)).not.toMatch(/secret-value|secret-token/);
     expect(recordException).toHaveBeenCalled();
@@ -86,4 +86,22 @@ describe("exception reporting", () => {
       vi.restoreAllMocks();
     });
   });
+});
+
+it("survives throwing getters and keeps event JSON parseable", () => {
+  const error = Object.defineProperty(new Error("original"), "cause", { get() { throw new Error("getter"); } });
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  expect(() => reportException(error)).not.toThrow();
+  expect(() => emitEventLog("example", { cyclic, bigint: { n: 2n }, error: new Error("\u0001".repeat(4000)) })).not.toThrow();
+  const attributes = emit.mock.calls.at(-1)![0].attributes;
+  for (const key of ["cyclic", "bigint", "error"]) expect(() => JSON.parse(attributes[key])).not.toThrow();
+});
+
+it("masks credentials at the top level and inside event data", () => {
+  const secrets = { session_token: "TESTPASS", client_secret: "TESTPASS", secret_access_key: "TESTPASS", passwd: "TESTPASS" };
+  emitEventLog("test", { ...secrets, nested: secrets });
+  expect(JSON.stringify(emit.mock.calls.at(-1))).not.toContain("TESTPASS");
+  reportException(Object.assign(new Error("invalid row"), { detail: "Failing row contains (123, TESTPASS, abc)." }), secrets);
+  expect(JSON.stringify(emit.mock.calls.at(-1))).not.toContain("TESTPASS");
 });

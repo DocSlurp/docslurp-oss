@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { findProviderRetryableError } from "../lib/provider-retry.js";
 import { errorCauseCode, findOcrInfrastructureError, ocrInfrastructureExhausted, ocrOutageDegraded } from "../ocr/infrastructure-error.js";
 import { cleanOcrCheckpoint } from "../ocr/checkpoint.js";
@@ -283,7 +284,7 @@ export async function settleUsageAfterStaleExecution(state: WorkflowState, conte
   if (!state.store || state.usageLedger.pendingCount === 0) return;
   await state.store.flushSummaryUsage(state).catch((error: unknown) => {
     if (error instanceof StaleExecutionError) return;
-    console.warn(`[checkpoint-debug] ${context} late usage settle failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[checkpoint-debug] ${context} late usage settle failed: ${formatLogError(error)}`);
   });
 }
 
@@ -440,7 +441,7 @@ export async function runDocumentStage(
           // On the blamed document's own row for the stage it last ran (council X #1), never this document's stage name.
           const recorded = state.store
             ? await state.store.noteBlamedSandboxStrike(state, blamed).catch((error: unknown) => {
-              console.warn(`[checkpoint-debug] document=${blamed} blamed sandbox strike not recorded: ${error instanceof Error ? error.message : String(error)}`);
+              console.warn(`[checkpoint-debug] document=${blamed} blamed sandbox strike not recorded: ${formatLogError(error)}`);
               return null;
             })
             : null;
@@ -448,7 +449,7 @@ export async function runDocumentStage(
         }
         const strikes = (ownCommand || failure.blameDocumentId === document.id) && state.store
           ? await state.store.noteSandboxInfrastructureStrike(state, document.id, stageName).catch((error: unknown) => {
-            console.warn(`[checkpoint-debug] document=${document.id} stage=${stageName} sandbox strike not recorded: ${error instanceof Error ? error.message : String(error)}`);
+            console.warn(`[checkpoint-debug] document=${document.id} stage=${stageName} sandbox strike not recorded: ${formatLogError(error)}`);
             return 0;
           })
           : 0;
@@ -527,7 +528,7 @@ export async function runDocumentStage(
       // checkpoints: the loop's run loads them instead of reading every scanned page a second time, and deletes them when
       // it completes. Without this an Auto scan was read twice, the second time from scratch.
       if (!(stageName === "extract-markdown" && state.firstPassShard && state.firstPassExtractionDiffers)) await cleanOcrCheckpoint(state, document.id, stageName).catch(error => {
-        console.error(`[ocr] checkpoint-cleanup-failed document=${document.id} stage=${stageName} error=${String(error)}`);
+        console.error(`[ocr] checkpoint-cleanup-failed document=${document.id} stage=${stageName} error=${formatLogError(error)}`);
       });
       if (attempt.attempt > 1) recordStrategyOutcome(stageName, "recovered", runWorkload(state.run));
       return;
@@ -602,7 +603,7 @@ export async function runDocumentStage(
     if (state.store) {
       await state.store.updateProgress(state).catch((flushError: unknown) => console.warn(
         `[checkpoint-debug] document=${document.id} stage=${stageName} interrupted progress flush failed: ` +
-          `${flushError instanceof Error ? flushError.message : String(flushError)}`,
+          `${formatLogError(flushError)}`,
       ));
     }
     throw cause;

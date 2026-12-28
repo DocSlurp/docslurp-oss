@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { Context } from "@temporalio/activity";
 import type { ActivityInterceptorsFactory } from "@temporalio/worker";
 
@@ -28,7 +29,7 @@ export function createSandboxActivityInterceptor(
         try {
           assertTeardownBreakerClosed();
         } catch (error) {
-          console.error(`[worker-quarantine] status=refused-activity activity=${activityId} detail=${JSON.stringify((error as Error).message)}`);
+          console.error(`[worker-quarantine] status=refused-activity activity=${activityId} detail=${JSON.stringify((error as Error).message)}`, formatLogError(error));
           throw interruptionFailure(error);
         }
         const scope = new SandboxSessionScope(() => open(activityId));

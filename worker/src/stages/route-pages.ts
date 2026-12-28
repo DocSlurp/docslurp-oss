@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mkdtemp, rm } from "node:fs/promises";
 import { recordPipelineTelemetry } from "@docslurp/shared/observability";
 import { tmpdir } from "node:os";
@@ -220,7 +221,7 @@ export class RoutePagesStage implements Stage {
           } catch (error) {
             if (signal?.aborted || (error instanceof Error && error.message.startsWith("page-router-incomplete:"))) throw error;
             const message = error instanceof Error ? error.message : String(error);
-            console.warn(`[route-pages] document=${document.id} routing failed open: ${message}`);
+            console.warn(`[route-pages] document=${document.id} routing failed open: ${message}`, formatLogError(error));
             state.pendingPerformance.push({
               documentId: document.id,
               scope: "document",

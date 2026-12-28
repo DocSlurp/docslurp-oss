@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   LANCEDB_SUMMARIES_TABLE,
   resolveLanceDbConfig,
@@ -168,7 +169,7 @@ export async function ensureSummariesDocumentIndex(location: Pick<VectorLocation
     indexedSummariesTables.add(key);
     return created;
   } catch (error) {
-    console.warn(`[summary-tree] documentId index not built table=${location.table} error=${error instanceof Error ? error.name : "error"}`);
+    console.warn(`[summary-tree] documentId index not built table=${location.table} error=${formatLogError(error)}`);
     return false;
   }
 }

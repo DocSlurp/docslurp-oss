@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Stage } from "../pipeline/pipeline.js";
 import {
   DocumentStageError,
@@ -173,8 +174,7 @@ export class ExtractHtmlStage implements Stage {
               const message = error instanceof Error ? error.message : String(error);
               console.error(
                 `[extract-error] stage=${this.name} document=${document.id} ` +
-                  `message=${message} htmlUploaded=${htmlUploaded} partialArtifact=${partialArtifactUri || "none"}`,
-              );
+                  `message=${message} htmlUploaded=${htmlUploaded} partialArtifact=${partialArtifactUri || "none"}`, formatLogError(error));
               if (partialArtifactUri) {
                 throw new DocumentStageError(message, {
                   artifactUri: partialArtifactUri,

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 /**
  * Process-level pool for LanceDB table maintenance (optimize, index refresh, cleanup).
  *
@@ -145,7 +146,7 @@ export class KeyedTaskPool {
       .then(
         () => undefined,
         (error: unknown) => {
-          this.log(`[${this.name}] task failed key=${key}: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]}`);
+          this.log(`[${this.name}] task failed key=${key}: ${formatLogError(error)}`);
         },
       )
       .finally(() => {

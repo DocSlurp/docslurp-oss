@@ -197,7 +197,7 @@ describe("scanner session pool (warm reuse)", () => {
   it("a failed background build backs off exponentially (L2) and alerts after repeated failures", async () => {
     let now = 0;
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    const prepare = vi.fn(async () => { throw new Error("build failed"); });
+    const prepare = vi.fn(async () => { throw new Error("build failed api key=syntheticCredential"); });
     const { pool } = harness({ prepare, now: () => now, maxAgeMs: 3_600_000 });
     const a = pool.acquire(candidate("a"));
     const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -212,6 +212,8 @@ describe("scanner session pool (warm reuse)", () => {
     now = 60_000 + 120_000; pool.acquire(candidate("b", 2)); await settle();
     expect(prepare).toHaveBeenCalledTimes(3);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("failures=3"));
+    expect(error.mock.calls.flat().join(" ")).toContain("build failed");
+    expect(error.mock.calls.flat().join(" ")).not.toContain("syntheticCredential");
     error.mockRestore();
   });
 });

@@ -88,7 +88,7 @@ describe("auto scan page read reuse", () => {
     // Organization B's run reads the same document id and the same bytes: A's record placed at B's key is still refused.
     store.objects.set(pageReadReuseKey(docB, bindingB), store.objects.get(pageReadReuseKey(docA, bindingA))!);
     expect(await loadPageRead(store, docB, bindingB, "[test]")).toBeNull();
-    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/reuse record refused/));
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/reuse record refused/), expect.stringContaining('"message":'));
   });
 
   it("refuses a tampered or malformed record and reads the page again", async () => {

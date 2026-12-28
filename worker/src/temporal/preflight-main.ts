@@ -3,6 +3,7 @@
  * Exit 0 when the worker would start, 1 when a check refuses, 2 when the checks did not finish within
  * DOCSLURP_WORKER_PREFLIGHT_TIMEOUT_MS (default 120000). Never connects to Temporal or the database.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { runWorkerPreflight, WorkerPreflightError } from "./preflight.js";
 
 const timeoutMs = Number(process.env.DOCSLURP_WORKER_PREFLIGHT_TIMEOUT_MS ?? 120_000);
@@ -20,6 +21,6 @@ try {
   process.exit(0);
 } catch (error) {
   const step = error instanceof WorkerPreflightError ? error.step : "unknown";
-  console.error(`[worker-preflight] FAILED step=${step}: ${error instanceof Error ? error.message : String(error)}`);
+  console.error(`[worker-preflight] FAILED step=${step}: ${formatLogError(error)}`);
   process.exit(1);
 }

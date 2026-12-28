@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { pricing } from "@docslurp/shared";
 
 import { resolveActivityConcurrency } from "../concurrency.js";
@@ -168,7 +169,7 @@ export function attributeAfterWork(label: string, attribute: () => void): void {
   try {
     attribute();
   } catch (error) {
-    console.error(`[billing] status=attribution-failed step=${JSON.stringify(label)} error=${JSON.stringify(error instanceof Error ? error.message : String(error))}`);
+    console.error(`[billing] status=attribution-failed step=${JSON.stringify(label)} error=${formatLogError(error)}`);
   }
 }
 

@@ -9,28 +9,8 @@ import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 
-/** Scrub credentials without discarding the actionable cause or stack. */
-export function redactExceptionText(value: string): string {
-  return value
-    .replace(/(?:Bearer|Basic)\s+\S+/gi, "[authorization redacted]")
-    .replace(/\b(?:sk|sk-or-v1|sk_live|sk_test|rk_live|rk_test)[-_][A-Za-z0-9_-]+/g, "[redacted]")
-    .replace(/((?:password|secret|api[ _-]?key|token|authorization)\s*["']?\s*[:=]\s*["']?)[^\s,"'}&]+/gi, "$1[redacted]")
-    .replace(/(\w+:\/\/)[^\s/@]+:[^\s/@]+@/g, "$1[redacted]@")
-    .slice(0, 16000);
-}
-
-export function exceptionDetails(error: unknown, depth = 0): Record<string, unknown> {
-  if (depth >= 6) return { message: "[cause depth limit]" };
-  if (!(error instanceof Error)) return { message: redactExceptionText(String(error)) };
-  return {
-    type: redactExceptionText(error.name),
-    message: redactExceptionText(error.message),
-    stacktrace: redactExceptionText(error.stack ?? ""),
-    ...(error.cause !== undefined ? { cause: exceptionDetails(error.cause, depth + 1) } : {}),
-    ...("code" in error ? { code: redactExceptionText(String(error.code)) } : {}),
-    ...(error instanceof AggregateError ? { errors: error.errors.slice(0, 10).map(cause => exceptionDetails(cause, depth + 1)) } : {}),
-  };
-}
+import { isCredentialField, diagnosticJson, exceptionDetails, redactExceptionText } from "./error-details.js";
+export { exceptionDetails, redactExceptionText } from "./error-details.js";
 
 let workerLoggerProvider: LoggerProvider | undefined;
 /** API uses its existing OTLP provider; standalone workers initialise their own. */
@@ -50,7 +30,7 @@ export function initializeWorkerErrorReporting(): void {
       }) })],
     });
     process.once("beforeExit", () => { void workerLoggerProvider?.shutdown().catch(() => {}); });
-  } catch { console.warn("[telemetry] exception exporter unavailable"); }
+  } catch (error) { console.warn("[telemetry] exception exporter unavailable", JSON.stringify(exceptionDetails(error))); }
 }
 
 export async function flushErrorReporting(): Promise<void> {
@@ -60,24 +40,36 @@ export async function flushErrorReporting(): Promise<void> {
 /** `signal` is the caller's request signal: an error that is its abort reason is a cancel, not a failure. */
 export function reportException(error: unknown, attributes: Record<string, string | number | boolean> = {}, signal?: AbortSignal): void {
   const details = exceptionDetails(error);
-  const safeAttributes = Object.fromEntries(Object.entries(attributes).map(([key, value]) => [key, typeof value === "string" ? redactExceptionText(value) : value]));
+  const safeAttributes: Record<string, string | number | boolean> = {};
+  try {
+    for (const [key, value] of Object.entries(attributes)) {
+      if (isCredentialField(key)) continue;
+      safeAttributes[key] = typeof value === "string" ? redactExceptionText(value) : value;
+    }
+  } catch { /* Preserve the exception when extra attributes are unreadable. */ }
   if (isCancellation(error, signal)) return reportCancellation(safeAttributes);
-  try { console.error("[public-error]", { ...safeAttributes, exception: details }); } catch { /* best effort */ }
+  const otlp = hasSharedLogProvider(true);
+  const fallback = () => {
+    try { console.error("[public-error]", JSON.stringify({ ...safeAttributes, exception: details })); } catch { /* best effort */ }
+  };
+  if (!otlp) fallback();
   try {
     const span = trace.getActiveSpan();
-    span?.recordException({ name: String(details.type ?? "Error"), message: String(details.message), stack: String(details.stacktrace ?? "") });
+    span?.recordException({ name: String(details.type ?? "Error"), message: String(details.message ?? details.code ?? details.type ?? "Unknown failure"), stack: String(details.stacktrace ?? "") });
     span?.setStatus({ code: SpanStatusCode.ERROR });
+  } catch { /* A failed span processor must not prevent logging. */ }
+  try {
     const logger = hasSharedLogProvider() ? logs.getLogger("docslurp.errors")
       : workerLoggerProvider?.getLogger("docslurp.errors") ?? logs.getLogger("docslurp.errors");
     logger.emit({ severityNumber: 17, severityText: "ERROR", body: "public_operation_failed", attributes: {
       ...safeAttributes,
+      ...(details.code !== undefined ? { "docslurp.error.code": String(details.code) } : {}),
       "exception.type": String(details.type ?? "Error"),
-      "exception.message": String(details.message),
+      "exception.message": String(details.message ?? details.code ?? details.type ?? "Unknown failure"),
       "exception.stacktrace": String(details.stacktrace ?? ""),
-      "exception.causes": JSON.stringify(details.cause ?? null).slice(0, 64000),
-      "exception.details": JSON.stringify(details).slice(0, 64000),
+      "exception.details": JSON.stringify(details),
     } });
-  } catch { /* telemetry must never replace the original failure */ }
+  } catch { if (otlp) fallback(); }
 }
 
 /** The caller cancelled: an INFO outcome with its own span attribute, never an ERROR status or exception. */
@@ -97,15 +89,22 @@ function reportCancellation(attributes: Record<string, string | number | boolean
  */
 export function emitEventLog(body: string, attributes: Record<string, unknown> = {}): void {
   const safe: Record<string, string | number | boolean> = {};
-  for (const [key, value] of Object.entries(attributes)) {
-    if (value === undefined || value === null) continue;
-    if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
-    else safe[key] = redactExceptionText(typeof value === "string" ? value : JSON.stringify(value));
-  }
+  try { collectEventAttributes(attributes, safe); } catch { /* Invalid attributes never interrupt application work. */ }
   try { console.info(`[event] ${body}`, safe); } catch { /* best effort */ }
   try {
     const logger = hasSharedLogProvider() ? logs.getLogger("docslurp.events")
       : workerLoggerProvider?.getLogger("docslurp.events") ?? logs.getLogger("docslurp.events");
     logger.emit({ severityNumber: 9, severityText: "INFO", body, attributes: safe });
   } catch { /* telemetry must never break the caller */ }
+}
+
+function collectEventAttributes(attributes: Record<string, unknown>, safe: Record<string, string | number | boolean>): void {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (value === undefined || value === null || isCredentialField(key)) continue;
+    if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
+    else if (typeof value === "string") safe[key] = redactExceptionText(value);
+    else try {
+      safe[key] = diagnosticJson(value instanceof Error ? exceptionDetails(value) : value, 16000);
+    } catch { safe[key] = '{"unreadable":true}'; }
+  }
 }

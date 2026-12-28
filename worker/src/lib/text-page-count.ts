@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createReadStream } from "node:fs";
 
 import { sniffFileBytes, TEXT_PAGE_CHARS, TEXT_PAGE_LINES, type FileEncoding, type NormalizedFormat } from "@docslurp/shared";
@@ -303,17 +304,17 @@ export async function recordMeasuredTextPageCount(args: {
     text = await args.measure({ markup: format === "html", force: true });
   } catch (error) {
     if (error instanceof StorageObjectTooLargeError) {
-      console.error(`[text-pages] refused document=${document.id}: over ${TEXT_MEASURE_MAX_BYTES} bytes, too large to measure; not billed on an estimate`);
+      console.error(`[text-pages] refused document=${document.id}: over ${TEXT_MEASURE_MAX_BYTES} bytes, too large to measure; not billed on an estimate`, formatLogError(error));
       throw tooLarge();
     }
-    if (error instanceof TextPageCountRefusedError || error instanceof TextPageCountUnavailableError) console.error(`[text-pages] refused document=${document.id}: ${error.message}`);
+    if (error instanceof TextPageCountRefusedError || error instanceof TextPageCountUnavailableError) console.error(`[text-pages] refused document=${document.id}: ${formatLogError(error)}`);
     throw error;
   }
   let pages: number | null;
   try {
     pages = pagesFromTextInspection(text, format);
   } catch (error) {
-    console.error(`[text-pages] refused document=${document.id}: ${(error as Error).message}`);
+    console.error(`[text-pages] refused document=${document.id}: ${(error as Error).message}`, formatLogError(error));
     throw error;
   }
   if (pages === null) {

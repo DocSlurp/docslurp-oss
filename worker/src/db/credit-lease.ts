@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Sql } from "postgres";
 
 import { isBillingExemptOrg, resolveCreditLeaseConfig, type CreditLeaseConfig } from "@docslurp/shared";
@@ -266,7 +267,7 @@ export class RunCreditLeases {
         return grant;
       } catch (error) {
         // Fail open like the cadence check: the next checkpoint tries again.
-        console.error(`[credit-lease] run=${run.id} grant failed: ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`[credit-lease] run=${run.id} grant failed: ${formatLogError(error)}`);
         return null;
       } finally {
         const after = this.runs.get(run.id);

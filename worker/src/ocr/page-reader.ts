@@ -13,6 +13,7 @@
  * - Provider cost is recorded on the usage ledger (`ocr-page-reader`, 0 credits); the page itself is one OCR page,
  *   charged once per run like the recogniser read of it.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { setTimeout as delay } from "node:timers/promises";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
@@ -503,7 +504,7 @@ export async function readPageImagesWithProvider(
         gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
         const reason = capacity ? "capacity" : jobFailureReason(error);
         bump(summary.failed, reason, chunk.length);
-        console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+        console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${formatLogError(error)}`);
         continue;
       }
       const usage = (response as { usage?: unknown } | null)?.usage;
@@ -517,7 +518,7 @@ export async function readPageImagesWithProvider(
         logAiUsage(provider, tokens, summary, use.metric);
         bump(summary.failed, "invalid-response", chunk.length);
         // Raw details go to telemetry only; the pages keep the caller's fallback.
-        console.error(`${use.logTag} response rejected document=${ctx.documentId} provider=${provider.id}: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+        console.error(`${use.logTag} response rejected document=${ctx.documentId} provider=${provider.id}: ${formatLogError(error)}`);
         continue;
       }
       let tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "completed" });
@@ -688,7 +689,7 @@ async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContex
         const estimate = provider.estimateJobCostCents?.(pages, { requireReady });
         reserveCents = typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0 ? estimate : 0;
       } catch (error) {
-        console.warn(`${use.logTag} cost estimate failed provider=${provider.id}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+        console.warn(`${use.logTag} cost estimate failed provider=${provider.id}: ${formatLogError(error)}`);
       }
       // A reader whose route must reserve (vision) never sends a job it cannot bound: no estimate, 0 or NaN refuses.
       // Below the ledger's 0.0001-cent resolution a reservation is stored as 0: that is no estimate either.
@@ -721,7 +722,7 @@ async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContex
     }
   } catch (error) {
     ctx.signal?.throwIfAborted();
-    console.error(`${use.logTag} stopped document=${ctx.documentId}: organization spend ledger failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+    console.error(`${use.logTag} stopped document=${ctx.documentId}: organization spend ledger failed: ${formatLogError(error)}`);
     return { skip: "budget-ledger-unavailable" };
   }
 }
@@ -732,7 +733,7 @@ async function settleJob(ctx: PageReaderContext, ticket: string, costCents: numb
   try {
     await budget?.settle(ticket, costCents);
   } catch (error) {
-    console.error(`${use.logTag} spend settle failed document=${ctx.documentId}; the reservation stands: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+    console.error(`${use.logTag} spend settle failed document=${ctx.documentId}; the reservation stands: ${formatLogError(error)}`);
   }
 }
 
@@ -754,7 +755,7 @@ async function releaseUnusedJob(ctx: PageReaderContext, ticket: string, orgId: s
     else console.warn(`${use.logTag} reservation release refused document=${ctx.documentId}; settling at the reservation`);
     return released;
   } catch (error) {
-    console.error(`${use.logTag} reservation release failed document=${ctx.documentId}; settling at the reservation: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+    console.error(`${use.logTag} reservation release failed document=${ctx.documentId}; settling at the reservation: ${formatLogError(error)}`);
     return false;
   }
 }
@@ -848,7 +849,7 @@ export async function readOcrPagesWithConfiguredReader(
     // The reader never fails a page or document: anything it throws (a ledger write, a file check) is telemetry, and the
     // pages keep the recogniser's text (or a reader text already validated and applied). Only an abort propagates.
     if (ctx.signal?.aborted) throw error;
-    console.error(`[ocr] page-reader error document=${ctx.documentId}; pages keep their reads: ${(error instanceof Error ? error.stack ?? error.message : String(error)).slice(0, 600)}`);
+    console.error(`[ocr] page-reader error document=${ctx.documentId}; pages keep their reads: ${formatLogError(error)}`);
     return null;
   }
 }

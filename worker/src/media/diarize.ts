@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
@@ -63,7 +64,7 @@ export async function diarize(args: {
     return { status: "applied", segments: applySpeakers(args.segments, turns), turns, costUsd: result.costUsd };
   } catch (error) {
     if (args.signal?.aborted) throw error;
-    console.warn(`[media] diarization error for ${document.id}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[media] diarization error for ${document.id}: ${formatLogError(error)}`);
     return outcome("failed", diarizationFailureReason(error));
   }
 }

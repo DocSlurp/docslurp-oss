@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { figuresOnSqlText } from "@docslurp/shared";
 /*
  * The document asset ledger (migration 0141): one `document_assets` row per image Doppler reports for a document and one
@@ -889,11 +890,11 @@ async function flushOne(
   } catch (error) {
     if (error instanceof DocumentAssetLedgerError) {
       const status = error.rule === "stale-write" ? "stale-write" : "refused";
-      console.warn(`[asset-ledger] document=${documentId} status=${status} rule=${error.rule}`);
+      console.warn(`[asset-ledger] document=${documentId} status=${status} rule=${error.rule}`, formatLogError(error));
       return status;
     }
     const code = (error as { code?: unknown } | null)?.code;
-    console.warn(`[asset-ledger] document=${documentId} status=failed error=${error instanceof Error ? error.name : typeof error}${typeof code === "string" ? ` code=${code}` : ""}`);
+    console.warn(`[asset-ledger] document=${documentId} status=failed error=${formatLogError(error)}${typeof code === "string" ? ` code=${code}` : ""}`);
     return "failed";
   }
 }

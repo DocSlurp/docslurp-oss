@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -191,7 +192,7 @@ async function referencedPageImages(source: ExportSource, canonicalKey: string |
       pages.add(typeof page === "number" && Number.isInteger(page) && page > 0 ? page : 1);
     }
   } catch (error) {
-    console.warn(`[document-export] page-image references unreadable key=${canonicalKey}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[document-export] page-image references unreadable key=${canonicalKey}: ${formatLogError(error)}`);
   }
   return pages;
 }
@@ -417,7 +418,7 @@ async function documentImagePlan(
   try {
     manifest = await readJson(manifestKey);
   } catch (error) {
-    console.warn(`[document-export] artifact graph unreadable key=${manifestKey}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[document-export] artifact graph unreadable key=${manifestKey}: ${formatLogError(error)}`);
     return { plan: null, problem: "artifact graph unreadable" };
   }
   const allowed = new Map(artifacts.map((entry) => [entry.uri, entry.key]));
@@ -583,7 +584,7 @@ async function artifactRefsVettingEnabled(sql: Sql): Promise<boolean> {
           or exists (select 1 from project_runs where artifact_refs_backfilled_at is null) as pending`;
       vettingReady = row?.pending === false;
     } catch (error) {
-      console.error(`[export] artifact references check failed (${error instanceof Error ? error.message : String(error)}); exporting as before references`);
+      console.error(`[export] artifact references check failed (${formatLogError(error)}); exporting as before references`);
       vettingReady = false;
     } finally {
       vettingCheckedAt = Date.now();
@@ -751,7 +752,7 @@ export async function buildDocumentExport(
     return { status: "ready", sizeBytes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`[document-export] failed export=${row.id} attempt=${options.attempt ?? row.attempts} final=${options.final ?? true} elapsed_ms=${Date.now() - started}: ${message}`);
+    console.error(`[document-export] failed export=${row.id} attempt=${options.attempt ?? row.attempts} final=${options.final ?? true} elapsed_ms=${Date.now() - started}: ${message}`, formatLogError(error));
     await storage.deleteKeys([key]).catch(() => undefined);
     if (options.final ?? true) {
       await sql`
