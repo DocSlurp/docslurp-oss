@@ -95,9 +95,9 @@ import {
   type CanonicalReconciliationDecision,
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
-import { rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
+import { queuedMathReader, rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
 import { OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
-import { RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
+import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
   defaultVisionRequestWeightCents,
@@ -1841,13 +1841,18 @@ export class VisionExtractStage implements Stage {
     if (routingV2 && routing && pdf && transcription && rasterMathReader(state) && this.visionAllowed_(state, document.id)) {
       const selected = new Set(selectedPages);
       const limit = encodingReadPageCap(pageCount);
-      for (const page of routing.pages) {
-        if (rasterMath.size >= limit) break;
-        const n = page.pageNumber;
-        if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(RASTER_MATH_SIGNAL)
-            || (regions.has(n) && regions.get(n)?.source !== "text")) continue;
-        regions.delete(n);
-        rasterMath.add(n);
+      // Preserve the existing priority of strip and dense-math evidence even
+      // when a weaker equation candidate appears earlier in the document.
+      const signals = queuedMathReader() ? [RASTER_MATH_SIGNAL, OCR_EQUATION_SIGNAL] : [RASTER_MATH_SIGNAL];
+      for (const signal of signals) {
+        for (const page of routing.pages) {
+          if (rasterMath.size >= limit) break;
+          const n = page.pageNumber;
+          if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(signal)
+              || (regions.has(n) && regions.get(n)?.source !== "text")) continue;
+          regions.delete(n);
+          rasterMath.add(n);
+        }
       }
       if (rasterMath.size) {
         selectedPages.push(...rasterMath);
@@ -2955,7 +2960,7 @@ export class VisionExtractStage implements Stage {
       if (!admitted.length) return [];
       const formulas = new Map<number, { text: string; agreement: number }>();
       const read = await this.readPagesWithPageReader(state, document, provider, admitted, signal, undefined, {
-        metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: true,
+        metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: !queuedMathReader(),
         acceptsText: (text, page) => {
           const math = recoveredFormulas(native.get(page.pageNumber), text);
           if (math) formulas.set(page.pageNumber, math);

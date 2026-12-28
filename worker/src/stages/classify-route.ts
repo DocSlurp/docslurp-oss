@@ -3,7 +3,7 @@ import { FULL_PAGE_SCAN_SIGNAL } from "../lib/scan-vision-model.js";
 import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGION_SIGNAL, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { maxTableRegions, TABLE_PREVIEW_SIGNAL, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
-import { MATH_PAGE_READ_REASON, TEXT_MATH_CHARS_MIN_BUCKET, TEXT_MATH_CHARS_SIGNAL, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
+import { isMathPage, MATH_PAGE_READ_REASON, TEXT_MATH_CHARS_MIN_BUCKET, TEXT_MATH_CHARS_SIGNAL, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isOcrLayerScan, OCR_LAYER_SCAN_MIN_COVERAGE, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
@@ -211,8 +211,8 @@ export class ClassifyRouteStage implements Stage {
             // Encoding-only rescues are for Vision. Fastest keeps its raster/OCR policy.
             encodingRouting: !ladderForbidsVision(state.run.pipeline) && readEncodingFactsRouting(),
             // OCR may record strip evidence without authorizing Vision's encoding rescues.
-            ocrRasterMath: process.env.DOCSLURP_OCR_RASTER_MATH === "on" && readEncodingFactsRouting()
-              && effectiveLadder(state.run.pipeline).maxRung === "ocr",
+            ocrRasterMath: readEncodingFactsRouting() && effectiveLadder(state.run.pipeline).maxRung === "ocr"
+              && (process.env.DOCSLURP_OCR_RASTER_MATH === "queued" ? "queued" : process.env.DOCSLURP_OCR_RASTER_MATH === "on"),
             tableRescue: !ladderForbidsVision(state.run.pipeline),
           });
 
@@ -511,8 +511,8 @@ export function buildAdaptiveRoutingDecisionSurface(args: {
    * DOCSLURP_ENCODING_FACTS_ROUTING setting (routing/flags.ts readEncodingFactsRouting).
    */
   encodingRouting?: boolean;
-  /** Record raster strip evidence only for the separately enabled OCR reader. */
-  ocrRasterMath?: boolean;
+  /** Record OCR math evidence. Queued mode can fill spare slots with additional native equations. */
+  ocrRasterMath?: boolean | "queued";
   mixedRasterRegions?: boolean;
   /** Read the facts-routed table regions extraction attached to pages (`pageLayout` regions of kind `table`). */
   tableRegions?: boolean | "caption";
@@ -657,10 +657,16 @@ function buildEvidencePages(
       // Its OCR layer reads as fragments: the OCR engine reads the scan again, upright (vision-extract scannedOcrPages).
       if (imageEvidence?.textLayer?.reasons?.includes(FRAGMENTARY_OCR_LAYER_REASON)) scanSignals.push(FRAGMENTARY_OCR_LAYER_SIGNAL);
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
-      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && layout?.encodings
-          && (layout.encodings.mathFlags.includes("raster-strips") || hasFlattenedMath(layout.encodings, text))
-          && !layout.encodings.mathFlags.some((flag) => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
-        scanSignals.push(RASTER_MATH_SIGNAL);
+      const facts = layout?.encodings;
+      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && facts
+          && !facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
+        if (facts.mathFlags.includes("raster-strips") || hasFlattenedMath(facts, text)) {
+          scanSignals.push(RASTER_MATH_SIGNAL);
+        } else if (args.ocrRasterMath === "queued" && facts.table === "none" && !facts.rasterTableCandidate
+            && mathCandidateText(text) && (isMathPage(entry) || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
+              || (facts.math === "text" && /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text)))) {
+          scanSignals.push(OCR_EQUATION_SIGNAL);
+        }
       }
       // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
       if (fullPageScan && (entry.route === "straightforward-text" || entry.route === "handwriting-or-degraded") &&
@@ -876,6 +882,7 @@ export function readBudgetOf(page: { ocrDecision?: { authorized?: boolean; signa
 export function stricterReadBudget(a: "encoding-read" | "table-rescue" | null | undefined, b: "encoding-read" | "table-rescue" | null | undefined): "encoding-read" | "table-rescue" | null {
   return a === "encoding-read" || b === "encoding-read" ? "encoding-read" : a === "table-rescue" || b === "table-rescue" ? "table-rescue" : null;
 }
+export const OCR_EQUATION_SIGNAL = "ocr-equation-candidate";
 export const RASTER_MATH_SIGNAL = "encoding-raster-math";
 export const ENCODING_MATH_GRID_SIGNAL = "encoding-math-grid";
 export const ENCODING_RASTER_TABLE_SIGNAL = "encoding-table-raster-candidate";
@@ -901,7 +908,7 @@ function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string): boo
       flattenedMath(nativeText);
 }
 
-function flattenedMath(text: string): boolean {
+function mathCandidateText(text: string): boolean {
   if (!text || text.length > PAGE_SCAN_MAX_CHARS) return false;
   // A Markdown link can escape a bracketed label. It is not an authored display
   // equation. Ignore only short plain labels inside links for the delimiter check.
@@ -909,6 +916,11 @@ function flattenedMath(text: string): boolean {
     /(\[[^\[\]\\\n]{0,160})\\\[[a-zA-Z.-]{2,40}\\\](?=[^\[\]\\\n]{0,160}\]\()/g, "$1",
   ) : text;
   if (/[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(guarded)) return false;
+  return true;
+}
+
+function flattenedMath(text: string): boolean {
+  if (!mathCandidateText(text)) return false;
   const relations = countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g);
   if (relations < 3) return false;
   // A single integral, radical or summation can lose its structure even when

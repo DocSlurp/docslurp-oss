@@ -220,3 +220,21 @@ describe("fleet-wide fair job admission", () => {
     setExtractorComputeJobAdmission(undefined);
   });
 });
+
+it("reports promotion proximity only for a live ticket of the given fleet and organization", async () => {
+  const f = await fleet(2, 1), a = computeJobAdmission(sql);
+  const ids = Array.from({ length: 16 }, () => randomUUID());
+  for (const ticketId of ids) {
+    await a.register({ fleetId: f, ticketId, orgKey: org("a"), pages: 1 }, "waiting", 60);
+  }
+  const last = ids.at(-1)!;
+  expect(await a.nearFront!(f, last, org("a"))).toBe(false);
+  for (const ticket of ids.slice(0, -1)) await a.release(f, ticket);
+  expect(await a.nearFront!(f, last, org("a"))).toBe(true);
+  expect(await a.nearFront!(f, last, org("b"))).toBe(false);
+  expect(await a.nearFront!("other", last, org("a"))).toBe(false);
+  expect(await a.admit(f, last, 60)).toBe("admitted");
+  expect(await a.nearFront!(f, last, org("a"))).toBe(true);
+  await a.release(f, last);
+  expect(await a.nearFront!(f, last, org("a"))).toBe(false);
+});

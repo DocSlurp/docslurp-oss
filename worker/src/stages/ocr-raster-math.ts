@@ -3,16 +3,21 @@ import { autoScanPageImageReaderProvider, mathPageImageReaderProvider } from "..
 import { tokenF1 } from "../lib/table-region.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { resolveOcrMode } from "../ocr/mode.js";
-import { autoScanPageReaderOrgIds, mathPageReaderMode, mathPageReaderOrgIds, ocrPageReaderMode } from "../ocr/page-reader-mode.js";
+import { autoScanReaderAllows, autoScanPageReaderOrgIds, mathPageReaderMode, mathPageReaderOrgIds, ocrPageReaderMode } from "../ocr/page-reader-mode.js";
 import { pageReaderReadyNow } from "../ocr/page-reader-warm.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
 import { isPageTranscription } from "../tools/vision-runtime.js";
 import { visionPageReaderRegionAllowed } from "./vision-page-reader.js";
 
-/** Independent OCR opt-in. Never select a Vision-only provider, start a reader, or substitute hosted transcription. */
+/** Only the explicit queued policy can use ordinary Auto scan admission, including a paid start. */
+export function queuedMathReader(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.DOCSLURP_OCR_RASTER_MATH === "queued";
+}
+
+/** Never select a Vision-only provider or substitute hosted transcription. */
 export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = process.env) {
-  if (env.DOCSLURP_OCR_RASTER_MATH !== "on") return null;
+  if (!queuedMathReader(env) && env.DOCSLURP_OCR_RASTER_MATH !== "on") return null;
   const { pipeline, orgId, id: runId } = state.run;
   const ladder = effectiveLadder(pipeline);
   if (!orgId?.trim() || !runId || pipeline.quality !== "auto" || ladder.maxRung !== "ocr" ||
@@ -25,6 +30,7 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
   }
   const provider = mathPageImageReaderProvider();
   if (!provider || provider !== autoScanPageImageReaderProvider() || !visionPageReaderRegionAllowed(provider)) return null;
+  if (queuedMathReader(env)) return autoScanReaderAllows(pipeline, orgId, env) ? provider : null;
   return pageReaderReadyNow(provider, { orgId, runId }, "[ocr] raster-math") === true ? provider : null;
 }
 
