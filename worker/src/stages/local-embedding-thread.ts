@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { availableParallelism } from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -462,7 +463,7 @@ export class LocalEmbeddingPool {
         }
         if (error instanceof LocalEmbeddingThreadCrashError) {
           slot.loaded.clear();
-          console.warn(`[embed] ${error.message}; respawning on the next request`);
+          console.warn(`[embed] ${formatLogError(error)}; respawning on the next request`);
         }
         job.reject(error instanceof Error ? error : new Error(String(error)));
       },

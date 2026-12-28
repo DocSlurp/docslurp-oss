@@ -21,6 +21,7 @@ export default defineConfig({
     alias: {
       "@docslurp/shared/pricing-loader": path.resolve(__dirname, "../packages/shared/src/pricing-loader.ts"),
       "@docslurp/shared/error-reporting": path.resolve(__dirname, "../packages/shared/src/error-reporting.ts"),
+      "@docslurp/shared/error-details": path.resolve(__dirname, "../packages/shared/src/error-details.ts"),
       "@docslurp/shared/env-flags": path.resolve(__dirname, "../packages/shared/src/env-flags.ts"),
       "@docslurp/shared/operator-config": path.resolve(__dirname, "../packages/shared/src/operator-config.ts"),
       "@docslurp/shared/page-table-routing": path.resolve(__dirname, "../packages/shared/src/page-table-routing.ts"),

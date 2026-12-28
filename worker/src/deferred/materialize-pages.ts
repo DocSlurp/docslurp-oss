@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { withPreparedHtmlTables } from "../pipeline/html-table-vm.js";
 import { effectiveParseSourceDecision, isUnscannedParseSourceKey } from "../lib/parse-source.js";
 import { randomBytes } from "node:crypto";
@@ -425,7 +426,7 @@ export async function materializePageRange(
       const reason = error instanceof Error ? error.message : String(error);
       // Text layer unavailable: treat every page as needing OCR.
       for (let p = range.first; p <= range.last; p += 1) texts.set(p, "");
-      console.warn(`[materialize] text layer failed for ${documentId} p${range.first}-${range.last}: ${reason}`);
+      console.warn(`[materialize] text layer failed for ${documentId} p${range.first}-${range.last}: ${reason}`, formatLogError(error));
     }
   }
   // Quality decides how pages without a text layer are read here: Smartest by vision transcription, Fastest by the OCR
@@ -509,7 +510,7 @@ export async function materializePageRange(
         // An OCR boundary that could not run (capacity, a timeout) is retried by the activity, never a permanent kept page.
         if (error instanceof OcrInfrastructureError) throw error;
         const reason = error instanceof Error ? error.message : String(error);
-        console.warn(`[materialize] OCR engine read failed for ${documentId} pages ${reading.join(",")}: ${reason.slice(0, 300)}`);
+        console.warn(`[materialize] OCR engine read failed for ${documentId} pages ${reading.join(",")}: ${reason.slice(0, 300)}`, formatLogError(error));
         for (const page of reading) failed.set(page, KEPT_AS_IMAGE_REASON);
       }
     }
@@ -1010,11 +1011,11 @@ export async function materializePageRange(
     if (!bodyDone) dropReadCharges();
     const rollback = bodyDone ? discard : [...written, ...discard];
     if (bodyDone && written.length > 0) {
-      console.warn(`[materialize] commit outcome unknown for ${documentId} (${error instanceof Error ? error.message : String(error)}); kept ${written.length} vectors of generation ${generation}`);
+      console.warn(`[materialize] commit outcome unknown for ${documentId} (${formatLogError(error)}); kept ${written.length} vectors of generation ${generation}`);
     }
     if (rollback.length > 0) {
       await ops.deleteVectors(location.uri, location.table, rollback).catch(async (cleanup: unknown) => {
-        console.warn(`[materialize] vector rollback failed for ${documentId}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`);
+        console.warn(`[materialize] vector rollback failed for ${documentId}: ${formatLogError(cleanup)}`);
         await queueOrphanVectors(deps.sql, run, documentId, { model: profile.model, dimensions: dims }, rollback);
       });
     }
@@ -1026,7 +1027,7 @@ export async function materializePageRange(
   const unpublished = [...staleIds.filter(() => Boolean(run.orgId && run.projectId)), ...discard];
   if (unpublished.length > 0) {
     await ops.deleteVectors(location.uri, location.table, unpublished).catch(async (error: unknown) => {
-      console.warn(`[materialize] stale vector cleanup failed for ${documentId}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[materialize] stale vector cleanup failed for ${documentId}: ${formatLogError(error)}`);
       await queueOrphanVectors(deps.sql, run, documentId, { model: profile.model, dimensions: dims }, unpublished);
     });
   }
@@ -1074,6 +1075,6 @@ export async function queueOrphanVectors(
         now() + (${ORPHAN_VECTOR_GRACE_MINUTES} * interval '1 minute'))
     `;
   } catch (error) {
-    console.warn(`[materialize] could not queue ${ids.length} orphan vectors of ${documentId}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[materialize] could not queue ${ids.length} orphan vectors of ${documentId}: ${formatLogError(error)}`);
   }
 }

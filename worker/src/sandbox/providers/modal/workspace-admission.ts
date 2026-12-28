@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -256,9 +257,9 @@ export class ModalWorkspaceAdmission {
   private async update(action: "remove" | "started", id: string, ...args: number[]): Promise<void> {
     try {
       await this.evaluate(action, id, args);
-    } catch {
+    } catch (caughtError) {
       // Keep the lease's existing bound on an outage. No local capacity fallback.
-      console.warn(`[parser-sandbox] provider=modal status=workspace-admission outcome=store-unavailable operation=${action}`);
+      console.warn(`[parser-sandbox] provider=modal status=workspace-admission outcome=store-unavailable operation=${action}`, formatLogError(caughtError));
     }
   }
 }

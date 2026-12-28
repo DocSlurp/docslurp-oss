@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -443,6 +444,6 @@ function readPositiveInt(value: string, flag: string): number {
 }
 
 void main().catch((error) => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+  console.error(formatLogError(error));
   process.exitCode = 1;
 });

@@ -9,6 +9,7 @@
  * for Fly's scraper, e.g. the autoscaler target from the maintenance leader.
  */
 
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createServer, type Server } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 
@@ -89,14 +90,14 @@ export function startWorkerHealthServer(args: {
         res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
         res.end(req.method === "HEAD" ? undefined : body);
       }).catch((error) => {
-        console.warn(`[worker-health] metrics failed: ${error instanceof Error ? error.message : String(error)}`);
+        console.warn(`[worker-health] metrics failed: ${formatLogError(error)}`);
         res.writeHead(500).end();
       });
       return;
     }
     res.writeHead(404).end();
   });
-  server.on("error", (error) => console.error(`[worker-health] server error: ${error.message}`));
+  server.on("error", (error) => console.error(`[worker-health] server error: ${formatLogError(error)}`));
   // No host: Node binds "::" (dual-stack) when available, which covers Fly's 6PN checks.
   if (args.host) server.listen(args.port, args.host);
   else server.listen(args.port);

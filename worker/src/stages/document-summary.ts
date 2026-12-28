@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { calculateAiUsageCostCents, resolveAllowedPipelineTextModel, summaryScanAvailable, type PrivacyMode, type TextGenerationConfig } from "@docslurp/shared";
 
 import type { Config } from "../config.js";
@@ -279,7 +280,7 @@ export class DocumentSummaryStage implements Stage {
       else console.info(`[document-summary] summary_scan document=${document.id} steps=1 stopped_by=${labelled.stoppedBy} pages_read=${labelled.pagesRead} pages_total=${labelled.pagesTotal}`);
       return labelled;
     } catch (error) {
-      console.warn(`[document-summary] summary_scan_unavailable document=${document.id} error=${error instanceof Error ? error.name : "Error"}`);
+      console.warn(`[document-summary] summary_scan_unavailable document=${document.id} error=${error instanceof Error ? error.name : "Error"}`, formatLogError(error));
       return null;
     }
   }

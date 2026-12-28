@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 
 import { acceptedGeoSource, geoSchemaFields } from "../db/geo-final-source.js";
@@ -275,7 +276,7 @@ export class StructuredExtractStage implements Stage {
       raw = await this.storage.getBytes(key, { maxBytes: dopplerFurnitureByteBudget(pageCount) });
     } catch (error) {
       if (error instanceof StorageObjectTooLargeError || artifactReadFailureKind(error) === "missing") {
-        console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`);
+        console.warn(`[structured-extract] document=${documentId} furniture-context removed-unreadable`, formatLogError(error));
         return none;
       }
       throw error;
@@ -312,7 +313,7 @@ export class StructuredExtractStage implements Stage {
       const permanent = failure ? !failure.retryable
         : error instanceof SyntaxError || error instanceof StorageObjectTooLargeError || artifactReadFailureKind(error) === "missing";
       if (permanent) {
-        console.warn(`[structured-extract] document=${documentId} furniture-context skipped reason=reconciliation-unreadable`);
+        console.warn(`[structured-extract] document=${documentId} furniture-context skipped reason=reconciliation-unreadable`, formatLogError(error));
         return none;
       }
       throw error;
@@ -329,7 +330,7 @@ export class StructuredExtractStage implements Stage {
       source = await readCanonicalDocumentArtifact(this.storage, record.sourceCanonicalUri);
     } catch (error) {
       if (findArtifactReadError(error)?.retryable === false) {
-        console.warn(`[structured-extract] document=${documentId} furniture-context skipped reason=source-unreadable`);
+        console.warn(`[structured-extract] document=${documentId} furniture-context skipped reason=source-unreadable`, formatLogError(error));
         return none;
       }
       throw error;
@@ -347,7 +348,7 @@ export class StructuredExtractStage implements Stage {
         fallbackLines = pageLinesFromMarkdown(await readExtractedText(this.storage, firstPassUri), pageCount, emptyPages);
       } catch (error) {
         if (findArtifactReadError(error)?.retryable !== false) throw error;
-        console.warn(`[structured-extract] document=${documentId} furniture-context first-pass-unreadable`);
+        console.warn(`[structured-extract] document=${documentId} furniture-context first-pass-unreadable`, formatLogError(error));
       }
     }
     return droppedPageFurniture({ source, final: finalDoc, pages, fallbackLines });
@@ -586,13 +587,12 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
               } catch (llmError) {
                 console.error(
                   `[extract-error] stage=${this.name} document=${document.id} window=${windowIndex + 1} ` +
-                    `llmCallFailed=${toError(llmError).message}`,
-                );
+                    `llmCallFailed=${formatLogError(llmError)}`);
                 throw llmError;
               }
               windowFields[windowIndex] = parseStructuredFields(result.text || "{}");
               await this.storage.putJson(windowCacheKey(windowIndex), { text: result.text ?? "" }).catch((error: unknown) => {
-                console.warn(`[structured-extract] document=${document.id} window=${windowIndex + 1} cache write failed: ${toError(error).message}`);
+                console.warn(`[structured-extract] document=${document.id} window=${windowIndex + 1} cache write failed: ${formatLogError(error)}`);
               });
               windowsRead += 1;
               readChars += window.text.length;
@@ -795,8 +795,7 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
             } catch (validationError) {
               console.error(
                 `[extract-error] stage=${this.name} document=${document.id} ` +
-                  `validationFailed=${toError(validationError).message}`,
-              );
+                  `validationFailed=${formatLogError(validationError)}`);
             }
             if (plan.truncated || capTruncated) {
               // A null here may only mean the value is beyond the pages read; never auto-accept such a result.
@@ -831,8 +830,7 @@ Do not include explanations. Use short evidence snippets that appear verbatim in
             } catch (storageError) {
               console.error(
                 `[extract-error] stage=${this.name} document=${document.id} ` +
-                  `envelopeStorageFailed=${toError(storageError).message}`,
-              );
+                  `envelopeStorageFailed=${formatLogError(storageError)}`);
             }
 
             const inputTokens = usageInputTokens;

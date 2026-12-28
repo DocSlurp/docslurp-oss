@@ -3,6 +3,7 @@
  *   node --import tsx src/native-pdf/extract-cli.ts --input <pdf> --output <file> [--format markdown|text]
  * Exits 2 when the private engine is not installed (the harness reports the arm as unavailable).
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { writeFile } from "node:fs/promises";
 
 import { runNativePdfArm } from "../benchmarks/native-pdf-arm.js";
@@ -23,6 +24,6 @@ try {
   await writeFile(output, await runNativePdfArm(input, format), "utf8");
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
-  console.error(message);
+  console.error(message, formatLogError(error));
   process.exit(message.includes("unavailable") ? 2 : 1);
 }

@@ -13,6 +13,7 @@
  *
  * `clearChartExport` removes a previous run's groups and `charts[]` when export is off on a reprocess.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   canonicalDocumentSchema,
   DOPPLER_FIGURES_INDEX_SLOT,
@@ -208,7 +209,7 @@ export async function prepareChartExport(input: ChartExportPassInput): Promise<P
     } catch (error) {
       if (input.signal?.aborted) throw error;
       // The extractor runs in the parser VM; when it is unavailable nothing parses on the host instead.
-      console.error(`[chart-export] deterministic extractor failed document=${document.id} error=${error instanceof Error ? error.message : String(error)}`);
+      console.error(`[chart-export] deterministic extractor failed document=${document.id} error=${formatLogError(error)}`);
     }
   }
   session.resolveLegacyPages(figures.pages);
@@ -293,7 +294,7 @@ async function exportPending(input: ChartExportPassInput): Promise<void> {
           pageLoaded = true;
           page = await input.pageImage(pageNumber).catch((error: unknown) => {
             if (input.signal?.aborted) throw error;
-            console.warn(`[chart-export] page raster failed document=${document.id} page=${pageNumber} error=${error instanceof Error ? error.message : String(error)}`);
+            console.warn(`[chart-export] page raster failed document=${document.id} page=${pageNumber} error=${formatLogError(error)}`);
             return null;
           });
         }
@@ -312,7 +313,7 @@ async function exportPending(input: ChartExportPassInput): Promise<void> {
           await session.exportWithImage(candidate, image, input.signal, { wholePage: Boolean(image) && !cropped });
         } catch (error) {
           if (input.signal?.aborted) throw error;
-          console.warn(`[chart-export] export failed document=${document.id} visual=${candidate.id} error=${error instanceof Error ? error.message : String(error)}`);
+          console.warn(`[chart-export] export failed document=${document.id} visual=${candidate.id} error=${formatLogError(error)}`);
         } finally {
           await cropped?.release().catch(() => undefined);
         }

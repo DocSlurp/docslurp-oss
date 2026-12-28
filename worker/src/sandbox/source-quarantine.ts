@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Sql } from "postgres";
 
 import { currentPerfContext } from "../lib/perf-context.js";
@@ -237,12 +238,12 @@ async function quarantineSourceOf(store: SourceQuarantineStore, error: CommandTe
     // Timing or a host cause, not the bytes: the worker quarantines itself, the source stays admitted.
     console.error(
       `[worker-quarantine] status=source-not-listed reason=unattributable run=${runId ?? "none"} ` +
-        `document=${documentId ?? "none"} stage=${stage ?? "none"} detail=${JSON.stringify(error.message)}`,
+        `document=${documentId ?? "none"} stage=${stage ?? "none"} detail=${formatLogError(error)}`,
     );
     return;
   }
   if (typeof documentId !== "string" || !documentId) {
-    console.error(`[worker-quarantine] status=source-unattributed run=${runId ?? "none"} stage=${stage ?? "none"} detail=${JSON.stringify(error.message)}`);
+    console.error(`[worker-quarantine] status=source-unattributed run=${runId ?? "none"} stage=${stage ?? "none"} detail=${formatLogError(error)}`);
     return;
   }
   try {
@@ -265,7 +266,7 @@ async function quarantineSourceOf(store: SourceQuarantineStore, error: CommandTe
   } catch (recordError) {
     console.error(
       `[worker-quarantine] status=source-record-failed run=${runId ?? "none"} document=${documentId} ` +
-        `error=${JSON.stringify(recordError instanceof Error ? recordError.message : String(recordError))}`,
+        `error=${formatLogError(recordError)}`,
     );
   }
 }
@@ -291,7 +292,7 @@ async function countOrgFailure(store: SourceQuarantineStore, error: CommandTeard
   } catch (recordError) {
     console.error(
       `[worker-quarantine] status=org-record-failed run=${runId ?? "none"} document=${documentId} ` +
-        `error=${JSON.stringify(recordError instanceof Error ? recordError.message : String(recordError))}`,
+        `error=${formatLogError(recordError)}`,
     );
   }
 }
@@ -345,7 +346,7 @@ export async function admitCommandSource(): Promise<void> {
       await store.noteRefusal({ documentId, sourceSha256: listed.sourceSha256 }).catch((noteError: unknown) =>
         console.error(
           `[worker-quarantine] status=refusal-note-failed document=${documentId} ` +
-            `error=${JSON.stringify(noteError instanceof Error ? noteError.message : String(noteError))}`,
+            `error=${formatLogError(noteError)}`,
         ),
       );
       throw new QuarantinedSourceError(documentId, listed.sourceSha256);

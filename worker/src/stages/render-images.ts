@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   canonicalDocumentSchema,
@@ -156,7 +157,7 @@ export class RenderImagesStage implements Stage {
     try {
       return await freeVisualCandidateStats({ storage: this.storage, ledger: state.artifactLedger, document, run: state.run, classification });
     } catch (error) {
-      console.warn(`[chart-export] free candidate stats failed document=${document.id} error=${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[chart-export] free candidate stats failed document=${document.id} error=${formatLogError(error)}`);
       return null;
     }
   }
@@ -330,7 +331,7 @@ export class RenderImagesStage implements Stage {
         : state.store ? await state.store.assets.listHostPageImagePages({ orgId, documentId: document.id }) : [];
       return pages.filter((pageNumber) => Number.isInteger(pageNumber) && pageNumber >= 1 && pageNumber <= pageCount);
     } catch (error) {
-      console.warn(`[render-images] host page images unavailable document=${document.id} error=${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[render-images] host page images unavailable document=${document.id} error=${formatLogError(error)}`);
       return [];
     }
   }

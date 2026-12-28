@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { DOCUMENT_FAILURE_MARKERS, projectPolicyReadable } from "@docslurp/shared";
 import type { Sql } from "postgres";
 
@@ -64,7 +65,7 @@ export async function checkRunPolicyLocked(
     } catch (error) {
       if ((error as { code?: string }).code !== "55P03") throw error;
       last = error;
-      console.warn(`[run-policy] metric=run_policy_lock_wait run=${runId}: the project row stayed locked past ${RUN_POLICY_LOCK_TIMEOUT}; retrying`);
+      console.warn(`[run-policy] metric=run_policy_lock_wait run=${runId}: the project row stayed locked past ${RUN_POLICY_LOCK_TIMEOUT}; retrying`, formatLogError(error));
     }
   }
   throw last;

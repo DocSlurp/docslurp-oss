@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 /**
  * Worker supervision: keep the queue consumer alive through non-fatal failures.
  *
@@ -79,7 +80,7 @@ export function classifyWorkerFailure(error: unknown): WorkerFailureClass {
 export function logWorkerFatal(error: unknown, context: { phase: string }, log: (line: string) => void = console.error): void {
   const verdict = classifyWorkerFailure(error);
   const reason = verdict.fatal ? verdict.reason : "startup";
-  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
+  const detail = formatLogError(error);
   log(`[worker-fatal] reason=${reason} phase=${context.phase} exiting=1 detail=${detail}`);
 }
 
@@ -169,13 +170,13 @@ export async function superviseTemporalWorkers<S extends SupervisedSession>(opti
         throw error instanceof FatalWorkerError ? error : new FatalWorkerError(verdict.reason, describe(error), { cause: error });
       }
       if (signal.aborted) {
-        log(`[temporal-worker] status=stopped-with-error reason=${verdict.reason}`);
+        log(`[temporal-worker] status=stopped-with-error reason=${verdict.reason} error=${formatLogError(error)}`);
         return;
       }
       if (now() - startedAt >= backoff.stableAfterMs) attempt = 0;
       attempt += 1;
       const delayMs = restartDelayMs(attempt, backoff, random);
-      log(`[temporal-worker] status=restarting attempt=${attempt} delayMs=${delayMs} reason=${verdict.reason}`);
+      log(`[temporal-worker] status=restarting attempt=${attempt} delayMs=${delayMs} reason=${verdict.reason} error=${formatLogError(error)}`);
       options.onRestart?.({ attempt, delayMs, reason: verdict.reason, error });
       options.onSession?.(null);
       await session?.close().catch(() => undefined);
@@ -239,12 +240,12 @@ export function installWorkerProcessGuards(options: {
   const report = options.report ?? (() => undefined);
   const log = options.log ?? ((line: string) => console.error(line));
   target.on("unhandledRejection", (reason) => {
-    log(`[temporal-worker] unhandled rejection (continuing): ${describe(reason)}`);
+    log(`[temporal-worker] unhandled rejection (continuing): ${formatLogError(reason)}`);
     report(reason, { operation: "worker-unhandled-rejection" });
   });
   target.on("uncaughtException", (error) => {
     if (isTransientNetworkError(error)) {
-      log(`[temporal-worker] uncaught transient network error (continuing): ${describe(error)}`);
+      log(`[temporal-worker] uncaught transient network error (continuing): ${formatLogError(error)}`);
       report(error, { operation: "worker-uncaught-transient" });
       return;
     }

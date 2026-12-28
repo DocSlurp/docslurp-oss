@@ -10,6 +10,7 @@
  * - Hint context for structured extraction only: never billing, routing or Markdown.
  * - DOCSLURP_DOPPLER_FURNITURE=off drops them unread (and the host does not ask for them).
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { dopplerFurnitureJsonl, dopplerFurnitureRequested, parseDopplerFurniture, type DopplerFurnitureDocument } from "../lib/doppler-furniture.js";
 
 /** The job object of a run (extractors/plugins.ts SandboxedPdfJob); only its identity is used here. */
@@ -32,8 +33,8 @@ export function acceptSandboxedPdfFurniture(job: Job, raw: unknown, pages: numbe
   let parsed: ReturnType<typeof parseDopplerFurniture>;
   try {
     parsed = parseDopplerFurniture(raw, { pageCount: pages });
-  } catch {
-    console.warn("[vm-pdf] furniture refused reason=unreadable; continuing without it");
+  } catch (caughtError) {
+    console.warn("[vm-pdf] furniture refused reason=unreadable; continuing without it", formatLogError(caughtError));
     return;
   }
   if (!parsed.ok) {

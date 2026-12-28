@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -145,7 +146,7 @@ export async function extractDeterministicVisualsFile(args: DeterministicFileArg
       await args.runner.run({ binary: "node", args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "chart-export-extract.mjs"), args.inputPath, request, output], available: true, readOnlyInputs: true, timeoutMs: 60_000 }, args.signal);
     } catch (error) {
       args.signal?.throwIfAborted();
-      log(`[chart-export] parser VM run failed${where} kind=${args.kind} error=${error instanceof Error ? error.name : "error"}`);
+      log(`[chart-export] parser VM run failed${where} kind=${args.kind} error=${formatLogError(error)}`);
       return refuse("guest-unavailable");
     }
     let text: string;
@@ -219,7 +220,7 @@ export async function extractDeterministicVisualsBatch(args: DeterministicBatchA
       await args.runner.run({ binary: "node", args: [...GUEST_NODE_FLAGS, path.join(resolveScriptsDir(), "chart-export-extract.mjs"), first!, request, output, ...rest], available: true, readOnlyInputs: true, timeoutMs }, args.signal);
     } catch (error) {
       args.signal?.throwIfAborted();
-      log(`[chart-export] parser VM run failed${where} kind=svg-batch inputs=${args.inputPaths.length} error=${error instanceof Error ? error.name : "error"}`);
+      log(`[chart-export] parser VM run failed${where} kind=svg-batch inputs=${args.inputPaths.length} error=${formatLogError(error)}`);
       return refuse("guest-unavailable");
     }
     let text: string;

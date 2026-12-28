@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -380,7 +381,7 @@ export async function ensureMigratedSnapshot(
       try {
         writeSnapshot(file, key, dump);
       } catch (error) {
-        warn(`snapshot cache write failed in ${dir}; using this build without caching it: ${String(error)}`);
+        warn(`snapshot cache write failed in ${dir}; using this build without caching it: ${formatLogError(error)}`);
         return { dump };
       }
       pruneSnapshots(dir, file);
@@ -444,7 +445,7 @@ async function loadMigratedSnapshot(migrations: MigrationFile[]): Promise<PGlite
     if (mismatch) throw new Error(mismatch);
   } catch (error) {
     // A dump that does not load or holds another database is dropped, so the next run rebuilds it.
-    warn(`snapshot ${snapshot.file ?? "(unsaved)"} is not the migrated database; deleting it and migrating from zero: ${String(error)}`);
+    warn(`snapshot ${snapshot.file ?? "(unsaved)"} is not the migrated database; deleting it and migrating from zero: ${formatLogError(error)}`);
     await db?.close().catch(() => {});
     if (snapshot.file) rmQuiet(snapshot.file);
     return undefined;

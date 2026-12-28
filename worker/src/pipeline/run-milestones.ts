@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { compilePipelinePlan } from "@docslurp/shared";
 import { emitTelemetryLog, pageCountBucket, recordPipelineTelemetry } from "@docslurp/shared/observability";
 import type { WorkflowState } from "./pipeline.js";
@@ -87,7 +88,7 @@ export async function noteRunMilestone(store: RunMilestoneStore | undefined, run
   } catch (error) {
     // Not stamped: let this process try again on its next page or stage rather than lose the milestone.
     attempted.delete(key);
-    console.warn(`[run-milestone] run=${runId} milestone=${milestone} not recorded: ${error instanceof Error ? error.name : "error"}`);
+    console.warn(`[run-milestone] run=${runId} milestone=${milestone} not recorded: ${formatLogError(error)}`);
   }
 }
 
@@ -166,7 +167,7 @@ export async function noteRunOutcome(store: RunMilestoneStore | undefined, run: 
       noteRunEtaActual(run.id, hit, outcome);
     }
   } catch (error) {
-    console.warn(`[run-milestone] run=${run.id} outcome not recorded: ${error instanceof Error ? error.name : "error"}`);
+    console.warn(`[run-milestone] run=${run.id} outcome not recorded: ${formatLogError(error)}`);
   }
 }
 

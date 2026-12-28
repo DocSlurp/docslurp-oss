@@ -6,6 +6,7 @@
  *
  * Kill switch: WORKER_PAGE_FACTS=false skips recording entirely.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { pageWordCount, type VisionRefusalCause } from "@docslurp/shared";
 import type { CommandRunner } from "../tools/runner.js";
 import { pdfImagesListFields } from "../lib/page-yield-evidence.js";
@@ -267,7 +268,7 @@ export async function probePdfPageFacts(args: {
       const result = await args.runner.run({ ...plan, pages: pageCount, timeoutMs: PAGE_FACTS_TIMEOUT_MS }, args.signal);
       return result.stdout;
     } catch (error) {
-      console.warn(`[page-facts] ${plan.binary} failed document=${args.documentId}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[page-facts] ${plan.binary} failed document=${args.documentId}: ${formatLogError(error)}`);
       return null;
     }
   };
@@ -332,6 +333,6 @@ export async function recordPageFacts(
     // Scoped to the run's organization and its own documents (db/document-content.ts).
     await store.upsertPageFacts({ orgId: state.run.orgId ?? null, runId: state.run.id }, rows);
   } catch (error) {
-    console.warn(`[page-facts] write failed document=${rows[0]?.documentId ?? "unknown"}: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn(`[page-facts] write failed document=${rows[0]?.documentId ?? "unknown"}: ${formatLogError(error)}`);
   }
 }

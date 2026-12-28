@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { VM_PDF_MAX_SOURCE_BYTES } from "@docslurp/shared";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createReadStream } from "node:fs";
@@ -390,7 +391,7 @@ export async function inlineChartAdmission(args: {
     try {
       granted = await reserve({ orgId: args.orgId, runId: args.runId, documentId: args.documentId, perHour: chartExportFreeVmCap(env) });
     } catch (error) {
-      console.warn(`[chart-export] inline free VM reservation failed document=${args.documentId} error=${error instanceof Error ? error.message : "unknown"}`);
+      console.warn(`[chart-export] inline free VM reservation failed document=${args.documentId} error=${formatLogError(error)}`);
     }
   }
   if (granted) return null;

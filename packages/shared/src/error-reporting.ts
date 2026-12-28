@@ -9,28 +9,8 @@ import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 
-/** Scrub credentials without discarding the actionable cause or stack. */
-export function redactExceptionText(value: string): string {
-  return value
-    .replace(/(?:Bearer|Basic)\s+\S+/gi, "[authorization redacted]")
-    .replace(/\b(?:sk|sk-or-v1|sk_live|sk_test|rk_live|rk_test)[-_][A-Za-z0-9_-]+/g, "[redacted]")
-    .replace(/((?:password|secret|api[ _-]?key|token|authorization)\s*["']?\s*[:=]\s*["']?)[^\s,"'}&]+/gi, "$1[redacted]")
-    .replace(/(\w+:\/\/)[^\s/@]+:[^\s/@]+@/g, "$1[redacted]@")
-    .slice(0, 16000);
-}
-
-export function exceptionDetails(error: unknown, depth = 0): Record<string, unknown> {
-  if (depth >= 6) return { message: "[cause depth limit]" };
-  if (!(error instanceof Error)) return { message: redactExceptionText(String(error)) };
-  return {
-    type: redactExceptionText(error.name),
-    message: redactExceptionText(error.message),
-    stacktrace: redactExceptionText(error.stack ?? ""),
-    ...(error.cause !== undefined ? { cause: exceptionDetails(error.cause, depth + 1) } : {}),
-    ...("code" in error ? { code: redactExceptionText(String(error.code)) } : {}),
-    ...(error instanceof AggregateError ? { errors: error.errors.slice(0, 10).map(cause => exceptionDetails(cause, depth + 1)) } : {}),
-  };
-}
+import { exceptionDetails, redactExceptionText } from "./error-details.js";
+export { exceptionDetails, redactExceptionText } from "./error-details.js";
 
 let workerLoggerProvider: LoggerProvider | undefined;
 /** API uses its existing OTLP provider; standalone workers initialise their own. */
@@ -50,7 +30,7 @@ export function initializeWorkerErrorReporting(): void {
       }) })],
     });
     process.once("beforeExit", () => { void workerLoggerProvider?.shutdown().catch(() => {}); });
-  } catch { console.warn("[telemetry] exception exporter unavailable"); }
+  } catch (error) { console.warn("[telemetry] exception exporter unavailable", JSON.stringify(exceptionDetails(error))); }
 }
 
 export async function flushErrorReporting(): Promise<void> {
@@ -62,20 +42,21 @@ export function reportException(error: unknown, attributes: Record<string, strin
   const details = exceptionDetails(error);
   const safeAttributes = Object.fromEntries(Object.entries(attributes).map(([key, value]) => [key, typeof value === "string" ? redactExceptionText(value) : value]));
   if (isCancellation(error, signal)) return reportCancellation(safeAttributes);
-  try { console.error("[public-error]", { ...safeAttributes, exception: details }); } catch { /* best effort */ }
+  try { console.error("[public-error]", JSON.stringify({ ...safeAttributes, exception: details })); } catch { /* best effort */ }
   try {
     const span = trace.getActiveSpan();
-    span?.recordException({ name: String(details.type ?? "Error"), message: String(details.message), stack: String(details.stacktrace ?? "") });
+    span?.recordException({ name: String(details.type ?? "Error"), message: String(details.message ?? details.code ?? details.type ?? "Unknown failure"), stack: String(details.stacktrace ?? "") });
     span?.setStatus({ code: SpanStatusCode.ERROR });
     const logger = hasSharedLogProvider() ? logs.getLogger("docslurp.errors")
       : workerLoggerProvider?.getLogger("docslurp.errors") ?? logs.getLogger("docslurp.errors");
     logger.emit({ severityNumber: 17, severityText: "ERROR", body: "public_operation_failed", attributes: {
       ...safeAttributes,
+      ...(details.code !== undefined ? { "docslurp.error.code": String(details.code) } : {}),
       "exception.type": String(details.type ?? "Error"),
-      "exception.message": String(details.message),
+      "exception.message": String(details.message ?? details.code ?? details.type ?? "Unknown failure"),
       "exception.stacktrace": String(details.stacktrace ?? ""),
-      "exception.causes": JSON.stringify(details.cause ?? null).slice(0, 64000),
-      "exception.details": JSON.stringify(details).slice(0, 64000),
+      "exception.causes": JSON.stringify(details.cause ?? null),
+      "exception.details": JSON.stringify(details),
     } });
   } catch { /* telemetry must never replace the original failure */ }
 }
@@ -100,7 +81,7 @@ export function emitEventLog(body: string, attributes: Record<string, unknown> =
   for (const [key, value] of Object.entries(attributes)) {
     if (value === undefined || value === null) continue;
     if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
-    else safe[key] = redactExceptionText(typeof value === "string" ? value : JSON.stringify(value));
+    else safe[key] = redactExceptionText(typeof value === "string" ? value : JSON.stringify(value instanceof Error ? exceptionDetails(value) : value));
   }
   try { console.info(`[event] ${body}`, safe); } catch { /* best effort */ }
   try {

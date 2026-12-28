@@ -46,6 +46,10 @@
       "types": "./dist/cancellation.d.ts",
       "import": "./dist/cancellation.js"
     },
+    "./error-details": {
+      "types": "./dist/error-details.d.ts",
+      "import": "./dist/error-details.js"
+    },
     "./error-reporting": {
       "types": "./dist/error-reporting.d.ts",
       "import": "./dist/error-reporting.js"

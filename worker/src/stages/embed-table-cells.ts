@@ -7,6 +7,7 @@
  * fails the calling stage. The stage's own abort still propagates. Table HTML is only ever parsed in the parser VM
  * (prepareHtmlTableCells).
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { CanonicalDocument } from "@docslurp/shared";
 import type { Document } from "../models.js";
 import type { CommandRunner } from "../tools/runner.js";
@@ -126,7 +127,7 @@ export async function storeEmbedTableCells(args: {
     // The stage's own abort (cancellation, shutdown) propagates; our deadline and every other failure do not.
     if (args.signal?.aborted) throw args.signal.reason ?? error;
     const message = deadline.aborted ? `deadline of ${args.deadlineMs ?? STORE_TABLE_CELLS_DEADLINE_MS} ms exceeded` : diagnostic(error);
-    console.warn(`[table-cells] not stored stage=${args.stage} document=${args.document.id}; embed parses its tables in a VM: ${message}`);
+    console.warn(`[table-cells] not stored stage=${args.stage} document=${args.document.id}; embed parses its tables in a VM: ${message}`, formatLogError(error));
     return { status: "failed", error: message, ms: Date.now() - started };
   } finally {
     retention.release();

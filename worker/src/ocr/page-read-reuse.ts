@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 
 import { documentArtifactRoot } from "../lib/artifact-root.js";
@@ -91,7 +92,7 @@ export async function loadPageRead(
     bytes = await storage.getBytes(key, { maxBytes: MAX_RECORD_BYTES });
   } catch (error) {
     if (artifactReadFailureKind(error) !== "missing") {
-      console.warn(`${logTag} reuse lookup failed document=${binding.documentId} page=${binding.pageNumber}: the page is read again`);
+      console.warn(`${logTag} reuse lookup failed document=${binding.documentId} page=${binding.pageNumber}: the page is read again`, formatLogError(error));
     }
     return null;
   }
@@ -107,7 +108,7 @@ export async function loadPageRead(
     }
     throw new Error("unknown outcome");
   } catch (error) {
-    console.error(`${logTag} reuse record refused document=${binding.documentId} page=${binding.pageNumber}: ${(error as Error).message}`);
+    console.error(`${logTag} reuse record refused document=${binding.documentId} page=${binding.pageNumber}: ${(error as Error).message}`, formatLogError(error));
     return null;
   }
 }
@@ -126,7 +127,7 @@ export async function savePageRead(
     const bytes = Buffer.from(JSON.stringify({ binding: bindingText(binding), payload, digest: digest(payload) }));
     if (bytes.length > MAX_RECORD_BYTES) return;
     await storage.putBytes(key, bytes, "application/json");
-  } catch {
-    console.warn(`${logTag} reuse record not stored document=${binding.documentId} page=${binding.pageNumber}`);
+  } catch (caughtError) {
+    console.warn(`${logTag} reuse record not stored document=${binding.documentId} page=${binding.pageNumber}`, formatLogError(caughtError));
   }
 }

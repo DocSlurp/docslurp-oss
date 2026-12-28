@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { ApplicationFailure } from "@temporalio/common";
 import { DOCUMENT_FAILURE_MARKERS, PAGE_CHARGE_METRICS, pipelinePolicyCovers, projectPolicyReadable, QUALITY_RANK, raisePipelinePolicy, retiredGoodQualitySql, runLegacyQualitySql } from "@docslurp/shared";
 import { runWithPerfContext } from "../lib/perf-context.js";
@@ -190,7 +191,7 @@ export async function runMaterializeRange(deps: MaterializeActivityDeps, input: 
       throw ApplicationFailure.nonRetryable(error.message, "DocumentOutOfScope");
     }
     if (!isMissingDocumentError(error)) throw error;
-    console.warn(`[materialize] document ${input.documentId} was deleted; stopping run=${input.runId}`);
+    console.warn(`[materialize] document ${input.documentId} was deleted; stopping run=${input.runId}`, formatLogError(error));
     const settled = new Set([...result.indexed, ...result.blocked, ...result.failed.map((f) => f.page)]);
     for (const page of input.pages) if (!settled.has(page)) result.failed.push({ page, reason: DOCUMENT_DELETED_REASON });
     result.indexed.sort((a, b) => a - b);
@@ -212,7 +213,7 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
           lease_expires_at = greatest(coalesce(lease_expires_at, now()), now() + (${MATERIALIZE_LEASE_SECONDS} * interval '1 second'))
       where id = ${input.runId} and status = 'processing' and coalesce(control_state, '') not in ('cancel_requested', 'cancelled', 'dead-letter')
     `
-      .catch((error) => { console.warn(`[materialize] lease renewal failed run=${input.runId}: ${error instanceof Error ? error.message : String(error)}`); })
+      .catch((error) => { console.warn(`[materialize] lease renewal failed run=${input.runId}: ${formatLogError(error)}`); })
       .finally(() => pendingRenewals.delete(renewal));
     pendingRenewals.add(renewal);
     return renewal;
@@ -291,7 +292,7 @@ async function materializeRange(deps: MaterializeActivityDeps, input: Materializ
       const flushed = store.updateProgress(state);
       if (rangeFailed) {
         await flushed.catch((flushError: unknown) => console.warn(`[materialize] usage flush after a failed range failed run=${input.runId}: ` +
-          `${flushError instanceof Error ? flushError.message : String(flushError)}`));
+          `${formatLogError(flushError)}`));
       } else {
         await flushed;
       }

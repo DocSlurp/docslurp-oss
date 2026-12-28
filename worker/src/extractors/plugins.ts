@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { candidatesFromPageFacts, FACTS_CANDIDATE_RULES } from "../chart-export/facts-candidates.js";
 import { classifyAdaptivePage } from "../stages/classify-route.js";
 import { parsePageCostEvidence } from "../lib/page-cost-evidence.js";
@@ -430,7 +431,7 @@ export function runBacklogHint(scope: { orgId: string; runId: string }, now: () 
       return { queuedPages, observedAt: now() };
     },
     (error: unknown) => {
-      console.warn(`[run-backlog] run=${scope.runId} status=lookup-failed error=${error instanceof Error ? error.message.slice(0, 200) : "unknown"}; no hint`);
+      console.warn(`[run-backlog] run=${scope.runId} status=lookup-failed error=${formatLogError(error)}; no hint`);
       // Only this read's entry: a newer read for the run may already have replaced it.
       if (runBacklogCache.get(key)?.value === value) runBacklogCache.delete(key);
       return undefined;

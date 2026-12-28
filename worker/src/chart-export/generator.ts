@@ -3,6 +3,7 @@
  * (`vision`). Derived formats come from one spec call rendered by code; direct formats get one call each. Every model
  * call is recorded through `recordUsage` with its actual tokens; provider errors go to logs only.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   visionListPriceCents,
   visualRenderIssue,
@@ -163,7 +164,7 @@ function renderDerived(spec: VisualSpec, formats: ChartExportFormat[]): { output
     try {
       rendered = renderVisual(spec, format);
     } catch (error) {
-      console.warn(`[chart-export] render failed format=${format} error=${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[chart-export] render failed format=${format} error=${formatLogError(error)}`);
       skipped.push({ format, reason: "render-failed" });
       continue;
     }
@@ -265,7 +266,7 @@ export async function exportVisual(args: ExportVisualArgs): Promise<ExportVisual
       return response;
     } catch (error) {
       // Raw provider text stays in logs; the visual only records a machine reason.
-      console.warn(`[chart-export] model call failed document=${args.documentId} visual=${args.candidate.id} purpose=${purpose} model=${modelUri} error=${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[chart-export] model call failed document=${args.documentId} visual=${args.candidate.id} purpose=${purpose} model=${modelUri} error=${formatLogError(error)}`);
       calls.push({ visualId: args.candidate.id, responded: false, purpose, format, model: modelUri, inputTokens: 0, outputTokens: 0, costCents: 0, latencyMs: 0, ok: false });
       return null;
     }

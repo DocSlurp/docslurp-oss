@@ -11,6 +11,7 @@
  * - Nothing becomes searchable before its publish gate passes (first-pass-gate.ts: a clean malware verdict).
  * - A failed file fails only itself (or is handed back); the batch result of one document never reaches another.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 import { noteRunMilestone } from "./run-milestones.js";
 import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -435,7 +436,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
         await admitBatchDocument(state, document);
       } catch (error) {
         if (!findQuarantinedSourceError(error)) throw error;
-        console.warn(`[first-pass] run=${input.runId} document=${documentId} refused before the batch: ${error instanceof Error ? error.name : "refused"}`);
+        console.warn(`[first-pass] run=${input.runId} document=${documentId} refused before the batch: ${error instanceof Error ? error.name : "refused"}`, formatLogError(error));
         handedBack.push({ documentId, reason: "refused" });
         continue;
       }
@@ -653,7 +654,7 @@ export async function runFirstPassBatch(deps: FirstPassBatchDeps, input: FirstPa
     await settled();
     if (!providerUsageRecorded) for (const event of batchUsageOf(error)) state.usageLedger.enqueue(event);
     await deps.store.updateProgress(state).catch((flushError: unknown) =>
-      console.warn(`[first-pass] run=${input.runId} usage flush after a failed batch failed: ${flushError instanceof Error ? flushError.message : String(flushError)}`));
+      console.warn(`[first-pass] run=${input.runId} usage flush after a failed batch failed: ${formatLogError(flushError)}`));
     throw error;
   } finally {
     deps.signal?.removeEventListener("abort", onOuterAbort);
@@ -896,7 +897,7 @@ export async function storeFirstPassFigures(args: {
     await disposeDopplerFigureSet(figures);
     if (args.signal.aborted) throw error;
     const rule = error instanceof DopplerFigureRejection ? error.rule : "store-failed";
-    console.warn(`[first-pass] figures document=${documentId} status=failed rule=${rule}`);
+    console.warn(`[first-pass] figures document=${documentId} status=failed rule=${rule}`, formatLogError(error));
     const ledger = queueAssetLedger(state, documentId, ledgerWriteForFailedFigures({ outcome }));
     return { stats: { dopplerFigures: { status: "failed", rule, ledger } } };
   }

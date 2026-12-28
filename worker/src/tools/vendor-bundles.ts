@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { instrumentS3Client } from "@docslurp/shared/observability";
 // Prebuilt vendor bundles: heavy, optional extractor stacks (Docling,
 // Unstructured, their models) published as content-addressed .tar.zst
@@ -477,7 +478,7 @@ export async function ensureVendorBundle(
       .catch((error: unknown) => {
         const reason = redactVendorBundleText(error instanceof Error ? error.message : String(error), env);
         failures.set(key, { at: Date.now(), reason });
-        console.warn(`[vendor-bundles] install failed bundle=${name} sha256=${artifact.sha256.slice(0, 12)} reason=${reason}`);
+        console.warn(`[vendor-bundles] install failed bundle=${name} sha256=${artifact.sha256.slice(0, 12)} reason=${reason}`, redactVendorBundleText(formatLogError(error), env));
         throw new VendorBundleUnavailableError(name, reason);
       })
       .finally(() => inflight.delete(key));
@@ -522,7 +523,7 @@ export function prefetchVendorBundles(options: { env?: NodeJS.ProcessEnv; manife
         console.log(`[vendor-bundles] prefetch ready bundle=${name} sha256=${installed.sha256.slice(0, 12)} ms=${Date.now() - started}`);
       } catch (error) {
         const reason = redactVendorBundleText(error instanceof Error ? error.message : String(error), env);
-        console.warn(`[vendor-bundles] prefetch failed bundle=${name} reason=${reason}`);
+        console.warn(`[vendor-bundles] prefetch failed bundle=${name} reason=${reason}`, redactVendorBundleText(formatLogError(error), env));
       }
     }
   })().finally(() => prefetches.delete(run));

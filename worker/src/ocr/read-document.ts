@@ -3,6 +3,7 @@
  * (ledger.ts), then the optional page reader (page-reader.ts) and the escalation reads (escalation.ts). In `hosted` mode, a stored image's bytes go to the hosted reader
  * as uploaded. Every refusal throws; the caller fails the page or document and never substitutes another reader.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { pageImageReaderProvider } from "../extractors/plugins.js";
 import { baseOcrCheckpoint, type OcrCheckpointStorage } from "./checkpoint.js";
 import { ocrMaxLongEdge } from "./engine.js";
@@ -277,7 +278,7 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     } catch (error) {
       rethrowIfTeardown(error);
       if (signal?.aborted) throw error;
-      console.warn(`[ocr] reader-first render failed document=${documentId}: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
+      console.warn(`[ocr] reader-first render failed document=${documentId}: ${formatLogError(error)}`);
       return null;
     }
   };
@@ -362,7 +363,7 @@ async function retryOversizedImage(
   } catch (error) {
     rethrowIfTeardown(error);
     if (signal?.aborted) throw error;
-    console.warn(`[ocr] reader resize failed document=${documentId}; keeping original OCR`);
+    console.warn(`[ocr] reader resize failed document=${documentId}; keeping original OCR`, formatLogError(error));
     return null;
   }
   try {
@@ -378,7 +379,7 @@ async function retryOversizedImage(
       rethrowIfTeardown(error);
       signal?.throwIfAborted();
       // The first checkpoint is durable. Do not make a reader call we cannot replay.
-      console.warn(`[ocr] resized checkpoint unavailable document=${documentId}, keeping original OCR`);
+      console.warn(`[ocr] resized checkpoint unavailable document=${documentId}, keeping original OCR`, formatLogError(error));
       return null;
     }
     const result = await readOcrPagesWithConfiguredReader(smaller, {

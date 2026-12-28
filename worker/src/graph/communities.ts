@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { Sql } from "postgres";
@@ -314,7 +315,7 @@ export async function refreshProjectCommunities(args: {
 
   // Summaries are independent calls; a few at a time instead of one after another.
   let llmFailures = 0;
-  let firstFailure: Record<string, string | number | boolean> | undefined;
+  let firstFailure: string | undefined;
   await runBounded(pending.length, COMMUNITY_SUMMARY_CONCURRENCY, async (index) => {
     const { record, prompt } = pending[index]!;
     try {
@@ -358,11 +359,11 @@ export async function refreshProjectCommunities(args: {
       if (args.context.signal?.aborted) throw error;
       // Keep the heuristic summary when the optional LLM path is unavailable.
       llmFailures += 1;
-      firstFailure ??= operationErrorAttributes(error);
+      firstFailure ??= operationErrorSummary(operationErrorAttributes(error)) + " " + formatLogError(error);
     }
   });
   if (llmFailures > 0) {
-    console.warn(`[graph-communities] project=${projectId} model=${args.context.model} llm_fallback communities=${llmFailures}/${pending.length} first=${operationErrorSummary(firstFailure ?? {})}`);
+    console.warn(`[graph-communities] project=${projectId} model=${args.context.model} llm_fallback communities=${llmFailures}/${pending.length} first=${firstFailure}`);
   }
 
   await sql.begin(async (tx) => {

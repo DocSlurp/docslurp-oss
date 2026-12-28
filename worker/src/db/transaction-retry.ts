@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 /**
  * Retry a whole transaction (or single autocommit statement) when Postgres
  * aborts it as a deadlock victim (40P01) or a serialization failure (40001).
@@ -106,14 +107,14 @@ export async function retryTransaction<T>(
       if (attempt >= attempts && isRetryableTransactionError(error)) {
         // Out of attempts: the victim reaches the caller as a failure, and a retried-then-succeeded conflict looks the same
         // as this one in the log without a line of its own.
-        log(`[db-retry] ${label} attempt=${attempt}/${attempts} code=${code} exhausted${suffix}`);
+        log(`[db-retry] ${label} attempt=${attempt}/${attempts} code=${code} exhausted${suffix} error=${formatLogError(error)}`);
       }
       if (attempt >= attempts || (!isRetryableTransactionError(error) && !options.retryIf?.(error))) throw error;
       const backoff = baseDelayMs * 2 ** (attempt - 1);
       const delay = Math.round(backoff + random() * backoff);
       log(
         `[db-retry] ${label} attempt=${attempt}/${attempts} code=${code} ` +
-          `retryInMs=${delay}${suffix}`,
+          `retryInMs=${delay}${suffix} error=${formatLogError(error)}`,
       );
       await sleep(delay);
     }

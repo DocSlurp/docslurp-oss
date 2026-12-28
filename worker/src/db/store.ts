@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { instrumentPostgres } from "@docslurp/shared/observability";
 import type { WorkerCapability } from "@docslurp/shared";
 import postgres, { type Sql } from "postgres";
@@ -65,7 +66,7 @@ export class Store extends PostgresRunLedger {
 
   async close({ timeoutSeconds }: { timeoutSeconds?: number } = {}): Promise<void> {
     const flush = this.runEvents.close().catch((error) => {
-      console.warn(`[run-events] final flush failed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[run-events] final flush failed: ${formatLogError(error)}`);
     });
     if (timeoutSeconds === undefined) {
       await flush;
@@ -143,7 +144,7 @@ export class Store extends PostgresRunLedger {
     try {
       return await this.fleetAdvertisesOrThrow(capability);
     } catch (error) {
-      console.warn(`[worker-capabilities] fleet check for ${capability} failed: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[worker-capabilities] fleet check for ${capability} failed: ${formatLogError(error)}`);
       return false;
     }
   }

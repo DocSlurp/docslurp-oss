@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -43,7 +44,7 @@ export async function collectPageLayoutFacts(args: {
   } catch (error) {
     rethrowIfTeardown(error);
     if (args.signal?.aborted) throw error;
-    console.warn(`[layout] facts unavailable: ${error instanceof Error ? error.message.slice(0, 200) : String(error)}`);
+    console.warn(`[layout] facts unavailable: ${formatLogError(error)}`);
     return null;
   } finally {
     await rm(scratch, { recursive: true, force: true });

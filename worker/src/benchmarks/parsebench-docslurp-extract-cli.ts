@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { countPdfPages } from "../lib/pdf-page-count.js";
 import path from "node:path";
@@ -374,7 +375,7 @@ const isEntrypoint =
 
 if (isEntrypoint) {
   void main().catch((error) => {
-    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    console.error(formatLogError(error));
     process.exitCode = 1;
   });
 }

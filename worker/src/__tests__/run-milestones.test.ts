@@ -73,12 +73,13 @@ describe("run milestones", () => {
     expect(recorded).toEqual([]);
   });
 
-  it("never throws when the stamp fails, logs no error text, and tries again later", async () => {
+  it("never throws when the stamp fails, logs the cause without credentials, and tries again later", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     let calls = 0;
-    const store = { async markRunMilestone() { calls += 1; if (calls === 1) throw new Error("connection lost: secret-dsn"); return { seconds: 9, pages: 3 }; } };
+    const store = { async markRunMilestone() { calls += 1; if (calls === 1) throw new Error("connection lost: postgres://user:secret-dsn@host/db"); return { seconds: 9, pages: 3 }; } };
     await expect(noteRunMilestone(store, "run-1", "first_page_extracted")).resolves.toBeUndefined();
     expect(recorded).toEqual([]);
+    expect(warn.mock.calls.flat().join(" ")).toContain("connection lost");
     expect(warn.mock.calls.flat().join(" ")).not.toContain("secret-dsn");
     await noteRunMilestone(store, "run-1", "first_page_extracted");
     await noteRunMilestone(store, "run-1", "first_page_extracted");

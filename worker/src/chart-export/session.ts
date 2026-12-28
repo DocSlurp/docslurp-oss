@@ -3,6 +3,7 @@
  * project asked for, and keeps the exported visuals for Markdown, `charts[]` and the candidate stats. The stage
  * (`stages/vision-extract.ts`) owns rasters, artifacts and the model client; this class owns the decisions.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import {
   mediaMapSchema,
   type Assignment,
@@ -505,7 +506,7 @@ export class ChartExportSession {
       try {
         selection = selectGeneratorModel({ kind, catalog: this.input.catalog(), envModel: this.input.envModel ?? null });
       } catch (error) {
-        console.warn(`[chart-export] generator catalog unavailable document=${this.input.documentId} error=${error instanceof Error ? error.message : String(error)}`);
+        console.warn(`[chart-export] generator catalog unavailable document=${this.input.documentId} error=${formatLogError(error)}`);
       }
       if (!selection) console.warn(`[chart-export] no admitted generator model document=${this.input.documentId} kind=${key}; model rungs skipped`);
       this.selections.set(key, selection);

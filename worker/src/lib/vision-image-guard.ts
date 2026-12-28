@@ -8,6 +8,7 @@
  * this process for the same organization, content and bounds (a page's read, region and table calls, a task retry), and
  * concurrent calls share one VM job.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { copyFile, mkdtemp, rm, stat } from "node:fs/promises";
@@ -279,7 +280,7 @@ export class VisionImageFits {
     } catch (error) {
       if (error instanceof VisionImageTooLargeError) throw error;
       if (error instanceof RasterFitUnavailableError || isRasterFitRefusal(error)) {
-        console.error(`[vision-image-guard] refused reason=${reason} source_bytes=${info.size}: ${error instanceof Error ? error.name : "error"}; nothing sent`);
+        console.error(`[vision-image-guard] refused reason=${reason} source_bytes=${info.size}: ${formatLogError(error)}; nothing sent`);
         throw new VisionImageTooLargeError(reason, { cause: error });
       }
       throw error;

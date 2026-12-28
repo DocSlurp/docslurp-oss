@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -219,7 +220,7 @@ export function recordUnverifiedTeardown(
     try {
       listener(unverifiedTeardowns, error);
     } catch (listenerError) {
-      console.error(`[worker-command] status=teardown-listener-failed error=${(listenerError as Error).message}`);
+      console.error(`[worker-command] status=teardown-listener-failed error=${(listenerError as Error).message}`, formatLogError(listenerError));
     }
   }
 }
@@ -472,7 +473,7 @@ export function superviseChild(
       try {
         fn();
       } catch (error) {
-        console.error(`[worker-command] status=cleanup-failed ${describe()} error=${(error as Error).message}`);
+        console.error(`[worker-command] status=cleanup-failed ${describe()} error=${(error as Error).message}`, formatLogError(error));
       }
     }
   };

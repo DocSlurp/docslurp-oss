@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { Document } from "../models.js";
 import type { DocumentArtifactLedger } from "../pipeline/artifact-ledger.js";
 import { buildPageOffsetsJsonl, pageOffsetsKey } from "../lib/page-offsets.js";
@@ -28,7 +29,7 @@ export async function syncPageOffsets(
     await storage.putBytes(key, Buffer.from(jsonl, "utf8"), "application/x-ndjson");
     return "written";
   } catch (error) {
-    console.warn(`[summary-evidence] page offsets failed document=${args.documentId} error=${error instanceof Error ? error.name : typeof error}`);
+    console.warn(`[summary-evidence] page offsets failed document=${args.documentId} error=${formatLogError(error)}`);
     return "failed";
   }
 }

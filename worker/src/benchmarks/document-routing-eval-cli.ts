@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 import { repairMarkdownTables } from "@docslurp/shared";
 import { countPdfPages } from "../lib/pdf-page-count.js";
@@ -208,6 +209,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+  console.error(formatLogError(error));
   process.exitCode = 1;
 });

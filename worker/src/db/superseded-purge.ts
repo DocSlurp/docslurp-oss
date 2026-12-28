@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -617,7 +618,7 @@ export async function purgeSupersededDocuments(
     } catch (error) {
       result.failed += 1;
       console.warn(
-        `[superseded-purge] failed error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`,
+        `[superseded-purge] failed error=${formatLogError(error)}`,
       );
     }
     await flushHistoryPrunes(sql);
@@ -712,7 +713,7 @@ export async function flushHistoryPrunes(sql: Sql<Record<string, unknown>>): Pro
       await markLanceDbHistoryPruneDue(sql, location.uri, location.table, versionRetentionMs);
       pendingHistoryPrunes.delete(key);
     } catch (error) {
-      console.warn(`[lancedb] history prune not scheduled table=${location.table} error=${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+      console.warn(`[lancedb] history prune not scheduled table=${location.table} error=${formatLogError(error)}`);
     }
   }
 }
@@ -1695,9 +1696,9 @@ export async function drainStorageCleanupQueue(
         }
       }
       if (row?.kind === "upload_original" && message === "Original upload ownership cannot be verified") {
-        console.error(`[storage-cleanup] status=ownership-quarantined id=${row.id} org=${row.org_id} action=manual-reconciliation-required`);
+        console.error(`[storage-cleanup] status=ownership-quarantined id=${row.id} org=${row.org_id} action=manual-reconciliation-required`, formatLogError(error));
       }
-      console.warn(`[storage-cleanup] failed target=${row?.target ?? "?"} error=${message}`);
+      console.warn(`[storage-cleanup] failed target=${row?.target ?? "?"} error=${message}`, formatLogError(error));
     }
     if (!claimed) break;
   }

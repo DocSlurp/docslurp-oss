@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { captionTableReads, isCaptionTableRegion, additiveCaption, captionSourcePages, CAPTION_SOURCE_SCAN_PAGES, CAPTION_TABLE_REGION_ORG_SHARE } from "./caption-policy.js";
 import { createCaptionExecution, captionVisionRoutes } from "./caption-execution.js";
 import { prepareCaptionImage, type CaptionVisualKind } from "./caption-image.js";
@@ -960,8 +961,7 @@ export class VisionExtractStage implements Stage {
 
               const reason = toError(error).message;
               console.warn(
-                `[vision-extract] skipped optional vision fallback document=${document.id} reason=${reason}`,
-              );
+                `[vision-extract] skipped optional vision fallback document=${document.id} reason=${reason}`, formatLogError(error));
               // The raw reason stays operator-only; each selected page gets the same public code.
               const failOpenPages = failOpenVisionSkips(error, needsVision.selectedPages, needsVision.hints?.fallbackTextPages);
               const [failOpenProbe] = failOpenVisionSkips(error, [0]);
@@ -1381,7 +1381,7 @@ export class VisionExtractStage implements Stage {
         if (!isDocumentLevelFailure(error, signal)) throw error;
         const stop = findVisionGuardStop(error);
         skip(stop?.reason ?? (isVisionModelRefusal(error) ? "model-refused" : findVisionOutputRejected(error) ? "rejected" : "failed"), error);
-        console.warn(`[vision-extract] mixed raster region unavailable document=${document.id} page=${pageNumber} error=${toError(error).name}`);
+        console.warn(`[vision-extract] mixed raster region unavailable document=${document.id} page=${pageNumber} error=${toError(error).name}`, formatLogError(error));
       }
     }
     return outputs;
@@ -1584,7 +1584,7 @@ export class VisionExtractStage implements Stage {
       return new Map([...texts].map(([page, list]) => [page, list.join("\n\n")]));
     } catch (error) {
       rethrowIfTeardown(error);
-      console.warn(`[table-region] document=${document.id} canonical page text unavailable error=${toError(error).name}`);
+      console.warn(`[table-region] document=${document.id} canonical page text unavailable error=${toError(error).name}`, formatLogError(error));
       return null;
     }
   }
@@ -1614,7 +1614,7 @@ export class VisionExtractStage implements Stage {
         rethrowIfTeardown(error);
         if (!isDocumentLevelFailure(error, signal)) throw error;
         regionStats.errors += 1;
-        console.warn(`[vision-tables] region table unavailable document=${document.id} page=${page.pageNumber} error=${toError(error).name}`);
+        console.warn(`[vision-tables] region table unavailable document=${document.id} page=${page.pageNumber} error=${toError(error).name}`, formatLogError(error));
       } finally {
         regionStats.latencyMs += performance.now() - started;
       }
@@ -2380,7 +2380,7 @@ export class VisionExtractStage implements Stage {
         // (the document keeps its other pages) instead of failing the stage.
         const exhausted = !recogniserOnly && ocrInfrastructureExhausted(error);
         if (signal?.aborted || (error instanceof OcrInfrastructureError && !exhausted) || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
-        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${toError(error).message.slice(0, 300)}`);
+        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
         if (exhausted) noteOcrOutageDegraded(document.id);
         for (const page of batch) skip(page, "failed");
         continue;
@@ -2505,7 +2505,7 @@ export class VisionExtractStage implements Stage {
       const refused = error instanceof OcrDeterministicFailure || error instanceof OcrBoundaryFailure ||
         (error instanceof OcrRefusedError && error.reason !== "spend-paused" && error.reason !== "spend-blocked");
       if (signal?.aborted || !refused) throw error;
-      console.error(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} failed reason=${toError(error).message.slice(0, 300)}`);
+      console.error(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} failed reason=${formatLogError(error)}`);
     }
     console.warn(`[vision-ocr-fallback] document=${document.id} pages=${pages.join(",")} read=${read.size}/${pages.length} mode=${mode} ` +
       `ms=${Date.now() - started}`);
@@ -2687,10 +2687,10 @@ export class VisionExtractStage implements Stage {
       const unavailable = error instanceof RasterFitUnavailableError;
       if (!rasterUpload || signal?.aborted || !(unavailable || isRasterFitRefusal(error))) throw error;
       if (unavailable) {
-        console.error(`[raster-fit] ALERT document=${document.id} refused reason=no-provider: no image downscale provider; reading with OCR`);
+        console.error(`[raster-fit] ALERT document=${document.id} refused reason=no-provider: no image downscale provider; reading with OCR`, formatLogError(error));
       } else {
         console.warn(`[raster-fit] document=${document.id} refused reason=${(error as { reason?: string }).reason ?? "refused"}: ` +
-          `${toError(error).message.slice(0, 200)}; reading with OCR`);
+          `${formatLogError(error)}; reading with OCR`);
       }
       for (const page of missing) skip(page, "failed");
       rasterPages = [];
@@ -3100,7 +3100,7 @@ export class VisionExtractStage implements Stage {
       maxPages = ocrPageReaderMaxPages();
       orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents();
     } catch (error) {
-      console.error(`${use.logTag} configuration invalid document=${document.id}; pages go hosted: ${toError(error).message.slice(0, 300)}`);
+      console.error(`${use.logTag} configuration invalid document=${document.id}; pages go hosted: ${formatLogError(error)}`);
       return { outputs, handled };
     }
     // Never render pages the per-document budget cannot send.
@@ -3225,7 +3225,7 @@ export class VisionExtractStage implements Stage {
           // readPageImagesWithProvider never fails a page; anything it throws (a ledger write) is telemetry, and the unread
           // pages go hosted. Only an abort propagates.
           if (batchSignal.aborted) throw error;
-          console.error(`${use.logTag} error document=${document.id} pages=${batch.join(",")}; unread pages go hosted: ${toError(error).message.slice(0, 300)}`);
+          console.error(`${use.logTag} error document=${document.id} pages=${batch.join(",")}; unread pages go hosted: ${formatLogError(error)}`);
         }
         // A capacity failure stops the reader for this document at once (page-reader.ts), before another batch is rendered.
         const stop = summary && (PAGE_READER_STOP_REASONS.find((reason) => (summary!.skipped[reason] ?? 0) > 0)
@@ -3303,7 +3303,7 @@ export class VisionExtractStage implements Stage {
       if (reason !== "margin" && reason !== "policy") recordTablePageReadOutcome(false);
       // The error text can quote a provider response: the worker log only, never the page's record.
       console.warn(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=fallback reason=${reason} ` +
-        `detail=${JSON.stringify(toError(error).message.slice(0, 300))}`);
+        `detail=${formatLogError(error)}`);
     }
     // The page's own read keeps every request it had without a sent table read (afterTablePageRead).
     const sent = reason !== "margin" && reason !== "policy";
@@ -3374,7 +3374,7 @@ export class VisionExtractStage implements Stage {
         : visionFallbackReasonCode(error, signal);
       if (!stop && reason !== "margin" && reason !== "policy") recordTablePageReadOutcome(false);
       console.warn(`[table-page-reader] ${where} reader=${TABLE_PAGE_READER_LABEL} outcome=escalation-failed reason=${reason} ` +
-        `detail=${JSON.stringify(toError(error).message.slice(0, 300))}`);
+        `detail=${formatLogError(error)}`);
       return keep(`fallback:${reason}`, shape);
     }
     const text = (escalatedText as string | null) ?? "";
@@ -3630,7 +3630,7 @@ export class VisionExtractStage implements Stage {
         await rm(outputPath, { force: true });
       } catch (error) {
         // A cleanup failure never replaces the call's own result or error.
-        console.warn(`[vision-extract] document=${document.id} page=${page.pageNumber} sidecar cleanup failed: ${toError(error).message}`);
+        console.warn(`[vision-extract] document=${document.id} page=${page.pageNumber} sidecar cleanup failed: ${formatLogError(error)}`);
       }
     }
   }
@@ -3844,7 +3844,7 @@ export class VisionExtractStage implements Stage {
         console.log(`[chart-export] cleared previous export document=${document.id} reason=chart-export-off`);
       }
     } catch (error) {
-      console.warn(`[chart-export] clearing previous export failed document=${document.id} error=${toError(error).message}`);
+      console.warn(`[chart-export] clearing previous export failed document=${document.id} error=${formatLogError(error)}`);
     }
   }
 
@@ -3969,7 +3969,7 @@ export class VisionExtractStage implements Stage {
         prepared = await prepareChartExport(input);
       } catch (error) {
         if (signal?.aborted) throw error;
-        console.warn(`[chart-export] prepare failed document=${document.id} error=${toError(error).message}`);
+        console.warn(`[chart-export] prepare failed document=${document.id} error=${formatLogError(error)}`);
       }
       const result = await body();
       if (!input || !prepared) return result;
@@ -3993,7 +3993,7 @@ export class VisionExtractStage implements Stage {
         };
       } catch (error) {
         if (signal?.aborted) throw error;
-        console.warn(`[chart-export] pass failed document=${document.id} error=${toError(error).message}`);
+        console.warn(`[chart-export] pass failed document=${document.id} error=${formatLogError(error)}`);
         return result;
       }
     } finally {
@@ -4052,7 +4052,7 @@ export class VisionExtractStage implements Stage {
         try {
           return await reserve({ orgId: state.run.orgId, runId: state.run.id, documentId: document.id, perHour: chartExportFreeVmCap() });
         } catch (error) {
-          console.warn(`[chart-export] free VM reservation failed document=${document.id} error=${toError(error).message}`);
+          console.warn(`[chart-export] free VM reservation failed document=${document.id} error=${formatLogError(error)}`);
           return false;
         }
       },

@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { pageCountsFinal, RUN_MILESTONE_COLUMNS, type RunMilestone, type RunMilestoneExtra, type RunMilestoneHit } from "../pipeline/run-milestones.js";
 import { buildRunCompletedEvent } from "../pipeline/run-ledger.js";
 import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
@@ -1286,7 +1287,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // A run already processing finishes under the policy it was admitted with; a project tightened mid-run is only
     // observed here (metric=run_policy_tightened_mid_run), never a reason to fail the run. Best effort, unlocked.
     await noteRunPolicyTightenedMidRun(this.sql as never, state.run.id).catch((error) => {
-      console.warn(`[run-policy] mid-run policy observation failed run=${state.run.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.warn(`[run-policy] mid-run policy observation failed run=${state.run.id}: ${formatLogError(error)}`);
     });
     // Resolve schema capabilities before reserving the terminal transaction connection.
     await this.creditLeases.active();

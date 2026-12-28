@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Sql } from "postgres";
 import {
@@ -50,7 +51,7 @@ export async function allowHostedCall(
       );
     } catch (error) {
       // The call stays blocked either way; a lost audit row must not reopen it.
-      console.error(`[privacy] audit write failed run=${state.run.id}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`[privacy] audit write failed run=${state.run.id}: ${formatLogError(error)}`);
     }
   }
   return false;
@@ -133,7 +134,7 @@ export async function allowHostedCallForProject(
     try {
       await insertPrivacyAuditRows(sql, [buildBlockedPrivacyAuditEntry({ privacyMode: args.privacyMode, call: args.call, projectId: args.projectId })]);
     } catch (error) {
-      console.error(`[privacy] audit write failed project=${args.projectId}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`[privacy] audit write failed project=${args.projectId}: ${formatLogError(error)}`);
     }
   }
   return false;

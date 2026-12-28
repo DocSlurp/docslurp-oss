@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { RUN_POLICY_LOCK_WAIT_FAILURE, RUN_POLICY_UNRANKABLE_FAILURE, RunPolicyRefusedError, RunPolicyUnrankableError } from "../db/run-policy.js";
 import { errorCauseCode, runWithOcrFinalAttempt } from "../ocr/infrastructure-error.js";
 import { boundWorkflowArtifacts } from "../temporal/workflow-artifacts.js";
@@ -413,7 +414,7 @@ export function createStageExecution(deps: {
     try {
       resolvedModels = resolvedRunModels(config, run.pipeline);
     } catch (error) {
-      console.warn(`[run-models] run=${run.id} resolved models not recorded: ${error instanceof Error ? error.name : "error"}`);
+      console.warn(`[run-models] run=${run.id} resolved models not recorded: ${formatLogError(error)}`);
     }
     await noteRunMilestone(store, run.id, "worker_started", { start: workerStartKind() }, { resolvedModels });
 
@@ -606,7 +607,7 @@ export function createStageExecution(deps: {
           }),
         ),
       ]).catch((err) =>
-        console.warn(`[temporal] heartbeat persistence failed: ${err instanceof Error ? err.message : String(err)}`),
+        console.warn(`[temporal] heartbeat persistence failed: ${formatLogError(err)}`),
       );
     }, heartbeatIntervalMs);
 
@@ -892,7 +893,7 @@ export function createStageExecution(deps: {
         // Keep what this shard finished (usage, artifacts); the unsharded pass retries the rest
         // and decides whether the stage fails. Never fail the stage or other shards' documents here.
         await store.updateProgress(state).catch((flushError) => console.warn(
-          `[temporal] run=${runId} stage=${stageName} shard progress flush failed: ${String(flushError)}`));
+          `[temporal] run=${runId} stage=${stageName} shard progress flush failed: ${formatLogError(flushError)}`));
         throw error;
       }
       await settleSandboxSession();
@@ -921,7 +922,7 @@ export function createStageExecution(deps: {
       .catch((err) =>
         console.error(
           "run email failed:",
-          err instanceof Error ? err.message : String(err),
+          formatLogError(err),
         ),
       );
 

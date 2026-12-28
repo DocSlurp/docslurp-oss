@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import type { PdfRasterCache } from "../pipeline/pdf-asset-cache.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
@@ -30,7 +31,7 @@ export async function renderReaderRasters(
   } catch (error) {
     rethrowIfTeardown(error);
     if (args.signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
-    console.warn(`[reader-raster] smaller render failed pages=${misses.length} edge=${edge} maxBytes=${maxBytes}`);
+    console.warn(`[reader-raster] smaller render failed pages=${misses.length} edge=${edge} maxBytes=${maxBytes}`, formatLogError(error));
     return first;
   }
 }

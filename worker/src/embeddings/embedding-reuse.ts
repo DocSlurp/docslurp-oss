@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { createHash } from "node:crypto";
 
 import type { TextGenerationConfig } from "@docslurp/shared";
@@ -275,5 +276,5 @@ function isUsableVector(vector: unknown): vector is number[] {
 }
 
 function warn(message: string, error: unknown): void {
-  console.warn(`[embed-reuse] ${message}: ${error instanceof Error ? error.message : String(error)}`);
+  console.warn(`[embed-reuse] ${message}: ${formatLogError(error)}`);
 }

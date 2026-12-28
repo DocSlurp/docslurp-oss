@@ -1,3 +1,4 @@
+import { formatLogError } from "@docslurp/shared/error-details";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -328,7 +329,7 @@ export async function runSummaryTreeJobs(sql: Client, options: SummaryTreeJobRun
   } catch (error) {
     // The first line only, to the worker log and the job row; API callers get closed copy (raw errors stay in telemetry).
     const message = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
-    console.error(`[summary-tree-job] failed job=${job.id} project=${job.project_id} error=${message}`);
+    console.error(`[summary-tree-job] failed job=${job.id} project=${job.project_id} error=${message}`, formatLogError(error));
     await sql`
       update summary_tree_jobs
       set status = 'failed', error = ${message.slice(0, 2000)}, finished_at = now(), updated_at = now(),
@@ -939,7 +940,7 @@ async function runClaimedJob(
               abort.abort(error);
               return;
             }
-            console.warn(`[summary-tree-job] document failed job=${job.id} document=${document.id} error=${error instanceof Error ? error.name : "error"}`);
+            console.warn(`[summary-tree-job] document failed job=${job.id} document=${document.id} error=${formatLogError(error)}`);
             outcomes.set(document.id, { outcome: "partial", nodes: 0 });
           }
         }

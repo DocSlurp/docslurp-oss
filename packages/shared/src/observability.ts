@@ -1,3 +1,4 @@
+import { formatLogError } from "./error-details.js";
 // Server-only entry point. Never re-export from the browser-safe shared barrel.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { SpanStatusCode } from "@opentelemetry/api";
@@ -63,8 +64,8 @@ export function addTraceMetadata(metadata: Metadata): void {
     if (typeof value !== "string" || !value) continue;
     try {
       span?.setAttribute(attribute, value.slice(0, 200));
-    } catch {
-      console.warn("[langfuse] attribute update failed");
+    } catch (error) {
+      console.warn("[langfuse] attribute update failed", formatLogError(error));
     }
   }
 }
@@ -86,8 +87,8 @@ function safeUpdate(
       const value = (attributes.usageDetails as Record<string, unknown> | undefined)?.[source];
       if (typeof value === "number" && Number.isFinite(value)) observation.otelSpan?.setAttribute(target, value);
     }
-  } catch {
-    console.warn("[langfuse] observation update failed");
+  } catch (error) {
+    console.warn("[langfuse] observation update failed", formatLogError(error));
   }
 }
 
@@ -143,8 +144,8 @@ export async function withObservation<T>(
               ...details.metadata,
             }) as Metadata,
           });
-        } catch {
-          console.warn("[langfuse] result capture failed");
+        } catch (error) {
+          console.warn("[langfuse] result capture failed", formatLogError(error));
         }
         return savedOutcome;
       } catch (error) {
@@ -204,7 +205,7 @@ export async function withObservation<T>(
       return savedOutcome.value;
     }
     if (invoked) throw error; // Never repeat a provider call after it has begun.
-    console.warn("[langfuse] span creation failed; continuing without tracing");
+    console.warn("[langfuse] span creation failed; continuing without tracing", formatLogError(error));
     return run();
   }
   if (!outcome.ok) throw outcome.error;

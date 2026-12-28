@@ -24,6 +24,7 @@
  * The in-memory store and the Lua script implement the same algorithm; tests
  * cover the memory store everywhere and the Lua script when Redis is reachable.
  */
+import { formatLogError } from "@docslurp/shared/error-details";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setOpenRouterProviderPolicyResolver } from "@docslurp/shared";
 
@@ -439,7 +440,7 @@ export class FallbackProviderRateStore implements ProviderRateStore {
         this.downUntil = this.now() + this.retryAfterMs;
         if (!this.warned) {
           this.warned = true;
-          console.error(`[ai-rate-limit] shared store ${this.primary.kind} failed; using process-local limits:`, error);
+          console.error(`[ai-rate-limit] shared store ${this.primary.kind} failed; using process-local limits:`, formatLogError(error));
         }
       }
     }
@@ -761,8 +762,7 @@ export async function runWithProviderRateLimit<T>(
       const delayMs = Math.min(maxInlineWaitMs, Math.max(retryable.retryAfterMs ?? 0, backoffDelayMs(index, random)));
       console.warn(
         `[provider-retry] provider=${options.provider} label="${options.label}" attempt=${index + 1} ` +
-          `status=${retryable.status ?? "network"} delay_ms=${delayMs}`,
-      );
+          `status=${retryable.status ?? "network"} delay_ms=${delayMs}`, formatLogError(error));
       await pause(delayMs, options.signal);
     }
   }
