@@ -143,6 +143,8 @@ export interface ComputeJobAdmission {
    * room, fewest-held organization first. `unknown`: the ticket expired or was released; `unavailable`: fleet disabled.
    */
   admit(fleetId: string, ticketId: string, leaseSeconds: number): Promise<ComputeJobAdmitResult>;
+  /** Scheduling hint only. True near the front of the organization's queue. Only admit() authorizes work. */
+  nearFront?(fleetId: string, ticketId: string, orgKey: string): Promise<boolean>;
   /** Extend a live ticket's lease. False when it is gone (expired): the holder must stop using the slot it stood for. */
   renew(fleetId: string, ticketId: string, leaseSeconds: number): Promise<boolean>;
   /** Idempotent. */
