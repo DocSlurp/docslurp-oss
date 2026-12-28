@@ -104,7 +104,7 @@ export async function readAutoPdfScanBatch(args: {
     // An evaluation scope may lower the threshold for this route alone (autoScanPageReaderWarmMinPages).
     const policy = pageReaderWarmPolicy(provider!);
     const warm = policy ? { minPages: autoScanPageReaderWarmMinPages() ?? policy.minPages } : null;
-    const headroom = readerPages.length > 0 && await pageReaderOrgHasHeadroom(state, orgId!, orgDailyMaxCostCents);
+    const headroom = readerPages.length > 0 && await pageReaderOrgHasHeadroom(state, orgId!, orgDailyMaxCostCents, !warm);
     const gate = headroom && warm
       ? await pageReaderWarmGate(provider!, { state, logTag, minPages: warm.minPages, orgDailyMaxCostCents }, readerPages.length) : null;
     const readerReady = headroom && (!warm || gate === "ready");

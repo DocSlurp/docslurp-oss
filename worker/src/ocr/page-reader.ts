@@ -13,6 +13,7 @@
  * - Provider cost is recorded on the usage ledger (`ocr-page-reader`, 0 credits); the page itself is one OCR page,
  *   charged once per run like the recogniser read of it.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -452,7 +453,13 @@ export async function readPageImagesWithProvider(
       break;
     }
     // The organization's daily reader spend, fleet-wide: admitted atomically with this job's reservation, or not sent.
-    const admission = await admitJob(provider, ctx, run.orgId, chunk.length, use, requireReady === true);
+    let admission;
+    try {
+      admission = await admitJob(provider, ctx, run.orgId, chunk.length, use, requireReady === true);
+    } catch (error) {
+      release(sent, ctx.documentId, ready.length - start);
+      throw error;
+    }
     if ("skip" in admission) {
       bump(summary.skipped, admission.skip, ready.length - start);
       // Never sent: the pages go back to the document's budget (a later batch may send them once the cap allows).
@@ -654,35 +661,66 @@ export async function readPagesWithProvider(outcome: OcrReadOutcome, provider: P
  * when the day's committed cost plus this job's reservation would pass the cap, `budget-ledger-unavailable` when the ledger
  * cannot answer (fail closed: no answer, no job).
  */
-async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContext, orgId: string, pages: number, use: Pick<PageImageReadUse, "logTag" | "requireCostEstimate">, requireReady: boolean): Promise<{ ticket: string; reservedCents: number } | { skip: "org-daily-cost-cap" | "budget-ledger-unavailable" | "no-cost-estimate" }> {
+async function admitJob(provider: PageImageReaderProvider, ctx: PageReaderContext, orgId: string, pages: number, use: Pick<PageImageReadUse, "logTag" | "metric" | "requireCostEstimate">, requireReady: boolean): Promise<{ ticket: string; reservedCents: number } | { skip: "reader-capacity" | "reader-unavailable" | "cost-cap" | "org-daily-cost-cap" | "budget-ledger-unavailable" | "no-cost-estimate" }> {
   const budget = ctx.state.pageReaderBudget === undefined ? processPageReaderOrgBudget : ctx.state.pageReaderBudget;
   if (!budget) {
     console.error(`${use.logTag} stopped document=${ctx.documentId}: no organization spend ledger`);
     return { skip: "budget-ledger-unavailable" };
   }
   const capCents = ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents();
-  let reserveCents = 0;
+  // Outstanding reservations can settle lower. Wait outside the transaction and
+  // obtain a fresh estimate and atomic authorization on every attempt.
+  const canWait = use.metric === OCR_PAGE_READER_METRIC && use.requireCostEstimate;
+  const until = performance.now() + 120_000;
+  const stopped = () => {
+    if (readerCapacityStopped(ctx.state.usageLedger, provider, ctx.documentId)) return "reader-capacity";
+    if (isCostCapExceeded(ctx.state as WorkflowState)) return "cost-cap";
+    if (requireReady && canWait && ctx.state.run && pageReaderReadyNow(provider, { orgId, runId: ctx.state.run.id }, use.logTag) === false) return "reader-unavailable";
+    return null;
+  };
   try {
-    const estimate = provider.estimateJobCostCents?.(pages, { requireReady });
-    reserveCents = typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0 ? estimate : 0;
+    for (let backoff = 500; ; backoff = Math.min(8000, backoff * 2)) {
+      ctx.signal?.throwIfAborted();
+      const stop = stopped();
+      if (stop) return { skip: stop };
+      let reserveCents = 0;
+      try {
+        const estimate = provider.estimateJobCostCents?.(pages, { requireReady });
+        reserveCents = typeof estimate === "number" && Number.isFinite(estimate) && estimate > 0 ? estimate : 0;
+      } catch (error) {
+        console.warn(`${use.logTag} cost estimate failed provider=${provider.id}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
+      }
+      // A reader whose route must reserve (vision) never sends a job it cannot bound: no estimate, 0 or NaN refuses.
+      // Below the ledger's 0.0001-cent resolution a reservation is stored as 0: that is no estimate either.
+      if (use.requireCostEstimate && !(reserveCents >= 0.0001)) {
+        console.error(`${use.logTag} stopped document=${ctx.documentId}: provider=${provider.id} gave no positive cost estimate to reserve`);
+        return { skip: "no-cost-estimate" };
+      }
+      const admission = await budget.admit({ orgId, reserveCents, capCents });
+      if (admission.admitted) {
+        const reason = stopped();
+        if (!ctx.signal?.aborted && !reason) return { ticket: admission.ticket, reservedCents: reserveCents };
+        // No dispatch occurred. A refused or failed release leaves the reservation intact.
+        await budget.releaseUnused(admission.ticket, orgId);
+        ctx.signal?.throwIfAborted();
+        return { skip: reason ?? "reader-unavailable" };
+      }
+      const wait = Math.ceil(backoff * (0.5 + Math.random() / 2));
+      if (canWait && budget.recordedCents && performance.now() + wait <= until) {
+        const recorded = await budget.recordedCents(orgId);
+        if (recorded < capCents && recorded + reserveCents <= capCents) {
+          await delay(wait, undefined, { signal: ctx.signal });
+          continue;
+        }
+      }
+      console.warn(
+        `${use.logTag} stopped document=${ctx.documentId}: organization reader cost today ${admission.committedCents.toFixed(2)} cents ` +
+          `plus this job's ${reserveCents.toFixed(2)} reaches the daily cap ${capCents}`,
+      );
+      return { skip: "org-daily-cost-cap" };
+    }
   } catch (error) {
-    console.warn(`${use.logTag} cost estimate failed provider=${provider.id}: ${(error instanceof Error ? error.message : String(error)).slice(0, 200)}`);
-  }
-  // A reader whose route must reserve (vision) never sends a job it cannot bound: no estimate, 0 or NaN refuses.
-  // Below the ledger's 0.0001-cent resolution a reservation is stored as 0: that is no estimate either.
-  if (use.requireCostEstimate && !(reserveCents >= 0.0001)) {
-    console.error(`${use.logTag} stopped document=${ctx.documentId}: provider=${provider.id} gave no positive cost estimate to reserve`);
-    return { skip: "no-cost-estimate" };
-  }
-  try {
-    const admission = await budget.admit({ orgId, reserveCents, capCents });
-    if (admission.admitted) return { ticket: admission.ticket, reservedCents: reserveCents };
-    console.warn(
-      `${use.logTag} stopped document=${ctx.documentId}: organization reader cost today ${admission.committedCents.toFixed(2)} cents ` +
-        `plus this job's ${reserveCents.toFixed(2)} reaches the daily cap ${capCents}`,
-    );
-    return { skip: "org-daily-cost-cap" };
-  } catch (error) {
+    ctx.signal?.throwIfAborted();
     console.error(`${use.logTag} stopped document=${ctx.documentId}: organization spend ledger failed: ${(error instanceof Error ? error.message : String(error)).slice(0, 300)}`);
     return { skip: "budget-ledger-unavailable" };
   }
@@ -761,7 +799,7 @@ export async function autoImageReaderCanServe(ctx: Pick<PageReaderContext, "stat
   if (readerCapacityStopped(ledger, provider, ctx.documentId) || pageReaderPagesRemaining(ledger, ctx.documentId, ocrPageReaderMaxPages(env)) < 1
     || isCostCapExceeded(ctx.state as WorkflowState)) return false;
   if (pageReaderReadyNow(provider, { orgId: run.orgId, runId: run.id }, "[ocr]") === false) return false;
-  return await pageReaderOrgHasHeadroom(ctx.state, run.orgId, ocrPageReaderOrgDailyMaxCostCents(env));
+  return await pageReaderOrgHasHeadroom(ctx.state, run.orgId, ocrPageReaderOrgDailyMaxCostCents(env), !pageReaderWarmPolicy(provider, env));
 }
 
 /** Run the configured reader over an OCR outcome, when DOCSLURP_OCR_PAGE_READER is on; null when off. */
@@ -791,7 +829,7 @@ export async function readOcrPagesWithConfiguredReader(
     const readerCtx = { ...ctx, mode, maxPages: ocrPageReaderMaxPages(env), orgDailyMaxCostCents: ocrPageReaderOrgDailyMaxCostCents(env) };
     const warm = pageReaderWarmPolicy(provider, env);
     if (autoImage && (!ctx.state.run?.orgId || !pageReaderPagesRemaining(ctx.state.usageLedger, ctx.documentId, readerCtx.maxPages)
-      || !(await pageReaderOrgHasHeadroom(ctx.state, ctx.state.run.orgId, readerCtx.orgDailyMaxCostCents)))) {
+      || !(await pageReaderOrgHasHeadroom(ctx.state, ctx.state.run.orgId, readerCtx.orgDailyMaxCostCents, !warm)))) {
       console.warn(`[ocr] auto-image reader budget unavailable document=${ctx.documentId}, keeping OCR`);
       return null;
     }
@@ -817,14 +855,14 @@ export async function readOcrPagesWithConfiguredReader(
 
 /**
  * Whether the organization can still admit a reader job today (DOCSLURP_OCR_PAGE_READER_ORG_DAILY_MAX_COST_CENTS), for
- * planning only: false when the day's committed spend has reached the cap or the ledger cannot answer (fail closed).
+ * planning only: routes that wait for reservations can plan against recorded spend. Ledger errors fail closed.
  * Admission (admitJob) stays the authority; this only decides whether pages are held back for the reader.
  */
-export async function pageReaderOrgHasHeadroom(state: PageReaderContext["state"], orgId: string, capCents: number): Promise<boolean> {
+export async function pageReaderOrgHasHeadroom(state: PageReaderContext["state"], orgId: string, capCents: number, allowPending = false): Promise<boolean> {
   const budget = state.pageReaderBudget === undefined ? processPageReaderOrgBudget : state.pageReaderBudget;
   if (!budget || capCents <= 0) return false;
   try {
-    return (await budget.committedCents(orgId)) < capCents;
+    return (allowPending && budget.recordedCents ? await budget.recordedCents(orgId) : await budget.committedCents(orgId)) < capCents;
   } catch {
     return false;
   }

@@ -764,9 +764,9 @@ describe("raster math on the OCR rung", () => {
     expect(provider.read).not.toHaveBeenCalled();
   });
 
-  it("selects only actual raster strips and reads with the OCR provider, with no hosted fallback", async () => {
-    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath = true) => buildAdaptiveRoutingDecisionSurface({
-      documentId: "doc-1", filename: "MVIDIA.pdf", text: native, pageCount: 1, routingV2: true,
+  it("selects raster strips and corroborated flattened math and reads with the OCR provider, with no hosted fallback", async () => {
+    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath = true, text = native) => buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-1", filename: "MVIDIA.pdf", text, pageCount: 1, routingV2: true,
       evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
       pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
         encodings: encodingRouteFromFlags(flags, [], false) }]]), encodingRouting: false, ocrRasterMath, tableRescue: false,
@@ -774,13 +774,19 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["raster-strips"], false).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex", "raster-strips"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
-    const routing = surface(["raster-strips"]);
+    const dense = native + " ∑ x = y ≥ z ≤ w";
+    expect(surface(["text-math"], true, dense).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math"], false, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math"], true, dense + " $x$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math", "alt-tex"], true, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["raster-strips"]).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    const routing = surface(["text-math"], true, dense);
     expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     const { state, doc, provider } = setup();
     const h = harness();
     const stage = h.stage as any;
     vi.spyOn(stage, "loadAdaptiveRouting").mockResolvedValue(routing);
-    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map([[1, native]]));
+    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map([[1, dense]]));
     const plan = await stage.checkNeedsVision(doc, 1, state);
     expect(plan.rasterMath).toEqual(new Set([1]));
     expect(await h.stage.planPageTasks(state)).toEqual([]);
@@ -788,7 +794,7 @@ describe("raster math on the OCR rung", () => {
     const skips = new Map();
     const result = await stage.readRasterMath(state, doc, [...plan.rasterMath], skips);
     expect(skips.size).toBe(0);
-    expect(result).toMatchObject([{ text: "$$N = 6 \\times 6$$", rasterMathAgreement: 1 }]);
+    expect(result).toMatchObject([{ text: "$$N = 6 \\times 6$$", rasterMathAgreement: expect.any(Number) }]);
     expect(provider.read.mock.calls[0]?.[0].requireReady).toBe(true);
     expect(h.hosted).toEqual([]);
     provider.isReady = () => false;

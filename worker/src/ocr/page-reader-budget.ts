@@ -44,6 +44,8 @@ export interface PageReaderOrgBudget {
   settleUnused(ticket: string, orgId: string, costCents: number): Promise<boolean>;
   /** The organization's committed reader cost today (settled cost plus open reservations), read without a reservation. */
   committedCents(orgId: string): Promise<number>;
+  /** Planning only. Outstanding reservations may settle lower. Only admit() can authorize a read. */
+  recordedCents?(orgId: string): Promise<number>;
 }
 
 function utcDay(now: Date): string {
@@ -72,6 +74,15 @@ export class InMemoryPageReaderOrgBudget implements PageReaderOrgBudget {
     const ticket = randomUUID();
     this.tickets.set(ticket, { orgId, day, reserved: reserve, cost: 0, settled: false });
     return { admitted: true, ticket };
+  }
+
+  async recordedCents(orgId: string): Promise<number> {
+    const day = utcDay(this.now());
+    let total = 0;
+    for (const ticket of this.tickets.values()) {
+      if (ticket.orgId === orgId && ticket.day === day) total += ticket.cost;
+    }
+    return total;
   }
 
   async committedCents(orgId: string): Promise<number> {
@@ -132,6 +143,13 @@ export class PostgresPageReaderOrgBudget implements PageReaderOrgBudget {
         values (${ticket}, ${orgId}, (now() at time zone 'utc')::date, ${reserve})`;
       return { admitted: true as const, ticket };
     });
+  }
+
+  async recordedCents(orgId: string): Promise<number> {
+    const [row] = await this.sql<{ recorded: string | number }[]>`
+      select coalesce(sum(cost_cents), 0) as recorded from ocr_page_reader_org_spend
+      where org_id = ${orgId} and day = (now() at time zone 'utc')::date`;
+    return Number(row?.recorded ?? Infinity);
   }
 
   async committedCents(orgId: string): Promise<number> {

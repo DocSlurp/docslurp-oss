@@ -657,7 +657,8 @@ function buildEvidencePages(
       // Its OCR layer reads as fragments: the OCR engine reads the scan again, upright (vision-extract scannedOcrPages).
       if (imageEvidence?.textLayer?.reasons?.includes(FRAGMENTARY_OCR_LAYER_REASON)) scanSignals.push(FRAGMENTARY_OCR_LAYER_SIGNAL);
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
-      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && layout?.encodings?.mathFlags.includes("raster-strips")
+      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && layout?.encodings
+          && (layout.encodings.mathFlags.includes("raster-strips") || hasFlattenedMath(layout.encodings, text))
           && !layout.encodings.mathFlags.some((flag) => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
         scanSignals.push(RASTER_MATH_SIGNAL);
       }
@@ -894,6 +895,12 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
  * minus signs and comparisons. Preserve authored math, tables and code. Never infer math
  * from Greek prose, numeric columns or a handful of scientific units alone.
  */
+function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string): boolean {
+  return encodings.math === "text" && encodings.table === "none" && !encodings.rasterTableCandidate &&
+      encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math") &&
+      flattenedMath(nativeText);
+}
+
 function flattenedMath(text: string): boolean {
   if (!text || text.length > PAGE_SCAN_MAX_CHARS) return false;
   // A Markdown link can escape a bracketed label. It is not an authored display
@@ -940,9 +947,7 @@ export function encodingReadDecision(decision: AdaptiveOcrDecision, encodings: P
   if (encodings.table === "vision") {
     return { authorized: true, confidence: Math.max(decision.confidence, 0.72), signals: [...decision.signals, ENCODING_TABLE_READ_SIGNAL, encodingTableSignal(encodings)] };
   }
-  if (encodings.math === "text" && encodings.table === "none" && !encodings.rasterTableCandidate &&
-      encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math") &&
-      flattenedMath(nativeText)) {
+  if (hasFlattenedMath(encodings, nativeText)) {
     return { authorized: true, confidence: Math.max(decision.confidence, 0.75), signals: [...decision.signals, ENCODING_MATH_READ_SIGNAL, FLATTENED_MATH_SIGNAL] };
   }
   return decision;

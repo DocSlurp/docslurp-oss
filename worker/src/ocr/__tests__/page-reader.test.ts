@@ -657,6 +657,87 @@ describe("readPagesWithProvider", () => {
     expect(summaries.filter((summary) => summary.skipped["org-daily-cost-cap"] === 1)).toHaveLength(1);
   });
 
+  it("drains concurrent Auto reads through the same organization limit without duplicate sends", async () => {
+    const budget = new InMemoryPageReaderOrgBudget();
+    const recorded = vi.spyOn(budget, "recordedCents");
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const provider = reader(async job => { await gate; return echo(job); }, { estimateJobCostCents: () => 1 });
+    const jobs = Array.from({ length: 32 }, async (_, i) => {
+      const state = runState({ id: "run-" + i });
+      state.pageReaderBudget = budget;
+      return readPagesWithProvider(await outcomeWith([{ pageNumber: i + 1 }]), provider,
+        ctx(state, { orgDailyMaxCostCents: 16 }), { requireCostEstimate: true });
+    });
+    try {
+      await vi.waitFor(() => expect(recorded.mock.calls.length).toBeGreaterThanOrEqual(16));
+      expect(provider.read).toHaveBeenCalledTimes(16);
+      expect(await budget.committedCents("org-1")).toBe(16);
+    } finally {
+      resume();
+    }
+    const results = await Promise.all(jobs);
+    expect(results.every(result => result.replaced === 1)).toBe(true);
+    expect(provider.read).toHaveBeenCalledTimes(jobs.length);
+    expect(await budget.committedCents("org-1")).toBeCloseTo(jobs.length * 0.3);
+  });
+
+  it.each([0.1, 1])("waits for Auto reservations and rechecks actual spend of %s before sending", async (cost) => {
+    const state = runState();
+    const budget = new InMemoryPageReaderOrgBudget();
+    state.pageReaderBudget = budget;
+    const prior = await budget.admit({ orgId: "org-1", reserveCents: 1, capCents: 1 });
+    if (!prior.admitted) throw new Error("expected first reservation");
+    const recorded = vi.spyOn(budget, "recordedCents");
+    const provider = reader(echo, { estimateJobCostCents: () => 0.4 });
+    const reading = readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider,
+      ctx(state, { orgDailyMaxCostCents: 1 }), { requireCostEstimate: true });
+    await vi.waitFor(() => expect(recorded).toHaveBeenCalled());
+    expect(provider.read).not.toHaveBeenCalled();
+    await budget.settle(prior.ticket, cost);
+    const summary = await reading;
+    expect(provider.read).toHaveBeenCalledTimes(cost === 1 ? 0 : 1);
+    expect(summary.skipped).toEqual(cost === 1 ? { "org-daily-cost-cap": 1 } : {});
+  });
+
+  it("re-estimates a ready-only job after waiting and refuses the higher reservation", async () => {
+    const state = runState();
+    const budget = new InMemoryPageReaderOrgBudget();
+    state.pageReaderBudget = budget;
+    const prior = await budget.admit({ orgId: "org-1", reserveCents: 1, capCents: 1 });
+    if (!prior.admitted) throw new Error("expected first reservation");
+    const recorded = vi.spyOn(budget, "recordedCents");
+    const estimate = vi.fn().mockReturnValueOnce(0.4).mockReturnValue(0.9);
+    const provider = reader(echo, { estimateJobCostCents: estimate, isReady: () => true });
+    const reading = readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider,
+      ctx(state, { orgDailyMaxCostCents: 1 }), { requireCostEstimate: true, requireReady: true });
+    await vi.waitFor(() => expect(recorded).toHaveBeenCalled());
+    await budget.settle(prior.ticket, 0.3);
+    expect((await reading).skipped).toEqual({ "org-daily-cost-cap": 1 });
+    expect(estimate).toHaveBeenCalledTimes(2);
+    expect(provider.read).not.toHaveBeenCalled();
+  });
+
+  it("restores unsent pages and releases a retry ticket when cancelled during admission", async () => {
+    const state = runState();
+    const budget = new InMemoryPageReaderOrgBudget();
+    state.pageReaderBudget = budget;
+    const controller = new AbortController();
+    const admit = budget.admit.bind(budget);
+    vi.spyOn(budget, "admit").mockResolvedValueOnce({ admitted: false, committedCents: 1 })
+      .mockImplementationOnce(async request => {
+        const result = await admit(request);
+        controller.abort(new Error("cancelled"));
+        return result;
+      });
+    const provider = reader(echo, { estimateJobCostCents: () => 0.4 });
+    await expect(readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider,
+      ctx(state, { orgDailyMaxCostCents: 1, signal: controller.signal }), { requireCostEstimate: true })).rejects.toThrow(/cancelled/);
+    expect(provider.read).not.toHaveBeenCalled();
+    expect(await budget.committedCents("org-1")).toBe(0);
+    expect(pageReaderPagesRemaining(state.usageLedger, "doc-1", 1)).toBe(1);
+  });
+
   it("sends nothing when the organization ledger is missing or fails (fail closed)", async () => {
     const provider = reader(echo);
     const missing = runState();
