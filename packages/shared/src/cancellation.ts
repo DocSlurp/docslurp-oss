@@ -11,6 +11,11 @@ const REAL_FAILURE_NAMES = new Set(["TimeoutError", "ChatTurnDeadlineError"]);
  * as that exact value, so an error that *is* the signal's reason is a cancel.
  */
 export function isCancellation(error: unknown, signal?: AbortSignal): boolean {
+  try { return classifyCancellation(error, signal); }
+  catch { return false; } // A throwing name/cause getter must not replace the original failure.
+}
+
+function classifyCancellation(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted && error === signal.reason) return !(error instanceof Error && REAL_FAILURE_NAMES.has(error.name));
   let sawAbort = false;
   let current: unknown = error;

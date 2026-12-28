@@ -1,4 +1,4 @@
-import { exceptionDetails, safeErrorText } from "./error-details.js";
+import { isCredentialField, diagnosticJson, exceptionDetails, safeErrorText } from "./error-details.js";
 import { observabilityRuntimeKey } from "./telemetry-state.js";
 import { isCancellation } from "./cancellation.js";
 import { operationErrorAttributes, operationErrorSummary, spanSafeErrorAttributes } from "./operation-error.js";
@@ -79,9 +79,17 @@ const MAX_EXCEPTION_JSON = 120_000;
 /** Preserve integration/correlation attributes; strip credentials and explicit content payloads. */
 function safeAttributes(attributes: Attributes): Attributes {
   return Object.fromEntries(Object.entries(attributes).filter(([key, value]) =>
-    value !== undefined && !/(authorization|cookie|password|secret|api[._-]?key|access[._-]?token|refresh[._-]?token)/i.test(key)
+    value !== undefined && !isCredentialField(key) && !/(authorization|cookie|password|secret|api[._-]?key|access[._-]?token|refresh[._-]?token)/i.test(key)
       && !/^(langfuse\.observation\.(input|output)|gen_ai\.(input|output)\.messages|ai\.(prompt|response\.text))$/.test(key),
-  ).map(([key, value]) => [key, typeof value === "string" ? safeErrorText(value, key === "exception.details" ? MAX_EXCEPTION_JSON : 16000) : value]));
+  ).map(([key, value]) => {
+    if (typeof value !== "string") return [key, value];
+    if (key === "exception.details" || (key === "error" && value.startsWith("{"))) {
+      if (value.length > MAX_EXCEPTION_JSON) return [key, '{"truncated":true}'];
+      try { return [key, diagnosticJson(JSON.parse(value), MAX_EXCEPTION_JSON)]; }
+      catch { return [key, '{"unreadable":true}']; }
+    }
+    return [key, safeErrorText(value, 16000)];
+  }));
 }
 
 /** Postgres repeats offending input in messages (`invalid input syntax for type uuid: "…"`): keep the message, drop the literals. */
@@ -333,7 +341,11 @@ export function observationTelemetry(name: string, type: string, durationSeconds
   // Retrieval run by the chat search agent links back to its conversation.
   const chat = typeof metadata.chatSessionId === "string" ? { "docslurp.chat.session_id": metadata.chatSessionId } : {};
   for (const [key, value] of Object.entries({ ...correlations, ...media, ...chat })) bestEffort(() => active?.setAttribute(key, value));
-  const errorAttributes = failed && error !== undefined ? operationErrorAttributes(error) : undefined;
+  let errorAttributes: ReturnType<typeof operationErrorAttributes> | undefined;
+  if (failed && error !== undefined) {
+    try { errorAttributes = operationErrorAttributes(error); }
+    catch { errorAttributes = { "exception.type": "Error" }; }
+  }
   if (errorAttributes) bestEffort(() => active?.setAttributes(spanSafeErrorAttributes(errorAttributes)));
   // Rich diagnostics belong to the configured OTLP log sink only. Spans and
   // analytics processors retain the existing restricted operation attributes.
@@ -342,7 +354,7 @@ export function observationTelemetry(name: string, type: string, durationSeconds
     eventName: "docslurp.operation.completed", severityText: failed ? "error" : "info",
     body: `${name.slice(0, 200)} ${failed ? "failed" : outcome === "cancelled" ? "cancelled" : "completed"} in ${Math.round(durationSeconds * 1000)}ms`
       + (errorAttributes ? ` ${operationErrorSummary(errorAttributes)}` : ""),
-    attributes: { ...attributes, ...correlations, ...errorAttributes,
+    attributes: { ...attributes, ...correlations, ...errorAttributes, ...(failed ? { ...media, ...chat } : {}),
       ...(details ? {
         "exception.message": String(details.message ?? errorAttributes?.["exception.message"] ?? ""),
         "exception.stacktrace": String(details.stacktrace ?? ""),
@@ -636,8 +648,8 @@ export function startDependencySpan(name: string, attributes: Attributes) {
     end(error?: unknown): void {
       if (ended) return;
       ended = true;
-      const errorType = error instanceof Error ? error.name : error ? "Error" : undefined;
       bestEffort(() => {
+        const errorType = error instanceof Error ? error.name : error ? "Error" : undefined;
         if (errorType) { recordSpanError(span, error); span?.setAttribute("error.type", errorType); }
         // IDs, server names and model names belong on spans, never metric labels.
         const labels = Object.fromEntries(Object.entries(attributes).filter(([key]) =>

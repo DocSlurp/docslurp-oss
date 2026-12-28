@@ -248,9 +248,9 @@ export class ScannerSessionPool {
         const count = this.failure?.key === key ? this.failure.count + 1 : 1;
         const delay = Math.min(30 * 60_000, (this.deps.backoffMs ?? 60_000) * 2 ** (count - 1));
         this.failure = { key, count, until: this.now() + delay };
-        const line = `status=scanner-snapshot-background-failed metric=scanner_snapshot_background_failed failures=${count} retry_in_ms=${delay} signature_set=${spec.signatureSetHash.slice(0, 16)}: ${error instanceof Error ? error.message : String(error)}`;
+        const line = `status=scanner-snapshot-background-failed metric=scanner_snapshot_background_failed failures=${count} retry_in_ms=${delay} signature_set=${spec.signatureSetHash.slice(0, 16)}: ${formatLogError(error)}`;
         // The current set keeps serving while fresh; repeated failures are an alert (council #602 adversarial L1).
-        if (count >= BACKGROUND_FAILURE_ALERT) console.error(`[quarantine] ${line} (new signatures are not being served)`, formatLogError(error));
+        if (count >= BACKGROUND_FAILURE_ALERT) console.error(`[quarantine] ${line} (new signatures are not being served)`);
         else this.log(`[quarantine] ${line}`);
       } finally {
         this.preparing = undefined;

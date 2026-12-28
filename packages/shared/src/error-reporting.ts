@@ -9,7 +9,7 @@ import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 
-import { exceptionDetails, redactExceptionText } from "./error-details.js";
+import { isCredentialField, diagnosticJson, exceptionDetails, redactExceptionText } from "./error-details.js";
 export { exceptionDetails, redactExceptionText } from "./error-details.js";
 
 let workerLoggerProvider: LoggerProvider | undefined;
@@ -40,13 +40,25 @@ export async function flushErrorReporting(): Promise<void> {
 /** `signal` is the caller's request signal: an error that is its abort reason is a cancel, not a failure. */
 export function reportException(error: unknown, attributes: Record<string, string | number | boolean> = {}, signal?: AbortSignal): void {
   const details = exceptionDetails(error);
-  const safeAttributes = Object.fromEntries(Object.entries(attributes).map(([key, value]) => [key, typeof value === "string" ? redactExceptionText(value) : value]));
+  const safeAttributes: Record<string, string | number | boolean> = {};
+  try {
+    for (const [key, value] of Object.entries(attributes)) {
+      if (isCredentialField(key)) continue;
+      safeAttributes[key] = typeof value === "string" ? redactExceptionText(value) : value;
+    }
+  } catch { /* Preserve the exception when extra attributes are unreadable. */ }
   if (isCancellation(error, signal)) return reportCancellation(safeAttributes);
-  try { console.error("[public-error]", JSON.stringify({ ...safeAttributes, exception: details })); } catch { /* best effort */ }
+  const otlp = hasSharedLogProvider(true);
+  const fallback = () => {
+    try { console.error("[public-error]", JSON.stringify({ ...safeAttributes, exception: details })); } catch { /* best effort */ }
+  };
+  if (!otlp) fallback();
   try {
     const span = trace.getActiveSpan();
     span?.recordException({ name: String(details.type ?? "Error"), message: String(details.message ?? details.code ?? details.type ?? "Unknown failure"), stack: String(details.stacktrace ?? "") });
     span?.setStatus({ code: SpanStatusCode.ERROR });
+  } catch { /* A failed span processor must not prevent logging. */ }
+  try {
     const logger = hasSharedLogProvider() ? logs.getLogger("docslurp.errors")
       : workerLoggerProvider?.getLogger("docslurp.errors") ?? logs.getLogger("docslurp.errors");
     logger.emit({ severityNumber: 17, severityText: "ERROR", body: "public_operation_failed", attributes: {
@@ -55,10 +67,9 @@ export function reportException(error: unknown, attributes: Record<string, strin
       "exception.type": String(details.type ?? "Error"),
       "exception.message": String(details.message ?? details.code ?? details.type ?? "Unknown failure"),
       "exception.stacktrace": String(details.stacktrace ?? ""),
-      "exception.causes": JSON.stringify(details.cause ?? null),
       "exception.details": JSON.stringify(details),
     } });
-  } catch { /* telemetry must never replace the original failure */ }
+  } catch { if (otlp) fallback(); }
 }
 
 /** The caller cancelled: an INFO outcome with its own span attribute, never an ERROR status or exception. */
@@ -78,15 +89,22 @@ function reportCancellation(attributes: Record<string, string | number | boolean
  */
 export function emitEventLog(body: string, attributes: Record<string, unknown> = {}): void {
   const safe: Record<string, string | number | boolean> = {};
-  for (const [key, value] of Object.entries(attributes)) {
-    if (value === undefined || value === null) continue;
-    if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
-    else safe[key] = redactExceptionText(typeof value === "string" ? value : JSON.stringify(value instanceof Error ? exceptionDetails(value) : value));
-  }
+  try { collectEventAttributes(attributes, safe); } catch { /* Invalid attributes never interrupt application work. */ }
   try { console.info(`[event] ${body}`, safe); } catch { /* best effort */ }
   try {
     const logger = hasSharedLogProvider() ? logs.getLogger("docslurp.events")
       : workerLoggerProvider?.getLogger("docslurp.events") ?? logs.getLogger("docslurp.events");
     logger.emit({ severityNumber: 9, severityText: "INFO", body, attributes: safe });
   } catch { /* telemetry must never break the caller */ }
+}
+
+function collectEventAttributes(attributes: Record<string, unknown>, safe: Record<string, string | number | boolean>): void {
+  for (const [key, value] of Object.entries(attributes)) {
+    if (value === undefined || value === null || isCredentialField(key)) continue;
+    if (typeof value === "number" || typeof value === "boolean") safe[key] = value;
+    else if (typeof value === "string") safe[key] = redactExceptionText(value);
+    else try {
+      safe[key] = diagnosticJson(value instanceof Error ? exceptionDetails(value) : value, 16000);
+    } catch { safe[key] = '{"unreadable":true}'; }
+  }
 }
