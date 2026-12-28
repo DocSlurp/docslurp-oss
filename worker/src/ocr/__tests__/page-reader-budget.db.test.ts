@@ -64,6 +64,7 @@ it("releases only the organization's own unsettled, cost-free ticket", async () 
   await budget.settle(settled.ticket, 12);
   expect(await budget.releaseUnused(settled.ticket, "org-a")).toBe(false);
   expect(await budget.committedCents("org-a")).toBe(52);
+  expect(await budget.recordedCents("org-a")).toBe(12);
   // The organization's own open ticket goes back to 0, once.
   expect(await budget.releaseUnused(mine.ticket, "org-a")).toBe(true);
   expect(await budget.releaseUnused(mine.ticket, "org-a")).toBe(false);
