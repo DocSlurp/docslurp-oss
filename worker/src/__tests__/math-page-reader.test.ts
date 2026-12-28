@@ -15,7 +15,7 @@ import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOr
 import { pageReaderReadyNow, pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
-import { buildAdaptiveRoutingDecisionSurface, RASTER_MATH_SIGNAL } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL } from "../stages/classify-route.js";
 import { encodingRouteFromFlags } from "../lib/doppler-encoding-facts.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
 import { rasterMathReader, recoveredFormulas } from "../stages/ocr-raster-math.js";
@@ -765,7 +765,7 @@ describe("raster math on the OCR rung", () => {
   });
 
   it("selects raster strips and corroborated flattened math and reads with the OCR provider, with no hosted fallback", async () => {
-    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath = true, text = native) => buildAdaptiveRoutingDecisionSurface({
+    const surface = (flags: Parameters<typeof encodingRouteFromFlags>[0], ocrRasterMath: boolean | "queued" = true, text = native) => buildAdaptiveRoutingDecisionSurface({
       documentId: "doc-1", filename: "MVIDIA.pdf", text, pageCount: 1, routingV2: true,
       evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
       pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
@@ -780,6 +780,11 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["text-math"], true, dense + " $x$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math", "alt-tex"], true, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["raster-strips"]).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math"], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(surface(["text-math"], "queued", native + " x2 = 4").pages[0]?.signals).toContain(OCR_EQUATION_SIGNAL);
+    expect(surface(["text-math"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(surface(["text-math", "actualtext-tex"], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(surface([], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     const routing = surface(["text-math"], true, dense);
     expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     const { state, doc, provider } = setup();
@@ -801,6 +806,41 @@ describe("raster math on the OCR rung", () => {
     expect(await stage.readRasterMath(state, doc, [1], skips)).toEqual([]);
     expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "failed", fallbackText: true });
     expect(provider.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("reserves the existing encoding cap for strong evidence before filling remaining slots", async () => {
+    const { state, doc } = setup();
+    vi.stubEnv("DOCSLURP_OCR_RASTER_MATH", "queued");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
+    const stage = harness().stage as any;
+    doc.pageCount = 4;
+    const routing = buildAdaptiveRoutingDecisionSurface({
+      documentId: doc.id, filename: "MVIDIA.pdf", text: Array(4).fill(native + " x2 = 4").join("\f"),
+      pageCount: 4, routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([1, 2, 3, 4].map(n => [n, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags([n === 4 ? "raster-strips" : "text-math"], [], false) }])),
+    });
+    vi.spyOn(stage, "loadAdaptiveRouting").mockResolvedValue(routing);
+    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map());
+    expect((await stage.checkNeedsVision(doc, 4, state)).rasterMath).toEqual(new Set([4, 1, 2]));
+  });
+
+  it("queues OCR math without local readiness only with explicit Auto PDF permission", async () => {
+    const { provider, state, doc } = setup();
+    provider.isReady = () => false;
+    vi.stubEnv("DOCSLURP_OCR_RASTER_MATH", "queued");
+    expect(rasterMathReader(state)).toBeNull();
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
+    expect(rasterMathReader(state)).toBe(provider);
+    expect(rasterMathReader(state, { ...process.env, DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: OTHER_ORG })).toBeNull();
+    const h = harness();
+    const stage = h.stage as any;
+    vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(new Map([[1, native]]));
+    const outputs = await stage.readRasterMath(state, doc, [1], new Map());
+    expect(outputs).toHaveLength(1);
+    expect(provider.read.mock.calls[0]?.[0].requireReady).not.toBe(true);
+    expect(h.hosted).toEqual([]);
   });
 
   it("accounts for uncorroborated transcriptions without replacing native content", async () => {

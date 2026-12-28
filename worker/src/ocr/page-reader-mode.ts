@@ -310,7 +310,8 @@ export const MATH_PAGE_READER_METRIC = "math-page-reader";
 /**
  * `DOCSLURP_MATH_PAGE_READER`: `off` (default, also unset); `warm`, jobs marked `requireReady` so the reader never starts
  * or waits for a VM for math pages alone (they use one other routes keep ready, else the hosted route); or `on`, the
- * reader's own start rules apply. Throws on anything else.
+ * reader's own start rules apply. Queued Auto PDF math uses its separately enabled scan route for startup.
+ * Throws on anything else.
  */
 export function mathPageReaderMode(env: NodeJS.ProcessEnv = process.env): MathPageReaderMode {
   const raw = env.DOCSLURP_MATH_PAGE_READER?.trim().toLowerCase();

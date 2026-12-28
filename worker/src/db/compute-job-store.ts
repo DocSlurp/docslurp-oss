@@ -51,6 +51,23 @@ export function computeJobAdmission(sql: postgres.Sql): ComputeJobAdmission {
       }
       return state;
     },
+    async nearFront(fleetId, ticketId, key) {
+      identity(fleetId, ticketId);
+      orgKey(key);
+      // Any poll can promote other tickets. Keep the next few owners responsive
+      // without having the whole backlog contend for the admission lock.
+      const [row] = await sql<{ near: boolean }[]>`
+        select t.state = 'admitted' or (t.state = 'waiting' and not exists (
+          select 1 from compute_job_tickets w
+          where w.fleet_id=t.fleet_id and w.org_key=t.org_key and w.state='waiting'
+            and w.expires_at > statement_timestamp() and (w.queued_at,w.id) < (t.queued_at,t.id)
+          offset 11
+        )) as near
+        from compute_job_tickets t
+        where t.id=${ticketId} and t.fleet_id=${fleetId} and t.org_key=${key}
+          and t.expires_at > statement_timestamp()`;
+      return row?.near === true;
+    },
     async renew(fleetId, ticketId, leaseSeconds) {
       identity(fleetId, ticketId);
       const rows = await sql`update compute_job_tickets set expires_at = clock_timestamp() + ${lease(leaseSeconds)} * interval '1 second'
