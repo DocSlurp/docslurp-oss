@@ -69,7 +69,7 @@ describe("sandbox activity interceptor", () => {
     });
     expect(result).toBe("done");
     expect(warn).toHaveBeenCalledWith(
-      "[parser-sandbox] session close failed activity=activity-42: terminate failed",
+      "[parser-sandbox] session close failed activity=activity-42: terminate failed", expect.stringContaining("terminate failed"),
     );
     warn.mockRestore();
   });

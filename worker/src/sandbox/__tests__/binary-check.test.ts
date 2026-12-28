@@ -100,7 +100,7 @@ describe("checkParserBinaries", () => {
     session.close.mockRejectedValue(new Error("terminate failed"));
     const result = await checkParserBinaries({ session, resolveBinary: resolveAll, buildCommand });
     expect(result).toEqual({ failures: [], skipped: [] });
-    expect(warn).toHaveBeenCalledWith("[parser-sandbox] session close failed activity=binary-check: terminate failed");
+    expect(warn).toHaveBeenCalledWith("[parser-sandbox] session close failed activity=binary-check: terminate failed", expect.stringContaining("terminate failed"));
     warn.mockRestore();
   });
 

@@ -22,7 +22,8 @@ it.each([
   expect(graph).toMatchObject({ source: "heuristic", llmFailed: true, windows: 0, inputTokens: 100 * attempts, outputTokens: 1600 * attempts });
   expect(onUsage).toHaveBeenCalledTimes(attempts);
   expect(onUsage).toHaveBeenCalledWith({ inputTokens: 100, outputTokens: 1600 }, expect.objectContaining({ finishReason, window: 1 }));
-  expect(warning).toHaveBeenCalledWith(expect.stringContaining(`finishReason=${finishReason}`));
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining(`finishReason=${finishReason}`),
+    expect.stringContaining(finishReason === "length" ? "SyntaxError" : "graph extraction did not return JSON"));
 });
 
 it("records every generated window once, including usage before later cancellation", async () => {
@@ -122,7 +123,8 @@ it("stops after a route-level provider refusal, but keeps reading windows after 
   vi.mocked(generateOpenRouterText).mockReset().mockRejectedValue(refusal(404));
   expect(await extract()).toMatchObject({ source: "heuristic", llmFailed: true });
   expect(generateOpenRouterText).toHaveBeenCalledTimes(1);
-  expect(warning).toHaveBeenCalledWith(expect.stringContaining("outcome=provider-error (HTTP 404, not retryable)"));
+  expect(warning).toHaveBeenCalledWith(expect.stringContaining("outcome=provider-error (HTTP 404, not retryable)"),
+    expect.stringContaining("No allowed providers are available for the selected model."));
 
   for (const status of [429, 400, 403, 413, 422]) {
     vi.mocked(generateOpenRouterText).mockReset().mockRejectedValue(refusal(status));

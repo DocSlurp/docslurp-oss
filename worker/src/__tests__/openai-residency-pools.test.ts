@@ -218,7 +218,7 @@ describe("the direct Luna step inside a run", () => {
     direct = status;
     const result = await inAllowingRun(() => readPage());
     expect(result).toMatchObject({ result: { fallbackUsed: true, text: "# Qwen", poolMemberId: "ocr.llm.qwen4-35b-a3b+deepinfra.us" } });
-    expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`OpenAI direct step refused status=${status}`));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`OpenAI direct step refused status=${status}`), expect.stringContaining('"message":'));
   });
 
   it("sends a content-filtered direct read once, never resent to the same endpoint", async () => {
