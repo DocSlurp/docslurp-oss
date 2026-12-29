@@ -1108,7 +1108,7 @@ describe("facts-routed table regions through final page assembly", () => {
   // page does, on a VM fit made inside the read (image-table-read.test.ts); image-compact-unbounded: no fit provider, so
   // no compact read; image-compact-off: the flag off (the default), so no compact read; image-compact-figure: a compact
   // read of a photo with no table keeps nothing and gets no second read.
-  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "text-no-op", "text-no-op-compact", "text-different-span", "text-no-op-length", "text-no-op-mixed", "text-no-op-prose", "text-no-op-unclosed", "text-no-op-refused", "text-prose", "text-mixed-placement", "text-multiple", "text-identifier", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1121,6 +1121,8 @@ describe("facts-routed table regions through final page assembly", () => {
     if (kind === "scan-second-off") vi.stubEnv("DOCSLURP_TABLE_REGION_SECOND_READ", "off");
     const caption = kind.startsWith("caption");
     const scan = kind.startsWith("scan");
+    const text = kind.startsWith("text");
+    const textNoOp = kind.startsWith("text-no-op");
     const inset = kind.startsWith("inset-");
     const compactInset = inset && kind !== "inset-disabled";
     const compact = kind.startsWith("scan-compact");
@@ -1134,7 +1136,7 @@ describe("facts-routed table regions through final page assembly", () => {
     if (largeFit || (imageCompact && kind !== "image-compact-unbounded")) {
       registerExtractorPlugin({ apiVersion: 1, name: "fit", imageDownscale: { id: "fit", maxCostCents: 1, maxSourceBytes: largeFit ? 20 << 20 : 1 << 20, downscale: vi.fn() } } as never);
     }
-    const capped = inset || compact || imageCompact || ["scan", "scan-oversized", "scan-incomplete", "scan-second", "text", "image", "fastest"].includes(kind);
+    const capped = text || inset || compact || imageCompact || ["scan", "scan-oversized", "scan-incomplete", "scan-second", "image", "fastest"].includes(kind);
     if (capped) vi.stubEnv("DOCSLURP_AUTO_TABLE_READ_LONG_EDGE", "1200");
     const dir = await mkdtemp(join(tmpdir(), "vision-table-region-"));
     const download = join(dir, "page.png");
@@ -1154,11 +1156,25 @@ describe("facts-routed table regions through final page assembly", () => {
       state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
       if (inset || scan || imageCompact) state.usageLedger.optionPageClass = () => "ocr";
       const nearby = "<table><tr><th>Depot</th><th>Jackets</th></tr><tr><td>Denver</td><td>810</td></tr></table>";
-      const markdown = kind === "inset-raster" ? native + "\n\n" + nearby : kind === "scan-multiple" ? `${flattened}\n\n${secondFlattened}` : scan || image ? flattened
-        : kind === "existing" || kind === "text" ? `${native}\n\n| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |` : native;
+      const pipeReadings = "| Station | Reading |\n| --- | --- |\n| North | 12.4 |\n| South | 9.8 |";
+      const betweenTables = "MVIDIA tracks stock separately from the readings.";
+      const reference = "MV20261229077049";
+      const doubledReference = "MV202612290777049";
+      const shipment = "MVIDIA bulk GPU shipment";
+      const labels = Array.from({ length: 12 }, (_, index) => `MVIDIA shipment ${index + 1}`);
+      const form = (suffix: string) => "<table>\n<tbody>\n" + labels.map((label) =>
+        `<tr><td>${label}${suffix}</td><td></td></tr>`).join("\n") + "\n</tbody>\n</table>";
+      const markdown = kind === "text-mixed-placement" ? `${native}\n\n${form(" . . . . . . .")}\n\n${pipeReadings}`
+        : kind === "text-identifier"
+        ? `${native}\n\n| Date | Shipment | Reference | Cost | Total |\n| --- | --- | --- | --- | --- |\n| 12/29 | ${shipment} | ${reference} | 88.19 | 420.50 |`
+        : kind === "text-multiple" ? `${native}\n\n${pipeReadings}\n\n${betweenTables}\n\n| Depot | Jackets |\n| --- | --- |\n| Denver | 810 |`
+        : kind === "text-no-op-compact" || kind === "text-different-span" ? native + "\n\n" + table
+        : textNoOp ? native + "\n\n" + table.replace(/(<\/?(?:table|thead|tbody)>|<\/tr>)(?=<)/g, "$1\n")
+        : kind === "inset-raster" ? native + "\n\n" + nearby : kind === "scan-multiple" ? `${flattened}\n\n${secondFlattened}` : scan || image ? flattened
+        : kind === "existing" || kind === "text" ? `${native}\n\n${pipeReadings}` : native;
       const canonical = buildCanonicalDocumentFromMarkdown({ documentId: document.id, text: markdown, pageCount: 1, extractor: "test" });
       const region = image ? imageScanTableRegion(flattened)!
-        : scan || kind === "text"
+        : scan || text
         ? { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: scan ? "scan" as const : "text" as const }
         : { bbox: { x: 144, y: 134, width: 322, height: 112 }, widthPt: 612, heightPt: 792, kind: "table" as const, source: kind.endsWith("-outlined") ? "outlined" as const : kind.endsWith("-grid") ? "grid" as const : "raster" as const };
       const classification = buildAdaptiveRoutingDecisionSurface({
@@ -1206,8 +1222,9 @@ describe("facts-routed table regions through final page assembly", () => {
       let discarded = 0;
       const avoided: Array<string | undefined> = [];
       const crop = vi.fn(async (_state: unknown, _document: unknown, vision: { prompt?: string }, _image: unknown, _signal: unknown,
-        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string) => Promise<string | null>, reader?: { avoidProvider?: string; boundedTableRead?: true; boundImage?: unknown }) => {
-        expect(reader?.boundedTableRead).toBe((compactInset && kind !== "inset-oversized") || compact || imageBounded || ["scan", "scan-incomplete", "scan-second", "text"].includes(kind) ? true : undefined);
+        _sink: unknown, _purpose: unknown, _limits: unknown, accept?: (text: string, finish?: string | null) => Promise<string | null>, reader?: { avoidProvider?: string; boundedTableRead?: true; boundImage?: unknown; wholePageTextTables?: true }) => {
+        expect(reader?.boundedTableRead).toBe((compactInset && kind !== "inset-oversized") || compact || imageBounded || text || ["scan", "scan-incomplete", "scan-second"].includes(kind) ? true : undefined);
+        expect(reader?.wholePageTextTables).toBe(text ? true : undefined);
         // The VM fit runs inside the read (after its admission), never before it.
         expect(typeof reader?.boundImage).toBe(imageBounded ? "function" : "undefined");
         prompts.push(String(vision.prompt));
@@ -1215,18 +1232,31 @@ describe("facts-routed table regions through final page assembly", () => {
         avoided.push(reader?.avoidProvider);
         const first = crop.mock.calls.length === 1;
         // image-unplaced: a misread figure (7.4 for the 7.1 the OCR line holds), so the table cannot take its rows' place.
-        const read = output(1, kind === "figure" ? "Empty response." : kind.startsWith("scan-second") && first ? "" : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
+        const read = output(1, kind === "figure" ? "" : kind.startsWith("scan-second") && first ? "" : kind === "image-unplaced" ? scanTable.replace("7.1", "7.4")
           : kind === "scan-multiple" ? `${scanTable}\n\n${secondScanTable}`
           : kind === "scan-compact-empty" || kind === "image-compact-figure" ? ""
           : kind === "scan-compact-refused" || kind === "caption-refused" ? '<table><tbody><tr><td rowspan="99999">West</tbody></table>'
           : kind === "scan-incomplete" ? scanTable.replace(/<\/t(?:[hdr]|able)>/g, "")
           : kind === "scan-ragged" ? scanTable.replace("<th>Rank</th>", "")
+          : kind === "text-no-op-mixed" ? table + "\nUnable to finish."
+          : kind === "text-different-span" ? table.replace("<td>North</td><td>12.4</td>", '<td colspan="2">North 12.4</td>')
+          : kind === "text-no-op-compact" ? table.replace(/<\/(?:td|th|tr)>/g, "")
+          : kind === "text-no-op" ? table
+          : kind === "text-no-op-prose" ? "I cannot read this table."
+          : kind === "text-prose" ? "There are no data tables."
+          : kind === "text-no-op-unclosed" ? table + "\n<table><tbody><tr><td>MVIDIA"
+          : kind === "text-no-op-refused" ? table + '\n<table><tbody><tr><td rowspan="99999">MVIDIA</tbody></table>'
+          : kind === "text-mixed-placement" ? form("") + "\n" + table
+          : kind === "text-multiple" ? table + "\n" + nearby
+          : kind === "text-identifier"
+          ? `<table><thead><tr><th>Date</th><th>Shipment</th><th>Reference</th><th>Cost</th><th>Total</th></tr></thead><tbody><tr><td>12/29</td><td>${shipment}</td><td>${doubledReference}</td><td>88.19</td><td>420.50</td></tr></tbody></table>`
           : kind === "inset-raster" ? nearby + "\n" + table
           : scan || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
-        const kept = accept ? await accept(read.text) : read.text;
+        const finishReason = kind === "text-no-op-length" ? "length" : "stop";
+        const kept = accept ? await accept(read.text, finishReason) : read.text;
         if (kept === null) discarded += 1;
-        return { ...read, servedProvider: first ? "Host A" : "Host B", text: kept ?? "" };
+        return { ...read, finishReason, servedProvider: first ? "Host A" : "Host B", text: kept ?? "" };
       });
       stage["callVisionOnImage"] = crop as never;
       stage["extractVisionPagesFromCache"] = async (_state, _document, _vision, pages) => {
@@ -1247,13 +1277,13 @@ describe("facts-routed table regions through final page assembly", () => {
       if (imageBounded) expect(renderSelectedPages).not.toHaveBeenCalled();
       else if (reads) {
         const asked = (renderSelectedPages.mock.calls[0] as unknown as [{ maxLongEdgePx?: number; rasterFit?: unknown }])[0];
-        expect(asked.maxLongEdgePx).toBe(compactInset || scan || kind === "text" || kind.startsWith("image") ? (capped ? 1_200 : 1_400) : undefined);
+        expect(asked.maxLongEdgePx).toBe(compactInset || scan || text || kind.startsWith("image") ? (capped ? 1_200 : 1_400) : undefined);
         // No VM fit before the read: an image's compact read fits its upload only once the read is admitted.
         expect(asked.rasterFit).toBeUndefined();
         expect(renderSelectedPages).toHaveBeenCalledTimes(1);
       }
       // An image read whose table would only follow the OCR text that already holds its rows is discarded (not charged).
-      expect(discarded).toBe(kind === "scan-incomplete" ? 2 : Number(compact || kind === "image-compact-figure" || ["caption-refused", "figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
+      expect(discarded).toBe(kind === "scan-incomplete" ? 2 : Number(compact || textNoOp || kind === "text-prose" || kind === "image-compact-figure" || ["caption-refused", "figure", "existing", "image-unplaced", "scan-second", "scan-second-off"].includes(kind)));
       const uri = state.artifactLedger.readDocument(document.id, "markdown");
       const page = uri ? stored.get(uri.replace("s3://b/", "")) as string : markdown;
       if (kind === "scan-multiple") {
@@ -1261,7 +1291,16 @@ describe("facts-routed table regions through final page assembly", () => {
         expect(page.match(/<table>/g)).toHaveLength(2);
         expect(page.indexOf("<th>Station</th>")).toBeLessThan(page.indexOf("<th>Depot</th>"));
       }
-      if (kind === "caption-refused") {
+      const manifest = [...stored.entries()].find(([key]) => key.endsWith("/vision/doc.json"))?.[1];
+      if (textNoOp || kind === "figure" || kind === "text-prose") {
+        if (kind === "text-no-op" || kind === "text-no-op-compact" || kind === "figure") {
+          expect(manifest).toMatchObject({ processedPages: 0, checkedTablePages: [1], failedPages: [] });
+        } else {
+          expect(manifest).toMatchObject({ processedPages: 0, failedPages: [{ pageNumber: 1, outcome: "rejected" }] });
+          expect(manifest).not.toHaveProperty("checkedTablePages");
+        }
+        expect(page).toBe(markdown);
+      } else if (kind === "caption-refused") {
         expect(page).toBe(markdown);
       } else if (caption) {
         expect(page).toContain(native);
@@ -1284,11 +1323,29 @@ describe("facts-routed table regions through final page assembly", () => {
       } else if (kind === "image-unplaced" || kind === "image-large" || kind === "scan-second-off" || kind === "image-compact-figure") {
         expect(page).not.toContain("<table");
         expect(page).toContain("West 7.1 0.9 3");
-      } else if (kind === "text") {
+      } else if (kind === "text-identifier") {
+        expect(page).toContain(`<td>${reference}</td>`);
+        expect(page).not.toContain(doubledReference);
+      } else if (text) {
         // A born-digital page's text-layer table the read covers is replaced by the read's table, never kept beside it.
         expect(page).toContain(native);
         expect(page).toContain("<th>Station</th>");
         expect(page).not.toContain("| North | 12.4 |");
+        if (kind === "text-different-span") {
+          expect(page).toContain('<td colspan="2">North 12.4</td>');
+          expect(manifest).not.toHaveProperty("checkedTablePages");
+        }
+        if (kind === "text-mixed-placement") {
+          expect(page).toContain(form(" . . . . . . ."));
+          expect(page).not.toContain(form(""));
+          expect(manifest).toMatchObject({ processedPages: 1, pagesDetail: [{ text: expect.stringContaining("<th>Station</th>") }] });
+          expect(manifest).toMatchObject({ pagesDetail: [{ text: expect.not.stringContaining("MVIDIA shipment") }] });
+        }
+        if (kind === "text-multiple") {
+          expect(page.match(/<table>/g)).toHaveLength(2);
+          expect(page.indexOf("<th>Station</th>")).toBeLessThan(page.indexOf(betweenTables));
+          expect(page.indexOf(betweenTables)).toBeLessThan(page.indexOf("<th>Depot</th>"));
+        }
       } else if (scan || image) {
         // An image's frame is read as uploaded: never decoded or cropped on the host.
         if (image && !imageBounded) expect(images).toEqual([{ imagePath: largeFit ? join(dir, "large.jpg") : download, mimeType: "image/jpeg", pageNumber: 1 }]);

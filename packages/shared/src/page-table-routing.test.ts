@@ -37,6 +37,62 @@ describe("born-digital tables: structural repairs and reliability", () => {
     expect(tableReliability(markdown)).toEqual([]);
   });
 
+  it("expands grouped statistical columns from scanned HTML and preserves trailing cells", () => {
+    const html = "<table><tr><th>Group</th><th>Delivery time Q1 Median Q3</th><th>Orders</th></tr>" +
+      "<tr><td>A</td><td>1.4 2.6 4.0</td><td>23</td></tr>" +
+      "<tr><td>B</td><td>1.2 2.8 4.1</td><td>34</td></tr>" +
+      "<tr><td>C</td><td>1.6 2.7 4.8</td><td>42</td></tr>" +
+      "<tr><td>Note</td><td>Days &lt; 30 &amp; confirmed</td><td>All groups</td></tr></table>";
+    const page = `Intro\n\n${html}\n\nOutro`;
+    const rows = [
+      ["Group", "Delivery time Q1 Median Q3", "Orders"],
+      ["A", "1.4 2.6 4.0", "23"],
+      ["B", "1.2 2.8 4.1", "34"],
+      ["C", "1.6 2.7 4.8", "42"],
+      ["Note", "Days < 30 & confirmed", "All groups"],
+    ];
+    const scan = {
+      tables: [{ start: page.indexOf(html), end: page.indexOf(html) + html.length, rows, simple: true }],
+      blocks: [{ rows: rows.length, columns: rows[0]!.length }],
+    };
+    expect(tableReliability(page, TABLE_LEAK, scan)).toEqual(["table:merged-numeric-cell"]);
+    const repaired = repairMarkdownTables(page, () => scan);
+    expect(repaired.repairs.expandedGroupedColumns).toBe(1);
+    expect(repaired.markdown).toEqual([
+      "Intro", "", "<table>", "<thead>",
+      "<tr><th>Group</th><th>Delivery time Q1</th><th>Delivery time Median</th><th>Delivery time Q3</th><th>Orders</th></tr>",
+      "</thead>", "<tbody>",
+      "<tr><td>A</td><td>1.4</td><td>2.6</td><td>4.0</td><td>23</td></tr>",
+      "<tr><td>B</td><td>1.2</td><td>2.8</td><td>4.1</td><td>34</td></tr>",
+      "<tr><td>C</td><td>1.6</td><td>2.7</td><td>4.8</td><td>42</td></tr>",
+      '<tr><td>Note</td><td colspan="3">Days &lt; 30 &amp; confirmed</td><td>All groups</td></tr>',
+      "</tbody>", "</table>", "", "Outro",
+    ].join("\n"));
+    expect(tableReliability(repaired.markdown)).toEqual([]);
+    expect(repairMarkdownTables(repaired.markdown).markdown).toBe(repaired.markdown);
+    expect(repairMarkdownTables(page, () => null).markdown).toBe(page);
+  });
+
+  it("leaves ambiguous groups, incomplete data rows and existing spans as extracted", () => {
+    const page = "<table><tr><th>Region</th><th>Lead time Min Mean Max</th></tr>" +
+      "<tr><td>West</td><td>1.4 2.6 4.0</td></tr>" +
+      "<tr><td>South</td><td>1.2 2.8 4.1</td></tr>" +
+      "<tr><td>North</td><td>1.6 2.7 4.8</td></tr>" +
+      "<tr><td>East</td><td>1.7 2.8 4.9</td></tr></table>";
+    expect(repairMarkdownTables(page).repairs.expandedGroupedColumns).toBe(1);
+    for (const ambiguous of [
+      page.replace("Lead time Min Mean Max", "Coordinates"),
+      page.replace("1.7 2.8 4.9", "1.7 2.8"),
+      page.replace("1.7 2.8 4.9", "n/a 2.8† 4.9†"),
+      page.replace("1.7 2.8 4.9", "ND 2.7 4.8"),
+      page.replace("1.7 2.8 4.9", "est. 1.4 2.6 4.0"),
+      page.replace("1.6 2.7 4.8", "Rows omitted"),
+      page.replace("<td>East</td>", '<td colspan="2">East</td>'),
+    ]) {
+      expect(repairMarkdownTables(ambiguous).markdown).toBe(ambiguous);
+    }
+  });
+
   it("restores a bulleted or numbered list Doppler laid out as a table", () => {
     const bullets = table(["-", "Approve the minutes", "Chair", "5 min"], ["-", "Review the results", "Planning", "20 min"], ["-", "Any other business", "All", "10 min"]);
     expect(repairMarkdownTables(bullets).markdown.split("\n")).toEqual(["- Approve the minutes — Chair — 5 min", "- Review the results — Planning — 20 min", "- Any other business — All — 10 min"]);

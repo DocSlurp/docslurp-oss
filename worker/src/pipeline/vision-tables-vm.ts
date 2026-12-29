@@ -43,6 +43,7 @@ import { readGuestResultText } from "../lib/guest-result.js";
 
 import { escapeMarkdownCellText } from "@docslurp/shared";
 
+import { corroborateTableIdentifiers } from "../lib/table-region-identifiers.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { resolveScriptsDir } from "../tools/scripts-dir.js";
@@ -756,6 +757,17 @@ export interface VisionRegionTable {
   padded?: true;
   /** Header or continuation geometry was repaired; `rows` are the repaired rows. */
   repaired?: true;
+}
+
+/** Reconcile independent text evidence across the validated tables from one region read. */
+export function preserveTableRegionIdentifiers(pageText: string, tables: readonly VisionRegionTable[]): VisionRegionTable[] {
+  const revised = corroborateTableIdentifiers(pageText, tables.map((table) => table.rows));
+  return tables.map((table, index) => {
+    const rows = revised[index]!;
+    if (rows === table.rows) return table;
+    const rendered = renderSections(rows, false);
+    return "refused" in rendered ? table : { ...table, rows: rendered.rows, markup: rendered.markup };
+  });
 }
 
 /** Cheap envelope check only. The parser VM decides whether the response really is one table. */

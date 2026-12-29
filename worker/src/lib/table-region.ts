@@ -399,9 +399,18 @@ const TOKEN = /[\p{L}\p{N}][\p{L}\p{N}.,%+\-]*/gu;
 /** Placement compares at most this much text: a page or read beyond it is compared by its head. */
 const MAX_COMPARED_CHARS = 200_000;
 
-function tokens(text: string): string[] {
+function stripPlacementTags(text: string): string {
   // `[^<>]` keeps the tag scan linear on text full of unclosed `<`.
-  return (text.slice(0, MAX_COMPARED_CHARS).replace(/<[^<>]*>/g, " ").toLowerCase().match(TOKEN) ?? []);
+  return text.slice(0, MAX_COMPARED_CHARS).replace(/<[^<>]*>/g, " ");
+}
+
+function tokens(text: string): string[] {
+  return stripPlacementTags(text).toLowerCase().match(TOKEN) ?? [];
+}
+
+/** Row corroboration keeps punctuation, including amount signs and currency markers. */
+export function tableCorroborationTokens(text: string): string[] {
+  return stripPlacementTags(text).match(/[^\s|]+/gu) ?? [];
 }
 
 /** Han, Hiragana and Katakana: scripts written without spaces between words. */
@@ -667,7 +676,84 @@ export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;
  */
 export function replaceTextLayerTables(pageText: string, tableOrTables: string | readonly string[]): string {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
-  if (!tables.length) return pageText;
+  return reconcileTextLayerTables(pageText, tables).text;
+}
+
+/** A long phrase present in the source occurs more often after placement. Repeated values alone are insufficient. */
+function repeatedPhrase(source: string[], merged: string[]): boolean {
+  const phrases = (words: string[]) => {
+    const counts = new Map<string, number>();
+    for (let i = 0; i + 6 <= words.length; i++) {
+      const phrase = words.slice(i, i + 6);
+      if (new Set(phrase).size < 4) continue;
+      const key = phrase.join(" ");
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const before = phrases(source);
+  for (const [key, count] of phrases(merged)) {
+    if (count > 1 && before.has(key) && count > before.get(key)!) return true;
+  }
+  return false;
+}
+
+/** Return the same subset for the recorded read and final placement. */
+export function reconcileTextLayerTables(pageText: string, tables: string[]): { text: string; kept: string[] } {
+  if (!tables.length) return { text: pageText, kept: [] };
+  const result = placeNativeTables(pageText, tables);
+  if (pageText.length > MAX_COMPARED_CHARS || result.length > MAX_COMPARED_CHARS) return { text: result, kept: tables };
+  const native = htmlTables(pageText);
+  if (!native.length) return { text: result, kept: tables };
+
+  // Count lines in existing table spans, without interpreting customer HTML here.
+  const longGrid = native.some((table) => table.split("\n").length >= 12);
+  // Count only unfilled dotted lines, including checkbox and numbered entry blanks.
+  const leaders = (s: string) => {
+    const plain = stripPlacementTags(s);
+    let blanks = 0;
+    for (const dots of plain.matchAll(/(?:\.[ \t]*){6,}/g)) {
+      const end = dots.index + dots[0].length;
+      // A populated amount after the leaders is evidence for a statement, not a blank.
+      const tail = plain.slice(end, end + 64);
+      if (!tail || /^[\r\n\p{L}]/u.test(tail) || /^(?:\d{1,2}[a-z]?[ \t]+)?(?:\.(?!\d)|\[\s*\])/i.test(tail)) blanks++;
+    }
+    return blanks;
+  };
+  const runs = leaders(pageText);
+  if (!longGrid && runs < 3) return { text: result, kept: tables };
+  const original = tokens(pageText);
+  const source = bag(original);
+  const size = bagSize(source);
+  function damagesPage(candidate: string): boolean {
+    if (runs >= 3 && runs - leaders(candidate) >= 3) return true;
+    if (!longGrid) return false;
+    // Compare the complete page so moving text into a better grid is free.
+    const words = tokens(candidate);
+    const merged = bag(words);
+    let echoes = 0;
+    for (const [token, count] of merged) {
+      const before = source.get(token);
+      if (before) echoes += Math.max(0, count - before);
+    }
+    return echoes >= Math.max(10, size * 0.1)
+      && echoes >= (bagSize(merged) - sharedTokens(source, merged)) * 0.7 && repeatedPhrase(original, words);
+  }
+  if (!damagesPage(result)) return { text: result, kept: tables };
+  // Keep independent improvements on the same page. Bound the extra placement work.
+  if (tables.length === 1 || tables.length > MAX_REGION_READ_TABLES) return { text: pageText, kept: [] };
+  const safe: string[] = [];
+  let partial = pageText;
+  for (const table of tables) {
+    const attempt = placeNativeTables(pageText, [...safe, table]);
+    if (damagesPage(attempt)) continue;
+    safe.push(table);
+    partial = attempt;
+  }
+  return { text: partial, kept: safe };
+}
+
+function placeNativeTables(pageText: string, tables: string[]): string {
   const read = bag(tokens(tables.join("\n")));
   const text = pageText.slice(0, MAX_COMPARED_CHARS);
   const spans: Array<{ start: number; end: number }> = [];
@@ -768,6 +854,20 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
     });
     placed[best]!.push(table);
   }
+  // An extractor may fold two grids and their intervening heading into one.
+  // Preserve a short plain-text heading only when both sides agree token for token.
+  covered.forEach((span, index) => {
+    const parts = placed[index]!;
+    if (parts.length !== 2) return;
+    const original = tableCorroborationTokens(text.slice(span.start, span.end));
+    const left = tableCorroborationTokens(parts[0]!);
+    const right = tableCorroborationTokens(parts[1]!);
+    const offset = original.length - right.length;
+    if (left.length < 4 || right.length < 4 || offset <= left.length) return;
+    const gap = original.slice(left.length, offset).join(" ");
+    if (/^[\p{L}][\p{L} -]{0,79}$/u.test(gap) && left.every((value, i) => original[i] === value)
+        && right.every((value, i) => original[offset + i] === value)) parts.splice(1, 0, gap);
+  });
   // The read's tokens the removed tables did not account for: what a leftover line may hold.
   const unused = new Map(read);
   for (const span of covered) {

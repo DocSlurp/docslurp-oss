@@ -12,7 +12,7 @@ import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEsca
 import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerScanReaderEnabled, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { MATH_PAGE_READ_REASON, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, MAX_REGION_READ_TABLES, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, reconcileTextLayerTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
 import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
@@ -158,7 +158,7 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables } from "../pipeline/vision-tables-vm.js";
+import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
 import { autoScanPageImageReaderProvider, imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -516,6 +516,7 @@ export function pageReadRuntimeOptions(reader: Pick<VisionReaderChoice, "automat
 /** Which reader a page read is (lib/table-page-reader.ts): the table page reader, or the run's own read after it failed. */
 type VisionReaderChoice = {
   boundedTableRead?: true;
+  wholePageTextTables?: true;
   /**
    * An uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READS): the image the read sends, fitted to the Auto
    * edge in a VM only once the read is admitted (the margin gate, then the run's attempt guard and cost cap). The read is one
@@ -1064,11 +1065,14 @@ export class VisionExtractStage implements Stage {
             const pageSummaries = collapseOutputsByPage(outputs);
             const skippedDecorations = [...skips.values()].filter((page) => page.outcome === "caption-decoration").length;
             // A table check that found nothing the page lacks leaves the page complete: not a failed page.
-            const checkedTablePages = [...skips.values()].filter((page) => page.outcome === "no-new-table").length;
+            const checkedTablePages = [...skips.values()]
+              .filter((page) => page.outcome === "no-new-table")
+              .map((page) => page.pageNumber)
+              .sort((left, right) => left - right);
             const failedPages = [...skips.values()].filter((page) => page.outcome !== "caption-decoration" && page.outcome !== "no-new-table").sort((left, right) => left.pageNumber - right.pageNumber);
             const guardStop = visionGuardFor(state).stop;
-            this.recordVisionOutcomeTelemetry(state, document, pageSummaries.length + checkedTablePages, failedPages, guardStop, routingV2);
-            recordPageEscalation("vision", "no-new-table", checkedTablePages);
+            this.recordVisionOutcomeTelemetry(state, document, pageSummaries.length + checkedTablePages.length, failedPages, guardStop, routingV2);
+            recordPageEscalation("vision", "no-new-table", checkedTablePages.length);
 
             const inputTokens = outputs.reduce(
               (sum, page) => sum + page.inputTokens,
@@ -1114,6 +1118,7 @@ export class VisionExtractStage implements Stage {
               routingVersion: routingVersion(routingV2),
               ...(needsVision.ladder ? { ladder: needsVision.ladder } : {}),
               processedPages: pageSummaries.length,
+              ...(checkedTablePages.length ? { checkedTablePages } : {}),
               // Selected pages without vision output and why; their model text (if any) is never kept.
               failedPages: failedPages,
               visionGuard: guardStop,
@@ -1523,8 +1528,21 @@ export class VisionExtractStage implements Stage {
       // Without the page's text nothing can be placed (reconciliation needs it too): keep nothing, charge nothing.
       if (!texts) return null;
       const existing = texts.get(pageNumber) ?? "";
-      const kept: string[] = [];
+      const rebuiltTables: VisionRegionTable[] = [];
       const tables = regionReadTables(text);
+      const finish = pageExtractFinishReason(finishReason);
+      let openings = 0;
+      // The bounded table reader omits an unfinished final table and any tables beyond its cap.
+      for (const _opening of text.matchAll(/<table(?=[\s/>])/gi)) {
+        if (++openings > tables.length) break;
+      }
+      let cursor = 0;
+      const onlyTables = openings === tables.length && tables.every((table) => {
+        const start = text.indexOf(table, cursor);
+        if (start < 0 || text.slice(cursor, start).trim()) return false;
+        cursor = start + table.length;
+        return true;
+      }) && !text.slice(cursor).trim();
       let held = 0;
       for (const table of tables) {
         // The page already holds this table (its own read found it). A text-layer table region is read because the page's
@@ -1547,19 +1565,14 @@ export class VisionExtractStage implements Stage {
         });
         if (!rebuilt) continue;
         if (rebuilt.repaired) console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} repaired=geometry`);
-        kept.push(rebuilt.markup);
-        // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
-        if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {
-          const headers = rebuilt.rows.find((row) => row.head)?.cells.slice(0, 6)
-            .map((cell) => cell.t.replace(/\s+/gu, " ").trim().slice(0, 64)).filter(Boolean);
-          tableDescription = kept.length > 1 ? "The image contains " + kept.length + " tables."
-            : "Table with " + rebuilt.rows.length + " rows." + (headers?.length ? " Headings include " + headers.join(", ") + "." : "");
-        }
+        rebuiltTables.push(rebuilt);
       }
-      if (!kept.length) {
+      if (!rebuiltTables.length) {
         // A cut-off, refused or failed answer, or table markup that never closed, says nothing about the page's tables.
-        const finish = pageExtractFinishReason(finishReason);
-        const complete = (finish === null || finish === "stop" || finish === "empty") && (tables.length > 0 || !/<table\b/i.test(text));
+        // Whole-frame uploaded images may answer the explicit empty-state instruction in words.
+        const imageNoTable = !tables.length && options.placement === "required" && document.mimeType.startsWith("image/") &&
+          /^(?:there (?:is|are) )?no (?:data )?tables?(?: (?:found|visible|present|detected))?[.!]?$/i.test(text.trim());
+        const complete = (finish === null || finish === "stop" || finish === "empty") && (onlyTables || imageNoTable);
         if (complete && held === tables.length) outcome = "no-new-table";
         // Why the read kept nothing, for the rejection rate: no table in the answer (the figure guard's empty response), or
         // tables the VM table reader refused.
@@ -1569,6 +1582,47 @@ export class VisionExtractStage implements Stage {
           console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} kept=none reason=${reason}`);
         }
         return null;
+      }
+      const correctedTables = region.source === "text" ? preserveTableRegionIdentifiers(existing, rebuiltTables) : rebuiltTables;
+      let kept = correctedTables.map((table) => table.markup);
+      if (region.source === "text") {
+        // A complete answer with the same cells, roles, and spans settles the check even when serializers differ.
+        if ((finish === "stop" || finish === "empty") && onlyTables && rebuiltTables.length === tables.length) {
+          const native = htmlTables(existing);
+          const unmatched: string[] = [];
+          for (const table of kept) {
+            const index = native.indexOf(table);
+            if (index < 0) unmatched.push(table);
+            else native.splice(index, 1);
+          }
+          if (unmatched.length) {
+            const likely = native.filter((table) => unmatched.some((candidate) => tokenF1(table, candidate) === 1))
+              .slice(0, MAX_REGION_READ_TABLES);
+            for (const table of likely) {
+              const normalized = await readVisionRegionTable(table, this.runner, signal);
+              if (!normalized || normalized.repaired) continue;
+              const index = unmatched.indexOf(normalized.markup);
+              if (index >= 0) unmatched.splice(index, 1);
+              if (!unmatched.length) break;
+            }
+          }
+          if (!unmatched.length) {
+            outcome = "no-new-table";
+            return null;
+          }
+        }
+        const reconciled = reconcileTextLayerTables(existing, kept);
+        if (reconciled.text.trim() === existing.trim()) return null;
+        kept = reconciled.kept;
+        if (!kept.length) return null;
+      }
+      // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
+      if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {
+        const { rows } = correctedTables[0]!;
+        const headers = rows.find((row) => row.head)?.cells.slice(0, 6)
+          .map((cell) => cell.t.replace(/\s+/gu, " ").trim().slice(0, 64)).filter(Boolean);
+        tableDescription = kept.length > 1 ? "The image contains " + kept.length + " tables."
+          : "Table with " + rows.length + " rows." + (headers?.length ? " Headings include " + headers.join(", ") + "." : "");
       }
       // An uploaded image's OCR text already holds every line of the frame: a table that cannot take the place of its own
       // rows would only repeat them after the text, so the read is discarded (and not charged).
@@ -1584,6 +1638,7 @@ export class VisionExtractStage implements Stage {
       return kept.join("\n\n");
     };
     const prompt = region.source === "scan" && isWholeFrameRegion(region) ? "scan-tables" : "table-region";
+    const wholePageTextTables = region.source === "text" && sniffedPdf(document) && isWholeFrameRegion(region);
     const captionTable = prompt === "table-region" && captionTableReads(state, document.mimeType) && isCaptionTableRegion(region);
     const limits: Pick<VisionAttemptTarget, "documentAttemptLimit" | "orgShare"> = {
       ...(options.documentAttemptLimit === undefined ? {} : { documentAttemptLimit: options.documentAttemptLimit }),
@@ -1602,7 +1657,12 @@ export class VisionExtractStage implements Stage {
       }, async () => {
         try {
           const output = await this.callVisionOnImage(state, document, { ...selection, prompt }, image, signal, undefined, "region", limits, accept,
-            options.boundedTableRead ? { ...reader, boundedTableRead: true, ...(options.boundImage ? { boundImage: options.boundImage } : {}) } : reader);
+            {
+              ...reader,
+              ...(wholePageTextTables ? { wholePageTextTables: true } : {}),
+              ...(options.boundedTableRead ? { boundedTableRead: true } : {}),
+              ...(options.boundImage ? { boundImage: options.boundImage } : {}),
+            });
           const tablesKept = htmlTables(output.text).length;
           const outcome = tablesKept ? "kept" : missed?.reason ?? "discarded";
           recordPipelineTelemetry("vision.table_region.read", 1, { ...labels, outcome });
@@ -3731,6 +3791,7 @@ export class VisionExtractStage implements Stage {
           ...(reader.tablePage ? { tablePage: { member: reader.tablePage.member }, reasoning: TABLE_PAGE_READ_REASONING } : {}),
           ...(reader.avoidProvider ? { avoidProvider: reader.avoidProvider } : {}),
           ...(reader.boundedTableRead ? { boundedTableRead: true } : {}),
+          ...(reader.wholePageTextTables ? { wholePageTextTables: true } : {}),
         });
       } catch (caught) {
         // Recorded here, once, for every caller (whole page, routed region and their fallbacks). A

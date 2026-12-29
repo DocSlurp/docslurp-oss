@@ -539,3 +539,65 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(out).toContain("Customer Q1 Q2");
   });
 });
+
+describe("native table reconciliation safeguards", () => {
+  const table = (rows: string[]) => "<table>\n<tbody>\n" + rows.map(label =>
+    `<tr><td>${label}</td><td></td></tr>`).join("\n") + "\n</tbody>\n</table>";
+  const labels = Array.from({ length: 12 }, (_, n) => `MVIDIA shipment ${n + 1}`);
+
+  it("keeps dotted entry lines on a blank form when a read strips them", () => {
+    const form = table(labels.map(label => label + " . . . . . . ."));
+    expect(replaceTextLayerTables(form, table(labels))).toBe(form);
+    const compact = form.replaceAll("\n", "");
+    expect(replaceTextLayerTables(compact, table(labels))).toBe(compact);
+  });
+
+  it("keeps an independent correction alongside a rejected form read", () => {
+    const form = table(labels.map(label => label + " . . . . . . ."));
+    const second = table(["Jackets for export", "Port of Seattle", "Units 100"]);
+    const corrected = second.replace("100", "101");
+    const output = replaceTextLayerTables(form + "\n\n" + second, [table(labels), corrected]);
+    expect(output).toContain(form);
+    expect(output).toContain(corrected);
+    expect(output).not.toContain(second);
+  });
+
+  it("preserves both forms when each loses half the page's leaders", () => {
+    const first = labels.slice(0, 6);
+    const second = ["North", "South", "East", "West", "Central", "Overseas"];
+    const forms = [first, second].map(group => table(group.map(label => label + " . . . . . . .")));
+    const units = table(["Jackets for export", "Port of Seattle", "Units 100"]);
+    const corrected = units.replace("100", "101");
+    const output = replaceTextLayerTables([...forms, units].join("\n\n"), [table(first), table(second), corrected]);
+    for (const form of forms) expect(output).toContain(form);
+    expect(output).toContain(corrected);
+    expect(output).not.toContain(units);
+  });
+
+  it("rejects a read that repeats a long native section", () => {
+    const native = table(labels);
+    expect(replaceTextLayerTables(native, table([...labels, ...labels]))).toBe(native);
+  });
+
+  it("accepts a populated statement with leaders removed and a restored repeated currency column", () => {
+    const native = table(labels.map((label, n) => label + " . . . . . . " + (42000 + n) + " USD"));
+    const repaired = table(labels.map((label, n) => label + " " + (42000 + n) + " USD USD"));
+    expect(replaceTextLayerTables(native, repaired)).toContain(repaired);
+  });
+
+  it("places two exact parts after a separate summary without dropping the intervening heading", () => {
+    const summary = table(["MVIDIA GPU inventory", "Available 100"]);
+    const first = labels.map(label => label + " leather jackets awaiting inspection");
+    const second = ["GPU deliveries by port", "Oakland confirmed", "Houston confirmed"];
+    const page = summary + "\n\nManifest details\n\n" + table([...first, "Orders by city", ...second]);
+    const output = replaceTextLayerTables(page, [summary, table(first), table(second)]);
+    expect(output).toContain([table(first), "Orders by city", table(second)].join("\n\n"));
+    expect(output.indexOf("Manifest details")).toBeLessThan(output.indexOf(table(first)));
+  });
+
+  it("retains a legitimately expanded grid with distinct new content", () => {
+    const native = table(labels);
+    const expanded = table([...labels, "Leather jackets awaiting inspection"]);
+    expect(replaceTextLayerTables(native, expanded)).toContain(expanded);
+  });
+});
