@@ -898,9 +898,29 @@ export async function normalizedNativeTables(
 ): Promise<string[]> {
   const distinct = [...new Set(candidates)];
   const normalized = new Map<string, string>();
-  for (let start = 0; start < distinct.length; start += VISION_TABLE_MAX_PAGES) {
-    const batch = distinct.slice(start, start + VISION_TABLE_MAX_PAGES);
-    const results = await runGuest(batch, runner, signal, true);
+  // A strict region has a 512 KiB output budget. Compact markup expands into JSON objects
+  // for each cell, so limit the input budget as well and isolate large grids.
+  for (let start = 0; start < distinct.length;) {
+    const batch: string[] = [];
+    let bytes = 0;
+    while (start < distinct.length && batch.length < VISION_TABLE_MAX_PAGES) {
+      const text = distinct[start]!;
+      const size = Buffer.byteLength(text);
+      if (batch.length && bytes + size > VISION_TABLE_MAX_REGION_RESULT_BYTES / 20) break;
+      batch.push(text);
+      bytes += size;
+      start++;
+    }
+    let results: unknown[];
+    try {
+      results = await runGuest(batch, runner, signal, true);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // This optional comparison must not veto an independently validated table repair.
+      if (!(error instanceof Error) || !error.message.includes("vision table result exceeds limit")) throw error;
+      console.warn("[vision-tables] native comparison exceeds strict region budget");
+      continue;
+    }
     signal?.throwIfAborted();
     batch.forEach((text, i) => {
       const parts = results[i];

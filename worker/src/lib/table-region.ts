@@ -783,11 +783,13 @@ function splitHeadings(words: string[], parts: string[][]): string[] | null {
   if (parts.length < 2) return null;
   const headings: string[] = [];
   let cursor = 0;
-  for (const part of parts) {
+  for (const [index, part] of parts.entries()) {
     if (part.length < 4) return null;
-    let at = cursor;
+    const last = index === parts.length - 1;
+    let at = last ? words.length - part.length : cursor;
+    if (at < cursor || at - cursor > 40) return null;
     while (!part.every((word, j) => word === words[at + j])) {
-      if (!cursor || at >= words.length || at - cursor >= 40) return null;
+      if (last || !cursor || at >= words.length || at - cursor >= 40) return null;
       at++;
     }
     const gap = words.slice(cursor, at).join(" ");
@@ -807,23 +809,25 @@ function splitGridReads(pageText: string, tables: string[]) {
   const exact = new Set(native.map((words) => words.join(" ")));
   const known = reads.map((part) => exact.has(part.join(" ")));
   native.forEach((words, index) => {
-    const fragments: number[] = [];
-    reads.forEach((part, i) => {
-      if (part.length < 4 || part.length >= words.length || targets.has(i) || known[i]) return;
-      if (part.every((word, j) => word === words[j]) ||
-          part.every((word, j) => word === words[words.length - part.length + j])) fragments.push(i);
-    });
-    if (fragments.length >= 2) {
-      const first = fragments[0]!;
-      const last = fragments.at(-1)!;
-      const sequence = reads.slice(first, last + 1);
-      if (sequence.every((_part, i) => !known[first + i] && !targets.has(first + i)) && splitHeadings(words, sequence)) {
+    // Match whole consecutive runs before classifying a single read as an incomplete fragment.
+    // One part may also be an independent grid elsewhere on the page.
+    for (let first = 0; first + 1 < reads.length; first++) {
+      if (targets.has(first) || reads[first]![0] !== words[0]) continue;
+      for (let last = first + 1; last < reads.length; last++) {
+        if (targets.has(last)) break;
+        if (reads[last]!.at(-1) !== words.at(-1)) continue;
+        if (!splitHeadings(words, reads.slice(first, last + 1))) continue;
         for (let i = first; i <= last; i++) { targets.set(i, index); omitted.delete(i); }
         return;
       }
     }
-    for (const i of fragments) {
-      const part = reads[i]!;
+    for (const [i, part] of reads.entries()) {
+      if (part.length < 4 || part.length >= words.length || targets.has(i) || known[i]) continue;
+      // A replacement matching a separate summary belongs there even if its tokens overlap this grid.
+      if (native.some((other) => other !== words && other.length >= 3 && other.length <= part.length
+          && other.every((word, j) => word === part[j]))) continue;
+      if (!part.every((word, j) => word === words[j]) &&
+          !part.every((word, j) => word === words[words.length - part.length + j])) continue;
       const missing = part.every((word, j) => word === words[j]) ? words.slice(part.length) : words.slice(0, -part.length);
       if (missing.some((word) => /\d/.test(word)) || missing.length >= 4) omitted.add(i);
     }

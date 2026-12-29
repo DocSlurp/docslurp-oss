@@ -619,6 +619,25 @@ describe("native table reconciliation safeguards", () => {
     expect(revised.trim()).toBe([table([first]), "Orders by city", table([second]), "Summary", expanded].join("\n\n"));
   });
 
+  it("anchors the last grid even when the preceding heading repeats its words", () => {
+    const first = "MVIDIA shipment totals 4200";
+    const last = "Denver regional shipment inventory";
+    const original = table([first, last, last]);
+    expect(replaceTextLayerTables(original, [table([first]), table([last])]).trim())
+      .toBe([table([first]), last, table([last])].join("\n\n"));
+  });
+
+  it.each(["MVIDIA Denver Jackets 300 USD", "MVIDIA Denver Jackets"])(
+    "keeps an overlapping independent summary under its own heading (%s)", (label) => {
+      const first = "MVIDIA Denver Jackets 300 USD";
+      const last = "MVIDIA Boston Jackets 500 USD";
+      const summary = table([label.length === first.length ? label + " Total" : label + " 300"]);
+      const page = table([first, "Orders by city", last]) + "\n\nSummary\n\n" + table([label]);
+      expect(replaceTextLayerTables(page, [table([first]), table([last]), summary]).trim())
+        .toBe([table([first]), "Orders by city", table([last]), "Summary", summary].join("\n\n"));
+    },
+  );
+
   it("accepts a populated statement with leaders removed and a restored repeated currency column", () => {
     const native = table(labels.map((label, n) => label + " . . . . . . " + (42000 + n) + " USD"));
     const repaired = table(labels.map((label, n) => label + " " + (42000 + n) + " USD USD"));
