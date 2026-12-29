@@ -1475,12 +1475,13 @@ export class VisionExtractStage implements Stage {
         // image's alternative is its rows flattened into lines.
         const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
           padShortRows: region.source !== "text",
+          ...(region.source === "text" && tables.length === 1 ? { sourceTables: () => htmlTables(existing) } : {}),
           // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
           onRefused: ({ reason, shape }) => console.log(`[table-region] document=${document.id} page=${pageNumber} ` +
             `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),
         });
         if (!rebuilt) continue;
-        if (rebuilt.repaired) console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} repaired=header`);
+        if (rebuilt.repaired) console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} repaired=geometry`);
         kept.push(rebuilt.markup);
         // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
         if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {

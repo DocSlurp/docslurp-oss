@@ -99,6 +99,39 @@ describe("raster table reconstruction from seeded bounds", () => {
     expect(await reconstructRasterTable(region, reader(text))).toBeNull();
   });
 
+  it("aligns a short continuation only with a unique VM-validated match and next row", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const header = "<tr><th>Order</th><th>Lot</th><th>Instructions</th><th>Status</th></tr>";
+    const row = (...cells: string[]) => "<tr>" + cells.map(t => `<td>${t}</td>`).join("") + "</tr>";
+    const note = "deliver to MVIDIA dock";
+    const next = row("GPU", "A", "hold for review", "");
+    const short = "<table><thead>" + header + "</thead><tbody>" + row("", note, "") + next + "</tbody></table>";
+    const source = row("", "Lot", note, "Status");
+    const labels = row("Order", "", "Instructions", "");
+    const read = (body: string, extra: string[] = []) => readVisionRegionTable(short, vmRunner(), undefined, {
+      sourceTables: () => ["<table>" + labels + body + "</table>", ...extra],
+    });
+    const fixed = await read(source + next);
+    expect(fixed?.markup).toContain(row("", "", note, ""));
+    expect(fixed?.repaired).toBe(true);
+    expect(await read(source + source + next)).toBeNull();
+    expect(await read(source + next, ["<table>" + labels + source + next + "</table>"])).toBeNull();
+    expect(await read(row("", "4500", note, "shipped") + next)).toBeNull();
+    const more = row("Jacket", "B", "ready", "");
+    const continued = short.replace("</tbody>", more + "</tbody>");
+    const sources = ["<table>" + labels + source + next + "</table>", "<table>" + more + "</table>"];
+    const repaired = await readVisionRegionTable(continued, vmRunner(), undefined, { sourceTables: () => sources });
+    expect(repaired?.markup).toContain(more);
+    const failing = vmRunner();
+    failing.run.mockImplementationOnce(vmRunner().run).mockRejectedValueOnce(new Error("VM failed"));
+    await expect(readVisionRegionTable(short, failing, undefined, { sourceTables: () => sources })).rejects.toThrow("VM failed");
+    expect(await read(source + next.replace("GPU", "Jacket"))).toBeNull();
+    expect(await read(row("", "", "", note) + next)).toBeNull();
+    expect(await read(source.replace(note, "other text") + next)).toBeNull();
+    expect(await readVisionRegionTable(short, vmRunner())).toBeNull();
+    expect(guest.hostCalls).toBe(0);
+  });
+
   it("rebuilds compact HTML with optional end tags omitted, preserving spans, row headers and blanks", async () => {
     vi.stubEnv("NODE_ENV", "production");
     const compact = table.replace(/<\/t[hdr]>/g, "");
