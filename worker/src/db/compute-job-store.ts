@@ -22,6 +22,27 @@ function orgKey(value: string): string {
  * hands free slots to the organization holding the fewest; caps come only from the operator's compute_job_fleets row.
  */
 export function computeJobAdmission(sql: postgres.Sql): ComputeJobAdmission {
+  // Wake owners up to one admission wave ahead. Only the first few need
+  // allocator polls. Never return a different organization's position.
+  async function queueHint(fleetId: string, ticketId: string, key: string) {
+    identity(fleetId, ticketId);
+    orgKey(key);
+    const [row] = await sql<{ hint: "front" | "approaching" | "following" | "deep" }[]>`
+      select case when t.state='admitted' or pos.ahead < (case when f.borrow_step_seconds is null then 12 else 4 end) then 'front'
+        when f.borrow_step_seconds is not null and pos.ahead < least(32, f.max_jobs) then 'approaching'
+        when f.borrow_step_seconds is not null and pos.ahead < least(192, f.max_jobs) then 'following'
+        else 'deep' end as hint
+      from compute_job_tickets t join compute_job_fleets f on f.id=t.fleet_id
+      cross join lateral (select count(*) as ahead from (
+        select 1 from compute_job_tickets w
+        where w.fleet_id=t.fleet_id and w.org_key=t.org_key and w.state='waiting'
+          and w.expires_at > statement_timestamp() and (w.queued_at,w.id) < (t.queued_at,t.id)
+        limit case when f.borrow_step_seconds is null then 12 else greatest(12, least(192, f.max_jobs)) end
+      ) prior) pos
+      where t.id=${ticketId} and t.fleet_id=${fleetId} and t.org_key=${key}
+        and t.state in ('admitted','waiting') and t.expires_at > statement_timestamp()`;
+    return row?.hint ?? "deep";
+  }
   return {
     async register(ticket, state, leaseSeconds) {
       identity(ticket.fleetId, ticket.ticketId);
@@ -51,22 +72,9 @@ export function computeJobAdmission(sql: postgres.Sql): ComputeJobAdmission {
       }
       return state;
     },
+    queueHint,
     async nearFront(fleetId, ticketId, key) {
-      identity(fleetId, ticketId);
-      orgKey(key);
-      // Any poll can promote other tickets. Keep the next few owners responsive
-      // without having the whole backlog contend for the admission lock.
-      const [row] = await sql<{ near: boolean }[]>`
-        select t.state = 'admitted' or (t.state = 'waiting' and not exists (
-          select 1 from compute_job_tickets w
-          where w.fleet_id=t.fleet_id and w.org_key=t.org_key and w.state='waiting'
-            and w.expires_at > statement_timestamp() and (w.queued_at,w.id) < (t.queued_at,t.id)
-          offset 11
-        )) as near
-        from compute_job_tickets t
-        where t.id=${ticketId} and t.fleet_id=${fleetId} and t.org_key=${key}
-          and t.expires_at > statement_timestamp()`;
-      return row?.near === true;
+      return await queueHint(fleetId, ticketId, key) === "front";
     },
     async renew(fleetId, ticketId, leaseSeconds) {
       identity(fleetId, ticketId);

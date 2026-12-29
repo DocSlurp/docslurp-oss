@@ -140,11 +140,13 @@ export interface ComputeJobAdmission {
   register(ticket: ComputeJobTicket, state: "routing" | "waiting", leaseSeconds: number): Promise<boolean>;
   /**
    * Join the fair queue (a routing ticket becomes waiting), renew the lease and admit waiting tickets while the fleet has
-   * room, fewest-held organization first. `unknown`: the ticket expired or was released; `unavailable`: fleet disabled.
+   * room, fewest-held organization first. `unknown`: the ticket expired or was released; `unavailable`: fleet disabled or ticket too large for an elastic fleet.
    */
   admit(fleetId: string, ticketId: string, leaseSeconds: number): Promise<ComputeJobAdmitResult>;
   /** Scheduling hint only. True near the front of the organization's queue. Only admit() authorizes work. */
   nearFront?(fleetId: string, ticketId: string, orgKey: string): Promise<boolean>;
+  /** Like nearFront, with a read-only lookahead for owners likely to receive a grant soon. */
+  queueHint?(fleetId: string, ticketId: string, orgKey: string): Promise<"front" | "approaching" | "following" | "deep">;
   /** Extend a live ticket's lease. False when it is gone (expired): the holder must stop using the slot it stood for. */
   renew(fleetId: string, ticketId: string, leaseSeconds: number): Promise<boolean>;
   /** Idempotent. */
