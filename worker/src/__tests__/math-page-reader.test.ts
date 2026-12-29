@@ -882,7 +882,16 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<xy + z>1$$")?.text).toBe("$$x<xy + z>1$$");
     expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
     expect(recoveredFormulas(native, native + " $f'(x)<g'(x)$")?.text).toBe("$f'(x)<g'(x)$");
+    expect(recoveredFormulas(native, native + " $x<area + 1$")?.text).toBe("$x<area + 1$");
     expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div 1 <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<foo 1 <y + 1>2$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <b + <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div id=x name=y <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$ $$x < 1 > 0$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <br +>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <b + >$$")).toBeNull();
     expect(recoveredFormulas(native, native + ' $$x = <div 1="x">$$')).toBeNull();

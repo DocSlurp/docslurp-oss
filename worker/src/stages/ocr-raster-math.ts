@@ -38,7 +38,7 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
 // quoted attributes, and closed HTML tags), raw $/backticks, Markdown links, double newlines, URLs, and
 // active/macro/IO TeX control words, while preserving bare math inequalities (`0<p<1`, `x<a + 1`, `x<xy + z>1`).
 const DANGEROUS_RAW_TAG_RE =
-  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template|plaintext|meta|base|link|frame|frameset|form|input|button|select|option|img|video|audio|source|track|portal|fencedframe|applet|marquee|details|dialog|body|head|html|canvas|area|param|br|hr)\b)/i;
+  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|noembed|noframes|template|plaintext|frame|frameset|applet|marquee|portal|fencedframe)\b)/i;
 const DANGEROUS_ATTR_ASSIGN_RE =
   /(?:^|[\s/"'<>=+;,(\[])(?:on[a-z]+|src|srcset|imagesrcset|href|srcdoc|action|formaction|xlink:href|style|poster|ping|background|http-equiv)\s*=/i;
 const UNSAFE_HTML_QUOTE_RE = /"|(?:^|[\s=])'/;
@@ -103,7 +103,6 @@ function hasUnsafeHtmlTag(text: string): boolean {
   if (DANGEROUS_RAW_TAG_RE.test(text)) return true;
   const len = text.length;
   let firstTagLt = -1;
-  let nextLt = -2;
   let nextGt = -2;
   let i = 0;
   while (i < len) {
@@ -120,14 +119,12 @@ function hasUnsafeHtmlTag(text: string): boolean {
     }
     let j = lt + 2;
     while (j < len && isTagNameChar(text.charCodeAt(j))) j += 1;
-    if (nextLt !== -1 && nextLt < j) {
-      nextLt = text.indexOf("<", j);
-    }
     if (nextGt !== -1 && nextGt < j) {
       nextGt = text.indexOf(">", j);
     }
-    if (nextGt !== -1 && (nextLt === -1 || nextGt < nextLt)) {
-      // Closed `<ident ...>` with no intervening `<`: accept only a strict chained math inequality `LHS < ident op expr > RHS`.
+    if (nextGt !== -1) {
+      // Closed `<ident ...>` (even with an intervening `<`, which HTML5 absorbs into the tag): accept only a strict
+      // chained math inequality `LHS < ident op expr > RHS` (SAFE_MATH_BETWEEN_ANGLES_RE rejects `<`, `=`, quotes, etc.).
       let lhs = lt - 1;
       while (lhs >= 0 && (text.charCodeAt(lhs) === 0x20 || text.charCodeAt(lhs) === 0x09)) lhs -= 1;
       let rhs = nextGt + 1;
@@ -141,7 +138,7 @@ function hasUnsafeHtmlTag(text: string): boolean {
       i = nextGt + 1;
       continue;
     }
-    // Unclosed `<ident` before next `<` or end of string; advance past tag name without skipping any nested `<`.
+    // No `>` remains anywhere in `text`; advance past tag name.
     i = j;
   }
   return false;
