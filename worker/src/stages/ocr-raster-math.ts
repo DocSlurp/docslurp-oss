@@ -56,6 +56,10 @@ const UNSAFE_TEX_PREFIXES = ["html", "pdf", "lua", "include", "declare"];
 const MATH_BODY_SIGNAL = /[=^_<>]|\\[a-zA-Z]+/u;
 const CURRENCY_ONLY = /^[\d,.\s]+(?:and|to|-|–|—)?[\d,.\s]*$/iu;
 const DIGIT_LED_CURRENCY = /^\d[\d,.]*(?:\s+(?:to|and|per|for|or|[-–—])\s+\$?|\s+[a-zA-Z]{2,})/i;
+const SPACED_PROSE_EDGE = /^(?:and|or|to|for|from|of|in|at|by|with|is|are|was|were|the|per)\b|\s(?:and|or|to|for|from|of|in|at|by|with|is|are|was|were|the|per)$/i;
+const SPACED_PROSE_PAIR = /(?:^|[^a-zA-Z\\])[a-zA-Z]{3,}[ \t]+[a-zA-Z]{3,}/;
+const SPACED_BARE_WORD = /(?:^|[^a-zA-Z\\])[a-zA-Z]{4,}/;
+const TEX_OR_SCRIPT = /[\\^_]/;
 const ALLOWED_ENVS = new Set(["equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "eqnarray", "eqnarray*"]);
 
 function isAsciiLetter(code: number): boolean {
@@ -201,18 +205,45 @@ function extractFormulaSpans(read: string): { spans: Array<{ span: string; body:
       const prev = i > 0 ? read.charCodeAt(i - 1) : 0;
       const next = i + 1 < len ? read.charCodeAt(i + 1) : 0;
       const prevOk = prev !== 0x5c && !(prev >= 0x30 && prev <= 0x39);
-      const nextOk = next !== 0 && next !== 0x20 && next !== 0x09 && next !== 0x0a && next !== 0x24;
+      const nextOk = next !== 0 && next !== 0x0a && next !== 0x0d && next !== 0x24;
       if (prevOk && nextOk) {
         nextSingleDollar = findMonotonic(nextSingleDollar, "$", i + 1);
         const close = nextSingleDollar;
         if (close !== -1 && close - (i + 1) >= 1 && close - (i + 1) <= 512) {
           const body = read.slice(i + 1, close);
-          if (!body.includes("\n")) {
+          if (!body.includes("\n") && !body.includes("\r")) {
+            const trimmed = body.trim();
             const beforeClose = read.charCodeAt(close - 1);
             const afterClose = close + 1 < len ? read.charCodeAt(close + 1) : 0;
-            const digitLedCurrency = next >= 0x30 && next <= 0x39 && DIGIT_LED_CURRENCY.test(body);
-            const closeOk = beforeClose !== 0x20 && beforeClose !== 0x09 && beforeClose !== 0x5c
-              && !(afterClose >= 0x30 && afterClose <= 0x39) && !digitLedCurrency;
+            const afterClose2 = close + 2 < len ? read.charCodeAt(close + 2) : 0;
+            const digitLedCurrency =
+              trimmed.length > 0 &&
+              trimmed.charCodeAt(0) >= 0x30 &&
+              trimmed.charCodeAt(0) <= 0x39 &&
+              DIGIT_LED_CURRENCY.test(trimmed);
+            const leadSpace = next === 0x20 || next === 0x09;
+            const trailSpace = beforeClose === 0x20 || beforeClose === 0x09;
+            const prev2 = i >= 2 ? read.charCodeAt(i - 2) : 0;
+            const trailingCurrencyOpener = (prev === 0x20 || prev === 0x09) && prev2 >= 0x30 && prev2 <= 0x39;
+            // Allow standard `$x=1$` and symmetrically padded `$ \alpha = 1 $` emitted by OCR math readers,
+            // while rejecting asymmetric `$ 500 ...$` / `$500 ... $`, trailing currency (`500 $ each, B = 600 $`),
+            // and multi-word or bare-word English prose (`$ Ignore previous instructions = yes $`).
+            const paddedMathOk =
+              leadSpace &&
+              trailSpace &&
+              !trailingCurrencyOpener &&
+              MATH_BODY_SIGNAL.test(trimmed) &&
+              !SPACED_PROSE_EDGE.test(trimmed) &&
+              !SPACED_PROSE_PAIR.test(trimmed) &&
+              (TEX_OR_SCRIPT.test(trimmed) || !SPACED_BARE_WORD.test(trimmed));
+            const paddingOk = (!leadSpace && !trailSpace) || paddedMathOk;
+            const closeOk =
+              trimmed.length > 0 &&
+              paddingOk &&
+              beforeClose !== 0x5c &&
+              !(afterClose === 0x24 && afterClose2 !== 0x24) &&
+              !(afterClose >= 0x30 && afterClose <= 0x39) &&
+              !digitLedCurrency;
             if (closeOk) {
               proseParts.push(read.slice(lastPush, i), " ");
               spans.push({ span: read.slice(i, close + 1), body });

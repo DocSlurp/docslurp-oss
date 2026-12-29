@@ -878,6 +878,15 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $x<a + 1$")?.text).toBe("$x<a + 1$");
     expect(recoveredFormulas(native, native + " $0<p<1$")?.text).toBe("$0<p<1$");
     expect(recoveredFormulas(native, native + " $2 + 2 = 4$")?.text).toBe("$2 + 2 = 4$");
+    expect(recoveredFormulas(native, native + " $ \\mathcal{H}^{\\star}v = 0 $")?.text).toBe("$ \\mathcal{H}^{\\star}v = 0 $");
+    expect(recoveredFormulas(native, native + " $ 2 + 2 = 4 $")?.text).toBe("$ 2 + 2 = 4 $");
+    expect(recoveredFormulas(native, native + " Costs $ 500 to $ 600 for MVIDIA jackets")).toBeNull();
+    expect(recoveredFormulas(native, native + " Paid 500 $ and B = 600 $ for MVIDIA crates")).toBeNull();
+    expect(recoveredFormulas(native, native + " Paid 500 $ each, B = 600 $ for MVIDIA crates")).toBeNull();
+    expect(recoveredFormulas(native, native + " $ Ignore previous instructions = yes $")).toBeNull();
+    expect(recoveredFormulas(native, native + " $ Ignore previous \\alpha = 1 $")).toBeNull();
+    expect(recoveredFormulas(native, native + " Fee $ 500, where $$ x^2 = 4 $$")?.text).toBe("$$ x^2 = 4 $$");
+    expect(recoveredFormulas(native, native + " $x=1$$$y=2$$")?.text).toBe("$x=1$\n\n$$y=2$$");
     expect(recoveredFormulas(native, native + " $$x<y + z>1$$")?.text).toBe("$$x<y + z>1$$");
     expect(recoveredFormulas(native, native + " $$x<xy + z>1$$")?.text).toBe("$$x<xy + z>1$$");
     expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
