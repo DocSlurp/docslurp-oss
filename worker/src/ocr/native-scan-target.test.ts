@@ -34,8 +34,8 @@ describe("nativeScanTargetLongEdges", () => {
       [2, { widthPt: 311, heightPt: 195, px: [500, 320], coverage: 1 }],
       // Small physical box containing a 1200x800 px scan -> cap at native 1200 (not 2048).
       [3, { widthPt: 311, heightPt: 195, px: [1200, 800], coverage: 1 }],
-      // Standard Letter (612x792 pt -> 1650 px at 150 DPI) with 1600 px scan -> unchanged (omitted).
-      [4, { widthPt: 612, heightPt: 792, px: [1600, 1200], coverage: 1 }],
+      // Standard 300-DPI Letter (612x792 pt -> 1650 px >= 1400 px threshold) with 2550x3300 scan -> unchanged (omitted).
+      [4, { widthPt: 612, heightPt: 792, px: [2550, 3300], coverage: 1 }],
       // Large page (1000x1200 pt -> 2500 px >= 2048) -> unchanged (omitted).
       [5, { widthPt: 1000, heightPt: 1200, px: [3000, 3600], coverage: 1 }],
     ]);

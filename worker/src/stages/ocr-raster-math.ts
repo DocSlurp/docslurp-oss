@@ -37,10 +37,12 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
 const FORMULA_SPANS =
   /\$\$([^$]{1,4096})\$\$|\\\[([\s\S]{1,4096}?)\\\]|\\\(([^\n]{1,2048}?)\\\)|\\begin\{(equation|align|gather|multline|eqnarray)\*?\}([\s\S]{1,4096}?)\\end\{\4\*?\}|\$([^$\n]{1,512})\$/gu;
 
-// Block HTML tags, HTML comments, raw $/backticks, Markdown links, double newlines, URLs, and active TeX macros.
-// Allow mathematical `<` and `>` inequalities (e.g. `x < y`, `\eta > 0`).
+// Block HTML tags, comments, event attributes, raw $/backticks, Markdown links, double newlines, URLs,
+// and active/exfil TeX macros, while allowing bare `<` and `>` inequalities (including unspaced `x<y + 1`).
+const UNSAFE_HTML_TAG =
+  /<\/[a-zA-Z]|<[!?]|<(?:script|iframe|object|embed|svg|math|img|style|link|meta|base|form|input|button|textarea|select|a|div|span|p|br|hr|table|tr|td|th|thead|tbody|tfoot|ul|ol|li|pre|code|h[1-6]|body|html|head|video|audio|source|details|summary|marquee|template|noscript)\b|<[a-zA-Z][\w-]*\s+[a-zA-Z-]+\s*=|<[a-zA-Z][a-zA-Z0-9-]+\s*\/?>/i;
 const UNSAFE_FORMULA_BODY =
-  /<\/?[a-zA-Z][\w-]*[\s/>]|<!--|[$`]|\]\(|\n\s*\n|\\(?:href|url|includegraphics|html\w*|class|style|require)\b|:\/\//iu;
+  /[$`]|\]\(|\n\s*\n|\\(?:href|url|includegraphics|html\w*|class|style|require|input|include|write|openin|openout|catcode|def|edef|gdef|xdef|let|csname|special|pdf\w*|lua\w*|directlua|usepackage|documentclass)\b|(?:https?|javascript|data|vbscript):|\/\//iu;
 const MATH_BODY_SIGNAL = /[=^_<>]|\\[a-zA-Z]+/u;
 const CURRENCY_ONLY = /^[\d,.\s]+(?:and|to|-|–|—)?[\d,.\s]*$/iu;
 
@@ -130,6 +132,7 @@ export function recoveredFormulas(
       body.length > 0 &&
       MATH_BODY_SIGNAL.test(body) &&
       !CURRENCY_ONLY.test(body) &&
+      !UNSAFE_HTML_TAG.test(body) &&
       !UNSAFE_FORMULA_BODY.test(body) &&
       !native.includes(span)
     ) {

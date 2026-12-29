@@ -97,8 +97,6 @@ const BARE_NUMBER = /^\d{1,4}$/u;
 const BARE_ROMAN = /^[ivxlc]{1,7}$/u;
 /** A short footer that ends in a page label: "Schedule A (Form 990) 2022 Page 2". */
 const TRAILING_PAGE_LABEL = /^[^.!?]{1,100}\s(?:page|página|pagina|seite|strona|sida)\s+\d{1,4}(?:\s+(?:of|de|di|von|z)\s+\d{1,4})?$/iu;
-/** A short running line (at least two words/tokens) ending in "N of M": "MVIDIA Compliance Bulletin 5 of 15". */
-const TRAILING_N_OF_M = /^(?=\S+\s+\S+)[^.!?]{4,110}\s+\d{1,4}\s+(?:of|de|di|von|sur|z)\s+\d{1,4}$/iu;
 /** A reference to another page in running text ("see page 4", "continued on page 2"), never furniture. */
 const PAGE_REFERENCE = /\b(?:see|on|to|from|in|at|continued|cont\.|turn|this|that|next|previous|each|per|every)\s+(?:the\s+|this\s+|that\s+|next\s+|previous\s+)?(?:page|página|pagina|seite)\b/iu;
 /** A page word on a running line: its advancing number is the page's. */
@@ -118,7 +116,7 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /\bsingle[- ]user licen[cs]e only\b/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
 ];
-const INTERIOR_WATERMARK = /(?:^|[\s([\-–—])downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b)).{0,140}\b(?:on|at)\b|\bsingle[- ]user licen[cs]e only\b/iu;
+const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b)).{0,140}\b(?:on|at)\s+\d|single[- ]user licen[cs]e only\b)/iu;
 /** Bottom edge only: alone at a page's top these are as often a citation or a cover line as furniture. */
 const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
   /^(?:vol\.?|volume)\s*\d{1,4}\s*[,.;]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
@@ -347,7 +345,6 @@ function pageLabelKind(plain: string): "labelled" | "bare" | null {
   if (PAGE_LABEL.test(plain) || DASHED_NUMBER.test(plain)) return "labelled";
   // "Order 901 Page 1" is the order's line (one order a page), not the page's footer.
   if (TRAILING_PAGE_LABEL.test(plain) && !PAGE_REFERENCE.test(plain) && !ID_LABEL.test(plain)) return "labelled";
-  if (TRAILING_N_OF_M.test(plain) && !PAGE_REFERENCE.test(plain) && !ID_LABEL.test(plain)) return "labelled";
   // "1/2" or "3 of 40" without a page word is a fraction, a ratio or a count: never a page label.
   if (BARE_NUMBER.test(plain)) {
     const value = Number.parseInt(plain, 10);
@@ -780,17 +777,18 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
       }
     }
     // Interior scan for unconsumed single-page margin hints (2-column split headers/footers) and standalone publisher download watermarks.
-    // Fast pre-check guarantees zero extra scanning on multi-page docs without watermarks.
+    // Fast pre-check guarantees zero extra scanning on multi-page docs without watermarks; skip if a cross-page fence/math block is open.
     const hasInteriorWatermarkCandidate = text.length <= 64_000 && /(?:downloaded from|single[- ]user licen)/i.test(text);
-    if ((margins.length > 0 && pages.length === 1 && text.length <= 64_000) || hasInteriorWatermarkCandidate) {
-      let openBlock = (fences[index]! & 1) !== 0 ? OPEN_MATH : 0;
+    if ((fences[index]! & 1) === 0 && ((margins.length > 0 && pages.length === 1 && text.length <= 64_000) || hasInteriorWatermarkCandidate)) {
+      let openBlock = 0;
       let tableDepth = 0;
       for (const span of linesFrom(text, 0, 1)) {
         const lineLen = span.end - span.start;
         if (lineLen > 0) {
-          const lineSlice = lineLen <= MAX_LINE_CHARS * 2 ? text.slice(span.start, span.end) : "";
-          const opens = lineSlice ? (lineSlice.match(/<table\b/gi) ?? []).length : 0;
-          const closes = lineSlice ? (lineSlice.match(/<\/table>/gi) ?? []).length : 0;
+          // Track table boundaries on every line regardless of length (`text` is already bounded to 64 KiB above).
+          const lineSlice = text.slice(span.start, span.end);
+          const opens = (lineSlice.match(/<table\b/gi) ?? []).length;
+          const closes = (lineSlice.match(/<\/table>/gi) ?? []).length;
           const prevOpen = openBlock;
           openBlock = openBlockAfterLine(text, span.start, span.end, openBlock);
           if (prevOpen !== 0 || openBlock !== 0 || tableDepth > 0 || opens > 0) {
@@ -803,13 +801,14 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
         const candidate = candidateOf(text, span);
         if (candidate.raw === null || candidate.indented) continue;
         const unwrapped = unwrapMarkdownLinks(candidate.raw);
+        if (isBodyLine(text, { ...candidate, raw: unwrapped })) continue;
         const plain = plainOf(unwrapped);
         if (!plain) continue;
-        if (hasInteriorWatermarkCandidate && INTERIOR_WATERMARK.test(plain) && !isHeadingLine(candidate.raw)) {
+        if (hasInteriorWatermarkCandidate && INTERIOR_WATERMARK.test(plain)) {
           removed.set(span.start, { start: span.start, end: span.end, line: { page, edge: "bottom", text: plain, kind: "attribution" }, bare: false });
           continue;
         }
-        if (margins.length > 0 && pages.length === 1 && !isBodyLine(text, candidate)) {
+        if (margins.length > 0 && pages.length === 1) {
           for (const edge of ["top", "bottom"] as const) {
             if (consumeMarginCover(plain, edge, { maxSizeRatio: 1.0 })) {
               removed.set(span.start, { start: span.start, end: span.end, line: { page, edge, text: plain, kind: "margin" }, bare: false, marginConfirmed: true });
@@ -924,7 +923,14 @@ export function mergeSplitFurniture(
     merged.push({ page: line.page, edge: line.edge, text: line.text });
   }
   merged.sort((a, b) => a.page - b.page);
-  const document: DopplerFurnitureDocument = { lines: merged, truncated: base?.truncated ?? false, linesDropped: base?.linesDropped ?? 0, complete: true };
+  const document: DopplerFurnitureDocument = {
+    lines: merged,
+    truncated: base?.truncated ?? false,
+    linesDropped: base?.linesDropped ?? 0,
+    complete: true,
+    ...(base?.margins ? { margins: base.margins } : {}),
+    ...(base?.marginsTruncated !== undefined ? { marginsTruncated: base.marginsTruncated } : {}),
+  };
   return furnitureFitsByteBudget(document, pageCount) ? document : null;
 }
 

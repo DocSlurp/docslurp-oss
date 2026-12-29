@@ -4,12 +4,12 @@
  * - rejoins singleton mid-sentence unordered bullets caused by hanging-indent wrapping;
  * - collapses long runs of decorative underscores/dashes/equals rules.
  *
- * Pure linear line pass over extracted text. Leaves fenced code blocks, display math blocks,
- * HTML tables, real multi-item lists, numbered headings, and Setext headings untouched.
+ * Bounded linear pass over extracted text. Leaves fenced code blocks, display math blocks
+ * (`$$`, `\[...\]`, `\begin{...}`), HTML tables, real lists, numbered headings, and Setext headings untouched.
+ * Kill switch: `DOCSLURP_MARKDOWN_ARTIFACT_REPAIR=off`.
  */
 
 const FENCE_OPEN = /^[ \t]{0,3}(`{3,}|~{3,})/;
-const ATX_HEADING = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/;
 const SECTION_PREFIX = /^(?:\d+(?:\.\d+)*\.?\s|[IVXLC]{1,6}\.\s|(?:section|chapter|part|article|appendix|table|figure|fig\.?)\s+[\dA-Z])/i;
 const HEADING_CONTINUATION_TAIL = /(?:\b(?:of|in|for|on|to|and|or|the|a|an|with|by|from|into|over|under|through|between|against|during|without|within|de|du|des|et|la|le|les|und|der|die|das)|[,–—-])$/iu;
 const LIST_ITEM_LINE = /^[ \t]{0,3}(?:[-*+•]|\d{1,6}[.)])[ \t]+\S/;
@@ -17,6 +17,37 @@ const SINGLE_DASH_BULLET = /^[ \t]{0,3}-[ \t]+(\S.*)$/;
 const DECORATIVE_RULE = /^[ \t]*([_—–=])\1{9,}[ \t]*$/;
 const SETEXT_UNDERLINE = /^[ \t]{0,3}(?:=+|-+)[ \t]*$/;
 const STRUCTURAL_PROSE_BLOCK = /^(?:[ \t]{0,3}(?:#{1,6}(?:\s|$)|>|<\/?(?:table|tr|td|th|thead|tbody|div|p|ul|ol|li|pre|code|figure|blockquote)\b|!\[|\$\$|\\\[)|[ \t]{4}|\t)/i;
+const LATEX_ENV_OPEN = /\\begin\{([a-zA-Z]+\*?)\}/;
+const MAX_REPAIR_PAGE_CHARS = 256_000;
+const MAX_HEADING_LINE_CHARS = 250;
+
+export function markdownArtifactRepairEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.DOCSLURP_MARKDOWN_ARTIFACT_REPAIR?.trim().toLowerCase();
+  return !(value === "off" || value === "0" || value === "false");
+}
+
+/** Linear, bounded ATX heading parser (no regex backtracking on hostile lines). */
+function parseAtxHeading(line: string): { level: string; text: string } | null {
+  if (line.length === 0 || line.length > MAX_HEADING_LINE_CHARS || line.charCodeAt(0) !== 0x23) return null;
+  let hashes = 0;
+  while (hashes < line.length && hashes < 7 && line.charCodeAt(hashes) === 0x23) hashes += 1;
+  if (hashes < 1 || hashes > 6 || hashes >= line.length) return null;
+  const afterHash = line.charCodeAt(hashes);
+  if (afterHash !== 0x20 && afterHash !== 0x09) return null;
+  let start = hashes;
+  while (start < line.length && (line.charCodeAt(start) === 0x20 || line.charCodeAt(start) === 0x09)) start += 1;
+  let end = line.length;
+  while (end > start && (line.charCodeAt(end - 1) === 0x20 || line.charCodeAt(end - 1) === 0x09)) end -= 1;
+  // Optional closing ATX `#` sequence preceded by space/tab.
+  let trimEnd = end;
+  while (trimEnd > start && line.charCodeAt(trimEnd - 1) === 0x23) trimEnd -= 1;
+  if (trimEnd < end && (trimEnd === start || line.charCodeAt(trimEnd - 1) === 0x20 || line.charCodeAt(trimEnd - 1) === 0x09)) {
+    end = trimEnd;
+    while (end > start && (line.charCodeAt(end - 1) === 0x20 || line.charCodeAt(end - 1) === 0x09)) end -= 1;
+  }
+  if (end <= start) return null;
+  return { level: line.slice(0, hashes), text: line.slice(start, end) };
+}
 
 function isPlainProseLine(line: string): boolean {
   const trimmed = line.trim();
@@ -32,114 +63,154 @@ function shouldMergeSplitHeadings(levelA: string, textA: string, levelB: string,
   if (textA.length + textB.length + 1 > 220) return false;
   if (/[.!?:;]$/.test(textA)) return false;
   if (SECTION_PREFIX.test(textB)) return false;
-  if (SECTION_PREFIX.test(textA) && textA.length < 30 && !HEADING_CONTINUATION_TAIL.test(textA)) return false;
+  if (SECTION_PREFIX.test(textA) && !HEADING_CONTINUATION_TAIL.test(textA)) return false;
+  // Require explicit syntactic continuation (lowercase continuation or dangling preposition/conjunction/comma/dash).
   if (/^\p{Ll}/u.test(textB)) return true;
-  if (HEADING_CONTINUATION_TAIL.test(textA)) return true;
-  return textA.length >= 35 && textB.length >= 4 && !/^(?:abstract|introduction|methods|results|discussion|conclusion|references|acknowledgments|summary)$/i.test(textB);
+  return HEADING_CONTINUATION_TAIL.test(textA);
 }
 
 function shouldRejoinMidSentenceBullet(prevLine: string, itemText: string): "range" | "space" | null {
   if (!isPlainProseLine(prevLine)) return null;
   const prev = prevLine.trimEnd();
   if (/[.!?:;]$/.test(prev)) return null;
-  // Footnote or numbered sentence item is not a broken continuation.
   if (/^\d+\.\s+\p{Lu}/u.test(itemText)) return null;
   // Numeric range wrapped across a line break: "138-\n\n- 241." -> "138-241."
   if (/\d-$/.test(prev) && /^\d/.test(itemText)) return "range";
-  // Open mathematical/punctuation/clause tail followed by numeric, lowercase, or closing delimiter continuation.
-  const openOperator = /[<>=+(,[–—-]$/.test(prev);
-  const openWord = /\p{Ll}$/u.test(prev);
-  if (!openOperator && !openWord) return null;
+  // Strictly require an open mathematical/punctuation operator (`<`, `>`, `=`, `+`, `(`, `[`, `,`, `-`) so real
+  // single-item lists following ordinary prose clauses stay untouched.
+  if (!/[<>=+(,[–—-]$/.test(prev)) return null;
   if (/^(?:\d|\p{Ll}|[,;)\]])/u.test(itemText)) return "space";
   return null;
 }
 
-/** Repair mechanical extraction artifacts on one page's Markdown while preserving all structured blocks. */
-export function repairPageMarkdownArtifacts(page: string): string {
-  if (!page || !/\S/.test(page)) return page;
+interface CrossPageBlockState {
+  fenceChar: string;
+  fenceLen: number;
+  inDollarMath: boolean;
+  inBracketMath: boolean;
+  latexEnv: string | null;
+  tableDepth: number;
+}
+
+function freshBlockState(): CrossPageBlockState {
+  return { fenceChar: "", fenceLen: 0, inDollarMath: false, inBracketMath: false, latexEnv: null, tableDepth: 0 };
+}
+
+function advanceBlockState(line: string, state: CrossPageBlockState): boolean {
+  if (state.fenceChar) {
+    const trimmed = line.trim();
+    if (trimmed.length >= state.fenceLen && trimmed.startsWith(state.fenceChar.repeat(state.fenceLen)) && /^([`~])\1*$/.test(trimmed)) {
+      state.fenceChar = "";
+      state.fenceLen = 0;
+    }
+    return true;
+  }
+  if (state.inDollarMath) {
+    if (line.includes("$$")) state.inDollarMath = false;
+    return true;
+  }
+  if (state.inBracketMath) {
+    if (line.includes("\\]")) state.inBracketMath = false;
+    return true;
+  }
+  if (state.latexEnv) {
+    if (line.includes(`\\end{${state.latexEnv}}`)) state.latexEnv = null;
+    return true;
+  }
+  const fence = FENCE_OPEN.exec(line);
+  if (fence) {
+    const marker = fence[1]!;
+    const rest = line.slice(fence[0].length);
+    if (!(marker[0] === "`" && rest.includes("`"))) {
+      state.fenceChar = marker[0]!;
+      state.fenceLen = marker.length;
+      return true;
+    }
+  }
+  const trimmed = line.trim();
+  if (trimmed.startsWith("$$")) {
+    if (!trimmed.slice(2).includes("$$")) state.inDollarMath = true;
+    return true;
+  }
+  if (trimmed.startsWith("\\[")) {
+    if (!trimmed.slice(2).includes("\\]")) state.inBracketMath = true;
+    return true;
+  }
+  const env = LATEX_ENV_OPEN.exec(line);
+  if (env) {
+    if (!line.includes(`\\end{${env[1]!}}`)) state.latexEnv = env[1]!;
+    return true;
+  }
+  const lower = line.toLowerCase();
+  if (state.tableDepth > 0 || lower.includes("<table")) {
+    let opens = 0;
+    let closes = 0;
+    for (let pos = lower.indexOf("<table"); pos !== -1; pos = lower.indexOf("<table", pos + 6)) {
+      const next = lower.charCodeAt(pos + 6);
+      if (pos + 6 === lower.length || next === 0x3e || next <= 0x20 || next === 0x2f) opens += 1;
+    }
+    for (let pos = lower.indexOf("</table>"); pos !== -1; pos = lower.indexOf("</table>", pos + 8)) closes += 1;
+    if (state.tableDepth > 0 || opens > 0) {
+      state.tableDepth = Math.max(0, state.tableDepth + opens - closes);
+      return true;
+    }
+  }
+  return false;
+}
+
+function pageHasRepairCandidate(page: string): boolean {
+  return page.includes("#") || page.includes("- ") || page.includes("__________") ||
+    page.includes("——————————") || page.includes("––––––––––") || page.includes("==========");
+}
+
+function repairPageWithState(page: string, blockState: CrossPageBlockState): string {
+  if (!page || page.length > MAX_REPAIR_PAGE_CHARS || !/\S/.test(page)) return page;
+  const hasCandidate = pageHasRepairCandidate(page);
+  const blockActive = Boolean(blockState.fenceChar || blockState.inDollarMath || blockState.inBracketMath || blockState.latexEnv || blockState.tableDepth > 0);
+  const hasBlockMarker = page.includes("```") || page.includes("~~~") || page.includes("$$") || page.includes("\\[") || page.includes("\\begin{") || /<table/i.test(page);
+  if (!hasCandidate && !blockActive && !hasBlockMarker) return page;
+
   const unified = page.includes("\r") ? page.replace(/\r\n?/g, "\n") : page;
   const lines = unified.split("\n");
   const protectedLine = new Uint8Array(lines.length);
-
-  let fenceChar = "";
-  let fenceLen = 0;
-  let inMath = false;
-  let tableDepth = 0;
-
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (fenceChar) {
-      protectedLine[i] = 1;
-      const trimmed = line.trim();
-      if (trimmed.length >= fenceLen && trimmed.startsWith(fenceChar.repeat(fenceLen)) && /^([`~])\1*$/.test(trimmed)) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (inMath) {
-      protectedLine[i] = 1;
-      if (line.includes("$$")) inMath = false;
-      continue;
-    }
-    const fence = FENCE_OPEN.exec(line);
-    if (fence) {
-      const marker = fence[1]!;
-      const rest = line.slice(fence[0].length);
-      if (!(marker[0] === "`" && rest.includes("`"))) {
-        fenceChar = marker[0]!;
-        fenceLen = marker.length;
-        protectedLine[i] = 1;
-        continue;
-      }
-    }
-    const trimmed = line.trim();
-    if (trimmed.startsWith("$$")) {
-      protectedLine[i] = 1;
-      const rest = trimmed.slice(2);
-      if (!rest.includes("$$")) inMath = true;
-      continue;
-    }
-    const opens = (line.match(/<table\b/gi) ?? []).length;
-    const closes = (line.match(/<\/table>/gi) ?? []).length;
-    if (tableDepth > 0 || opens > 0) {
-      protectedLine[i] = 1;
-      tableDepth = Math.max(0, tableDepth + opens - closes);
-      continue;
-    }
+    if (advanceBlockState(lines[i]!, blockState)) protectedLine[i] = 1;
   }
+  if (!hasCandidate) return page;
 
   let changed = false;
 
   // Pass 1: collapse long decorative underscore/dash/equals rules (preserving Setext heading underlines).
   const pass1: string[] = [];
-  const pass1Protected: number[] = [];
+  const pass1Protected = new Uint8Array(lines.length);
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (!protectedLine[i] && DECORATIVE_RULE.test(line)) {
+    if (!protectedLine[i] && line.length <= 400 && DECORATIVE_RULE.test(line)) {
       const prev = i > 0 ? lines[i - 1]! : "";
       const isSetext = SETEXT_UNDERLINE.test(line) && prev.trim().length > 0 && prev.trim().length <= 120 && !protectedLine[i - 1];
       if (!isSetext) {
         pass1.push("---");
-        pass1Protected.push(0);
+        pass1Protected[i] = 0;
         changed = true;
         continue;
       }
     }
     pass1.push(line);
-    pass1Protected.push(protectedLine[i]!);
+    pass1Protected[i] = protectedLine[i]!;
   }
 
-  // Pass 2: merge consecutive split same-level headings and rejoin singleton mid-sentence bullets.
+  // Pass 2: bounded linear pass for split heading continuations and singleton mid-sentence bullets.
   const out: string[] = [];
-  const nextNonBlank = (from: number): number => {
-    for (let j = from; j < pass1.length; j += 1) {
+  const nextNonBlankBounded = (from: number, maxSteps: number): number => {
+    const limit = Math.min(pass1.length, from + maxSteps);
+    for (let j = from; j < limit; j += 1) {
       if (pass1[j]!.trim()) return j;
     }
     return -1;
   };
-  const prevNonBlankOut = (): number => {
-    for (let j = out.length - 1; j >= 0; j -= 1) {
+  const prevNonBlankOutBounded = (maxSteps: number): number => {
+    const floor = Math.max(0, out.length - maxSteps);
+    for (let j = out.length - 1; j >= floor; j -= 1) {
       if (out[j]!.trim()) return j;
     }
     return -1;
@@ -152,39 +223,35 @@ export function repairPageMarkdownArtifacts(page: string): string {
       continue;
     }
 
-    // Check split heading continuation: `### A` followed by 0-1 blank lines and `### B`.
-    const headA = ATX_HEADING.exec(line);
+    const headA = parseAtxHeading(line);
     if (headA) {
-      let mergedText = headA[2]!;
+      let mergedText = headA.text;
       let cursor = i;
       while (true) {
-        const nextIdx = nextNonBlank(cursor + 1);
-        if (nextIdx === -1 || nextIdx - cursor > 2 || pass1Protected[nextIdx]) break;
-        const headB = ATX_HEADING.exec(pass1[nextIdx]!);
-        if (!headB || !shouldMergeSplitHeadings(headA[1]!, mergedText, headB[1]!, headB[2]!)) break;
-        mergedText = `${mergedText} ${headB[2]!}`;
+        const nextIdx = nextNonBlankBounded(cursor + 1, 2);
+        if (nextIdx === -1 || pass1Protected[nextIdx]) break;
+        const headB = parseAtxHeading(pass1[nextIdx]!);
+        if (!headB || !shouldMergeSplitHeadings(headA.level, mergedText, headB.level, headB.text)) break;
+        mergedText = `${mergedText} ${headB.text}`;
         cursor = nextIdx;
         changed = true;
       }
-      out.push(cursor === i ? line : `${headA[1]!} ${mergedText}`);
+      out.push(cursor === i ? line : `${headA.level} ${mergedText}`);
       i = cursor;
       continue;
     }
 
-    // Check singleton mid-sentence dash bullet.
-    const bullet = SINGLE_DASH_BULLET.exec(line);
+    const bullet = line.length <= 400 ? SINGLE_DASH_BULLET.exec(line) : null;
     if (bullet) {
-      const prevIdx = prevNonBlankOut();
-      const nextIdx = nextNonBlank(i + 1);
+      const prevIdx = prevNonBlankOutBounded(2);
+      const nextIdx = nextNonBlankBounded(i + 1, 6);
       const nextIsList = nextIdx !== -1 && LIST_ITEM_LINE.test(pass1[nextIdx]!);
-      if (prevIdx !== -1 && out.length - prevIdx <= 2 && !nextIsList) {
+      if (prevIdx !== -1 && !nextIsList) {
         const mode = shouldRejoinMidSentenceBullet(out[prevIdx]!, bullet[1]!);
         if (mode) {
-          const joined = mode === "range"
+          out[prevIdx] = mode === "range"
             ? `${out[prevIdx]!.trimEnd()}${bullet[1]!}`
             : `${out[prevIdx]!.trimEnd()} ${bullet[1]!}`;
-          out[prevIdx] = joined;
-          // Drop blank separator lines between prevIdx and the bullet.
           out.length = prevIdx + 1;
           changed = true;
           continue;
@@ -198,13 +265,19 @@ export function repairPageMarkdownArtifacts(page: string): string {
   return changed ? out.join("\n") : page;
 }
 
-/** Apply {@link repairPageMarkdownArtifacts} page by page on form-feed-separated Markdown. */
-export function repairExtractedMarkdownArtifacts(markdown: string): string {
-  if (!markdown || !/\S/.test(markdown)) return markdown;
+/** Repair mechanical extraction artifacts on one page's Markdown while preserving all structured blocks. */
+export function repairPageMarkdownArtifacts(page: string): string {
+  return repairPageWithState(page, freshBlockState());
+}
+
+/** Apply {@link repairPageMarkdownArtifacts} page by page on form-feed-separated Markdown, preserving cross-page block state. */
+export function repairExtractedMarkdownArtifacts(markdown: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (!markdown || !markdownArtifactRepairEnabled(env) || !/\S/.test(markdown)) return markdown;
+  const state = freshBlockState();
   const pages = markdown.split("\f");
   let changed = false;
   const repaired = pages.map((page) => {
-    const next = repairPageMarkdownArtifacts(page);
+    const next = repairPageWithState(page, state);
     if (next !== page) changed = true;
     return next;
   });

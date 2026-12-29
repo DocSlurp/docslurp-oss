@@ -668,19 +668,13 @@ function buildEvidencePages(
         const unreadableMath = facts.math === "vision"
           || facts.mathFlags.includes("raster-strips")
           || facts.mathFlags.includes("glyph-outlines")
-          || facts.mathFlags.includes("type3-bitmap-font")
-          || (facts.mathFlags.includes("math-font-no-unicode") && mathCandidateText(text));
+          || facts.mathFlags.includes("type3-bitmap-font");
         const hasTableFacts = facts.table !== "none" || facts.rasterTableCandidate;
         if (unreadableMath || hasFlattenedMath(facts, text, { allowTables: true })) {
           scanSignals.push(RASTER_MATH_SIGNAL);
         } else if (args.ocrRasterMath === "queued" && mathCandidateText(text)) {
           const strongDopplerMath = facts.mathGrid
-            || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
-            || facts.mathFlags.some((flag) => flag === "stacked-math" || flag === "math-matrix")
-            || (facts.math === "text" && (
-              /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text)
-              || /“[^”\n]{0,40}[`´]|[`´][^\n]{0,40}“/.test(text)
-            ));
+            || facts.mathFlags.some((flag) => flag === "stacked-math" || flag === "math-matrix");
           const generalMath = !hasTableFacts && (
             isMathPage(entry)
             || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
@@ -928,11 +922,12 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
  * from Greek prose, numeric columns or a handful of scientific units alone.
  */
 function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string, options: { allowTables?: boolean } = {}): boolean {
+  if (!nativeText || nativeText.length > PAGE_SCAN_MAX_CHARS) return false;
   if (!options.allowTables && (encodings.table !== "none" || encodings.rasterTableCandidate || /<table\b|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(nativeText))) return false;
   if (encodings.math !== "text" || !encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math")) return false;
   // Strip HTML table tags (keeping cell text) only when Doppler already confirms math encodings on the page,
-  // so aligned equations wrapped in `<table>` still evaluate cleanly.
-  const scanText = options.allowTables && nativeText.includes("<table") ? nativeText.replace(/<\/?(?:table|thead|tbody|tfoot|tr|td|th)\b[^>]*>/gi, " ") : nativeText;
+  // so aligned equations wrapped in `<table>` still evaluate cleanly. Input length is already bounded above.
+  const scanText = options.allowTables && nativeText.includes("<table") ? nativeText.replace(/<\/?(?:table|thead|tbody|tfoot|tr|td|th)\b[^<>]{0,256}>/gi, " ") : nativeText;
   return flattenedMath(scanText);
 }
 

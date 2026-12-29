@@ -461,10 +461,14 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(replaceTextLayerTables("Text only.", [])).toBe("Text only.");
   });
 
-  it("detects leaked born-digital tables when text holds no table markup and replaces noisy native tables at 0.65 overlap", () => {
+  it("detects leaked born-digital tables only with Doppler table evidence and replaces single noisy tables at 0.65 without letting two unrelated reads jointly delete a third table", () => {
     const flattened = "Quarterly GPU Allocation\nRegion Q1 Q2 Q3\nNorth 100 120 140\nSouth 80 90 110\nWest 70 75 85\nSummary.";
-    expect(leakedTextTableRegion(facts(), flattened)).toEqual(whole);
-    expect(leakedTextTableRegion(facts(), "<table><tr><td>A</td><td>1</td></tr></table>")).toBeNull();
+    // Without Doppler table flags, flattened numeric text (e.g. a TOC or index) does NOT trigger leakedTextTableRegion.
+    expect(leakedTextTableRegion(facts(), flattened)).toBeNull();
+    // With weak Doppler flag + numeric-tail rows, or strong Doppler flag, it triggers.
+    expect(leakedTextTableRegion(facts({ tableFlags: ["whitespace"] }), flattened)).toEqual(whole);
+    expect(leakedTextTableRegion(facts({ tableFlags: ["whitespace"] }), "Chapter 1 Overview\nChapter 2 Rules\nChapter 3 Exports")).toBeNull();
+    expect(leakedTextTableRegion(facts({ tableFlags: ["booktabs"] }), "<table><tr><td>A</td><td>1</td></tr></table>")).toBeNull();
     expect(leakedTextTableRegion(facts({ tableFlags: ["booktabs"] }), "Short table title without markup")).toEqual(whole);
 
     const noisyNative = "<table><tr><td>Customer</td><td>Q1</td><td>Q2</td><td>Notes</td></tr>" +
@@ -473,6 +477,14 @@ describe("born-digital text-layer tables (Auto)", () => {
     const replaced = replaceTextLayerTables(`Intro\n\n${noisyNative}\n\nOutro`, [read]);
     expect(replaced).toContain(read);
     expect(replaced.match(/<table/g)?.length).toBe(1);
+
+    // Two unrelated returned tables sharing 40% each with a third native table (union ~75% < 80%) must NOT delete the third table.
+    const tA = "<table><tr><td>Alpha</td><td>100</td><td>200</td></tr><tr><td>Beta</td><td>300</td><td>400</td></tr></table>";
+    const tB = "<table><tr><td>Gamma</td><td>500</td><td>600</td></tr><tr><td>Delta</td><td>700</td><td>800</td></tr></table>";
+    const thirdNative = "<table><tr><td>Alpha</td><td>100</td><td>Gamma</td><td>500</td><td>UniqueRow</td><td>999</td></tr></table>";
+    const multiOut = replaceTextLayerTables(`${tA}\n\n${thirdNative}\n\n${tB}`, [tA, tB]);
+    expect(multiOut).toContain("UniqueRow");
+    expect(multiOut).toContain("999");
   });
 
   it("drops the text layer's leftovers of a replaced table: split header lines above, a totals line below", () => {

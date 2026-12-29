@@ -337,8 +337,8 @@ describe("Doppler page facts as page-image evidence", () => {
     });
   });
 
-  it("flags degraded or baseline-shattered invisible OCR layers over scans while keeping clean searchable PDFs and born-digital pages untouched", () => {
-    const noisy = "The MVIDIA shipm,nt of leath<:r jack,ts rrnmin£: in the war,house d1ilr export clea~ance " +
+  it("flags degraded or baseline-shattered invisible OCR layers over scans while keeping clean searchable PDFs, CJK scans, directories and born-digital pages untouched", () => {
+    const noisy = "The MVIDIA shipm!nt of leath~r jack^ts rrnmin£ in the war`house d1ilr export clea~ance " +
       "requires careful customs verification across every single container pallet before departure from port. " +
       "Every regional warehouse officer signs the manifest ledger and verifies all serial plates and bills of lading prior to container sealing.";
     const clean = "The MVIDIA shipment of leather jackets remaining in the warehouse under export clearance " +
@@ -354,10 +354,17 @@ describe("Doppler page facts as page-image evidence", () => {
     // Born-digital pages never enter the invisible-OCR-layer branch.
     expect(garbledExtractedPages([noisy], new Set(), bornDigital).size).toBe(0);
 
-    // Baseline-shattered invisible OCR layer (>= 60 micro-paragraphs, >= 45% <= 5 words, >= 200 words).
-    const shattered = Array.from({ length: 70 }, (_, i) => `short line ${i} word`).join("\n\n");
-    expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok" })).toBe(true);
-    expect(degradedInvisibleOcrLayer(clean, extractedPagePlainText(clean), { verdict: "ok" })).toBe(false);
+    // Baseline-shattered invisible OCR layer (>= 80 micro-paragraphs, >= 60% <= 4 words, >= 220 words).
+    const shattered = Array.from({ length: 85 }, (_, i) => `short line ${i}`).join("\n\n");
+    expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] })).toBe(true);
+    expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] }, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(degradedInvisibleOcrLayer(clean, extractedPagePlainText(clean), { verdict: "ok", reasons: [] })).toBe(false);
+
+    // Clean short directory (< 80 micro-paragraphs) and CJK invisible OCR layers stay untouched.
+    const directory = Array.from({ length: 45 }, (_, i) => `Dept ${i} Room ${100 + i}`).join("\n\n");
+    expect(degradedInvisibleOcrLayer(directory, extractedPagePlainText(directory), { verdict: "ok", reasons: [] })).toBe(false);
+    const cjk = "出口管理規則は雲販売にも適用されますか。".repeat(30);
+    expect(degradedInvisibleOcrLayer(cjk, extractedPagePlainText(cjk), { verdict: "ok", reasons: [] })).toBe(false);
   });
 
   it("never counts more of the page than an image's own box covers (a forged coverage on a small box)", () => {

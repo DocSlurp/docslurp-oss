@@ -608,7 +608,7 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     }
   });
 
-  it("removes interior split-column margin hints and standalone publisher download watermarks", () => {
+  it("removes interior split-column margin hints and standalone publisher download watermarks while protecting quantities, EULA prose, open fences, and preserving margins", () => {
     const colFooter = { page: 1, edge: "bottom" as const, text: "MVIDIA Export Desk Bulletin", y0: 0.94, y1: 0.96, sizeRatio: 0.85, gapRatio: 1.6, ruleSep: false };
     const twoCol = `${longBody}\n\nMVIDIA Export Desk Bulletin\n\nSecond column body about bulk GPU manifests and customs clearance.`;
     const split = splitPageFurniture([twoCol], { margins: [colFooter] });
@@ -619,5 +619,20 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     const wSplit = splitPageFurniture([watermark]);
     expect(wSplit.lines).toHaveLength(1);
     expect(wSplit.pages[0]).not.toContain("archive.example.org");
+
+    // Negatives: uncorroborated "N of M" quantity line, EULA prose, and interior watermark inside an open cross-page fence stay untouched.
+    expect(splitPageFurniture([`${longBody}\n\nGPU crates cleared 5 of 15`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${longBody}\n\nThis handbook grants a single-user license only for internal warehouse audits.\n\nMore prose.`]).lines).toEqual([]);
+    const openFenceWatermark = [`${longBody}\n\n\`\`\`\ncode start`, `[Downloaded from archive.example.org on 12/29/2026]\n\`\`\`\n\n${longBody}`];
+    expect(splitPageFurniture(openFenceWatermark).lines).toEqual([]);
+
+    // mergeSplitFurniture preserves margins from base so retries keep single-page hints.
+    const merged = mergeSplitFurniture(
+      { lines: [], margins: [colFooter], marginsTruncated: false, truncated: false, linesDropped: 0, complete: true },
+      [{ page: 1, edge: "bottom", text: "Page 1 of 1", kind: "page-number" }],
+      1,
+    );
+    expect(merged?.margins).toEqual([colFooter]);
+    expect(merged?.marginsTruncated).toBe(false);
   });
 });

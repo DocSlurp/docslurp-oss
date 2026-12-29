@@ -792,17 +792,20 @@ export class PdfRasterCache {
     const extension = extensionForImageMimeType(outputMimeType);
 
     // Engines get separate key spaces so an A/B run never mixes their pixels.
-    const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
-    const pageEdgeSuffix = (pageNumber: number): string => {
+    // Per-page targetLongEdge overrides are honored only by the VM pdftoppm path, so select pdftoppm when any requested page has one.
+    const validTargetLongEdge = (pageNumber: number): number | undefined => {
       const targetEdge = args.targetLongEdgeByPage?.get(pageNumber);
-      if (targetEdge !== undefined && Number.isInteger(targetEdge) && targetEdge >= 256 && targetEdge <= 4_000) {
-        return `${edgeSuffix}-min${targetEdge}`;
-      }
-      return edgeSuffix;
+      return targetEdge !== undefined && Number.isInteger(targetEdge) && targetEdge >= 256 && targetEdge <= 4_000
+        ? targetEdge : undefined;
+    };
+    const hasTargetLongEdges = isPdf && pageNumbers.some((pageNumber) => validTargetLongEdge(pageNumber) !== undefined);
+    const resolved = isPdf && !webpEffort && !hasTargetLongEdges ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
+    const pageEdgeSuffix = (pageNumber: number): string => {
+      const targetEdge = validTargetLongEdge(pageNumber);
+      return targetEdge !== undefined ? `${edgeSuffix}-min${targetEdge}` : edgeSuffix;
     };
     const dpiDirFor = (pageNumber: number): string => {
-      const suffix = pageEdgeSuffix(pageNumber);
-      return resolved.name === "native-pdf" ? `v2-${dpi}dpi${suffix}-native-pdf` : `v2-${dpi}dpi${suffix}`;
+      return resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : `v2-${dpi}dpi${pageEdgeSuffix(pageNumber)}`;
     };
     const keys = new Map(pageNumbers.map((pageNumber) => [
       pageNumber,

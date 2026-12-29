@@ -47,19 +47,23 @@ export function nativeScanTargetLongEdges(
 ): Map<number, number> | undefined {
   if (!pageFacts) return undefined;
   const targets = new Map<number, number>();
+  // Only boost physically small media boxes whose 150-DPI render falls below 1,400 px
+  // (leaves standard 300-DPI Letter/A4 scans untouched at 150 DPI with their existing cache keys).
+  const smallBoxThresholdPx = Math.min(maxLongEdgePx, 1_400);
+  const capPx = Math.min(maxLongEdgePx, 2_048);
   for (const pageNumber of pages) {
     const facts = pageFacts.pages.get(pageNumber);
     const geom = facts?.geometry;
     if (!facts || !geom || !(geom.widthPt > 0) || !(geom.heightPt > 0)) continue;
     const defaultEdge = Math.ceil((Math.max(geom.widthPt, geom.heightPt) * defaultDpi) / 72);
-    if (defaultEdge >= maxLongEdgePx) continue;
+    if (defaultEdge >= smallBoxThresholdPx) continue;
     let nativeLongEdge = 0;
     for (const item of facts.images?.items ?? []) {
       if ((item.coverage ?? 0) < 0.5 || !item.px) continue;
       nativeLongEdge = Math.max(nativeLongEdge, item.px[0], item.px[1]);
     }
     if (nativeLongEdge > defaultEdge) {
-      targets.set(pageNumber, Math.min(maxLongEdgePx, Math.round(nativeLongEdge)));
+      targets.set(pageNumber, Math.min(capPx, Math.round(nativeLongEdge)));
     }
   }
   return targets.size ? targets : undefined;

@@ -835,6 +835,7 @@ export class ExtractMarkdownStage implements Stage {
                     if (repaired !== winningText) {
                       winningText = repaired;
                       exactlyStored = null;
+                      heatmapPages = undefined;
                     }
                   }
                   // Page furniture (printed page numbers, running headers and footers, publisher lines) out of the body

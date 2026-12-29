@@ -275,19 +275,24 @@ export function textTableRegion(page: DopplerPageFacts): TableRegion | null {
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
 }
 
-const TEXT_TABLE_FLAGS = new Set(["rule-grid", "hrule-open", "booktabs", "whitespace", "shaded-rows", "tagged-table"]);
+const STRONG_TEXT_TABLE_FLAGS = new Set(["rule-grid", "booktabs", "shaded-rows", "tagged-table"]);
+const WEAK_TEXT_TABLE_FLAGS = new Set(["hrule-open", "whitespace"]);
 
 /**
  * Fallback whole-page table region for a born-digital page whose extracted text holds no HTML/pipe table yet
- * Doppler flagged a table encoding or the text reads like flattened numeric table rows.
+ * Doppler flagged a table encoding (requiring corroborated numeric-tail rows for weak flags like hrule-open/whitespace).
  */
 export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string): TableRegion | null {
   if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
   if (!pageText.trim() || pageHoldsAnyTable(pageText)) return null;
   const frame = wholePageFrame(page);
   if (!frame) return null;
-  const hasFlag = (page.tableFlags ?? []).some((flag) => TEXT_TABLE_FLAGS.has(flag));
-  if (!hasFlag && !ocrTextHasTableRun(pageText)) return null;
+  const flags = page.tableFlags ?? [];
+  const hasStrongFlag = flags.some((flag) => STRONG_TEXT_TABLE_FLAGS.has(flag));
+  const hasCorroboratedWeakFlag = !hasStrongFlag
+    && flags.some((flag) => WEAK_TEXT_TABLE_FLAGS.has(flag))
+    && ocrTextHasTableRun(pageText, 3, 6, true);
+  if (!hasStrongFlag && !hasCorroboratedWeakFlag) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
 }
 
@@ -680,12 +685,32 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
     const start = match.index ?? 0;
     if (!spans.some((span) => start < span.end && span.start < start + match[0].length)) spans.push({ start, end: start + match[0].length });
   }
-  const covered = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) })).filter((span) => {
+  const tableBags = tables.map((table) => bag(tokens(table)));
+  const spanEntries = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) }));
+  // Relaxed 65% single-table match: each returned table may claim at most ONE native span (its highest-overlap span)
+  // so two unrelated returned tables can never jointly cover and delete a third native table.
+  const relaxedClaimed = new Set<number>();
+  for (const tableBag of tableBags) {
+    let bestIndex = -1;
+    let bestShared = 0;
+    let bestShare = 0;
+    spanEntries.forEach((span, index) => {
+      const size = bagSize(span.counts);
+      if (size <= 0) return;
+      const shared = sharedTokens(span.counts, tableBag);
+      const share = shared / size;
+      if (shared >= 4 && share >= 0.65 && (shared > bestShared || (shared === bestShared && share > bestShare))) {
+        bestIndex = index;
+        bestShared = shared;
+        bestShare = share;
+      }
+    });
+    if (bestIndex >= 0) relaxedClaimed.add(bestIndex);
+  }
+  const covered = spanEntries.filter((span, index) => {
     const size = bagSize(span.counts);
     if (size <= 0) return false;
-    const shared = sharedTokens(span.counts, read);
-    const share = shared / size;
-    return share >= TEXT_TABLE_COVERED_MIN_SHARE || (shared >= 4 && share >= 0.65);
+    return sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE || relaxedClaimed.has(index);
   }).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.

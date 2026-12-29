@@ -873,10 +873,23 @@ describe("raster math on the OCR rung", () => {
     expect(rec!.text).toContain("\\lambda < 1");
     expect(rec!.hasTable).toBe(false);
 
-    // HTML tags inside formulas stay blocked even though bare `<` and `>` inequalities are allowed.
+    // HTML tags & active TeX macros inside formulas stay blocked even though unspaced `<` and `>` inequalities are allowed.
+    expect(recoveredFormulas(native, native + " $x<y + 1$")?.text).toBe("$x<y + 1$");
     expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <svg onload=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\input{/etc/passwd}$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
+
+    // Bare `math-font-no-unicode` alone (without `math === "vision"` or raster/outline/type3 flags) does NOT emit RASTER_MATH_SIGNAL.
+    const noUnicodeOnly = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-no-unicode", filename: "MVIDIA-memo.pdf", text: native, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags(["math-font-no-unicode"], [], false) }]]),
+    });
+    expect(noUnicodeOnly.pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
 
     // Table-bearing page with Doppler math encodings emits OCR_EQUATION_SIGNAL; plain business table does NOT.
     const mathTableText = "MVIDIA GPU thermal derivation <table><tr><td>x_1 = y_1 + z_1</td></tr></table> where ∑ x_i = 0.";

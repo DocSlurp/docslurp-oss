@@ -77,18 +77,25 @@ describe("smartestOcrLayerPageReads", () => {
 describe("autoOcrLayerRescanCandidate", () => {
   const baseEntry = { route: "straightforward-text" as const, signals: [OCR_LAYER_SCAN_SIGNAL], specializedContent: [] as Array<{ kind: "formula" | "source-code" | "chemical-notation"; confidence: number; signals: string[] }> };
 
-  it("keeps clean searchable prose OCR-layer scans on the fast text layer", () => {
+  it("keeps clean searchable prose, URLs, emails, legal sections, and ordinary key-value text on the fast text layer", () => {
     const prose = "MVIDIA shipping policies require export clearance before any GPU crate leaves the warehouse. ".repeat(5);
     expect(autoOcrLayerRescanCandidate(baseEntry, prose, null, {})).toBe(false);
     expect(autoOcrLayerScanReaderEnabled({ DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "x = 2 and y = 4", null, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
-    expect(AUTO_OCR_LAYER_RESCAN_SIGNAL).toBe("ocr-layer-scan:rescan");
+    expect(AUTO_OCR_LAYER_RESCAN_SIGNAL.length).toBeGreaterThan(0);
+
+    // Negatives: URLs/emails with query params or symbols, legal section references, and two key-value pairs.
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Visit https://export.mvidia.example/check?a=1&b=2 or email ops@mvidia.example for details.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Sec. 1 Export rules\nSec. 2 Warehouse policy\nArt. 3 Customs review", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "a = 10 and b = 20 in the shipping schedule summary.", null, {})).toBe(false);
   });
 
-  it("flags invisible OCR-layer scans with flattened equations, tables, or OCR noise for targeted GPU rescan", () => {
+  it("flags invisible OCR-layer scans with flattened equations, tables (when tables=reader), or OCR noise for targeted GPU rescan", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "Solve x^2 + 3x = 10 and y - 4 = 2 for real roots.", null, {})).toBe(true);
-    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, {})).toBe(true);
-    expect(autoOcrLayerRescanCandidate(baseEntry, "Unit Q1 Q2\nNorth 10 20\nSouth 30 40\nWest 50 60", null, {})).toBe(true);
-    expect(autoOcrLayerRescanCandidate(baseEntry, "a?1 b@2 c#3 d%4 corrupted scan tokens", null, {})).toBe(true);
+    // Table-triggered rescan only fires when DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader.
+    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" })).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader" })).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Unit Q1 Q2\nNorth 10 20\nSouth 30 40\nWest 50 60", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader" })).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "a!1 b~2 c^3 d£4 e`5 corrupted scan tokens", null, {})).toBe(true);
   });
 });

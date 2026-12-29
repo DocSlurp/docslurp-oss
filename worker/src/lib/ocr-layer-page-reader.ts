@@ -13,6 +13,7 @@
  */
 import { effectiveLadder, ladderSkipsOcr, type AdaptivePageRoutingEntry } from "@docslurp/shared";
 
+import { autoScanPageReaderTableMode } from "../ocr/page-reader-mode.js";
 import { ocrTextHasTableRun, pageHoldsAnyTable } from "./table-region.js";
 import { isTablePage } from "./table-page-reader.js";
 
@@ -131,11 +132,24 @@ export function autoOcrLayerScanReaderEnabled(env: NodeJS.ProcessEnv = process.e
   return readAutoOcrLayerScanReader(env) !== "off";
 }
 
-const OCR_LAYER_EQUATION_EXPR = /[a-zA-Z0-9)\]}]\s*[=≠≤≥≈±]\s*[-+−—]?[a-zA-Z0-9(\[{]/g;
-const OCR_LAYER_MATH_NOTATION = /\b(?:sin|cos|tan|cot|sec|csc|log|ln|lim|dx|dy|du|dv|dt|sqrt|root|equation|integral|derivative|theorem|proof|solve|simplify|factor|polynomial|determinant|progression|radical|algebra)\b|[∑∫√∂∇∏±×÷∞≤≥≠≈∈⊂α-ωΑ-Ω]/iu;
-const OCR_LAYER_ALGEBRA_VAR = /\b[fFgGpP]\([a-zA-Z@]\)|[a-zA-Z]\s*[+−—]\s*[a-zA-Z]\b/g;
-const OCR_LAYER_EXERCISE_LINE = /(?:^|\n)\s*(?:§\s*\d+|Ex\.\s*\d+|\d+\.\s+[a-zA-Z0-9(\[+−—=]+)/g;
-const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?@#%*^~\\|][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]|\d[a-zA-Z]{2,}\d/g;
+const MAX_OCR_LAYER_SCAN_CHARS = 65_536;
+// Algebraic equation: requires an actual mathematical operator, script, non-ASCII relation, or parenthesized/multi-term
+// expression on one side (so plain key-value assignments like "a = 10 and b = 20" never trigger).
+const OCR_LAYER_ALGEBRA_EQ = /(?:^|[\s(,;])(?:[a-zA-Z](?:[\^_]\w+|\d)?|\d+(?:\.\d+)?|[)\]}])[ \t]*(?:(?:[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{][^=\n]{0,30}[=≠≤≥≈±])|(?:[≠≤≥≈±][ \t]*[-+−]?[a-zA-Z0-9(\[{])|(?:=[ \t]*[-+−]?[a-zA-Z0-9(\[{][^\n]{0,24}[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{]))/g;
+const OCR_LAYER_MATH_NOTATION = /\b(?:sin|cos|tan|cot|sec|csc|log|ln|lim)\s*\(|\b(?:integral|derivative|polynomial|determinant|quadratic|differential|trigonometric|logarithm)\b|[∑∫√∂∇∏±×÷∞≤≥≠≈∈⊂α-ωΑ-Ω]/iu;
+const OCR_LAYER_ALGEBRA_VAR = /\b(?:[fFgGpP]\([a-zA-Z]\)|[a-zA-Z][ \t]*[+−][ \t]*[a-zA-Z])\b/g;
+const OCR_LAYER_EXERCISE_LINE = /(?:^|\n)[ \t]*(?:§[ \t]*\d+|Ex\.[ \t]*\d+|\d+\.[ \t]+[a-zA-Z0-9(\[+−=]{1,40})/g;
+const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?!~£%*^`|][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]/g;
+
+function countAtLeast(text: string, pattern: RegExp, target: number): boolean {
+  pattern.lastIndex = 0;
+  let hits = 0;
+  while (pattern.exec(text) !== null) {
+    hits += 1;
+    if (hits >= target) return true;
+  }
+  return false;
+}
 
 /**
  * Whether an invisible OCR-layer scan page carries math, table, or OCR-corruption evidence justifying a targeted
@@ -150,17 +164,21 @@ export function autoOcrLayerRescanCandidate(
   const mode = readAutoOcrLayerScanReader(env);
   if (mode === "off") return false;
   if (mode === "all") return true;
-  // 1. Math evidence (from Doppler encodings, page route/content, or ASCII-flattened equations in stale OCR).
+  const bounded = text.length > MAX_OCR_LAYER_SCAN_CHARS ? text.slice(0, MAX_OCR_LAYER_SCAN_CHARS) : text;
+  // Strip URLs and email addresses so query parameters (`?a=1&b=2`) and `@` never trigger math/corruption checks.
+  const clean = bounded.replace(/https?:\/\/\S+|\S+@\S+\.\S+/gi, " ");
+  // 1. Math evidence (from Doppler encodings, page route/content, or algebraic equations in stale OCR).
   if (entry.route === "formula-heavy" || entry.specializedContent?.some((item) => item.kind === "formula")) return true;
   if (facts && (facts.math !== "none" || facts.plainUnicodeMath >= 2 || facts.mathFlags.length > 0)) return true;
-  const eqMatches = text.match(OCR_LAYER_EQUATION_EXPR)?.length ?? 0;
-  if (eqMatches >= 2) return true;
-  if (eqMatches >= 1 && OCR_LAYER_MATH_NOTATION.test(text)) return true;
-  if ((text.match(OCR_LAYER_ALGEBRA_VAR)?.length ?? 0) >= 3 && (text.match(OCR_LAYER_EXERCISE_LINE)?.length ?? 0) >= 2) return true;
-  // 2. Table evidence (flattened or Doppler-inferred table on a scanned page with an invisible OCR layer).
-  if (entry.route === "table-heavy" || pageHoldsAnyTable(text) || ocrTextHasTableRun(text)) return true;
-  if (facts && (facts.table !== "none" || facts.rasterTableCandidate)) return true;
+  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 2)) return true;
+  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 1) && OCR_LAYER_MATH_NOTATION.test(clean)) return true;
+  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_VAR, 3) && countAtLeast(clean, OCR_LAYER_EXERCISE_LINE, 2)) return true;
+  // 2. Table evidence: only when Auto scan page reader keeps tables (`reader`), otherwise leave to table-region.
+  if (autoScanPageReaderTableMode(env) === "reader") {
+    if (entry.route === "table-heavy" || pageHoldsAnyTable(clean) || ocrTextHasTableRun(clean)) return true;
+    if (facts && (facts.table !== "none" || facts.rasterTableCandidate)) return true;
+  }
   // 3. Elevated stale-OCR glyph noise.
-  if ((text.match(OCR_LAYER_CORRUPT_TOKEN)?.length ?? 0) >= 4) return true;
+  if (countAtLeast(clean, OCR_LAYER_CORRUPT_TOKEN, 4)) return true;
   return false;
 }

@@ -170,9 +170,15 @@ const KANA_OR_HANGUL = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}
 const CJK_PUNCTUATION = /[。，、；：！？（）《》「」『』【】]/u;
 const HAN_MULTI_RUN = /\p{Script=Han}{2,}/u;
 const SUPPLEMENTAL_MATH_SHIFT = /[\u2A00-\u2BFF]/gu;
-const LEFT_ATTACHED_HAN = /[A-Za-z0-9%,§¶]\p{Script=Han}/gu;
-const RIGHT_ATTACHED_HAN = /\p{Script=Han}[A-Za-z0-9%]/gu;
-const PAIRED_HAN_WRAP = /(\p{Script=Han})[^\p{Script=Han}\n]{1,24}(\p{Script=Han})/gu;
+// Common CJK date, currency, and counter suffixes that legitimately attach to digits in bilingual/English reports.
+const COMMON_CJK_SUFFIX = new Set([
+  "年", "月", "日", "時", "分", "秒", "元", "圓", "円", "萬", "万", "億", "亿",
+  "第", "號", "号", "條", "条", "章", "節", "节", "頁", "页",
+  "件", "個", "个", "台", "臺", "箱", "套", "批", "次", "名", "人", "家", "項", "项", "款", "類", "类",
+]);
+const ATTACHED_LEFT_CHAR = /[A-Za-z0-9%,§¶]/;
+const ATTACHED_RIGHT_CHAR = /[A-Za-z0-9%]/;
+const PAIRED_HAN_WRAP = /(\p{Script=Han})(\S[^\p{Script=Han}\n]{0,22}\S|\S)(\p{Script=Han})/gu;
 
 /**
  * Detect a broken PDF ToUnicode CMap that maps ASCII punctuation/brackets/symbols in a predominantly
@@ -181,23 +187,44 @@ const PAIRED_HAN_WRAP = /(\p{Script=Han})[^\p{Script=Han}\n]{1,24}(\p{Script=Han
 function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
   if (alphabeticLetters < 120 || !HAN_CHAR.test(sample)) return false;
   if (KANA_OR_HANGUL.test(sample) || CJK_PUNCTUATION.test(sample) || HAN_MULTI_RUN.test(sample)) return false;
-  const hanMatches = sample.match(/\p{Script=Han}/gu);
-  if (!hanMatches || hanMatches.length === 0) return false;
-  const hanCount = hanMatches.length;
-  if (hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
-  const uniqueHan = new Set(hanMatches);
-  const attached = (sample.match(LEFT_ATTACHED_HAN)?.length ?? 0) + (sample.match(RIGHT_ATTACHED_HAN)?.length ?? 0);
-  const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
-  // Single Han char directly fused into Latin/numeric tokens (never space-delimited mentions like "character X, meaning").
-  if (attached >= 2 && uniqueHan.size <= 6) return true;
-  if (attached >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
-  // Repeated isolated single Han codepoints wrapping short Latin/numeric spans (broken bracket/paren mapping).
-  if (hanCount >= 2 && uniqueHan.size <= 4) {
-    let wraps = 0;
-    for (const m of sample.matchAll(PAIRED_HAN_WRAP)) {
-      if (/[A-Za-z0-9%]/.test(m[0])) wraps += 1;
+  const uniqueHan = new Set<string>();
+  const attachedByChar = new Map<string, number>();
+  let hanCount = 0;
+  let attachedDistinct = 0;
+  for (const m of sample.matchAll(/\p{Script=Han}/gu)) {
+    const ch = m[0];
+    const idx = m.index ?? 0;
+    hanCount += 1;
+    uniqueHan.add(ch);
+    if (COMMON_CJK_SUFFIX.has(ch)) continue;
+    const left = idx > 0 ? sample[idx - 1]! : "";
+    const right = idx + ch.length < sample.length ? sample[idx + ch.length]! : "";
+    if (ATTACHED_LEFT_CHAR.test(left) || ATTACHED_RIGHT_CHAR.test(right)) {
+      attachedDistinct += 1;
+      attachedByChar.set(ch, (attachedByChar.get(ch) ?? 0) + 1);
     }
-    if (wraps >= 2 || (wraps >= 1 && shiftOps >= 1)) return true;
+  }
+  if (hanCount === 0 || hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
+  const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
+  const maxRepeatedAttached = Math.max(0, ...attachedByChar.values());
+  // Require either a repeated attached Han glyph (broken ToUnicode mapping repeats the same char),
+  // >= 3 attached non-suffix occurrences, or an attached glyph corroborated by a shifted supplemental math op.
+  if ((attachedDistinct >= 3 || maxRepeatedAttached >= 2) && uniqueHan.size <= 6) return true;
+  if (attachedDistinct >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
+  // Repeated occurrences of the SAME isolated single-Han bracket pair directly wrapping non-whitespace Latin/numeric spans.
+  if (hanCount >= 2 && uniqueHan.size <= 4) {
+    const pairCounts = new Map<string, number>();
+    for (const m of sample.matchAll(PAIRED_HAN_WRAP)) {
+      const open = m[1]!;
+      const body = m[2]!;
+      const close = m[3]!;
+      if (COMMON_CJK_SUFFIX.has(open) || COMMON_CJK_SUFFIX.has(close)) continue;
+      if (!/[A-Za-z0-9%]/.test(body)) continue;
+      const key = `${open}\0${close}`;
+      const count = (pairCounts.get(key) ?? 0) + 1;
+      pairCounts.set(key, count);
+      if (count >= 2 || (count >= 1 && shiftOps >= 1)) return true;
+    }
   }
   return false;
 }
