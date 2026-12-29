@@ -687,35 +687,62 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
   }
   const tableBags = tables.map((table) => bag(tokens(table)));
   const spanEntries = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) }));
-  // Relaxed 65% single-table match: each returned table may claim at most ONE native span (its highest-overlap span)
-  // so two unrelated returned tables can never jointly cover and delete a third native table.
-  const relaxedClaimed = new Set<number>();
-  for (const tableBag of tableBags) {
+  // Assign each returned table to its best-matching native span first, deducting matched tokens from that returned
+  // table's remaining token budget. Additional native spans are removed ONLY as genuine disjoint split fragments
+  // still covered >= 80% by a returned table's UNCONSUMED tokens (so one returned table can never erase a second
+  // distinct native table that merely shares overlapping vocabulary).
+  const remainingBags = tableBags.map((tb) => new Map(tb));
+  const deductTokens = (target: Map<string, number>, consumed: Map<string, number>) => {
+    for (const [token, count] of consumed) {
+      const left = (target.get(token) ?? 0) - count;
+      if (left > 0) target.set(token, left);
+      else target.delete(token);
+    }
+  };
+  const coveredSet = new Set<number>();
+  // Pass 1: primary 1:1 assignment (80% or relaxed 65% with >= 4 shared tokens) per returned table.
+  for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
+    const tb = tableBags[tIdx]!;
     let bestIndex = -1;
     let bestShared = 0;
     let bestShare = 0;
     spanEntries.forEach((span, index) => {
+      if (coveredSet.has(index)) return;
       const size = bagSize(span.counts);
       if (size <= 0) return;
-      const shared = sharedTokens(span.counts, tableBag);
+      const shared = sharedTokens(span.counts, tb);
       const share = shared / size;
-      if (shared >= 4 && share >= 0.65 && (shared > bestShared || (shared === bestShared && share > bestShare))) {
+      if ((share >= TEXT_TABLE_COVERED_MIN_SHARE || (shared >= 4 && share >= 0.65))
+          && (shared > bestShared || (shared === bestShared && share > bestShare))) {
         bestIndex = index;
         bestShared = shared;
         bestShare = share;
       }
     });
-    if (bestIndex >= 0) relaxedClaimed.add(bestIndex);
+    if (bestIndex >= 0) {
+      coveredSet.add(bestIndex);
+      deductTokens(remainingBags[tIdx]!, spanEntries[bestIndex]!.counts);
+    }
   }
-  const covered = spanEntries.filter((span, index) => {
+  // Pass 2: split-table fragments whose tokens are still covered >= 80% by a returned table's UNCONSUMED tokens.
+  spanEntries.forEach((span, index) => {
+    if (coveredSet.has(index)) return;
     const size = bagSize(span.counts);
-    if (size <= 0) return false;
-    // Match each native table against an individual returned table so two unrelated returned tables can never
-    // jointly cover and delete a third native table. Allow union coverage only when there is a single native table.
-    const singleTableCovered = tableBags.some((tableBag) => sharedTokens(span.counts, tableBag) / size >= TEXT_TABLE_COVERED_MIN_SHARE);
-    const singleNativeUnion = spanEntries.length === 1 && sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
-    return singleTableCovered || singleNativeUnion || relaxedClaimed.has(index);
-  }).sort((a, b) => a.start - b.start);
+    if (size <= 0) return;
+    const matchIdx = remainingBags.findIndex((rem) => sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE);
+    if (matchIdx >= 0) {
+      coveredSet.add(index);
+      deductTokens(remainingBags[matchIdx]!, span.counts);
+    }
+  });
+  // Single native table fallback: if one native table was split into two returned tables, allow union >= 80%.
+  if (spanEntries.length === 1 && !coveredSet.size) {
+    const size = bagSize(spanEntries[0]!.counts);
+    if (size > 0 && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
+      coveredSet.add(0);
+    }
+  }
+  const covered = spanEntries.filter((_span, index) => coveredSet.has(index)).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.
   const placed: string[][] = covered.map(() => []);

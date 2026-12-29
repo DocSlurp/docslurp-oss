@@ -1617,14 +1617,16 @@ describe("council security, billing, ladder, furniture and composition invariant
       await (s2b.stage as any).reconcileExtractionArtifacts(s2b.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
       expect(s2b.written.has(ownKey)).toBe(false);
 
-      // 3. Replacement differing ONLY by a stripped footer becomes unchanged after strip and publishes NOTHING to furniture.jsonl.
+      // 3. Replacement differing ONLY by a stripped footer becomes unchanged after strip: publishes NOTHING and leaves page unchanged.
       const existingJsonl = dopplerFurnitureJsonl({
         lines: [{ page: 1, edge: "top", text: "MVIDIA Internal Header" }],
         truncated: false, linesDropped: 0, complete: true,
       });
       const sUnchanged = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
-      await (sUnchanged.stage as any).reconcileExtractionArtifacts(sUnchanged.state, doc, { model: "m" }, [footerOnlyOutput], "s3://b/v.json");
+      const rUnchanged = await (sUnchanged.stage as any).reconcileExtractionArtifacts(sUnchanged.state, doc, { model: "m" }, [footerOnlyOutput], "s3://b/v.json");
       expect(sUnchanged.written.has(ownKey)).toBe(false);
+      expect(rUnchanged.changedPages).toEqual([]);
+      expect(rUnchanged.markdown).not.toContain("Page 1 of 1");
 
       // 4. Valid existing furniture + genuinely improved accepted replacement: merges without dropping existing lines.
       const s3 = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
@@ -1721,6 +1723,19 @@ describe("council security, billing, ladder, furniture and composition invariant
       unavailableState.pageBasis.fund = async () => { throw new SpendCheckUnavailableError("db down"); };
       await expect((stage as any).readPagesWithVmOcr(unavailableState, doc, [1], () => ({ pageNumber: 1, outcome: "failed", fallbackText: true }), undefined, false, new Set(), new Set([1])))
         .rejects.toBeInstanceOf(SpendCheckUnavailableError);
+
+      // renderReaderRasters propagates UnfundedPagesError on its smaller-render retry instead of swallowing it.
+      const { renderReaderRasters } = await import("../ocr/reader-rasters.js");
+      let renderCall = 0;
+      const fakeRasters = {
+        renderSelectedPages: async () => {
+          renderCall += 1;
+          if (renderCall === 1) return [{ pageNumber: 1, artifactKey: "k", mimeType: "image/png", sizeBytes: 5_000_000, customerOriginal: false, cacheHit: false }];
+          throw new UnfundedPagesError("no credits on retry", true, 0, 1);
+        },
+      };
+      await expect(renderReaderRasters(fakeRasters as never, { document: doc, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 2048 }, 1_000_000))
+        .rejects.toBeInstanceOf(UnfundedPagesError);
     } finally {
       resetExtractorPluginsForTest();
       vi.unstubAllEnvs();

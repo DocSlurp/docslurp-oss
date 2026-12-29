@@ -360,8 +360,8 @@ describe("Doppler page facts as page-image evidence", () => {
     expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] }, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
     expect(degradedInvisibleOcrLayer(clean, extractedPagePlainText(clean), { verdict: "ok", reasons: [] })).toBe(false);
 
-    // Clean 85-entry directory with ZERO glyph noise and CJK invisible OCR layers stay untouched.
-    const directory = Array.from({ length: 85 }, (_, i) => `Dept ${i} Room ${100 + i}`).join("\n\n");
+    // Clean 85-entry directory (even with 3-char room codes like r0b/r1b) and CJK invisible OCR layers stay untouched.
+    const directory = Array.from({ length: 85 }, (_, i) => i < 2 ? `Dept ${i} Room r${i}b` : `Dept ${i} Room ${100 + i}`).join("\n\n");
     expect(degradedInvisibleOcrLayer(directory, extractedPagePlainText(directory), { verdict: "ok", reasons: [] })).toBe(false);
     const cjk = "出口管理規則は雲販売にも適用されますか。".repeat(30);
     expect(degradedInvisibleOcrLayer(cjk, extractedPagePlainText(cjk), { verdict: "ok", reasons: [] })).toBe(false);

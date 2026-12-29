@@ -178,6 +178,8 @@ const COMMON_CJK_SUFFIX = new Set([
 ]);
 const ATTACHED_LEFT_CHAR = /[A-Za-z0-9%,§¶]/;
 const ATTACHED_RIGHT_CHAR = /[A-Za-z0-9%]/;
+// Structured bilingual part/SKU codes (e.g. `A中42`, `B中43`, `C中44`) use an uppercase prefix + single Han + digits.
+const BILINGUAL_PART_CODE = /^[A-Z][A-Z0-9-]{0,3}\p{Script=Han}\d{1,6}$/u;
 const PAIRED_HAN_WRAP = /(\p{Script=Han})(\S[^\p{Script=Han}\n]{0,22}\S|\S)(\p{Script=Han})/gu;
 
 /**
@@ -199,6 +201,11 @@ function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
     const left = idx > 0 ? sample[idx - 1]! : "";
     const right = idx + ch.length < sample.length ? sample[idx + ch.length]! : "";
     if (ATTACHED_LEFT_CHAR.test(left) || ATTACHED_RIGHT_CHAR.test(right)) {
+      let tokStart = idx;
+      while (tokStart > 0 && sample.charCodeAt(tokStart - 1) > 32) tokStart -= 1;
+      let tokEnd = idx + ch.length;
+      while (tokEnd < sample.length && sample.charCodeAt(tokEnd) > 32) tokEnd += 1;
+      if (BILINGUAL_PART_CODE.test(sample.slice(tokStart, tokEnd))) continue;
       attachedDistinct += 1;
     }
   }

@@ -626,6 +626,8 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     expect(splitPageFurniture([`${longBody}\n\nGPU crates cleared 5 of 15`], { margins: [qtyHint] }).lines).toEqual([]);
     expect(splitPageFurniture([`${longBody}\n\nThis handbook grants a single-user license only for internal warehouse audits.\n\nMore prose.`]).lines).toEqual([]);
     expect(splitPageFurniture([`${longBody}\n\nSingle-user license only applies to approved internal export compliance officers.\n\nMore prose.`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Single-user license only applies to approved internal export compliance officers.\n\n${longBody}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${longBody}\n\nSingle-user license only applies to approved internal export compliance officers.`]).lines).toEqual([]);
     const openFenceWatermark = [`${longBody}\n\n\`\`\`\ncode start`, `[Downloaded from archive.example.org on 12/29/2026]\n\`\`\`\n\n${longBody}`];
     expect(splitPageFurniture(openFenceWatermark).lines).toEqual([]);
 

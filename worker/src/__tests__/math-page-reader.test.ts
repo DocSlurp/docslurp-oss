@@ -873,26 +873,33 @@ describe("raster math on the OCR rung", () => {
     expect(rec!.text).toContain("\\lambda < 1");
     expect(rec!.hasTable).toBe(false);
 
-    // HTML5 slash-separated/custom tags & active TeX macros stay blocked while unspaced inequalities (`x<a + 1`, `0<p<1`) pass.
+    // HTML5 closed & unclosed slash/event tags & TeX control words (`\write18`) stay blocked while valid inequalities & equations pass.
     expect(recoveredFormulas(native, native + " $x<y + 1$")?.text).toBe("$x<y + 1$");
     expect(recoveredFormulas(native, native + " $x<a + 1$")?.text).toBe("$x<a + 1$");
     expect(recoveredFormulas(native, native + " $0<p<1$")?.text).toBe("$0<p<1$");
+    expect(recoveredFormulas(native, native + " $2 + 2 = 4$")?.text).toBe("$2 + 2 = 4$");
+    expect(recoveredFormulas(native, native + " $$x<y + z>1$$")?.text).toBe("$$x<y + z>1$$");
     expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <svg onload=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <b/onclick=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <dialog/open/onclose=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <x-foo/onfocus=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$ $$y > 0$$")?.text).toBe("$$y > 0$$");
+    expect(recoveredFormulas(native, native + " $$x = <img/src=x/onerror=alert(1)$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = \\input{/etc/passwd}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\write18{id}$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = \\expandafter\\def\\foo{1}$$")).toBeNull();
     // Mismatched starred TeX env and currency spans are rejected.
     expect(recoveredFormulas(native, native + " \\begin{equation*}x=1\\end{equation}")).toBeNull();
     expect(recoveredFormulas(native, native + " cost $50 = $100 total")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
 
-    // Adversarial scaling: 60 KiB unclosed `\[` and hostile `$foo$\n$====...` complete in linear time (< 50 ms).
+    // Adversarial scaling: 55 KiB openers with closing delimiter past 4,096-char cap AND hostile `$foo$\n$====...` stay O(N) (< 100 ms).
     const t0 = performance.now();
-    expect(recoveredFormulas(native, "\\[".repeat(30_000))).toBeNull();
+    expect(recoveredFormulas(native, "\\[".repeat(25_000) + "x".repeat(5_000) + "\\]")).toBeNull();
+    expect(recoveredFormulas(native, "\\(".repeat(25_000) + "x".repeat(5_000) + "\\)")).toBeNull();
     const hostileMath = `$foo$\n$${"=".repeat(55_000)}`;
     buildAdaptiveRoutingDecisionSurface({
       documentId: "doc-redos", filename: "MVIDIA-redos.pdf", text: hostileMath, pageCount: 1,

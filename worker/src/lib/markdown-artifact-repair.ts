@@ -98,8 +98,11 @@ function freshBlockState(): CrossPageBlockState {
 
 function advanceBlockState(line: string, state: CrossPageBlockState): boolean {
   if (state.fenceChar) {
+    // CommonMark: a closing fence may be indented at most 3 spaces (4+ spaces is code content).
+    const leadingSpaces = line.length - line.replace(/^ +/, "").length;
     const trimmed = line.trim();
-    if (trimmed.length >= state.fenceLen && trimmed.startsWith(state.fenceChar.repeat(state.fenceLen)) && /^([`~])\1*$/.test(trimmed)) {
+    if (leadingSpaces <= 3 && !line.startsWith("\t") && trimmed.length >= state.fenceLen
+        && trimmed.startsWith(state.fenceChar.repeat(state.fenceLen)) && /^([`~])\1*$/.test(trimmed)) {
       state.fenceChar = "";
       state.fenceLen = 0;
     }
@@ -165,13 +168,20 @@ function pageHasRepairCandidate(page: string): boolean {
 
 function advanceBlockStateForLargePage(page: string, blockState: CrossPageBlockState): void {
   let start = 0;
-  while (start <= page.length) {
-    let end = page.indexOf("\n", start);
-    if (end === -1) end = page.length;
-    const rawEnd = end > start && page.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
-    if (rawEnd > start) advanceBlockState(page.slice(start, rawEnd), blockState);
-    if (end === page.length) break;
-    start = end + 1;
+  const len = page.length;
+  while (start < len) {
+    let end = start;
+    while (end < len) {
+      const code = page.charCodeAt(end);
+      if (code === 0x0a || code === 0x0d) break;
+      end += 1;
+    }
+    if (end > start) advanceBlockState(page.slice(start, end), blockState);
+    if (end < len && page.charCodeAt(end) === 0x0d && end + 1 < len && page.charCodeAt(end + 1) === 0x0a) {
+      start = end + 2;
+    } else {
+      start = end + 1;
+    }
   }
 }
 
@@ -263,7 +273,15 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
       const prevIdx = prevNonBlankOutBounded(2);
       const nextIdx = nextNonBlankBounded(i + 1, 6);
       const nextIsList = nextIdx !== -1 && LIST_ITEM_LINE.test(pass1[nextIdx]!);
-      if (prevIdx !== -1 && !nextIsList) {
+      // Do not fold the final bullet of a multi-line list item into its wrapped continuation line.
+      let prevInsideList = false;
+      if (prevIdx !== -1) {
+        for (let k = prevIdx; k >= Math.max(0, prevIdx - 8); k -= 1) {
+          if (!out[k]!.trim()) break;
+          if (LIST_ITEM_LINE.test(out[k]!)) { prevInsideList = true; break; }
+        }
+      }
+      if (prevIdx !== -1 && !nextIsList && !prevInsideList) {
         const mode = shouldRejoinMidSentenceBullet(out[prevIdx]!, bullet[1]!);
         if (mode) {
           out[prevIdx] = mode === "range"

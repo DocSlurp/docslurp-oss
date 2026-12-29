@@ -113,7 +113,7 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /\b(?:please )?cite this (?:article|paper|chapter|document|publication)\s+(?:as|in press as)\b/iu,
   /^(?:e-?|print |online |digital )?issn\b/iu,
   /^isbn\b/iu,
-  /\bsingle[- ]user licen[cs]e only\b/iu,
+  /^\[?single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?\]?$/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
 ];
 const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b))[^\n]{0,140}\b(?:on|at)\s+\d[^\n]{0,80}|single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?)\]?$/iu;

@@ -255,7 +255,9 @@ export const DEGRADED_OCR_LAYER_REASON = "degraded-ocr-layer";
 const WORD_LIKE_TOKEN = /^[\p{P}\p{S}]*(?:[\p{L}\p{M}\p{N}]{3,}(?:-[\p{L}\p{M}\p{N}]+)*|\p{N}[\p{N}.,/:-]*)[\p{P}\p{S}]*$/u;
 // Restricted strictly to alphabetic scripts (Latin/Cyrillic/Greek), fixed-width (zero {2,} repetition for strict O(N)),
 // and excludes standard CJK/code punctuation (`,`, `;`, `·`, `<`, `>`, `\`).
-const OCR_INTERNAL_NOISE = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[a-z]\d[a-z]|[!~£^`|][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][!~£^`|]/u;
+const OCR_INTERNAL_PUNCT_NOISE = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[!~£^`|][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][!~£^`|]/u;
+// Digit embedded inside a >= 4-letter lowercase word (`d1ilr`, `m1nifest`), excluding 3-char codes like `r0b`, `r1b`.
+const OCR_INTERNAL_DIGIT_NOISE = /[a-z]{2}\d[a-z]|[a-z]\d[a-z]{2}/;
 const MECHANICAL_SUSPECT_REASONS = new Set(["mojibake", "glyph-shift", "unmapped-glyphs-minor"]);
 const CJK_OR_UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
 
@@ -292,7 +294,7 @@ export function degradedInvisibleOcrLayer(
   if (tokens.length >= 40) {
     for (const token of tokens) {
       if (token.includes("://") || token.includes("@")) continue;
-      if (OCR_INTERNAL_NOISE.test(token)) noisy += 1;
+      if (OCR_INTERNAL_PUNCT_NOISE.test(token) || OCR_INTERNAL_DIGIT_NOISE.test(token)) noisy += 1;
     }
     if (noisy >= 5 && noisy / tokens.length >= 0.015) return true;
   }
@@ -310,7 +312,7 @@ export function degradedInvisibleOcrLayer(
       const wordCount = trimmed.split(/\s+/u).filter(Boolean).length;
       if (wordCount <= 5) shortBlocks += 1;
     }
-    if (proseBlocks >= 60 && shortBlocks / proseBlocks >= 0.45 && (noisy >= 2 || (proseBlocks >= 80 && shortBlocks / proseBlocks >= 0.55))) {
+    if (proseBlocks >= 60 && shortBlocks / proseBlocks >= 0.45) {
       return true;
     }
   }

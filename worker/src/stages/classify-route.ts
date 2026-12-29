@@ -936,8 +936,8 @@ function hasAuthoredMathOrCode(text: string): boolean {
   if (/^[ \t]*(?:```|~~~)/m.test(text)) return true;
   // Authored MathML or explicit LaTeX math environments/commands.
   if (/<math\b|\\(?:begin\{(?:equation|align|gather|multline|eqnarray|math|displaymath)\*?\}|frac\b|sqrt\b)/i.test(text)) return true;
-  // Balanced LaTeX inline/display delimiters (requires matching close delimiter so set-difference `\` + `(` passes).
-  if (/\\\([^\n]{1,512}\\\)/.test(text) || /\\\[[\s\S]{1,1024}?\\\]/.test(text)) return true;
+  // Balanced LaTeX inline/display delimiters (pre-check closing marker so repeated unclosed openers stay O(N)).
+  if ((text.includes("\\)") && /\\\([^\n]{1,512}\\\)/.test(text)) || (text.includes("\\]") && /\\\[[\s\S]{1,1024}?\\\]/.test(text))) return true;
   // Balanced display $$...$$ or paired inline $...$ containing math syntax (ignores currency like "$50" or lone "$").
   // Evaluate each bounded <= 256-char span individually so hostile unclosed `$` runs stay strictly O(N).
   if (/\$\$[^$]{1,1024}\$\$/.test(text)) return true;

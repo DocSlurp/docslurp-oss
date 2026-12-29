@@ -34,20 +34,53 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
   return pageReaderReadyNow(provider, { orgId, runId }, "[ocr] raster-math") === true ? provider : null;
 }
 
-// Block HTML tags (including HTML5 slash-separated attributes and custom elements), comments, raw $/backticks,
-// Markdown links, double newlines, URLs, and active/macro/IO TeX primitives, while preserving bare `<` and `>`
-// inequalities such as `0<p<1` and `x<a + 1`.
-const UNSAFE_HTML_TAG =
-  /<\/[a-zA-Z]|<[!?]|<[a-zA-Z][a-zA-Z0-9:-]*(?:[\s/][^>]*>|\s*\/?>)|<(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template)\b/i;
-const UNSAFE_FORMULA_BODY =
-  /[$`]|\]\(|\n\s*\n|\\(?:href|url|includegraphics|html\w*|class|style|cssId|require|RequirePackage|input|include\w*|write|read|openin|openout|closein|closeout|catcode|def|edef|gdef|xdef|let|futurelet|newcommand|renewcommand|providecommand|Declare\w*|csname|expandafter|immediate|aftergroup|afterassignment|loop|repeat|toks|scantokens|special|pdf\w*|lua\w*|directlua|usepackage|documentclass|verbatim|verb|lstinline|mintinline|unicode|char|toggle|bbox)\b|(?:https?|javascript|data|vbscript):|\/\//iu;
+// Block HTML tags (closed tags, HTML5 slash-separated/custom attributes, AND unclosed event-handler/raw-text tags),
+// comments, raw $/backticks, Markdown links, double newlines, URLs, and active/macro/IO TeX control words,
+// while preserving bare `<` and `>` inequalities such as `0<p<1`, `x<a + 1`, and `x<y + z>1`.
+const UNSAFE_HTML_UNCLOSED =
+  /<\/[a-zA-Z]|<[!?]|<(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template)\b|<[a-zA-Z][a-zA-Z0-9:-]*[\s/]+(?:[a-zA-Z0-9:-]+[\s/]+){0,3}(?:on[a-z]+|src|href|srcdoc|action|formaction|xlink:href|style)\s*=/i;
+const UNSAFE_HTML_CLOSED = /<[a-zA-Z][a-zA-Z0-9:-]*(?:\s*\/?>|[\s/]+[a-zA-Z_:][^>]*>)/;
+const UNSAFE_FORMULA_SYNTAX = /[$`]|\]\(|\n\s*\n|(?:https?|javascript|data|vbscript):|\/\//iu;
+const UNSAFE_TEX_COMMANDS = new Set([
+  "href", "url", "includegraphics", "class", "style", "cssid", "require", "requirepackage",
+  "input", "write", "read", "openin", "openout", "closein", "closeout", "catcode",
+  "def", "edef", "gdef", "xdef", "let", "futurelet", "newcommand", "renewcommand", "providecommand",
+  "csname", "expandafter", "immediate", "aftergroup", "afterassignment", "loop", "repeat",
+  "toks", "scantokens", "special", "directlua", "usepackage", "documentclass",
+  "verbatim", "verb", "lstinline", "mintinline", "unicode", "char", "toggle", "bbox",
+]);
+const UNSAFE_TEX_PREFIXES = ["html", "pdf", "lua", "include", "declare"];
 const MATH_BODY_SIGNAL = /[=^_<>]|\\[a-zA-Z]+/u;
 const CURRENCY_ONLY = /^[\d,.\s]+(?:and|to|-|–|—)?[\d,.\s]*$/iu;
+const DIGIT_LED_CURRENCY = /^\d[\d,.]*(?:\s+(?:to|and|per|for|or|[-–—])\s+\$?|\s+[a-zA-Z]{2,})/i;
 const ALLOWED_ENVS = new Set(["equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "eqnarray", "eqnarray*"]);
 
+function hasUnsafeHtmlTag(text: string): boolean {
+  if (!text.includes("<")) return false;
+  if (UNSAFE_HTML_UNCLOSED.test(text)) return true;
+  // Guard `[^>]*>` on `text.includes(">")` so repeated unclosed `<a ` never rescans quadratically.
+  return text.includes(">") && UNSAFE_HTML_CLOSED.test(text);
+}
+
+/** Check every TeX control word (`\letters`, stopping before digits so `\write18` checks `write`). */
+function hasUnsafeFormulaBody(body: string): boolean {
+  if (UNSAFE_FORMULA_SYNTAX.test(body)) return true;
+  if (body.includes("\\")) {
+    const cmdRe = /\\([a-zA-Z]+)/g;
+    for (let m = cmdRe.exec(body); m !== null; m = cmdRe.exec(body)) {
+      const cmd = m[1]!.toLowerCase();
+      if (UNSAFE_TEX_COMMANDS.has(cmd) || UNSAFE_TEX_PREFIXES.some((prefix) => cmd.startsWith(prefix))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Extract bounded math spans in strictly linear O(N) time (no backtracking on unclosed delimiters,
- * exact starred environment matching, and currency-safe inline `$...$` bounds).
+ * Extract bounded math spans in strictly linear O(N) time by advancing cached closing-delimiter cursors
+ * monotonically (each closing delimiter is searched at most once across the entire input even when a closing
+ * marker sits past the 4,096-character span cap).
  */
 function extractFormulaSpans(read: string): { spans: Array<{ span: string; body: string }>; prose: string } {
   const spans: Array<{ span: string; body: string }> = [];
@@ -55,28 +88,30 @@ function extractFormulaSpans(read: string): { spans: Array<{ span: string; body:
   let i = 0;
   let lastPush = 0;
   const len = read.length;
-  // Once a delimiter has no closing match anywhere ahead, skip scanning for it again (strictly O(N)).
-  let noMoreDoubleDollar = false;
-  let noMoreSingleDollar = false;
-  let noMoreBracket = false;
-  let noMoreParen = false;
-  const noMoreEnv = new Set<string>();
+  let nextDoubleDollar = -2;
+  let nextSingleDollar = -2;
+  let nextBracket = -2;
+  let nextParen = -2;
+  let nextCloseBrace = -2;
+  const nextEnvClose = new Map<string, number>();
+
+  const findMonotonic = (cached: number, needle: string, from: number): number => {
+    if (cached === -1) return -1;
+    return cached >= from ? cached : read.indexOf(needle, from);
+  };
+
   while (i < len) {
     const ch = read.charCodeAt(i);
     // Display `$$...$$` or currency-safe inline `$...$`
     if (ch === 0x24) {
       if (i + 1 < len && read.charCodeAt(i + 1) === 0x24) {
-        if (!noMoreDoubleDollar) {
-          const close = read.indexOf("$$", i + 2);
-          if (close === -1) {
-            noMoreDoubleDollar = true;
-          } else if (close - (i + 2) >= 1 && close - (i + 2) <= 4096) {
-            proseParts.push(read.slice(lastPush, i), " ");
-            spans.push({ span: read.slice(i, close + 2), body: read.slice(i + 2, close) });
-            i = close + 2;
-            lastPush = i;
-            continue;
-          }
+        nextDoubleDollar = findMonotonic(nextDoubleDollar, "$$", i + 2);
+        if (nextDoubleDollar !== -1 && nextDoubleDollar - (i + 2) >= 1 && nextDoubleDollar - (i + 2) <= 4096) {
+          proseParts.push(read.slice(lastPush, i), " ");
+          spans.push({ span: read.slice(i, nextDoubleDollar + 2), body: read.slice(i + 2, nextDoubleDollar) });
+          i = nextDoubleDollar + 2;
+          lastPush = i;
+          continue;
         }
         i += 2;
         continue;
@@ -85,20 +120,15 @@ function extractFormulaSpans(read: string): { spans: Array<{ span: string; body:
       const next = i + 1 < len ? read.charCodeAt(i + 1) : 0;
       const prevOk = prev !== 0x5c && !(prev >= 0x30 && prev <= 0x39);
       const nextOk = next !== 0 && next !== 0x20 && next !== 0x09 && next !== 0x0a && next !== 0x24;
-      if (!noMoreSingleDollar && prevOk && nextOk) {
-        const close = read.indexOf("$", i + 1);
-        if (close === -1) {
-          noMoreSingleDollar = true;
-        } else {
-          const nl = read.indexOf("\n", i + 1);
-          const limit = Math.min(len, nl === -1 ? len : nl, i + 1 + 512);
-          if (close < limit) {
+      if (prevOk && nextOk) {
+        nextSingleDollar = findMonotonic(nextSingleDollar, "$", i + 1);
+        const close = nextSingleDollar;
+        if (close !== -1 && close - (i + 1) >= 1 && close - (i + 1) <= 512) {
+          const body = read.slice(i + 1, close);
+          if (!body.includes("\n")) {
             const beforeClose = read.charCodeAt(close - 1);
             const afterClose = close + 1 < len ? read.charCodeAt(close + 1) : 0;
-            const body = read.slice(i + 1, close);
-            // Allow leading digits for genuine inequalities/expressions like `$0<p<1$` while rejecting currency spans
-            // such as `$50 = $100` (closing `$` followed by digit) or `$50 and more text $` (digit-led prose).
-            const digitLedCurrency = next >= 0x30 && next <= 0x39 && /\s/.test(body) && !/[\\^_<>]/.test(body);
+            const digitLedCurrency = next >= 0x30 && next <= 0x39 && DIGIT_LED_CURRENCY.test(body);
             const closeOk = beforeClose !== 0x20 && beforeClose !== 0x09 && beforeClose !== 0x5c
               && !(afterClose >= 0x30 && afterClose <= 0x39) && !digitLedCurrency;
             if (closeOk) {
@@ -118,14 +148,25 @@ function extractFormulaSpans(read: string): { spans: Array<{ span: string; body:
     if (ch === 0x5c && i + 1 < len) {
       const next = read.charCodeAt(i + 1);
       if (next === 0x5b) {
-        if (!noMoreBracket) {
-          const close = read.indexOf("\\]", i + 2);
-          if (close === -1) {
-            noMoreBracket = true;
-          } else if (close - (i + 2) >= 1 && close - (i + 2) <= 4096) {
+        nextBracket = findMonotonic(nextBracket, "\\]", i + 2);
+        if (nextBracket !== -1 && nextBracket - (i + 2) >= 1 && nextBracket - (i + 2) <= 4096) {
+          proseParts.push(read.slice(lastPush, i), " ");
+          spans.push({ span: read.slice(i, nextBracket + 2), body: read.slice(i + 2, nextBracket) });
+          i = nextBracket + 2;
+          lastPush = i;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (next === 0x28) {
+        nextParen = findMonotonic(nextParen, "\\)", i + 2);
+        if (nextParen !== -1 && nextParen - (i + 2) >= 1 && nextParen - (i + 2) <= 2048) {
+          const body = read.slice(i + 2, nextParen);
+          if (!body.includes("\n")) {
             proseParts.push(read.slice(lastPush, i), " ");
-            spans.push({ span: read.slice(i, close + 2), body: read.slice(i + 2, close) });
-            i = close + 2;
+            spans.push({ span: read.slice(i, nextParen + 2), body });
+            i = nextParen + 2;
             lastPush = i;
             continue;
           }
@@ -133,35 +174,16 @@ function extractFormulaSpans(read: string): { spans: Array<{ span: string; body:
         i += 2;
         continue;
       }
-      if (next === 0x28) {
-        if (!noMoreParen) {
-          const close = read.indexOf("\\)", i + 2);
-          if (close === -1) {
-            noMoreParen = true;
-          } else {
-            const nl = read.indexOf("\n", i + 2);
-            if ((nl === -1 || close < nl) && close - (i + 2) >= 1 && close - (i + 2) <= 2048) {
-              proseParts.push(read.slice(lastPush, i), " ");
-              spans.push({ span: read.slice(i, close + 2), body: read.slice(i + 2, close) });
-              i = close + 2;
-              lastPush = i;
-              continue;
-            }
-          }
-        }
-        i += 2;
-        continue;
-      }
       if (read.startsWith("\\begin{", i)) {
-        const nameEnd = read.indexOf("}", i + 7);
+        nextCloseBrace = findMonotonic(nextCloseBrace, "}", i + 7);
+        const nameEnd = nextCloseBrace;
         if (nameEnd !== -1 && nameEnd - (i + 7) <= 16) {
           const envName = read.slice(i + 7, nameEnd);
-          if (ALLOWED_ENVS.has(envName) && !noMoreEnv.has(envName)) {
+          if (ALLOWED_ENVS.has(envName)) {
             const closeMarker = `\\end{${envName}}`;
-            const close = read.indexOf(closeMarker, nameEnd + 1);
-            if (close === -1) {
-              noMoreEnv.add(envName);
-            } else if (close - (nameEnd + 1) >= 1 && close - (nameEnd + 1) <= 4096) {
+            const close = findMonotonic(nextEnvClose.get(envName) ?? -2, closeMarker, nameEnd + 1);
+            nextEnvClose.set(envName, close);
+            if (close !== -1 && close - (nameEnd + 1) >= 1 && close - (nameEnd + 1) <= 4096) {
               proseParts.push(read.slice(lastPush, i), " ");
               spans.push({ span: read.slice(i, close + closeMarker.length), body: read.slice(nameEnd + 1, close) });
               i = close + closeMarker.length;
@@ -265,14 +287,16 @@ export function recoveredFormulas(
       body.length > 0 &&
       MATH_BODY_SIGNAL.test(body) &&
       !CURRENCY_ONLY.test(body) &&
-      !UNSAFE_HTML_TAG.test(body) &&
-      !UNSAFE_FORMULA_BODY.test(body) &&
+      !hasUnsafeHtmlTag(body) &&
+      !hasUnsafeFormulaBody(body) &&
       !native.includes(span)
     ) {
       found.add(span);
     }
   }
   if (!found.size) return null;
+  const joined = [...found].join("\n\n");
+  if (hasUnsafeHtmlTag(joined)) return null;
   const agreement = mathReadCorroboration(native, read, prose);
-  return agreement >= 0.5 ? { text: [...found].join("\n\n"), agreement, hasTable: pageHoldsAnyTable(read) } : null;
+  return agreement >= 0.5 ? { text: joined, agreement, hasTable: pageHoldsAnyTable(read) } : null;
 }
