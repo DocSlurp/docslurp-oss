@@ -113,6 +113,18 @@ function croppableFrame(page: DopplerPageFacts): { widthPt: number; heightPt: nu
   return Number.isFinite(widthPt) && Number.isFinite(heightPt) && widthPt > 0 && heightPt > 0 ? { widthPt, heightPt } : null;
 }
 
+/**
+ * Displayed page dimensions for a whole-page table read (`text` or `scan`), which sends the full rendered page
+ * without coordinate cropping. Rotated pages (90/180/270) and pages with a separate CropBox/MediaBox are valid
+ * because the VM renderer already applies rotation and CropBox.
+ */
+function wholePageFrame(page: DopplerPageFacts): { widthPt: number; heightPt: number } | null {
+  const geometry = page.geometry;
+  if (!geometry) return null;
+  const { widthPt, heightPt } = geometry;
+  return Number.isFinite(widthPt) && Number.isFinite(heightPt) && widthPt > 0 && heightPt > 0 ? { widthPt, heightPt } : null;
+}
+
 /** A box grown by the margin and clipped to the page, as a region; null when nothing is left. */
 function regionFromBox(box: Box, frame: { widthPt: number; heightPt: number }, source: TableRegionSource): TableRegion | null {
   if (!box.every(Number.isFinite)) return null;
@@ -258,8 +270,24 @@ export function untrustedTextTables(page: DopplerPageFacts): number {
  */
 export function textTableRegion(page: DopplerPageFacts): TableRegion | null {
   if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
-  const frame = croppableFrame(page);
+  const frame = wholePageFrame(page);
   if (!frame || untrustedTextTables(page) <= 0) return null;
+  return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
+}
+
+const TEXT_TABLE_FLAGS = new Set(["rule-grid", "hrule-open", "booktabs", "whitespace", "shaded-rows", "tagged-table"]);
+
+/**
+ * Fallback whole-page table region for a born-digital page whose extracted text holds no HTML/pipe table yet
+ * Doppler flagged a table encoding or the text reads like flattened numeric table rows.
+ */
+export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string): TableRegion | null {
+  if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
+  if (!pageText.trim() || pageHoldsAnyTable(pageText)) return null;
+  const frame = wholePageFrame(page);
+  if (!frame) return null;
+  const hasFlag = (page.tableFlags ?? []).some((flag) => TEXT_TABLE_FLAGS.has(flag));
+  if (!hasFlag && !ocrTextHasTableRun(pageText)) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
 }
 
@@ -312,7 +340,7 @@ export function ocrRulingsSuggestTable(rulings: OcrPageRulings | undefined): boo
  */
 export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
   if (!page || page.failed || !page.images || page.images.scan === "none") return null;
-  const frame = croppableFrame(page);
+  const frame = wholePageFrame(page);
   if (!frame || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "scan" };
 }
@@ -654,7 +682,10 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
   }
   const covered = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) })).filter((span) => {
     const size = bagSize(span.counts);
-    return size > 0 && sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+    if (size <= 0) return false;
+    const shared = sharedTokens(span.counts, read);
+    const share = shared / size;
+    return share >= TEXT_TABLE_COVERED_MIN_SHARE || (shared >= 4 && share >= 0.65);
   }).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.

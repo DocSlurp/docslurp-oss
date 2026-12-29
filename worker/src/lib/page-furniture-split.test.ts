@@ -562,3 +562,62 @@ it("moves only matching single-page margin text and preserves it across batch re
   const invalid = parseDopplerFurniture(raw.replace('"y0":0.03', '"y0":true'), { pageCount: 1 });
   expect(invalid.ok && invalid.furniture.marginsTruncated).toBe(true);
 });
+
+describe("splitPageFurniture: covering-set margins and safety guards", () => {
+  const longBody = "The MVIDIA export compliance desk requires full manifest verification for every GPU pallet and leather jacket order shipped abroad. ".repeat(3);
+
+  it("matches merged multi-box margin hints via exact key cover without ever dropping merged body prose", () => {
+    const h1 = { page: 1, edge: "top" as const, text: "42", y0: 0.03, y1: 0.05, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: false };
+    const h2 = { page: 1, edge: "top" as const, text: "MVIDIA Export Compliance Manual", y0: 0.03, y1: 0.05, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: false };
+    const merged = `42 MVIDIA Export Compliance Manual\n\n${longBody}`;
+    const split = splitPageFurniture([merged], { margins: [h1, h2] });
+    expect(split.pages[0]).toBe(longBody);
+    expect(split.lines).toHaveLength(1);
+
+    const mixedWithBody = `42 MVIDIA Export Compliance Manual The GPU shipment departed.\n\n${longBody}`;
+    expect(splitPageFurniture([mixedWithBody], { margins: [h1, h2] }).lines).toEqual([]);
+  });
+
+  it("handles margin-backed sub-headings, isolated pipe dividers, bare page numbers, soft hyphens and PUA copyright while protecting titles, footnotes and IDs", () => {
+    const topHint = { page: 1, edge: "top" as const, text: "40 | MVIDIA Shipping Digest, 2026", y0: 0.03, y1: 0.06, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: false };
+    expect(splitPageFurniture([`40 | MVIDIA Shipping Digest, 2026\n\n${longBody}`], { margins: [topHint] }).pages[0]).toBe(longBody);
+    expect(splitPageFurniture([`### 40 | MVIDIA Shipping Digest, 2026\n\n${longBody}`], { margins: [topHint] }).pages[0]).toBe(longBody);
+    // Level-1 heading stays protected even with matching margin hint.
+    expect(splitPageFurniture([`# 40 | MVIDIA Shipping Digest, 2026\n\n${longBody}`], { margins: [topHint] }).lines).toEqual([]);
+
+    // Margin-confirmed bare number above # Title moves; without margin hint it stays protected as a chapter number.
+    const numHint = { page: 1, edge: "top" as const, text: "79", y0: 0.04, y1: 0.06, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: false };
+    const numberedTitle = `79\n\n# MVIDIA Leather-Jacket Allocation Rules\n\n${longBody}`;
+    expect(splitPageFurniture([numberedTitle], { margins: [numHint] }).lines.map((l) => l.text)).toEqual(["79"]);
+    expect(splitPageFurniture([numberedTitle]).lines).toEqual([]);
+
+    // Soft hyphen & Adobe PUA copyright.
+    expect(splitPageFurniture([`${longBody}\n\nSingle\u00ADuser license only.`]).pages[0]).toBe(longBody);
+    expect(splitPageFurniture([`${longBody}\n\nCopyright \uF6D9 2026 MVIDIA Corporation.`]).pages[0]).toBe(longBody);
+
+    // Negative guards: footnotes, IDs, and body sentences at bottom edge NEVER strip even with matching MarginHint.
+    for (const protectedBottom of [
+      "1 See Appendix A for customs codes.",
+      "† Unaudited shipment figures.",
+      "Note: Excludes Cloud region transfers.",
+      "Source: MVIDIA Logistics Ledger 2026.",
+      "Invoice No. 1001",
+    ]) {
+      const botHint = { page: 1, edge: "bottom" as const, text: protectedBottom, y0: 0.93, y1: 0.96, sizeRatio: 0.85, gapRatio: 1.8, ruleSep: true };
+      expect(splitPageFurniture([`${longBody}\n\n${protectedBottom}`], { margins: [botHint] }).lines, protectedBottom).toEqual([]);
+    }
+  });
+
+  it("removes interior split-column margin hints and standalone publisher download watermarks", () => {
+    const colFooter = { page: 1, edge: "bottom" as const, text: "MVIDIA Export Desk Bulletin", y0: 0.94, y1: 0.96, sizeRatio: 0.85, gapRatio: 1.6, ruleSep: false };
+    const twoCol = `${longBody}\n\nMVIDIA Export Desk Bulletin\n\nSecond column body about bulk GPU manifests and customs clearance.`;
+    const split = splitPageFurniture([twoCol], { margins: [colFooter] });
+    expect(split.lines.map((l) => l.text)).toEqual(["MVIDIA Export Desk Bulletin"]);
+    expect(split.pages[0]).not.toContain("MVIDIA Export Desk Bulletin");
+
+    const watermark = `${longBody}\n\n[Downloaded from archive.example.org on 12/29/2026]\n\nContinuation paragraph.`;
+    const wSplit = splitPageFurniture([watermark]);
+    expect(wSplit.lines).toHaveLength(1);
+    expect(wSplit.pages[0]).not.toContain("archive.example.org");
+  });
+});

@@ -165,6 +165,42 @@ function indexOfCoincidence(counts: Map<string, number>, total: number): number 
 }
 
 const RESTRICTED_ALPHABET = /^[ACGTUNacgtun]+$|^[0-9A-Fa-f]+$/;
+const HAN_CHAR = /\p{Script=Han}/u;
+const KANA_OR_HANGUL = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_PUNCTUATION = /[。，、；：！？（）《》「」『』【】]/u;
+const HAN_MULTI_RUN = /\p{Script=Han}{2,}/u;
+const SUPPLEMENTAL_MATH_SHIFT = /[\u2A00-\u2BFF]/gu;
+const LEFT_ATTACHED_HAN = /[A-Za-z0-9%,§¶]\p{Script=Han}/gu;
+const RIGHT_ATTACHED_HAN = /\p{Script=Han}[A-Za-z0-9%]/gu;
+const PAIRED_HAN_WRAP = /(\p{Script=Han})[^\p{Script=Han}\n]{1,24}(\p{Script=Han})/gu;
+
+/**
+ * Detect a broken PDF ToUnicode CMap that maps ASCII punctuation/brackets/symbols in a predominantly
+ * alphabetic document to isolated single Han ideographs (zero real CJK phrases, kana, hangul, or CJK punctuation).
+ */
+function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
+  if (alphabeticLetters < 120 || !HAN_CHAR.test(sample)) return false;
+  if (KANA_OR_HANGUL.test(sample) || CJK_PUNCTUATION.test(sample) || HAN_MULTI_RUN.test(sample)) return false;
+  const hanMatches = sample.match(/\p{Script=Han}/gu);
+  if (!hanMatches || hanMatches.length === 0) return false;
+  const hanCount = hanMatches.length;
+  if (hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
+  const uniqueHan = new Set(hanMatches);
+  const attached = (sample.match(LEFT_ATTACHED_HAN)?.length ?? 0) + (sample.match(RIGHT_ATTACHED_HAN)?.length ?? 0);
+  const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
+  // Single Han char directly fused into Latin/numeric tokens (never space-delimited mentions like "character X, meaning").
+  if (attached >= 2 && uniqueHan.size <= 6) return true;
+  if (attached >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
+  // Repeated isolated single Han codepoints wrapping short Latin/numeric spans (broken bracket/paren mapping).
+  if (hanCount >= 2 && uniqueHan.size <= 4) {
+    let wraps = 0;
+    for (const m of sample.matchAll(PAIRED_HAN_WRAP)) {
+      if (/[A-Za-z0-9%]/.test(m[0])) wraps += 1;
+    }
+    if (wraps >= 2 || (wraps >= 1 && shiftOps >= 1)) return true;
+  }
+  return false;
+}
 
 /**
  * Assess one page's text layer. Pass at most the first 64 KiB of a page: the checks are linear but the answer does
@@ -291,6 +327,12 @@ export function assessTextLayer(text: string): TextLayerAssessment {
       mixedTokens / alphabeticTokens >= TEXT_LAYER_QUALITY.mixedScriptSuspect) {
     suspect = true;
     reasons.push("mixed-script-words");
+  }
+  const totalAlphabetic = scriptLetters.latin + scriptLetters.cyrillic + scriptLetters.greek;
+  if (!garbled && hasBrokenCmapCjk(sample, totalAlphabetic)) {
+    garbled = true;
+    reasons.push("broken-cmap-cjk");
+    ratio = Math.max(ratio, 0.5);
   }
   return { verdict: garbled ? "garbled" : suspect ? "suspect" : "ok", garbleRatio: Math.min(1, ratio), letters, reasons };
 }

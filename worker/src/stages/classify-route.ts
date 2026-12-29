@@ -4,7 +4,7 @@ import { discoverMixedRasterRegion, MAX_MIXED_RASTER_REGIONS, MIXED_RASTER_REGIO
 import { maxTableRegions, TABLE_PREVIEW_SIGNAL, TABLE_REGION_SIGNAL, tableRegionDocument, tableRegionReadsAllowed } from "../lib/table-region.js";
 import { smartestTablePageReads, smartestTableVisionAllowed } from "../lib/table-page-reader.js";
 import { isMathPage, MATH_PAGE_READ_REASON, TEXT_MATH_CHARS_MIN_BUCKET, TEXT_MATH_CHARS_SIGNAL, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
-import { isOcrLayerScan, OCR_LAYER_SCAN_MIN_COVERAGE, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
+import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerRescanCandidate, isOcrLayerScan, OCR_LAYER_SCAN_MIN_COVERAGE, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerVisionAllowed, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "../lib/ocr-layer-page-reader.js";
 import {
   adaptiveRoutingDecisionSurfaceSchema,
   adaptiveRoutingArtifactSchema,
@@ -656,16 +656,39 @@ function buildEvidencePages(
       const scanSignals = ocrLayerScan ? [OCR_LAYER_SCAN_SIGNAL] : [];
       // Its OCR layer reads as fragments: the OCR engine reads the scan again, upright (vision-extract scannedOcrPages).
       if (imageEvidence?.textLayer?.reasons?.includes(FRAGMENTARY_OCR_LAYER_REASON)) scanSignals.push(FRAGMENTARY_OCR_LAYER_SIGNAL);
+      // Targeted Auto rescan evidence for invisible OCR-layer scans with math, table, or OCR corruption.
+      if (ocrLayerScan && aligned && text.trim() && imageEvidence?.textLayer?.verdict !== "garbled"
+          && autoOcrLayerRescanCandidate(entry, text, layout?.encodings)) {
+        scanSignals.push(AUTO_OCR_LAYER_RESCAN_SIGNAL);
+      }
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
       const facts = layout?.encodings;
       if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && facts
           && !facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
-        if (facts.mathFlags.includes("raster-strips") || hasFlattenedMath(facts, text)) {
+        const unreadableMath = facts.math === "vision"
+          || facts.mathFlags.includes("raster-strips")
+          || facts.mathFlags.includes("glyph-outlines")
+          || facts.mathFlags.includes("type3-bitmap-font")
+          || (facts.mathFlags.includes("math-font-no-unicode") && mathCandidateText(text));
+        const hasTableFacts = facts.table !== "none" || facts.rasterTableCandidate;
+        if (unreadableMath || hasFlattenedMath(facts, text, { allowTables: true })) {
           scanSignals.push(RASTER_MATH_SIGNAL);
-        } else if (args.ocrRasterMath === "queued" && facts.table === "none" && !facts.rasterTableCandidate
-            && mathCandidateText(text) && (isMathPage(entry) || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
-              || (facts.math === "text" && /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text)))) {
-          scanSignals.push(OCR_EQUATION_SIGNAL);
+        } else if (args.ocrRasterMath === "queued" && mathCandidateText(text)) {
+          const strongDopplerMath = facts.mathGrid
+            || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
+            || facts.mathFlags.some((flag) => flag === "stacked-math" || flag === "math-matrix")
+            || (facts.math === "text" && (
+              /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text)
+              || /“[^”\n]{0,40}[`´]|[`´][^\n]{0,40}“/.test(text)
+            ));
+          const generalMath = !hasTableFacts && (
+            isMathPage(entry)
+            || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
+            || (facts.math === "text" && /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text))
+          );
+          if (strongDopplerMath || generalMath) {
+            scanSignals.push(OCR_EQUATION_SIGNAL);
+          }
         }
       }
       // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
@@ -904,21 +927,35 @@ function encodingTableSignal(encodings: PageEncodingRoute): string {
  * minus signs and comparisons. Preserve authored math, tables and code. Never infer math
  * from Greek prose, numeric columns or a handful of scientific units alone.
  */
-function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string): boolean {
-  return encodings.math === "text" && encodings.table === "none" && !encodings.rasterTableCandidate &&
-      encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math") &&
-      flattenedMath(nativeText);
+function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string, options: { allowTables?: boolean } = {}): boolean {
+  if (!options.allowTables && (encodings.table !== "none" || encodings.rasterTableCandidate || /<table\b|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(nativeText))) return false;
+  if (encodings.math !== "text" || !encodings.mathFlags.some(flag => flag === "text-math" || flag === "stacked-math" || flag === "plain-unicode-math")) return false;
+  // Strip HTML table tags (keeping cell text) only when Doppler already confirms math encodings on the page,
+  // so aligned equations wrapped in `<table>` still evaluate cleanly.
+  const scanText = options.allowTables && nativeText.includes("<table") ? nativeText.replace(/<\/?(?:table|thead|tbody|tfoot|tr|td|th)\b[^>]*>/gi, " ") : nativeText;
+  return flattenedMath(scanText);
+}
+
+function hasAuthoredMathOrCode(text: string): boolean {
+  // Fenced code blocks at line start.
+  if (/^[ \t]*(?:```|~~~)/m.test(text)) return true;
+  // Authored MathML or explicit LaTeX math environments/commands.
+  if (/<math\b|\\(?:begin\{(?:equation|align|gather|multline|eqnarray|math|displaymath)\*?\}|frac\b|sqrt\b)/i.test(text)) return true;
+  // Balanced LaTeX inline/display delimiters (requires matching close delimiter so set-difference `\` + `(` passes).
+  if (/\\\([^\n]{1,512}\\\)/.test(text) || /\\\[[\s\S]{1,1024}?\\\]/.test(text)) return true;
+  // Balanced display $$...$$ or paired inline $...$ containing math syntax (ignores currency like "$50" or lone "$").
+  if (/\$\$[^$]{1,1024}\$\$/.test(text)) return true;
+  if (/(?<![\\\d])\$(?![ \t\d])[^$\n]{1,256}(?<![ \t\\])\$(?!\d)/.test(text) && /\$[^$\n]*(?:[=^_]|\\[a-zA-Z]+|[a-zA-Z]\s*[+\-*/=<>])[^$\n]*\$|\$[a-zA-Z]\$/.test(text)) return true;
+  return false;
 }
 
 function mathCandidateText(text: string): boolean {
   if (!text || text.length > PAGE_SCAN_MAX_CHARS) return false;
-  // A Markdown link can escape a bracketed label. It is not an authored display
-  // equation. Ignore only short plain labels inside links for the delimiter check.
+  // A Markdown link can escape a bracketed label. Ignore short plain labels inside links for delimiter checks.
   const guarded = text.includes("\\[") ? text.replace(
     /(\[[^\[\]\\\n]{0,160})\\\[[a-zA-Z.-]{2,40}\\\](?=[^\[\]\\\n]{0,160}\]\()/g, "$1",
   ) : text;
-  if (/[$`]|~~~|<table\b|<math\b|\\(?:\(|\[|begin\b|frac\b|sqrt\b)|\|[ \t]*:?-{3,}:?[ \t]*\|/i.test(guarded)) return false;
-  return true;
+  return !hasAuthoredMathOrCode(guarded);
 }
 
 function flattenedMath(text: string): boolean {

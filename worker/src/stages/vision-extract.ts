@@ -9,10 +9,14 @@ import { recordPipelineTelemetry, withObservation } from "@docslurp/shared/obser
 import { isDocumentLevelFailure } from "../lib/document-failure.js";
 import { MAX_MIXED_RASTER_REGIONS, mixedRasterPixelCrop, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
 import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEscalation, recordShapeCheckOutcome, shapeCheckPaused, TABLE_ESCALATION_ORG_SHARE, tableEscalationPageCap, type CascadeReason } from "../lib/table-escalation.js";
-import { OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
+import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerScanReaderEnabled, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { MATH_PAGE_READ_REASON, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
+import { DOPPLER_FURNITURE_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
+import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
+import { furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitPageFurniture } from "../lib/page-furniture-split.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { sha256File } from "../sandbox/source-integrity.js";
 import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
@@ -96,7 +100,7 @@ import {
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { queuedMathReader, rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
-import { OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
+import { autoScanReaderAllows, OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
 import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
@@ -174,6 +178,8 @@ export interface VisionPageOutput {
   pageNumber: number;
   ocrRulings?: import("../lib/table-region.js").OcrPageRulings;
   rasterMathAgreement?: number;
+  /** Whether the GPU math reader's transcription of this page also contained an HTML or pipe table. */
+  rasterMathHasTable?: boolean;
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
   regionTableRebuilt?: true;
@@ -241,6 +247,11 @@ export interface LegacyPageHints {
    * writes from a page turned on its side or upside down.
    */
   scannedOcrPages?: ReadonlySet<number>;
+  /**
+   * Of `vmOcrPages`, pages whose existing text layer is readable prose (e.g. targeted OCR-layer rescans) that should
+   * only be replaced via the GPU page reader and never fall back to CPU OCR on reader unavailability.
+   */
+  readerOnlyOcrPages?: ReadonlySet<number>;
   /**
    * Pages authorized by table-leak signals alone (TABLE_LEAK_ONLY_SIGNAL): read under the guard's durable `table-rescue`
    * budget of tableLeakPageCap(pages) distinct pages per document, so retries and restarts cannot widen the cap.
@@ -944,12 +955,27 @@ export class VisionExtractStage implements Stage {
                   // page tasks always keep the hosted route they were planned on.
                   { hints: needsVision.hints, skips, pageReader: true, finalAttempt: true },
                 );
+                const deferredTableRegions = new Map(needsVision.regions ?? []);
                 if (needsVision.rasterMath?.size) {
-                  outputs.push(...await this.readRasterMath(state, document, [...needsVision.rasterMath], skips, signal));
+                  const mathOutputs = await this.readRasterMath(state, document, [...needsVision.rasterMath], skips, signal);
+                  outputs.push(...mathOutputs);
+                  // On born-digital text-table pages where the multimodal GPU math reader accepted formulas and saw NO
+                  // table on the page, Doppler's table was an equation/matrix false positive: skip the redundant hosted
+                  // table-region read. Otherwise (real table present, non-text inset, or math read rejected) keep the
+                  // table region so both table and math coexist cleanly.
+                  for (const mathOutput of mathOutputs) {
+                    const region = deferredTableRegions.get(mathOutput.pageNumber);
+                    if (region?.kind === "table" && region.source === "text" && mathOutput.rasterMathHasTable === false) {
+                      deferredTableRegions.delete(mathOutput.pageNumber);
+                    }
+                  }
                   outputs.sort((left, right) => left.pageNumber - right.pageNumber);
                 }
-                if (needsVision.regions?.size) {
-                  outputs.push(...await this.readMixedRasterRegions(state, document, selection, needsVision.regions, skips, signal));
+                if (deferredTableRegions.size) {
+                  for (const pageNumber of deferredTableRegions.keys()) {
+                    if (skips.get(pageNumber)?.outcome === "rejected") skips.delete(pageNumber);
+                  }
+                  outputs.push(...await this.readMixedRasterRegions(state, document, selection, deferredTableRegions, skips, signal));
                   outputs.sort((left, right) => left.pageNumber - right.pageNumber);
                 }
               }
@@ -1311,8 +1337,9 @@ export class VisionExtractStage implements Stage {
           skip("unverified-render");
           continue;
         }
-        const pageSize = await this.rasters.pageSizeForCrop(document, state.run.id, pageNumber, signal);
-        if (!pageSize) {
+        const isFullPdfTable = wholePageTableRegion(region) && sniffedPdf(document) && isWholeFrameRegion(region);
+        const pageSize = isFullPdfTable ? null : await this.rasters.pageSizeForCrop(document, state.run.id, pageNumber, signal);
+        if (!isFullPdfTable && !pageSize) {
           skip("unverified-render");
           continue;
         }
@@ -1320,7 +1347,9 @@ export class VisionExtractStage implements Stage {
         const crop = `${image}.region.png`;
         try {
           const facts = await readPngFileFacts(image);
-          const pixels = facts?.widthPx && facts.heightPx ? mixedRasterPixelCrop(region, pageSize, facts.widthPx, facts.heightPx) : null;
+          const pixels = isFullPdfTable
+            ? (facts?.widthPx && facts.heightPx ? { left: 0, top: 0, width: facts.widthPx, height: facts.heightPx } : null)
+            : (pageSize && facts?.widthPx && facts.heightPx ? mixedRasterPixelCrop(region, pageSize, facts.widthPx, facts.heightPx) : null);
           if (!pixels) {
             skip("unverified-render");
             continue;
@@ -1474,8 +1503,8 @@ export class VisionExtractStage implements Stage {
         // rows, except on a born-digital page (source `text`), whose own text-layer table it would replace: a scan's or an
         // image's alternative is its rows flattened into lines.
         const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
-          padShortRows: region.source !== "text",
-          ...(region.source === "text" && tables.length === 1 ? { sourceTables: () => htmlTables(existing) } : {}),
+          padShortRows: region.source !== "text" || !pageHoldsAnyTable(existing),
+          ...(region.source === "text" ? { sourceTables: () => htmlTables(existing) } : {}),
           // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
           onRefused: ({ reason, shape }) => console.log(`[table-region] document=${document.id} page=${pageNumber} ` +
             `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),
@@ -1836,8 +1865,35 @@ export class VisionExtractStage implements Stage {
         needed = needed && (selectedPages.length > 0 || regions.size > 0);
       }
     }
-    // Never put OCR-only math in a hosted page task or a Vision fallback. A dedicated read replaces
-    // an inferred text-table repair, which cannot recover equations from the page's image strips.
+    // Targeted Auto rescan of invisible OCR-layer scan pages carrying math, table, or OCR noise evidence.
+    // Routed whole-page through the Auto GPU scan reader; falls back to the embedded OCR layer if unavailable.
+    if (routingV2 && routing && pdf && transcription && ladderForbidsVision(state.run.pipeline)
+        && autoScanReaderAllows(state.run.pipeline, state.run.orgId) && autoOcrLayerScanReaderEnabled()
+        && this.visionAllowed_(state, document.id)) {
+      const selected = new Set(selectedPages);
+      const cap = ocrPageReaderMaxPages();
+      const rescanPages: number[] = [];
+      for (const page of routing.pages) {
+        if (rescanPages.length >= cap) break;
+        const n = page.pageNumber;
+        if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(AUTO_OCR_LAYER_RESCAN_SIGNAL)) continue;
+        rescanPages.push(n);
+        regions.delete(n);
+      }
+      if (rescanPages.length) {
+        selectedPages = [...selectedPages, ...rescanPages];
+        hints = {
+          ...hints,
+          vmOcrPages: new Set([...(hints.vmOcrPages ?? []), ...rescanPages]),
+          fallbackTextPages: new Set([...hints.fallbackTextPages, ...rescanPages]),
+          readerOnlyOcrPages: new Set([...(hints.readerOnlyOcrPages ?? []), ...rescanPages]),
+        };
+        if (!needed) reason = "auto-ocr-layer-rescan";
+        needed = true;
+      }
+    }
+    // Never put OCR-only math in a hosted page task or a Vision fallback. A dedicated read coexists
+    // with table regions (suppressing redundant text-table reads only when the GPU math read sees no table).
     const rasterMath = new Set<number>();
     if (routingV2 && routing && pdf && transcription && rasterMathReader(state) && this.visionAllowed_(state, document.id)) {
       const selected = new Set(selectedPages);
@@ -1849,14 +1905,12 @@ export class VisionExtractStage implements Stage {
         for (const page of routing.pages) {
           if (rasterMath.size >= limit) break;
           const n = page.pageNumber;
-          if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(signal)
-              || (regions.has(n) && regions.get(n)?.source !== "text")) continue;
-          regions.delete(n);
+          if (n > pageCount || selected.has(n) || ocrFailed.has(n) || !page.signals.includes(signal)) continue;
           rasterMath.add(n);
         }
       }
       if (rasterMath.size) {
-        selectedPages.push(...rasterMath);
+        selectedPages.push(...[...rasterMath].filter((page) => !selectedPages.includes(page)));
         reason = "ocr-raster-math";
         needed = true;
       }
@@ -2364,13 +2418,58 @@ export class VisionExtractStage implements Stage {
     signal?: AbortSignal,
     recogniserOnly = false,
     scanned: ReadonlySet<number> = new Set(),
+    readerOnly: ReadonlySet<number> = new Set(),
   ): Promise<VisionPageOutput[]> {
+    const outputs: VisionPageOutput[] = [];
+    let remaining = pages;
+    // For upright Auto PDF OCR rescues, try the GPU Auto scan reader first (matching extract-markdown's scan path)
+    // and fall back to VM `ocrDocument` only for unread pages that are not reader-only.
+    const uprightPages = pages.filter((page) => !scanned.has(page));
+    if (!recogniserOnly && uprightPages.length > 0 && autoScanReaderAllows(state.run.pipeline, state.run.orgId)) {
+      const started = Date.now();
+      let batch: Awaited<ReturnType<typeof readAutoPdfScanBatch>> | null = null;
+      try {
+        await authorizeOcrRead(state, document.id, uprightPages.length, "pdf-batch");
+        batch = await readAutoPdfScanBatch({
+          state, document, pages: uprightPages, rasters: this.rasters, storage: this.storage, runner: this.runner, signal,
+        });
+      } catch (error) {
+        rethrowIfTeardown(error);
+        if (signal?.aborted) throw error;
+        console.warn(`[ocr] mixed-scan-reader-fallback document=${document.id} pages=${uprightPages.join(",")}: ${formatLogError(error)}`);
+      }
+      if (batch?.pages.length) {
+        const latencyMs = Date.now() - started;
+        const readByReader = new Set<number>();
+        for (const page of batch.pages) {
+          if (!uprightPages.includes(page.pageNumber) || !ocrPageHasWords(page.text)) continue;
+          readByReader.add(page.pageNumber);
+          outputs.push({
+            pageNumber: page.pageNumber, runtime: "ocr-vm", model: "page-ocr", prompt: "", baseUrl: null,
+            reader: page.reader,
+            latencyMs: Math.round(latencyMs / Math.max(1, batch.pages.length)),
+            inputTokens: 0, outputTokens: 0, usageSource: "ocr-ledger",
+            fallbackUsed: false, fallbackReason: null, text: page.text, costCents: 0,
+          });
+        }
+        remaining = pages.filter((page) => !readByReader.has(page));
+      }
+    }
+    if (readerOnly.size > 0) {
+      for (const page of remaining) {
+        if (readerOnly.has(page)) skip(page, "failed");
+      }
+      remaining = remaining.filter((page) => !readerOnly.has(page));
+    }
+    if (!remaining.length) {
+      console.log(`[ocr] mixed-scan-pages document=${document.id} read=${outputs.length}/${pages.length} boundary=page-reader`);
+      return outputs;
+    }
     const source = await this.rasters.sourcePath(document);
     const hostedReader = recogniserOnly ? null : createHostedOcrReader({ state, cfg: this.cfg, runner: this.runner });
-    const outputs: VisionPageOutput[] = [];
     const jobs: Array<{ pdfShape: "mixed" | "scanned"; batch: number[] }> = [];
     for (const pdfShape of ["mixed", "scanned"] as const) {
-      const group = pages.filter((page) => scanned.has(page) === (pdfShape === "scanned"));
+      const group = remaining.filter((page) => scanned.has(page) === (pdfShape === "scanned"));
       for (let start = 0; start < group.length; start += OCR_PDF_BATCH_PAGES) jobs.push({ pdfShape, batch: group.slice(start, start + OCR_PDF_BATCH_PAGES) });
     }
     for (const { pdfShape, batch } of jobs) {
@@ -2602,7 +2701,7 @@ export class VisionExtractStage implements Stage {
     const engineReads = engineMode === "vm" || (engineMode === "local" && ladderForbidsVision(state.run.pipeline));
     const vmOcr = engineReads && document.mimeType === "application/pdf" ? missing.filter((page) => hints.vmOcrPages?.has(page)) : [];
     if (vmOcr.length > 0) {
-      completed.push(...await this.readPagesWithVmOcr(state, document, vmOcr, skip, signal, false, hints.scannedOcrPages));
+      completed.push(...await this.readPagesWithVmOcr(state, document, vmOcr, skip, signal, false, hints.scannedOcrPages, hints.readerOnlyOcrPages));
       const rest = missing.filter((page) => !vmOcr.includes(page));
       if (rest.length === 0) return completed.sort((a, b) => a.pageNumber - b.pageNumber);
       missing.splice(0, missing.length, ...rest);
@@ -2959,7 +3058,7 @@ export class VisionExtractStage implements Stage {
     try {
       const admitted = await this.admitMathReaderPages(state, document, pages.filter(n => native.get(n)?.trim()), gates);
       if (!admitted.length) return [];
-      const formulas = new Map<number, { text: string; agreement: number }>();
+      const formulas = new Map<number, { text: string; agreement: number; hasTable: boolean }>();
       const read = await this.readPagesWithPageReader(state, document, provider, admitted, signal, undefined, {
         metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: !queuedMathReader(),
         acceptsText: (text, page) => {
@@ -2972,7 +3071,7 @@ export class VisionExtractStage implements Stage {
       for (const output of read.outputs) skips.delete(output.pageNumber);
       return read.outputs.map((output) => {
         const math = formulas.get(output.pageNumber)!;
-        return { ...output, rasterMathAgreement: math.agreement, text: math.text };
+        return { ...output, rasterMathAgreement: math.agreement, rasterMathHasTable: math.hasTable, text: math.text };
       });
     } finally {
       // No hosted retry. Even a discarded transcription counts toward the durable distinct-page limit.
@@ -4134,7 +4233,19 @@ export class VisionExtractStage implements Stage {
     const rejectedVision: CanonicalReconciliationDecision[] = [];
     const pageText = (pageNumber: number) => canonicalDocument.blocks.filter((block) => block.pageNumber === pageNumber)
       .map((block) => block.text).join("\n\n");
+    // Compose coexisting table-region + raster-math outputs for the same page into ONE replacement so
+    // `reconcileCanonicalArtifacts` (`selectBestReplacementPerPage`) never silently drops either.
+    const rasterMathByPage = new Map<number, VisionPageOutput>();
+    const tableOutputPages = new Set<number>();
     for (const output of outputs) {
+      if (output.rasterMathAgreement !== undefined && !output.mixedRasterRegion && output.caption === undefined) {
+        rasterMathByPage.set(output.pageNumber, output);
+      } else if (output.mixedRasterRegion?.kind === "table" && htmlTables(output.text).length > 0) {
+        tableOutputPages.add(output.pageNumber);
+      }
+    }
+    for (const output of outputs) {
+      if (output.rasterMathAgreement !== undefined && !output.mixedRasterRegion && tableOutputPages.has(output.pageNumber)) continue;
       const pageEvidence = routingByPage.get(output.pageNumber);
       // Routed outputs can contain native prose, tables and specialist reads
       // together. Only a dedicated image description is an appended caption.
@@ -4144,6 +4255,7 @@ export class VisionExtractStage implements Stage {
         ? "**Image description:** " + escapeMarkdownText(output.text.replace(/\s+/gu, " ").trim())
         : output.text;
       let append = output.rasterMathAgreement !== undefined || output.mixedRasterRegion !== undefined;
+      let composedMath: VisionPageOutput | undefined;
       if (output.mixedRasterRegion?.kind === "table") {
         const existing = pageText(output.pageNumber);
         // The read's tables are the ones its acceptance kept (new to the page, rebuilt in the VM): placed as they are.
@@ -4159,8 +4271,24 @@ export class VisionExtractStage implements Stage {
           markdown = replaceTextLayerTables(existing, tables);
           append = false;
         }
+        const pairedMath = rasterMathByPage.get(output.pageNumber);
+        if (pairedMath && pairedMath.text.trim()) {
+          composedMath = pairedMath;
+          if (append && existing.trim()) {
+            markdown = `${existing.trimEnd()}\n\n${tables.join("\n\n")}\n\n${pairedMath.text}`;
+            append = false;
+          } else {
+            markdown = `${markdown.trimEnd()}\n\n${pairedMath.text}`;
+          }
+        }
       }
       if (output.tableDescription) markdown += "\n\n**Image description:** " + escapeMarkdownText(output.tableDescription);
+      const baseConfidence = output.rasterMathAgreement ?? (output.mixedRasterRegion?.kind === "table"
+        ? Math.max(pageEvidence?.confidence ?? 0, pageEvidence?.ocrDecision?.confidence ?? 0)
+        : pageEvidence?.confidence ?? 0);
+      const baseReason = output.fallbackReason?.startsWith("smartest-") ? output.fallbackReason : pageEvidence
+        ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
+        : "missing-page-triage-evidence";
       const replacement: CanonicalPageReplacement = {
         pageNumber: output.pageNumber,
         markdown,
@@ -4171,13 +4299,9 @@ export class VisionExtractStage implements Stage {
           model: output.model,
           // A table region's read is scoped by its own routing decision (classify-route's scoped read): its confidence is
           // that decision's, not the page route's, so Fastest's replacement gate weighs the evidence that asked for it.
-          confidence: output.rasterMathAgreement ?? (output.mixedRasterRegion?.kind === "table"
-            ? Math.max(pageEvidence?.confidence ?? 0, pageEvidence?.ocrDecision?.confidence ?? 0)
-            : pageEvidence?.confidence ?? 0),
-          confidenceBasis: output.rasterMathAgreement !== undefined ? "specialist" : "page-triage",
-          reason: output.fallbackReason?.startsWith("smartest-") ? output.fallbackReason : pageEvidence
-            ? `${pageEvidence.route}:${pageEvidence.signals.join(",") || "selected"}`
-            : "missing-page-triage-evidence",
+          confidence: composedMath ? Math.max(baseConfidence, composedMath.rasterMathAgreement ?? 0) : baseConfidence,
+          confidenceBasis: (output.rasterMathAgreement !== undefined || composedMath) ? "specialist" : "page-triage",
+          reason: composedMath ? `${baseReason}+ocr-raster-math` : baseReason,
           artifactUri: visionArtifactUri,
         },
       };
@@ -4224,11 +4348,66 @@ export class VisionExtractStage implements Stage {
       }
     }
     const restoredPages = new Set(restored.map((replacement) => replacement.pageNumber));
+    const finalReplacements = [...replacements.filter((replacement) => !restoredPages.has(replacement.pageNumber)), ...restored];
+    // Split printed page numbers, attribution lines and margin furniture from whole-page PDF replacements
+    // (preserving every moved line atomically in furniture.jsonl before updating body Markdown; disabled under PII policies).
+    if (document.mimeType === "application/pdf" && !state.run.pipeline.piiPolicy?.enabled && pageFurnitureSplitEnabled()) {
+      const wholePageReplacements = finalReplacements.filter((r) => !r.append && r.markdown.trim().length > 0);
+      if (wholePageReplacements.length > 0) {
+        const pageCount = Math.max(1, canonicalDocument.stats.pageCount);
+        const furnitureUri = state.artifactLedger.readDocument(document.id, DOPPLER_FURNITURE_SLOT);
+        let baseFurniture: import("../lib/doppler-furniture.js").DopplerFurnitureDocument | undefined;
+        if (furnitureUri) {
+          const furnitureKey = keyFromStorageUri(furnitureUri, this.storage.bucket);
+          if (furnitureKey) {
+            try {
+              const raw = (await this.storage.getBytes(furnitureKey, { maxBytes: dopplerFurnitureByteBudget(pageCount) })).toString("utf8");
+              const parsed = parseDopplerFurniture(raw, { pageCount });
+              if (parsed.ok) baseFurniture = parsed.furniture;
+            } catch {
+              // Keep body untouched on furniture read failure.
+            }
+          }
+        }
+        const budgetByPage = furnitureBudgetByPage(baseFurniture);
+        let remainingTotal = furnitureBudgetTotal(baseFurniture);
+        const movedLines: import("../lib/page-furniture-split.js").PageFurnitureLine[] = [];
+        const updatedBodies = new Map<CanonicalPageReplacement, string>();
+        for (const replacement of wholePageReplacements) {
+          const pageBudget = Math.min(remainingTotal, budgetByPage(replacement.pageNumber));
+          if (pageBudget <= 0) continue;
+          const margins = pageCount === 1 && !baseFurniture?.marginsTruncated && baseFurniture?.margins ? baseFurniture.margins : undefined;
+          const split = splitPageFurniture([replacement.markdown], {
+            maxLinesPerPage: pageBudget, maxLines: remainingTotal,
+            ...(margins ? { margins } : {}),
+          });
+          if (!split.lines.length) continue;
+          const renumbered = split.lines.map((line) => ({ ...line, page: replacement.pageNumber }));
+          movedLines.push(...renumbered);
+          remainingTotal -= renumbered.length;
+          updatedBodies.set(replacement, split.pages[0]!);
+        }
+        if (movedLines.length > 0) {
+          const merged = mergeSplitFurniture(baseFurniture, movedLines, pageCount);
+          if (merged) {
+            const storageKey = dopplerFolderKey(document, state.run.id, "furniture");
+            try {
+              await this.storage.putBytes(storageKey, Buffer.from(dopplerFurnitureJsonl(merged), "utf8"), "application/x-ndjson; charset=utf-8");
+              state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, this.storage.uri(storageKey));
+              for (const [replacement, body] of updatedBodies) replacement.markdown = body;
+            } catch (error) {
+              rethrowIfTeardown(error);
+              console.warn(`[vision-extract] post-reconcile furniture not stored document=${document.id}: ${formatLogError(error)}`);
+            }
+          }
+        }
+      }
+    }
     const reconciled = reconcileCanonicalArtifacts({
       canonicalDocument,
       extractionContract: contract,
       minimumConfidence: ladderSkipsOcr(state.run.pipeline) ? 0 : undefined,
-      replacements: [...replacements.filter((replacement) => !restoredPages.has(replacement.pageNumber)), ...restored],
+      replacements: finalReplacements,
     });
     reconciled.decisions.push(...rejectedVision);
 

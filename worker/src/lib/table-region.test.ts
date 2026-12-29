@@ -5,7 +5,7 @@ import { readCompleted } from "../pipeline/usage-ledger.js";
 import type { DopplerPageFacts } from "./doppler-page-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
-  discoverTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
+  discoverTableRegion, leakedTextTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
   placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
@@ -409,14 +409,17 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(textTableRegion(facts({ tableLayout: { ...facts().tableLayout, ruledGrids: 1, untrustedTables: 1 } }))).toEqual(whole);
   });
 
-  it("leaves pages with no text-layer table, unknown layout, scans and untrusted frames alone", () => {
+  it("leaves pages with no text-layer table, unknown layout, scans and missing geometry alone, while allowing rotated/cropped whole-page frames", () => {
     expect(textTableRegion(facts())).toBeNull();
     expect(textTableRegion(facts({ tableLayout: undefined }))).toBeNull();
     const table = { tableLayout: { ...facts().tableLayout, whitespaceTables: 1 } };
     expect(textTableRegion(facts({ ...table, images: { ...facts().images!, scan: "single" } }))).toBeNull();
     expect(textTableRegion(facts({ ...table, images: undefined }))).toBeNull();
     expect(textTableRegion(facts({ ...table, failed: true }))).toBeNull();
-    expect(textTableRegion(facts({ ...table, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 } }))).toBeNull();
+    expect(textTableRegion(facts({ ...table, geometry: undefined }))).toBeNull();
+    // Whole-page table reads do not crop coordinates, so rotated and CropBox pages are valid.
+    expect(textTableRegion(facts({ ...table, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 } }))).toEqual(whole);
+    expect(textTableRegion(facts({ ...table, geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1, cropBox: [10, 10, 600, 780] } }))).toEqual(whole);
   });
 
   it("is on unless DOCSLURP_AUTO_TEXT_TABLE_READS turns it off", () => {
@@ -456,6 +459,20 @@ describe("born-digital text-layer tables (Auto)", () => {
 
   it("returns the page unchanged for a read with no table", () => {
     expect(replaceTextLayerTables("Text only.", [])).toBe("Text only.");
+  });
+
+  it("detects leaked born-digital tables when text holds no table markup and replaces noisy native tables at 0.65 overlap", () => {
+    const flattened = "Quarterly GPU Allocation\nRegion Q1 Q2 Q3\nNorth 100 120 140\nSouth 80 90 110\nWest 70 75 85\nSummary.";
+    expect(leakedTextTableRegion(facts(), flattened)).toEqual(whole);
+    expect(leakedTextTableRegion(facts(), "<table><tr><td>A</td><td>1</td></tr></table>")).toBeNull();
+    expect(leakedTextTableRegion(facts({ tableFlags: ["booktabs"] }), "Short table title without markup")).toEqual(whole);
+
+    const noisyNative = "<table><tr><td>Customer</td><td>Q1</td><td>Q2</td><td>Notes</td></tr>" +
+      "<tr><td>North</td><td>1,200</td><td>1,340</td><td>extra1</td></tr>" +
+      "<tr><td>South</td><td>980</td><td>1,010</td><td>extra2</td></tr></table>";
+    const replaced = replaceTextLayerTables(`Intro\n\n${noisyNative}\n\nOutro`, [read]);
+    expect(replaced).toContain(read);
+    expect(replaced.match(/<table/g)?.length).toBe(1);
   });
 
   it("drops the text layer's leftovers of a replaced table: split header lines above, a totals line below", () => {

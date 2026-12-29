@@ -853,4 +853,51 @@ describe("raster math on the OCR rung", () => {
     expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "rejected", fallbackText: true });
     expect(h.hosted).toEqual([]);
   });
+
+  it("corroborates math-dense pages, preserves inequalities while blocking HTML tags, and coexists with table regions", () => {
+    // High math density (~70% flattened math tokens, intact English prose words): previously rejected by symmetric tokenF1 < 0.6.
+    const denseNative = [
+      "Theorem 1. Consider the MVIDIA thermal equilibrium model across warehouse racks.",
+      "a_1 + b_1 = c_1, a_2 + b_2 = c_2, d_1 / e_1 = f_1, g_1 * h_1 = k_1, p_1 + q_1 = r_1, s_1 + t_1 = u_1,",
+      "x_1 + x_2 + x_3 + x_4 + x_5 + x_6 + x_7 + x_8 = 0, y_1 + y_2 + y_3 + y_4 + y_5 = 1,",
+      "where every positive thermal coefficient satisfies eta > 0 and lambda < 1 under steady airflow.",
+    ].join(" ");
+    const denseRead = [
+      "Theorem 1. Consider the MVIDIA thermal equilibrium model across warehouse racks.",
+      "$$\\sum_{i=1}^{8} x_i = 0, \\quad \\eta > 0, \\quad \\lambda < 1$$",
+      "where every positive thermal coefficient satisfies $\\eta > 0$ and $\\lambda < 1$ under steady airflow.",
+    ].join(" ");
+    const rec = recoveredFormulas(denseNative, denseRead);
+    expect(rec).not.toBeNull();
+    expect(rec!.text).toContain("\\eta > 0");
+    expect(rec!.text).toContain("\\lambda < 1");
+    expect(rec!.hasTable).toBe(false);
+
+    // HTML tags inside formulas stay blocked even though bare `<` and `>` inequalities are allowed.
+    expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
+
+    // Table-bearing page with Doppler math encodings emits OCR_EQUATION_SIGNAL; plain business table does NOT.
+    const mathTableText = "MVIDIA GPU thermal derivation <table><tr><td>x_1 = y_1 + z_1</td></tr></table> where ∑ x_i = 0.";
+    const mathWithTable = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-math-table", filename: "MVIDIA-paper.pdf", text: mathTableText, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 16, tables: [], images: [], grids: [], tableCoverage: 0.2,
+        encodings: encodingRouteFromFlags(["text-math", "stacked-math"], ["whitespace"], false) }]]),
+    });
+    expect(mathWithTable.pages[0]?.signals.some((s) => s === RASTER_MATH_SIGNAL || s === OCR_EQUATION_SIGNAL)).toBe(true);
+
+    const bizTableText = "MVIDIA Quarterly Ledger <table><tr><td>Region</td><td>Units</td><td>Total = Sum</td></tr><tr><td>West</td><td>500</td><td>$1,200</td></tr></table>";
+    const bizTable = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-biz-table", filename: "MVIDIA-ledger.pdf", text: bizTableText, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 14, tables: [], images: [], grids: [], tableCoverage: 0.4,
+        encodings: encodingRouteFromFlags([], ["rule-grid"], false) }]]),
+    });
+    expect(bizTable.pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(bizTable.pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+  });
 });

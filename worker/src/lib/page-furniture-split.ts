@@ -68,7 +68,8 @@ export interface PageFurnitureSplitOptions {
 /** Non-empty lines at each edge that may be furniture. */
 const EDGE_LINES = 3;
 /** Longer lines are body text: never sliced, matched or stripped (bounds every regex below to short input). */
-export const MAX_LINE_CHARS = 200;
+export const MAX_LINE_CHARS = 360;
+const MAX_PLAIN_CHARS = 240;
 /** A bare page number moves only from a page whose remaining body has at least this many letters and digits. */
 const MIN_BODY_KEY_CHARS_FOR_BARE_NUMBER = 80;
 /** Running lines: the document needs this many pages, and a line must recur on this many of them... */
@@ -96,21 +97,28 @@ const BARE_NUMBER = /^\d{1,4}$/u;
 const BARE_ROMAN = /^[ivxlc]{1,7}$/u;
 /** A short footer that ends in a page label: "Schedule A (Form 990) 2022 Page 2". */
 const TRAILING_PAGE_LABEL = /^[^.!?]{1,100}\s(?:page|página|pagina|seite|strona|sida)\s+\d{1,4}(?:\s+(?:of|de|di|von|z)\s+\d{1,4})?$/iu;
+/** A short running line (at least two words/tokens) ending in "N of M": "MVIDIA Compliance Bulletin 5 of 15". */
+const TRAILING_N_OF_M = /^(?=\S+\s+\S+)[^.!?]{4,110}\s+\d{1,4}\s+(?:of|de|di|von|sur|z)\s+\d{1,4}$/iu;
 /** A reference to another page in running text ("see page 4", "continued on page 2"), never furniture. */
 const PAGE_REFERENCE = /\b(?:see|on|to|from|in|at|continued|cont\.|turn|this|that|next|previous|each|per|every)\s+(?:the\s+|this\s+|that\s+|next\s+|previous\s+)?(?:page|página|pagina|seite)\b/iu;
 /** A page word on a running line: its advancing number is the page's. */
 const PAGE_WORD = /(?:^|[^\p{L}])(?:page|pg|pp?\.|pag|pág|página|pagina|seite|strona|str\.|sida|sivu|blz|oldal|стр|страница)(?![\p{L}])/iu;
 /** Identifier labels: a number beside one is a document's own sequence (order, invoice, case), never the page's. */
 const ID_LABEL = /(?:^|[^\p{L}])(?:invoice|inv|order|po|p\.o\.|ref|reference|id|no|nr|number|num|receipt|account|acct|case|ticket|item|sku|serial|lot|batch|shipment|manifest|claim|policy|contract|bill|statement|record|file)(?![\p{L}])|#|№/iu;
+/** Bottom-edge footnotes and table notes that must never be stripped as margin furniture. */
+const FOOTNOTE_OR_NOTE = /^(?:(?:\d{1,3}|[†‡§*#])\s+\p{L}|(?:note|notes|source|sources|footnote|legend)\s*[:.])/iu;
 
 const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /^downloaded (?:from|by|on|at)\b/iu,
+  /(?:^|[\s([\-–—])downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b)).{0,140}\b(?:on|at)\s+\d/iu,
   /^(?:please )?cite this (?:article|paper|chapter|document|publication)\b/iu,
+  /\b(?:please )?cite this (?:article|paper|chapter|document|publication)\s+(?:as|in press as)\b/iu,
   /^(?:e-?|print |online |digital )?issn\b/iu,
   /^isbn\b/iu,
   /\bsingle[- ]user licen[cs]e only\b/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
 ];
+const INTERIOR_WATERMARK = /(?:^|[\s([\-–—])downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b)).{0,140}\b(?:on|at)\b|\bsingle[- ]user licen[cs]e only\b/iu;
 /** Bottom edge only: alone at a page's top these are as often a citation or a cover line as furniture. */
 const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
   /^(?:vol\.?|volume)\s*\d{1,4}\s*[,.;]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
@@ -198,6 +206,43 @@ function edgeCandidates(text: string, edge: DopplerFurnitureEdge): Candidate[] {
 const STRUCTURAL_START = /^(?:#{1,6}(?:\s|$)|[|<>]|!\[|\$\$|\\\[|\\\(|```|~~~)/u;
 const LIST_ITEM = /^(?:[-*+•]|\d{1,9}[.)])(?:\s|$)/u;
 const INLINE_MATH = /\$[^$]{1,200}\$/u;
+const PIPE_TABLE_SEP = /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*$/u;
+
+/** Linearly replace `[label](url)` Markdown links with `label` on short bounded lines. */
+function unwrapMarkdownLinks(raw: string): string {
+  if (!raw.includes("](")) return raw;
+  let out = "";
+  let pos = 0;
+  while (pos < raw.length) {
+    const open = raw.indexOf("[", pos);
+    if (open === -1) { out += raw.slice(pos); break; }
+    const mid = raw.indexOf("](", open + 1);
+    if (mid === -1) { out += raw.slice(pos); break; }
+    const close = raw.indexOf(")", mid + 2);
+    if (close === -1) { out += raw.slice(pos); break; }
+    out += raw.slice(pos, open) + raw.slice(open + 1, mid);
+    pos = close + 1;
+  }
+  return out;
+}
+
+/** Whether a line containing `|` is part of a real Markdown pipe table (outer pipe or adjacent pipe/separator row). */
+function isPipeTableLine(text: string, candidate: Candidate): boolean {
+  const line = candidate.raw;
+  if (!line || !line.includes("|")) return false;
+  if (line.startsWith("|") || PIPE_TABLE_SEP.test(line)) return true;
+  for (const step of [-1, 1] as const) {
+    const from = step === 1 ? candidate.end + 1 : candidate.start - 1;
+    if (from < 0 || from > text.length) continue;
+    for (const span of linesFrom(text, from, step)) {
+      if (isBlank(text, span)) continue;
+      const neighbor = candidateOf(text, span).raw;
+      if (neighbor !== null && (neighbor.includes("|") || PIPE_TABLE_SEP.test(neighbor))) return true;
+      break;
+    }
+  }
+  return false;
+}
 
 /** Body content that never moves, whatever its text: checked before any furniture rule. */
 function isStructural(candidate: Candidate): boolean {
@@ -211,6 +256,29 @@ function isStructural(candidate: Candidate): boolean {
   if (INLINE_MATH.test(line)) return true;
   // A list item ("- 42", "* note", "1. Scope"), unless the whole line is a dashed page number ("- 12 -").
   return LIST_ITEM.test(line) && !DASHED_NUMBER.test(line);
+}
+
+/**
+ * Whether a line that failed `isStructural` due to a sub-heading (`##`..`######`), an auto-linked URL (`[...](...)`),
+ * or an isolated visual `|` divider (not a real pipe table) may still be checked strictly against physical Doppler
+ * margin hints (never level-1 `# ` titles, never real pipe tables, code, or math).
+ */
+function marginBypassPlain(text: string, candidate: Candidate): { plain: string; isSubHeading: boolean } | null {
+  const line = candidate.raw;
+  if (line === null || candidate.indented || isSetextHeading(text, candidate)) return null;
+  if (/^(?:[|<>]|!\[|\$\$|\\\[|\\\(|```|~~~)/u.test(line)) return null;
+  if (line.includes("|") && isPipeTableLine(text, candidate)) return null;
+  if (INLINE_MATH.test(line) || (LIST_ITEM.test(line) && !DASHED_NUMBER.test(line))) return null;
+  // Level-1 `# ` headings are document titles and stay unconditionally protected.
+  if (/^#(?:\s|$)/u.test(line)) return null;
+  const isSubHeading = /^#{2,6}\s+/u.test(line);
+  const hasLink = line.includes("](");
+  const hasIsolatedPipe = line.includes("|");
+  if (!isSubHeading && !hasLink && !hasIsolatedPipe) return null;
+  const stripped = isSubHeading ? line.replace(/^#{2,6}\s+/u, "") : line;
+  const unwrapped = unwrapMarkdownLinks(stripped);
+  const plain = plainOf(unwrapped);
+  return plain ? { plain, isSubHeading } : null;
 }
 
 /**
@@ -253,7 +321,9 @@ function isHeadingLine(line: string): boolean {
 /** The line as printed: emphasis and list markers removed. Only ever called on a line of at most MAX_LINE_CHARS. */
 function plainOf(raw: string): string {
   if (raw.length > MAX_LINE_CHARS) return "";
-  return stripMarkdownMarkers(raw).replace(/\s+/gu, " ").trim();
+  const cleaned = raw.replace(/\u00ad/gu, "-").replace(/\uf6d9/gu, "©");
+  const plain = stripMarkdownMarkers(cleaned).replace(/\s+/gu, " ").trim();
+  return plain.length > MAX_PLAIN_CHARS ? "" : plain;
 }
 
 function romanValue(token: string): number | null {
@@ -277,6 +347,7 @@ function pageLabelKind(plain: string): "labelled" | "bare" | null {
   if (PAGE_LABEL.test(plain) || DASHED_NUMBER.test(plain)) return "labelled";
   // "Order 901 Page 1" is the order's line (one order a page), not the page's footer.
   if (TRAILING_PAGE_LABEL.test(plain) && !PAGE_REFERENCE.test(plain) && !ID_LABEL.test(plain)) return "labelled";
+  if (TRAILING_N_OF_M.test(plain) && !PAGE_REFERENCE.test(plain) && !ID_LABEL.test(plain)) return "labelled";
   // "1/2" or "3 of 40" without a page word is a fraction, a ratio or a count: never a page label.
   if (BARE_NUMBER.test(plain)) {
     const value = Number.parseInt(plain, 10);
@@ -486,6 +557,7 @@ function isRunning(plain: string, edge: DopplerFurnitureEdge, page: number, runn
 interface Removal extends Span {
   line: PageFurnitureLine;
   bare: boolean;
+  marginConfirmed?: boolean;
 }
 
 /**
@@ -548,8 +620,9 @@ function bareNumberIsValue(text: string, number: Removal, removed: ReadonlyMap<n
     if (isFigure(plain)) return true;
     // Other furniture between the number and the body (a running footer) is skipped.
     if (removed.has(span.start)) continue;
-    // A number set just above a heading is that heading's chapter or section number.
-    if (number.line.edge === "top" && isHeadingLine(line)) return true;
+    // A number set just above a heading is that heading's chapter or section number, unless Doppler's
+    // physical margin geometry explicitly confirmed it sits in the top margin band.
+    if (number.line.edge === "top" && isHeadingLine(line) && !number.marginConfirmed) return true;
     return plain.length <= 40 && VALUE_LABEL.test(plain);
   }
   return false;
@@ -593,16 +666,71 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
   const running = runningKeys(pages.map(normalized), fences);
   const perPage = options.maxLinesPerPage ?? DEFAULT_MAX_LINES_PER_PAGE;
   let budget = Math.max(0, options.maxLines ?? Number.POSITIVE_INFINITY);
-  // A single page cannot establish repetition. Require an isolated, small line
-  // near the physical edge and an exact match at the same Markdown edge.
+  // A single page cannot establish repetition. Require isolated, small line(s) near the physical edge
+  // whose furnitureKey covers 100% of the candidate line (zero leftover body characters), while protecting
+  // identifiers, footnotes, legal clauses, figures (except bare page numbers) and prose sentences.
   const margins = pages.length === 1 ? [...(options.margins ?? [])] : [];
-  function consumeMargin(plain: string, edge: DopplerFurnitureEdge): boolean {
-    if (!margins.length || isFigure(plain) || VALUE_LABEL.test(plain)) return false;
-    const key = plain.normalize("NFKC");
-    const index = margins.findIndex((m) => m.page === 1 && m.edge === edge && m.text === key &&
-      (edge === "top" ? m.y1 <= 0.1 : m.y0 >= 0.9) && m.sizeRatio <= 1 && (m.ruleSep || m.gapRatio >= 1.5));
-    if (index < 0) return false;
-    margins.splice(index, 1);
+  function isQualifiedMargin(m: MarginHint, edge: DopplerFurnitureEdge, maxSizeOverride?: number): boolean {
+    if (m.page !== 1 || m.edge !== edge) return false;
+    const inPrimary = edge === "top" ? m.y1 <= 0.1 : m.y0 >= 0.9;
+    const inExtended = edge === "top" ? m.y1 <= 0.12 : m.y0 >= 0.88;
+    if (inPrimary) {
+      const cap = maxSizeOverride ?? 1.1;
+      return m.sizeRatio <= cap && (m.ruleSep || m.gapRatio >= 1.1);
+    }
+    if (inExtended) {
+      const cap = Math.min(maxSizeOverride ?? 1.0, 1.0);
+      return m.sizeRatio <= cap && (m.ruleSep || m.gapRatio >= 1.5);
+    }
+    return false;
+  }
+  function isProtectedFromMarginStrip(plain: string, edge: DopplerFurnitureEdge, allowBareNumber: boolean): boolean {
+    if (VALUE_LABEL.test(plain) || ID_LABEL.test(plain)) return true;
+    if (isFigure(plain) && !(allowBareNumber && pageLabelKind(plain) === "bare")) return true;
+    if (edge === "bottom" && FOOTNOTE_OR_NOTE.test(plain)) return true;
+    if (ENUMERATED_CLAUSE.test(plain)) return true;
+    if (!isAttribution(plain, edge) && repeatsAsBody(plain)) return true;
+    return false;
+  }
+  function consumeMarginCover(
+    plain: string,
+    edge: DopplerFurnitureEdge,
+    opts: { allowBareNumber?: boolean; maxSizeRatio?: number } = {},
+  ): boolean {
+    if (!margins.length || isProtectedFromMarginStrip(plain, edge, opts.allowBareNumber === true)) return false;
+    const targetKey = furnitureKey(plain);
+    if (!targetKey) return false;
+    const pool: Array<{ idx: number; key: string }> = [];
+    for (let idx = 0; idx < margins.length; idx += 1) {
+      const m = margins[idx]!;
+      if (!isQualifiedMargin(m, edge, opts.maxSizeRatio)) continue;
+      const mKey = furnitureKey(m.text.normalize("NFKC"));
+      if (!mKey) continue;
+      if (mKey === targetKey) {
+        margins.splice(idx, 1);
+        return true;
+      }
+      if (mKey.length < targetKey.length && targetKey.includes(mKey)) {
+        pool.push({ idx, key: mKey });
+      }
+    }
+    if (pool.length < 2) return false;
+    // Bounded exact-cover DFS (at most 8 hints/page, depth <= 4): consumes 100% of targetKey with zero body residue.
+    const used: number[] = [];
+    const dfs = (offset: number, depth: number): boolean => {
+      if (offset === targetKey.length) return used.length >= 2;
+      if (depth >= 4) return false;
+      for (const item of pool) {
+        if (used.includes(item.idx)) continue;
+        if (!targetKey.startsWith(item.key, offset)) continue;
+        used.push(item.idx);
+        if (dfs(offset + item.key.length, depth + 1)) return true;
+        used.pop();
+      }
+      return false;
+    };
+    if (!dfs(0, 0)) return false;
+    for (const idx of [...used].sort((a, b) => b - a)) margins.splice(idx, 1);
     return true;
   }
   const outPages: string[] = [];
@@ -618,16 +746,77 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
       if (edgeOpen(fences, index, edge)) continue;
       // Outermost first; the first body line stops the edge.
       for (const candidate of edgeCandidates(text, edge)) {
-        if (removed.has(candidate.start) || isBodyLine(text, candidate)) break;
+        if (removed.has(candidate.start)) break;
+        if (isBodyLine(text, candidate)) {
+          // Only allow sub-headings (`##`..`######`, sizeRatio <= 1.0) or auto-linked lines when backed by a physical MarginHint.
+          const bypass = margins.length ? marginBypassPlain(text, candidate) : null;
+          if (!bypass || !consumeMarginCover(bypass.plain, edge, { maxSizeRatio: bypass.isSubHeading ? 1.0 : undefined })) break;
+          removed.set(candidate.start, {
+            start: candidate.start, end: candidate.end,
+            line: { page, edge, text: bypass.plain, kind: "margin" }, bare: false, marginConfirmed: true,
+          });
+          continue;
+        }
         const plain = plainOf(candidate.raw!);
         if (furnitureKey(plain).length === 0) break;
         const label = pageLabelKind(plain);
-        const kind: PageFurnitureKind | null = label ? "page-number"
-          : isAttribution(plain, edge) ? "attribution"
-          : isRunning(plain, edge, page, running) ? "running"
-          : consumeMargin(plain, edge) ? "margin" : null;
+        let marginConfirmed = false;
+        let kind: PageFurnitureKind | null = null;
+        if (label) {
+          kind = "page-number";
+          if (label === "bare" && margins.length) {
+            marginConfirmed = consumeMarginCover(plain, edge, { allowBareNumber: true });
+          }
+        } else if (isAttribution(plain, edge)) {
+          kind = "attribution";
+        } else if (isRunning(plain, edge, page, running)) {
+          kind = "running";
+        } else if (consumeMarginCover(plain, edge)) {
+          kind = "margin";
+          marginConfirmed = true;
+        }
         if (!kind) break;
-        removed.set(candidate.start, { start: candidate.start, end: candidate.end, line: { page, edge, text: plain, kind }, bare: label === "bare" });
+        removed.set(candidate.start, { start: candidate.start, end: candidate.end, line: { page, edge, text: plain, kind }, bare: label === "bare", marginConfirmed });
+      }
+    }
+    // Interior scan for unconsumed single-page margin hints (2-column split headers/footers) and standalone publisher download watermarks.
+    // Fast pre-check guarantees zero extra scanning on multi-page docs without watermarks.
+    const hasInteriorWatermarkCandidate = text.length <= 64_000 && /(?:downloaded from|single[- ]user licen)/i.test(text);
+    if ((margins.length > 0 && pages.length === 1 && text.length <= 64_000) || hasInteriorWatermarkCandidate) {
+      let openBlock = (fences[index]! & 1) !== 0 ? OPEN_MATH : 0;
+      let tableDepth = 0;
+      for (const span of linesFrom(text, 0, 1)) {
+        const lineLen = span.end - span.start;
+        if (lineLen > 0) {
+          const lineSlice = lineLen <= MAX_LINE_CHARS * 2 ? text.slice(span.start, span.end) : "";
+          const opens = lineSlice ? (lineSlice.match(/<table\b/gi) ?? []).length : 0;
+          const closes = lineSlice ? (lineSlice.match(/<\/table>/gi) ?? []).length : 0;
+          const prevOpen = openBlock;
+          openBlock = openBlockAfterLine(text, span.start, span.end, openBlock);
+          if (prevOpen !== 0 || openBlock !== 0 || tableDepth > 0 || opens > 0) {
+            tableDepth = Math.max(0, tableDepth + opens - closes);
+            continue;
+          }
+        }
+        if (removed.has(span.start) || isBlank(text, span)) continue;
+        if (removed.size >= pageBudget) break;
+        const candidate = candidateOf(text, span);
+        if (candidate.raw === null || candidate.indented) continue;
+        const unwrapped = unwrapMarkdownLinks(candidate.raw);
+        const plain = plainOf(unwrapped);
+        if (!plain) continue;
+        if (hasInteriorWatermarkCandidate && INTERIOR_WATERMARK.test(plain) && !isHeadingLine(candidate.raw)) {
+          removed.set(span.start, { start: span.start, end: span.end, line: { page, edge: "bottom", text: plain, kind: "attribution" }, bare: false });
+          continue;
+        }
+        if (margins.length > 0 && pages.length === 1 && !isBodyLine(text, candidate)) {
+          for (const edge of ["top", "bottom"] as const) {
+            if (consumeMarginCover(plain, edge, { maxSizeRatio: 1.0 })) {
+              removed.set(span.start, { start: span.start, end: span.end, line: { page, edge, text: plain, kind: "margin" }, bare: false, marginConfirmed: true });
+              break;
+            }
+          }
+        }
       }
     }
     if ([...removed.values()].some((item) => item.line.kind === "margin") &&

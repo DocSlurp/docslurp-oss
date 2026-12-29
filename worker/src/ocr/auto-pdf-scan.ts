@@ -4,6 +4,7 @@ import { ocrPageHasWords } from "@docslurp/shared";
 
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { autoScanPageImageReaderProvider } from "../extractors/plugins.js";
+import type { DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
 import { autoScanReadSetAside } from "./page-reader-mode.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
@@ -33,6 +34,37 @@ import {
   logPageReaderWarmSummary, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation,
 } from "./page-reader-warm.js";
 
+/**
+ * Compute per-page target long edge (in pixels) for small physical media boxes holding high-DPI scans,
+ * strictly bounded by `maxLongEdgePx` and the validated native scan pixel dimensions from Doppler page facts.
+ * Normal-sized pages (`defaultEdge >= maxLongEdgePx`) and low-res scans (`nativeLongEdge <= defaultEdge`) are omitted.
+ */
+export function nativeScanTargetLongEdges(
+  pageFacts: DopplerPageFactsDocument | undefined,
+  pages: readonly number[],
+  maxLongEdgePx: number,
+  defaultDpi = 150,
+): Map<number, number> | undefined {
+  if (!pageFacts) return undefined;
+  const targets = new Map<number, number>();
+  for (const pageNumber of pages) {
+    const facts = pageFacts.pages.get(pageNumber);
+    const geom = facts?.geometry;
+    if (!facts || !geom || !(geom.widthPt > 0) || !(geom.heightPt > 0)) continue;
+    const defaultEdge = Math.ceil((Math.max(geom.widthPt, geom.heightPt) * defaultDpi) / 72);
+    if (defaultEdge >= maxLongEdgePx) continue;
+    let nativeLongEdge = 0;
+    for (const item of facts.images?.items ?? []) {
+      if ((item.coverage ?? 0) < 0.5 || !item.px) continue;
+      nativeLongEdge = Math.max(nativeLongEdge, item.px[0], item.px[1]);
+    }
+    if (nativeLongEdge > defaultEdge) {
+      targets.set(pageNumber, Math.min(maxLongEdgePx, Math.round(nativeLongEdge)));
+    }
+  }
+  return targets.size ? targets : undefined;
+}
+
 /** Read a bounded batch of PDF pages the native extraction found wordless. The caller OCRs what remains. */
 export async function readAutoPdfScanBatch(args: {
   state: WorkflowState;
@@ -41,6 +73,7 @@ export async function readAutoPdfScanBatch(args: {
   rasters: Pick<PdfRasterCache, "renderSelectedPages" | "requestedEngine">;
   storage: Pick<ArtifactStore, "downloadToTempFile" | "getBytes" | "putBytes" | "listKeys">;
   runner: CommandRunner;
+  pageFacts?: DopplerPageFactsDocument;
   signal?: AbortSignal;
 }): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number> }> {
   const { state, document, rasters, storage, runner, signal } = args;
@@ -58,7 +91,11 @@ export async function readAutoPdfScanBatch(args: {
   // Rendered within the reader's caps clamped to the global model image caps (pageReaderImageBounds): the VM writes a
   // bounded PNG, and one still over the byte cap is not sent (its pages keep their fallback).
   const bounds = pageReaderImageBounds(provider);
-  const rasterArgs = { document, runId, signal, maxLongEdgePx: bounds.maxLongEdgePx };
+  const targetLongEdgeByPage = nativeScanTargetLongEdges(args.pageFacts, args.pages, bounds.maxLongEdgePx);
+  const rasterArgs = {
+    document, runId, signal, maxLongEdgePx: bounds.maxLongEdgePx,
+    ...(targetLongEdgeByPage ? { targetLongEdgeByPage } : {}),
+  };
   const download = (key: string) => storage.downloadToTempFile(key, trustedTempDownloadPattern("docslurp-auto-scan-", document), { maxBytes: bounds.maxBytes });
   // The reading a stored outcome must match (page-read-reuse.ts), with the page and the digest of its PNG.
   const reading = { orgId, runId, documentId: document.id, reader: provider.id, model: provider.model, tables } as const;
@@ -236,7 +273,7 @@ export async function readAutoPdfScanBatch(args: {
 async function priorOutcomes(args: {
   pages: number[];
   rasters: Pick<PdfRasterCache, "renderSelectedPages">;
-  rasterArgs: { document: Document; runId: string; signal?: AbortSignal; maxLongEdgePx: number };
+  rasterArgs: { document: Document; runId: string; signal?: AbortSignal; maxLongEdgePx: number; targetLongEdgeByPage?: ReadonlyMap<number, number> };
   maxBytes: number;
   download: (key: string) => Promise<string>;
   reading: Omit<PageReadBinding, "pageNumber" | "imageSha256">;

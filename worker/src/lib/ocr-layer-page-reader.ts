@@ -13,12 +13,16 @@
  */
 import { effectiveLadder, ladderSkipsOcr, type AdaptivePageRoutingEntry } from "@docslurp/shared";
 
+import { ocrTextHasTableRun, pageHoldsAnyTable } from "./table-region.js";
 import { isTablePage } from "./table-page-reader.js";
 
+import type { PageEncodingRoute } from "./doppler-encoding-facts.js";
 import type { PageLayoutFacts } from "./page-layout-facts.js";
 
 /** The signal classify-route puts on a page whose text layer is an invisible OCR layer over a page-sized image. */
 export const OCR_LAYER_SCAN_SIGNAL = "ocr-layer-scan";
+/** Evidence signal for an invisible OCR-layer scan page exhibiting math, table, or OCR-corruption patterns eligible for Auto GPU rescan. */
+export const AUTO_OCR_LAYER_RESCAN_SIGNAL = "ocr-layer-scan:rescan";
 /** The page read reason such a page carries in routing stats (`pagesReadByReason`) and counters. */
 export const OCR_LAYER_PAGE_READ_REASON = "ocr-layer-page";
 
@@ -100,4 +104,63 @@ export function smartestOcrLayerPageReads(
     if ((page.signals ?? []).includes(OCR_LAYER_SCAN_SIGNAL) && !isTablePage(page, options.env)) selected.push(page.pageNumber);
   }
   return selected;
+}
+
+/**
+ * DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: whether Auto re-reads invisible OCR-layer scan pages via the GPU scan reader:
+ * - `targeted` (default): only pages with math, table, or OCR-noise evidence in their invisible OCR layer;
+ * - `all`: every invisible OCR-layer scan page;
+ * - `off`: disabled (serve the invisible OCR layer as before).
+ */
+export type AutoOcrLayerScanReaderSetting = "off" | "targeted" | "all";
+export const AUTO_OCR_LAYER_SCAN_READER_ENV = "DOCSLURP_AUTO_OCR_LAYER_SCAN_READER";
+
+export function readAutoOcrLayerScanReader(env: NodeJS.ProcessEnv = process.env): AutoOcrLayerScanReaderSetting {
+  const value = env[AUTO_OCR_LAYER_SCAN_READER_ENV]?.trim().toLowerCase();
+  if (!value || value === "targeted") return "targeted";
+  if (value === "off" || value === "0" || value === "false") return "off";
+  if (value === "all" || value === "on" || value === "1" || value === "true") return "all";
+  if (!warned.has(`auto:${value}`)) {
+    warned.add(`auto:${value}`);
+    console.warn(`[ocr-layer-page-reader] unknown ${AUTO_OCR_LAYER_SCAN_READER_ENV}=${value.slice(0, 32)}; using off`);
+  }
+  return "off";
+}
+
+export function autoOcrLayerScanReaderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return readAutoOcrLayerScanReader(env) !== "off";
+}
+
+const OCR_LAYER_EQUATION_EXPR = /[a-zA-Z0-9)\]}]\s*[=≠≤≥≈±]\s*[-+−—]?[a-zA-Z0-9(\[{]/g;
+const OCR_LAYER_MATH_NOTATION = /\b(?:sin|cos|tan|cot|sec|csc|log|ln|lim|dx|dy|du|dv|dt|sqrt|root|equation|integral|derivative|theorem|proof|solve|simplify|factor|polynomial|determinant|progression|radical|algebra)\b|[∑∫√∂∇∏±×÷∞≤≥≠≈∈⊂α-ωΑ-Ω]/iu;
+const OCR_LAYER_ALGEBRA_VAR = /\b[fFgGpP]\([a-zA-Z@]\)|[a-zA-Z]\s*[+−—]\s*[a-zA-Z]\b/g;
+const OCR_LAYER_EXERCISE_LINE = /(?:^|\n)\s*(?:§\s*\d+|Ex\.\s*\d+|\d+\.\s+[a-zA-Z0-9(\[+−—=]+)/g;
+const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?@#%*^~\\|][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]|\d[a-zA-Z]{2,}\d/g;
+
+/**
+ * Whether an invisible OCR-layer scan page carries math, table, or OCR-corruption evidence justifying a targeted
+ * whole-page GPU rescan in Auto (while leaving clean searchable prose PDFs on their fast text layer).
+ */
+export function autoOcrLayerRescanCandidate(
+  entry: Pick<AdaptivePageRoutingEntry, "route" | "signals" | "specializedContent">,
+  text: string,
+  facts: PageEncodingRoute | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const mode = readAutoOcrLayerScanReader(env);
+  if (mode === "off") return false;
+  if (mode === "all") return true;
+  // 1. Math evidence (from Doppler encodings, page route/content, or ASCII-flattened equations in stale OCR).
+  if (entry.route === "formula-heavy" || entry.specializedContent?.some((item) => item.kind === "formula")) return true;
+  if (facts && (facts.math !== "none" || facts.plainUnicodeMath >= 2 || facts.mathFlags.length > 0)) return true;
+  const eqMatches = text.match(OCR_LAYER_EQUATION_EXPR)?.length ?? 0;
+  if (eqMatches >= 2) return true;
+  if (eqMatches >= 1 && OCR_LAYER_MATH_NOTATION.test(text)) return true;
+  if ((text.match(OCR_LAYER_ALGEBRA_VAR)?.length ?? 0) >= 3 && (text.match(OCR_LAYER_EXERCISE_LINE)?.length ?? 0) >= 2) return true;
+  // 2. Table evidence (flattened or Doppler-inferred table on a scanned page with an invisible OCR layer).
+  if (entry.route === "table-heavy" || pageHoldsAnyTable(text) || ocrTextHasTableRun(text)) return true;
+  if (facts && (facts.table !== "none" || facts.rasterTableCandidate)) return true;
+  // 3. Elevated stale-OCR glyph noise.
+  if ((text.match(OCR_LAYER_CORRUPT_TOKEN)?.length ?? 0) >= 4) return true;
+  return false;
 }

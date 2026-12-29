@@ -4,7 +4,7 @@ import { parseDopplerPageFacts } from "./doppler-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts } from "./page-evidence-doppler.js";
 import { parsePageLayoutFacts } from "./page-layout-facts.js";
 import { docLine, jsonl, scanPage, textPage } from "../test/doppler-page-facts-fixture.js";
-import { isOcrLayerScan, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "./ocr-layer-page-reader.js";
+import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerRescanCandidate, autoOcrLayerScanReaderEnabled, isOcrLayerScan, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "./ocr-layer-page-reader.js";
 
 const image = (coverage: number | null) => ({ bbox: null, coverage, widthPx: 2000, heightPx: 3000, bitsPerComponent: 8, colorSpace: "rgb", encoding: "jpx", ppi: [300, 300], bytesPerPixel: null }) as any;
 
@@ -71,5 +71,24 @@ describe("smartestOcrLayerPageReads", () => {
   it("leaves table pages to the table page reader's selection and cap", () => {
     const table = { ...page(2, [OCR_LAYER_SCAN_SIGNAL]), route: "table-heavy" as const };
     expect(smartestOcrLayerPageReads([page(1, [OCR_LAYER_SCAN_SIGNAL]), table], { env: {} })).toEqual([1]);
+  });
+});
+
+describe("autoOcrLayerRescanCandidate", () => {
+  const baseEntry = { route: "straightforward-text" as const, signals: [OCR_LAYER_SCAN_SIGNAL], specializedContent: [] as Array<{ kind: "formula" | "source-code" | "chemical-notation"; confidence: number; signals: string[] }> };
+
+  it("keeps clean searchable prose OCR-layer scans on the fast text layer", () => {
+    const prose = "MVIDIA shipping policies require export clearance before any GPU crate leaves the warehouse. ".repeat(5);
+    expect(autoOcrLayerRescanCandidate(baseEntry, prose, null, {})).toBe(false);
+    expect(autoOcrLayerScanReaderEnabled({ DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "x = 2 and y = 4", null, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(AUTO_OCR_LAYER_RESCAN_SIGNAL).toBe("ocr-layer-scan:rescan");
+  });
+
+  it("flags invisible OCR-layer scans with flattened equations, tables, or OCR noise for targeted GPU rescan", () => {
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Solve x^2 + 3x = 10 and y - 4 = 2 for real roots.", null, {})).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, {})).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Unit Q1 Q2\nNorth 10 20\nSouth 30 40\nWest 50 60", null, {})).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "a?1 b@2 c#3 d%4 corrupted scan tokens", null, {})).toBe(true);
   });
 });
