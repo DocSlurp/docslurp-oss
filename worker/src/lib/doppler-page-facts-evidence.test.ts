@@ -2,9 +2,10 @@ import { decidePageRaster } from "@docslurp/shared";
 import { describe, expect, it } from "vitest";
 
 import {
-  FRAGMENTARY_OCR_LAYER_REASON, dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, extractedPagePlainText, fragmentaryOcrLayer,
+  FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON, dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, extractedPagePlainText, fragmentaryOcrLayer,
   garbledExtractedPages, pageFactRowsFromDopplerFacts, pageImageEvidenceFromDopplerFacts,
 } from "./doppler-page-facts-evidence.js";
+import { DOPPLER_MATH_FLAGS, dopplerFlagBit } from "./doppler-encoding-facts.js";
 import { parseDopplerPageFacts, type DopplerPageFactsDocument } from "./doppler-page-facts.js";
 import { buildPageImageEvidence, findSparsePages, summarizeImageListing } from "./page-image-evidence.js";
 import { buildPdfPageFacts } from "../pipeline/page-facts.js";
@@ -241,6 +242,99 @@ describe("Doppler page facts as page-image evidence", () => {
     // ...and its row's text size is unknown (the extracted text is OCR output, not the layer).
     const withText = parse([docLine({ pageCount: 2 }), page(1, 5, [SCAN]), page(2, 0, [SCAN]), runLine({ pagesEmitted: 2 })], 2);
     expect(pageFactRowsFromDopplerFacts({ facts: withText, pageCount: 2, pageTexts: texts, ocrPages: new Set([1]), documentId: "d", runId: "r" })[0]).toMatchObject({ textBytes: null });
+  });
+
+  describe("a page the two word counters place on either side of the sparse line", () => {
+    /** One page of facts with the given counts, and a page-sized scan-like image. */
+    const counted = (words: number, chars: number, images: Drawn[] = []) => {
+      const base = page(1, words, images);
+      return parse([docLine({ pageCount: 1 }), { ...base, text: { ...(base.text as object), charCount: chars, visibleCharCount: chars } }, runLine({ pagesEmitted: 1 })], 1);
+    };
+    const visible = (text: string) => text.replace(/\s+/gu, "").length;
+
+    it("accepts it when the characters agree: 28 whitespace words, 32 once dates split at the slash", () => {
+      const text = [...Array.from({ length: 24 }, (_, i) => `item${i}`), "2024/25", "2025/26", "2026/27", "2027/28"].join(" ");
+      const facts = counted(28, visible(text), [SCAN]);
+      expect(dopplerFactsTextDisagreement(facts, [text])).toBeNull();
+      // The extraction's count decides, as it does for a probed page: 32 words is a text page, so its scan is not read.
+      expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 1, pageTexts: [text] })).toBeNull();
+      expect(pageFactRowsFromDopplerFacts({ facts, pageCount: 1, pageTexts: [text], documentId: "d", runId: "r" })).toHaveLength(1);
+    });
+
+    it("never counts the converter's markup or entities as text", () => {
+      const cells = Array.from({ length: 12 }, (_, i) => `<tr><td colspan="2">R&amp;D${i}</td></tr>`).join("\n");
+      const facts = counted(12, 12 * 5, [SCAN]);
+      expect(dopplerFactsTextDisagreement(facts, [`<table>\n${cells}\n</table>`])).toBeNull();
+      // Still a sparse page, with the facts' own count.
+      expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 1, pageTexts: [`<table>\n${cells}\n</table>`] })?.[0]?.wordCount).toBeLessThan(30);
+    });
+
+    it("accepts a page of a script written without spaces as a text page", () => {
+      const text = "出口管理規則は雲販売にも適用されますか".repeat(8);
+      const facts = counted(1, visible(text), [SCAN]);
+      expect(dopplerFactsTextDisagreement(facts, [text])).toBeNull();
+      expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 1, pageTexts: [text] })).toBeNull();
+    });
+
+    it("keeps a page without a text layer at zero words, whatever placeholders the converter wrote", () => {
+      const HALF: Drawn = { px: [1600, 1200], dpi: 200, bbox: [0, 0, 612, 317], obj: 15 };
+      const text = Array.from({ length: 11 }, (_, i) => `![Figure number ${i}](doppler-image:p1.${i})`).join("\n");
+      const [none] = pageImageEvidenceFromDopplerFacts({ facts: counted(0, 0, [HALF]), pageCount: 1, pageTexts: [text] })!;
+      expect(none!.wordCount).toBe(0);
+      expect(decidePageRaster({ nativeWords: 0, images: { count: 1, coverage: none!.imageCoverage, largestCoverage: none!.largestImageCoverage } }).read).toBe(true);
+      // Alt text never adds to the words of a page that has a few of its own.
+      expect(pageImageEvidenceFromDopplerFacts({ facts: counted(2, 9, [HALF]), pageCount: 1, pageTexts: [`Page 4 of\n${text}`] })![0]!.wordCount).toBe(2);
+    });
+
+    it("counts a long page past the part the quality check reads", () => {
+      const text = `${" ".repeat(70_000)}${Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ")}`;
+      expect(dopplerFactsTextDisagreement(counted(5, 30, [SCAN]), [text])).toBe(1);
+    });
+
+    it("takes separator rows out in linear time", () => {
+      expect(extractedPagePlainText("| a | b |\n|:---|---:|\n| c | |\n ---\n| |").split(/\s+/).filter(Boolean)).toEqual(["a", "b", "c"]);
+      const hostile = `${" ".repeat(30_000)}${"-".repeat(30_000)}x`;
+      const started = performance.now();
+      extractedPagePlainText(hostile);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    });
+
+    it("refuses it when the extraction holds clearly more characters than the facts count", () => {
+      const text = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
+      expect(dopplerFactsTextDisagreement(counted(20, 100, [SCAN]), [text])).toBe(1);
+      expect(dopplerFactsTextDisagreement(counted(29, visible(text), [SCAN]), [text])).toBeNull();
+    });
+  });
+
+  describe("unmapped glyphs in an otherwise readable page", () => {
+    const text = Array.from({ length: 200 }, (_, i) => `connec on${i}`).join(" ");
+    const glyphs = (fonts: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const base = page(1, 400, []);
+      return parse([docLine({ pageCount: 1 }), { ...base, mathBits: 0, tableBits: 0, encodingCounts: 0, fonts: { ...(textPage().fonts as object), glyphCount: 2000, ...fonts }, ...extra }, runLine({ pagesEmitted: 1 })], 1);
+    };
+    const verdict = (facts: DopplerPageFactsDocument, unmappedGlyphs = true, ocrPages = new Set<number>()) =>
+      garbledExtractedPages([text], ocrPages, facts, { unmappedGlyphs }).get(1);
+
+    it("calls the page garbled when its fonts have character maps that miss glyphs it draws", () => {
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0.0113 }))).toEqual({ verdict: "garbled", reasons: [UNMAPPED_GLYPH_REASON], source: "extracted" });
+    });
+
+    it("only where the caller asks for it, and never for a page already read from its pixels", () => {
+      const facts = glyphs({ unmappedGlyphRatio: 0.0113 });
+      expect(garbledExtractedPages([text], new Set(), facts).size).toBe(0);
+      expect(verdict(facts, false)).toBeUndefined();
+      expect(verdict(facts, true, new Set([1]))).toBeUndefined();
+      expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 1, pageTexts: [text] })).toBeNull();
+    });
+
+    it("leaves a few stray glyphs, a font with no map at all (ornaments, tabs) and math alone", () => {
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0.0015 }))).toBeUndefined();
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0.0113, noToUnicode: 1 }))).toBeUndefined();
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0.0113 }, { mathBits: dopplerFlagBit(DOPPLER_MATH_FLAGS, "type3-bitmap-font") }))).toBeUndefined();
+      // Unknown math flags (an older Doppler, or words that did not validate) are not "no math".
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0.0113 }, { mathBits: undefined, tableBits: undefined, encodingCounts: undefined }))).toBeUndefined();
+      expect(verdict(glyphs({ unmappedGlyphRatio: 0 }))).toBeUndefined();
+    });
   });
 
   it("never counts more of the page than an image's own box covers (a forged coverage on a small box)", () => {

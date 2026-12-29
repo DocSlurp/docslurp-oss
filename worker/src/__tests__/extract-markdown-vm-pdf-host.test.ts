@@ -13,6 +13,7 @@ import type { Document, ProjectRun } from "../models.js";
 import { MemoryPageBasisLedger } from "../pipeline/page-basis-memory.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { ClassifyRouteStage, ENCODING_MATH_READ_SIGNAL, selectLegacyVisionPages } from "../stages/classify-route.js";
+import { legacyPageHints } from "../stages/vision-extract.js";
 import { ExtractMarkdownStage } from "../stages/extract-markdown.js";
 import type { CommandPlan, CommandRunner } from "../tools/runner.js";
 import { PRODUCER_MARKER, docLine, figurePage, fullFixture, jsonl, runLine, scanPage, textPage } from "../test/doppler-page-facts-fixture.js";
@@ -659,6 +660,32 @@ describe("Doppler page facts as routing evidence on the sandboxed route", () => 
         { documentId: "doc-1", runId: "run-1", pageNumber: 3, textBytes: 8, wordCount: 8, imageCount: 1, factsSource: "doppler-facts" },
       ]);
       expect(checkpoint?.stats).toMatchObject({ hostPdfProbes: "skipped-sandboxed-route", dopplerFactsEvidence: { status: "built", pages: 3, evidencePages: 1, rows: 3 } });
+    } finally { await h.cleanup(); }
+  });
+
+  it.each([
+    ["Smartest", { maxRung: "intelligent" }, [2]],
+    ["Auto", { maxRung: "ocr" }, []],
+    // Pages above the cap would go to the OCR engine.
+    ["Smartest with a Vision share cap", { maxRung: "intelligent", maxEscalationShare: { aboveOcr: 0.1 } }, []],
+  ] as const)("sends a page with broken ligatures to the reader only when it is a vision model (%s)", async (_label, ladder, selected) => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");
+    const native = "Native text describes the equipment used to record measurements at the site. ".repeat(8);
+    const words = { mathBits: 0, tableBits: 0, encodingCounts: 0 };
+    const fonts = { ...(textPage().fonts as object), unmappedGlyphRatio: 0.0113 };
+    const h = await pinned({
+      markdown: [native, native.replaceAll("ti", " "), native].join("\f"),
+      pageFacts: jsonl([docLine(), textPage(1, words), textPage(2, { ...words, fonts }), textPage(3, words), runLine()]),
+    });
+    h.state.run.pipeline.ladder = ladder;
+    try {
+      await h.stage.run(h.state);
+      await new ClassifyRouteStage(h.storage as never).run(h.state);
+      const surface = [...h.json.entries()].find(([key]) => key.endsWith("/classify/doc-1.json"))?.[1] as AdaptiveRoutingDecisionSurface;
+      expect(selectLegacyVisionPages(surface.pages, { routingV2: true })).toEqual(selected);
+      // Its text still serves the page when the read fails.
+      expect(legacyPageHints(surface.pages).fallbackTextPages.has(2)).toBe(true);
     } finally { await h.cleanup(); }
   });
 
