@@ -38,7 +38,7 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
 // quoted attributes, and closed HTML tags), raw $/backticks, Markdown links, double newlines, URLs, and
 // active/macro/IO TeX control words, while preserving bare math inequalities (`0<p<1`, `x<a + 1`, `x<xy + z>1`).
 const DANGEROUS_RAW_TAG_RE =
-  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|noembed|noframes|template|plaintext|frame|frameset|applet|marquee|portal|fencedframe)\b)/i;
+  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|noembed|noframes|template|plaintext|frame|frameset|applet|marquee|portal|fencedframe|br|hr)\b)/i;
 const DANGEROUS_ATTR_ASSIGN_RE =
   /(?:^|[\s/"'<>=+;,(\[])(?:on[a-z]+|src|srcset|imagesrcset|href|srcdoc|action|formaction|xlink:href|style|poster|ping|background|http-equiv)\s*=/i;
 const UNSAFE_HTML_QUOTE_RE = /"|(?:^|[\s=])'/;

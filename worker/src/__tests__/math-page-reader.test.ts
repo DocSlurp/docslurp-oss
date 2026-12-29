@@ -886,6 +886,8 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<br + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<hr + y>1$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <a foo=bar <1>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <div 1 <1>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<foo 1 <y + 1>2$$")).toBeNull();
