@@ -907,13 +907,16 @@ export class PdfRasterCache {
           const batches: Array<{ first: number; last: number; dpi: number; edge: number }> = [];
           for (const pageNumber of pdftoppmPages) {
             const size = sizes.get(pageNumber)!;
-            const targetEdge = args.targetLongEdgeByPage?.get(pageNumber);
+            const targetEdge = validTargetLongEdge(pageNumber);
             const maxDimPt = Math.max(size.widthPt, size.heightPt);
-            const desiredDpi = targetEdge !== undefined && Number.isInteger(targetEdge) && targetEdge >= 256 && maxDimPt > 0
+            const desiredDpi = targetEdge !== undefined && maxDimPt > 0
               ? Math.max(dpi, Math.min(600, Math.ceil((targetEdge * 72) / maxDimPt)))
               : dpi;
-            const renderDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, desiredDpi, maxLongEdgePx);
-            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, maxLongEdgePx);
+            const pageMaxEdge = targetEdge !== undefined
+              ? (maxLongEdgePx !== undefined ? Math.min(maxLongEdgePx, targetEdge) : targetEdge)
+              : maxLongEdgePx;
+            const renderDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, desiredDpi, pageMaxEdge);
+            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, pageMaxEdge);
             const previous = batches.at(-1);
             // At most two ordinary pages per command. Keep large renders single, with the existing edge and slot limits.
             if (batchAdjacent && previous && previous.first === previous.last && previous.last + 1 === pageNumber &&

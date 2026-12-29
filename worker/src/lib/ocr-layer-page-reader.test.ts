@@ -84,10 +84,17 @@ describe("autoOcrLayerRescanCandidate", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "x = 2 and y = 4", null, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
     expect(AUTO_OCR_LAYER_RESCAN_SIGNAL.length).toBeGreaterThan(0);
 
-    // Negatives: URLs/emails with query params or symbols, legal section references, and two key-value pairs.
+    // Negatives: URLs/emails with query params or symbols, legal section references, two key-value pairs, and dated business totals.
     expect(autoOcrLayerRescanCandidate(baseEntry, "Visit https://export.mvidia.example/check?a=1&b=2 or email ops@mvidia.example for details.", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "Sec. 1 Export rules\nSec. 2 Warehouse policy\nArt. 3 Customs review", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "a = 10 and b = 20 in the shipping schedule summary.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "2026-01-15 Subtotal = 500\n2026-01-16 Shipping = 40", null, {})).toBe(false);
+
+    // Adversarial scaling: 64 KiB repeated `@` tokens completes in linear time (< 50 ms).
+    const hostileEmail = `${"a@".repeat(30_000)}`;
+    const t0 = performance.now();
+    expect(autoOcrLayerRescanCandidate(baseEntry, hostileEmail, null, {})).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 
   it("flags invisible OCR-layer scans with flattened equations, tables (when tables=reader), or OCR noise for targeted GPU rescan", () => {

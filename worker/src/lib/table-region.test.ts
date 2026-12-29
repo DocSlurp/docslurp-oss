@@ -478,13 +478,12 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(replaced).toContain(read);
     expect(replaced.match(/<table/g)?.length).toBe(1);
 
-    // Two unrelated returned tables sharing 40% each with a third native table (union ~75% < 80%) must NOT delete the third table.
+    // Two unrelated returned tables jointly covering >= 80% of a third native table (4/5 tokens) must NOT delete it.
     const tA = "<table><tr><td>Alpha</td><td>100</td><td>200</td></tr><tr><td>Beta</td><td>300</td><td>400</td></tr></table>";
     const tB = "<table><tr><td>Gamma</td><td>500</td><td>600</td></tr><tr><td>Delta</td><td>700</td><td>800</td></tr></table>";
-    const thirdNative = "<table><tr><td>Alpha</td><td>100</td><td>Gamma</td><td>500</td><td>UniqueRow</td><td>999</td></tr></table>";
+    const thirdNative = "<table><tr><td>Alpha</td><td>100</td><td>Gamma</td><td>500</td><td>UniqueRow</td></tr></table>";
     const multiOut = replaceTextLayerTables(`${tA}\n\n${thirdNative}\n\n${tB}`, [tA, tB]);
     expect(multiOut).toContain("UniqueRow");
-    expect(multiOut).toContain("999");
   });
 
   it("drops the text layer's leftovers of a replaced table: split header lines above, a totals line below", () => {

@@ -3,6 +3,9 @@ import { renderReaderRasters } from "./reader-rasters.js";
 import { ocrPageHasWords } from "@docslurp/shared";
 
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
+import { RunPolicyError } from "../lib/document-failure.js";
+import { UnfundedPagesError } from "../pipeline/page-basis.js";
+import { OcrRefusedError } from "./mode.js";
 import { autoScanPageImageReaderProvider } from "../extractors/plugins.js";
 import type { DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
@@ -129,7 +132,8 @@ export async function readAutoPdfScanBatch(args: {
     }
   } catch (error) {
     rethrowIfTeardown(error);
-    if (signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
+    if (signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+        || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
     console.warn(`${logTag} document=${document.id} reuse lookup interrupted; the pages are read again`, formatLogError(error));
   }
   if (pages.length) await readFreshPages(pages);
@@ -261,7 +265,8 @@ export async function readAutoPdfScanBatch(args: {
       }
     } catch (error) {
       rethrowIfTeardown(error);
-      if (signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
+      if (signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+          || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
       console.warn(`${logTag} document=${document.id} batch interrupted; remaining scans go to VM OCR`, formatLogError(error));
     } finally {
       await Promise.all(saves);

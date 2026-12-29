@@ -1524,14 +1524,8 @@ it("caps optional additive caption table crops at CAPTION_TABLE_REGION_ORG_SHARE
 });
 
 describe("council security, billing, ladder, furniture and composition invariants", () => {
-  it("nativeTablesLookLikeEquations protects real numeric data tables while recognizing equation/matrix false positives", async () => {
-    const { nativeTablesLookLikeEquations, collapseOutputsByPage } = await import("../stages/vision-extract.js");
-    const realDataTable = "<table><tr><th>Region</th><th>Q1</th><th>Q2</th></tr><tr><td>North</td><td>120</td><td>140</td></tr><tr><td>South</td><td>95</td><td>110</td></tr></table>";
-    expect(nativeTablesLookLikeEquations(realDataTable)).toBe(false);
-    const equationTable = "<table><tr><td>f(x)</td><td>=</td><td>∑ x_i</td></tr></table>";
-    expect(nativeTablesLookLikeEquations(equationTable)).toBe(true);
-    expect(nativeTablesLookLikeEquations("Plain prose without any table.")).toBe(false);
-
+  it("collapseOutputsByPage merges coexisting raster-math and table-region outputs into one per-page summary", async () => {
+    const { collapseOutputsByPage } = await import("../stages/vision-extract.js");
     const collapsed = collapseOutputsByPage([
       { pageNumber: 1, runtime: "page-reader", model: "math-reader", prompt: "", baseUrl: null, latencyMs: 120, inputTokens: 10, outputTokens: 20, usageSource: "ocr-ledger", fallbackUsed: false, fallbackReason: null, costCents: 0, text: "$$a = b$$", rasterMathAgreement: 0.9 },
       { pageNumber: 1, runtime: "remote-openai", model: "table-model", prompt: "table-region", baseUrl: null, latencyMs: 280, inputTokens: 30, outputTokens: 40, usageSource: "provider", fallbackUsed: false, fallbackReason: null, costCents: 1, text: "<table><tr><td>X</td></tr></table>", mixedRasterRegion: { bbox: { x: 0, y: 0, width: 100, height: 100 }, widthPt: 612, heightPt: 792, kind: "table", source: "text" } },
@@ -1542,7 +1536,7 @@ describe("council security, billing, ladder, furniture and composition invariant
     expect(collapsed[0]?.text).toContain("<table>");
   });
 
-  it("refuses foreign furniture URIs, declines overwrite on unreadable furniture, and omits rejected replacements from furniture.jsonl", async () => {
+  it("refuses foreign/incomplete furniture URIs, declines overwrite on unreadable furniture, and omits rejected/unchanged replacements from furniture.jsonl", async () => {
     const { DOPPLER_FURNITURE_SLOT, dopplerFolderKey } = await import("../extractors/doppler-figures.js");
     const { dopplerFurnitureJsonl } = await import("../lib/doppler-furniture.js");
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
@@ -1550,7 +1544,7 @@ describe("council security, billing, ladder, furniture and composition invariant
     vi.stubEnv("DOCSLURP_DOPPLER_FURNITURE", "on");
     try {
       const doc = { id: "doc-own", userId: "u1", runId: "run-1", mimeType: "application/pdf", filename: "mvidia.pdf", pageCount: 1 } as never;
-      const body = "MVIDIA export desk manifest verification policy for bulk GPU shipments to approved partners. ".repeat(3);
+      const body = "MVIDIA export desk manifest verification policy for bulk GPU shipments to approved partners. ".repeat(4);
       const makeStageAndState = (furnitureUri: string | null, storedBytes: Map<string, Buffer>, failGet = false) => {
         const written = new Map<string, Buffer>();
         const getBytesCalls: string[] = [];
@@ -1594,7 +1588,12 @@ describe("council security, billing, ladder, furniture and composition invariant
       };
 
       const ownKey = dopplerFolderKey(doc, "run-1", "furniture");
-      const outputWithFooter = {
+      const outputWithNewContentAndFooter = {
+        pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
+        latencyMs: 50, inputTokens: 0, outputTokens: 0, costCents: 0,
+        text: `${body} Approved customs clearance code MVD-900.\n\nPage 1 of 1`,
+      };
+      const footerOnlyOutput = {
         pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
         latencyMs: 50, inputTokens: 0, outputTokens: 0, costCents: 0,
         text: `${body}\n\nPage 1 of 1`,
@@ -1603,29 +1602,48 @@ describe("council security, billing, ladder, furniture and composition invariant
       // 1. Foreign document URI in ledger: neither read nor overwrite!
       const foreignUri = "s3://b/runs/other-run/doppler/foreign-doc/furniture.jsonl";
       const s1 = makeStageAndState(foreignUri, new Map());
-      await (s1.stage as any).reconcileExtractionArtifacts(s1.state, doc, { model: "m" }, [outputWithFooter], "s3://b/v.json");
+      await (s1.stage as any).reconcileExtractionArtifacts(s1.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
       expect(s1.getBytesCalls).toEqual([]);
       expect(s1.written.has(ownKey)).toBe(false);
 
-      // 2. Unreadable existing furniture artifact: declines splitting and does NOT overwrite furniture.jsonl!
+      // 2. Unreadable or incomplete existing furniture artifact: declines splitting and does NOT overwrite furniture.jsonl!
       const s2 = makeStageAndState(`s3://b/${ownKey}`, new Map(), true);
-      await (s2.stage as any).reconcileExtractionArtifacts(s2.state, doc, { model: "m" }, [outputWithFooter], "s3://b/v.json");
+      await (s2.stage as any).reconcileExtractionArtifacts(s2.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
       expect(s2.getBytesCalls).toEqual([ownKey]);
       expect(s2.written.has(ownKey)).toBe(false);
 
-      // 3. Valid existing furniture + accepted replacement: merges without dropping existing lines and deduplicates on retry.
+      const incompleteJsonl = '{"type":"header","schema":"doppler-furniture/1"}\n{"type":"line","page":1,"edge":"top","text":"Old Header"}\n';
+      const s2b = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(incompleteJsonl, "utf8")]]));
+      await (s2b.stage as any).reconcileExtractionArtifacts(s2b.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(s2b.written.has(ownKey)).toBe(false);
+
+      // 3. Replacement differing ONLY by a stripped footer becomes unchanged after strip and publishes NOTHING to furniture.jsonl.
       const existingJsonl = dopplerFurnitureJsonl({
         lines: [{ page: 1, edge: "top", text: "MVIDIA Internal Header" }],
         truncated: false, linesDropped: 0, complete: true,
       });
+      const sUnchanged = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
+      await (sUnchanged.stage as any).reconcileExtractionArtifacts(sUnchanged.state, doc, { model: "m" }, [footerOnlyOutput], "s3://b/v.json");
+      expect(sUnchanged.written.has(ownKey)).toBe(false);
+
+      // 4. Valid existing furniture + genuinely improved accepted replacement: merges without dropping existing lines.
       const s3 = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
-      const r3 = await (s3.stage as any).reconcileExtractionArtifacts(s3.state, doc, { model: "m" }, [outputWithFooter], "s3://b/v.json");
+      const r3 = await (s3.stage as any).reconcileExtractionArtifacts(s3.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(r3.markdown).toContain("MVD-900");
       expect(r3.markdown).not.toContain("Page 1 of 1");
       const saved = s3.written.get(ownKey)?.toString("utf8") ?? "";
       expect(saved).toContain("MVIDIA Internal Header");
       expect(saved).toContain("Page 1 of 1");
 
-      // 4. Coexisting table-region + raster-math outputs on the same page compose cleanly into one replacement.
+      // 5. Drastically truncated OCR replacement on an already-readable page is rejected before wiping native text.
+      const sTrunc = makeStageAndState(null, new Map());
+      const rTrunc = await (sTrunc.stage as any).reconcileExtractionArtifacts(sTrunc.state, doc, { model: "m" }, [{
+        pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
+        latencyMs: 20, inputTokens: 0, outputTokens: 0, costCents: 0, text: "Partial 2 words",
+      }], "s3://b/v.json");
+      expect(rTrunc.changedPages).toEqual([]);
+
+      // 6. Coexisting table-region + raster-math outputs on the same page compose cleanly into one replacement.
       const s4 = makeStageAndState(null, new Map());
       const r4 = await (s4.stage as any).reconcileExtractionArtifacts(s4.state, doc, { model: "m" }, [
         { pageNumber: 1, runtime: "page-reader", model: "math-reader", prompt: "", baseUrl: null, latencyMs: 10, inputTokens: 0, outputTokens: 0, costCents: 0, text: "$$E = mc^2$$", rasterMathAgreement: 0.92 },
@@ -1643,9 +1661,19 @@ describe("council security, billing, ladder, furniture and composition invariant
     const { UnfundedPagesError } = await import("../pipeline/page-basis.js");
     const { SpendCheckUnavailableError } = await import("../db/spend-check.js");
     const { VISION_ROUTING_VERSION_SLOT } = await import("../lib/vision-routing-v2.js");
+    const { resetExtractorPluginsForTest, EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin } = await import("../extractors/plugins.js");
     vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
     vi.stubEnv("DOCSLURP_OCR_PAGE_READER", "all");
     vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("NODE_ENV", "production");
+    registerExtractorPlugin({
+      apiVersion: EXTRACTOR_PLUGIN_API_VERSION,
+      name: "test-auto-scan-reader",
+      autoScanPageImageReader: {
+        id: "test-reader", model: "test-ocr", maxPagesPerJob: 32, maxImageBytes: 10_000_000, maxMarkdownBytes: 1_000_000,
+        assertConfigured: () => {}, read: async () => ({ results: [] }),
+      } as never,
+    });
     try {
       const doc = { id: "doc-ladder", userId: "u1", runId: "run-1", mimeType: "application/pdf", filename: "scan.pdf", pageCount: 4 } as never;
       const makeRouting = () => ({
@@ -1694,6 +1722,7 @@ describe("council security, billing, ladder, furniture and composition invariant
       await expect((stage as any).readPagesWithVmOcr(unavailableState, doc, [1], () => ({ pageNumber: 1, outcome: "failed", fallbackText: true }), undefined, false, new Set(), new Set([1])))
         .rejects.toBeInstanceOf(SpendCheckUnavailableError);
     } finally {
+      resetExtractorPluginsForTest();
       vi.unstubAllEnvs();
     }
   });

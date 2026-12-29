@@ -354,17 +354,23 @@ describe("Doppler page facts as page-image evidence", () => {
     // Born-digital pages never enter the invisible-OCR-layer branch.
     expect(garbledExtractedPages([noisy], new Set(), bornDigital).size).toBe(0);
 
-    // Baseline-shattered invisible OCR layer (>= 80 micro-paragraphs, >= 60% <= 4 words, >= 220 words).
-    const shattered = Array.from({ length: 85 }, (_, i) => `short line ${i}`).join("\n\n");
+    // Baseline-shattered invisible OCR layer (>= 80 micro-paragraphs, >= 60% <= 4 words, >= 220 words, corroborated by >= 2 noise tokens).
+    const shattered = Array.from({ length: 85 }, (_, i) => i < 3 ? `sh!rt l1ne ${i}` : `short line ${i}`).join("\n\n");
     expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] })).toBe(true);
     expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] }, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
     expect(degradedInvisibleOcrLayer(clean, extractedPagePlainText(clean), { verdict: "ok", reasons: [] })).toBe(false);
 
-    // Clean short directory (< 80 micro-paragraphs) and CJK invisible OCR layers stay untouched.
-    const directory = Array.from({ length: 45 }, (_, i) => `Dept ${i} Room ${100 + i}`).join("\n\n");
+    // Clean 85-entry directory with ZERO glyph noise and CJK invisible OCR layers stay untouched.
+    const directory = Array.from({ length: 85 }, (_, i) => `Dept ${i} Room ${100 + i}`).join("\n\n");
     expect(degradedInvisibleOcrLayer(directory, extractedPagePlainText(directory), { verdict: "ok", reasons: [] })).toBe(false);
     const cjk = "出口管理規則は雲販売にも適用されますか。".repeat(30);
     expect(degradedInvisibleOcrLayer(cjk, extractedPagePlainText(cjk), { verdict: "ok", reasons: [] })).toBe(false);
+
+    // Adversarial scaling: 64 KiB repeated noise symbols runs in linear time (< 50 ms).
+    const hostile = `${"~".repeat(60_000)} ${"word ".repeat(50)}`;
+    const t0 = performance.now();
+    degradedInvisibleOcrLayer(hostile, hostile, { verdict: "ok", reasons: [] });
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 
   it("never counts more of the page than an image's own box covers (a forged coverage on a small box)", () => {

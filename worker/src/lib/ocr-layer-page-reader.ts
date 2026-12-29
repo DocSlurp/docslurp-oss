@@ -135,16 +135,45 @@ export function autoOcrLayerScanReaderEnabled(env: NodeJS.ProcessEnv = process.e
 const MAX_OCR_LAYER_SCAN_CHARS = 65_536;
 // Algebraic equation: requires an actual mathematical operator, script, non-ASCII relation, or parenthesized/multi-term
 // expression on one side (so plain key-value assignments like "a = 10 and b = 20" never trigger).
-const OCR_LAYER_ALGEBRA_EQ = /(?:^|[\s(,;])(?:[a-zA-Z](?:[\^_]\w+|\d)?|\d+(?:\.\d+)?|[)\]}])[ \t]*(?:(?:[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{][^=\n]{0,30}[=≠≤≥≈±])|(?:[≠≤≥≈±][ \t]*[-+−]?[a-zA-Z0-9(\[{])|(?:=[ \t]*[-+−]?[a-zA-Z0-9(\[{][^\n]{0,24}[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{]))/g;
+const OCR_LAYER_ALGEBRA_EQ = /(?:^|[\s(,;])(?:[a-zA-Z](?:[\^_]\w+|\d)?|\d+(?:\.\d+)?|[)\]}])[ \t]*(?:(?:[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{][^=\n]{0,24}[=≠≤≥≈±])|(?:[≠≤≥≈±][ \t]*[-+−]?[a-zA-Z0-9(\[{])|(?:=[ \t]*[-+−]?[a-zA-Z0-9(\[{][^\n]{0,24}[+−\-*/^_][ \t]*[a-zA-Z0-9(\[{]))/g;
+const PROSE_WORD_IN_EQ = /\b(?!(?:sin|cos|tan|cot|sec|csc|log|ln|lim|exp|mod|max|min|det|dim)\b)[a-zA-Z]{3,}\b/i;
 const OCR_LAYER_MATH_NOTATION = /\b(?:sin|cos|tan|cot|sec|csc|log|ln|lim)\s*\(|\b(?:integral|derivative|polynomial|determinant|quadratic|differential|trigonometric|logarithm)\b|[∑∫√∂∇∏±×÷∞≤≥≠≈∈⊂α-ωΑ-Ω]/iu;
 const OCR_LAYER_ALGEBRA_VAR = /\b(?:[fFgGpP]\([a-zA-Z]\)|[a-zA-Z][ \t]*[+−][ \t]*[a-zA-Z])\b/g;
 const OCR_LAYER_EXERCISE_LINE = /(?:^|\n)[ \t]*(?:§[ \t]*\d+|Ex\.[ \t]*\d+|\d+\.[ \t]+[a-zA-Z0-9(\[+−=]{1,40})/g;
 const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?!~£%*^`|][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]/g;
 
-function countAtLeast(text: string, pattern: RegExp, target: number): boolean {
+/** Strip URLs and email tokens in strictly linear O(N) time without overlapping regexes. */
+function stripUrlsAndEmails(text: string): string {
+  if (!text.includes("://") && !text.includes("@")) return text;
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch <= 32) {
+      let j = i + 1;
+      while (j < text.length && text.charCodeAt(j) <= 32) j += 1;
+      out.push(text.slice(i, j));
+      i = j;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length && text.charCodeAt(j) > 32) j += 1;
+    const token = text.slice(i, j);
+    const lower = token.toLowerCase();
+    const isUrl = lower.startsWith("http://") || lower.startsWith("https://");
+    const at = token.indexOf("@");
+    const isEmail = at > 0 && at < token.length - 2 && token.indexOf(".", at + 1) > at + 1;
+    out.push(isUrl || isEmail ? " " : token);
+    i = j;
+  }
+  return out.join("");
+}
+
+function countAtLeast(text: string, pattern: RegExp, target: number, rejectMatch?: (match: string) => boolean): boolean {
   pattern.lastIndex = 0;
   let hits = 0;
-  while (pattern.exec(text) !== null) {
+  for (let m = pattern.exec(text); m !== null; m = pattern.exec(text)) {
+    if (rejectMatch && rejectMatch(m[0])) continue;
     hits += 1;
     if (hits >= target) return true;
   }
@@ -165,13 +194,14 @@ export function autoOcrLayerRescanCandidate(
   if (mode === "off") return false;
   if (mode === "all") return true;
   const bounded = text.length > MAX_OCR_LAYER_SCAN_CHARS ? text.slice(0, MAX_OCR_LAYER_SCAN_CHARS) : text;
-  // Strip URLs and email addresses so query parameters (`?a=1&b=2`) and `@` never trigger math/corruption checks.
-  const clean = bounded.replace(/https?:\/\/\S+|\S+@\S+\.\S+/gi, " ");
+  // Linearly strip URLs and email addresses so query parameters (`?a=1&b=2`) and `@` never trigger math/corruption checks.
+  const clean = stripUrlsAndEmails(bounded);
   // 1. Math evidence (from Doppler encodings, page route/content, or algebraic equations in stale OCR).
   if (entry.route === "formula-heavy" || entry.specializedContent?.some((item) => item.kind === "formula")) return true;
   if (facts && (facts.math !== "none" || facts.plainUnicodeMath >= 2 || facts.mathFlags.length > 0)) return true;
-  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 2)) return true;
-  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 1) && OCR_LAYER_MATH_NOTATION.test(clean)) return true;
+  const rejectProseEq = (matched: string) => PROSE_WORD_IN_EQ.test(matched);
+  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 2, rejectProseEq)) return true;
+  if (countAtLeast(clean, OCR_LAYER_ALGEBRA_EQ, 1, rejectProseEq) && OCR_LAYER_MATH_NOTATION.test(clean)) return true;
   if (countAtLeast(clean, OCR_LAYER_ALGEBRA_VAR, 3) && countAtLeast(clean, OCR_LAYER_EXERCISE_LINE, 2)) return true;
   // 2. Table evidence: only when Auto scan page reader keeps tables (`reader`), otherwise leave to table-region.
   if (autoScanPageReaderTableMode(env) === "reader") {

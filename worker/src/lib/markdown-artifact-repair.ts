@@ -76,9 +76,9 @@ function shouldRejoinMidSentenceBullet(prevLine: string, itemText: string): "ran
   if (/^\d+\.\s+\p{Lu}/u.test(itemText)) return null;
   // Numeric range wrapped across a line break: "138-\n\n- 241." -> "138-241."
   if (/\d-$/.test(prev) && /^\d/.test(itemText)) return "range";
-  // Strictly require an open mathematical/punctuation operator (`<`, `>`, `=`, `+`, `(`, `[`, `,`, `-`) so real
-  // single-item lists following ordinary prose clauses stay untouched.
-  if (!/[<>=+(,[–—-]$/.test(prev)) return null;
+  // Strictly require an open mathematical/punctuation operator (`<`, `>`, `=`, `+`, `(`, `[`, `,`, `-`, `–`)
+  // — excluding em dashes (`—`) — so real single-item lists following ordinary prose clauses stay untouched.
+  if (!/[<>=+(,[–-]$/.test(prev)) return null;
   if (/^(?:\d|\p{Ll}|[,;)\]])/u.test(itemText)) return "space";
   return null;
 }
@@ -163,8 +163,25 @@ function pageHasRepairCandidate(page: string): boolean {
     page.includes("——————————") || page.includes("––––––––––") || page.includes("==========");
 }
 
+function advanceBlockStateForLargePage(page: string, blockState: CrossPageBlockState): void {
+  let start = 0;
+  while (start <= page.length) {
+    let end = page.indexOf("\n", start);
+    if (end === -1) end = page.length;
+    const rawEnd = end > start && page.charCodeAt(end - 1) === 0x0d ? end - 1 : end;
+    if (rawEnd > start) advanceBlockState(page.slice(start, rawEnd), blockState);
+    if (end === page.length) break;
+    start = end + 1;
+  }
+}
+
 function repairPageWithState(page: string, blockState: CrossPageBlockState): string {
-  if (!page || page.length > MAX_REPAIR_PAGE_CHARS || !/\S/.test(page)) return page;
+  if (!page || !/\S/.test(page)) return page;
+  if (page.length > MAX_REPAIR_PAGE_CHARS) {
+    // Still track cross-page code/math/table block state so a fence opened on a huge page protects the next page.
+    advanceBlockStateForLargePage(page, blockState);
+    return page;
+  }
   const hasCandidate = pageHasRepairCandidate(page);
   const blockActive = Boolean(blockState.fenceChar || blockState.inDollarMath || blockState.inBracketMath || blockState.latexEnv || blockState.tableDepth > 0);
   const hasBlockMarker = page.includes("```") || page.includes("~~~") || page.includes("$$") || page.includes("\\[") || page.includes("\\begin{") || /<table/i.test(page);

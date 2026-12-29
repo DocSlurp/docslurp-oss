@@ -710,7 +710,11 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
   const covered = spanEntries.filter((span, index) => {
     const size = bagSize(span.counts);
     if (size <= 0) return false;
-    return sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE || relaxedClaimed.has(index);
+    // Match each native table against an individual returned table so two unrelated returned tables can never
+    // jointly cover and delete a third native table. Allow union coverage only when there is a single native table.
+    const singleTableCovered = tableBags.some((tableBag) => sharedTokens(span.counts, tableBag) / size >= TEXT_TABLE_COVERED_MIN_SHARE);
+    const singleNativeUnion = spanEntries.length === 1 && sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
+    return singleTableCovered || singleNativeUnion || relaxedClaimed.has(index);
   }).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.

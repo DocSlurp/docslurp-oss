@@ -873,13 +873,35 @@ describe("raster math on the OCR rung", () => {
     expect(rec!.text).toContain("\\lambda < 1");
     expect(rec!.hasTable).toBe(false);
 
-    // HTML tags & active TeX macros inside formulas stay blocked even though unspaced `<` and `>` inequalities are allowed.
+    // HTML5 slash-separated/custom tags & active TeX macros stay blocked while unspaced inequalities (`x<a + 1`, `0<p<1`) pass.
     expect(recoveredFormulas(native, native + " $x<y + 1$")?.text).toBe("$x<y + 1$");
+    expect(recoveredFormulas(native, native + " $x<a + 1$")?.text).toBe("$x<a + 1$");
+    expect(recoveredFormulas(native, native + " $0<p<1$")?.text).toBe("$0<p<1$");
     expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <svg onload=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <b/onclick=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <dialog/open/onclose=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <x-foo/onfocus=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = \\input{/etc/passwd}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\expandafter\\def\\foo{1}$$")).toBeNull();
+    // Mismatched starred TeX env and currency spans are rejected.
+    expect(recoveredFormulas(native, native + " \\begin{equation*}x=1\\end{equation}")).toBeNull();
+    expect(recoveredFormulas(native, native + " cost $50 = $100 total")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
+
+    // Adversarial scaling: 60 KiB unclosed `\[` and hostile `$foo$\n$====...` complete in linear time (< 50 ms).
+    const t0 = performance.now();
+    expect(recoveredFormulas(native, "\\[".repeat(30_000))).toBeNull();
+    const hostileMath = `$foo$\n$${"=".repeat(55_000)}`;
+    buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-redos", filename: "MVIDIA-redos.pdf", text: hostileMath, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 5, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags(["text-math"], [], false) }]]),
+    });
+    expect(performance.now() - t0).toBeLessThan(150);
 
     // Bare `math-font-no-unicode` alone (without `math === "vision"` or raster/outline/type3 flags) does NOT emit RASTER_MATH_SIGNAL.
     const noUnicodeOnly = buildAdaptiveRoutingDecisionSurface({

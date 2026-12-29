@@ -116,7 +116,7 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /\bsingle[- ]user licen[cs]e only\b/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
 ];
-const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b)).{0,140}\b(?:on|at)\s+\d|single[- ]user licen[cs]e only\b)/iu;
+const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b))[^\n]{0,140}\b(?:on|at)\s+\d[^\n]{0,80}|single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?)\]?$/iu;
 /** Bottom edge only: alone at a page's top these are as often a citation or a cover line as furniture. */
 const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
   /^(?:vol\.?|volume)\s*\d{1,4}\s*[,.;]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
@@ -683,6 +683,7 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
   }
   function isProtectedFromMarginStrip(plain: string, edge: DopplerFurnitureEdge, allowBareNumber: boolean): boolean {
     if (VALUE_LABEL.test(plain) || ID_LABEL.test(plain)) return true;
+    if (/\b\d{1,4}\s+(?:of|de|di|von|sur|z)\s+\d{1,4}\b/iu.test(plain) && !PAGE_WORD.test(plain)) return true;
     if (isFigure(plain) && !(allowBareNumber && pageLabelKind(plain) === "bare")) return true;
     if (edge === "bottom" && FOOTNOTE_OR_NOTE.test(plain)) return true;
     if (ENUMERATED_CLAUSE.test(plain)) return true;

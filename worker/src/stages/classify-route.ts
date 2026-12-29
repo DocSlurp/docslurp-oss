@@ -939,8 +939,15 @@ function hasAuthoredMathOrCode(text: string): boolean {
   // Balanced LaTeX inline/display delimiters (requires matching close delimiter so set-difference `\` + `(` passes).
   if (/\\\([^\n]{1,512}\\\)/.test(text) || /\\\[[\s\S]{1,1024}?\\\]/.test(text)) return true;
   // Balanced display $$...$$ or paired inline $...$ containing math syntax (ignores currency like "$50" or lone "$").
+  // Evaluate each bounded <= 256-char span individually so hostile unclosed `$` runs stay strictly O(N).
   if (/\$\$[^$]{1,1024}\$\$/.test(text)) return true;
-  if (/(?<![\\\d])\$(?![ \t\d])[^$\n]{1,256}(?<![ \t\\])\$(?!\d)/.test(text) && /\$[^$\n]*(?:[=^_]|\\[a-zA-Z]+|[a-zA-Z]\s*[+\-*/=<>])[^$\n]*\$|\$[a-zA-Z]\$/.test(text)) return true;
+  if (text.includes("$")) {
+    const inlineMath = /(?<![\\\d])\$(?![ \t\d])([^$\n]{1,256})(?<![ \t\\])\$(?!\d)/g;
+    const inlineBody = /^[a-zA-Z]$|[=^_]|\\[a-zA-Z]+|[a-zA-Z][ \t]*[+\-*/=<>]/;
+    for (let m = inlineMath.exec(text); m !== null; m = inlineMath.exec(text)) {
+      if (inlineBody.test(m[1]!)) return true;
+    }
+  }
   return false;
 }
 

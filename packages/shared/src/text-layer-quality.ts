@@ -188,7 +188,6 @@ function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
   if (alphabeticLetters < 120 || !HAN_CHAR.test(sample)) return false;
   if (KANA_OR_HANGUL.test(sample) || CJK_PUNCTUATION.test(sample) || HAN_MULTI_RUN.test(sample)) return false;
   const uniqueHan = new Set<string>();
-  const attachedByChar = new Map<string, number>();
   let hanCount = 0;
   let attachedDistinct = 0;
   for (const m of sample.matchAll(/\p{Script=Han}/gu)) {
@@ -201,15 +200,13 @@ function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
     const right = idx + ch.length < sample.length ? sample[idx + ch.length]! : "";
     if (ATTACHED_LEFT_CHAR.test(left) || ATTACHED_RIGHT_CHAR.test(right)) {
       attachedDistinct += 1;
-      attachedByChar.set(ch, (attachedByChar.get(ch) ?? 0) + 1);
     }
   }
   if (hanCount === 0 || hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
   const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
-  const maxRepeatedAttached = Math.max(0, ...attachedByChar.values());
-  // Require either a repeated attached Han glyph (broken ToUnicode mapping repeats the same char),
-  // >= 3 attached non-suffix occurrences, or an attached glyph corroborated by a shifted supplemental math op.
-  if ((attachedDistinct >= 3 || maxRepeatedAttached >= 2) && uniqueHan.size <= 6) return true;
+  // Require at least 3 attached non-suffix Han occurrences (so two legitimate bilingual codes like A中42 and B中43 stay ok),
+  // or an attached occurrence corroborated by a shifted supplemental math operator.
+  if (attachedDistinct >= 3 && uniqueHan.size <= 6) return true;
   if (attachedDistinct >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
   // Repeated occurrences of the SAME isolated single-Han bracket pair directly wrapping non-whitespace Latin/numeric spans.
   if (hanCount >= 2 && uniqueHan.size <= 4) {

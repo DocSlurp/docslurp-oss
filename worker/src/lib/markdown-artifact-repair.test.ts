@@ -49,17 +49,21 @@ describe("markdown-artifact-repair", () => {
     expect(repairExtractedMarkdownArtifacts(doc)).toBe("### MVIDIA Bulk Orders for Cloud Regions\fValue < 10 units.");
     expect(repairExtractedMarkdownArtifacts(doc, { DOCSLURP_MARKDOWN_ARTIFACT_REPAIR: "off" })).toBe(doc);
 
-    // Distinct long headings and valid one-item lists must NOT be merged or dissolved.
+    // Distinct long headings and valid one-item lists (including after em dashes) must NOT be merged or dissolved.
     const distinctLong = "## Export compliance requirements for international shipments\n\n## Record retention";
     expect(repairPageMarkdownArtifacts(distinctLong)).toBe(distinctLong);
     const validSingletonList = "Exports are permitted:\n\n- only under the existing license";
     expect(repairPageMarkdownArtifacts(validSingletonList)).toBe(validSingletonList);
+    const afterEmDash = "Exports follow one rule—\n\n- keep manifests signed";
+    expect(repairPageMarkdownArtifacts(afterEmDash)).toBe(afterEmDash);
 
-    // Multiline LaTeX environments and cross-page code fences stay untouched.
+    // Multiline LaTeX environments and cross-page code fences (including >256 KiB pages) stay untouched.
     const latexEnv = "\\[\n\\begin{align}\n## a for\n\n## b\n\\end{align}\n\\]";
     expect(repairPageMarkdownArtifacts(latexEnv)).toBe(latexEnv);
     const crossFence = "```\ncode start\f### MVIDIA Bulk Orders for\n\n### Cloud Regions\n```";
     expect(repairExtractedMarkdownArtifacts(crossFence)).toBe(crossFence);
+    const hugeFence = `\`\`\`\n${"x".repeat(260_000)}\f### MVIDIA Bulk Orders for\n\n### Cloud Regions\n\`\`\``;
+    expect(repairExtractedMarkdownArtifacts(hugeFence)).toBe(hugeFence);
 
     // Hostile malformed heading with huge whitespace runs completes in linear time (< 50ms).
     const hostile = "## " + " ".repeat(20_000) + "a ".repeat(20_000) + " ###";

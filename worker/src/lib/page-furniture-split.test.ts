@@ -620,9 +620,12 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     expect(wSplit.lines).toHaveLength(1);
     expect(wSplit.pages[0]).not.toContain("archive.example.org");
 
-    // Negatives: uncorroborated "N of M" quantity line, EULA prose, and interior watermark inside an open cross-page fence stay untouched.
-    expect(splitPageFurniture([`${longBody}\n\nGPU crates cleared 5 of 15`]).lines).toEqual([]);
+    // Negatives: uncorroborated "N of M" quantity line (even with margin hint), EULA prose (even starting with
+    // "Single-user license only ..."), and interior watermark inside an open cross-page fence stay untouched.
+    const qtyHint = { page: 1, edge: "bottom" as const, text: "GPU crates cleared 5 of 15", y0: 0.94, y1: 0.96, sizeRatio: 0.85, gapRatio: 1.8, ruleSep: false };
+    expect(splitPageFurniture([`${longBody}\n\nGPU crates cleared 5 of 15`], { margins: [qtyHint] }).lines).toEqual([]);
     expect(splitPageFurniture([`${longBody}\n\nThis handbook grants a single-user license only for internal warehouse audits.\n\nMore prose.`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${longBody}\n\nSingle-user license only applies to approved internal export compliance officers.\n\nMore prose.`]).lines).toEqual([]);
     const openFenceWatermark = [`${longBody}\n\n\`\`\`\ncode start`, `[Downloaded from archive.example.org on 12/29/2026]\n\`\`\`\n\n${longBody}`];
     expect(splitPageFurniture(openFenceWatermark).lines).toEqual([]);
 
