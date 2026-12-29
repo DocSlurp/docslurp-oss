@@ -98,8 +98,8 @@ function freshBlockState(): CrossPageBlockState {
 
 function advanceBlockState(line: string, state: CrossPageBlockState): boolean {
   if (state.fenceChar) {
-    // CommonMark: a closing fence may be indented at most 3 spaces (no tabs, 4+ spaces is code content).
-    const closeMatch = /^ {0,3}([`~]{3,})[ \t]*$/.exec(line);
+    // CommonMark: a closing fence uses only one fence character (` or ~), indented at most 3 spaces (no tabs).
+    const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
     if (closeMatch && closeMatch[1]![0] === state.fenceChar && closeMatch[1]!.length >= state.fenceLen) {
       state.fenceChar = "";
       state.fenceLen = 0;
@@ -241,10 +241,14 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
     return -1;
   };
 
+  // Incrementally track whether the last non-blank output paragraph belongs to a list item (O(1) per line).
+  let inListParagraph = false;
+
   for (let i = 0; i < pass1.length; i += 1) {
     const line = pass1[i]!;
     if (pass1Protected[i]) {
       out.push(line);
+      inListParagraph = false;
       continue;
     }
 
@@ -262,6 +266,7 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
         changed = true;
       }
       out.push(cursor === i ? line : `${headA.level} ${mergedText}`);
+      inListParagraph = false;
       i = cursor;
       continue;
     }
@@ -272,18 +277,8 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
       const nextIdx = nextNonBlankBounded(i + 1, 6);
       const nextIsList = nextIdx !== -1 && LIST_ITEM_LINE.test(pass1[nextIdx]!);
       // Do not fold the final bullet of a multi-line or continuation-paragraph list item into its preceding text.
-      let prevInsideList = false;
-      if (prevIdx !== -1) {
-        if (/^(?: {2,}|\t)/.test(out[prevIdx]!)) {
-          prevInsideList = true;
-        } else {
-          for (let k = prevIdx; k >= 0; k -= 1) {
-            if (!out[k]!.trim()) break;
-            if (LIST_ITEM_LINE.test(out[k]!)) { prevInsideList = true; break; }
-          }
-        }
-      }
-      if (prevIdx !== -1 && !nextIsList && !prevInsideList) {
+      const prevIndented = prevIdx !== -1 && /^(?: {2,}| *\t)/.test(out[prevIdx]!);
+      if (prevIdx !== -1 && !nextIsList && !inListParagraph && !prevIndented) {
         const mode = shouldRejoinMidSentenceBullet(out[prevIdx]!, bullet[1]!);
         if (mode) {
           out[prevIdx] = mode === "range"
@@ -297,6 +292,12 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
     }
 
     out.push(line);
+    if (!line.trim()) {
+      // Blank line ends a non-indented paragraph; a subsequent indented continuation keeps list protection via prevIndented.
+      inListParagraph = false;
+    } else if (LIST_ITEM_LINE.test(line)) {
+      inListParagraph = true;
+    }
   }
 
   return changed ? out.join("\n") : page;

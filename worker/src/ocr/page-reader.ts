@@ -344,6 +344,8 @@ export interface PageImageReadUse {
    */
   declineTables?: boolean;
   onDeclined?(page: PageImageInput): void;
+  /** Called for each page that failed due to a provider/job/response error (not clean deferrals or empty reads). */
+  onFailed?(page: PageImageInput, reason: string): void;
   /** Called for each page the reader returned non-empty, validated text for, before its page charge. */
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
@@ -504,6 +506,7 @@ export async function readPageImagesWithProvider(
         gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
         const reason = capacity ? "capacity" : jobFailureReason(error);
         bump(summary.failed, reason, chunk.length);
+        for (const page of chunk) use.onFailed?.(page, reason);
         console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${formatLogError(error)}`);
         continue;
       }
@@ -517,6 +520,7 @@ export async function readPageImagesWithProvider(
         jobCostCents += tokens.costCents;
         logAiUsage(provider, tokens, summary, use.metric);
         bump(summary.failed, "invalid-response", chunk.length);
+        for (const page of chunk) use.onFailed?.(page, "invalid-response");
         // Raw details go to telemetry only; the pages keep the caller's fallback.
         console.error(`${use.logTag} response rejected document=${ctx.documentId} provider=${provider.id}: ${formatLogError(error)}`);
         continue;
@@ -533,8 +537,8 @@ export async function readPageImagesWithProvider(
       logAiUsage(provider, tokens, summary, use.metric);
       for (const [key, page] of byKey) {
         const result = results.get(key);
-        if (!result) { bump(summary.failed, "missing"); continue; }
-        if (result.status === "failed") { bump(summary.failed, result.reason); continue; }
+        if (!result) { bump(summary.failed, "missing"); use.onFailed?.(page, "missing"); continue; }
+        if (result.status === "failed") { bump(summary.failed, result.reason); use.onFailed?.(page, result.reason); continue; }
         if (result.status === "declined") {
           summary.declined = (summary.declined ?? 0) + 1;
           use.onDeclined?.(page);

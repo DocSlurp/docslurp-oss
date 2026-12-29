@@ -129,8 +129,9 @@ function hasUnsafeHtmlTag(text: string): boolean {
         if (cur < len && (text.charCodeAt(cur) === 0x22 || text.charCodeAt(cur) === 0x27)) {
           const quote = text.charCodeAt(cur);
           cur += 1;
-          while (cur < len && text.charCodeAt(cur) !== quote && text.charCodeAt(cur) !== 0x3c) cur += 1;
-          if (cur < len && text.charCodeAt(cur) === quote) cur += 1;
+          while (cur < len && text.charCodeAt(cur) !== quote) cur += 1;
+          if (cur >= len) return true; // Unclosed quoted attribute inside `<tag attr="..."`
+          cur += 1;
         } else {
           while (cur < len) {
             const vc = text.charCodeAt(cur);

@@ -60,13 +60,13 @@ describe("markdown-artifact-repair", () => {
     // Multiline LaTeX environments, 4-space indented fences inside code blocks, bare-CR large pages, and multi-line lists stay untouched.
     const latexEnv = "\\[\n\\begin{align}\n## a for\n\n## b\n\\end{align}\n\\]";
     expect(repairPageMarkdownArtifacts(latexEnv)).toBe(latexEnv);
-    const indentedCloser = "```\n    ```\n \t```\n### MVIDIA Bulk Orders for\n\n### Cloud Regions\n```";
+    const indentedCloser = "```\n    ```\n \t```\n``~\n### MVIDIA Bulk Orders for\n\n### Cloud Regions\n```";
     expect(repairPageMarkdownArtifacts(indentedCloser)).toBe(indentedCloser);
     const crossFence = "```\ncode start\f### MVIDIA Bulk Orders for\n\n### Cloud Regions\n```";
     expect(repairExtractedMarkdownArtifacts(crossFence)).toBe(crossFence);
     const hugeCrFence = `\`\`\`\r${"x".repeat(260_000)}\f### MVIDIA Bulk Orders for\n\n### Cloud Regions\n\`\`\``;
     expect(repairExtractedMarkdownArtifacts(hugeCrFence)).toBe(hugeCrFence);
-    const multiLineList = "- First item,\n  continued with comma,\n\n- final bullet";
+    const multiLineList = "- First item,\n \tcontinued with comma,\n\n- final bullet";
     expect(repairPageMarkdownArtifacts(multiLineList)).toBe(multiLineList);
 
     // Hostile malformed heading with huge whitespace runs completes in linear time (< 50ms).

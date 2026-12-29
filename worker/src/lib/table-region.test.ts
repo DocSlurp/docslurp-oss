@@ -485,10 +485,12 @@ describe("born-digital text-layer tables (Auto)", () => {
     const multiOut = replaceTextLayerTables(`${tA}\n\n${thirdNative}\n\n${tB}`, [tA, tB]);
     expect(multiOut).toContain("UniqueRow");
 
-    // One returned table matching Table 1 must NOT also delete a distinct Table 2 that overlaps 5/6 of the same tokens.
+    // One returned table (or duplicate returned tables) matching Table 1 must NOT also delete a distinct Table 2.
     const dupLike = "<table><tr><td>Customer</td><td>Q1</td><td>Q2</td></tr><tr><td>North</td><td>1,200</td><td>999</td></tr></table>";
     const twoSimilarOut = replaceTextLayerTables(`${read}\n\nBetween.\n\n${dupLike}`, [read]);
     expect(twoSimilarOut).toContain("999");
+    const dupReadsOut = replaceTextLayerTables(`${read}\n\nBetween.\n\n<table><tr><td>Customer</td><td>Q1</td><td>Q2</td><td>North</td><td>Special</td></tr></table>`, [read, read]);
+    expect(dupReadsOut).toContain("Special");
   });
 
   it("drops the text layer's leftovers of a replaced table: split header lines above, a totals line below", () => {

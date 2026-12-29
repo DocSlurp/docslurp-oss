@@ -886,6 +886,9 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x = <x-foo/onfocus=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="1<2" onerror=alert(1)>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="1<2" onerror=alert(1)$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="unclosed <script>$$')).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img alt=x a=1 b=2 c=3 d=4 e=5 onerror=alert(1)$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <div tabindex=0 onfocus=alert(1)$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$ $$y > 0$$")?.text).toBe("$$y > 0$$");

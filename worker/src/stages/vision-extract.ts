@@ -4555,38 +4555,36 @@ export class VisionExtractStage implements Stage {
               }
             }
             const merged = finalMovedLines.length > 0 ? mergeSplitFurniture(baseFurniture, finalMovedLines, pageCount) : baseFurniture;
-            if (finalMovedLines.length === 0 || merged) {
-              let storedOk = finalMovedLines.length === 0;
-              if (finalMovedLines.length > 0 && merged) {
-                try {
-                  await this.storage.putBytes(expectedKey, Buffer.from(dopplerFurnitureJsonl(merged), "utf8"), "application/x-ndjson; charset=utf-8");
-                  state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, this.storage.uri(expectedKey));
-                  storedOk = true;
-                } catch (error) {
-                  rethrowIfTeardown(error);
-                  console.warn(`[vision-extract] post-reconcile furniture not stored document=${document.id}: ${formatLogError(error)}`);
-                }
+            let storedOk = finalMovedLines.length === 0;
+            if (finalMovedLines.length > 0 && merged) {
+              try {
+                await this.storage.putBytes(expectedKey, Buffer.from(dopplerFurnitureJsonl(merged), "utf8"), "application/x-ndjson; charset=utf-8");
+                state.artifactLedger.recordDocument(document.id, DOPPLER_FURNITURE_SLOT, this.storage.uri(expectedKey));
+                storedOk = true;
+              } catch (error) {
+                rethrowIfTeardown(error);
+                console.warn(`[vision-extract] post-reconcile furniture not stored document=${document.id}: ${formatLogError(error)}`);
               }
-              if (storedOk && !anyOverBudgetAccepted) {
-                // Reuse postStripReconciled directly (avoids a 3rd full reconcile on 10k-page docs AND ensures any
-                // footer-only replacement that became unchanged after stripping stays rejected rather than re-entering body).
-                reconciled = postStripReconciled;
-              } else if (storedOk || !allCandidatesAccepted) {
-                // Keep unstripped body for over-budget accepted replacements (never drop moved lines without storing them)
-                // while still dropping any footer-only replacement whose stripped body was unchanged.
-                const resolvedReplacements = finalReplacements.flatMap((r) => {
-                  const cand = candidateByReplacement.get(r);
-                  if (!cand) return [r];
-                  if (!finalAcceptedPages.has(r.pageNumber)) return [];
-                  return [storedOk && !cand.overBudget ? { ...r, markdown: cand.body } : r];
-                });
-                reconciled = reconcileCanonicalArtifacts({
-                  canonicalDocument,
-                  extractionContract: contract,
-                  minimumConfidence: ladderSkipsOcr(state.run.pipeline) ? 0 : undefined,
-                  replacements: resolvedReplacements,
-                });
-              }
+            }
+            if (storedOk && !anyOverBudgetAccepted) {
+              // Reuse postStripReconciled directly (avoids a 3rd full reconcile on 10k-page docs AND ensures any
+              // footer-only replacement that became unchanged after stripping stays rejected rather than re-entering body).
+              reconciled = postStripReconciled;
+            } else if (storedOk || !allCandidatesAccepted) {
+              // Keep unstripped body for over-budget or unstored accepted replacements (never drop moved lines without storing them)
+              // while still dropping any footer-only replacement whose stripped body was unchanged (even if furniture byte budget was full).
+              const resolvedReplacements = finalReplacements.flatMap((r) => {
+                const cand = candidateByReplacement.get(r);
+                if (!cand) return [r];
+                if (!finalAcceptedPages.has(r.pageNumber)) return [];
+                return [storedOk && !cand.overBudget ? { ...r, markdown: cand.body } : r];
+              });
+              reconciled = reconcileCanonicalArtifacts({
+                canonicalDocument,
+                extractionContract: contract,
+                minimumConfidence: ladderSkipsOcr(state.run.pipeline) ? 0 : undefined,
+                replacements: resolvedReplacements,
+              });
             }
           }
         }

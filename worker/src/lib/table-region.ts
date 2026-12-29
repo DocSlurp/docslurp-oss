@@ -729,6 +729,9 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
     if (bestIndex >= 0 && !coveredSet.has(bestIndex)) {
       coveredSet.add(bestIndex);
       deductTokens(remainingBags[tIdx]!, spanEntries[bestIndex]!.counts);
+    } else if (bestIndex >= 0) {
+      // Duplicate read whose best match was already claimed: zero its remaining budget so it cannot erase a 2nd distinct table in Pass 2.
+      remainingBags[tIdx]!.clear();
     }
   }
   // Pass 2: split-table fragments whose tokens AND numeric figures are covered >= 80% by a returned table's UNCONSUMED tokens.
