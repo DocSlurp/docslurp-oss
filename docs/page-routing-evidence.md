@@ -25,6 +25,10 @@ the offline estimator mirrors the thresholds from the estimate card (`packages/e
   sandboxed extractor read has no `pdftotext` layer on the host: its evidence comes from Doppler's page facts
   (`worker/src/lib/doppler-page-facts-evidence.ts`), and the quality check reads the extracted page text with its Markdown
   and HTML markup taken out. Only `garbled` is reported there, never for a page OCR or a model already read.
+- **Facts must describe the file.** Facts that call a page sparse while the extraction holds 30 or more words *and* clearly
+  more characters than the facts count (over 1.25 times, plus 20) are refused for the whole document (`words-disagree`).
+  Words alone never refuse: facts count runs between spaces (`2026/27` is one word, so is a line of Japanese), the router
+  counts by script. Near the 30-word line the extracted text without its markup decides, as it does for a probed page.
 - **Scan-like image coverage** (page facts only): the share of the page its significant, non-repeated images cover that
   are bilevel, fax-encoded, a stencil mask, or compress like ink on paper (0.15 bytes per pixel or less).
 - **Drawn content:** a document with fewer than 3 native words per page whose bytes minus its embedded images are at least

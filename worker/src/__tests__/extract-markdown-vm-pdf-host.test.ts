@@ -662,6 +662,25 @@ describe("Doppler page facts as routing evidence on the sandboxed route", () => 
     } finally { await h.cleanup(); }
   });
 
+  it.each([["intelligent", [2]], ["ocr", []]] as const)("sends a page with broken ligatures to the reader only when it is a vision model (%s)", async (maxRung, selected) => {
+    vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
+    vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");
+    const native = "Native text describes the equipment used to record measurements at the site. ".repeat(8);
+    const words = { mathBits: 0, tableBits: 0, encodingCounts: 0 };
+    const fonts = { ...(textPage().fonts as object), unmappedGlyphRatio: 0.0113 };
+    const h = await pinned({
+      markdown: [native, native.replaceAll("ti", " "), native].join("\f"),
+      pageFacts: jsonl([docLine(), textPage(1, words), textPage(2, { ...words, fonts }), textPage(3, words), runLine()]),
+    });
+    h.state.run.pipeline.ladder = { maxRung };
+    try {
+      await h.stage.run(h.state);
+      await new ClassifyRouteStage(h.storage as never).run(h.state);
+      const surface = [...h.json.entries()].find(([key]) => key.endsWith("/classify/doc-1.json"))?.[1] as AdaptiveRoutingDecisionSurface;
+      expect(selectLegacyVisionPages(surface.pages, { routingV2: true })).toEqual(selected);
+    } finally { await h.cleanup(); }
+  });
+
   it.each(["raster-table-like", "outlined-text-grid"] as const)("marks %s for a Fast preview without authorizing a read", async (flag) => {
     vi.stubEnv("DOCSLURP_PDF_EXTRACTOR", "vm-pdf");
     vi.stubEnv("DOCSLURP_DOPPLER_PAGE_FACTS", "use");

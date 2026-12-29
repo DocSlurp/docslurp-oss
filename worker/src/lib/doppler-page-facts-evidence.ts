@@ -125,10 +125,35 @@ function repeatedSignificantObjects(facts: DopplerPageFactsDocument, scope: numb
 }
 
 /**
+ * How far a page's extracted characters may exceed the facts' own count before the two disagree: the converter may add
+ * list markers and image alt text, never a quarter of a page. Measured 2026-12-28 over 1,179 converted PDFs: on all 35
+ * documents where only the word counts disagreed, the extraction held no more characters than the facts.
+ */
+export const FACTS_TEXT_TOLERANCE = { ratio: 1.25, chars: 20 } as const;
+
+/** Visible characters of a page's text (`extractedPagePlainText`), as the facts count them: no whitespace, an entity is one. */
+function visibleCharacters(plain: string): number {
+  return [...plain.replace(/&(?:#\d{1,7}|#x[\da-f]{1,6}|[a-z][a-z\d]{1,31});/gi, "x").replace(/\s+/gu, "")].length;
+}
+
+/**
+ * A page's words for the sparse rule. The facts count runs between spaces ("2026/27" is one word, a line of Japanese is one
+ * word); the probe and the router count by script (`pageEvidenceWordCount`). Where the facts call a page sparse, the
+ * extracted text without its markup decides as it does for a probed page, so both evidence sources draw the same line. A
+ * page read from its pixels keeps the facts' count: its text is not the layer's.
+ */
+function layerWords(page: DopplerPageFacts, text: string | undefined, fromPixels: boolean): number {
+  const words = page.text?.wordCount ?? 0;
+  if (words >= SPARSE_PAGE_WORDS || fromPixels || !text) return words;
+  return Math.max(words, pageEvidenceWordCount(extractedPagePlainText(text)));
+}
+
+/**
  * The first page whose facts call it sparse (fewer than SPARSE_PAGE_WORDS words in its text layer) while the winning
- * extraction read SPARSE_PAGE_WORDS or more words from it without OCR, or null when every page agrees. Such a page is
- * either a counting gap in the facts or facts that do not describe this file; either way they are not evidence. A page the
- * provider says it OCR'd is exempt: its words came from the pixels, not the layer (as the probe reads such a page).
+ * extraction read SPARSE_PAGE_WORDS or more words from it without OCR, and clearly more characters than the facts count
+ * (`FACTS_TEXT_TOLERANCE`); null when every page agrees. Such facts do not describe this file and are not evidence. Words
+ * alone never disagree: the two sides split them differently (`layerWords`), and one page refuses the whole document. A page
+ * the provider says it OCR'd is exempt: its words came from the pixels, not the layer (as the probe reads such a page).
  */
 export function dopplerFactsTextDisagreement(
   facts: DopplerPageFactsDocument,
@@ -137,9 +162,11 @@ export function dopplerFactsTextDisagreement(
 ): number | null {
   for (const [index, text] of pageTexts.entries()) {
     const pageNumber = index + 1;
-    const words = facts.pages.get(pageNumber)?.text?.wordCount;
-    if (words === undefined || words >= SPARSE_PAGE_WORDS || ocrPages.has(pageNumber)) continue;
-    if (pageEvidenceWordCount(text) >= SPARSE_PAGE_WORDS) return pageNumber;
+    const layer = facts.pages.get(pageNumber)?.text;
+    if (!layer || layer.wordCount >= SPARSE_PAGE_WORDS || ocrPages.has(pageNumber)) continue;
+    const plain = extractedPagePlainText(text);
+    if (pageEvidenceWordCount(plain) < SPARSE_PAGE_WORDS) continue;
+    if (visibleCharacters(plain) > layer.charCount * FACTS_TEXT_TOLERANCE.ratio + FACTS_TEXT_TOLERANCE.chars) return pageNumber;
   }
   return null;
 }
@@ -227,11 +254,33 @@ export function fragmentaryOcrLayer(plain: string): boolean {
 }
 
 /**
+ * Broken ligatures: a font has a character map, but the map misses glyphs the page draws, so letters vanish from words that
+ * otherwise read well ("connec on" for "connection"). Few enough that `assessTextLayer` calls the page readable. Measured
+ * 2026-12-28 over 32,278 pages of 1,178 PDFs: 89 pages of 4 documents meet these limits.
+ */
+export const UNMAPPED_GLYPHS = { minGlyphs: 5, minRatio: 0.003 } as const;
+/** The text-layer reason of a page with unmapped glyphs (`missesMappedGlyphs`). */
+export const UNMAPPED_GLYPH_REASON = "unmapped-glyphs";
+
+/**
+ * Whether a page's fonts map most of their glyphs but miss `UNMAPPED_GLYPHS` or more of them. Not judged where a font has no
+ * map at all (ornaments, index tabs) or the page holds math, whose glyphs often have no character; unknown math is not "none".
+ */
+function missesMappedGlyphs(page: DopplerPageFacts | undefined): boolean {
+  const fonts = page?.fonts;
+  const ratio = fonts?.unmappedGlyphRatio;
+  if (!fonts || ratio === undefined || fonts.truncated || fonts.noToUnicode > 0 || page.mathBits !== 0) return false;
+  return ratio >= UNMAPPED_GLYPHS.minRatio && Math.round(ratio * fonts.glyphCount) >= UNMAPPED_GLYPHS.minGlyphs;
+}
+
+/**
  * Pages whose extracted text is unreadable, by page number, with a `garbled` text-layer verdict:
  * - `assessTextLayer` says `garbled` (unmapped glyphs, symbol soup, or letters far outside their script's pairs). A font
  *   whose glyph codes map to the wrong characters extracts as such text although the page renders as prose, and nothing
  *   else in the facts shows it: its glyphs all have a Unicode value;
- * - a scan's invisible OCR layer (`text.invisibleOverFullPageImage`) that reads as fragments (`fragmentaryOcrLayer`).
+ * - a scan's invisible OCR layer (`text.invisibleOverFullPageImage`) that reads as fragments (`fragmentaryOcrLayer`);
+ * - with `unmappedGlyphs`, a readable page whose fonts miss some of its letters (`missesMappedGlyphs`). Only for a run whose
+ *   reader is a vision model: the OCR engine restores the letters but drops the page's headings, a worse page overall.
  *
  * Read from the extracted text because the facts carry no layer text, under three limits that keep a table, a formula or
  * OCR output from being called garbled:
@@ -243,6 +292,7 @@ export function garbledExtractedPages(
   pageTexts: readonly string[],
   ocrPages: ReadonlySet<number> = new Set(),
   facts?: DopplerPageFactsDocument,
+  options: { unmappedGlyphs?: boolean } = {},
 ): Map<number, PageTextLayerEvidence> {
   const garbled = new Map<number, PageTextLayerEvidence>();
   for (const [index, text] of pageTexts.entries()) {
@@ -254,6 +304,8 @@ export function garbledExtractedPages(
       garbled.set(pageNumber, { verdict: "garbled", reasons: assessment.reasons, source: "extracted" });
     } else if (facts?.pages.get(pageNumber)?.text?.invisibleOverFullPageImage === true && fragmentaryOcrLayer(plain)) {
       garbled.set(pageNumber, { verdict: "garbled", reasons: [FRAGMENTARY_OCR_LAYER_REASON], source: "extracted" });
+    } else if (options.unmappedGlyphs && missesMappedGlyphs(facts?.pages.get(pageNumber))) {
+      garbled.set(pageNumber, { verdict: "garbled", reasons: [UNMAPPED_GLYPH_REASON], source: "extracted" });
     }
   }
   return garbled;
@@ -261,8 +313,8 @@ export function garbledExtractedPages(
 
 /**
  * Page-image evidence for classify-route from facts that cover the document (`dopplerFactsCoverEvidence`), the same shape the
- * `pdfimages` probe writes: sparse pages (fewer than SPARSE_PAGE_WORDS words in the text layer, invisible OCR words
- * included, as `pdftotext` reads them) with their significant, non-repeated image totals, and pages whose extracted text is
+ * `pdfimages` probe writes: sparse pages (fewer than SPARSE_PAGE_WORDS words in the text layer by `layerWords`, invisible
+ * OCR words included, as `pdftotext` reads them) with their significant, non-repeated image totals, and pages whose extracted text is
  * unreadable (`garbledExtractedPages`), sparse or not, with a `garbled` text-layer verdict. Null when the facts fail the
  * check (`checkDopplerFactsEvidence`), or when no page needs evidence (as the probe returns).
  */
@@ -276,11 +328,12 @@ export function pageImageEvidenceFromDopplerFacts(args: {
   return check.ok ? pageImageEvidenceFromCheckedFacts(check.checked) : null;
 }
 
-/** pageImageEvidenceFromDopplerFacts for facts that already passed the check. */
-export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts): PageImageEvidence[] | null {
+/** pageImageEvidenceFromDopplerFacts for facts that already passed the check. `unmappedGlyphs`: see `garbledExtractedPages`. */
+export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts, options: { unmappedGlyphs?: boolean } = {}): PageImageEvidence[] | null {
   const { facts, pageCount } = checked;
-  const sparse = [...facts.pages.values()].filter((page) => (page.text?.wordCount ?? 0) < SPARSE_PAGE_WORDS).map((page) => page.page);
-  const garbled = garbledExtractedPages(checked.pageTexts, checked.ocrPages, facts);
+  const wordsOf = (page: DopplerPageFacts) => layerWords(page, checked.pageTexts[page.page - 1], checked.ocrPages.has(page.page));
+  const sparse = [...facts.pages.values()].filter((page) => wordsOf(page) < SPARSE_PAGE_WORDS).map((page) => page.page);
+  const garbled = garbledExtractedPages(checked.pageTexts, checked.ocrPages, facts, options);
   if (sparse.length === 0 && garbled.size === 0) return null;
   const evidencePages = [...new Set([...sparse, ...garbled.keys()])].sort((a, b) => a - b);
   // The probe's furniture rule and scope: significant placements only, over the pages it lists (the first 1,000, or up to the
@@ -290,7 +343,7 @@ export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts):
   const evidence = new Map<number, PageImageEvidence>();
   for (const pageNumber of evidencePages) {
     const page = facts.pages.get(pageNumber) as CoveredPage;
-    const words = page.text.wordCount;
+    const words = wordsOf(page);
     let imageCount = 0;
     let repeatedImageCount = 0;
     let coverage = 0;

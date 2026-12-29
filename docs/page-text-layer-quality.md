@@ -35,6 +35,13 @@ upside down or on its side, and the page is then read from its image, where the 
 readable pages hold 49 % and above; the one upside-down scan held 24 %. The check never runs on a born-digital page, where
 a chart's axis labels read the same way.
 
+**Broken ligatures** (`unmapped-glyphs`) get a check on Smartest runs only, from the page facts. A font can have a character
+map that misses some glyphs the page draws; the letters then vanish from words that otherwise read well (`connec on`), far
+below the 10 % of layer 1. A page is `garbled` with 5 or more such glyphs making up 0.3 % or more, when every font has a map
+and the page is known to hold no math (ornaments, index tabs and formulas have unmapped glyphs by nature). Fastest and Auto
+keep the layer: the OCR engine restores the letters but drops the headings, which is the worse page. Over 32,278 pages of
+1,178 PDFs, 89 pages of 4 documents meet the rule.
+
 `suspect` never causes a paid read on its own. A consistent glyph substitution (a font whose code points were assigned in order of
 first use, so every mark the first layers look for is absent) is the case layer 4 exists for, and it is also the one case
 that needs the image to settle. The unchecked pages of a document take the sample's verdict when it is unanimous over at least

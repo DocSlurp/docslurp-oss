@@ -2169,7 +2169,7 @@ export class ExtractMarkdownStage implements Stage {
       if (!state.run.pipeline.visionFallback) evidenceReason = "vision-fallback-off";
       else {
         const fastest = ladderForbidsVision(state.run.pipeline);
-        const pages = pageImageEvidenceFromCheckedFacts(check.checked)
+        const pages = pageImageEvidenceFromCheckedFacts(check.checked, { unmappedGlyphs: ladderSkipsOcr(state.run.pipeline) })
           ?.filter((page) => !fastest || !ocrPages.has(page.pageNumber));
         if (pages?.length) {
           pageImageEvidenceUri = await this.storePageImageEvidence(document, state, pages, DOPPLER_FACTS_EVIDENCE_SOURCE);
