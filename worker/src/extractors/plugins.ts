@@ -852,6 +852,11 @@ export function createExtractorPluginHost(): ExtractorPluginHost {
     computeJobAdmission: {
       register: async (...args) => requireJobAdmission().register(...args),
       admit: async (...args) => requireJobAdmission().admit(...args),
+      queueHint: async (...args) => {
+        const gate = requireJobAdmission();
+        if (gate.queueHint) return gate.queueHint(...args);
+        return await gate.nearFront?.(...args) ? "front" : "deep";
+      },
       nearFront: async (...args) => requireJobAdmission().nearFront?.(...args) ?? false,
       renew: async (...args) => requireJobAdmission().renew(...args),
       release: async (...args) => requireJobAdmission().release(...args),

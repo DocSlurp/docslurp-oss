@@ -25,6 +25,7 @@ beforeAll(async () => {
   // Re-applying the migration once roles exist closes inherited grants before any reconciliation.
   await sql.unsafe(await readFile(testMigrationPath("0186_compute_job_admission.sql"), "utf8"));
   await sql.unsafe(await readFile(testMigrationPath("20261221T1440_page_weighted_job_admission.sql"), "utf8"));
+  await sql.unsafe(await readFile(testMigrationPath("20261229T0218_elastic_job_admission.sql"), "utf8"));
   const [upgrade] = await sql`select has_table_privilege('custom_app','compute_job_fleets','UPDATE') as cap_write,
     has_table_privilege('custom_app','compute_job_tickets','SELECT') as ticket_read`;
   expect(upgrade).toEqual({ cap_write: false, ticket_read: false });
@@ -55,6 +56,44 @@ async function enqueue(f: string, orgName: string, pages = 1, w = worker()) {
 }
 
 describe("fleet-wide fair job admission", () => {
+  it("signals approaching grants only within the same live elastic queue and organization", async () => {
+    const f = await fleet(36, 4), gate = worker();
+    const tickets: string[] = [];
+    for (let i = 0; i < 40; i++) tickets.push(await enqueue(f, "a"));
+    const hint = (index: number, name = "a") => gate.queueHint!(f, tickets[index], org(name));
+    expect(await hint(16)).toBe("deep");
+    await sql`update compute_job_fleets set borrow_step_seconds=1 where id=${f}`;
+    expect(await hint(0)).toBe("front");
+    expect(await hint(16)).toBe("approaching");
+    expect(await hint(16, "b")).toBe("deep");
+    expect(await hint(34)).toBe("following");
+    expect(await hint(39)).toBe("deep");
+    await gate.release(f, tickets[16]);
+    expect(await hint(16)).toBe("deep");
+  });
+
+  it("keeps elastic page reservations within budget and drains for a large fair winner", async () => {
+    const f = await fleet(20, 2);
+    await sql`update compute_job_fleets set max_pages=20, max_pages_per_org=4, borrow_step_seconds=60 where id=${f}`;
+    const a = await enqueue(f, "a", 10);
+    const tooBig = await enqueue(f, "b", 21);
+    const b = await enqueue(f, "b", 9);
+
+    await sql`update compute_job_tickets set queued_at=queued_at-interval '1 second' where id=${a}`;
+    expect(await worker().admit(f, a, 60)).toBe("waiting");
+    const small = await enqueue(f, "a");
+    await sql`update compute_job_tickets set queued_at=queued_at-interval '5 minutes' where fleet_id=${f}`;
+    await asRole("docslurp_worker", async () => {
+      expect(await worker().admit(f, a, 60)).toBe("admitted");
+      expect(await worker().admit(f, tooBig, 60)).toBe("unavailable");
+      expect(await worker().admit(f, b, 60)).toBe("waiting");
+      expect(await worker().admit(f, small, 60)).toBe("waiting");
+      await worker().release(f, a);
+      expect(await worker().admit(f, b, 60)).toBe("admitted");
+      await expect(sql`update compute_job_fleets set borrow_step_seconds=1 where id=${f}`).rejects.toThrow();
+    });
+  });
+
   it("never admits past the fleet or organization cap, and a burst cannot starve another organization", async () => {
     const f = await fleet(4, 3);
     const a = [] as string[];
