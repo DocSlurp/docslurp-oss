@@ -180,6 +180,7 @@ const ATTACHED_LEFT_CHAR = /[A-Za-z0-9%,§¶]/;
 const ATTACHED_RIGHT_CHAR = /[A-Za-z0-9%]/;
 // Structured bilingual part/SKU codes (e.g. `A中42`, `B中43`, `C中44`) use an uppercase prefix + single Han + digits.
 const BILINGUAL_PART_CODE = /^[A-Z][A-Z0-9-]{0,3}\p{Script=Han}\d{1,6}$/u;
+const SKU_BOUNDARY = /[\s,.;:/()[\]{}"'<>|]/;
 const PAIRED_HAN_WRAP = /(\p{Script=Han})(\S[^\p{Script=Han}\n]{0,22}\S|\S)(\p{Script=Han})/gu;
 
 /**
@@ -191,6 +192,7 @@ function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
   if (KANA_OR_HANGUL.test(sample) || CJK_PUNCTUATION.test(sample) || HAN_MULTI_RUN.test(sample)) return false;
   const uniqueHan = new Set<string>();
   let hanCount = 0;
+  let nonSkuHan = 0;
   let attachedDistinct = 0;
   for (const m of sample.matchAll(/\p{Script=Han}/gu)) {
     const ch = m[0];
@@ -201,22 +203,28 @@ function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
     const left = idx > 0 ? sample[idx - 1]! : "";
     const right = idx + ch.length < sample.length ? sample[idx + ch.length]! : "";
     if (ATTACHED_LEFT_CHAR.test(left) || ATTACHED_RIGHT_CHAR.test(right)) {
+      // Strictly O(1) bounded lookaround (max SKU prefix 4 + Han 1 + digits 6 = 11 chars), stopping at punctuation/delimiters.
       let tokStart = idx;
-      while (tokStart > 0 && sample.charCodeAt(tokStart - 1) > 32) tokStart -= 1;
+      const minStart = Math.max(0, idx - 5);
+      while (tokStart > minStart && !SKU_BOUNDARY.test(sample[tokStart - 1]!)) tokStart -= 1;
       let tokEnd = idx + ch.length;
-      while (tokEnd < sample.length && sample.charCodeAt(tokEnd) > 32) tokEnd += 1;
-      if (BILINGUAL_PART_CODE.test(sample.slice(tokStart, tokEnd))) continue;
+      const maxEnd = Math.min(sample.length, idx + ch.length + 7);
+      while (tokEnd < maxEnd && !SKU_BOUNDARY.test(sample[tokEnd]!)) tokEnd += 1;
+      const boundedLeft = tokStart === 0 || SKU_BOUNDARY.test(sample[tokStart - 1]!);
+      const boundedRight = tokEnd === sample.length || SKU_BOUNDARY.test(sample[tokEnd]!);
+      if (boundedLeft && boundedRight && BILINGUAL_PART_CODE.test(sample.slice(tokStart, tokEnd))) continue;
       attachedDistinct += 1;
     }
+    nonSkuHan += 1;
   }
-  if (hanCount === 0 || hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
+  if (hanCount === 0 || nonSkuHan === 0 || hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
   const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
-  // Require at least 3 attached non-suffix Han occurrences (so two legitimate bilingual codes like A中42 and B中43 stay ok),
+  // Require at least 3 attached non-suffix Han occurrences (excluding structured bilingual part codes),
   // or an attached occurrence corroborated by a shifted supplemental math operator.
   if (attachedDistinct >= 3 && uniqueHan.size <= 6) return true;
   if (attachedDistinct >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
   // Repeated occurrences of the SAME isolated single-Han bracket pair directly wrapping non-whitespace Latin/numeric spans.
-  if (hanCount >= 2 && uniqueHan.size <= 4) {
+  if (nonSkuHan >= 2 && uniqueHan.size <= 4) {
     const pairCounts = new Map<string, number>();
     for (const m of sample.matchAll(PAIRED_HAN_WRAP)) {
       const open = m[1]!;

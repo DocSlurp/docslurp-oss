@@ -886,6 +886,8 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x = <x-foo/onfocus=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img alt=x a=1 b=2 c=3 d=4 e=5 onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div tabindex=0 onfocus=alert(1)$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$ $$y > 0$$")?.text).toBe("$$y > 0$$");
     expect(recoveredFormulas(native, native + " $$x = <img/src=x/onerror=alert(1)$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = \\input{/etc/passwd}$$")).toBeNull();
@@ -896,10 +898,13 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " cost $50 = $100 total")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
 
-    // Adversarial scaling: 55 KiB openers with closing delimiter past 4,096-char cap AND hostile `$foo$\n$====...` stay O(N) (< 100 ms).
+    // Adversarial scaling: 55 KiB openers with closing delimiter past 4,096-char cap, leading `>` + trailing `<a b `,
+    // and hostile `$foo$\n$====...` all stay strictly O(N) (< 150 ms total).
     const t0 = performance.now();
     expect(recoveredFormulas(native, "\\[".repeat(25_000) + "x".repeat(5_000) + "\\]")).toBeNull();
     expect(recoveredFormulas(native, "\\(".repeat(25_000) + "x".repeat(5_000) + "\\)")).toBeNull();
+    const trailingLtPayload = `${native} $$y > 0$$ ` + Array.from({ length: 16 }, (_, i) => `$$x_${i} = ${"<a b ".repeat(600)}$$`).join(" ");
+    recoveredFormulas(native, trailingLtPayload);
     const hostileMath = `$foo$\n$${"=".repeat(55_000)}`;
     buildAdaptiveRoutingDecisionSurface({
       documentId: "doc-redos", filename: "MVIDIA-redos.pdf", text: hostileMath, pageCount: 1,

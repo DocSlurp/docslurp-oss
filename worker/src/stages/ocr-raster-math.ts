@@ -34,12 +34,13 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
   return pageReaderReadyNow(provider, { orgId, runId }, "[ocr] raster-math") === true ? provider : null;
 }
 
-// Block HTML tags (closed tags, HTML5 slash-separated/custom attributes, AND unclosed event-handler/raw-text tags),
-// comments, raw $/backticks, Markdown links, double newlines, URLs, and active/macro/IO TeX control words,
-// while preserving bare `<` and `>` inequalities such as `0<p<1`, `x<a + 1`, and `x<y + z>1`.
-const UNSAFE_HTML_UNCLOSED =
-  /<\/[a-zA-Z]|<[!?]|<(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template)\b|<[a-zA-Z][a-zA-Z0-9:-]*[\s/]+(?:[a-zA-Z0-9:-]+[\s/]+){0,3}(?:on[a-z]+|src|href|srcdoc|action|formaction|xlink:href|style)\s*=/i;
-const UNSAFE_HTML_CLOSED = /<[a-zA-Z][a-zA-Z0-9:-]*(?:\s*\/?>|[\s/]+[a-zA-Z_:][^>]*>)/;
+// Block HTML tags (closed tags, HTML5 slash-separated/custom attributes, AND unclosed event-handler/raw-text tags
+// regardless of how many valued attributes precede them), comments, raw $/backticks, Markdown links, double newlines,
+// URLs, and active/macro/IO TeX control words, while preserving inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`).
+const DANGEROUS_RAW_TAGS = new Set([
+  "script", "iframe", "object", "embed", "svg", "math", "style", "textarea", "title", "xmp", "noscript", "template",
+]);
+const DANGEROUS_ATTR_RE = /^(?:on[a-z]+|src|href|srcdoc|action|formaction|xlink:href|style)$/i;
 const UNSAFE_FORMULA_SYNTAX = /[$`]|\]\(|\n\s*\n|(?:https?|javascript|data|vbscript):|\/\//iu;
 const UNSAFE_TEX_COMMANDS = new Set([
   "href", "url", "includegraphics", "class", "style", "cssid", "require", "requirepackage",
@@ -55,11 +56,93 @@ const CURRENCY_ONLY = /^[\d,.\s]+(?:and|to|-|–|—)?[\d,.\s]*$/iu;
 const DIGIT_LED_CURRENCY = /^\d[\d,.]*(?:\s+(?:to|and|per|for|or|[-–—])\s+\$?|\s+[a-zA-Z]{2,})/i;
 const ALLOWED_ENVS = new Set(["equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "eqnarray", "eqnarray*"]);
 
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 0x30 && code <= 0x39) || code === 0x2d || code === 0x3a || code === 0x5f;
+}
+
+/**
+ * Strictly linear O(N) HTML5 tag & attribute scanner: each character in `text` is visited at most once.
+ * Catches closing tags (`</tag`), comments/PIs (`<!`, `<?`), dangerous raw tags (`<script`, `<svg`, ...),
+ * any closed HTML tag (`<b/onclick=...>`, `<br/>`, `<img src=x>`), and any unclosed tag carrying a dangerous
+ * attribute (`onerror=`, `src=`, `href=`, `style=`, etc.) even after arbitrary preceding `attr=val` pairs,
+ * while leaving bare math inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`) untouched.
+ */
 function hasUnsafeHtmlTag(text: string): boolean {
   if (!text.includes("<")) return false;
-  if (UNSAFE_HTML_UNCLOSED.test(text)) return true;
-  // Guard `[^>]*>` on `text.includes(">")` so repeated unclosed `<a ` never rescans quadratically.
-  return text.includes(">") && UNSAFE_HTML_CLOSED.test(text);
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const lt = text.indexOf("<", i);
+    if (lt === -1 || lt + 1 >= len) return false;
+    const c1 = text.charCodeAt(lt + 1);
+    if (c1 === 0x21 || c1 === 0x3f) return true; // `<!` or `<?`
+    if (c1 === 0x2f && lt + 2 < len && isAsciiLetter(text.charCodeAt(lt + 2))) return true; // `</a`
+    if (!isAsciiLetter(c1)) {
+      i = lt + 1;
+      continue;
+    }
+    let j = lt + 2;
+    while (j < len && isTagNameChar(text.charCodeAt(j))) j += 1;
+    const tagName = text.slice(lt + 1, j).toLowerCase();
+    if (DANGEROUS_RAW_TAGS.has(tagName) && (j === len || !isTagNameChar(text.charCodeAt(j)))) return true;
+    // Skip spaces/slashes after tag name.
+    let k = j;
+    while (k < len && (text.charCodeAt(k) <= 0x20 || text.charCodeAt(k) === 0x2f)) k += 1;
+    if (k < len && text.charCodeAt(k) === 0x3e) return true; // `<tag>` or `<tag/>`
+    // Must have at least one whitespace or `/` separator before an attribute name (`[a-zA-Z_:]`);
+    // otherwise (e.g. `<y + z>1` where `+` follows `<y `, or `0<p<1`) this is math, not an HTML tag.
+    if (k === j || k >= len) {
+      i = j;
+      continue;
+    }
+    const attrStartCode = text.charCodeAt(k);
+    if (!isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a) {
+      i = k;
+      continue;
+    }
+    // Linear attribute scan advancing cursor monotonically until `>`, `<`, or end of text.
+    let cur = k;
+    while (cur < len) {
+      const ch = text.charCodeAt(cur);
+      if (ch === 0x3e) return true; // Closed HTML tag with attributes (`<tag attr...>`)
+      if (ch === 0x3c) break; // Next `<`: outer loop resumes right here (strictly O(N))
+      if (ch <= 0x20 || ch === 0x2f) {
+        cur += 1;
+        continue;
+      }
+      if (!isAsciiLetter(ch) && ch !== 0x5f && ch !== 0x3a) {
+        cur += 1;
+        continue;
+      }
+      const nameStart = cur;
+      while (cur < len && isTagNameChar(text.charCodeAt(cur))) cur += 1;
+      const attrName = text.slice(nameStart, cur);
+      while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
+      if (cur < len && text.charCodeAt(cur) === 0x3d) {
+        if (DANGEROUS_ATTR_RE.test(attrName)) return true; // Unclosed dangerous attribute (e.g. `<img alt=x onerror=...`)
+        cur += 1;
+        while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
+        if (cur < len && (text.charCodeAt(cur) === 0x22 || text.charCodeAt(cur) === 0x27)) {
+          const quote = text.charCodeAt(cur);
+          cur += 1;
+          while (cur < len && text.charCodeAt(cur) !== quote && text.charCodeAt(cur) !== 0x3c) cur += 1;
+          if (cur < len && text.charCodeAt(cur) === quote) cur += 1;
+        } else {
+          while (cur < len) {
+            const vc = text.charCodeAt(cur);
+            if (vc <= 0x20 || vc === 0x2f || vc === 0x3e || vc === 0x3c) break;
+            cur += 1;
+          }
+        }
+      }
+    }
+    i = cur;
+  }
+  return false;
 }
 
 /** Check every TeX control word (`\letters`, stopping before digits so `\write18` checks `write`). */

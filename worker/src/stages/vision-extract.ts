@@ -986,8 +986,11 @@ export class VisionExtractStage implements Stage {
               const reason = toError(error).message;
               console.warn(
                 `[vision-extract] skipped optional vision fallback document=${document.id} reason=${reason}`, formatLogError(error));
-              // The raw reason stays operator-only; each selected page gets the same public code.
-              const failOpenPages = failOpenVisionSkips(error, needsVision.selectedPages, needsVision.hints?.fallbackTextPages);
+              // The raw reason stays operator-only; each selected page (excluding cleanly deferred rescans) gets the same public code.
+              const activeSelected = deferredRescans.size
+                ? needsVision.selectedPages.filter((page) => !deferredRescans.has(page))
+                : needsVision.selectedPages;
+              const failOpenPages = failOpenVisionSkips(error, activeSelected, needsVision.hints?.fallbackTextPages);
               const [failOpenProbe] = failOpenVisionSkips(error, [0]);
               const failOpenReasonCode = visionPagePublicReason(failOpenProbe!.outcome, failOpenProbe!.cause);
 
@@ -1023,7 +1026,7 @@ export class VisionExtractStage implements Stage {
 
               await recordPageFacts(state, buildVisionPageFacts({
                 documentId: document.id, runId: state.run.id, pageCount: pages,
-                selected: needsVision.selectedPages, processed: [],
+                selected: activeSelected, processed: [],
               }));
               const failOpenOcrPages = new Set<number>();
               if (hasScanFallback) {
@@ -2509,6 +2512,9 @@ export class VisionExtractStage implements Stage {
           for (const page of batchPages) readerFailedPages.add(page);
           const sample = batchPages.length > 20 ? `${batchPages.slice(0, 20).join(",")},...(${batchPages.length})` : batchPages.join(",");
           console.warn(`[ocr] mixed-scan-reader-fallback document=${document.id} pages=${sample}: ${formatLogError(error)}`);
+        }
+        if (batch?.failedPages?.size) {
+          for (const page of batch.failedPages) readerFailedPages.add(page);
         }
         if (batch?.pages.length) {
           const latencyMs = Date.now() - started;
@@ -4495,7 +4501,7 @@ export class VisionExtractStage implements Stage {
           );
           const budgetByPage = furnitureBudgetByPage(baseFurniture);
           let remainingTotal = furnitureBudgetTotal(baseFurniture);
-          const candidateByReplacement = new Map<CanonicalPageReplacement, { body: string; newLines: import("../lib/page-furniture-split.js").PageFurnitureLine[] }>();
+          const candidateByReplacement = new Map<CanonicalPageReplacement, { body: string; newLines: import("../lib/page-furniture-split.js").PageFurnitureLine[]; overBudget?: boolean }>();
           for (const replacement of wholePageReplacements) {
             const pageBudget = Math.min(remainingTotal, budgetByPage(replacement.pageNumber));
             const margins = pageCount === 1 && !baseFurniture?.marginsTruncated && baseFurniture?.margins ? baseFurniture.margins : undefined;
@@ -4508,13 +4514,13 @@ export class VisionExtractStage implements Stage {
             if (!split.lines.length) continue;
             const renumbered = split.lines.map((line) => ({ ...line, page: replacement.pageNumber }));
             const netNew = renumbered.filter((line) => !baseLineKeys.has(`${line.page}:${line.edge}:${furnitureKey(line.text)}`));
-            if (netNew.length > pageBudget || netNew.length > remainingTotal) continue;
-            remainingTotal -= netNew.length;
-            candidateByReplacement.set(replacement, { body: split.pages[0]!, newLines: netNew });
+            const overBudget = netNew.length > pageBudget || netNew.length > remainingTotal;
+            if (!overBudget) remainingTotal -= netNew.length;
+            candidateByReplacement.set(replacement, { body: split.pages[0]!, newLines: overBudget ? [] : netNew, overBudget });
           }
           if (candidateByReplacement.size > 0) {
             // Reconcile the post-strip candidates in memory FIRST so any page that becomes unchanged/rejected after
-            // stripping its footer is excluded before anything is published to furniture.jsonl.
+            // stripping its footer is excluded before anything is published to furniture.jsonl (even when furniture budget is full).
             const candidateReplacements = finalReplacements.map((r) => {
               const cand = candidateByReplacement.get(r);
               return cand ? { ...r, markdown: cand.body } : r;
@@ -4531,9 +4537,14 @@ export class VisionExtractStage implements Stage {
             const seenNewKeys = new Set(baseLineKeys);
             const finalMovedLines: import("../lib/page-furniture-split.js").PageFurnitureLine[] = [];
             let allCandidatesAccepted = true;
+            let anyOverBudgetAccepted = false;
             for (const [replacement, cand] of candidateByReplacement) {
               if (!finalAcceptedPages.has(replacement.pageNumber)) {
                 allCandidatesAccepted = false;
+                continue;
+              }
+              if (cand.overBudget) {
+                anyOverBudgetAccepted = true;
                 continue;
               }
               for (const line of cand.newLines) {
@@ -4556,18 +4567,24 @@ export class VisionExtractStage implements Stage {
                   console.warn(`[vision-extract] post-reconcile furniture not stored document=${document.id}: ${formatLogError(error)}`);
                 }
               }
-              if (storedOk) {
+              if (storedOk && !anyOverBudgetAccepted) {
                 // Reuse postStripReconciled directly (avoids a 3rd full reconcile on 10k-page docs AND ensures any
                 // footer-only replacement that became unchanged after stripping stays rejected rather than re-entering body).
                 reconciled = postStripReconciled;
-              } else if (!allCandidatesAccepted) {
-                // Furniture write failed, but still drop any footer-only replacement whose stripped body was unchanged.
-                const dropUnchanged = finalReplacements.filter((r) => !candidateByReplacement.has(r) || finalAcceptedPages.has(r.pageNumber));
+              } else if (storedOk || !allCandidatesAccepted) {
+                // Keep unstripped body for over-budget accepted replacements (never drop moved lines without storing them)
+                // while still dropping any footer-only replacement whose stripped body was unchanged.
+                const resolvedReplacements = finalReplacements.flatMap((r) => {
+                  const cand = candidateByReplacement.get(r);
+                  if (!cand) return [r];
+                  if (!finalAcceptedPages.has(r.pageNumber)) return [];
+                  return [storedOk && !cand.overBudget ? { ...r, markdown: cand.body } : r];
+                });
                 reconciled = reconcileCanonicalArtifacts({
                   canonicalDocument,
                   extractionContract: contract,
                   minimumConfidence: ladderSkipsOcr(state.run.pipeline) ? 0 : undefined,
-                  replacements: dropUnchanged,
+                  replacements: resolvedReplacements,
                 });
               }
             }

@@ -98,11 +98,9 @@ function freshBlockState(): CrossPageBlockState {
 
 function advanceBlockState(line: string, state: CrossPageBlockState): boolean {
   if (state.fenceChar) {
-    // CommonMark: a closing fence may be indented at most 3 spaces (4+ spaces is code content).
-    const leadingSpaces = line.length - line.replace(/^ +/, "").length;
-    const trimmed = line.trim();
-    if (leadingSpaces <= 3 && !line.startsWith("\t") && trimmed.length >= state.fenceLen
-        && trimmed.startsWith(state.fenceChar.repeat(state.fenceLen)) && /^([`~])\1*$/.test(trimmed)) {
+    // CommonMark: a closing fence may be indented at most 3 spaces (no tabs, 4+ spaces is code content).
+    const closeMatch = /^ {0,3}([`~]{3,})[ \t]*$/.exec(line);
+    if (closeMatch && closeMatch[1]![0] === state.fenceChar && closeMatch[1]!.length >= state.fenceLen) {
       state.fenceChar = "";
       state.fenceLen = 0;
     }
@@ -273,12 +271,16 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
       const prevIdx = prevNonBlankOutBounded(2);
       const nextIdx = nextNonBlankBounded(i + 1, 6);
       const nextIsList = nextIdx !== -1 && LIST_ITEM_LINE.test(pass1[nextIdx]!);
-      // Do not fold the final bullet of a multi-line list item into its wrapped continuation line.
+      // Do not fold the final bullet of a multi-line or continuation-paragraph list item into its preceding text.
       let prevInsideList = false;
       if (prevIdx !== -1) {
-        for (let k = prevIdx; k >= Math.max(0, prevIdx - 8); k -= 1) {
-          if (!out[k]!.trim()) break;
-          if (LIST_ITEM_LINE.test(out[k]!)) { prevInsideList = true; break; }
+        if (/^(?: {2,}|\t)/.test(out[prevIdx]!)) {
+          prevInsideList = true;
+        } else {
+          for (let k = prevIdx; k >= 0; k -= 1) {
+            if (!out[k]!.trim()) break;
+            if (LIST_ITEM_LINE.test(out[k]!)) { prevInsideList = true; break; }
+          }
         }
       }
       if (prevIdx !== -1 && !nextIsList && !prevInsideList) {

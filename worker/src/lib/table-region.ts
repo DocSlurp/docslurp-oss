@@ -687,10 +687,10 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
   }
   const tableBags = tables.map((table) => bag(tokens(table)));
   const spanEntries = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) }));
-  // Assign each returned table to its best-matching native span first, deducting matched tokens from that returned
-  // table's remaining token budget. Additional native spans are removed ONLY as genuine disjoint split fragments
-  // still covered >= 80% by a returned table's UNCONSUMED tokens (so one returned table can never erase a second
-  // distinct native table that merely shares overlapping vocabulary).
+  // Assign each returned table to its single best-matching native span across ALL spans first (preventing a
+  // second read whose best match is already taken from erasing a distinct table at 65% overlap), deducting matched
+  // tokens from that returned table's remaining token budget. Additional spans are removed ONLY as genuine disjoint
+  // split fragments whose tokens (including every numeric token) are covered >= 80% by UNCONSUMED tokens.
   const remainingBags = tableBags.map((tb) => new Map(tb));
   const deductTokens = (target: Map<string, number>, consumed: Map<string, number>) => {
     for (const [token, count] of consumed) {
@@ -699,37 +699,46 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
       else target.delete(token);
     }
   };
+  const allFiguresCovered = (spanCounts: Map<string, number>, target: Map<string, number>): boolean => {
+    for (const [token, count] of spanCounts) {
+      if (NUMERIC_TOKEN.test(token) && (target.get(token) ?? 0) < count) return false;
+    }
+    return true;
+  };
   const coveredSet = new Set<number>();
-  // Pass 1: primary 1:1 assignment (80% or relaxed 65% with >= 4 shared tokens) per returned table.
+  // Pass 1: primary 1:1 assignment — evaluate each returned table against ALL native spans so a duplicate read
+  // cannot fall through to delete an unrelated table. Relaxed 65% match also requires all numeric figures covered.
   for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
     const tb = tableBags[tIdx]!;
     let bestIndex = -1;
     let bestShared = 0;
     let bestShare = 0;
     spanEntries.forEach((span, index) => {
-      if (coveredSet.has(index)) return;
       const size = bagSize(span.counts);
       if (size <= 0) return;
       const shared = sharedTokens(span.counts, tb);
       const share = shared / size;
-      if ((share >= TEXT_TABLE_COVERED_MIN_SHARE || (shared >= 4 && share >= 0.65))
-          && (shared > bestShared || (shared === bestShared && share > bestShare))) {
+      const qualifies = share >= TEXT_TABLE_COVERED_MIN_SHARE
+        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb));
+      if (qualifies && (shared > bestShared || (shared === bestShared && share > bestShare))) {
         bestIndex = index;
         bestShared = shared;
         bestShare = share;
       }
     });
-    if (bestIndex >= 0) {
+    if (bestIndex >= 0 && !coveredSet.has(bestIndex)) {
       coveredSet.add(bestIndex);
       deductTokens(remainingBags[tIdx]!, spanEntries[bestIndex]!.counts);
     }
   }
-  // Pass 2: split-table fragments whose tokens are still covered >= 80% by a returned table's UNCONSUMED tokens.
+  // Pass 2: split-table fragments whose tokens AND numeric figures are covered >= 80% by a returned table's UNCONSUMED tokens.
   spanEntries.forEach((span, index) => {
     if (coveredSet.has(index)) return;
     const size = bagSize(span.counts);
     if (size <= 0) return;
-    const matchIdx = remainingBags.findIndex((rem) => sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE);
+    const matchIdx = remainingBags.findIndex((rem) =>
+      sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE && allFiguresCovered(span.counts, rem),
+    );
     if (matchIdx >= 0) {
       coveredSet.add(index);
       deductTokens(remainingBags[matchIdx]!, span.counts);

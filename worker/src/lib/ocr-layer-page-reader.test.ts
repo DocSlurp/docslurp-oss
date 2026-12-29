@@ -89,6 +89,7 @@ describe("autoOcrLayerRescanCandidate", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "Sec. 1 Export rules\nSec. 2 Warehouse policy\nArt. 3 Customs review", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "a = 10 and b = 20 in the shipping schedule summary.", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "2026-01-15 Subtotal = 500\n2026-01-16 Shipping = 40", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "A = 2026-01-15\nB = 2026-01-16", null, {})).toBe(false);
 
     // Adversarial scaling: 64 KiB repeated `@` tokens completes in linear time (< 50 ms).
     const hostileEmail = `${"a@".repeat(30_000)}`;

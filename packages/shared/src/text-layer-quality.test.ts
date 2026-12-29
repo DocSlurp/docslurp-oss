@@ -151,6 +151,7 @@ describe("assessTextLayer: broken layers", () => {
     expect(assessTextLayer(`${PROSE.english} The character 一 means one and the character 人, meaning person, appears on the stamp.`).verdict).toBe("ok");
     expect(assessTextLayer(`${PROSE.english} Part code A中42 shipped on 2026年12月29日 for 100元 across 3件 batches.`).verdict).toBe("ok");
     expect(assessTextLayer(`${PROSE.english} Parts A中42, B中43, and C中44 passed warehouse inspection.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} Parts A中42/B中43/C中44 and A中42, B中43, C中44.`).verdict).toBe("ok");
     expect(assessTextLayer(`${PROSE.english} Glossary entries: 一 (one), 二 (two), 三 (three).`).verdict).toBe("ok");
     expect(assessTextLayer(`${PROSE.english} ${PROSE.chinese}`).verdict).toBe("ok");
     expect(assessTextLayer(`${PROSE.english} ${PROSE.japanese}`).verdict).toBe("ok");

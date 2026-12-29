@@ -82,9 +82,9 @@ export async function readAutoPdfScanBatch(args: {
   runner: CommandRunner;
   pageFacts?: DopplerPageFactsDocument;
   signal?: AbortSignal;
-}): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number> }> {
+}): Promise<{ pages: OcrDocumentPage[]; inkPages: Set<number>; failedPages?: Set<number> }> {
   const { state, document, rasters, storage, runner, signal } = args;
-  const result = { pages: [] as OcrDocumentPage[], inkPages: new Set<number>() };
+  const result = { pages: [] as OcrDocumentPage[], inkPages: new Set<number>(), failedPages: new Set<number>() };
   const { pipeline, orgId, id: runId } = state.run;
   if (!autoScanReaderAllows(pipeline, orgId) || !orgId || !runId || !vmOnlyParsing() || rasters.requestedEngine !== "pdftoppm") {
     return result;
@@ -221,6 +221,7 @@ export async function readAutoPdfScanBatch(args: {
           const binding = bindings.get(pageNumber);
           if (binding) saves.push(savePageRead(storage, document, binding, outcome, logTag));
         };
+        const handledPages = new Set<number>();
         const summary = await readPageImagesWithProvider([...downloaded.values()], provider!, {
           state, documentId: document.id, mode: "first", maxPages, orgDailyMaxCostCents, signal,
         }, {
@@ -229,6 +230,7 @@ export async function readAutoPdfScanBatch(args: {
           // Under the tables rule a read holding a table is set aside anyway: a reader may decline such pages unread.
           ...(tables === "ocr" ? { declineTables: true } : {}),
           onDeclined: ({ pageNumber }) => {
+            handledPages.add(pageNumber);
             setAside.table += 1;
             store(pageNumber, { outcome: "set-aside", reason: "table" });
           },
@@ -236,16 +238,23 @@ export async function readAutoPdfScanBatch(args: {
             const reason = autoScanReadSetAside(text, tables);
             // A read with no words is not stored: a later pass may read the page again.
             if (reason && reason !== "no-words") {
+              handledPages.add(pageNumber);
               setAside[reason] += 1;
               store(pageNumber, { outcome: "set-aside", reason });
             }
             return reason === null;
           },
           onRead: ({ pageNumber }, { text }) => {
+            handledPages.add(pageNumber);
             store(pageNumber, { outcome: "kept", text });
             result.pages.push({ pageNumber, text, reader: `page-reader:${provider!.id}` });
           },
         });
+        if (Object.values(summary.failed).some((count) => count > 0)) {
+          for (const pageNumber of downloaded.keys()) {
+            if (!handledPages.has(pageNumber)) result.failedPages.add(pageNumber);
+          }
+        }
         if (warm && summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider!, { orgId: orgId!, runId });
         if (warm) {
           recordPageReaderWarmRouting(provider!, { orgId: orgId!, runId }, "reader", summary.replaced);
