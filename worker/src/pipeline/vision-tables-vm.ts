@@ -754,7 +754,7 @@ export interface VisionRegionTable {
   markup: string;
   /** Short rows were closed with empty cells (`padShortRows`); `rows` are the padded rows. */
   padded?: true;
-  /** Header slips were repaired (repairRegionRows); `rows` are the repaired rows. */
+  /** Header or continuation geometry was repaired; `rows` are the repaired rows. */
   repaired?: true;
 }
 
@@ -762,6 +762,45 @@ export interface VisionRegionTable {
 export function isStandaloneVisionTable(text: string): boolean {
   const trimmed = text.trim();
   return /^<table(?=[\s>])/i.test(trimmed) && /<\/table\s*>$/i.test(trimmed);
+}
+
+/**
+ * A continuation at a page break can lose a blank before or after its sole prose cell.
+ * Use the same page's independently parsed grid only when the next row anchors the
+ * alignment. Never infer a value or copy text from the reference.
+ */
+function continuationRepair(rows: VisionTableRow[]): ((source: VisionTableRow[][]) => VisionTableRow[] | null) | null {
+  const width = rows[0]?.cells.length ?? 0;
+  if (!rows[0]?.head || rows.length < 3 || width < 2 || width * rows.length > REPAIR_MAX_SLOTS ||
+      rows.some((row, i) => row.head !== (i === 0) || row.cells.length !== width - Number(i === 1) ||
+        row.cells.some(cell => cell.rs !== 1 || cell.cs !== 1))) return null;
+  const short = rows[1]!;
+  const filled = short.cells.filter(cell => !isBlankCell(cell));
+  const prose = filled[0];
+  if (filled.length !== 1 || !prose || prose.h || !prose.t.includes(" ") || !/\p{L}/u.test(prose.t)) return null;
+  const anchor = rows[2]!.cells;
+  if (anchor.filter(cell => !isBlankCell(cell)).length < 2) return null;
+  return grids => {
+    // Native extraction can fragment one grid. Require the complete header and
+    // all subsequent values in order, including any rows from later fragments.
+    const source = grids.flat();
+    const i = source.length - rows.length + 1;
+    if (i < 0 || i >= grids[0]!.length - 1 || source.length * width > REPAIR_MAX_SLOTS ||
+        source.some(row => row.cells.length > width || row.cells.some(c => c.cs !== 1 || c.rs !== 1))) return null;
+    const matches = source.flatMap(row => row.cells.filter(cell => cell.t === prose.t));
+    const col = source[i]!.cells.findIndex(cell => cell.t === prose.t);
+    if (matches.length !== 1 || col < 0 || source[i]!.cells.length !== width) return null;
+    const header = source.slice(0, i + 1);
+    if (!rows[0]!.cells.every((cell, j) => header.map((row, k) =>
+        k === i && j === col ? "" : row.cells[j]?.t).filter(Boolean).join(" ") === cell.t)) return null;
+    if (!rows.slice(2).every((row, k) => row.cells.every((cell, j) =>
+        cell.t === (source[i + 1 + k]!.cells[j]?.t ?? "")))) return null;
+    const at = short.cells.indexOf(prose);
+    if (col !== at && col !== at + 1) return null;
+    const cells = short.cells.slice();
+    cells.splice(col === at ? cells.length : at, 0, { t: "", h: false, rs: 1, cs: 1 });
+    return rows.map((row, j) => j === 1 ? { ...row, cells } : row);
+  };
 }
 
 /**
@@ -778,6 +817,8 @@ export async function readVisionRegionTable(
   signal?: AbortSignal,
   options: {
     padShortRows?: boolean;
+    /** Same-page text-layer grid, only consulted for ambiguous continuation geometry. */
+    sourceTables?: () => string[];
     /** Called once when no table is kept: the reason and, for a table whose rows were read, its shape (regionTableShape). */
     onRefused?: (refusal: { reason: RegionTableRefusal; shape?: string }) => void;
   } = {},
@@ -803,6 +844,29 @@ export async function readVisionRegionTable(
       cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
     }));
     const rendered = renderRegionTable(rows, options.padShortRows === true);
+    if ("refused" in rendered && rendered.refused === "uneven-rows" && options.sourceTables) {
+      const align = continuationRepair(rows);
+      const sources = align ? options.sourceTables() : [];
+      if (align && sources.length > 0 && sources.length <= 4 &&
+          sources.reduce((n, s) => n + s.length, 0) <= VISION_TABLE_MAX_REGION_CHARS) {
+        const inputs = sources.map(s => neutralizeReservedMarkers(s.trim()));
+        const parsed = await runGuest(inputs, runner, signal, true);
+        signal?.throwIfAborted();
+        const grids = inputs.map((input, i) => {
+          const parts = parsed[i];
+          const table = Array.isArray(parts) && parts.length === 1 ? parts[0] : null;
+          if (table?.k !== "table" || table.from !== 0 || table.to !== input.length ||
+              !Array.isArray(table.extra) || table.extra.length) throw new InvalidResult("source table");
+          return validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
+            ({ ...cell, t: cleanCellText(cell.t) })) }));
+        });
+        const aligned = align(grids);
+        if (aligned) {
+          const exact = renderSections(aligned, false);
+          if (!("refused" in exact)) return { rows: exact.rows, markup: exact.markup, repaired: true };
+        }
+      }
+    }
     if ("refused" in rendered) return refuse(rendered.refused, regionTableShape(rows));
     return {
       rows: rendered.rows, markup: rendered.markup,
