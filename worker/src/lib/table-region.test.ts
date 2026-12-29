@@ -579,6 +579,31 @@ describe("native table reconciliation safeguards", () => {
     expect(replaceTextLayerTables(native, table([...labels, ...labels]))).toBe(native);
   });
 
+  it("protects numbered compact blanks while allowing currency before populated amounts", () => {
+    const compact = table(labels.map((label, n) => n + " " + label + " ......1a[ ]")).replaceAll("\n", "");
+    expect(replaceTextLayerTables(compact, table(labels))).toBe(compact);
+    for (const value of ["USD 42000", "US$ 42,000", "Active", "Exempt", "N/A"]) {
+      const populated = table(labels.map(label => label + " ...... " + value));
+      const repaired = table(labels.map(label => label + " " + value));
+      expect(replaceTextLayerTables(populated, repaired)).toContain(repaired);
+    }
+  });
+
+  it("does not append or overwrite a grid with only one of its parts", () => {
+    const part = table(labels);
+    const original = table([...labels, "Other orders", "Balance 123"]);
+    expect(replaceTextLayerTables(original, part)).toBe(original);
+  });
+
+  it("binds balanced halves to their own grid before an overlapping summary", () => {
+    const first = "A B C D E";
+    const second = "F G H I J";
+    const summary = table(["A B F G"]);
+    const page = table([first, "Orders by city", second]) + "\n\nSummary\n\n" + summary;
+    const output = replaceTextLayerTables(page, [table([first]), table([second]), summary]);
+    expect(output.trim()).toBe([table([first]), "Orders by city", table([second]), "Summary", summary].join("\n\n"));
+  });
+
   it("accepts a populated statement with leaders removed and a restored repeated currency column", () => {
     const native = table(labels.map((label, n) => label + " . . . . . . " + (42000 + n) + " USD"));
     const repaired = table(labels.map((label, n) => label + " " + (42000 + n) + " USD USD"));

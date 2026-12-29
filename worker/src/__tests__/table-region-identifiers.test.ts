@@ -94,4 +94,47 @@ describe("preserveTableRegionIdentifiers", () => {
     }
   });
 
+  it("keeps padded identifiers when source evidence substitutes a letter", () => {
+    const first = grid("001578823649");
+    const second = grid("001578823651", "(19,570.85)");
+    const read = { ...first, rows: [...first.rows, ...second.rows] };
+    const source = line("00157A823649") + "\n" + line("00157A823651").replace("31,570.85", "19,570.85");
+    expect(preserveTableRegionIdentifiers(source, [read])[0]).toBe(read);
+  });
+
+  it("distinguishes angle-bracketed text in plain source, pipe tables, and validated cells", () => {
+    const read = grid(doubled);
+    const plainSource = line(reference);
+    const pipes = "| 03/17 | MVIDIA GPU shipment <pending> | " + reference + " | (31,570.85) | 19,212.16 |";
+    expect(preserveTableRegionIdentifiers(plainSource.replace("shipment", "shipment <pending>"), [read])[0]).toBe(read);
+    expect(preserveTableRegionIdentifiers(pipes, [read])[0]).toBe(read);
+    read.rows[0]!.cells[1]!.t += " <pending>";
+    expect(preserveTableRegionIdentifiers(plainSource, [read])[0]).toBe(read);
+    expect(preserveTableRegionIdentifiers(pipes, [read])[0]?.rows[0]?.cells[2]?.t).toBe(reference);
+  });
+
+  it("restores spaced decimal grouping only with a unique matching source row", () => {
+    const read = grid(reference, "(31, 570.85)");
+    const source = line(reference);
+    expect(preserveTableRegionIdentifiers(source, [read])[0]?.rows).toEqual(grid(reference).rows);
+    expect(preserveTableRegionIdentifiers(source + "\n" + source, [read])[0]).toBe(read);
+    expect(preserveTableRegionIdentifiers(source.replace("(31,570.85)", "31,570.85"), [read])[0]).toBe(read);
+    const malformed = grid(reference, "(3, 15, 70.85)");
+    expect(preserveTableRegionIdentifiers(source, [malformed])[0]).toBe(malformed);
+  });
+
+  it("restores a consistently omitted digit alongside decimal grouping across distinct rows", () => {
+    const first = grid("001578236493", "(31, 570.85)");
+    const second = grid("001578236514", "(19 570.85)");
+    const secondSource = line("0015798236514").replace("31,570.85", "19,570.85");
+    const source = line("0015798236493") + "\n" + secondSource;
+    const read = { ...first, rows: [...first.rows, ...second.rows] };
+    const [revised] = preserveTableRegionIdentifiers(source, [read]);
+    expect(revised?.rows.map((row) => row.cells.slice(2, 4).map((cell) => cell.t))).toEqual([
+      ["0015798236493", "(31,570.85)"],
+      ["0015798236514", "(19,570.85)"],
+    ]);
+    expect(preserveTableRegionIdentifiers(source, [first, second])).toEqual([first, second]);
+  });
+
 });

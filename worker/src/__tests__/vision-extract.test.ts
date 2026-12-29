@@ -1108,7 +1108,7 @@ describe("facts-routed table regions through final page assembly", () => {
   // page does, on a VM fit made inside the read (image-table-read.test.ts); image-compact-unbounded: no fit provider, so
   // no compact read; image-compact-off: the flag off (the default), so no compact read; image-compact-figure: a compact
   // read of a photo with no table keeps nothing and gets no second read.
-  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "text-no-op", "text-no-op-compact", "text-different-span", "text-no-op-length", "text-no-op-mixed", "text-no-op-prose", "text-no-op-unclosed", "text-no-op-refused", "text-prose", "text-mixed-placement", "text-multiple", "text-identifier", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "text-no-op", "text-no-op-compact", "text-no-op-compact-length", "text-no-op-fenced", "text-no-op-fenced-prose", "text-different-span", "text-no-op-length", "text-no-op-compact-ninth-length", "text-no-op-mixed", "text-no-op-prose", "text-no-op-unclosed", "text-no-op-refused", "text-prose", "text-mixed-placement", "text-multiple", "text-identifier", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1164,11 +1164,15 @@ describe("facts-routed table regions through final page assembly", () => {
       const labels = Array.from({ length: 12 }, (_, index) => `MVIDIA shipment ${index + 1}`);
       const form = (suffix: string) => "<table>\n<tbody>\n" + labels.map((label) =>
         `<tr><td>${label}${suffix}</td><td></td></tr>`).join("\n") + "\n</tbody>\n</table>";
+      const compactMarkup = table.replace(/<\/(?:td|th|tr)>/g, "");
+      const fencedTable = "```html\n" + compactMarkup + "\n```";
+      const noncanonicalNative = kind.startsWith("text-no-op-compact") || kind.startsWith("text-no-op-fenced");
       const markdown = kind === "text-mixed-placement" ? `${native}\n\n${form(" . . . . . . .")}\n\n${pipeReadings}`
         : kind === "text-identifier"
         ? `${native}\n\n| Date | Shipment | Reference | Cost | Total |\n| --- | --- | --- | --- | --- |\n| 12/29 | ${shipment} | ${reference} | 88.19 | 420.50 |`
         : kind === "text-multiple" ? `${native}\n\n${pipeReadings}\n\n${betweenTables}\n\n| Depot | Jackets |\n| --- | --- |\n| Denver | 810 |`
-        : kind === "text-no-op-compact" || kind === "text-different-span" ? native + "\n\n" + table
+        : kind === "text-no-op-compact-ninth-length" ? native + "\n\n" + "<table><tr><td>MVIDIA</td></tr></table>\n".repeat(8) + table
+        : noncanonicalNative || kind === "text-different-span" ? native + "\n\n" + table
         : textNoOp ? native + "\n\n" + table.replace(/(<\/?(?:table|thead|tbody)>|<\/tr>)(?=<)/g, "$1\n")
         : kind === "inset-raster" ? native + "\n\n" + nearby : kind === "scan-multiple" ? `${flattened}\n\n${secondFlattened}` : scan || image ? flattened
         : kind === "existing" || kind === "text" ? `${native}\n\n${pipeReadings}` : native;
@@ -1240,7 +1244,9 @@ describe("facts-routed table regions through final page assembly", () => {
           : kind === "scan-ragged" ? scanTable.replace("<th>Rank</th>", "")
           : kind === "text-no-op-mixed" ? table + "\nUnable to finish."
           : kind === "text-different-span" ? table.replace("<td>North</td><td>12.4</td>", '<td colspan="2">North 12.4</td>')
-          : kind === "text-no-op-compact" ? table.replace(/<\/(?:td|th|tr)>/g, "")
+          : kind.startsWith("text-no-op-compact") ? compactMarkup
+          : kind === "text-no-op-fenced" ? fencedTable
+          : kind === "text-no-op-fenced-prose" ? fencedTable + "\nUnable to finish."
           : kind === "text-no-op" ? table
           : kind === "text-no-op-prose" ? "I cannot read this table."
           : kind === "text-prose" ? "There are no data tables."
@@ -1253,7 +1259,7 @@ describe("facts-routed table regions through final page assembly", () => {
           : kind === "inset-raster" ? nearby + "\n" + table
           : scan || image ? scanTable : `\`\`\`html\n${table}\n\`\`\``);
         // The stage decides what the page keeps before the read is recorded; a discarded read charges nothing.
-        const finishReason = kind === "text-no-op-length" ? "length" : "stop";
+        const finishReason = kind.endsWith("-length") ? "length" : "stop";
         const kept = accept ? await accept(read.text, finishReason) : read.text;
         if (kept === null) discarded += 1;
         return { ...read, finishReason, servedProvider: first ? "Host A" : "Host B", text: kept ?? "" };
@@ -1293,7 +1299,7 @@ describe("facts-routed table regions through final page assembly", () => {
       }
       const manifest = [...stored.entries()].find(([key]) => key.endsWith("/vision/doc.json"))?.[1];
       if (textNoOp || kind === "figure" || kind === "text-prose") {
-        if (kind === "text-no-op" || kind === "text-no-op-compact" || kind === "figure") {
+        if (kind === "text-no-op" || kind === "text-no-op-compact" || kind === "text-no-op-fenced" || kind === "figure") {
           expect(manifest).toMatchObject({ processedPages: 0, checkedTablePages: [1], failedPages: [] });
         } else {
           expect(manifest).toMatchObject({ processedPages: 0, failedPages: [{ pageNumber: 1, outcome: "rejected" }] });

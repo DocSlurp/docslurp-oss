@@ -12,7 +12,7 @@ import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEsca
 import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerScanReaderEnabled, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { MATH_PAGE_READ_REASON, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, MAX_REGION_READ_TABLES, maxTableRegions, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, reconcileTextLayerTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, nativeTableCandidates, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, reconcileTextLayerTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
 import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
@@ -1529,20 +1529,27 @@ export class VisionExtractStage implements Stage {
       if (!texts) return null;
       const existing = texts.get(pageNumber) ?? "";
       const rebuiltTables: VisionRegionTable[] = [];
-      const tables = regionReadTables(text);
+      const trimmed = text.trim();
+      // Accept one outer Markdown fence when it wraps the entire response.
+      const firstBreak = trimmed.indexOf("\n");
+      const lastBreak = trimmed.lastIndexOf("\n");
+      const fence = firstBreak >= 0 ? /^(`{3,}|~{3,})(?:html)?$/i.exec(trimmed.slice(0, firstBreak).trimEnd())?.[1] : null;
+      const body = fence && lastBreak > firstBreak && trimmed.slice(lastBreak + 1) === fence
+        ? trimmed.slice(firstBreak + 1, lastBreak) : trimmed;
+      const tables = regionReadTables(body);
       const finish = pageExtractFinishReason(finishReason);
       let openings = 0;
       // The bounded table reader omits an unfinished final table and any tables beyond its cap.
-      for (const _opening of text.matchAll(/<table(?=[\s/>])/gi)) {
+      for (const _opening of body.matchAll(/<table(?=[\s/>])/gi)) {
         if (++openings > tables.length) break;
       }
       let cursor = 0;
       const onlyTables = openings === tables.length && tables.every((table) => {
-        const start = text.indexOf(table, cursor);
-        if (start < 0 || text.slice(cursor, start).trim()) return false;
+        const start = body.indexOf(table, cursor);
+        if (start < 0 || body.slice(cursor, start).trim()) return false;
         cursor = start + table.length;
         return true;
-      }) && !text.slice(cursor).trim();
+      }) && !body.slice(cursor).trim();
       let held = 0;
       for (const table of tables) {
         // The page already holds this table (its own read found it). A text-layer table region is read because the page's
@@ -1586,30 +1593,30 @@ export class VisionExtractStage implements Stage {
       const correctedTables = region.source === "text" ? preserveTableRegionIdentifiers(existing, rebuiltTables) : rebuiltTables;
       let kept = correctedTables.map((table) => table.markup);
       if (region.source === "text") {
-        // A complete answer with the same cells, roles, and spans settles the check even when serializers differ.
-        if ((finish === "stop" || finish === "empty") && onlyTables && rebuiltTables.length === tables.length) {
-          const native = htmlTables(existing);
-          const unmatched: string[] = [];
-          for (const table of kept) {
-            const index = native.indexOf(table);
-            if (index < 0) unmatched.push(table);
-            else native.splice(index, 1);
+        // Identical cells, roles, and spans need no replacement even when serializers differ.
+        const native = htmlTables(existing);
+        const unmatched: string[] = [];
+        for (const table of kept) {
+          const index = native.indexOf(table);
+          if (index < 0) unmatched.push(table);
+          else native.splice(index, 1);
+        }
+        if (unmatched.length) {
+          const likely = nativeTableCandidates(native, unmatched);
+          for (const table of likely) {
+            const normalized = await readVisionRegionTable(table, this.runner, signal);
+            if (!normalized || normalized.repaired) continue;
+            const index = unmatched.indexOf(normalized.markup);
+            if (index >= 0) unmatched.splice(index, 1);
+            if (!unmatched.length) break;
           }
-          if (unmatched.length) {
-            const likely = native.filter((table) => unmatched.some((candidate) => tokenF1(table, candidate) === 1))
-              .slice(0, MAX_REGION_READ_TABLES);
-            for (const table of likely) {
-              const normalized = await readVisionRegionTable(table, this.runner, signal);
-              if (!normalized || normalized.repaired) continue;
-              const index = unmatched.indexOf(normalized.markup);
-              if (index >= 0) unmatched.splice(index, 1);
-              if (!unmatched.length) break;
-            }
-          }
-          if (!unmatched.length) {
+        }
+        if (!unmatched.length) {
+          // Only a complete answer settles the check.
+          if ((finish === "stop" || finish === "empty") && onlyTables && rebuiltTables.length === tables.length) {
             outcome = "no-new-table";
-            return null;
           }
+          return null;
         }
         const reconciled = reconcileTextLayerTables(existing, kept);
         if (reconciled.text.trim() === existing.trim()) return null;

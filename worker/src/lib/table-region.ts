@@ -409,8 +409,9 @@ function tokens(text: string): string[] {
 }
 
 /** Row corroboration keeps punctuation, including amount signs and currency markers. */
-export function tableCorroborationTokens(text: string): string[] {
-  return stripPlacementTags(text).match(/[^\s|]+/gu) ?? [];
+export function tableCorroborationTokens(text: string, nativeHtml = false): string[] {
+  const plain = nativeHtml ? stripPlacementTags(text) : text.slice(0, MAX_COMPARED_CHARS);
+  return plain.match(/[^\s|]+/gu) ?? [];
 }
 
 /** Han, Hiragana and Katakana: scripts written without spaces between words. */
@@ -504,6 +505,13 @@ function openingTableTag(lower: string, from: number): number {
 
 /** At most this many of the page's tables are compared with a read; past them the read counts as new (it is kept). */
 const MAX_COMPARED_TABLES = 200;
+
+/** Compare token sequences once per table before asking the VM to check structure and cell roles. */
+export function nativeTableCandidates(native: string[], unmatched: string[]): string[] {
+  const keys = new Set(unmatched.map((table) => tokens(table).join(" ")));
+  // htmlTables already bounds the total native input. Normalize at most eight plausible matches.
+  return native.filter((table) => keys.has(tokens(table).join(" "))).slice(0, MAX_REGION_READ_TABLES);
+}
 
 export function pageHoldsTable(pageMarkdown: string, table: string): boolean {
   const read = bag(tokens(table));
@@ -701,7 +709,13 @@ function repeatedPhrase(source: string[], merged: string[]): boolean {
 /** Return the same subset for the recorded read and final placement. */
 export function reconcileTextLayerTables(pageText: string, tables: string[]): { text: string; kept: string[] } {
   if (!tables.length) return { text: pageText, kept: [] };
-  const result = placeNativeTables(pageText, tables);
+  // A native grid may contain several distinct tables. A proper prefix or suffix alone
+  // cannot account for the missing rows. Bind complete pairs to their own original span.
+  const split = splitGridReads(pageText, tables);
+  if (split.omitted.size) {
+    return reconcileTextLayerTables(pageText, tables.filter((_table, i) => !split.omitted.has(i)));
+  }
+  const result = placeNativeTables(pageText, tables, split.targets);
   if (pageText.length > MAX_COMPARED_CHARS || result.length > MAX_COMPARED_CHARS) return { text: result, kept: tables };
   const native = htmlTables(pageText);
   if (!native.length) return { text: result, kept: tables };
@@ -710,13 +724,13 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
   const longGrid = native.some((table) => table.split("\n").length >= 12);
   // Count only unfilled dotted lines, including checkbox and numbered entry blanks.
   const leaders = (s: string) => {
-    const plain = stripPlacementTags(s);
+    const plain = stripPlacementTags(s.replace(/<\/tr>/gi, "\n"));
     let blanks = 0;
     for (const dots of plain.matchAll(/(?:\.[ \t]*){6,}/g)) {
       const end = dots.index + dots[0].length;
       // A populated amount after the leaders is evidence for a statement, not a blank.
       const tail = plain.slice(end, end + 64);
-      if (!tail || /^[\r\n\p{L}]/u.test(tail) || /^(?:\d{1,2}[a-z]?[ \t]+)?(?:\.(?!\d)|\[\s*\])/i.test(tail)) blanks++;
+      if (!tail || /^[\r\n]/u.test(tail) || /^(?:\d{1,2}[a-z]?[ \t]*)?(?:\.(?!\d)|\[\s*\])/i.test(tail)) blanks++;
     }
     return blanks;
   };
@@ -727,10 +741,13 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
   const size = bagSize(source);
   function damagesPage(candidate: string): boolean {
     if (runs >= 3 && runs - leaders(candidate) >= 3) return true;
-    if (!longGrid) return false;
     // Compare the complete page so moving text into a better grid is free.
     const words = tokens(candidate);
     const merged = bag(words);
+    if (runs >= 3 && candidate.startsWith(pageText.trimEnd()) && words.length > size) {
+      const added = bag(tokens(candidate.slice(pageText.trimEnd().length)));
+      if (sharedTokens(source, added) >= bagSize(added) * 0.9) return true;
+    }
     let echoes = 0;
     for (const [token, count] of merged) {
       const before = source.get(token);
@@ -744,16 +761,58 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
   if (tables.length === 1 || tables.length > MAX_REGION_READ_TABLES) return { text: pageText, kept: [] };
   const safe: string[] = [];
   let partial = pageText;
-  for (const table of tables) {
-    const attempt = placeNativeTables(pageText, [...safe, table]);
+  const handled = new Set<number>();
+  for (const [index, table] of tables.entries()) {
+    const target = split.targets.get(index);
+    if (target !== undefined && handled.has(target)) continue;
+    if (target !== undefined) handled.add(target);
+    const group = target === undefined ? [table] : tables.filter((_part, i) => split.targets.get(i) === target);
+    const subset = [...safe, ...group];
+    const check = splitGridReads(pageText, subset);
+    if (check.omitted.size) continue;
+    const attempt = placeNativeTables(pageText, subset, check.targets);
     if (damagesPage(attempt)) continue;
-    safe.push(table);
+    safe.push(...group);
     partial = attempt;
   }
   return { text: partial, kept: safe };
 }
 
-function placeNativeTables(pageText: string, tables: string[]): string {
+function splitGridReads(pageText: string, tables: string[]) {
+  const targets = new Map<number, number>();
+  const omitted = new Set<number>();
+  if (tables.length > MAX_REGION_READ_TABLES || pageText.length > MAX_COMPARED_CHARS) return { targets, omitted };
+  const reads = tables.map((table) => tableCorroborationTokens(table, true));
+  const native = htmlTables(pageText).slice(0, MAX_COMPARED_TABLES).map((table) => tableCorroborationTokens(table, true));
+  const exact = new Set(native.map((words) => words.join(" ")));
+  const known = reads.map((part) => exact.has(part.join(" ")));
+  native.forEach((words, index) => {
+    const fragments: number[] = [];
+    reads.forEach((part, i) => {
+      if (part.length < 4 || part.length >= words.length || targets.has(i) || known[i]) return;
+      if (part.every((word, j) => word === words[j]) ||
+          part.every((word, j) => word === words[words.length - part.length + j])) fragments.push(i);
+    });
+    if (fragments.length === 2) {
+      const [left, right] = fragments.map((i) => reads[i]!);
+      const end = words.length - right!.length;
+      const gap = words.slice(left!.length, end).join(" ");
+      if (end >= left!.length && (!gap || /^[\p{L}][\p{L} -]{0,79}$/u.test(gap))
+          && left!.every((word, j) => word === words[j]) && right!.every((word, j) => word === words[end + j])) {
+        for (const i of fragments) { targets.set(i, index); omitted.delete(i); }
+        return;
+      }
+    }
+    for (const i of fragments) {
+      const part = reads[i]!;
+      const missing = part.every((word, j) => word === words[j]) ? words.slice(part.length) : words.slice(0, -part.length);
+      if (missing.some((word) => /\d/.test(word)) || missing.length >= 4) omitted.add(i);
+    }
+  });
+  return { targets, omitted };
+}
+
+function placeNativeTables(pageText: string, tables: string[], targets: Map<number, number>): string {
   const read = bag(tokens(tables.join("\n")));
   const text = pageText.slice(0, MAX_COMPARED_CHARS);
   const spans: Array<{ start: number; end: number }> = [];
@@ -795,6 +854,12 @@ function placeNativeTables(pageText: string, tables: string[]): string {
   // Pass 1: primary 1:1 assignment — evaluate each returned table against ALL native spans so a duplicate read
   // cannot fall through to delete an unrelated table. Relaxed 65% match also requires all numeric figures covered.
   for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
+    const target = targets.get(tIdx);
+    if (target !== undefined) {
+      coveredSet.add(target);
+      remainingBags[tIdx]!.clear();
+      continue;
+    }
     const tb = tableBags[tIdx]!;
     let bestIndex = -1;
     let bestShared = 0;
@@ -844,13 +909,20 @@ function placeNativeTables(pageText: string, tables: string[]): string {
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.
   const placed: string[][] = covered.map(() => []);
-  for (const table of tables) {
+  for (const [i, table] of tables.entries()) {
+    const target = targets.get(i);
+    if (target !== undefined) {
+      placed[covered.indexOf(spanEntries[target]!)]!.push(table);
+      continue;
+    }
     const counts = bag(tokens(table));
     let best = 0;
     let bestShared = 0;
     covered.forEach((span, index) => {
       const shared = sharedTokens(counts, span.counts);
-      if (shared > bestShared) { best = index; bestShared = shared; }
+      if (shared > bestShared || (shared === bestShared && bagSize(span.counts) < bagSize(covered[best]!.counts))) {
+        best = index; bestShared = shared;
+      }
     });
     placed[best]!.push(table);
   }
@@ -859,9 +931,10 @@ function placeNativeTables(pageText: string, tables: string[]): string {
   covered.forEach((span, index) => {
     const parts = placed[index]!;
     if (parts.length !== 2) return;
-    const original = tableCorroborationTokens(text.slice(span.start, span.end));
-    const left = tableCorroborationTokens(parts[0]!);
-    const right = tableCorroborationTokens(parts[1]!);
+    const nativeTable = text.slice(span.start, span.end);
+    const original = tableCorroborationTokens(nativeTable, openingTableTag(nativeTable.toLowerCase(), 0) === 0);
+    const left = tableCorroborationTokens(parts[0]!, true);
+    const right = tableCorroborationTokens(parts[1]!, true);
     const offset = original.length - right.length;
     if (left.length < 4 || right.length < 4 || offset <= left.length) return;
     const gap = original.slice(left.length, offset).join(" ");
