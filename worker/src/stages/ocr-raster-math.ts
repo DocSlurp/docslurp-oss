@@ -37,9 +37,8 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
 // Block HTML tags (closed tags, HTML5 slash-separated/custom attributes, AND unclosed event-handler/raw-text tags
 // regardless of how many valued attributes precede them), comments, raw $/backticks, Markdown links, double newlines,
 // URLs, and active/macro/IO TeX control words, while preserving inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`).
-const DANGEROUS_RAW_TAGS = new Set([
-  "script", "iframe", "object", "embed", "svg", "math", "style", "textarea", "title", "xmp", "noscript", "template",
-]);
+const DANGEROUS_RAW_TAG_RE =
+  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template)\b)/i;
 const DANGEROUS_ATTR_RE = /^(?:on[a-z]+|src|href|srcdoc|action|formaction|xlink:href|style)$/i;
 const UNSAFE_FORMULA_SYNTAX = /[$`]|\]\(|\n\s*\n|(?:https?|javascript|data|vbscript):|\/\//iu;
 const UNSAFE_TEX_COMMANDS = new Set([
@@ -66,50 +65,49 @@ function isTagNameChar(code: number): boolean {
 
 /**
  * Strictly linear O(N) HTML5 tag & attribute scanner: each character in `text` is visited at most once.
- * Catches closing tags (`</tag`), comments/PIs (`<!`, `<?`), dangerous raw tags (`<script`, `<svg`, ...),
- * any closed HTML tag (`<b/onclick=...>`, `<br/>`, `<img src=x>`), and any unclosed tag carrying a dangerous
- * attribute (`onerror=`, `src=`, `href=`, `style=`, etc.) even after arbitrary preceding `attr=val` pairs,
- * while leaving bare math inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`) untouched.
+ * Catches closing tags (`</tag`), comments/PIs (`<!`, `<?`), dangerous raw tags (`<script`, `<svg`, ...) anywhere
+ * including nested positions, any closed HTML tag (`<b/onclick=...>`, `<br/>`, `<img src=x>`), and any tag carrying
+ * a dangerous attribute (`onerror=`, `onclick=`, `src=`, `href=`, `style=`, etc.) even after non-letter tokens or
+ * arbitrary preceding `attr=val` pairs, while preserving bare math inequalities (`0<p<1`, `x<a + 1`, `x<xy + z>1`).
  */
 function hasUnsafeHtmlTag(text: string): boolean {
   if (!text.includes("<")) return false;
+  if (DANGEROUS_RAW_TAG_RE.test(text)) return true;
   const len = text.length;
   let i = 0;
   while (i < len) {
     const lt = text.indexOf("<", i);
     if (lt === -1 || lt + 1 >= len) return false;
     const c1 = text.charCodeAt(lt + 1);
-    if (c1 === 0x21 || c1 === 0x3f) return true; // `<!` or `<?`
-    if (c1 === 0x2f && lt + 2 < len && isAsciiLetter(text.charCodeAt(lt + 2))) return true; // `</a`
     if (!isAsciiLetter(c1)) {
       i = lt + 1;
       continue;
     }
     let j = lt + 2;
     while (j < len && isTagNameChar(text.charCodeAt(j))) j += 1;
-    const tagName = text.slice(lt + 1, j).toLowerCase();
-    if (DANGEROUS_RAW_TAGS.has(tagName) && (j === len || !isTagNameChar(text.charCodeAt(j)))) return true;
     // Skip spaces/slashes after tag name.
     let k = j;
     while (k < len && (text.charCodeAt(k) <= 0x20 || text.charCodeAt(k) === 0x2f)) k += 1;
     if (k < len && text.charCodeAt(k) === 0x3e) return true; // `<tag>` or `<tag/>`
-    // Must have at least one whitespace or `/` separator after the tag name.
     if (k === j || k >= len) {
       i = j;
       continue;
     }
     const attrStartCode = text.charCodeAt(k);
-    // Only exempt single-letter math variables followed by a non-attribute token (e.g. `x<y + z>1` where `+` follows `<y `).
-    // Multi-letter tag names (e.g. `<img 1 onerror=...>`, `<img "x" onerror=...>`) always enter the attribute loop.
-    if (tagName.length === 1 && !isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a) {
-      i = k;
-      continue;
-    }
-    // Linear HTML5 attribute scan advancing cursor monotonically until `>` or end of text (`<` does not abort a start tag).
+    // When a non-attribute token (e.g. `+` in `x<xy + z>1`) immediately follows `<ident `, still scan monotonically
+    // for dangerous attributes (`onclick=`, `onerror=`, `style=`, etc.) and nested tags, only exempting a plain `>`.
+    const mathOperatorOpener = !isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a;
     let cur = k;
     while (cur < len) {
       const ch = text.charCodeAt(cur);
-      if (ch === 0x3e) return true; // Closed HTML tag (`<tag ...>`)
+      if (ch === 0x3e) {
+        if (!mathOperatorOpener) return true; // Closed HTML tag (`<tag attr...>`)
+        cur += 1;
+        break;
+      }
+      if (mathOperatorOpener && ch === 0x3c && cur + 1 < len && isAsciiLetter(text.charCodeAt(cur + 1))) {
+        break; // Let outer loop inspect nested `<tag...` after math operator expression.
+      }
       if (ch <= 0x20 || ch === 0x2f) {
         cur += 1;
         continue;
@@ -123,7 +121,7 @@ function hasUnsafeHtmlTag(text: string): boolean {
       const attrName = text.slice(nameStart, cur);
       while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
       if (cur < len && text.charCodeAt(cur) === 0x3d) {
-        if (DANGEROUS_ATTR_RE.test(attrName)) return true; // Unclosed dangerous attribute (e.g. `<img alt=x onerror=...`)
+        if (DANGEROUS_ATTR_RE.test(attrName)) return true; // Dangerous attribute (closed or unclosed)
         cur += 1;
         while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
         if (cur < len && (text.charCodeAt(cur) === 0x22 || text.charCodeAt(cur) === 0x27)) {

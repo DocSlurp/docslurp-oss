@@ -879,6 +879,14 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $0<p<1$")?.text).toBe("$0<p<1$");
     expect(recoveredFormulas(native, native + " $2 + 2 = 4$")?.text).toBe("$2 + 2 = 4$");
     expect(recoveredFormulas(native, native + " $$x<y + z>1$$")?.text).toBe("$$x<y + z>1$$");
+    expect(recoveredFormulas(native, native + " $$x<xy + z>1$$")?.text).toBe("$$x<xy + z>1$$");
+    expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
+    expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a + onclick=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a 1 onmouseover=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <p "x" autofocus onfocus=alert(1)>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a = style=background:red>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <y + 1 <br>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <svg onload=alert(1)>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <b/onclick=alert(1)>$$")).toBeNull();
