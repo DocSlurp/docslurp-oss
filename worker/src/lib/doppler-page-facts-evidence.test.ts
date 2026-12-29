@@ -276,6 +276,29 @@ describe("Doppler page facts as page-image evidence", () => {
       expect(pageImageEvidenceFromDopplerFacts({ facts, pageCount: 1, pageTexts: [text] })).toBeNull();
     });
 
+    it("keeps a page without a text layer at zero words, whatever placeholders the converter wrote", () => {
+      const HALF: Drawn = { px: [1600, 1200], dpi: 200, bbox: [0, 0, 612, 317], obj: 15 };
+      const text = Array.from({ length: 11 }, (_, i) => `![Figure number ${i}](doppler-image:p1.${i})`).join("\n");
+      const [none] = pageImageEvidenceFromDopplerFacts({ facts: counted(0, 0, [HALF]), pageCount: 1, pageTexts: [text] })!;
+      expect(none!.wordCount).toBe(0);
+      expect(decidePageRaster({ nativeWords: 0, images: { count: 1, coverage: none!.imageCoverage, largestCoverage: none!.largestImageCoverage } }).read).toBe(true);
+      // Alt text never adds to the words of a page that has a few of its own.
+      expect(pageImageEvidenceFromDopplerFacts({ facts: counted(2, 9, [HALF]), pageCount: 1, pageTexts: [`Page 4 of\n${text}`] })![0]!.wordCount).toBe(2);
+    });
+
+    it("counts a long page past the part the quality check reads", () => {
+      const text = `${" ".repeat(70_000)}${Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ")}`;
+      expect(dopplerFactsTextDisagreement(counted(5, 30, [SCAN]), [text])).toBe(1);
+    });
+
+    it("takes separator rows out in linear time", () => {
+      expect(extractedPagePlainText("| a | b |\n|:---|---:|\n| c | |\n ---\n| |").split(/\s+/).filter(Boolean)).toEqual(["a", "b", "c"]);
+      const hostile = `${" ".repeat(30_000)}${"-".repeat(30_000)}x`;
+      const started = performance.now();
+      extractedPagePlainText(hostile);
+      expect(performance.now() - started).toBeLessThan(1_000);
+    });
+
     it("refuses it when the extraction holds clearly more characters than the facts count", () => {
       const text = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
       expect(dopplerFactsTextDisagreement(counted(20, 100, [SCAN]), [text])).toBe(1);

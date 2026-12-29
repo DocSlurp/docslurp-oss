@@ -103,7 +103,7 @@ written for a run without a page billing pin, because a worker of the release be
 bytes and an image as scans from them at completion (`runHasNoPageBillingPin`). The evidence is routing evidence, though: like the probe's, it can make classify-route send a
 sparse scan page to a vision read, and that read bills Rich when it happens, for a project with vision fallback on. To keep a
 counting gap or hostile facts from turning text pages into reads, the facts must agree with the extraction: a page the facts
-call sparse while the winning extraction read `sparsePageWords` or more words from it without a model (the provider's OCR,
+call sparse while the winning extraction read `sparsePageWords` or more words, and clearly more characters than the facts count, from it without a model (the provider's OCR,
 host scan-fill and accepted critique pages are exempt) refuses the whole
 document's evidence (`words-disagree`), and an image never counts for more of the page than its own box covers.
 

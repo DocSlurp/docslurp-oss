@@ -2169,7 +2169,9 @@ export class ExtractMarkdownStage implements Stage {
       if (!state.run.pipeline.visionFallback) evidenceReason = "vision-fallback-off";
       else {
         const fastest = ladderForbidsVision(state.run.pipeline);
-        const pages = pageImageEvidenceFromCheckedFacts(check.checked, { unmappedGlyphs: ladderSkipsOcr(state.run.pipeline) })
+        // A share cap on Vision hands the pages above it to the OCR engine, which reads such a page worse than its layer.
+        const unmappedGlyphs = ladderSkipsOcr(state.run.pipeline) && effectiveLadder(state.run.pipeline).aboveOcr === undefined;
+        const pages = pageImageEvidenceFromCheckedFacts(check.checked, { unmappedGlyphs })
           ?.filter((page) => !fastest || !ocrPages.has(page.pageNumber));
         if (pages?.length) {
           pageImageEvidenceUri = await this.storePageImageEvidence(document, state, pages, DOPPLER_FACTS_EVIDENCE_SOURCE);

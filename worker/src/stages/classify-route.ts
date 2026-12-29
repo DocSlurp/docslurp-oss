@@ -54,7 +54,7 @@ import { parsePageLayoutFacts, type PageLayoutFacts } from "../lib/page-layout-f
 import { pageEvidenceFromLayout, pageTableDecision, type PageTableDecision } from "../lib/page-evidence.js";
 import { encodingMathVisionFlags, TEXT_LAYER_TABLE_FLAGS, VISION_TABLE_FLAGS, type PageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
-import { FRAGMENTARY_OCR_LAYER_REASON } from "../lib/doppler-page-facts-evidence.js";
+import { FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON } from "../lib/doppler-page-facts-evidence.js";
 import { SPARSE_PAGE_WORDS, pageAlignedTexts, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "../lib/page-image-evidence.js";
 import { pageTextYield } from "../lib/page-yield-evidence.js";
 import { resolveRunRoutingV2, routingVersion, type RoutingVersionOptions } from "../lib/vision-routing-v2.js";
@@ -810,7 +810,9 @@ function buildEvidencePages(
         ? page.route : ("handwriting-or-degraded" as const),
       extractorHint: "vision-rescue" as const,
       confidence: Math.max(page.confidence, ocrDecision.confidence),
-      signals: [...page.signals, ...ocrDecision.signals, ...(ocrDecision.signals.includes(GARBLED_TEXT_LAYER_SIGNAL) || decision.kind === "garbled-text-layer" ? ["garbled-text"] : [])],
+      // A layer that only misses some letters is still text to fall back to: it is not marked as garbled text.
+      signals: [...page.signals, ...ocrDecision.signals, ...(ocrDecision.signals.includes(GARBLED_TEXT_LAYER_SIGNAL) || decision.kind === "garbled-text-layer"
+        ? [textLayer?.reasons?.includes(UNMAPPED_GLYPH_REASON) ? UNMAPPED_GLYPH_REASON : "garbled-text"] : [])],
       ocrDecision,
     };
     }

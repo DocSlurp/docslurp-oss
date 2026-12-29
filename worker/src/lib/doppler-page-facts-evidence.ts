@@ -137,15 +137,23 @@ function visibleCharacters(plain: string): number {
 }
 
 /**
+ * An extracted page as its text layer reads, for counting: `extractedPagePlainText` over as much of the page as the word
+ * counter reads, with image alt text left out (a figure placeholder is the converter's word, not the page's).
+ */
+function countedPageText(markdown: string): string {
+  return extractedPagePlainText(markdown.slice(0, COUNTED_PAGE_CHARS).replace(/!\[[^\]\n]{0,400}\]\([^)\n]{0,2000}\)/g, " "), COUNTED_PAGE_CHARS);
+}
+
+/**
  * A page's words for the sparse rule. The facts count runs between spaces ("2026/27" is one word, a line of Japanese is one
  * word); the probe and the router count by script (`pageEvidenceWordCount`). Where the facts call a page sparse, the
- * extracted text without its markup decides as it does for a probed page, so both evidence sources draw the same line. A
- * page read from its pixels keeps the facts' count: its text is not the layer's.
+ * extracted text without its markup is counted the same way and the larger count holds. A page whose facts count no word has
+ * none, and a page read from its pixels keeps the facts' count: its text is not the layer's.
  */
 function layerWords(page: DopplerPageFacts, text: string | undefined, fromPixels: boolean): number {
   const words = page.text?.wordCount ?? 0;
-  if (words >= SPARSE_PAGE_WORDS || fromPixels || !text) return words;
-  return Math.max(words, pageEvidenceWordCount(extractedPagePlainText(text)));
+  if (words === 0 || words >= SPARSE_PAGE_WORDS || fromPixels || !text) return words;
+  return Math.max(words, pageEvidenceWordCount(countedPageText(text)));
 }
 
 /**
@@ -164,7 +172,7 @@ export function dopplerFactsTextDisagreement(
     const pageNumber = index + 1;
     const layer = facts.pages.get(pageNumber)?.text;
     if (!layer || layer.wordCount >= SPARSE_PAGE_WORDS || ocrPages.has(pageNumber)) continue;
-    const plain = extractedPagePlainText(text);
+    const plain = countedPageText(text);
     if (pageEvidenceWordCount(plain) < SPARSE_PAGE_WORDS) continue;
     if (visibleCharacters(plain) > layer.charCount * FACTS_TEXT_TOLERANCE.ratio + FACTS_TEXT_TOLERANCE.chars) return pageNumber;
   }
@@ -210,6 +218,8 @@ export function checkDopplerFactsEvidence(args: {
 
 /** Characters of a page the text-layer check reads at most (page-image-evidence.ts reads the same share of a layer). */
 const ASSESSED_PAGE_CHARS = 65_536;
+/** Characters of a page the word and character counts read at most (shared `pageWordCount` reads as many). */
+const COUNTED_PAGE_CHARS = 262_144;
 
 /**
  * An extracted page as the text layer reads, for `assessTextLayer`: the converter's Markdown and HTML markup taken out
@@ -217,13 +227,14 @@ const ASSESSED_PAGE_CHARS = 65_536;
  * of an escaped mark). Only removes characters, so the punctuation share the check measures can only fall: a table or a
  * formula is never called symbol soup for its markup. Linear in the text.
  */
-export function extractedPagePlainText(markdown: string): string {
-  const bounded = markdown.length > ASSESSED_PAGE_CHARS ? markdown.slice(0, ASSESSED_PAGE_CHARS) : markdown;
+export function extractedPagePlainText(markdown: string, maxChars = ASSESSED_PAGE_CHARS): string {
+  const bounded = markdown.length > maxChars ? markdown.slice(0, maxChars) : markdown;
   return bounded
     .replace(/<!--[^]*?(?:-->|$)/g, " ")
     .replace(/!?\[([^\]\n]{0,400})\]\([^)\n]{0,2000}\)/g, "$1 ")
     .replace(/<\/?[A-Za-z][^<>\n]{0,400}>/g, " ")
-    .replace(/^[ \t]*\|?[ \t:|-]*-[ \t:|-]*$/gm, " ")
+    // One run per line, then a look for the dash: overlapping runs around the dash are cubic in a long line of them.
+    .replace(/^[ \t|:-]+$/gm, (line) => line.includes("-") ? " " : line)
     .replace(/^[ \t]{0,3}(?:#{1,6}|[-*+]|>)[ \t]+/gm, "")
     .replace(/\\([!-/:-@[-`{-~])/g, "$1")
     .replace(/[|*_`]/g, " ");
@@ -331,8 +342,9 @@ export function pageImageEvidenceFromDopplerFacts(args: {
 /** pageImageEvidenceFromDopplerFacts for facts that already passed the check. `unmappedGlyphs`: see `garbledExtractedPages`. */
 export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts, options: { unmappedGlyphs?: boolean } = {}): PageImageEvidence[] | null {
   const { facts, pageCount } = checked;
-  const wordsOf = (page: DopplerPageFacts) => layerWords(page, checked.pageTexts[page.page - 1], checked.ocrPages.has(page.page));
-  const sparse = [...facts.pages.values()].filter((page) => wordsOf(page) < SPARSE_PAGE_WORDS).map((page) => page.page);
+  const wordCounts = new Map([...facts.pages.values()].map((page) =>
+    [page.page, layerWords(page, checked.pageTexts[page.page - 1], checked.ocrPages.has(page.page))]));
+  const sparse = [...facts.pages.values()].filter((page) => wordCounts.get(page.page)! < SPARSE_PAGE_WORDS).map((page) => page.page);
   const garbled = garbledExtractedPages(checked.pageTexts, checked.ocrPages, facts, options);
   if (sparse.length === 0 && garbled.size === 0) return null;
   const evidencePages = [...new Set([...sparse, ...garbled.keys()])].sort((a, b) => a - b);
@@ -343,7 +355,7 @@ export function pageImageEvidenceFromCheckedFacts(checked: CheckedDopplerFacts, 
   const evidence = new Map<number, PageImageEvidence>();
   for (const pageNumber of evidencePages) {
     const page = facts.pages.get(pageNumber) as CoveredPage;
-    const words = wordsOf(page);
+    const words = wordCounts.get(pageNumber)!;
     let imageCount = 0;
     let repeatedImageCount = 0;
     let coverage = 0;
@@ -412,7 +424,7 @@ export function pageFactRowsFromCheckedFacts(checked: CheckedDopplerFacts, ids: 
       pageNumber,
       // A page a model read holds OCR text, not its layer: its layer size is unknown.
       textBytes: page.text.charCount === 0 ? 0 : ocrPages.has(pageNumber) ? null : plainTextBytes(pageTexts[pageNumber - 1] ?? "") || null,
-      wordCount: page.text.wordCount,
+      wordCount: layerWords(page, pageTexts[pageNumber - 1], ocrPages.has(pageNumber)),
       imageCount: page.images.items.filter((item) => !item.imageMask).length,
       factsSource: DOPPLER_FACTS_EVIDENCE_SOURCE,
     });
