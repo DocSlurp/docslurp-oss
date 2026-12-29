@@ -225,7 +225,7 @@ function isListAsTable(table: Pick<PipeTable, "header" | "body">): boolean {
   return rows.length >= 3 && table.header.length >= 2 && rows.every((cells) => BULLET_CELL.test(cells[0] ?? ""));
 }
 
-export interface TableRepairs { mergedHeaders: number; listsRestored: number }
+export interface TableRepairs { mergedHeaders: number; listsRestored: number; expandedGroupedColumns?: number }
 
 /**
  * An HTML table in one page's Markdown (Doppler's `--html` output, which the VM guest emits): its character span and its
@@ -332,9 +332,59 @@ const EMPTY_SCAN: HtmlTableScan = { tables: [], blocks: [] };
 const htmlRow = (values: string[], cell: "td" | "th") => `<tr>${values.map((value) => `<${cell}>${escapeHtml(value)}</${cell}>`).join("")}</tr>`;
 
 /**
+ * A statistical header collapsed together with its three value columns. Require an explicit sequence of measure names
+ * and at least three consecutive matching rows below the header. A prose tail can share the same extracted table;
+ * keep its original cells and span the expanded column rather than assigning its text to a particular measure.
+ */
+function expandGroupedNumericColumn(table: HtmlTable): string | null {
+  if (table.header.length < 2 || table.body.length < 3) return null;
+  let column = -1;
+  let headers: string[] = [];
+  for (const [index, cell] of table.header.entries()) {
+    const words = cell.split(" ");
+    const labels = words.slice(-3);
+    if (!/^(?:Q1 Median Q3|Min (?:Mean|Median) Max)$/i.test(labels.join(" "))) continue;
+    if (column !== -1) return null;
+    column = index;
+    const group = words.slice(0, -3).join(" ");
+    headers = labels.map((label) => group ? `${group} ${label}` : label);
+  }
+  if (column === -1) return null;
+
+  const data: string[][] = [];
+  const tail: string[][] = [];
+  for (const cells of table.body) {
+    if (cells.length !== table.header.length) return null;
+    const cell = cells[column]!;
+    const values = cell.split(" ");
+    if (values.length === headers.length && values.every(isLeakNumber) &&
+        values.filter((value) => MEASURED_NUMBER.test(value)).length >= 2) {
+      if (tail.length) return null;
+      data.push([...cells.slice(0, column), ...values, ...cells.slice(column + 1)]);
+    } else {
+      // A partial numeric row could have a missing or annotated value. Its column alignment is ambiguous.
+      if (data.length < 3 || isLeakNumber(values[0]!) ||
+          values.filter((word) => /\p{N}/u.test(word)).length >= 2 || !LETTERS.test(cell)) return null;
+      tail.push(cells);
+    }
+  }
+  if (data.length < 3) return null;
+
+  const header = [...table.header.slice(0, column), ...headers, ...table.header.slice(column + 1)];
+  const body = data.map((cells) => htmlRow(cells, "td"));
+  for (const cells of tail) {
+    const htmlCells = cells.map((cell, index) =>
+      `<td${index === column ? ` colspan="${headers.length}"` : ""}>${escapeHtml(cell)}</td>`);
+    body.push(`<tr>${htmlCells.join("")}</tr>`);
+  }
+  return `<table>\n<thead>\n${htmlRow(header, "th")}\n</thead>\n<tbody>\n${body.join("\n")}\n</tbody>\n</table>`;
+}
+
+/**
  * Structural repairs of a born-digital PDF's tables, from the extractor's own Markdown (no model reads the page): a two-line
  * header Doppler split becomes one header row (`Revenue Q1`, `Revenue Q2`, ...); a bulleted or numbered list it laid out
- * in columns becomes a list again. Pages are separated by form feeds and keep their count. Measured structure only.
+ * in columns becomes a list again; a collapsed group of statistical columns can expand to its labeled columns.
+ * Pages are separated by form feeds and keep their count. Measured structure only.
  */
 export function repairMarkdownTables(markdown: string, scanFor: ScanFor = localScan): { markdown: string; repairs: TableRepairs } {
   const repairs: TableRepairs = { mergedHeaders: 0, listsRestored: 0 };
@@ -363,6 +413,9 @@ export function repairMarkdownTables(markdown: string, scanFor: ScanFor = localS
         if (header) {
           replacement = `<table>\n<thead>\n${htmlRow(header, "th")}\n</thead>\n<tbody>\n${table.body.slice(1).map((cells) => htmlRow(cells, "td")).join("\n")}\n</tbody>\n</table>`;
           repairs.mergedHeaders += 1;
+        } else {
+          replacement = expandGroupedNumericColumn(table);
+          if (replacement !== null) repairs.expandedGroupedColumns = (repairs.expandedGroupedColumns ?? 0) + 1;
         }
       }
       if (replacement !== null) { parts.push(raw.slice(at, table.start), replacement); at = table.end; }

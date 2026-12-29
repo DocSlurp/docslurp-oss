@@ -13,7 +13,7 @@ vi.mock("./vision-tables-guest.js", async (importOriginal) => {
 });
 
 import * as guestModule from "./vision-tables-guest.js";
-import { readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
+import { normalizedNativeTables, readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 import { reconstructRasterTable } from "../routing/raster-table.js";
 import type { ExecutorDeps } from "../routing/executors/types.js";
@@ -473,5 +473,23 @@ describe("council round 3 (blocking): a shape-valid keep over table markup fails
     const [out] = renderVisionTablePages([wide], [guestModule.readVisionTables(wide)]);
     expect(out).not.toMatch(/<img/i);
     expect(out).toContain("c100&lt;img src\\=x onerror\\=1&gt;");
+  });
+});
+
+describe("native comparison budget", () => {
+  it("separates compact grids and skips an over-limit comparison without losing later grids", async () => {
+    const runner = vmRunner();
+    runner.run.mockRejectedValueOnce(new Error("vision table result exceeds limit"));
+    const grid = (value: string) => "<table><tr><td>" + value.repeat(14_000) + "</td></tr></table>";
+    const result = await normalizedNativeTables([grid("a"), grid("b"), grid("b")], runner);
+    expect(runner.run).toHaveBeenCalledTimes(2);
+    expect(result).toHaveLength(2);
+    expect(result[0]).toContain("b".repeat(14_000));
+  });
+
+  it("does not silently ignore an unavailable VM", async () => {
+    const runner = vmRunner();
+    runner.run.mockRejectedValueOnce(new Error("VM unavailable"));
+    await expect(normalizedNativeTables(["<table><tr><td>1</td></tr></table>"], runner)).rejects.toThrow("VM unavailable");
   });
 });

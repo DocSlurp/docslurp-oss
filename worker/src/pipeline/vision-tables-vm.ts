@@ -43,6 +43,7 @@ import { readGuestResultText } from "../lib/guest-result.js";
 
 import { escapeMarkdownCellText } from "@docslurp/shared";
 
+import { corroborateTableIdentifiers } from "../lib/table-region-identifiers.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { resolveScriptsDir } from "../tools/scripts-dir.js";
@@ -758,6 +759,17 @@ export interface VisionRegionTable {
   repaired?: true;
 }
 
+/** Reconcile independent text evidence across the validated tables from one region read. */
+export function preserveTableRegionIdentifiers(pageText: string, tables: readonly VisionRegionTable[]): VisionRegionTable[] {
+  const revised = corroborateTableIdentifiers(pageText, tables.map((table) => table.rows));
+  return tables.map((table, index) => {
+    const rows = revised[index]!;
+    if (rows === table.rows) return table;
+    const rendered = renderSections(rows, false);
+    return "refused" in rendered ? table : { ...table, rows: rendered.rows, markup: rendered.markup };
+  });
+}
+
 /** Cheap envelope check only. The parser VM decides whether the response really is one table. */
 export function isStandaloneVisionTable(text: string): boolean {
   const trimmed = text.trim();
@@ -877,6 +889,55 @@ export async function readVisionRegionTable(
     console.error("[vision-tables] invalid region table rows; table refused", formatLogError(error));
     return refuse("invalid-rows");
   }
+}
+
+/** Normalize matching native grids once per distinct serialization, keeping duplicate occurrences.
+ * Use the ordinary page batch limit and the same validated rows and renderer as region reads. */
+export async function normalizedNativeTables(
+  candidates: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal,
+): Promise<string[]> {
+  const distinct = [...new Set(candidates)];
+  const normalized = new Map<string, string>();
+  // A strict region has a 512 KiB output budget. Compact markup expands into JSON objects
+  // for each cell, so limit the input budget as well and isolate large grids.
+  for (let start = 0; start < distinct.length;) {
+    const batch: string[] = [];
+    let bytes = 0;
+    while (start < distinct.length && batch.length < VISION_TABLE_MAX_PAGES) {
+      const text = distinct[start]!;
+      const size = Buffer.byteLength(text);
+      if (batch.length && bytes + size > VISION_TABLE_MAX_REGION_RESULT_BYTES / 20) break;
+      batch.push(text);
+      bytes += size;
+      start++;
+    }
+    let results: unknown[];
+    try {
+      results = await runGuest(batch, runner, signal, true);
+    } catch (error) {
+      signal?.throwIfAborted();
+      // This optional comparison must not veto an independently validated table repair.
+      if (!(error instanceof Error) || !error.message.includes("vision table result exceeds limit")) throw error;
+      console.warn("[vision-tables] native comparison exceeds strict region budget");
+      continue;
+    }
+    signal?.throwIfAborted();
+    batch.forEach((text, i) => {
+      const parts = results[i];
+      const table = Array.isArray(parts) && parts.length === 1 ? parts[0] : null;
+      if (table?.k !== "table" || table.from !== 0 || table.to !== text.length ||
+          !Array.isArray(table.extra) || table.extra.length) return;
+      try {
+        const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
+          ({ ...cell, t: cleanCellText(cell.t) })) }));
+        const rendered = renderSections(rows, false);
+        if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+      } catch (error) {
+        if (!(error instanceof InvalidResult)) throw error;
+      }
+    });
+  }
+  return candidates.flatMap((table) => normalized.get(table) ?? []);
 }
 
 /**

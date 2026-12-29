@@ -182,6 +182,9 @@ export function compactTableReadEnabled(boundedTableRead: boolean | undefined, p
 
 const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
 
+const WHOLE_PAGE_TEXT_TABLE_PROMPT =
+  "Read the entire page for visible tables, including small document-control tables with aligned labels and values. Treat a strip of consistently aligned numeric callouts with visible labels as a data table, keeping each value with its own printed label. A figure or photo elsewhere on the page does not invalidate a separate table. Do not turn a chart, flow diagram, ordinary running header, or decorative graphic into a table. Return one HTML table per distinct table, in page order. Use thead and th for headers. Preserve rowspan, colspan and visible blank cells. Copy cell text and units verbatim. Output only HTML tables. If there are none, return an empty response.";
+
 export const visionPromptTemplates = {
   "<OCR>":
     "Extract visible document text faithfully. Preserve reading order, tables, headings, formulas, and code when visible." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,
@@ -435,6 +438,8 @@ export async function executeVisionRuntime(args: {
   automaticScanPage?: true;
   /** Set only by the region reader on a verified Auto table read at most 1,200 px: a bounded PDF page or its crop, or an uploaded image the VM fits to that edge. */
   boundedTableRead?: true;
+  /** A whole-page table region on a PDF with a text layer. */
+  wholePageTextTables?: true;
   /**
    * With `boundedTableRead`: the read is of an uploaded image the VM fits in `prepareImage` (after admission), so it is
    * admitted under the image read profiles (`compact-*-image-1200`), which the pricing provider may size differently.
@@ -527,7 +532,8 @@ export async function executeVisionRuntime(args: {
   const gridPage = isPageTranscription(args) && normalized.prompt === PAGE_TABLE_GRID_VISION_PROMPT;
   const pagePrompt = gridPage && args.uploadedImagePage ? IMAGE_TABLE_GRID_VISION_PROMPT
     : gridPage && args.mathPage ? PAGE_MATH_TABLE_GRID_VISION_PROMPT : normalized.prompt;
-  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + normalized.prompt : pagePrompt);
+  const tablePrompt = template === "table-region" && args.wholePageTextTables ? WHOLE_PAGE_TEXT_TABLE_PROMPT : pagePrompt;
+  const prompt = args.promptText ?? (compact ? COMPACT_TABLE_PREFIX + tablePrompt : tablePrompt);
   const selected = { ...normalized, prompt };
   assertProviderAllowed(args.privacyMode, visionCall(selected));
   // Inside a run every vision model is automatic selection: a denied, Pro/Ultra or over-cap model is refused here,

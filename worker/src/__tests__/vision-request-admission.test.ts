@@ -39,7 +39,7 @@ afterEach(() => {
 });
 
 /** One page read through a gate of the run's guard, settled afterwards like the stage does. */
-async function read(pageNumber = 1, prompt?: string, options: { boundedTableRead?: true; promptText?: string } = {}) {
+async function read(pageNumber = 1, prompt?: string, options: { boundedTableRead?: true; wholePageTextTables?: true; promptText?: string } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "vision-admission-"));
   const imagePath = join(dir, "page.png");
   await writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -102,6 +102,19 @@ describe("vision request admission", () => {
     await read(1, prompt, { boundedTableRead: true });
     const base = resolveVisionPromptTemplate(prompt);
     expect(sent).toBe(compact ? "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. " + base : base);
+  });
+
+  it("looks for every visible table on a born-digital page within the same request admission", async () => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(String(init.body)).messages[1].content[0].text);
+      return plain();
+    }));
+    await read(1, "table-region", { wholePageTextTables: true });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("one HTML table per distinct table");
+    expect(sent[0]).toContain("keeping each value with its own printed label");
+    expect(backend.inspect("run-1", "org-1")).toMatchObject({ runAttempts: 1 });
   });
 
   it("keeps custom prompts and ordinary Auto page requests outside the compact region path", async () => {

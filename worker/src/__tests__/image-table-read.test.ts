@@ -40,6 +40,7 @@ const answers = {
   table: [scanTable, "stop"],
   empty: ["", "stop"],
   prose: ["There are no data tables.", "stop"],
+  arbitrary: ["The MVIDIA report appears to be about shipments.", "stop"],
   length: ["<table><tr><td>North<td>12.4", "length"],
   unclosed: ["<table><tr><td>North</td><td>12.4</td>", "stop"],
   unrelated: [scanTable.replace(/North|South|West/g, "Depot").replace(/12\.4|9\.8|7\.1/g, "88").replace(/Station|Reading|Change|Rank/g, "Crate"), "stop"],
@@ -186,7 +187,7 @@ describe("an uploaded image's compact table read (DOCSLURP_AUTO_IMAGE_TABLE_READ
     expect(skips.get(1)?.outcome).toBe("no-new-table");
   });
 
-  it.each<Answer>(["length", "unclosed", "unrelated"])("still warns when a table may be missing (%s)", async (given) => {
+  it.each<Answer>(["length", "unclosed", "unrelated", "arbitrary"])("still warns when a table may be missing (%s)", async (given) => {
     registerFitProvider();
     answer = given;
     const { outputs, skips } = await readRegion();
