@@ -384,6 +384,37 @@ export function mathReadCorroboration(native: string, read: string, prose: strin
   return 0;
 }
 
+/**
+ * Insert a space after `<` inside an already-verified math inequality (`a<b` -> `a< b`) so joining multiple
+ * equations across `\n\n` cannot accidentally form a cross-span HTML5 `<tag ... >` sequence. Only rewrites `<letter`
+ * preceded by a valid math left-hand operand (never `= <a foo=bar`), keeping HTML/attr smuggling rejected.
+ */
+function spaceSafeMathLessThan(span: string): string {
+  if (!span.includes("<") || span.includes("=") && /<[a-zA-Z][^>]*=/.test(span)) return span;
+  let out = "";
+  let i = 0;
+  const len = span.length;
+  while (i < len) {
+    const lt = span.indexOf("<", i);
+    if (lt === -1 || lt + 1 >= len) {
+      out += span.slice(i);
+      break;
+    }
+    if (isAsciiLetter(span.charCodeAt(lt + 1))) {
+      let lhs = lt - 1;
+      while (lhs >= 0 && (span.charCodeAt(lhs) === 0x20 || span.charCodeAt(lhs) === 0x09)) lhs -= 1;
+      if (lhs >= 0 && isMathLhsChar(span.charCodeAt(lhs))) {
+        out += span.slice(i, lt + 1) + " ";
+        i = lt + 1;
+        continue;
+      }
+    }
+    out += span.slice(i, lt + 1);
+    i = lt + 1;
+  }
+  return out;
+}
+
 // Keep the native blocks, including their numbers and table cells. Only append explicit formulas from a
 // corroborating transcription. Bound each span and reject currency pairs, links, HTML tags and page breaks.
 export function recoveredFormulas(
@@ -408,8 +439,14 @@ export function recoveredFormulas(
     }
   }
   if (!found.size) return null;
-  const joined = [...found].join("\n\n");
-  if (hasUnsafeHtmlTag(joined)) return null;
+  let joined = [...found].join("\n\n");
+  if (hasUnsafeHtmlTag(joined)) {
+    if (found.size < 2) return null;
+    // Retry after spacing verified math `<letter` inequalities (`r<p` -> `r< p`) so benign inequalities in one
+    // span and `>` in a later span cannot pair into a false-positive HTML tag while hostile unclosed tags still fail.
+    joined = [...found].map(spaceSafeMathLessThan).join("\n\n");
+    if (hasUnsafeHtmlTag(joined)) return null;
+  }
   const agreement = mathReadCorroboration(native, read, prose);
   return agreement >= 0.5 ? { text: joined, agreement, hasTable: pageHoldsAnyTable(read) } : null;
 }

@@ -188,6 +188,33 @@ export function discoverTableRegion(page: DopplerPageFacts): TableRegion | null 
 }
 
 /**
+ * Whole-page fallback table region for a born-digital page whose geometry prevents coordinate cropping (rotated page
+ * or separate CropBox/MediaBox) when Doppler detected a raster, outlined-glyph, or cluster-filled ruled grid table.
+ * Returns null when the page is croppable (use discoverTableRegion instead) or carries no matching table evidence.
+ */
+export function uncroppableTableRegion(page: DopplerPageFacts): TableRegion | null {
+  if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
+  if (croppableFrame(page)) return null;
+  const frame = wholePageFrame(page);
+  if (!frame) return null;
+  const flags = page.tableFlags ?? [];
+  const hasRasterInset = flags.includes("raster-table-like") && (page.images.items ?? []).some(
+    (image) => image.coverage >= MIN_INSET_COVERAGE && image.coverage < MAX_INSET_COVERAGE
+      && (image.visibleWordsCentredInside ?? image.visibleWordsInside ?? 0) === 0,
+  );
+  const grids = (page.vectors?.grids ?? []).filter(twoWayGrid);
+  const hasOutlinedGrid = flags.includes("outlined-text-grid") && grids.length > 0;
+  const layout = page.tableLayout;
+  const clusters = page.vectors?.clusters ?? [];
+  const hasClusterGrid = grids.length > 0 && clusters.length > 0 && layout !== undefined
+    && (layout.ruledGrids ?? 1) === 0 && (layout.shadedRowTables ?? 1) === 0 && (layout.whitespaceTables ?? 1) === 0
+    && !flags.some((flag) => flag === "rule-grid" || flag === "tagged-table")
+    && grids.some((grid) => clusters.some((cluster) => overlaps(cluster.bbox, grid.bbox)));
+  if (!hasRasterInset && !hasOutlinedGrid && !hasClusterGrid) return null;
+  return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
+}
+
+/**
  * DOCSLURP_AUTO_TEXT_TABLE_READS: whether an Auto run (highest rung `ocr`) that reads table regions also reads the tables of
  * a born-digital page whose text layer holds a table (textTableRegion): `on` (the default) or `off`. Smartest needs none:
  * it reads every table page whole. Unknown values read as the default, logged once.
@@ -298,7 +325,7 @@ export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string):
 
 // ── Scanned pages: table evidence from the OCR text ──
 
-const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%]?$/u;
+const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%,;]{0,2}$/u;
 
 /**
  * Whether OCR text reads like a table flattened into lines: within any six consecutive non-empty lines, at least three
@@ -664,7 +691,7 @@ export function ocrSupportsTable(pageText: string, table: string): boolean {
 }
 
 /** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */
-export const TEXT_TABLE_ADJACENT_LINES = 3;
+export const TEXT_TABLE_ADJACENT_LINES = 24;
 
 /** A line next to a removed table goes when at least this share of its tokens are read-table tokens not yet accounted for. */
 export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;

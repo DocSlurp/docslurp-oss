@@ -309,9 +309,21 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     // The reader charges the page it reads, so the frame is funded first.
     await input.beforeCharging?.(1);
     const sent = smaller ?? rendered;
-    const pageReader = await readOcrPagesWithConfiguredReader(sent, { autoImage: true, state, documentId, ...(signal ? { signal } : {}) }, env);
+    const runReader = () => readOcrPagesWithConfiguredReader(sent, { autoImage: true, state, documentId, ...(signal ? { signal } : {}) }, env);
+    let pageReader = await runReader();
     signal?.throwIfAborted();
     const read = sent.pages[0]!;
+    // One transient retry before falling back to the flat CPU recogniser: a single remote reader hiccup
+    // otherwise degrades complex images to flat OCR. Never retry local refusals (`job-refused`) or empty reads;
+    // policy, funding, teardown and abort errors throw above and propagate fail-closed.
+    if (pageReader && pageReader.replaced === 0 && pageReader.attempted > 0) {
+      const transientFailure = Object.entries(pageReader.failed).some(([reason, count]) => count > 0 && reason !== "job-refused");
+      if (transientFailure && !signal?.aborted) {
+        console.warn(`[ocr] reader-first retrying transient failure document=${documentId} failed=${JSON.stringify(pageReader.failed)}`);
+        pageReader = await runReader();
+        signal?.throwIfAborted();
+      }
+    }
     if (pageReader?.replaced !== 1 || !read.recogniser.startsWith("page-reader:")) {
       // Only a local refusal can leave a different, fitted recognition PNG worth offering.
       const refusedLocally = sandboxedOcrProvider()?.readerPng && readerPng && pageReader?.attempted === 0 && pageReader.skipped["image-refused"];

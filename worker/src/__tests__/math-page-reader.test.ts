@@ -773,17 +773,24 @@ describe("raster math on the OCR rung", () => {
     });
     expect(surface(["raster-strips"], false).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
-    expect(surface(["actualtext-tex", "raster-strips"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    // `actualtext-tex` / `alt-tex` only suppress raster-math rescue when authored math actually survived into the text layer.
+    expect(surface(["actualtext-tex", "raster-strips"], true, native + " $x^2$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["actualtext-tex", "raster-strips"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["actualtext-tex"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     const dense = native + " ∑ x = y ≥ z ≤ w";
     expect(surface(["text-math"], true, dense).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"], false, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"], true, dense + " $x$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
-    expect(surface(["text-math", "alt-tex"], true, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math", "alt-tex"], true, dense + " $x$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["text-math", "alt-tex"], true, dense).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    // Unicode tall-brace/bracket glyph pieces (U+23A1..U+23AD) also corroborate flattened math.
+    expect(surface(["text-math"], true, native + " f(x) = \u23a7\u23aa\u23a8\u23a9 1 if x = 0, 0 if x ≥ 1").pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["raster-strips"]).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math"], "queued", native + " x2 = 4").pages[0]?.signals).toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
-    expect(surface(["text-math", "actualtext-tex"], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(surface(["text-math", "actualtext-tex"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(surface(["text-math", "actualtext-tex"], "queued", native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface([], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     const routing = surface(["text-math"], true, dense);
     expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
@@ -892,6 +899,8 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
     expect(recoveredFormulas(native, native + " $f'(x)<g'(x)$")?.text).toBe("$f'(x)<g'(x)$");
     expect(recoveredFormulas(native, native + " $x<area + 1$")?.text).toBe("$x<area + 1$");
+    // Cross-equation `<var` in one span plus `>` in a later span does not wipe out the whole page's math.
+    expect(recoveredFormulas(native, native + " $r<p$ and $$\\epsilon_0 > 0$$")?.text).toBe("$r< p$\n\n$$\\epsilon_0 > 0$$");
     expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();

@@ -156,19 +156,20 @@ describe("Auto images, reader first", () => {
     expect(run.read).not.toHaveBeenCalled();
   });
 
-  const failures: [string, Setup][] = [
-    ["fails the page", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "capacity" as const })), usage: [] }) }],
-    ["declines a table", { env: { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" }, read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "declined" as const, reason: "table" as const })), usage: [] }) }],
-    ["returns nothing", { read: async () => ({ results: [], usage: [] }) }],
-    ["returns blank text", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: " \n" })), usage: [] }) }],
-    ["returns a malformed reply", { read: async () => ({ results: [{ key: "other", status: "read", markdown: "x" }], usage: [] }) as never }],
-    ["times out", { read: async () => { throw new Error("deadline"); } }],
+  const failures: [string, Setup, number][] = [
+    ["fails the page", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "capacity" as const })), usage: [] }) }, 2],
+    ["declines a table", { env: { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" }, read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "declined" as const, reason: "table" as const })), usage: [] }) }, 1],
+    ["returns nothing", { read: async () => ({ results: [], usage: [] }) }, 2],
+    ["returns blank text", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: " \n" })), usage: [] }) }, 1],
+    ["returns a malformed reply", { read: async () => ({ results: [{ key: "other", status: "read", markdown: "x" }], usage: [] }) as never }, 2],
+    ["times out", { read: async () => { throw new Error("deadline"); } }, 2],
+    ["refuses the job locally", { read: async () => { throw Object.assign(new Error("refused"), { ocrRefused: true }); } }, 1],
   ];
-  it.each(failures)("reads the image with the recogniser once when the reader %s", async (_label, options) => {
+  it.each(failures)("reads the image with the recogniser once when the reader %s", async (_label, options, expectedCalls) => {
     const run = setup(options);
     const result = await ocrDocument(run.input);
     expect(run.passes()).toEqual(["render", "recognise"]);
-    expect(run.read).toHaveBeenCalledOnce();
+    expect(run.read).toHaveBeenCalledTimes(expectedCalls);
     expect(result.pages).toEqual([expect.objectContaining({ text: RECOGNISED, reader: "multi", confidence: 0.1 })]);
     expect(result.chargedPages).toEqual([1]);
     expect(run.charges()).toHaveLength(1);
@@ -178,6 +179,22 @@ describe("Auto images, reader first", () => {
     expect(run.passes()).toEqual(["render", "recognise"]);
     expect(run.charges()).toHaveLength(1);
     expect(await run.leftovers()).toEqual([]);
+  });
+
+  it("retries once on a transient reader failure and avoids recogniser fallback when the retry succeeds", async () => {
+    let attempts = 0;
+    const run = setup({
+      read: async (job) => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("transient timeout");
+        return answers(job);
+      },
+    });
+    const result = await ocrDocument(run.input);
+    expect(run.passes()).toEqual(["render"]);
+    expect(run.read).toHaveBeenCalledTimes(2);
+    expect(result.pages).toEqual([expect.objectContaining({ pageNumber: 1, text: READ, reader: "page-reader:scan-reader" })]);
+    expect(run.charges()).toHaveLength(1);
   });
 
   it("charges once when the reader's own charge fails after its text was applied", async () => {
@@ -359,7 +376,7 @@ describe("Auto images, reader first", () => {
       ["the smaller render fails", { fail: (job: SandboxedOcrJob) => (job.maxLongEdge < 2000 ? new Error("VM gone") : null) }, 0],
       ["it is still too large", { pngBytes: () => 2 << 20 }, 0],
       ["it would be unreadably small", { pngBytes: () => 8 << 20 }, 0],
-      ["the reader misses it", { read: async () => { throw new Error("deadline"); } }, 1],
+      ["the reader misses it", { read: async () => { throw new Error("deadline"); } }, 2],
     ] satisfies [string, Setup, number][])("reads it once with the recogniser when %s", async (_label, options, reads) => {
       const run = setup({ ...oversized, ...options });
       const result = await ocrDocument(run.input);

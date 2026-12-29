@@ -662,13 +662,17 @@ function buildEvidencePages(
         scanSignals.push(AUTO_OCR_LAYER_RESCAN_SIGNAL);
       }
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
+      // Only let `actualtext-tex` / `mathml` / `alt-tex` suppress recovery when the extracted text actually carries
+      // authored math delimiters/commands; otherwise formulas dropped from `/ActualText` still qualify for rescue.
       const facts = layout?.encodings;
-      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && facts
-          && !facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
+      const hasSourceMathFlag = !!facts?.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex");
+      const sourceMathExtracted = hasSourceMathFlag && hasAuthoredMathOrCode(text);
+      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && facts && !sourceMathExtracted) {
         const unreadableMath = facts.math === "vision"
           || facts.mathFlags.includes("raster-strips")
           || facts.mathFlags.includes("glyph-outlines")
-          || facts.mathFlags.includes("type3-bitmap-font");
+          || facts.mathFlags.includes("type3-bitmap-font")
+          || (hasSourceMathFlag && !sourceMathExtracted);
         const hasTableFacts = facts.table !== "none" || facts.rasterTableCandidate;
         if (unreadableMath || hasFlattenedMath(facts, text, { allowTables: true })) {
           scanSignals.push(RASTER_MATH_SIGNAL);
@@ -967,9 +971,9 @@ function flattenedMath(text: string): boolean {
   if (!mathCandidateText(text)) return false;
   const relations = countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g);
   if (relations < 3) return false;
-  // A single integral, radical or summation can lose its structure even when
+  // A single integral, radical, summation, or tall bracket/brace piece can lose its structure even when
   // the surrounding notation uses mostly ASCII relations.
-  if (/[∑∫√∂∇∏]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
+  if (/[∑∫√∂∇∏\u23a1-\u23ad]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
   // A flattened script can appear as an index fused to a variable, or as
   // adjacent mathematical letters. Require repeated algebra in addition to
   // relations, so a column of comparisons or Greek prose alone cannot qualify.

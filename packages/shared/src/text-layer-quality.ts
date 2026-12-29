@@ -281,7 +281,13 @@ export function assessTextLayer(text: string): TextLayerAssessment {
     cyrillic: { sum: 0, count: 0, words: 0 },
     greek: { sum: 0, count: 0, words: 0 },
   };
+  const shortCapsPairs: Record<AlphabeticScript, { sum: number; count: number; words: number }> = {
+    latin: { sum: 0, count: 0, words: 0 },
+    cyrillic: { sum: 0, count: 0, words: 0 },
+    greek: { sum: 0, count: 0, words: 0 },
+  };
   let alphabeticTokens = 0;
+  let allCapsAlphaTokens = 0;
   let mixedTokens = 0;
   for (const token of sample.split(" ")) {
     if (!token) continue;
@@ -312,14 +318,19 @@ export function assessTextLayer(text: string): TextLayerAssessment {
     }
     if (alphabetic === 0) continue;
     alphabeticTokens += 1;
+    const isAllCaps = token === token.toUpperCase() && token !== token.toLowerCase();
+    if (isAllCaps) allCapsAlphaTokens += 1;
     if (tokenScripts.size > 1) mixedTokens += 1;
-    // Acronyms (PDF, HTML, SQL) and words of one or two letters carry no evidence about the script's letter pairs.
-    if (tokenScripts.size === 1 && alphabetic >= 3 && alphabetic === tokenLetters.length && !(alphabetic <= 6 && token === token.toUpperCase())) {
+    // Acronyms (PDF, HTML, SQL) and words of one or two letters carry no evidence about the script's letter pairs on
+    // mixed-case pages; on predominantly ALL-CAPS pages (such as a Caesar-shifted font or all-caps prose), short
+    // uppercase tokens ARE the page's words and are folded into the bigram check below.
+    if (tokenScripts.size === 1 && alphabetic >= 3 && alphabetic === tokenLetters.length) {
       const script = [...tokenScripts][0]!;
       const score = wordLetterPairs(script, tokenLetters);
-      pairs[script].sum += score.sum;
-      pairs[script].count += score.count;
-      pairs[script].words += 1;
+      const bucket = alphabetic <= 6 && isAllCaps ? shortCapsPairs[script] : pairs[script];
+      bucket.sum += score.sum;
+      bucket.count += score.count;
+      bucket.words += 1;
     }
   }
 
@@ -349,8 +360,16 @@ export function assessTextLayer(text: string): TextLayerAssessment {
 
   // 4. Letters that do not pair like the script's words (a consistent glyph substitution keeps every mark the
   // checks above look for). Only the page's dominant alphabetic script is judged.
+  const mostlyAllCaps = alphabeticTokens >= TEXT_LAYER_QUALITY.minWordsForLanguageModel
+    && allCapsAlphaTokens / alphabeticTokens >= 0.75;
   for (const script of Object.keys(pairs) as AlphabeticScript[]) {
-    const { sum, count, words } = pairs[script];
+    const base = pairs[script];
+    const extra = shortCapsPairs[script];
+    // Fold short uppercase tokens only on predominantly ALL-CAPS pages that are not uniform 3-letter code lists.
+    const useShortCaps = mostlyAllCaps && extra.words > 0 && (base.words > 0 || extra.count / extra.words >= 4.5);
+    const sum = base.sum + (useShortCaps ? extra.sum : 0);
+    const count = base.count + (useShortCaps ? extra.count : 0);
+    const words = base.words + (useShortCaps ? extra.words : 0);
     if (words < TEXT_LAYER_QUALITY.minWordsForLanguageModel || scriptLetters[script] < letters * TEXT_LAYER_QUALITY.dominantScriptShare) continue;
     const mean = sum / Math.max(1, count);
     if (mean < TEXT_LAYER_QUALITY.implausibleLetterPairs && words >= TEXT_LAYER_QUALITY.minWordsForGarbledLanguageModel) {

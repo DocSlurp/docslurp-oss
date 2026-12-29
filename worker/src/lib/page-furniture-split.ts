@@ -115,12 +115,18 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /^isbn\b/iu,
   /^\[?single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?\]?$/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
+  /^patent application publication\b[^\n]{0,120}\bsheet\s+\d{1,4}\s+of\s+\d{1,4}\b/iu,
+  /^us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d\b/iu,
+  /^dieses dokument ist nur für den persönlichen gebrauch\b/iu,
+  /^ce document est réservé à un usage personnel\b/iu,
+  /^\[\s*doi\s*:\s*10\.\d{4,9}\/\S+\s*\]$/iu,
 ];
 const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b))[^\n]{0,140}\b(?:on|at)\s+\d[^\n]{0,80}|single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?)\]?$/iu;
 /** Bottom edge only: alone at a page's top these are as often a citation or a cover line as furniture. */
 const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
-  /^(?:vol\.?|volume)\s*\d{1,4}\s*[,.;]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
-  /^(?:doi\s*:?\s*|https?:\/\/(?:dx\.)?doi\.org\/)10\.\d{4,9}\/\S+$/iu,
+  /^(?:[A-Z]{2,10}\s+)?(?:vol\.?|volume)\s*\d{1,4}\s*[,.;•·]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
+  /^v\.\s*\d{1,4}\s*,\s*n\.\s*\d{1,4}\s*\((?:19|20)\d{2}\)/iu,
+  /^\[?(?:doi\s*:?\s*|https?:\/\/(?:dx\.)?doi\.org\/)10\.\d{4,9}\/\S+\]?$/iu,
   /\ball rights reserved\.?$/iu,
 ];
 /**
@@ -257,13 +263,14 @@ function isStructural(candidate: Candidate): boolean {
 }
 
 /**
- * Whether a line that failed `isStructural` due to a sub-heading (`##`..`######`), an auto-linked URL (`[...](...)`),
- * or an isolated visual `|` divider (not a real pipe table) may still be checked strictly against physical Doppler
- * margin hints (never level-1 `# ` titles, never real pipe tables, code, or math).
+ * Whether a line that failed `isBodyLine` due to a sub-heading (`##`..`######`), an auto-linked URL (`[...](...)`),
+ * an isolated visual `|` divider (not a real pipe table), or a horizontal rule separated by a blank line (`Header\n\n---`)
+ * may still be checked strictly against physical Doppler margin hints (never level-1 `# ` titles, never adjacent Setext
+ * headings `Heading\n---`, never real pipe tables, code, or math).
  */
 function marginBypassPlain(text: string, candidate: Candidate): { plain: string; isSubHeading: boolean } | null {
   const line = candidate.raw;
-  if (line === null || candidate.indented || isSetextHeading(text, candidate)) return null;
+  if (line === null || candidate.indented || isAdjacentSetextHeading(text, candidate)) return null;
   if (/^(?:[|<>]|!\[|\$\$|\\\[|\\\(|```|~~~)/u.test(line)) return null;
   if (line.includes("|") && isPipeTableLine(text, candidate)) return null;
   if (INLINE_MATH.test(line) || (LIST_ITEM.test(line) && !DASHED_NUMBER.test(line))) return null;
@@ -272,7 +279,8 @@ function marginBypassPlain(text: string, candidate: Candidate): { plain: string;
   const isSubHeading = /^#{2,6}\s+/u.test(line);
   const hasLink = line.includes("](");
   const hasIsolatedPipe = line.includes("|");
-  if (!isSubHeading && !hasLink && !hasIsolatedPipe) return null;
+  const separatedRule = !isStructural(candidate) && isSetextHeading(text, candidate);
+  if (!isSubHeading && !hasLink && !hasIsolatedPipe && !separatedRule) return null;
   const stripped = isSubHeading ? line.replace(/^#{2,6}\s+/u, "") : line;
   const unwrapped = unwrapMarkdownLinks(stripped);
   const plain = plainOf(unwrapped);
@@ -295,6 +303,15 @@ function isSetextUnderline(text: string, span: Span): boolean {
     if (code !== 0x20 && code !== 0x09) return false;
   }
   return true;
+}
+
+/** Whether the immediately next line (no blank line between) underlines the candidate as a CommonMark Setext heading. */
+function isAdjacentSetextHeading(text: string, candidate: Candidate): boolean {
+  if (candidate.end >= text.length) return false;
+  for (const span of linesFrom(text, candidate.end + 1, 1)) {
+    return isSetextUnderline(text, span);
+  }
+  return false;
 }
 
 /** Whether the next non-blank line below the candidate underlines it as a Setext heading ("Page 1" over "------"). */

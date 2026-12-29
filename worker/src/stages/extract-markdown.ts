@@ -1,7 +1,7 @@
 import { formatLogError } from "@docslurp/shared/error-details";
 import { autoScanPageReaderTableMode } from "../ocr/page-reader-mode.js";
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { discoverTableRegion, imageScanTableRegion, leakedTextTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion } from "../lib/table-region.js";
+import { discoverTableRegion, imageScanTableRegion, leakedTextTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion, uncroppableTableRegion } from "../lib/table-region.js";
 import { repairExtractedMarkdownArtifacts } from "../lib/markdown-artifact-repair.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
 import { FIGURE_CHARTS_SCHEMA, FIGURE_CHARTS_SLOT, figureChartsHaveWork, figureChartsObjectName, figureChartsRequest, takeFigureCharts, validateFigureCharts, type TakenFigureCharts } from "../chart-export/figure-charts.js";
@@ -2245,7 +2245,9 @@ export class ExtractMarkdownStage implements Stage {
         if (tableRegions && facts) {
           if (!ocrPages.has(pageNumber)) {
             const pageText = textTablePages?.[pageNumber - 1] ?? "";
-            region = discoverTableRegion(facts) ?? (textTables ? (textTableRegion(facts) ?? leakedTextTableRegion(facts, pageText)) : null);
+            region = discoverTableRegion(facts)
+              ?? uncroppableTableRegion(facts)
+              ?? (textTables ? (textTableRegion(facts) ?? leakedTextTableRegion(facts, pageText)) : null);
           } else if (texts) {
             const text = texts[pageNumber - 1] ?? "";
             region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text, ocrRulings.get(pageNumber));

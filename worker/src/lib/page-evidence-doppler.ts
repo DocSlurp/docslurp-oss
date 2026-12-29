@@ -326,6 +326,45 @@ export function withEncodingRoutes(layout: ReadonlyMap<number, PageLayoutFacts>,
 }
 
 /**
+ * Fill missing scan-layer facts (`textLayer`, `invisibleWords`, `largestImageCoverage`) from Doppler page facts when
+ * a provider's layout payload omits them (for example, batch-mode routing payloads that only list inset picture items).
+ * Never overwrites fields already present on the layout entry and skips failed or low-confidence pages.
+ */
+export function withScanLayerFacts(
+  layout: ReadonlyMap<number, PageLayoutFacts>,
+  facts: Pick<DopplerPageFactsDocument, "pages">,
+): Map<number, PageLayoutFacts> {
+  const out = new Map<number, PageLayoutFacts>();
+  for (const [number, page] of layout) {
+    const entry = facts.pages.get(number);
+    if (!entry || entry.failed || dopplerPageFactsLowConfidence(entry)) {
+      out.set(number, page);
+      continue;
+    }
+    const textLayer = page.textLayer ?? entry.text?.textLayer;
+    const invisibleWords = page.invisibleWords ?? entry.text?.invisibleWordCount;
+    const rawCov = entry.images?.largestImageCoverage;
+    const largestImageCoverage =
+      page.largestImageCoverage !== undefined && page.largestImageCoverage !== null
+        ? page.largestImageCoverage
+        : typeof rawCov === "number" && Number.isFinite(rawCov) && rawCov >= 0 && rawCov <= 1
+          ? rawCov
+          : undefined;
+    if (textLayer === page.textLayer && invisibleWords === page.invisibleWords && largestImageCoverage === page.largestImageCoverage) {
+      out.set(number, page);
+    } else {
+      out.set(number, {
+        ...page,
+        ...(textLayer !== undefined ? { textLayer } : {}),
+        ...(invisibleWords !== undefined ? { invisibleWords } : {}),
+        ...(largestImageCoverage !== undefined ? { largestImageCoverage } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+/**
  * Each layout page's `untrustedTables` from the same job's page facts (`tableLayout.untrustedTables`), replacing any it had:
  * a page whose facts do not state the count (older Doppler, no facts line) has none. Only `untrustedTables` comes from the
  * facts.
