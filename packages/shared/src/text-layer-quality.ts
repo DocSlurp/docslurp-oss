@@ -165,6 +165,81 @@ function indexOfCoincidence(counts: Map<string, number>, total: number): number 
 }
 
 const RESTRICTED_ALPHABET = /^[ACGTUNacgtun]+$|^[0-9A-Fa-f]+$/;
+const HAN_CHAR = /\p{Script=Han}/u;
+const KANA_OR_HANGUL = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_PUNCTUATION = /[。，、；：！？（）《》「」『』【】]/u;
+const HAN_MULTI_RUN = /\p{Script=Han}{2,}/u;
+const SUPPLEMENTAL_MATH_SHIFT = /[\u2A00-\u2BFF]/gu;
+// Common CJK date, currency, and counter suffixes that legitimately attach to digits in bilingual/English reports.
+const COMMON_CJK_SUFFIX = new Set([
+  "年", "月", "日", "時", "分", "秒", "元", "圓", "円", "萬", "万", "億", "亿",
+  "第", "號", "号", "條", "条", "章", "節", "节", "頁", "页",
+  "件", "個", "个", "台", "臺", "箱", "套", "批", "次", "名", "人", "家", "項", "项", "款", "類", "类",
+]);
+const ATTACHED_LEFT_CHAR = /[A-Za-z0-9%,§¶]/;
+const ATTACHED_RIGHT_CHAR = /[A-Za-z0-9%]/;
+// Structured bilingual part/SKU codes (e.g. `A中42`, `B中43`, `C中44`) use an uppercase prefix + single Han + digits.
+const BILINGUAL_PART_CODE = /^[A-Z][A-Z0-9-]{0,3}\p{Script=Han}\d{1,6}$/u;
+const SKU_BOUNDARY = /[\s,.;:/()[\]{}"'<>|]/;
+const PAIRED_HAN_WRAP = /(\p{Script=Han})(\S[^\p{Script=Han}\n]{0,22}\S|\S)(\p{Script=Han})/gu;
+
+/**
+ * Detect a broken PDF ToUnicode CMap that maps ASCII punctuation/brackets/symbols in a predominantly
+ * alphabetic document to isolated single Han ideographs (zero real CJK phrases, kana, hangul, or CJK punctuation).
+ */
+function hasBrokenCmapCjk(sample: string, alphabeticLetters: number): boolean {
+  if (alphabeticLetters < 120 || !HAN_CHAR.test(sample)) return false;
+  if (KANA_OR_HANGUL.test(sample) || CJK_PUNCTUATION.test(sample) || HAN_MULTI_RUN.test(sample)) return false;
+  const uniqueHan = new Set<string>();
+  let hanCount = 0;
+  let nonSkuHan = 0;
+  let attachedDistinct = 0;
+  for (const m of sample.matchAll(/\p{Script=Han}/gu)) {
+    const ch = m[0];
+    const idx = m.index ?? 0;
+    hanCount += 1;
+    uniqueHan.add(ch);
+    if (COMMON_CJK_SUFFIX.has(ch)) continue;
+    const left = idx > 0 ? sample[idx - 1]! : "";
+    const right = idx + ch.length < sample.length ? sample[idx + ch.length]! : "";
+    if (ATTACHED_LEFT_CHAR.test(left) || ATTACHED_RIGHT_CHAR.test(right)) {
+      // Strictly O(1) bounded lookaround (max SKU prefix 4 + Han 1 + digits 6 = 11 chars), stopping at punctuation/delimiters.
+      let tokStart = idx;
+      const minStart = Math.max(0, idx - 5);
+      while (tokStart > minStart && !SKU_BOUNDARY.test(sample[tokStart - 1]!)) tokStart -= 1;
+      let tokEnd = idx + ch.length;
+      const maxEnd = Math.min(sample.length, idx + ch.length + 7);
+      while (tokEnd < maxEnd && !SKU_BOUNDARY.test(sample[tokEnd]!)) tokEnd += 1;
+      const boundedLeft = tokStart === 0 || SKU_BOUNDARY.test(sample[tokStart - 1]!);
+      const boundedRight = tokEnd === sample.length || SKU_BOUNDARY.test(sample[tokEnd]!);
+      if (boundedLeft && boundedRight && BILINGUAL_PART_CODE.test(sample.slice(tokStart, tokEnd))) continue;
+      attachedDistinct += 1;
+    }
+    nonSkuHan += 1;
+  }
+  if (hanCount === 0 || nonSkuHan === 0 || hanCount / (alphabeticLetters + hanCount) >= 0.02) return false;
+  const shiftOps = sample.match(SUPPLEMENTAL_MATH_SHIFT)?.length ?? 0;
+  // Require at least 3 attached non-suffix Han occurrences (excluding structured bilingual part codes),
+  // or an attached occurrence corroborated by a shifted supplemental math operator.
+  if (attachedDistinct >= 3 && uniqueHan.size <= 6) return true;
+  if (attachedDistinct >= 1 && shiftOps >= 1 && uniqueHan.size <= 4) return true;
+  // Repeated occurrences of the SAME isolated single-Han bracket pair directly wrapping non-whitespace Latin/numeric spans.
+  if (nonSkuHan >= 2 && uniqueHan.size <= 4) {
+    const pairCounts = new Map<string, number>();
+    for (const m of sample.matchAll(PAIRED_HAN_WRAP)) {
+      const open = m[1]!;
+      const body = m[2]!;
+      const close = m[3]!;
+      if (COMMON_CJK_SUFFIX.has(open) || COMMON_CJK_SUFFIX.has(close)) continue;
+      if (!/[A-Za-z0-9%]/.test(body)) continue;
+      const key = `${open}\0${close}`;
+      const count = (pairCounts.get(key) ?? 0) + 1;
+      pairCounts.set(key, count);
+      if (count >= 2 || (count >= 1 && shiftOps >= 1)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Assess one page's text layer. Pass at most the first 64 KiB of a page: the checks are linear but the answer does
@@ -291,6 +366,12 @@ export function assessTextLayer(text: string): TextLayerAssessment {
       mixedTokens / alphabeticTokens >= TEXT_LAYER_QUALITY.mixedScriptSuspect) {
     suspect = true;
     reasons.push("mixed-script-words");
+  }
+  const totalAlphabetic = scriptLetters.latin + scriptLetters.cyrillic + scriptLetters.greek;
+  if (!garbled && hasBrokenCmapCjk(sample, totalAlphabetic)) {
+    garbled = true;
+    reasons.push("broken-cmap-cjk");
+    ratio = Math.max(ratio, 0.5);
   }
   return { verdict: garbled ? "garbled" : suspect ? "suspect" : "ok", garbleRatio: Math.min(1, ratio), letters, reasons };
 }

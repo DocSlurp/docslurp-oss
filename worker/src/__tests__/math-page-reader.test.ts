@@ -853,4 +853,138 @@ describe("raster math on the OCR rung", () => {
     expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "rejected", fallbackText: true });
     expect(h.hosted).toEqual([]);
   });
+
+  it("corroborates math-dense pages, preserves inequalities while blocking HTML tags, and coexists with table regions", () => {
+    // High math density (~70% flattened math tokens, intact English prose words): previously rejected by symmetric tokenF1 < 0.6.
+    const denseNative = [
+      "Theorem 1. Consider the MVIDIA thermal equilibrium model across warehouse racks.",
+      "a_1 + b_1 = c_1, a_2 + b_2 = c_2, d_1 / e_1 = f_1, g_1 * h_1 = k_1, p_1 + q_1 = r_1, s_1 + t_1 = u_1,",
+      "x_1 + x_2 + x_3 + x_4 + x_5 + x_6 + x_7 + x_8 = 0, y_1 + y_2 + y_3 + y_4 + y_5 = 1,",
+      "where every positive thermal coefficient satisfies eta > 0 and lambda < 1 under steady airflow.",
+    ].join(" ");
+    const denseRead = [
+      "Theorem 1. Consider the MVIDIA thermal equilibrium model across warehouse racks.",
+      "$$\\sum_{i=1}^{8} x_i = 0, \\quad \\eta > 0, \\quad \\lambda < 1$$",
+      "where every positive thermal coefficient satisfies $\\eta > 0$ and $\\lambda < 1$ under steady airflow.",
+    ].join(" ");
+    const rec = recoveredFormulas(denseNative, denseRead);
+    expect(rec).not.toBeNull();
+    expect(rec!.text).toContain("\\eta > 0");
+    expect(rec!.text).toContain("\\lambda < 1");
+    expect(rec!.hasTable).toBe(false);
+
+    // HTML5 closed & unclosed slash/event tags & TeX control words (`\write18`) stay blocked while valid inequalities & equations pass.
+    expect(recoveredFormulas(native, native + " $x<y + 1$")?.text).toBe("$x<y + 1$");
+    expect(recoveredFormulas(native, native + " $x<a + 1$")?.text).toBe("$x<a + 1$");
+    expect(recoveredFormulas(native, native + " $0<p<1$")?.text).toBe("$0<p<1$");
+    expect(recoveredFormulas(native, native + " $2 + 2 = 4$")?.text).toBe("$2 + 2 = 4$");
+    expect(recoveredFormulas(native, native + " $$x<y + z>1$$")?.text).toBe("$$x<y + z>1$$");
+    expect(recoveredFormulas(native, native + " $$x<xy + z>1$$")?.text).toBe("$$x<xy + z>1$$");
+    expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
+    expect(recoveredFormulas(native, native + " $f'(x)<g'(x)$")?.text).toBe("$f'(x)<g'(x)$");
+    expect(recoveredFormulas(native, native + " $x<area + 1$")?.text).toBe("$x<area + 1$");
+    expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<br + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<hr + y>1$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div 1 <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<foo 1 <y + 1>2$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <b + <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div id=x name=y <1>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$ $$x < 1 > 0$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <br +>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <b + >$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <div 1="x">$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<foo 1>2$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img + a=1/b=" src=x onerror=alert(1) x=1">$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img a=1/b=" src=x onerror=alert(1) x=1"$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x<y foo=" <img src=x onerror=alert(1)> "$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x<y + foo=" <img src=x onerror=alert(1)> ">$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<y + foo=1<img/src=x/onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <meta + http-equiv=refresh content=0;url=/evil>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img + srcset=/evil>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <plaintext + >$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a + onclick=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a 1 onmouseover=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <p "x" autofocus onfocus=alert(1)>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a = style=background:red>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <y + 1 <br>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <script>alert(1)</script>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <svg onload=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <b/onclick=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <dialog/open/onclose=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <x-foo/onfocus=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="1<2" onerror=alert(1)>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="1<2" onerror=alert(1)$$')).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img alt="unclosed <script>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img alt=1<2 onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img a<1 onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img 1 onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + ' $$x = <img "x" onerror=alert(1)>$$')).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img + onerror=alert(1)>$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img alt=x a=1 b=2 c=3 d=4 e=5 onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div tabindex=0 onfocus=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img src=x onerror=alert(1)$$ $$y > 0$$")?.text).toBe("$$y > 0$$");
+    expect(recoveredFormulas(native, native + " $$x = <img/src=x/onerror=alert(1)$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\input{/etc/passwd}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\write18{id}$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = \\expandafter\\def\\foo{1}$$")).toBeNull();
+    // Mismatched starred TeX env and currency spans are rejected.
+    expect(recoveredFormulas(native, native + " \\begin{equation*}x=1\\end{equation}")).toBeNull();
+    expect(recoveredFormulas(native, native + " cost $50 = $100 total")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = y$$ <table><tr><td>A</td><td>1</td></tr></table>")?.hasTable).toBe(true);
+
+    // Adversarial scaling: 55 KiB openers with closing delimiter past 4,096-char cap, leading `>` + trailing `<a b `,
+    // and hostile `$foo$\n$====...` all stay strictly O(N) (< 150 ms total).
+    const t0 = performance.now();
+    expect(recoveredFormulas(native, "\\[".repeat(25_000) + "x".repeat(5_000) + "\\]")).toBeNull();
+    expect(recoveredFormulas(native, "\\(".repeat(25_000) + "x".repeat(5_000) + "\\)")).toBeNull();
+    const trailingLtPayload = `${native} $$y > 0$$ ` + Array.from({ length: 16 }, (_, i) => `$$x_${i} = ${"<a b ".repeat(600)}$$`).join(" ");
+    recoveredFormulas(native, trailingLtPayload);
+    const hostileMath = `$foo$\n$${"=".repeat(55_000)}`;
+    buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-redos", filename: "MVIDIA-redos.pdf", text: hostileMath, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 5, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags(["text-math"], [], false) }]]),
+    });
+    expect(performance.now() - t0).toBeLessThan(150);
+
+    // Bare `math-font-no-unicode` alone (without `math === "vision"` or raster/outline/type3 flags) does NOT emit RASTER_MATH_SIGNAL.
+    const noUnicodeOnly = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-no-unicode", filename: "MVIDIA-memo.pdf", text: native, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 11, tables: [], images: [], grids: [], tableCoverage: 0,
+        encodings: encodingRouteFromFlags(["math-font-no-unicode"], [], false) }]]),
+    });
+    expect(noUnicodeOnly.pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+
+    // Table-bearing page with Doppler math encodings emits OCR_EQUATION_SIGNAL; plain business table does NOT.
+    const mathTableText = "MVIDIA GPU thermal derivation <table><tr><td>x_1 = y_1 + z_1</td></tr></table> where ∑ x_i = 0.";
+    const mathWithTable = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-math-table", filename: "MVIDIA-paper.pdf", text: mathTableText, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 16, tables: [], images: [], grids: [], tableCoverage: 0.2,
+        encodings: encodingRouteFromFlags(["text-math", "stacked-math"], ["whitespace"], false) }]]),
+    });
+    expect(mathWithTable.pages[0]?.signals.some((s) => s === RASTER_MATH_SIGNAL || s === OCR_EQUATION_SIGNAL)).toBe(true);
+
+    const bizTableText = "MVIDIA Quarterly Ledger <table><tr><td>Region</td><td>Units</td><td>Total = Sum</td></tr><tr><td>West</td><td>500</td><td>$1,200</td></tr></table>";
+    const bizTable = buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-biz-table", filename: "MVIDIA-ledger.pdf", text: bizTableText, pageCount: 1,
+      routingV2: true, ocrRasterMath: "queued", encodingRouting: false,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 14, tables: [], images: [], grids: [], tableCoverage: 0.4,
+        encodings: encodingRouteFromFlags([], ["rule-grid"], false) }]]),
+    });
+    expect(bizTable.pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(bizTable.pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+  });
 });

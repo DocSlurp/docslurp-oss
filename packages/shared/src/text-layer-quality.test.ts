@@ -138,6 +138,24 @@ describe("assessTextLayer: broken layers", () => {
   it("a Latin unit inside CJK text is not judged as a Latin page", () => {
     expect(assessTextLayer(`${PROSE.korean} 95.84pm 500nm 1000mm H2O`).verdict).toBe("ok");
   });
+
+  it("flags isolated single Han characters substituted into Latin tokens as broken-cmap-cjk while keeping real CJK and bilingual prose ok", () => {
+    // Generic non-benchmark Han codepoints substituted for brackets/symbols inside Latin prose.
+    const corrupt = `${PROSE.english} MVIDIA spec 一42丁 and 一88丁 reported variance 0.9⫾0.2七 across warehouse batches.`;
+    const res = assessTextLayer(corrupt);
+    expect(res.verdict).toBe("garbled");
+    expect(res.reasons).toContain("broken-cmap-cjk");
+
+    // Genuine CJK, bilingual papers, parts codes, CJK dates/currency, and glossaries must stay ok.
+    expect(assessTextLayer(`${PROSE.english} Tsinghua University (清华大学) and Bank of Communications (交通银行) reviewed the manifest.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} The character 一 means one and the character 人, meaning person, appears on the stamp.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} Part code A中42 shipped on 2026年12月29日 for 100元 across 3件 batches.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} Parts A中42, B中43, and C中44 passed warehouse inspection.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} Parts A中42/B中43/C中44 and A中42, B中43, C中44.`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} Glossary entries: 一 (one), 二 (two), 三 (three).`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} ${PROSE.chinese}`).verdict).toBe("ok");
+    expect(assessTextLayer(`${PROSE.english} ${PROSE.japanese}`).verdict).toBe("ok");
+  });
 });
 
 describe("tokenAgreement: text layer against an OCR of the page", () => {

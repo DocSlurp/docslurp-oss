@@ -1,6 +1,9 @@
 import { formatLogError } from "@docslurp/shared/error-details";
 import type { PdfRasterCache } from "../pipeline/pdf-asset-cache.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
+import { RunPolicyError } from "../lib/document-failure.js";
+import { UnfundedPagesError } from "../pipeline/page-basis.js";
+import { OcrRefusedError } from "./mode.js";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 
 /**
@@ -30,7 +33,8 @@ export async function renderReaderRasters(
     return first.map(page => oversized.has(page) ? fitted.get(page.pageNumber) ?? page : page);
   } catch (error) {
     rethrowIfTeardown(error);
-    if (args.signal?.aborted || error instanceof SpendCheckUnavailableError) throw error;
+    if (args.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+        || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
     console.warn(`[reader-raster] smaller render failed pages=${misses.length} edge=${edge} maxBytes=${maxBytes}`, formatLogError(error));
     return first;
   }

@@ -249,8 +249,17 @@ export function extractedPagePlainText(markdown: string, maxChars = ASSESSED_PAG
 export const FRAGMENTARY_OCR_LAYER = { minTokens: 20, maxWordShare: 0.35 } as const;
 /** The text-layer reason of a scan's OCR layer that reads as fragments (`fragmentaryOcrLayer`). */
 export const FRAGMENTARY_OCR_LAYER_REASON = "fragmentary-ocr-layer";
+/** The text-layer reason of an upright scan's invisible OCR layer that is measurably corrupted or baseline-shattered. */
+export const DEGRADED_OCR_LAYER_REASON = "degraded-ocr-layer";
 
 const WORD_LIKE_TOKEN = /^[\p{P}\p{S}]*(?:[\p{L}\p{M}\p{N}]{3,}(?:-[\p{L}\p{M}\p{N}]+)*|\p{N}[\p{N}.,/:-]*)[\p{P}\p{S}]*$/u;
+// Restricted strictly to alphabetic scripts (Latin/Cyrillic/Greek), fixed-width (zero {2,} repetition for strict O(N)),
+// and excludes standard CJK/code punctuation (`,`, `;`, `·`, `<`, `>`, `\`).
+const OCR_INTERNAL_PUNCT_NOISE = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[!~£^`|][!~£^`|][\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]|[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}][!~£^`|][!~£^`|]/u;
+// Digit embedded inside a >= 4-letter lowercase word (`d1ilr`, `m1nifest`), excluding 3-char codes like `r0b`, `r1b`.
+const OCR_INTERNAL_DIGIT_NOISE = /[a-z]{2}\d[a-z]|[a-z]\d[a-z]{2}/;
+const MECHANICAL_SUSPECT_REASONS = new Set(["mojibake", "glyph-shift", "unmapped-glyphs-minor"]);
+const CJK_OR_UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u;
 
 /**
  * Whether the text of a scan's OCR layer is fragments rather than words (`FRAGMENTARY_OCR_LAYER`): what an OCR engine
@@ -262,6 +271,52 @@ export function fragmentaryOcrLayer(plain: string): boolean {
   if (tokens.length < FRAGMENTARY_OCR_LAYER.minTokens) return false;
   const words = tokens.filter((token) => WORD_LIKE_TOKEN.test(token)).length;
   return words < tokens.length * FRAGMENTARY_OCR_LAYER.maxWordShare;
+}
+
+/**
+ * Whether an invisible OCR text layer over a full-page scan is measurably degraded (mechanical corruption inside
+ * alphabetic words, mechanical suspect signals, or severe baseline-shattered fragmentation corroborated by noise).
+ * Only ever called when Doppler page facts prove `text.invisibleOverFullPageImage === true` (zero impact on born-digital PDFs).
+ * Rollback: `DOCSLURP_AUTO_OCR_LAYER_SCAN_READER=off`.
+ */
+export function degradedInvisibleOcrLayer(
+  rawPageMarkdown: string,
+  plain: string,
+  assessment: Pick<import("@docslurp/shared").TextLayerAssessment, "verdict" | "reasons">,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.DOCSLURP_AUTO_OCR_LAYER_SCAN_READER?.trim().toLowerCase() === "off") return false;
+  if (assessment.verdict === "suspect" && assessment.reasons.some((reason) => MECHANICAL_SUSPECT_REASONS.has(reason))) {
+    return true;
+  }
+  const tokens = plain.split(/\s+/u).filter(Boolean);
+  let noisy = 0;
+  if (tokens.length >= 40) {
+    for (const token of tokens) {
+      if (token.includes("://") || token.includes("@")) continue;
+      if (OCR_INTERNAL_PUNCT_NOISE.test(token) || OCR_INTERNAL_DIGIT_NOISE.test(token)) noisy += 1;
+    }
+    if (noisy >= 5 && noisy / tokens.length >= 0.015) return true;
+  }
+  // Severe baseline-shattered micro-paragraphs on spaced alphabetic scans, requiring corroborating OCR noise (>= 2)
+  // so clean multi-entry directories and structured lists with zero glyph corruption never trigger.
+  if (tokens.length >= 200 && noisy >= 2 && !CJK_OR_UNSPACED.test(plain)) {
+    const sample = rawPageMarkdown.length > 65_536 ? rawPageMarkdown.slice(0, 65_536) : rawPageMarkdown;
+    const blocks = sample.split(/\r?\n[ \t]*\r?\n/);
+    let proseBlocks = 0;
+    let shortBlocks = 0;
+    for (const block of blocks) {
+      const trimmed = block.trim();
+      if (!trimmed || /^<table\b|^\|/i.test(trimmed) || /^(?:[-*+•]|\d+[.)])\s/u.test(trimmed)) continue;
+      proseBlocks += 1;
+      const wordCount = trimmed.split(/\s+/u).filter(Boolean).length;
+      if (wordCount <= 5) shortBlocks += 1;
+    }
+    if (proseBlocks >= 60 && shortBlocks / proseBlocks >= 0.45) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -315,6 +370,8 @@ export function garbledExtractedPages(
       garbled.set(pageNumber, { verdict: "garbled", reasons: assessment.reasons, source: "extracted" });
     } else if (facts?.pages.get(pageNumber)?.text?.invisibleOverFullPageImage === true && fragmentaryOcrLayer(plain)) {
       garbled.set(pageNumber, { verdict: "garbled", reasons: [FRAGMENTARY_OCR_LAYER_REASON], source: "extracted" });
+    } else if (facts?.pages.get(pageNumber)?.text?.invisibleOverFullPageImage === true && degradedInvisibleOcrLayer(text, plain, assessment)) {
+      garbled.set(pageNumber, { verdict: "garbled", reasons: [DEGRADED_OCR_LAYER_REASON], source: "extracted" });
     } else if (options.unmappedGlyphs && missesMappedGlyphs(facts?.pages.get(pageNumber))) {
       garbled.set(pageNumber, { verdict: "garbled", reasons: [UNMAPPED_GLYPH_REASON], source: "extracted" });
     }

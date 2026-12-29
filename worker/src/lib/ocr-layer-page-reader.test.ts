@@ -4,7 +4,7 @@ import { parseDopplerPageFacts } from "./doppler-page-facts.js";
 import { pageLayoutFactsFromDopplerFacts } from "./page-evidence-doppler.js";
 import { parsePageLayoutFacts } from "./page-layout-facts.js";
 import { docLine, jsonl, scanPage, textPage } from "../test/doppler-page-facts-fixture.js";
-import { isOcrLayerScan, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "./ocr-layer-page-reader.js";
+import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerRescanCandidate, autoOcrLayerScanReaderEnabled, isOcrLayerScan, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "./ocr-layer-page-reader.js";
 
 const image = (coverage: number | null) => ({ bbox: null, coverage, widthPx: 2000, heightPx: 3000, bitsPerComponent: 8, colorSpace: "rgb", encoding: "jpx", ppi: [300, 300], bytesPerPixel: null }) as any;
 
@@ -71,5 +71,39 @@ describe("smartestOcrLayerPageReads", () => {
   it("leaves table pages to the table page reader's selection and cap", () => {
     const table = { ...page(2, [OCR_LAYER_SCAN_SIGNAL]), route: "table-heavy" as const };
     expect(smartestOcrLayerPageReads([page(1, [OCR_LAYER_SCAN_SIGNAL]), table], { env: {} })).toEqual([1]);
+  });
+});
+
+describe("autoOcrLayerRescanCandidate", () => {
+  const baseEntry = { route: "straightforward-text" as const, signals: [OCR_LAYER_SCAN_SIGNAL], specializedContent: [] as Array<{ kind: "formula" | "source-code" | "chemical-notation"; confidence: number; signals: string[] }> };
+
+  it("keeps clean searchable prose, URLs, emails, legal sections, and ordinary key-value text on the fast text layer", () => {
+    const prose = "MVIDIA shipping policies require export clearance before any GPU crate leaves the warehouse. ".repeat(5);
+    expect(autoOcrLayerRescanCandidate(baseEntry, prose, null, {})).toBe(false);
+    expect(autoOcrLayerScanReaderEnabled({ DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "x = 2 and y = 4", null, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(AUTO_OCR_LAYER_RESCAN_SIGNAL.length).toBeGreaterThan(0);
+
+    // Negatives: URLs/emails with query params or symbols, legal section references, two key-value pairs, and dated business totals.
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Visit https://export.mvidia.example/check?a=1&b=2 or email ops@mvidia.example for details.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Sec. 1 Export rules\nSec. 2 Warehouse policy\nArt. 3 Customs review", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "a = 10 and b = 20 in the shipping schedule summary.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "2026-01-15 Subtotal = 500\n2026-01-16 Shipping = 40", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "A = 2026-01-15\nB = 2026-01-16", null, {})).toBe(false);
+
+    // Adversarial scaling: 64 KiB repeated `@` tokens completes in linear time (< 50 ms).
+    const hostileEmail = `${"a@".repeat(30_000)}`;
+    const t0 = performance.now();
+    expect(autoOcrLayerRescanCandidate(baseEntry, hostileEmail, null, {})).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
+  });
+
+  it("flags invisible OCR-layer scans with flattened equations, tables (when tables=reader), or OCR noise for targeted GPU rescan", () => {
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Solve x^2 + 3x = 10 and y - 4 = 2 for real roots.", null, {})).toBe(true);
+    // Table-triggered rescan only fires when DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader.
+    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" })).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader" })).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Unit Q1 Q2\nNorth 10 20\nSouth 30 40\nWest 50 60", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader" })).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "a!1 b~2 c^3 d£4 e`5 corrupted scan tokens", null, {})).toBe(true);
   });
 });

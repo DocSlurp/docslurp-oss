@@ -1522,3 +1522,223 @@ it("caps optional additive caption table crops at CAPTION_TABLE_REGION_ORG_SHARE
     { purpose: "region", limits: {} },
   ]);
 });
+
+describe("council security, billing, ladder, furniture and composition invariants", () => {
+  it("collapseOutputsByPage merges coexisting raster-math and table-region outputs into one per-page summary", async () => {
+    const { collapseOutputsByPage } = await import("../stages/vision-extract.js");
+    const collapsed = collapseOutputsByPage([
+      { pageNumber: 1, runtime: "page-reader", model: "math-reader", prompt: "", baseUrl: null, latencyMs: 120, inputTokens: 10, outputTokens: 20, usageSource: "ocr-ledger", fallbackUsed: false, fallbackReason: null, costCents: 0, text: "$$a = b$$", rasterMathAgreement: 0.9 },
+      { pageNumber: 1, runtime: "remote-openai", model: "table-model", prompt: "table-region", baseUrl: null, latencyMs: 280, inputTokens: 30, outputTokens: 40, usageSource: "provider", fallbackUsed: false, fallbackReason: null, costCents: 1, text: "<table><tr><td>X</td></tr></table>", mixedRasterRegion: { bbox: { x: 0, y: 0, width: 100, height: 100 }, widthPt: 612, heightPt: 792, kind: "table", source: "text" } },
+    ]);
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]?.latencyMs).toBe(400);
+    expect(collapsed[0]?.text).toContain("$$a = b$$");
+    expect(collapsed[0]?.text).toContain("<table>");
+  });
+
+  it("refuses foreign/incomplete furniture URIs, declines overwrite on unreadable furniture, and omits rejected/unchanged replacements from furniture.jsonl", async () => {
+    const { DOPPLER_FURNITURE_SLOT, dopplerFolderKey } = await import("../extractors/doppler-figures.js");
+    const { dopplerFurnitureJsonl } = await import("../lib/doppler-furniture.js");
+    const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
+    vi.stubEnv("DOCSLURP_PAGE_FURNITURE_SPLIT", "on");
+    vi.stubEnv("DOCSLURP_DOPPLER_FURNITURE", "on");
+    try {
+      const doc = { id: "doc-own", userId: "u1", runId: "run-1", mimeType: "application/pdf", filename: "mvidia.pdf", pageCount: 1 } as never;
+      const body = "MVIDIA export desk manifest verification policy for bulk GPU shipments to approved partners. ".repeat(4);
+      const makeStageAndState = (furnitureUri: string | null, storedBytes: Map<string, Buffer>, failGet = false) => {
+        const written = new Map<string, Buffer>();
+        const getBytesCalls: string[] = [];
+        const contractObj = {
+          version: "extraction-contract@1", documentId: "doc-own", format: "pdf", mimeType: "application/pdf",
+          filename: "mvidia.pdf", pageCount: 1, markdown: body, rawText: body, tables: [], images: [],
+          metadata: {
+            extractor: "doppler", strategy: "single", tokenCount: 40, chunkCount: 1,
+            extractionTimeMs: 12, plausibilityScore: 0.95,
+            plausibilitySignals: {
+              charYield: 1, averageWordLengthPlausibility: 1, whitespacePlausibility: 1,
+              charCount: body.length, wordCount: 40,
+            },
+          },
+        };
+        const canonicalObj = buildCanonicalDocumentFromMarkdown({
+          documentId: "doc-own", text: body, pageCount: 1, sourceArtifactUri: "s3://b/doc.md", extractor: "doppler",
+        });
+        const storage = {
+          bucket: "b",
+          uri: (k: string) => `s3://b/${k}`,
+          getJson: async (k: string) => (k.endsWith("contract.json") ? structuredClone(contractObj) : k.endsWith("canonical.json") ? structuredClone(canonicalObj) : null),
+          getBytes: async (k: string) => {
+            getBytesCalls.push(k);
+            if (failGet) throw new Error("storage transient read failure");
+            const buf = storedBytes.get(k);
+            if (!buf) throw new Error("not found");
+            return buf;
+          },
+          putBytes: async (k: string, b: Buffer) => { written.set(k, b); },
+          putJson: async () => {},
+          streamText: async () => {},
+        };
+        const pipeline = normalizePipelineFeatures({ quality: "auto", visionFallback: true, ladder: { maxRung: "intelligent" } });
+        const state = WorkflowState.create({ id: "run-1", orgId: "org-1", pipeline } as never, [doc]);
+        state.artifactLedger.recordDocument("doc-own", "extraction-contract", "s3://b/contract.json");
+        state.artifactLedger.recordDocument("doc-own", "canonical-document", "s3://b/canonical.json");
+        if (furnitureUri) state.artifactLedger.recordDocument("doc-own", DOPPLER_FURNITURE_SLOT, furnitureUri);
+        const stage = new VisionExtractStage({} as never, storage as never, {} as never, {} as never);
+        return { stage, state, written, getBytesCalls };
+      };
+
+      const ownKey = dopplerFolderKey(doc, "run-1", "furniture");
+      const outputWithNewContentAndFooter = {
+        pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
+        latencyMs: 50, inputTokens: 0, outputTokens: 0, costCents: 0,
+        text: `${body} Approved customs clearance code MVD-900.\n\nPage 1 of 1`,
+      };
+      const footerOnlyOutput = {
+        pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
+        latencyMs: 50, inputTokens: 0, outputTokens: 0, costCents: 0,
+        text: `${body}\n\nPage 1 of 1`,
+      };
+
+      // 1. Foreign document URI in ledger: neither read nor overwrite!
+      const foreignUri = "s3://b/runs/other-run/doppler/foreign-doc/furniture.jsonl";
+      const s1 = makeStageAndState(foreignUri, new Map());
+      await (s1.stage as any).reconcileExtractionArtifacts(s1.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(s1.getBytesCalls).toEqual([]);
+      expect(s1.written.has(ownKey)).toBe(false);
+
+      // 2. Unreadable or incomplete existing furniture artifact: declines splitting and does NOT overwrite furniture.jsonl!
+      const s2 = makeStageAndState(`s3://b/${ownKey}`, new Map(), true);
+      await (s2.stage as any).reconcileExtractionArtifacts(s2.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(s2.getBytesCalls).toEqual([ownKey]);
+      expect(s2.written.has(ownKey)).toBe(false);
+
+      const incompleteJsonl = '{"type":"header","schema":"doppler-furniture/1"}\n{"type":"line","page":1,"edge":"top","text":"Old Header"}\n';
+      const s2b = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(incompleteJsonl, "utf8")]]));
+      await (s2b.stage as any).reconcileExtractionArtifacts(s2b.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(s2b.written.has(ownKey)).toBe(false);
+
+      // 3. Replacement differing ONLY by a stripped footer becomes unchanged after strip: publishes NOTHING and leaves page unchanged.
+      const existingJsonl = dopplerFurnitureJsonl({
+        lines: [{ page: 1, edge: "top", text: "MVIDIA Internal Header" }],
+        truncated: false, linesDropped: 0, complete: true,
+      });
+      const sUnchanged = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
+      const rUnchanged = await (sUnchanged.stage as any).reconcileExtractionArtifacts(sUnchanged.state, doc, { model: "m" }, [footerOnlyOutput], "s3://b/v.json");
+      expect(sUnchanged.written.has(ownKey)).toBe(false);
+      expect(rUnchanged.changedPages).toEqual([]);
+      expect(rUnchanged.markdown).not.toContain("Page 1 of 1");
+
+      // 4. Valid existing furniture + genuinely improved accepted replacement: merges without dropping existing lines.
+      const s3 = makeStageAndState(`s3://b/${ownKey}`, new Map([[ownKey, Buffer.from(existingJsonl, "utf8")]]));
+      const r3 = await (s3.stage as any).reconcileExtractionArtifacts(s3.state, doc, { model: "m" }, [outputWithNewContentAndFooter], "s3://b/v.json");
+      expect(r3.markdown).toContain("MVD-900");
+      expect(r3.markdown).not.toContain("Page 1 of 1");
+      const saved = s3.written.get(ownKey)?.toString("utf8") ?? "";
+      expect(saved).toContain("MVIDIA Internal Header");
+      expect(saved).toContain("Page 1 of 1");
+
+      // 5. Drastically truncated OCR replacement on an already-readable page is rejected before wiping native text.
+      const sTrunc = makeStageAndState(null, new Map());
+      const rTrunc = await (sTrunc.stage as any).reconcileExtractionArtifacts(sTrunc.state, doc, { model: "m" }, [{
+        pageNumber: 1, runtime: "ocr-vm" as const, model: "page-ocr", prompt: "", baseUrl: null,
+        latencyMs: 20, inputTokens: 0, outputTokens: 0, costCents: 0, text: "Partial 2 words",
+      }], "s3://b/v.json");
+      expect(rTrunc.changedPages).toEqual([]);
+
+      // 6. Coexisting table-region + raster-math outputs on the same page compose cleanly into one replacement.
+      const s4 = makeStageAndState(null, new Map());
+      const r4 = await (s4.stage as any).reconcileExtractionArtifacts(s4.state, doc, { model: "m" }, [
+        { pageNumber: 1, runtime: "page-reader", model: "math-reader", prompt: "", baseUrl: null, latencyMs: 10, inputTokens: 0, outputTokens: 0, costCents: 0, text: "$$E = mc^2$$", rasterMathAgreement: 0.92 },
+        { pageNumber: 1, runtime: "remote-openai", model: "table-model", prompt: "table-region", baseUrl: null, latencyMs: 20, inputTokens: 10, outputTokens: 10, costCents: 0, text: "<table><tr><th>Item</th><th>Qty</th></tr><tr><td>GPU</td><td>50</td></tr></table>", mixedRasterRegion: { bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table", source: "text" } },
+      ], "s3://b/v.json");
+      expect(r4.markdown).toContain("<table>");
+      expect(r4.markdown).toContain("$$E = mc^2$$");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("caps AUTO_OCR_LAYER_RESCAN_SIGNAL under planLadder aboveFast limits and propagates funding failures fail-closed in readPagesWithVmOcr", async () => {
+    const { AUTO_OCR_LAYER_RESCAN_SIGNAL } = await import("../lib/ocr-layer-page-reader.js");
+    const { UnfundedPagesError } = await import("../pipeline/page-basis.js");
+    const { SpendCheckUnavailableError } = await import("../db/spend-check.js");
+    const { VISION_ROUTING_VERSION_SLOT } = await import("../lib/vision-routing-v2.js");
+    const { resetExtractorPluginsForTest, EXTRACTOR_PLUGIN_API_VERSION, registerExtractorPlugin } = await import("../extractors/plugins.js");
+    vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER", "on");
+    vi.stubEnv("DOCSLURP_OCR_PAGE_READER", "all");
+    vi.stubEnv("DOCSLURP_OCR_MODE", "vm");
+    vi.stubEnv("NODE_ENV", "production");
+    registerExtractorPlugin({
+      apiVersion: EXTRACTOR_PLUGIN_API_VERSION,
+      name: "test-auto-scan-reader",
+      autoScanPageImageReader: {
+        id: "test-reader", model: "test-ocr", maxPagesPerJob: 32, maxImageBytes: 10_000_000, maxMarkdownBytes: 1_000_000,
+        assertConfigured: () => {}, read: async () => ({ results: [] }),
+      } as never,
+    });
+    try {
+      const doc = { id: "doc-ladder", userId: "u1", runId: "run-1", mimeType: "application/pdf", filename: "scan.pdf", pageCount: 4 } as never;
+      const makeRouting = () => ({
+        version: "adaptive-routing-v2", documentId: "doc-ladder", documentComplexity: "low", visionPolicy: "selective",
+        dominantRoutes: ["straightforward-text"],
+        pages: [1, 2, 3, 4].map((pageNumber) => ({
+          pageNumber, route: "straightforward-text", confidence: 0.9, textDensityScore: 0.8,
+          extractorHint: "fast-text", signals: [AUTO_OCR_LAYER_RESCAN_SIGNAL],
+          ocrDecision: { authorized: false, confidence: 0.9, signals: ["ocr-not-authorized"] },
+        })),
+      });
+
+      // Zero aboveFast allowance: planLadder drops all rescan pages!
+      const zeroPipeline = normalizePipelineFeatures({
+        quality: "auto", visionFallback: true,
+        ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0 } },
+      });
+      const zeroState = WorkflowState.create({ id: "run-1", orgId: "org-1", pipeline: zeroPipeline } as never, [doc]);
+      zeroState.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const stage = new VisionExtractStage({} as never, {} as never, {} as never, {} as never);
+      vi.spyOn(stage as any, "loadAdaptiveRouting").mockResolvedValue(makeRouting());
+      const zeroPlan = await (stage as any).checkNeedsVision(doc, 4, zeroState);
+      expect(zeroPlan.selectedPages).toEqual([]);
+      expect(zeroPlan.needed).toBe(false);
+
+      // 25% aboveFast allowance on 4 pages -> admits at most 1 rescan page!
+      const partialPipeline = normalizePipelineFeatures({
+        quality: "auto", visionFallback: true,
+        ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.25 } },
+      });
+      const partialState = WorkflowState.create({ id: "run-1", orgId: "org-1", pipeline: partialPipeline } as never, [doc]);
+      partialState.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const partialPlan = await (stage as any).checkNeedsVision(doc, 4, partialState);
+      expect(partialPlan.selectedPages).toHaveLength(1);
+      expect(partialPlan.hints.readerOnlyOcrPages?.size).toBe(1);
+
+      // readPagesWithVmOcr propagates UnfundedPagesError and SpendCheckUnavailableError fail-closed (never swallowed).
+      const ocrPipeline = normalizePipelineFeatures({ quality: "auto", visionFallback: true, ladder: { maxRung: "ocr" } });
+      const unfundedState = WorkflowState.create({ id: "run-1", orgId: "org-1", pipeline: ocrPipeline } as never, [doc]);
+      unfundedState.pageBasis.fund = async () => ({ funded: false, paused: true, credits: 0 });
+      await expect((stage as any).readPagesWithVmOcr(unfundedState, doc, [1], () => ({ pageNumber: 1, outcome: "failed", fallbackText: true }), undefined, false, new Set(), new Set([1])))
+        .rejects.toBeInstanceOf(UnfundedPagesError);
+
+      const unavailableState = WorkflowState.create({ id: "run-1", orgId: "org-1", pipeline: ocrPipeline } as never, [doc]);
+      unavailableState.pageBasis.fund = async () => { throw new SpendCheckUnavailableError("db down"); };
+      await expect((stage as any).readPagesWithVmOcr(unavailableState, doc, [1], () => ({ pageNumber: 1, outcome: "failed", fallbackText: true }), undefined, false, new Set(), new Set([1])))
+        .rejects.toBeInstanceOf(SpendCheckUnavailableError);
+
+      // renderReaderRasters propagates UnfundedPagesError on its smaller-render retry instead of swallowing it.
+      const { renderReaderRasters } = await import("../ocr/reader-rasters.js");
+      let renderCall = 0;
+      const fakeRasters = {
+        renderSelectedPages: async () => {
+          renderCall += 1;
+          if (renderCall === 1) return [{ pageNumber: 1, artifactKey: "k", mimeType: "image/png", sizeBytes: 5_000_000, customerOriginal: false, cacheHit: false }];
+          throw new UnfundedPagesError("no credits on retry", true, 0, 1);
+        },
+      };
+      await expect(renderReaderRasters(fakeRasters as never, { document: doc, runId: "run-1", pageNumbers: [1], maxLongEdgePx: 2048 }, 1_000_000))
+        .rejects.toBeInstanceOf(UnfundedPagesError);
+    } finally {
+      resetExtractorPluginsForTest();
+      vi.unstubAllEnvs();
+    }
+  });
+});

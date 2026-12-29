@@ -715,6 +715,11 @@ export class PdfRasterCache {
      */
     maxLongEdgePx?: number;
     /**
+     * Optional per-page target long edge in pixels (bounded by `maxLongEdgePx` and native embedded scan pixels)
+     * so small physical media boxes holding high-DPI scans are not downsampled below native clarity at 150 DPI.
+     */
+    targetLongEdgeByPage?: ReadonlyMap<number, number>;
+    /**
      * Set by a caller that sends a raster upload to a model: an upload over the byte budget (visionImageMaxBytes), over the
      * long edge (`maxLongEdgePx`, else rasterUploadLongEdge) or with a header that cannot be sized is fitted in the image
      * downscale provider's VM to a JPEG under its own key (lib/raster-fit.ts), cached once per document, edge and budget.
@@ -787,11 +792,24 @@ export class PdfRasterCache {
     const extension = extensionForImageMimeType(outputMimeType);
 
     // Engines get separate key spaces so an A/B run never mixes their pixels.
-    const resolved = isPdf && !webpEffort ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
-    const dpiDir = resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : `v2-${dpi}dpi${edgeSuffix}`;
+    // Per-page targetLongEdge overrides are honored only by the VM pdftoppm path, so select pdftoppm when any requested page has one.
+    const validTargetLongEdge = (pageNumber: number): number | undefined => {
+      const targetEdge = args.targetLongEdgeByPage?.get(pageNumber);
+      return targetEdge !== undefined && Number.isInteger(targetEdge) && targetEdge >= 256 && targetEdge <= 4_000
+        ? targetEdge : undefined;
+    };
+    const hasTargetLongEdges = isPdf && pageNumbers.some((pageNumber) => validTargetLongEdge(pageNumber) !== undefined);
+    const resolved = isPdf && !webpEffort && !hasTargetLongEdges ? await this.resolveEngine() : { name: "pdftoppm" as RasterEngineName, engine: null };
+    const pageEdgeSuffix = (pageNumber: number): string => {
+      const targetEdge = validTargetLongEdge(pageNumber);
+      return targetEdge !== undefined ? `${edgeSuffix}-min${targetEdge}` : edgeSuffix;
+    };
+    const dpiDirFor = (pageNumber: number): string => {
+      return resolved.name === "native-pdf" ? `v2-${dpi}dpi${edgeSuffix}-native-pdf` : `v2-${dpi}dpi${pageEdgeSuffix(pageNumber)}`;
+    };
     const keys = new Map(pageNumbers.map((pageNumber) => [
       pageNumber,
-      fit ? fitKey : `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${dpiDir}/page-${pageNumber}.${extension}`,
+      fit ? fitKey : `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/${dpiDirFor(pageNumber)}/page-${pageNumber}.${extension}`,
     ]));
     let engineName: RasterEngineName = resolved.name;
     const existing = new Map<number, number | null>();
@@ -864,7 +882,7 @@ export class PdfRasterCache {
           // Keys are engine-scoped, so a fallback render must land under the pdftoppm key space.
           engineName = "pdftoppm";
           for (const pageNumber of pageNumbers) {
-            keys.set(pageNumber, `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/v2-${dpi}dpi${edgeSuffix}/page-${pageNumber}.${extension}`);
+            keys.set(pageNumber, `${documentArtifactRoot(args.document, args.runId)}/images/${args.document.id}/v2-${dpi}dpi${pageEdgeSuffix(pageNumber)}/page-${pageNumber}.${extension}`);
           }
           await Promise.all(pageNumbers.map(async (pageNumber) => {
             existing.set(pageNumber, await this.storage.objectSize(keys.get(pageNumber)!));
@@ -889,8 +907,16 @@ export class PdfRasterCache {
           const batches: Array<{ first: number; last: number; dpi: number; edge: number }> = [];
           for (const pageNumber of pdftoppmPages) {
             const size = sizes.get(pageNumber)!;
-            const renderDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, dpi, maxLongEdgePx);
-            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, maxLongEdgePx);
+            const targetEdge = validTargetLongEdge(pageNumber);
+            const maxDimPt = Math.max(size.widthPt, size.heightPt);
+            const desiredDpi = targetEdge !== undefined && maxDimPt > 0
+              ? Math.max(dpi, Math.min(600, Math.ceil((targetEdge * 72) / maxDimPt)))
+              : dpi;
+            const pageMaxEdge = targetEdge !== undefined
+              ? (maxLongEdgePx !== undefined ? Math.min(maxLongEdgePx, targetEdge) : targetEdge)
+              : maxLongEdgePx;
+            const renderDpi = longEdgeCappedDpi(size.widthPt, size.heightPt, desiredDpi, pageMaxEdge);
+            const edge = longEdgeCappedEdge(size.widthPt, size.heightPt, renderDpi, pageMaxEdge);
             const previous = batches.at(-1);
             // At most two ordinary pages per command. Keep large renders single, with the existing edge and slot limits.
             if (batchAdjacent && previous && previous.first === previous.last && previous.last + 1 === pageNumber &&

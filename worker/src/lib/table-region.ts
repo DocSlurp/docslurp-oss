@@ -113,6 +113,18 @@ function croppableFrame(page: DopplerPageFacts): { widthPt: number; heightPt: nu
   return Number.isFinite(widthPt) && Number.isFinite(heightPt) && widthPt > 0 && heightPt > 0 ? { widthPt, heightPt } : null;
 }
 
+/**
+ * Displayed page dimensions for a whole-page table read (`text` or `scan`), which sends the full rendered page
+ * without coordinate cropping. Rotated pages (90/180/270) and pages with a separate CropBox/MediaBox are valid
+ * because the VM renderer already applies rotation and CropBox.
+ */
+function wholePageFrame(page: DopplerPageFacts): { widthPt: number; heightPt: number } | null {
+  const geometry = page.geometry;
+  if (!geometry) return null;
+  const { widthPt, heightPt } = geometry;
+  return Number.isFinite(widthPt) && Number.isFinite(heightPt) && widthPt > 0 && heightPt > 0 ? { widthPt, heightPt } : null;
+}
+
 /** A box grown by the margin and clipped to the page, as a region; null when nothing is left. */
 function regionFromBox(box: Box, frame: { widthPt: number; heightPt: number }, source: TableRegionSource): TableRegion | null {
   if (!box.every(Number.isFinite)) return null;
@@ -258,8 +270,29 @@ export function untrustedTextTables(page: DopplerPageFacts): number {
  */
 export function textTableRegion(page: DopplerPageFacts): TableRegion | null {
   if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
-  const frame = croppableFrame(page);
+  const frame = wholePageFrame(page);
   if (!frame || untrustedTextTables(page) <= 0) return null;
+  return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
+}
+
+const STRONG_TEXT_TABLE_FLAGS = new Set(["rule-grid", "booktabs", "shaded-rows", "tagged-table"]);
+const WEAK_TEXT_TABLE_FLAGS = new Set(["hrule-open", "whitespace"]);
+
+/**
+ * Fallback whole-page table region for a born-digital page whose extracted text holds no HTML/pipe table yet
+ * Doppler flagged a table encoding (requiring corroborated numeric-tail rows for weak flags like hrule-open/whitespace).
+ */
+export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string): TableRegion | null {
+  if (page.failed || page.images?.scan === undefined || page.images.scan !== "none") return null;
+  if (!pageText.trim() || pageHoldsAnyTable(pageText)) return null;
+  const frame = wholePageFrame(page);
+  if (!frame) return null;
+  const flags = page.tableFlags ?? [];
+  const hasStrongFlag = flags.some((flag) => STRONG_TEXT_TABLE_FLAGS.has(flag));
+  const hasCorroboratedWeakFlag = !hasStrongFlag
+    && flags.some((flag) => WEAK_TEXT_TABLE_FLAGS.has(flag))
+    && ocrTextHasTableRun(pageText, 3, 6, true);
+  if (!hasStrongFlag && !hasCorroboratedWeakFlag) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
 }
 
@@ -312,7 +345,7 @@ export function ocrRulingsSuggestTable(rulings: OcrPageRulings | undefined): boo
  */
 export function scanTableRegion(page: DopplerPageFacts | undefined, ocrText: string, rulings?: OcrPageRulings): TableRegion | null {
   if (!page || page.failed || !page.images || page.images.scan === "none") return null;
-  const frame = croppableFrame(page);
+  const frame = wholePageFrame(page);
   if (!frame || !(ocrTextHasTableRun(ocrText) || ocrRulingsSuggestTable(rulings))) return null;
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "scan" };
 }
@@ -652,10 +685,76 @@ export function replaceTextLayerTables(pageText: string, tableOrTables: string |
     const start = match.index ?? 0;
     if (!spans.some((span) => start < span.end && span.start < start + match[0].length)) spans.push({ start, end: start + match[0].length });
   }
-  const covered = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) })).filter((span) => {
+  const tableBags = tables.map((table) => bag(tokens(table)));
+  const spanEntries = spans.map((span) => ({ ...span, counts: bag(tokens(text.slice(span.start, span.end))) }));
+  // Assign each returned table to its single best-matching native span across ALL spans first (preventing a
+  // second read whose best match is already taken from erasing a distinct table at 65% overlap), deducting matched
+  // tokens from that returned table's remaining token budget. Additional spans are removed ONLY as genuine disjoint
+  // split fragments whose tokens (including every numeric token) are covered >= 80% by UNCONSUMED tokens.
+  const remainingBags = tableBags.map((tb) => new Map(tb));
+  const deductTokens = (target: Map<string, number>, consumed: Map<string, number>) => {
+    for (const [token, count] of consumed) {
+      const left = (target.get(token) ?? 0) - count;
+      if (left > 0) target.set(token, left);
+      else target.delete(token);
+    }
+  };
+  const allFiguresCovered = (spanCounts: Map<string, number>, target: Map<string, number>): boolean => {
+    for (const [token, count] of spanCounts) {
+      if (NUMERIC_TOKEN.test(token) && (target.get(token) ?? 0) < count) return false;
+    }
+    return true;
+  };
+  const coveredSet = new Set<number>();
+  // Pass 1: primary 1:1 assignment — evaluate each returned table against ALL native spans so a duplicate read
+  // cannot fall through to delete an unrelated table. Relaxed 65% match also requires all numeric figures covered.
+  for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
+    const tb = tableBags[tIdx]!;
+    let bestIndex = -1;
+    let bestShared = 0;
+    let bestShare = 0;
+    spanEntries.forEach((span, index) => {
+      const size = bagSize(span.counts);
+      if (size <= 0) return;
+      const shared = sharedTokens(span.counts, tb);
+      const share = shared / size;
+      const qualifies = share >= TEXT_TABLE_COVERED_MIN_SHARE
+        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb));
+      if (qualifies && (shared > bestShared || (shared === bestShared && share > bestShare))) {
+        bestIndex = index;
+        bestShared = shared;
+        bestShare = share;
+      }
+    });
+    if (bestIndex >= 0 && !coveredSet.has(bestIndex)) {
+      coveredSet.add(bestIndex);
+      deductTokens(remainingBags[tIdx]!, spanEntries[bestIndex]!.counts);
+    } else if (bestIndex >= 0) {
+      // Duplicate read whose best match was already claimed: zero its remaining budget so it cannot erase a 2nd distinct table in Pass 2.
+      remainingBags[tIdx]!.clear();
+    }
+  }
+  // Pass 2: split-table fragments whose tokens AND numeric figures are covered >= 80% by a returned table's UNCONSUMED tokens.
+  spanEntries.forEach((span, index) => {
+    if (coveredSet.has(index)) return;
     const size = bagSize(span.counts);
-    return size > 0 && sharedTokens(span.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
-  }).sort((a, b) => a.start - b.start);
+    if (size <= 0) return;
+    const matchIdx = remainingBags.findIndex((rem) =>
+      sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE && allFiguresCovered(span.counts, rem),
+    );
+    if (matchIdx >= 0) {
+      coveredSet.add(index);
+      deductTokens(remainingBags[matchIdx]!, span.counts);
+    }
+  });
+  // Single native table fallback: if one native table was split into two returned tables, allow union >= 80%.
+  if (spanEntries.length === 1 && !coveredSet.size) {
+    const size = bagSize(spanEntries[0]!.counts);
+    if (size > 0 && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
+      coveredSet.add(0);
+    }
+  }
+  const covered = spanEntries.filter((_span, index) => coveredSet.has(index)).sort((a, b) => a.start - b.start);
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.
   const placed: string[][] = covered.map(() => []);

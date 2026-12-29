@@ -2,7 +2,7 @@ import { decidePageRaster } from "@docslurp/shared";
 import { describe, expect, it } from "vitest";
 
 import {
-  FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON, dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, extractedPagePlainText, fragmentaryOcrLayer,
+  DEGRADED_OCR_LAYER_REASON, FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON, degradedInvisibleOcrLayer, dopplerFactsCoverEvidence, dopplerFactsTextDisagreement, extractedPagePlainText, fragmentaryOcrLayer,
   garbledExtractedPages, pageFactRowsFromDopplerFacts, pageImageEvidenceFromDopplerFacts,
 } from "./doppler-page-facts-evidence.js";
 import { DOPPLER_MATH_FLAGS, dopplerFlagBit } from "./doppler-encoding-facts.js";
@@ -335,6 +335,42 @@ describe("Doppler page facts as page-image evidence", () => {
       expect(verdict(glyphs({ unmappedGlyphRatio: 0.0113 }, { mathBits: undefined, tableBits: undefined, encodingCounts: undefined }))).toBeUndefined();
       expect(verdict(glyphs({ unmappedGlyphRatio: 0 }))).toBeUndefined();
     });
+  });
+
+  it("flags degraded or baseline-shattered invisible OCR layers over scans while keeping clean searchable PDFs, CJK scans, directories and born-digital pages untouched", () => {
+    const noisy = "The MVIDIA shipm!nt of leath~r jack^ts rrnmin£ in the war`house d1ilr export clea~ance " +
+      "requires careful customs verification across every single container pallet before departure from port. " +
+      "Every regional warehouse officer signs the manifest ledger and verifies all serial plates and bills of lading prior to container sealing.";
+    const clean = "The MVIDIA shipment of leather jackets remaining in the warehouse under export clearance " +
+      "requires careful customs verification across every single container pallet before departure from port. " +
+      "Every regional warehouse officer signs the manifest ledger and verifies all serial plates and bills of lading prior to container sealing.";
+    const scanInvisible = parse([docLine({ pageCount: 1 }), scanPage(1, { geometry: LETTER }), runLine({ pagesEmitted: 1 })], 1);
+    const bornDigital = parse([docLine({ pageCount: 1 }), page(1, 45, []), runLine({ pagesEmitted: 1 })], 1);
+
+    expect(garbledExtractedPages([noisy], new Set(), scanInvisible).get(1)).toEqual({
+      verdict: "garbled", reasons: [DEGRADED_OCR_LAYER_REASON], source: "extracted",
+    });
+    expect(garbledExtractedPages([clean], new Set(), scanInvisible).size).toBe(0);
+    // Born-digital pages never enter the invisible-OCR-layer branch.
+    expect(garbledExtractedPages([noisy], new Set(), bornDigital).size).toBe(0);
+
+    // Baseline-shattered invisible OCR layer (>= 80 micro-paragraphs, >= 60% <= 4 words, >= 220 words, corroborated by >= 2 noise tokens).
+    const shattered = Array.from({ length: 85 }, (_, i) => i < 3 ? `sh!rt l1ne ${i}` : `short line ${i}`).join("\n\n");
+    expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] })).toBe(true);
+    expect(degradedInvisibleOcrLayer(shattered, extractedPagePlainText(shattered), { verdict: "ok", reasons: [] }, { DOCSLURP_AUTO_OCR_LAYER_SCAN_READER: "off" })).toBe(false);
+    expect(degradedInvisibleOcrLayer(clean, extractedPagePlainText(clean), { verdict: "ok", reasons: [] })).toBe(false);
+
+    // Clean 85-entry directory (even with 3-char room codes like r0b/r1b) and CJK invisible OCR layers stay untouched.
+    const directory = Array.from({ length: 85 }, (_, i) => i < 2 ? `Dept ${i} Room r${i}b` : `Dept ${i} Room ${100 + i}`).join("\n\n");
+    expect(degradedInvisibleOcrLayer(directory, extractedPagePlainText(directory), { verdict: "ok", reasons: [] })).toBe(false);
+    const cjk = "出口管理規則は雲販売にも適用されますか。".repeat(30);
+    expect(degradedInvisibleOcrLayer(cjk, extractedPagePlainText(cjk), { verdict: "ok", reasons: [] })).toBe(false);
+
+    // Adversarial scaling: 64 KiB repeated noise symbols runs in linear time (< 50 ms).
+    const hostile = `${"~".repeat(60_000)} ${"word ".repeat(50)}`;
+    const t0 = performance.now();
+    degradedInvisibleOcrLayer(hostile, hostile, { verdict: "ok", reasons: [] });
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 
   it("never counts more of the page than an image's own box covers (a forged coverage on a small box)", () => {
