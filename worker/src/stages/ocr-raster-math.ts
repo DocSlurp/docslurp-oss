@@ -34,12 +34,15 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
   return pageReaderReadyNow(provider, { orgId, runId }, "[ocr] raster-math") === true ? provider : null;
 }
 
-// Block HTML tags (closed tags, HTML5 slash-separated/custom attributes, AND unclosed event-handler/raw-text tags
-// regardless of how many valued attributes precede them), comments, raw $/backticks, Markdown links, double newlines,
-// URLs, and active/macro/IO TeX control words, while preserving inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`).
+// Block HTML tags (closing tags, comments/PIs, dangerous raw/active HTML tags, dangerous attribute assignments,
+// quoted attributes, and closed HTML tags), raw $/backticks, Markdown links, double newlines, URLs, and
+// active/macro/IO TeX control words, while preserving bare math inequalities (`0<p<1`, `x<a + 1`, `x<xy + z>1`).
 const DANGEROUS_RAW_TAG_RE =
-  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template)\b)/i;
-const DANGEROUS_ATTR_RE = /^(?:on[a-z]+|src|href|srcdoc|action|formaction|xlink:href|style)$/i;
+  /<(?:\/[a-zA-Z]|[!?]|(?:script|iframe|object|embed|svg|math|style|textarea|title|xmp|noscript|template|plaintext|meta|base|link|frame|frameset|form|input|button|select|option|img|video|audio|source|track|portal|fencedframe|applet|marquee|details|dialog|body|head|html|canvas|area|param|br|hr)\b)/i;
+const DANGEROUS_ATTR_ASSIGN_RE =
+  /(?:^|[\s/"'<>=+;,(\[])(?:on[a-z]+|src|srcset|imagesrcset|href|srcdoc|action|formaction|xlink:href|style|poster|ping|background|http-equiv)\s*=/i;
+const UNSAFE_HTML_QUOTE_RE = /"|(?:^|[\s=])'/;
+const SAFE_MATH_BETWEEN_ANGLES_RE = /^[ \t]*[+\-*^_([][ \t]*[a-zA-Z0-9\\(\[][a-zA-Z0-9 \t+\-*^_()[\].,\\]*$/;
 const UNSAFE_FORMULA_SYNTAX = /[$`]|\]\(|\n\s*\n|(?:https?|javascript|data|vbscript):|\/\//iu;
 const UNSAFE_TEX_COMMANDS = new Set([
   "href", "url", "includegraphics", "class", "style", "cssid", "require", "requirepackage",
@@ -63,83 +66,83 @@ function isTagNameChar(code: number): boolean {
   return isAsciiLetter(code) || (code >= 0x30 && code <= 0x39) || code === 0x2d || code === 0x3a || code === 0x5f;
 }
 
+function isMathLhsChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x29 ||
+    code === 0x5d ||
+    code === 0x7d ||
+    code === 0x27
+  );
+}
+
+function isMathRhsChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x28 ||
+    code === 0x5b ||
+    code === 0x7b ||
+    code === 0x2b ||
+    code === 0x2d ||
+    code === 0x5c
+  );
+}
+
 /**
- * Strictly linear O(N) HTML5 tag & attribute scanner: each character in `text` is visited at most once.
- * Catches closing tags (`</tag`), comments/PIs (`<!`, `<?`), dangerous raw tags (`<script`, `<svg`, ...) anywhere
- * including nested positions, any closed HTML tag (`<b/onclick=...>`, `<br/>`, `<img src=x>`), and any tag carrying
- * a dangerous attribute (`onerror=`, `onclick=`, `src=`, `href=`, `style=`, etc.) even after non-letter tokens or
- * arbitrary preceding `attr=val` pairs, while preserving bare math inequalities (`0<p<1`, `x<a + 1`, `x<xy + z>1`).
+ * Strictly linear O(N) zero-skip HTML/math scanner: no attribute-value skipping (preventing HTML5/Markdown parser
+ * differentials on `/` or quotes), and monotonic `<`/`>` cursors so every character is visited O(1) times.
+ * Blocks closing tags (`</tag`), comments/PIs (`<!`, `<?`), dangerous raw/active tags (`<script`, `<svg`, `<img`,
+ * `<meta`, `<plaintext`, ...), dangerous attribute assignments (`onerror=`, `src=`, `srcset=`, `http-equiv=`, ...),
+ * quoted HTML attributes, and closed HTML tags (`<div 1="x">`, `<br +>`, `<b + >`, `<a foo=bar>`), while preserving
+ * bare math inequalities (`0<p<1`, `x<a + 1`, `x<y + z>1`, `x<xy + z>1`, `x<ab + z>1`).
  */
 function hasUnsafeHtmlTag(text: string): boolean {
   if (!text.includes("<")) return false;
   if (DANGEROUS_RAW_TAG_RE.test(text)) return true;
   const len = text.length;
+  let firstTagLt = -1;
+  let nextLt = -2;
+  let nextGt = -2;
   let i = 0;
   while (i < len) {
     const lt = text.indexOf("<", i);
-    if (lt === -1 || lt + 1 >= len) return false;
-    const c1 = text.charCodeAt(lt + 1);
-    if (!isAsciiLetter(c1)) {
+    if (lt === -1 || lt + 1 >= len) break;
+    if (!isAsciiLetter(text.charCodeAt(lt + 1))) {
       i = lt + 1;
       continue;
     }
+    if (firstTagLt === -1) {
+      firstTagLt = lt;
+      const tail = text.slice(lt);
+      if (DANGEROUS_ATTR_ASSIGN_RE.test(tail) || UNSAFE_HTML_QUOTE_RE.test(tail)) return true;
+    }
     let j = lt + 2;
     while (j < len && isTagNameChar(text.charCodeAt(j))) j += 1;
-    // Skip spaces/slashes after tag name.
-    let k = j;
-    while (k < len && (text.charCodeAt(k) <= 0x20 || text.charCodeAt(k) === 0x2f)) k += 1;
-    if (k < len && text.charCodeAt(k) === 0x3e) return true; // `<tag>` or `<tag/>`
-    if (k === j || k >= len) {
-      i = j;
+    if (nextLt !== -1 && nextLt < j) {
+      nextLt = text.indexOf("<", j);
+    }
+    if (nextGt !== -1 && nextGt < j) {
+      nextGt = text.indexOf(">", j);
+    }
+    if (nextGt !== -1 && (nextLt === -1 || nextGt < nextLt)) {
+      // Closed `<ident ...>` with no intervening `<`: accept only a strict chained math inequality `LHS < ident op expr > RHS`.
+      let lhs = lt - 1;
+      while (lhs >= 0 && (text.charCodeAt(lhs) === 0x20 || text.charCodeAt(lhs) === 0x09)) lhs -= 1;
+      let rhs = nextGt + 1;
+      while (rhs < len && (text.charCodeAt(rhs) === 0x20 || text.charCodeAt(rhs) === 0x09)) rhs += 1;
+      if (lhs < 0 || !isMathLhsChar(text.charCodeAt(lhs)) || rhs >= len || !isMathRhsChar(text.charCodeAt(rhs))) {
+        return true;
+      }
+      if (!SAFE_MATH_BETWEEN_ANGLES_RE.test(text.slice(j, nextGt))) {
+        return true;
+      }
+      i = nextGt + 1;
       continue;
     }
-    const attrStartCode = text.charCodeAt(k);
-    // When a non-attribute token (e.g. `+` in `x<xy + z>1`) immediately follows `<ident `, still scan monotonically
-    // for dangerous attributes (`onclick=`, `onerror=`, `style=`, etc.) and nested tags, only exempting a plain `>`.
-    const mathOperatorOpener = !isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a;
-    let cur = k;
-    while (cur < len) {
-      const ch = text.charCodeAt(cur);
-      if (ch === 0x3e) {
-        if (!mathOperatorOpener) return true; // Closed HTML tag (`<tag attr...>`)
-        cur += 1;
-        break;
-      }
-      if (mathOperatorOpener && ch === 0x3c && cur + 1 < len && isAsciiLetter(text.charCodeAt(cur + 1))) {
-        break; // Let outer loop inspect nested `<tag...` after math operator expression.
-      }
-      if (ch <= 0x20 || ch === 0x2f) {
-        cur += 1;
-        continue;
-      }
-      if (!isAsciiLetter(ch) && ch !== 0x5f && ch !== 0x3a) {
-        cur += 1;
-        continue;
-      }
-      const nameStart = cur;
-      while (cur < len && isTagNameChar(text.charCodeAt(cur))) cur += 1;
-      const attrName = text.slice(nameStart, cur);
-      while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
-      if (cur < len && text.charCodeAt(cur) === 0x3d) {
-        if (DANGEROUS_ATTR_RE.test(attrName)) return true; // Dangerous attribute (closed or unclosed)
-        cur += 1;
-        while (cur < len && text.charCodeAt(cur) <= 0x20) cur += 1;
-        if (cur < len && (text.charCodeAt(cur) === 0x22 || text.charCodeAt(cur) === 0x27)) {
-          const quote = text.charCodeAt(cur);
-          cur += 1;
-          while (cur < len && text.charCodeAt(cur) !== quote) cur += 1;
-          if (cur >= len) return true; // Unclosed quoted attribute inside `<tag attr="..."`
-          cur += 1;
-        } else {
-          while (cur < len) {
-            const vc = text.charCodeAt(cur);
-            if (vc <= 0x20 || vc === 0x2f || vc === 0x3e) break;
-            cur += 1;
-          }
-        }
-      }
-    }
-    i = cur;
+    // Unclosed `<ident` before next `<` or end of string; advance past tag name without skipping any nested `<`.
+    i = j;
   }
   return false;
 }
