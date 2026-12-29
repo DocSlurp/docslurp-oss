@@ -900,17 +900,21 @@ export async function normalizedNativeTables(
   const normalized = new Map<string, string>();
   for (let start = 0; start < distinct.length; start += VISION_TABLE_MAX_PAGES) {
     const batch = distinct.slice(start, start + VISION_TABLE_MAX_PAGES);
-    const results = await runGuest(batch, runner, signal);
+    const results = await runGuest(batch, runner, signal, true);
     signal?.throwIfAborted();
     batch.forEach((text, i) => {
       const parts = results[i];
       const table = Array.isArray(parts) && parts.length === 1 ? parts[0] : null;
       if (table?.k !== "table" || table.from !== 0 || table.to !== text.length ||
           !Array.isArray(table.extra) || table.extra.length) return;
-      const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
-        ({ ...cell, t: cleanCellText(cell.t) })) }));
-      const rendered = renderSections(rows, false);
-      if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+      try {
+        const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
+          ({ ...cell, t: cleanCellText(cell.t) })) }));
+        const rendered = renderSections(rows, false);
+        if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+      } catch (error) {
+        if (!(error instanceof InvalidResult)) throw error;
+      }
     });
   }
   return candidates.flatMap((table) => normalized.get(table) ?? []);

@@ -1108,7 +1108,7 @@ describe("facts-routed table regions through final page assembly", () => {
   // page does, on a VM fit made inside the read (image-table-read.test.ts); image-compact-unbounded: no fit provider, so
   // no compact read; image-compact-off: the flag off (the default), so no compact read; image-compact-figure: a compact
   // read of a photo with no table keeps nothing and gets no second read.
-  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "text-no-op", "text-no-op-compact", "text-no-op-compact-length", "text-no-op-fenced", "text-no-op-fenced-prose", "text-different-span", "text-no-op-length", "text-no-op-compact-ninth-length", "text-no-op-compact-collision-length", "text-no-op-mixed", "text-no-op-prose", "text-no-op-unclosed", "text-no-op-refused", "text-prose", "text-mixed-placement", "text-multiple", "text-identifier", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
+  it.each(["inset-raster", "inset-outlined", "inset-grid", "inset-disabled", "inset-oversized", "fastest", "smartest", "caption", "caption-refused", "caption-outlined", "caption-grid", "figure", "existing", "scan", "scan-oversized", "scan-incomplete", "scan-compact-empty", "scan-compact-refused", "scan-multiple", "scan-ragged", "scan-second", "scan-second-off", "text", "text-no-op", "text-no-op-compact", "text-no-op-compact-length", "text-no-op-fenced", "text-no-op-fenced-prose", "text-different-span", "text-no-op-length", "text-no-op-mixed-grid", "text-no-op-compact-ninth-length", "text-no-op-compact-collision-length", "text-no-op-mixed", "text-no-op-prose", "text-no-op-unclosed", "text-no-op-refused", "text-prose", "text-mixed-placement", "text-multiple", "text-identifier", "image", "image-unplaced", "image-large", "image-large-fit", "image-compact-large", "image-compact", "image-compact-unbounded", "image-compact-off", "image-compact-figure", "off", "fast", "fastest-default"])("reads a %s table region", async (kind) => {
     const { buildCanonicalDocumentFromMarkdown } = await import("../lib/canonical-document.js");
     const { buildExtractionContract } = await import("../lib/extraction-contract.js");
     vi.stubEnv("DOCSLURP_CHART_EXPORT", "off");
@@ -1168,6 +1168,7 @@ describe("facts-routed table regions through final page assembly", () => {
       const fencedTable = "```html\n" + compactMarkup + "\n```";
       const noncanonicalNative = kind.startsWith("text-no-op-compact") || kind.startsWith("text-no-op-fenced");
       const markdown = kind === "text-mixed-placement" ? `${native}\n\n${form(" . . . . . . .")}\n\n${pipeReadings}`
+        : kind === "text-no-op-mixed-grid" ? native + "\n\n" + form(" . . . . . . .") + "\n\n" + table
         : kind === "text-identifier"
         ? `${native}\n\n| Date | Shipment | Reference | Cost | Total |\n| --- | --- | --- | --- | --- |\n| 12/29 | ${shipment} | ${reference} | 88.19 | 420.50 |`
         : kind === "text-multiple" ? `${native}\n\n${pipeReadings}\n\n${betweenTables}\n\n| Depot | Jackets |\n| --- | --- |\n| Denver | 810 |`
@@ -1253,7 +1254,7 @@ describe("facts-routed table regions through final page assembly", () => {
           : kind === "text-prose" ? "There are no data tables."
           : kind === "text-no-op-unclosed" ? table + "\n<table><tbody><tr><td>MVIDIA"
           : kind === "text-no-op-refused" ? table + '\n<table><tbody><tr><td rowspan="99999">MVIDIA</tbody></table>'
-          : kind === "text-mixed-placement" ? form("") + "\n" + table
+          : kind === "text-mixed-placement" || kind === "text-no-op-mixed-grid" ? form("") + "\n" + table
           : kind === "text-multiple" ? table + "\n" + nearby
           : kind === "text-identifier"
           ? `<table><thead><tr><th>Date</th><th>Shipment</th><th>Reference</th><th>Cost</th><th>Total</th></tr></thead><tbody><tr><td>12/29</td><td>${shipment}</td><td>${doubledReference}</td><td>88.19</td><td>420.50</td></tr></tbody></table>`

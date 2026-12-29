@@ -1618,8 +1618,16 @@ export class VisionExtractStage implements Stage {
         }
         const reconciled = reconcileTextLayerTables(existing, kept);
         if (reconciled.text.trim() === existing.trim()) return null;
+        // A rejected repair alongside an unchanged table must not make reserialization billable.
+        const identical = [...kept];
+        for (const table of unmatched) identical.splice(identical.indexOf(table), 1);
         kept = reconciled.kept;
-        if (!kept.length) return null;
+        if (kept.every((table) => {
+          const index = identical.indexOf(table);
+          if (index === -1) return false;
+          identical.splice(index, 1);
+          return true;
+        })) return null;
       }
       // Describe only validated cells, without a second model call or a free-form interpretation of the numbers.
       if (captionTableReads(state, document.mimeType) && isCaptionTableRegion(region)) {

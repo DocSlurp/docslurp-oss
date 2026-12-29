@@ -550,6 +550,8 @@ describe("native table reconciliation safeguards", () => {
     expect(replaceTextLayerTables(form, table(labels))).toBe(form);
     const compact = form.replaceAll("\n", "");
     expect(replaceTextLayerTables(compact, table(labels))).toBe(compact);
+    const optional = compact.replaceAll("</tr>", "");
+    expect(replaceTextLayerTables(optional, table(labels))).toBe(optional);
   });
 
   it("keeps an independent correction alongside a rejected form read", () => {
@@ -582,6 +584,8 @@ describe("native table reconciliation safeguards", () => {
   it("protects numbered compact blanks while allowing currency before populated amounts", () => {
     const compact = table(labels.map((label, n) => n + " " + label + " ......1a[ ]")).replaceAll("\n", "");
     expect(replaceTextLayerTables(compact, table(labels))).toBe(compact);
+    const optional = compact.replaceAll("</tr>", "");
+    expect(replaceTextLayerTables(optional, table(labels))).toBe(optional);
     for (const value of ["USD 42000", "US$ 42,000", "Active", "Exempt", "N/A"]) {
       const populated = table(labels.map(label => label + " ...... " + value));
       const repaired = table(labels.map(label => label + " " + value));
@@ -595,6 +599,14 @@ describe("native table reconciliation safeguards", () => {
     expect(replaceTextLayerTables(original, part)).toBe(original);
   });
 
+  it("restores three related grids and both native headings", () => {
+    const groups = ["Jackets by region 300", "Shipment total USD 4200", "MVIDIA inventory remaining 300"];
+    const native = table([groups[0]!, "Shipping costs", groups[1]!, "Remaining inventory", groups[2]!]);
+    const parts = groups.map((label) => table([label]));
+    expect(replaceTextLayerTables(native, parts).trim()).toBe(
+      [parts[0], "Shipping costs", parts[1], "Remaining inventory", parts[2]].join("\n\n"));
+  });
+
   it("binds balanced halves to their own grid before an overlapping summary", () => {
     const first = "A B C D E";
     const second = "F G H I J";
@@ -602,6 +614,9 @@ describe("native table reconciliation safeguards", () => {
     const page = table([first, "Orders by city", second]) + "\n\nSummary\n\n" + summary;
     const output = replaceTextLayerTables(page, [table([first]), table([second]), summary]);
     expect(output.trim()).toBe([table([first]), "Orders by city", table([second]), "Summary", summary].join("\n\n"));
+    const expanded = table(["A B F G C"]);
+    const revised = replaceTextLayerTables(page, [table([first]), table([second]), expanded]);
+    expect(revised.trim()).toBe([table([first]), "Orders by city", table([second]), "Summary", expanded].join("\n\n"));
   });
 
   it("accepts a populated statement with leaders removed and a restored repeated currency column", () => {
