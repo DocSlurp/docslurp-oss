@@ -158,7 +158,7 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { escapeMarkdownText, isStandaloneVisionTable, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
+import { escapeMarkdownText, isStandaloneVisionTable, normalizedNativeTables, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
 import { autoScanPageImageReaderProvider, imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -1603,10 +1603,8 @@ export class VisionExtractStage implements Stage {
         }
         if (unmatched.length) {
           const likely = nativeTableCandidates(native, unmatched);
-          for (const table of likely) {
-            const normalized = await readVisionRegionTable(table, this.runner, signal);
-            if (!normalized || normalized.repaired) continue;
-            const index = unmatched.indexOf(normalized.markup);
+          for (const markup of await normalizedNativeTables(likely, this.runner, signal)) {
+            const index = unmatched.indexOf(markup);
             if (index >= 0) unmatched.splice(index, 1);
             if (!unmatched.length) break;
           }

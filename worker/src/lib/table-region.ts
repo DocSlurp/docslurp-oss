@@ -509,8 +509,8 @@ const MAX_COMPARED_TABLES = 200;
 /** Compare token sequences once per table before asking the VM to check structure and cell roles. */
 export function nativeTableCandidates(native: string[], unmatched: string[]): string[] {
   const keys = new Set(unmatched.map((table) => tokens(table).join(" ")));
-  // htmlTables already bounds the total native input. Normalize at most eight plausible matches.
-  return native.filter((table) => keys.has(tokens(table).join(" "))).slice(0, MAX_REGION_READ_TABLES);
+  // htmlTables bounds the total input. Retain multiplicity for comparison after batch normalization.
+  return native.filter((table) => keys.has(tokens(table).join(" ")));
 }
 
 export function pageHoldsTable(pageMarkdown: string, table: string): boolean {

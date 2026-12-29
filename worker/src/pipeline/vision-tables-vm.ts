@@ -891,6 +891,31 @@ export async function readVisionRegionTable(
   }
 }
 
+/** Normalize matching native grids once per distinct serialization, keeping duplicate occurrences.
+ * Use the ordinary page batch limit and the same validated rows and renderer as region reads. */
+export async function normalizedNativeTables(
+  candidates: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal,
+): Promise<string[]> {
+  const distinct = [...new Set(candidates)];
+  const normalized = new Map<string, string>();
+  for (let start = 0; start < distinct.length; start += VISION_TABLE_MAX_PAGES) {
+    const batch = distinct.slice(start, start + VISION_TABLE_MAX_PAGES);
+    const results = await runGuest(batch, runner, signal);
+    signal?.throwIfAborted();
+    batch.forEach((text, i) => {
+      const parts = results[i];
+      const table = Array.isArray(parts) && parts.length === 1 ? parts[0] : null;
+      if (table?.k !== "table" || table.from !== 0 || table.to !== text.length ||
+          !Array.isArray(table.extra) || table.extra.length) return;
+      const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
+        ({ ...cell, t: cleanCellText(cell.t) })) }));
+      const rendered = renderSections(rows, false);
+      if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+    });
+  }
+  return candidates.flatMap((table) => normalized.get(table) ?? []);
+}
+
 /**
  * Rebuild the HTML tables in a document's page transcriptions: all of the document's pages that hold table markup go to
  * the parser VM together (one round trip per MAX_BATCH_BYTES / VISION_TABLE_MAX_PAGES), never one call per page.
