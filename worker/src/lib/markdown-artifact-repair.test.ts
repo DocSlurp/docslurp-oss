@@ -68,6 +68,8 @@ describe("markdown-artifact-repair", () => {
     expect(repairExtractedMarkdownArtifacts(hugeCrFence)).toBe(hugeCrFence);
     const multiLineList = "- First item,\n \tcontinued with comma,\n\n- final bullet";
     expect(repairPageMarkdownArtifacts(multiLineList)).toBe(multiLineList);
+    const unindentedListCont = "- bulk GPU order\ncontinued with,\n\n- leather jackets";
+    expect(repairPageMarkdownArtifacts(unindentedListCont)).toBe(unindentedListCont);
 
     // Hostile malformed heading with huge whitespace runs completes in linear time (< 50ms).
     const hostile = "## " + " ".repeat(20_000) + "a ".repeat(20_000) + " ###";

@@ -241,13 +241,15 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
     return -1;
   };
 
-  // Incrementally track whether the last non-blank output paragraph belongs to a list item (O(1) per line).
+  // Incrementally track list-paragraph membership per output line (O(1) per line, survives blank lines before next bullet).
+  const outIsList: boolean[] = [];
   let inListParagraph = false;
 
   for (let i = 0; i < pass1.length; i += 1) {
     const line = pass1[i]!;
     if (pass1Protected[i]) {
       out.push(line);
+      outIsList.push(false);
       inListParagraph = false;
       continue;
     }
@@ -266,6 +268,7 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
         changed = true;
       }
       out.push(cursor === i ? line : `${headA.level} ${mergedText}`);
+      outIsList.push(false);
       inListParagraph = false;
       i = cursor;
       continue;
@@ -278,13 +281,14 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
       const nextIsList = nextIdx !== -1 && LIST_ITEM_LINE.test(pass1[nextIdx]!);
       // Do not fold the final bullet of a multi-line or continuation-paragraph list item into its preceding text.
       const prevIndented = prevIdx !== -1 && /^(?: {2,}| *\t)/.test(out[prevIdx]!);
-      if (prevIdx !== -1 && !nextIsList && !inListParagraph && !prevIndented) {
+      if (prevIdx !== -1 && !nextIsList && !outIsList[prevIdx] && !prevIndented) {
         const mode = shouldRejoinMidSentenceBullet(out[prevIdx]!, bullet[1]!);
         if (mode) {
           out[prevIdx] = mode === "range"
             ? `${out[prevIdx]!.trimEnd()}${bullet[1]!}`
             : `${out[prevIdx]!.trimEnd()} ${bullet[1]!}`;
           out.length = prevIdx + 1;
+          outIsList.length = prevIdx + 1;
           changed = true;
           continue;
         }
@@ -293,10 +297,13 @@ function repairPageWithState(page: string, blockState: CrossPageBlockState): str
 
     out.push(line);
     if (!line.trim()) {
-      // Blank line ends a non-indented paragraph; a subsequent indented continuation keeps list protection via prevIndented.
+      outIsList.push(false);
       inListParagraph = false;
     } else if (LIST_ITEM_LINE.test(line)) {
       inListParagraph = true;
+      outIsList.push(true);
+    } else {
+      outIsList.push(inListParagraph);
     }
   }
 

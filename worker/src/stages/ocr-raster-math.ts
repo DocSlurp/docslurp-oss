@@ -93,23 +93,23 @@ function hasUnsafeHtmlTag(text: string): boolean {
     let k = j;
     while (k < len && (text.charCodeAt(k) <= 0x20 || text.charCodeAt(k) === 0x2f)) k += 1;
     if (k < len && text.charCodeAt(k) === 0x3e) return true; // `<tag>` or `<tag/>`
-    // Must have at least one whitespace or `/` separator before an attribute name (`[a-zA-Z_:]`);
-    // otherwise (e.g. `<y + z>1` where `+` follows `<y `, or `0<p<1`) this is math, not an HTML tag.
+    // Must have at least one whitespace or `/` separator after the tag name.
     if (k === j || k >= len) {
       i = j;
       continue;
     }
     const attrStartCode = text.charCodeAt(k);
-    if (!isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a) {
+    // Only exempt single-letter math variables followed by a non-attribute token (e.g. `x<y + z>1` where `+` follows `<y `).
+    // Multi-letter tag names (e.g. `<img 1 onerror=...>`, `<img "x" onerror=...>`) always enter the attribute loop.
+    if (tagName.length === 1 && !isAsciiLetter(attrStartCode) && attrStartCode !== 0x5f && attrStartCode !== 0x3a) {
       i = k;
       continue;
     }
-    // Linear attribute scan advancing cursor monotonically until `>`, `<`, or end of text.
+    // Linear HTML5 attribute scan advancing cursor monotonically until `>` or end of text (`<` does not abort a start tag).
     let cur = k;
     while (cur < len) {
       const ch = text.charCodeAt(cur);
-      if (ch === 0x3e) return true; // Closed HTML tag with attributes (`<tag attr...>`)
-      if (ch === 0x3c) break; // Next `<`: outer loop resumes right here (strictly O(N))
+      if (ch === 0x3e) return true; // Closed HTML tag (`<tag ...>`)
       if (ch <= 0x20 || ch === 0x2f) {
         cur += 1;
         continue;
@@ -135,7 +135,7 @@ function hasUnsafeHtmlTag(text: string): boolean {
         } else {
           while (cur < len) {
             const vc = text.charCodeAt(cur);
-            if (vc <= 0x20 || vc === 0x2f || vc === 0x3e || vc === 0x3c) break;
+            if (vc <= 0x20 || vc === 0x2f || vc === 0x3e) break;
             cur += 1;
           }
         }
