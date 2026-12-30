@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseDopplerPageFacts } from "./doppler-page-facts.js";
-import { pageLayoutFactsFromDopplerFacts } from "./page-evidence-doppler.js";
+import { pageLayoutFactsFromDopplerFacts, withScanLayerFacts } from "./page-evidence-doppler.js";
 import { parsePageLayoutFacts } from "./page-layout-facts.js";
 import { docLine, jsonl, scanPage, textPage } from "../test/doppler-page-facts-fixture.js";
 import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerRescanCandidate, autoOcrLayerScanReaderEnabled, isOcrLayerScan, OCR_LAYER_SCAN_SIGNAL, smartestOcrLayerPageReads } from "./ocr-layer-page-reader.js";
@@ -47,6 +47,28 @@ describe("isOcrLayerScan", () => {
     }
     expect(isOcrLayerScan(parsePageLayoutFacts({ version: "pdf-layout-facts@1", pages: [{ ...layout.get(2), textLayer: "mixed", pageNumber: 2, known: true }] }).get(2))).toBe(false);
   });
+
+  it("fills missing scan-layer facts from Doppler facts in batch layout payloads without overwriting existing fields or trusting failed pages", () => {
+    const { items: _items, ...images } = scanPage(2).images as Record<string, unknown>;
+    const routingScan = { ...scanPage(2, { images }), geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1 } };
+    const failedScan = { ...scanPage(3, { images }), failed: true, geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1 } };
+    const parsed = parseDopplerPageFacts(jsonl([docLine(), textPage(1), routingScan, failedScan]), { pageCount: 3 });
+    if (!parsed.ok) throw new Error(parsed.reason);
+    // Batch layout walker emitted textLayer/invisibleWords but omitted largestImageCoverage (and images: []).
+    const batchLayout = new Map([
+      [1, { words: 200, tables: [], images: [], grids: [], tableCoverage: 0, textLayer: "visible" as const, invisibleWords: 0 }],
+      [2, { words: 420, tables: [], images: [], grids: [], tableCoverage: 0, textLayer: "invisible" as const, invisibleWords: 420 }],
+      [3, { words: 420, tables: [], images: [], grids: [], tableCoverage: 0, textLayer: "invisible" as const, invisibleWords: 420 }],
+    ]);
+    expect(isOcrLayerScan(batchLayout.get(2))).toBe(false);
+    const enriched = withScanLayerFacts(batchLayout, parsed.facts);
+    expect(enriched.get(2)?.largestImageCoverage).toBeGreaterThanOrEqual(0.85);
+    expect(isOcrLayerScan(enriched.get(2))).toBe(true);
+    expect(isOcrLayerScan(enriched.get(1))).toBe(false);
+    // Failed pages stay untouched (fail-closed).
+    expect(enriched.get(3)?.largestImageCoverage).toBeUndefined();
+    expect(isOcrLayerScan(enriched.get(3))).toBe(false);
+  });
 });
 
 describe("smartestOcrLayerPageReads", () => {
@@ -90,6 +112,10 @@ describe("autoOcrLayerRescanCandidate", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "a = 10 and b = 20 in the shipping schedule summary.", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "2026-01-15 Subtotal = 500\n2026-01-16 Shipping = 40", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "A = 2026-01-15\nB = 2026-01-16", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Lots 10–20 = A.\nLots 21–30 = B.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Lot A = 10–20\nLot B = 21–30", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "See (https://export.mvidia.example/check?a=1+2=3) and (https://export.mvidia.example/check?b=4+5=9).", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "|SKU|Qty|Price|Total|Tax|Net|Fee|", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" })).toBe(false);
 
     // Adversarial scaling: 64 KiB repeated `@` tokens completes in linear time (< 50 ms).
     const hostileEmail = `${"a@".repeat(30_000)}`;
@@ -100,6 +126,9 @@ describe("autoOcrLayerRescanCandidate", () => {
 
   it("flags invisible OCR-layer scans with flattened equations, tables (when tables=reader), or OCR noise for targeted GPU rescan", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "Solve x^2 + 3x = 10 and y - 4 = 2 for real roots.", null, {})).toBe(true);
+    // Historical typeset minus signs rendered as em/en dashes inside algebra still trigger rescan, while ordinary em-dash prose stays fast.
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Compute a — [b — (a — b)] = 0 and x – y = 2 for all scalars.", null, {})).toBe(true);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "MVIDIA export manifests — leather jackets — cleared Denver customs on Tuesday.", null, {})).toBe(false);
     // Table-triggered rescan only fires when DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES=reader.
     expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" })).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "reader" })).toBe(true);

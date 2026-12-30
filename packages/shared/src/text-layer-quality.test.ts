@@ -133,6 +133,15 @@ describe("assessTextLayer: broken layers", () => {
     expect(assessTextLayer(caesar(PROSE.german, latin, 5)).verdict).not.toBe("ok");
     expect(assessTextLayer(caesar(PROSE.russian, cyrillic, 7)).verdict).not.toBe("ok");
     expect(assessTextLayer(caesar(PROSE.greek, greek, 4)).verdict).not.toBe("ok");
+    // Predominantly ALL-CAPS Caesar-shifted pages (e.g. broken ToUnicode CMap shifting lowercase to uppercase) are still caught,
+    // while genuine ALL-CAPS prose and dense 3-letter SKU/airport code tables remain ok.
+    expect(assessTextLayer(caesar(PROSE.english, latin, 3).toUpperCase()).verdict).toBe("garbled");
+    expect(assessTextLayer(PROSE.english.toUpperCase()).verdict).toBe("ok");
+    const skuGrid = Array.from({ length: 24 }, (_, i) => `GPU CPU RAM SSD PSU NIC HBM DDR PCB BGA QFP SMD ${i + 1}`).join(" ");
+    expect(assessTextLayer(skuGrid).verdict).toBe("ok");
+    expect(assessTextLayer(`HARDWARE ${skuGrid}`).verdict).toBe("ok");
+    const fourLetterGrid = Array.from({ length: 20 }, (_, i) => `HTTP JSON HTML YAML GRPC MQTT NVME PCIE ${i + 1}`).join(" ");
+    expect(assessTextLayer(fourLetterGrid).verdict).toBe("ok");
   });
 
   it("a Latin unit inside CJK text is not judged as a Latin page", () => {

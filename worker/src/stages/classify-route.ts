@@ -54,6 +54,7 @@ import { parsePageLayoutFacts, type PageLayoutFacts } from "../lib/page-layout-f
 import { pageEvidenceFromLayout, pageTableDecision, type PageTableDecision } from "../lib/page-evidence.js";
 import { encodingMathVisionFlags, TEXT_LAYER_TABLE_FLAGS, VISION_TABLE_FLAGS, type PageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
+import { RASTER_MATH_MAX_CHARS } from "./ocr-raster-math.js";
 import { FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON } from "../lib/doppler-page-facts-evidence.js";
 import { SPARSE_PAGE_WORDS, pageAlignedTexts, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "../lib/page-image-evidence.js";
 import { pageTextYield } from "../lib/page-yield-evidence.js";
@@ -662,26 +663,34 @@ function buildEvidencePages(
         scanSignals.push(AUTO_OCR_LAYER_RESCAN_SIGNAL);
       }
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
+      // Only let `actualtext-tex` / `mathml` / `alt-tex` suppress recovery when the extracted text actually carries
+      // authored math delimiters/commands; otherwise formulas dropped from `/ActualText` still qualify for rescue.
+      // Gate on RASTER_MATH_MAX_CHARS (matching recoveredFormulas) before scanning so oversized pages never do
+      // unbounded work or trigger a reader dispatch that recovery would necessarily reject.
       const facts = layout?.encodings;
-      if (args.ocrRasterMath && aligned && text.trim() && !fullPageScan && facts
-          && !facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex")) {
-        const unreadableMath = facts.math === "vision"
-          || facts.mathFlags.includes("raster-strips")
-          || facts.mathFlags.includes("glyph-outlines")
-          || facts.mathFlags.includes("type3-bitmap-font");
-        const hasTableFacts = facts.table !== "none" || facts.rasterTableCandidate;
-        if (unreadableMath || hasFlattenedMath(facts, text, { allowTables: true })) {
-          scanSignals.push(RASTER_MATH_SIGNAL);
-        } else if (args.ocrRasterMath === "queued" && mathCandidateText(text)) {
-          const strongDopplerMath = facts.mathGrid
-            || facts.mathFlags.some((flag) => flag === "stacked-math" || flag === "math-matrix");
-          const generalMath = !hasTableFacts && (
-            isMathPage(entry)
-            || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
-            || (facts.math === "text" && /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text))
-          );
-          if (strongDopplerMath || generalMath) {
-            scanSignals.push(OCR_EQUATION_SIGNAL);
+      if (args.ocrRasterMath && aligned && text.trim() && text.length <= RASTER_MATH_MAX_CHARS && !fullPageScan && facts) {
+        const hasSourceMathFlag = facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex");
+        const sourceMathExtracted = hasSourceMathFlag && hasAuthoredMathOrCode(text);
+        if (!sourceMathExtracted) {
+          const unreadableMath = facts.math === "vision"
+            || facts.mathFlags.includes("raster-strips")
+            || facts.mathFlags.includes("glyph-outlines")
+            || facts.mathFlags.includes("type3-bitmap-font")
+            || hasSourceMathFlag;
+          const hasTableFacts = facts.table !== "none" || facts.rasterTableCandidate;
+          if (unreadableMath || hasFlattenedMath(facts, text, { allowTables: true })) {
+            scanSignals.push(RASTER_MATH_SIGNAL);
+          } else if (args.ocrRasterMath === "queued" && mathCandidateText(text)) {
+            const strongDopplerMath = facts.mathGrid
+              || facts.mathFlags.some((flag) => flag === "stacked-math" || flag === "math-matrix");
+            const generalMath = !hasTableFacts && (
+              isMathPage(entry)
+              || facts.plainUnicodeMath >= TEXT_MATH_CHARS_MIN_BUCKET
+              || (facts.math === "text" && /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔∑∫√∂∇∏]/u.test(text))
+            );
+            if (strongDopplerMath || generalMath) {
+              scanSignals.push(OCR_EQUATION_SIGNAL);
+            }
           }
         }
       }
@@ -931,24 +940,52 @@ function hasFlattenedMath(encodings: PageEncodingRoute, nativeText: string, opti
   return flattenedMath(scanText);
 }
 
+function hasBoundedDelimitedSpan(
+  text: string,
+  open: string,
+  close: string,
+  maxBodyChars: number,
+  allowNewlines: boolean,
+): boolean {
+  let nextClose = -1;
+  let nextNewline = -1;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(open, pos);
+    if (start === -1) return false;
+    const bodyStart = start + open.length;
+    if (nextClose < bodyStart) {
+      nextClose = text.indexOf(close, bodyStart);
+      if (nextClose === -1) return false;
+    }
+    const bodyLen = nextClose - bodyStart;
+    if (bodyLen >= 1 && bodyLen <= maxBodyChars) {
+      if (allowNewlines) return true;
+      if (nextNewline < bodyStart) nextNewline = text.indexOf("\n", bodyStart);
+      if (nextNewline === -1 || nextNewline > nextClose) return true;
+    }
+    pos = bodyStart;
+  }
+  return false;
+}
+
 function hasAuthoredMathOrCode(text: string): boolean {
+  if (!text || text.length > PAGE_SCAN_MAX_CHARS) return false;
   // Fenced code blocks at line start.
   if (/^[ \t]*(?:```|~~~)/m.test(text)) return true;
   // Authored MathML or explicit LaTeX math environments/commands.
   if (/<math\b|\\(?:begin\{(?:equation|align|gather|multline|eqnarray|math|displaymath)\*?\}|frac\b|sqrt\b)/i.test(text)) return true;
-  // Balanced LaTeX inline/display delimiters (slice to last closing marker so repeated trailing openers stay O(N)).
-  const lastParen = text.lastIndexOf("\\)");
-  if (lastParen !== -1 && /\\\([^\n]{1,512}\\\)/.test(text.slice(0, lastParen + 2))) return true;
-  const lastBracket = text.lastIndexOf("\\]");
-  if (lastBracket !== -1 && /\\\[[\s\S]{1,1024}?\\\]/.test(text.slice(0, lastBracket + 2))) return true;
-  // Balanced display $$...$$ or paired inline $...$ containing math syntax (ignores currency like "$50" or lone "$").
-  // Evaluate each bounded <= 256-char span individually so hostile unclosed `$` runs stay strictly O(N).
-  if (/\$\$[^$]{1,1024}\$\$/.test(text)) return true;
+  // Balanced LaTeX inline/display delimiters scanned with monotonic cursors (strictly O(N)).
+  if (hasBoundedDelimitedSpan(text, "\\(", "\\)", 512, false)) return true;
+  if (hasBoundedDelimitedSpan(text, "\\[", "\\]", 1024, true)) return true;
+  if (hasBoundedDelimitedSpan(text, "$$", "$$", 1024, true)) return true;
   if (text.includes("$")) {
-    const inlineMath = /(?<![\\\d])\$(?![ \t\d])([^$\n]{1,256})(?<![ \t\\])\$(?!\d)/g;
-    const inlineBody = /^[a-zA-Z]$|[=^_]|\\[a-zA-Z]+|[a-zA-Z][ \t]*[+\-*/=<>]/;
+    const inlineMath = /(?<![\\\d])\$(?![ \t])([^$\n]{1,256})(?<![ \t\\])\$(?!\d)/g;
+    const inlineBody = /^[a-zA-Z]$|[=^_<>]|\\[a-zA-Z]+|[a-zA-Z][ \t]*[+\-*/=<>]|\d[ \t]*[+\-*/=<>][ \t]*\d/;
+    const currencySpan = /^\d[\d,.\s]*(?:(?:to|and|per|for|or|[-–—])\s+\$?[\d,.]+|[a-zA-Z]{2,}\b)?$/i;
     for (let m = inlineMath.exec(text); m !== null; m = inlineMath.exec(text)) {
-      if (inlineBody.test(m[1]!)) return true;
+      const body = m[1]!;
+      if (inlineBody.test(body) && !currencySpan.test(body)) return true;
     }
   }
   return false;
@@ -967,9 +1004,9 @@ function flattenedMath(text: string): boolean {
   if (!mathCandidateText(text)) return false;
   const relations = countMatches(text, /[=∈∉∋∝∼≃≈≅≡≠≤≥⊂⊆⊃⊇→↔⇒⇔]/g);
   if (relations < 3) return false;
-  // A single integral, radical or summation can lose its structure even when
+  // A single integral, radical, summation, or tall bracket/brace piece can lose its structure even when
   // the surrounding notation uses mostly ASCII relations.
-  if (/[∑∫√∂∇∏]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
+  if (/[∑∫√∂∇∏\u23a1-\u23ad]/.test(text) || hasDistinctTerms(text, /[∈∉⊂⊆∩∪∀∃]/g, 2)) return true;
   // A flattened script can appear as an index fused to a variable, or as
   // adjacent mathematical letters. Require repeated algebra in addition to
   // relations, so a column of comparisons or Greek prose alone cannot qualify.

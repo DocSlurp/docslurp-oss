@@ -640,4 +640,40 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     expect(merged?.margins).toEqual([colFooter]);
     expect(merged?.marginsTruncated).toBe(false);
   });
+
+  it("strips margin-backed headers above a blank-line horizontal rule and international/patent attribution stamps while keeping true Setext headings", () => {
+    const headerHint = { page: 1, edge: "top" as const, text: "Export Directory 11", y0: 0.03, y1: 0.06, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: true };
+    // Blank line before `---` is a horizontal rule, not a Setext underline: margin-backed header strips cleanly.
+    const ruled = splitPageFurniture([`Export Directory 11\n\n---\n\n${longBody}`], { margins: [headerHint] });
+    expect(ruled.lines.map((l) => l.text)).toEqual(["Export Directory 11"]);
+    // Adjacent `---` with no blank line IS a true Setext heading and stays protected even with a margin hint.
+    expect(splitPageFurniture([`Export Directory 11\n---\n\n${longBody}`], { margins: [headerHint] }).lines).toEqual([]);
+    // Unhinted bare number above `\n\n---` stays protected.
+    expect(splitPageFurniture([`143\n\n---\n\n${longBody}`]).lines).toEqual([]);
+
+    // Patent headers, German/French personal-use watermarks, bracketed DOIs, and journal volume/issue footers.
+    expect(splitPageFurniture([`Patent Application Publication Dec. 29, 2026 Sheet 1 of 4\n\n${longBody}`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`US 2026/0123456 A1\n\n${longBody}`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`${longBody}\n\nDieses Dokument ist nur für den persönlichen Gebrauch bestimmt.`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`${longBody}\n\nCe document est réservé à un usage personnel uniquement.`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`[DOI: 10.5555/mvidia.export.2026]\n\n${longBody}`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`${longBody}\n\nMVD Vol. 12 • No. 3`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+    expect(splitPageFurniture([`${longBody}\n\nv. 12, n. 3 (2026)`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
+
+    // Negatives: patent prose sentences, bibliography citations with page ranges, qualified personal-use clauses, and linked watermarks without margins stay untouched.
+    expect(splitPageFurniture([`US 2026/0123456 A1 discloses a competing MVIDIA cooling system.\n\n${longBody}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`${longBody}\n\nMVD Vol. 12 • No. 3, pp. 24–27`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Ce document est réservé à un usage personnel sauf autorisation écrite de MVIDIA.\n\n${longBody}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Dieses Dokument ist nur für den persönlichen Gebrauch außer bei Exportgenehmigung.\n\n${longBody}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`[Downloaded from archive.example.org on 12/29/2026](https://archive.example.org/doc)\n\n${longBody}`]).lines).toEqual([]);
+
+    // Adversarial scaling: 8 identical short margin hints over a 60 KiB page stay strictly linear (no permutation blowup).
+    const dupHints = Array.from({ length: 8 }, () => ({
+      page: 1, edge: "top" as const, text: "a", y0: 0.03, y1: 0.06, sizeRatio: 0.9, gapRatio: 1.8, ruleSep: false,
+    }));
+    const hostilePage = "aaaaa\n".repeat(10_000);
+    const t0 = performance.now();
+    expect(splitPageFurniture([hostilePage], { margins: dupHints }).lines).toEqual([]);
+    expect(performance.now() - t0).toBeLessThan(300);
+  });
 });

@@ -9536,7 +9536,7 @@
      "gridsUnknown": false,
      "tableCoverage": null,
      "images": [],
-     "textLayer": null,
+     "textLayer": "visible",
      "size": null,
      "encodings": null
     },
@@ -9546,7 +9546,7 @@
      "gridsUnknown": true,
      "tableCoverage": null,
      "images": [],
-     "textLayer": null,
+     "textLayer": "visible",
      "size": null,
      "encodings": null
     }
@@ -9828,7 +9828,7 @@
      "gridsUnknown": false,
      "tableCoverage": 0.3,
      "images": [],
-     "textLayer": null,
+     "textLayer": "visible",
      "size": null,
      "encodings": null
     }

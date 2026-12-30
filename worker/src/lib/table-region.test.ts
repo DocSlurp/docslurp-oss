@@ -7,8 +7,8 @@ import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, leakedTextTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
-  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
-  TABLE_REGION_SIGNAL, textTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
+  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
+  TABLE_REGION_SIGNAL, textTableRegion, uncroppableTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
 import { normalizePipelineFeatures } from "@docslurp/shared";
@@ -529,7 +529,7 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(out.indexOf("Output by plant follows.")).toBeLessThan(out.indexOf(second));
   });
 
-  it("checks at most three lines either side and stops at the first line that stays", () => {
+  it("stops leftover trimming at the first line that stays", () => {
     const page = "Customer Q1 Q2\nAn unrelated sentence here.\nNorth 1,200 1,340\n" +
       "<table><tr><td>South</td><td>980</td><td>1,010</td></tr></table>";
     const out = replaceTextLayerTables(page, [read]);
@@ -658,5 +658,54 @@ describe("native table reconciliation safeguards", () => {
     const native = table(labels);
     const expanded = table([...labels, "Leather jackets awaiting inspection"]);
     expect(replaceTextLayerTables(native, expanded)).toContain(expanded);
+  });
+
+  it("handles parenthesized stat cells in ocrTextHasTableRun, trims multi-row leftover flattened lines, and falls back to whole-page reads for rotated/cropped raster tables", () => {
+    const stats = [
+      "Cohort Export Summary",
+      "Denver (107; 16.3%) (204; 31.1%)",
+      "Austin (88; 13.4%) (190; 29.0%)",
+      "Boston (64; 9.8%) (142; 21.7%)",
+    ].join("\n");
+    expect(ocrTextHasTableRun(stats)).toBe(true);
+    // Unparenthesized semicolons in prose must not count as tabular stat cells.
+    expect(ocrTextHasTableRun([
+      "MVIDIA shipped 201; 202 remained on hold.",
+      "MVIDIA shipped 203; 204 remained on hold.",
+      "MVIDIA shipped 205; 206 remained on hold.",
+    ].join("\n"))).toBe(false);
+
+    // More than 3 duplicated flattened invoice lines below a covered native table are trimmed when 100% covered,
+    // while any extended line carrying an unmatched prose word ("Denver") is never deleted.
+    const rows = Array.from({ length: 8 }, (_, i) => `Rack ${i + 1} H100 ${100 + i} USD`);
+    const native = table(rows.slice(0, 2)) + "\n" + rows.slice(2).join("\n") + "\n\nApproved by MVIDIA Export Control.";
+    const repaired = table(rows);
+    const merged = replaceTextLayerTables(native, repaired);
+    expect(merged).toContain(repaired);
+    expect(merged).toContain("Approved by MVIDIA Export Control.");
+    expect(merged).not.toContain("\nRack 8 H100 107 USD");
+
+    const proseGuardNative = table(rows.slice(0, 2)) + "\n" + rows.slice(2, 5).join("\n") + "\nMVIDIA ships only after Denver inspection.";
+    const proseGuardRepaired = table([...rows.slice(0, 5), "MVIDIA ships only after inspection."]);
+    expect(replaceTextLayerTables(proseGuardNative, proseGuardRepaired)).toContain("MVIDIA ships only after Denver inspection.");
+
+    // Rotated or cropped raster/outlined table pages return null from discoverTableRegion but get a whole-page fallback from uncroppableTableRegion.
+    const flagged = { tableFlags: ["raster-table-like" as const], images: { ...facts().images!, items: [inset] } };
+    expect(uncroppableTableRegion(facts(flagged))).toBeNull();
+    const rotated = facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 } });
+    expect(discoverTableRegion(rotated)).toBeNull();
+    expect(uncroppableTableRegion(rotated)).toEqual({
+      bbox: { x: 0, y: 0, width: 612, height: 792 }, widthPt: 612, heightPt: 792, kind: "table", source: "text",
+    });
+    const cropped = facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 0, userUnit: 1, cropBox: [10, 10, 600, 780] } });
+    expect(discoverTableRegion(cropped)).toBeNull();
+    expect(uncroppableTableRegion(cropped)?.source).toBe("text");
+    expect(uncroppableTableRegion(facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 }, images: { ...flagged.images, scan: "single" } }))).toBeNull();
+    // With textTables=false (Smartest / DOCSLURP_AUTO_TEXT_TABLE_READS=off), uncroppable whole-page fallback runs
+    // only when aligned page text confirms no native table is already present.
+    expect(selectBornDigitalTableRegion(rotated, "MVIDIA rotated prose only.", { textTables: false, aligned: true })?.source).toBe("text");
+    expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: false, aligned: true })).toBeNull();
+    expect(selectBornDigitalTableRegion(rotated, "", { textTables: false, aligned: false })).toBeNull();
+    expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: true, aligned: true })?.source).toBe("text");
   });
 });
