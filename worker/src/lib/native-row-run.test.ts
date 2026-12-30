@@ -68,3 +68,9 @@ it("blocks swapped charges even when only the combined key is unique", () => {
   altered[2]!.cells[2]!.t = "100";
   expect(shiftedFigures([...grid,note], altered)).toBe(true);
 });
+
+it("does not detach prices and currencies as prose", () => {
+  const read = [row(true, "Model","Stock"),row(false,"Jacket","32"),row(false,"Coat","44"),row(false,"Vest","51")];
+  const tail = read.map((r,i) => row(false,...r.cells.map(c => c.t), i ? "USD" : "Unit", i ? "600" : "Cost"));
+  expect(splitProseTail(tail, read)).toBeUndefined();
+});

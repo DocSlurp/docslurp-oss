@@ -134,10 +134,15 @@ export function splitProseTail(tail: Rows, second: Rows): Rows[] | undefined {
       const line = row.cells.flatMap(c => c.t.split(/\s+/u).filter(Boolean));
       let n = 0;
       while (n < line.length && line[n] === expected[cursor]) { n++; cursor++; }
-      if (!n || line.length - n < 2) break;
+      // Prose is a single trailing text cell or the remainder of one
+      // packed cell. Never detach a second set of structured columns.
+      const finalCell = row.cells.filter(c => c.t.trim()).at(-1);
+      if (!n || !finalCell || line.length === n || line.length - n > terms(finalCell.t).length ||
+          line.slice(n).some(w => /\p{Sc}/u.test(w))) break;
       rest.push({ head: false, cells: [{ t: line.slice(n).join(" "), h: false, rs: 1, cs: 1 }] });
     }
-    if (cursor === expected.length && rest.length === tail.length - i)
+    if (cursor === expected.length && rest.length === tail.length - i &&
+        rest.filter(r => terms(r.cells[0]!.t).filter(w => /\p{L}/u.test(w)).length >= 3).length >= 2)
       return [tail.slice(0,i), second, rest].filter(rows => rows.length);
   }
   return;

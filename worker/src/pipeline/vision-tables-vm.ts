@@ -916,7 +916,9 @@ export function recoverNativeRuns(native: string[], reads: VisionRegionTable[], 
           const expected = words(reads[1]!.rows);
           let i = 0;
           for (const word of words(tail)) if (word === expected[i]) i++;
-          if (!reads[1]!.rows.some(r => !r.head && /\b(?:sub)?total\b/i.test(r.cells[0]?.t ?? "")) || reads[1]!.rows.length > 16 || !expected.some(w => /\p{Sc}/u.test(w)) || !expected.length || i !== expected.length || expected.length * 2 >= words(tail).length) continue;
+          const amountRows = reads[1]!.rows.every(r => r.cells.length === 2 &&
+            /^[-+]?\p{Sc}\d[\d,.]*$/u.test(r.cells[1]!.t));
+          if (!amountRows || !reads[1]!.rows.some(r => !r.head && /\b(?:sub)?total\b/i.test(r.cells[0]?.t ?? "")) || reads[1]!.rows.length > 16 || !expected.some(w => /\p{Sc}/u.test(w)) || !expected.length || i !== expected.length || expected.length * 2 >= words(tail).length) continue;
         }
       }
       const result: VisionRegionTable[] = [];

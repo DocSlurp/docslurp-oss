@@ -941,16 +941,20 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   const edges = spanEntries.map(span => {
     const words = tokens(text.slice(span.start,span.end));
     // Preserve edge identifiers even on narrow tables or beside repeated labels.
-    return [words.slice(0,4), words.slice(-4).reverse()];
+    const boundary = (ordered: string[]) => {
+      const i = ordered.findIndex(w => /\d/.test(w));
+      return i < 0 ? [] : ordered.slice(Math.max(0,i-3),i+1);
+    };
+    return [boundary(words), boundary(words.reverse())];
   });
   const preservesFigures = (index: number, counts: Map<string, number>, candidate: string) => {
     // Additional figures in another row cannot make up for an absent
     // metadata or totals block. Allow a correction beside its existing label.
     if (edges[index]!.some(edge => {
-      const figure = edge.findIndex(w => /\d/.test(w));
+      const figure = edge.length - 1;
       if (figure < 0 || counts.has(edge[figure]!)) return false;
       const absent = edge.filter(w => !counts.has(w)).length;
-      return absent >= 2 && (absent === edge.length || absent >= 3 ||
+      return (edge.length === 1 && /[a-z]\d{3,}/.test(edge[0]!)) || absent >= 2 && (absent === edge.length || absent >= 3 ||
         edge.some(w => /^(?:id|total|subtotal|due|manifest|balance)$/.test(w) && !counts.has(w)));
     })) return false;
     if (figures(counts) >= figures(spanEntries[index]!.counts)) return true;
