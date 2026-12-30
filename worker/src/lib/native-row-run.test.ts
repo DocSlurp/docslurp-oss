@@ -74,3 +74,9 @@ it("does not detach prices and currencies as prose", () => {
   const tail = read.map((r,i) => row(false,...r.cells.map(c => c.t), i ? "USD" : "Unit", i ? "600" : "Cost"));
   expect(splitProseTail(tail, read)).toBeUndefined();
 });
+
+it("separates a headerless price grid from adjacent dispatch instructions", () => {
+  const rows = [row(false,"Jacket","$9.00"), row(false,"GPU","$9.00"), row(false,"Total","$18.00")];
+  const packed = rows.map(r => row(false, r.cells.map(c => c.t).join(" ") + " Ship only on next dispatch"));
+  expect(splitProseTail(packed,rows)?.[0]).toEqual(rows);
+});

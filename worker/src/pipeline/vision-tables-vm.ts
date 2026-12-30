@@ -916,7 +916,20 @@ export function recoverNativeRuns(native: string[], reads: VisionRegionTable[], 
           const expected = words(reads[1]!.rows);
           let i = 0;
           for (const word of words(tail)) if (word === expected[i]) i++;
+          // Each amount must already occupy a separate native cell on the
+          // same row as its label. Packed item text is not a summary.
+          const nativeAmounts = new Map<string, Set<string>>();
+          for (const row of tail) {
+            const line = words([row]).join(" ");
+            const last = row.cells.filter(c => c.t).at(-1)?.t;
+            if (!last) continue;
+            const lines = nativeAmounts.get(last) ?? new Set<string>();
+            lines.add(line);
+            nativeAmounts.set(last, lines);
+          }
           const amountRows = reads[1]!.rows.every(r => r.cells.length === 2 &&
+            /\b(?:tax(?:able)?|(?:sub)?total|balance|freight|discount|shipping|vat)\b/i.test(r.cells[0]!.t) &&
+            [...(nativeAmounts.get(r.cells[1]!.t) ?? [])].some(line => line.endsWith(words([r]).join(" "))) &&
             /^[-+]?\p{Sc}\d[\d,.]*$/u.test(r.cells[1]!.t));
           if (!amountRows || !reads[1]!.rows.some(r => !r.head && /\b(?:sub)?total\b/i.test(r.cells[0]?.t ?? "")) || reads[1]!.rows.length > 16 || !expected.some(w => /\p{Sc}/u.test(w)) || !expected.length || i !== expected.length || expected.length * 2 >= words(tail).length) continue;
         }

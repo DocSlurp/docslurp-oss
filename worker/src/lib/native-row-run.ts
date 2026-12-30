@@ -125,7 +125,7 @@ export function recoverRowRun(source: Rows, read: Rows): Rows[] | undefined {
 /** A validated two-column read may occupy the left side of rows with prose on the right. */
 export function splitProseTail(tail: Rows, second: Rows): Rows[] | undefined {
   if (tail.length > 64 || second.length > 64) return;
-  if (second.length < 4 || !second[0]?.head || second.some(r => r.cells.length !== 2)) return;
+  if (second.length < 3 || second.some(r => r.cells.length !== 2)) return;
   const expected = second.flatMap(tokens);
   for (let i = 0; i < tail.length; i++) {
     const rest: Rows = [];
