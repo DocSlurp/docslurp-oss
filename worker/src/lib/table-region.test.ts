@@ -7,7 +7,7 @@ import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, leakedTextTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
-  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, tableRegionReadsAllowed,
+  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, uncroppableTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
@@ -701,5 +701,11 @@ describe("native table reconciliation safeguards", () => {
     expect(discoverTableRegion(cropped)).toBeNull();
     expect(uncroppableTableRegion(cropped)?.source).toBe("text");
     expect(uncroppableTableRegion(facts({ ...flagged, geometry: { widthPt: 612, heightPt: 792, rotation: 90, userUnit: 1 }, images: { ...flagged.images, scan: "single" } }))).toBeNull();
+    // With textTables=false (Smartest / DOCSLURP_AUTO_TEXT_TABLE_READS=off), uncroppable whole-page fallback runs
+    // only when aligned page text confirms no native table is already present.
+    expect(selectBornDigitalTableRegion(rotated, "MVIDIA rotated prose only.", { textTables: false, aligned: true })?.source).toBe("text");
+    expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: false, aligned: true })).toBeNull();
+    expect(selectBornDigitalTableRegion(rotated, "", { textTables: false, aligned: false })).toBeNull();
+    expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: true, aligned: true })?.source).toBe("text");
   });
 });

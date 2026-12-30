@@ -54,6 +54,7 @@ import { parsePageLayoutFacts, type PageLayoutFacts } from "../lib/page-layout-f
 import { pageEvidenceFromLayout, pageTableDecision, type PageTableDecision } from "../lib/page-evidence.js";
 import { encodingMathVisionFlags, TEXT_LAYER_TABLE_FLAGS, VISION_TABLE_FLAGS, type PageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
+import { RASTER_MATH_MAX_CHARS } from "./ocr-raster-math.js";
 import { FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON } from "../lib/doppler-page-facts-evidence.js";
 import { SPARSE_PAGE_WORDS, pageAlignedTexts, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "../lib/page-image-evidence.js";
 import { pageTextYield } from "../lib/page-yield-evidence.js";
@@ -664,10 +665,10 @@ function buildEvidencePages(
       // Evidence only. OCR decides independently whether its own reader may read these pixels.
       // Only let `actualtext-tex` / `mathml` / `alt-tex` suppress recovery when the extracted text actually carries
       // authored math delimiters/commands; otherwise formulas dropped from `/ActualText` still qualify for rescue.
-      // Gate on PAGE_SCAN_MAX_CHARS before scanning so oversized pages never do unbounded work or trigger a read
-      // that recoveredFormulas would reject.
+      // Gate on RASTER_MATH_MAX_CHARS (matching recoveredFormulas) before scanning so oversized pages never do
+      // unbounded work or trigger a reader dispatch that recovery would necessarily reject.
       const facts = layout?.encodings;
-      if (args.ocrRasterMath && aligned && text.trim() && text.length <= PAGE_SCAN_MAX_CHARS && !fullPageScan && facts) {
+      if (args.ocrRasterMath && aligned && text.trim() && text.length <= RASTER_MATH_MAX_CHARS && !fullPageScan && facts) {
         const hasSourceMathFlag = facts.mathFlags.some(flag => flag === "actualtext-tex" || flag === "mathml" || flag === "alt-tex");
         const sourceMathExtracted = hasSourceMathFlag && hasAuthoredMathOrCode(text);
         if (!sourceMathExtracted) {

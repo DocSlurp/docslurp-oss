@@ -660,9 +660,11 @@ describe("splitPageFurniture: covering-set margins and safety guards", () => {
     expect(splitPageFurniture([`${longBody}\n\nMVD Vol. 12 • No. 3`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
     expect(splitPageFurniture([`${longBody}\n\nv. 12, n. 3 (2026)`]).lines.map((l) => l.kind)).toEqual(["attribution"]);
 
-    // Negatives: patent prose sentences, bibliography citations with page ranges, and linked watermarks without margins stay untouched.
+    // Negatives: patent prose sentences, bibliography citations with page ranges, qualified personal-use clauses, and linked watermarks without margins stay untouched.
     expect(splitPageFurniture([`US 2026/0123456 A1 discloses a competing MVIDIA cooling system.\n\n${longBody}`]).lines).toEqual([]);
     expect(splitPageFurniture([`${longBody}\n\nMVD Vol. 12 • No. 3, pp. 24–27`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Ce document est réservé à un usage personnel sauf autorisation écrite de MVIDIA.\n\n${longBody}`]).lines).toEqual([]);
+    expect(splitPageFurniture([`Dieses Dokument ist nur für den persönlichen Gebrauch außer bei Exportgenehmigung.\n\n${longBody}`]).lines).toEqual([]);
     expect(splitPageFurniture([`[Downloaded from archive.example.org on 12/29/2026](https://archive.example.org/doc)\n\n${longBody}`]).lines).toEqual([]);
 
     // Adversarial scaling: 8 identical short margin hints over a 60 KiB page stay strictly linear (no permutation blowup).

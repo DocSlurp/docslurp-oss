@@ -169,6 +169,10 @@ describe("Auto images, reader first", () => {
     ["returns a per-page refusal", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "refused" as const })), usage: [] }) }, 1],
     ["returns oversized", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "oversized" as const })), usage: [] }) }, 1],
     ["returns invalid", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "invalid" as const })), usage: [] }) }, 1],
+    ["throws job-level refused", { read: async () => { throw Object.assign(new Error("refused"), { reason: "refused" }); } }, 1],
+    ["throws job-level oversized", { read: async () => { throw Object.assign(new Error("oversized"), { reason: "oversized" }); } }, 1],
+    ["throws job-level invalid", { read: async () => { throw Object.assign(new Error("invalid"), { reason: "invalid" }); } }, 1],
+    ["throws standalone AbortError", { read: async () => { const err = new Error("aborted"); err.name = "AbortError"; throw err; } }, 1],
   ];
   it.each(failures)("reads the image with the recogniser once when the reader %s", async (_label, options, expectedCalls) => {
     const run = setup(options);

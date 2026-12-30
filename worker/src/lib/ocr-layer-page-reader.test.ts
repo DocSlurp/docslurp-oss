@@ -113,6 +113,7 @@ describe("autoOcrLayerRescanCandidate", () => {
     expect(autoOcrLayerRescanCandidate(baseEntry, "2026-01-15 Subtotal = 500\n2026-01-16 Shipping = 40", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "A = 2026-01-15\nB = 2026-01-16", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "Lots 10–20 = A.\nLots 21–30 = B.", null, {})).toBe(false);
+    expect(autoOcrLayerRescanCandidate(baseEntry, "Lot A = 10–20\nLot B = 21–30", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "See (https://export.mvidia.example/check?a=1+2=3) and (https://export.mvidia.example/check?b=4+5=9).", null, {})).toBe(false);
     expect(autoOcrLayerRescanCandidate(baseEntry, "|SKU|Qty|Price|Total|Tax|Net|Fee|", null, { DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES: "ocr" })).toBe(false);
 

@@ -778,7 +778,8 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["actualtext-tex"], true, native + " $2x<3$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex", "raster-strips"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
-    // Oversized pages with `actualtext-tex` stay bounded and never emit RASTER_MATH_SIGNAL (which recoveredFormulas would reject).
+    // Pages over RASTER_MATH_MAX_CHARS (64,000) stay bounded and never emit RASTER_MATH_SIGNAL (which recoveredFormulas would reject).
+    expect(surface(["actualtext-tex"], true, "a".repeat(64_639)).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     const tBig = performance.now();
     expect(surface(["actualtext-tex"], true, "\\[".repeat(50_000) + "a".repeat(2000) + "\\]").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(performance.now() - tBig).toBeLessThan(100);
@@ -910,11 +911,14 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<a + 1 = 2$$ and $$y > 0$$")?.text).toBe("$$x< a + 1 = 2$$\n\n$$y > 0$$");
     expect(recoveredFormulas(native, native + " $x<y, x=2$ and $y>0$")?.text).toBe("$x< y, x=2$\n\n$y>0$");
     expect(recoveredFormulas(native, native + " $a<z$ and $\\texttt{sku}$ and $y>0$")?.text).toBe("$a< z$\n\n$\\texttt{sku}$\n\n$y>0$");
+    expect(recoveredFormulas(native, native + " $a<z$ and $\\texttt{x\\}y}$ and $y>0$")?.text).toBe("$a< z$\n\n$\\texttt{x\\}y}$\n\n$y>0$");
     expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <div id=x$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <img ismap$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<a foo=bar$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<a/foo$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<div\nid=x$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<a hidden id=x$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();

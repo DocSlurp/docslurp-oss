@@ -145,17 +145,21 @@ function hasUnsafeHtmlTag(text: string): boolean {
       i = nextGt + 1;
       continue;
     }
-    // No `>` remains in `text`: still reject slash-separated (`<a/foo`) or attribute-shaped (`<a foo=bar`) suffixes.
+    // No `>` remains in `text`: still reject slash-separated (`<a/foo`) or single/multi-attribute HTML forms
+    // across spaces or newlines (`<div\nid=x`, `<a hidden id=x`) with a monotonic O(N) walk.
     let k = j;
-    while (k < len && (text.charCodeAt(k) === 0x20 || text.charCodeAt(k) === 0x09)) k += 1;
+    while (k < len && (text.charCodeAt(k) === 0x20 || text.charCodeAt(k) === 0x09 || text.charCodeAt(k) === 0x0a || text.charCodeAt(k) === 0x0d)) k += 1;
     if (k < len && text.charCodeAt(k) === 0x2f) return true;
-    if (k > j && k < len && isAsciiLetter(text.charCodeAt(k))) {
+    while (k > j && k < len && isAsciiLetter(text.charCodeAt(k))) {
       let a = k + 1;
       while (a < len && isTagNameChar(text.charCodeAt(a))) a += 1;
-      while (a < len && (text.charCodeAt(a) === 0x20 || text.charCodeAt(a) === 0x09)) a += 1;
-      if (a < len && text.charCodeAt(a) === 0x3d) return true;
+      let ws = a;
+      while (ws < len && (text.charCodeAt(ws) === 0x20 || text.charCodeAt(ws) === 0x09 || text.charCodeAt(ws) === 0x0a || text.charCodeAt(ws) === 0x0d)) ws += 1;
+      if (ws < len && text.charCodeAt(ws) === 0x3d) return true;
+      if (ws === a) break;
+      k = ws;
     }
-    i = j;
+    i = k;
   }
   return false;
 }
@@ -414,7 +418,12 @@ function spaceSafeMathLessThan(span: string): string {
   const groupStack: boolean[] = [];
   while (i < len) {
     const ch = span.charCodeAt(i);
-    if (ch === 0x5c && i + 1 < len && isAsciiLetter(span.charCodeAt(i + 1))) {
+    if (ch === 0x5c && i + 1 < len) {
+      if (!isAsciiLetter(span.charCodeAt(i + 1))) {
+        // Escaped non-letter token (`\{`, `\}`, `\\`): never opens or closes a TeX group.
+        i += 2;
+        continue;
+      }
       let end = i + 2;
       while (end < len && isAsciiLetter(span.charCodeAt(end))) end += 1;
       const cmd = span.slice(i + 1, end);
@@ -467,13 +476,16 @@ function spaceSafeMathLessThan(span: string): string {
   return out.join("");
 }
 
+/** Maximum page text length eligible for raster-math routing and recovery (shared with classify-route). */
+export const RASTER_MATH_MAX_CHARS = 64_000;
+
 // Keep the native blocks, including their numbers and table cells. Only append explicit formulas from a
 // corroborating transcription. Bound each span and reject currency pairs, links, HTML tags and page breaks.
 export function recoveredFormulas(
   native: string | undefined,
   read: string,
 ): { text: string; agreement: number; hasTable: boolean } | null {
-  if (!native || native.length > 64_000 || read.length > 64_000 || read.includes("\f")) return null;
+  if (!native || native.length > RASTER_MATH_MAX_CHARS || read.length > RASTER_MATH_MAX_CHARS || read.includes("\f")) return null;
   const found = new Set<string>();
   const { spans, prose } = extractFormulaSpans(read);
   for (const { span, body: rawBody } of spans) {

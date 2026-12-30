@@ -1,7 +1,7 @@
 import { formatLogError } from "@docslurp/shared/error-details";
 import { autoScanPageReaderTableMode } from "../ocr/page-reader-mode.js";
 import { discoverMixedRasterRegion, mixedRasterRegionsEnabled } from "../lib/mixed-raster-region.js";
-import { discoverTableRegion, imageScanTableRegion, leakedTextTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, tableRegionReadsAllowed, textTableRegion, uncroppableTableRegion } from "../lib/table-region.js";
+import { discoverTableRegion, imageScanTableRegion, pageHoldsAnyTable, readAutoTextTableReads, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed, uncroppableTableRegion } from "../lib/table-region.js";
 import { repairExtractedMarkdownArtifacts } from "../lib/markdown-artifact-repair.js";
 import { providerCostEvidence } from "../extractors/plugins.js";
 import { FIGURE_CHARTS_SCHEMA, FIGURE_CHARTS_SLOT, figureChartsHaveWork, figureChartsObjectName, figureChartsRequest, takeFigureCharts, validateFigureCharts, type TakenFigureCharts } from "../chart-export/figure-charts.js";
@@ -2220,7 +2220,7 @@ export class ExtractMarkdownStage implements Stage {
       const texts = tableRegions && ocrPages.size && ladderForbidsVision(state.run.pipeline) ? pageAlignedTexts(winningText, pageCount) : null;
       // Auto reads no page whole: a born-digital page whose text layer holds a table gets a read of its tables instead.
       const textTables = tableRegions && ladderForbidsVision(state.run.pipeline) && readAutoTextTableReads();
-      const textTablePages = textTables ? (texts ?? pageAlignedTexts(winningText, pageCount)) : null;
+      const alignedTablePages = tableRegions ? (previewTexts ?? texts ?? pageAlignedTexts(winningText, pageCount)) : null;
       let enriched: typeof base | undefined;
       const counts: Record<string, number> = {};
       for (const [pageNumber, layout] of measured) {
@@ -2244,10 +2244,8 @@ export class ExtractMarkdownStage implements Stage {
         let region: NonNullable<typeof layout.mixedRasterRegion> | null = null;
         if (tableRegions && facts) {
           if (!ocrPages.has(pageNumber)) {
-            const pageText = textTablePages?.[pageNumber - 1] ?? "";
-            region = discoverTableRegion(facts)
-              ?? (textTables || !pageHoldsAnyTable(pageText) ? uncroppableTableRegion(facts) : null)
-              ?? (textTables ? (textTableRegion(facts) ?? leakedTextTableRegion(facts, pageText)) : null);
+            const pageText = alignedTablePages?.[pageNumber - 1] ?? "";
+            region = selectBornDigitalTableRegion(facts, pageText, { textTables, aligned: alignedTablePages !== null });
           } else if (texts) {
             const text = texts[pageNumber - 1] ?? "";
             region = pageHoldsAnyTable(text) ? null : scanTableRegion(facts, text, ocrRulings.get(pageNumber));

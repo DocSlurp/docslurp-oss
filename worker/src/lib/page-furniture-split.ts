@@ -117,8 +117,8 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
   /^patent application publication\b[^\n]{0,80}\bsheet\s+\d{1,4}\s+of\s+\d{1,4}(?:\s+us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d)?$/iu,
   /^us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d(?:\s*\(\d{2}\))?$/iu,
-  /^dieses dokument ist nur für den persönlichen gebrauch\b/iu,
-  /^ce document est réservé à un usage personnel\b/iu,
+  /^dieses dokument ist nur für den persönlichen gebrauch(?:\s+bestimmt)?\.?$/iu,
+  /^ce document est réservé à un usage personnel(?:\s+(?:uniquement|seulement))?\.?$/iu,
   /^\[\s*doi\s*:\s*10\.\d{4,9}\/\S+\s*\]$/iu,
 ];
 const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b))[^\n]{0,140}\b(?:on|at)\s+\d[^\n]{0,80}|single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?)\]?$/iu;

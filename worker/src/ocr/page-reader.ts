@@ -300,9 +300,11 @@ function recordProviderUsage(
   return totals;
 }
 
-/** The reason a job's rejection carries: a provider refusal, or anything else (infrastructure). */
-function jobFailureReason(error: unknown): "job-refused" | "job-failed" {
-  return (error as { ocrRefused?: unknown } | null)?.ocrRefused === true ? "job-refused" : "job-failed";
+/** The reason a job's rejection carries: explicit refusal, standalone abort, typed provider failure, or generic failure. */
+function jobFailureReason(error: unknown): string {
+  if ((error as { ocrRefused?: unknown } | null)?.ocrRefused === true) return "job-refused";
+  if (error instanceof Error && error.name === "AbortError") return "aborted";
+  return pageReaderJobFailureOf(error) ?? "job-failed";
 }
 
 function release(sent: Map<string, number>, documentId: string, pages: number): void {
@@ -506,12 +508,12 @@ export async function readPageImagesWithProvider(
         rethrowIfTeardown(error);
         if (ctx.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
             || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
-        const capacity = pageReaderJobFailureOf(error) === "capacity";
+        const reason = jobFailureReason(error);
+        const capacity = reason === "capacity";
         // A warm-start (requireReady) miss is a momentary race for a ready VM: it never stops the document, and a give-way
         // there runs nothing, so it is released below. Any other capacity failure sends the rest of the document to its fallback.
         if (capacity && !requireReady) stopReaderForCapacity(ctx.state.usageLedger, provider, ctx.documentId);
         gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
-        const reason = capacity ? "capacity" : jobFailureReason(error);
         bump(summary.failed, reason, chunk.length);
         for (const page of chunk) use.onFailed?.(page, reason);
         console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${formatLogError(error)}`);

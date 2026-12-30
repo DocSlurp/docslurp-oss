@@ -323,6 +323,22 @@ export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string):
   return { bbox: { x: 0, y: 0, width: frame.widthPt, height: frame.heightPt }, widthPt: frame.widthPt, heightPt: frame.heightPt, kind: "table", source: "text" };
 }
 
+/**
+ * Select the table region for a born-digital page. Croppable inset/outlined/grid regions come first.
+ * Uncroppable (rotated/cropped) raster/outlined/grid pages fall back to a whole-page `text` read only when
+ * text-table replacement is enabled OR page-aligned text confirms the page holds no native table (so opting
+ * out of text-table reads never rewrites an existing native table).
+ */
+export function selectBornDigitalTableRegion(
+  page: DopplerPageFacts,
+  pageText: string,
+  options: { textTables: boolean; aligned: boolean },
+): TableRegion | null {
+  return discoverTableRegion(page)
+    ?? (options.textTables || (options.aligned && !pageHoldsAnyTable(pageText)) ? uncroppableTableRegion(page) : null)
+    ?? (options.textTables ? (textTableRegion(page) ?? leakedTextTableRegion(page, pageText)) : null);
+}
+
 // ── Scanned pages: table evidence from the OCR text ──
 
 const NUMERIC_TOKEN = /^(?:\([\-+−$€£¥]?\d[\d.,:/%]*[;)]?|[+\-−$€£¥]?\d[\d.,:/%]*%?\)?)$/u;
