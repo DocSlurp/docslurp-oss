@@ -15,6 +15,7 @@ import {
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
   findLiveOwnedStorageKeys,
+  forgetEmbeddingReuseRefsForKeys,
   isRunDeletableStorageKey,
   purgeSupersededDocuments,
   refreshKnowledgeGraphNodes,
@@ -893,15 +894,8 @@ export class Maintenance {
           if (hasKgNodes) {
             await this.removeRunGraphContributionsInTx(client, row.project_id, row.run_id);
           }
-          const unsharedArtifactUris = [...artifactUris].filter((u) => {
-            const norm = keyFromStorageUri(u.trim(), storage.bucket);
-            return !norm || (!durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
-          });
-          if (unsharedArtifactUris.length > 0 && hasEmbeddingReuseRefs) {
-            await client`
-              delete from embedding_reuse_refs
-              where artifact_uri = any(${client.array(unsharedArtifactUris)}::text[])
-            `;
+          if (immediateKeys.length > 0 && hasEmbeddingReuseRefs && row.org_id) {
+            await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, immediateKeys, row.org_id);
           }
 
           if (hasPageStates) {

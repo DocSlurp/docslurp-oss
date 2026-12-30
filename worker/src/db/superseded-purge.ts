@@ -463,19 +463,60 @@ function embeddingArtifactUris(bucket: string, keys: readonly string[]): string[
  * Drops embedding_reuse_refs rows pointing into embedding artifacts that are
  * being deleted, so content-addressed lookups never find a stale pointer.
  * Refs are a cache: dropping them before the delete is safe if it then fails.
+ * When `orgScope` is provided (single org_id or per-key org map), invalidation
+ * is strictly scoped to matching `(org_id, artifact_uri)` pairs.
  */
 export async function forgetEmbeddingReuseRefsForKeys(
   sql: Sql<Record<string, unknown>>,
   bucket: string,
   keys: readonly string[],
+  orgScope?: string | ReadonlyMap<string, string | null> | null,
 ): Promise<void> {
-  const uris = embeddingArtifactUris(bucket, keys);
-  if (uris.length === 0 || !(await tableExists(sql, "embedding_reuse_refs"))) return;
+  const embeddingKeys = keys.filter((key) => key.includes("/embeddings/"));
+  if (embeddingKeys.length === 0 || !(await tableExists(sql, "embedding_reuse_refs"))) return;
+  if (typeof orgScope === "string") {
+    const trimmedOrg = orgScope.trim();
+    if (!trimmedOrg) return;
+    const uris = embeddingArtifactUris(bucket, embeddingKeys);
+    await sql`
+      delete from embedding_reuse_refs
+      where org_id = ${trimmedOrg}
+        and artifact_uri = any(${sql.array(uris)}::text[])
+    `;
+    return;
+  }
+  if (orgScope instanceof Map) {
+    const pairs = new Map<string, { uri: string; orgId: string }>();
+    for (const key of embeddingKeys) {
+      const orgId = orgScope.get(key)?.trim();
+      if (!orgId) continue;
+      const uri = `s3://${bucket}/${key}`;
+      pairs.set(`${orgId}\u0000${uri}`, { uri, orgId });
+    }
+    if (pairs.size === 0) return;
+    const pairList = [...pairs.values()];
+    await sql`
+      delete from embedding_reuse_refs r
+      using unnest(
+        ${sql.array(pairList.map((p) => p.orgId))}::text[],
+        ${sql.array(pairList.map((p) => p.uri))}::text[]
+      ) as t(org_id, artifact_uri)
+      where r.org_id = t.org_id
+        and r.artifact_uri = t.artifact_uri
+    `;
+    return;
+  }
+  const uris = embeddingArtifactUris(bucket, embeddingKeys);
   await sql`delete from embedding_reuse_refs where artifact_uri = any(${sql.array(uris)}::text[])`;
 }
 
 /** Purge storage whose deletes also forget embedding reuse refs into the deleted artifacts. */
-function forgettingEmbeddingReuseRefs(sql: Sql<Record<string, unknown>>, storage: PurgeStorage, purgingDocumentId: string | null = null): PurgeStorage {
+function forgettingEmbeddingReuseRefs(
+  sql: Sql<Record<string, unknown>>,
+  storage: PurgeStorage,
+  purgingDocumentId: string | null = null,
+  orgScope?: string | ReadonlyMap<string, string | null> | null,
+): PurgeStorage {
   return {
     bucket: storage.bucket,
     listKeys: (options) => storage.listKeys(options),
@@ -491,7 +532,7 @@ function forgettingEmbeddingReuseRefs(sql: Sql<Record<string, unknown>>, storage
         where f.source_key = any(${sql.array(sources)}) and s.status in ('initializing', 'pending', 'uploading', 'ingesting')
       `).map(row => row.source_key) : []);
       const deletable = keys.filter(key => !retained.has(key));
-      await forgetEmbeddingReuseRefsForKeys(sql, storage.bucket, deletable);
+      await forgetEmbeddingReuseRefsForKeys(sql, storage.bucket, deletable, orgScope);
       await storage.deleteKeys(deletable);
     },
   };
@@ -533,8 +574,6 @@ export async function purgeSupersededDocuments(
     try {
       await sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
-        // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
-        const txStorage = forgettingEmbeddingReuseRefs(client, storage, candidateId);
         const [doc] = await client<ClaimedDocument[]>`
           select d.id, d.project_id, coalesce(d.org_id, r.org_id, p.org_id) as org_id, d.user_id, d.run_id, d.source_key, d.superseded_by_document_id,
             replacement.run_id as replacement_run_id,
@@ -581,6 +620,9 @@ export async function purgeSupersededDocuments(
           return;
         }
 
+        // Deletes in this transaction also drop org-scoped embedding reuse refs into deleted artifacts.
+        const txStorage = forgettingEmbeddingReuseRefs(client, storage, candidateId, doc.org_id ?? null);
+
         // Compute artifact cleanup plan (org resolution, foreign check, and temporary holds) BEFORE
         // deleting vectors/summaries or stamping `purged_at`, so held or unresolvable claims defer
         // cleanly and retry on a later sweep without losing external cleanup.
@@ -620,7 +662,7 @@ export async function purgeSupersededDocuments(
         });
         await reclaimReusedArtifacts(
           client,
-          txStorage,
+          storage,
           inheritedUris.map((uri) => ({ uri, orgId: doc.org_id ?? null })),
         );
         // Withdraw after remote storage/vector cleanup so unrelated runs do not wait on external I/O.
@@ -1130,8 +1172,7 @@ async function cleanDeletedDocuments(
   options: SupersededPurgeOptions,
   rows: CleanupRow[],
 ): Promise<{ purgedCount: number; deferredCount: number }> {
-  // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
-  const storage = forgettingEmbeddingReuseRefs(client, rawStorage);
+  const storage = rawStorage;
   const deleteVectorRows = options.deleteVectorRows ?? deleteLanceDbDocumentRows;
   // Dedup copies share artifacts, and in the same project vectors too; a
   // partial reprocess shares only artifacts (its vectors are its own).
@@ -1308,9 +1349,9 @@ async function cleanDeletedDocuments(
 
   const deletableDocKeys = candidateDocKeys.filter((norm) => !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
   if (deletableDocKeys.length > 0) {
-    await storage.deleteKeys(deletableDocKeys);
+    await forgettingEmbeddingReuseRefs(client, rawStorage, null, keyOwnerOrg).deleteKeys(deletableDocKeys);
   }
-  const heldReclaimUris = await reclaimReusedArtifacts(client, storage, [...foreignUrisByOrg.values()], allowedRootsByOrg);
+  const heldReclaimUris = await reclaimReusedArtifacts(client, rawStorage, [...foreignUrisByOrg.values()], allowedRootsByOrg);
 
   // The graph lock guards only the refresh of shared nodes and edges, so it is taken here, after the LanceDB and storage
   // I/O above (seconds per batch: S3 listings and batch deletes). Taken first, it made every worker's sweep of the same
@@ -1557,7 +1598,7 @@ async function reclaimReusedArtifacts(
   }
   const deletable = [...allKeys].filter((norm) => !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
   if (deletable.length > 0) {
-    await storage.deleteKeys(deletable);
+    await forgettingEmbeddingReuseRefs(client, storage, null, keyOwnerOrg).deleteKeys(deletable);
   }
   return heldUris;
 }
@@ -1904,14 +1945,21 @@ export async function classifyCleanupKeyOwnership(
   const candidateEntries: Array<{ key: string; orgId: string; scopeId: string }> = [];
 
   for (const { key, orgId } of entries) {
-    if (!orgId) {
+    const trimmedOrgId = orgId?.trim() ?? "";
+    if (!trimmedOrgId) {
       foreignKeys.add(key);
       continue;
     }
     const parts = key.split("/");
-    if (parts[0] === "extracts") {
-      // Canonical `extracts/<orgId>/ext_<32hex>/...` carries authoritative org ownership in segment 1.
-      if (parts[1] === orgId && /^ext_[0-9a-f]{32}$/.test(parts[2] ?? "")) {
+    if ((parts[0] ?? "").toLowerCase() === "extracts") {
+      // Canonical `extracts/<orgId>/ext_<32hex>/<rest>` carries authoritative org ownership in segment 1.
+      if (
+        parts[0] === "extracts"
+        && parts[1] === trimmedOrgId
+        && /^ext_[0-9a-f]{32}$/.test(parts[2] ?? "")
+        && parts.length >= 4
+        && (parts[3] ?? "") !== ""
+      ) {
         verifiedSameOrgKeys.add(key);
       } else {
         foreignKeys.add(key);
@@ -1925,11 +1973,11 @@ export async function classifyCleanupKeyOwnership(
       continue;
     }
     const prefix = `${root}/${seg2}/`;
-    const scopeId = `${orgId}\u0000${prefix}`;
-    candidateEntries.push({ key, orgId, scopeId });
+    const scopeId = `${trimmedOrgId}\u0000${prefix}`;
+    candidateEntries.push({ key, orgId: trimmedOrgId, scopeId });
     const existing = scopeToKeys.get(scopeId);
     if (existing) existing.keys.push(key);
-    else scopeToKeys.set(scopeId, { orgId, root, seg2, prefix, keys: [key] });
+    else scopeToKeys.set(scopeId, { orgId: trimmedOrgId, root, seg2, prefix, keys: [key] });
   }
 
   const verifiedScopeIds = new Set<string>();
@@ -1982,7 +2030,7 @@ export async function classifyCleanupKeyOwnership(
                 where sscq.kind = 'storage_prefix'
                   and sscq.target = s.prefix
                   and sscq.org_id = s.org_id
-                  and sscq.prefix_authorized = true
+                  and sscq.seg2_verified = true
               )
             )
             or (
@@ -2750,7 +2798,7 @@ export async function drainRunArtifactCleanupQueue(
           );
 
           if (toDelete.length > 0) {
-            await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete);
+            await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete, row.org_id);
             await storage.deleteKeys(toDelete);
           }
 
@@ -2823,8 +2871,6 @@ export async function drainStorageCleanupQueue(
     try {
       await sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
-        // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
-        const txStorage = forgettingEmbeddingReuseRefs(client, storage);
         const [row] = await client<StorageCleanupRow[]>`
           select id::text, kind, org_id, target, payload, artifact_uris, reason, prefix_authorized
           from storage_cleanup_queue
@@ -2836,6 +2882,8 @@ export async function drainStorageCleanupQueue(
         `;
         if (!row) return;
         claimed = row;
+        // Deletes in this transaction also drop org-scoped embedding reuse refs into deleted artifacts.
+        const txStorage = forgettingEmbeddingReuseRefs(client, storage, null, row.org_id);
         if (row.kind === "upload_original") {
           const sealed = row.payload.sealedKey;
           const directory = row.target.slice(0, row.target.lastIndexOf("/") + 1);

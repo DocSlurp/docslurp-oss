@@ -47,8 +47,8 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
--- Freeze organizations.created_by_user_id and projects.(org_id, user_id) against worker role mutations
--- so a compromised worker cannot forge org-membership roots.
+-- Freeze organizations.(id, created_by_user_id) and projects.(id, org_id, user_id) against worker role mutations
+-- so a compromised worker cannot forge org-membership roots or collide primary-key identities.
 CREATE OR REPLACE FUNCTION public.enforce_org_owner_immutable_for_worker()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -57,7 +57,7 @@ AS $$
 DECLARE
   is_table_owner boolean;
 BEGIN
-  IF NEW.created_by_user_id IS DISTINCT FROM OLD.created_by_user_id THEN
+  IF NEW.id IS DISTINCT FROM OLD.id OR NEW.created_by_user_id IS DISTINCT FROM OLD.created_by_user_id THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -65,7 +65,7 @@ BEGIN
     WHERE c.oid = 'public.organizations'::regclass;
     IF NOT coalesce(is_table_owner, false)
        AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-      RAISE EXCEPTION 'worker role cannot mutate organizations.created_by_user_id'
+      RAISE EXCEPTION 'worker role cannot mutate organizations identity or creator columns (id, created_by_user_id)'
         USING ERRCODE = '55000';
     END IF;
   END IF;
@@ -81,7 +81,7 @@ AS $$
 DECLARE
   is_table_owner boolean;
 BEGIN
-  IF NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+  IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -89,7 +89,7 @@ BEGIN
     WHERE c.oid = 'public.projects'::regclass;
     IF NOT coalesce(is_table_owner, false)
        AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-      RAISE EXCEPTION 'worker role cannot mutate projects tenant ownership columns (org_id, user_id)'
+      RAISE EXCEPTION 'worker role cannot mutate projects identity or tenant ownership columns (id, org_id, user_id)'
         USING ERRCODE = '55000';
     END IF;
   END IF;
@@ -195,7 +195,8 @@ BEGIN
   IF lower(root_seg) = 'extracts' THEN
     RETURN root_seg = 'extracts'
        AND second_seg = p_org_id
-       AND third_seg ~ '^ext_[0-9a-f]{32}$';
+       AND third_seg ~ '^ext_[0-9a-f]{32}$'
+       AND fourth_seg <> '';
   END IF;
 
   -- 1. Root segment must affirmatively belong to p_org_id.
@@ -294,6 +295,7 @@ BEGIN
           WHERE sscq.kind = 'storage_prefix'
             AND sscq.target = root_seg || '/' || second_seg || '/'
             AND sscq.org_id = p_org_id
+            AND sscq.seg2_verified = true
         )
         OR EXISTS (
           SELECT 1 FROM public.run_artifact_cleanup_queue sracq
@@ -354,13 +356,61 @@ BEGIN
        )
        OR EXISTS (
          SELECT 1
-         FROM public.upload_session_files usf
-         JOIN public.upload_sessions us ON us.id = usf.session_id
-         WHERE usf.status NOT IN ('aborted', 'rejected')
-           AND us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
-           AND public.docslurp_normalize_storage_key(usf.source_key) = norm_key
+         FROM (
+           SELECT usf.session_id
+           FROM public.upload_session_files usf
+           WHERE usf.status NOT IN ('aborted', 'rejected')
+             AND public.docslurp_normalize_storage_key(usf.source_key) = norm_key
+           OFFSET 0
+         ) usf
+         JOIN LATERAL (
+           SELECT us.org_id, us.status
+           FROM public.upload_sessions us
+           WHERE us.id = usf.session_id
+           OFFSET 0
+         ) us ON true
+         WHERE us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
            AND us.org_id IS NOT NULL
            AND us.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1
+         FROM (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND cardinality(pr.creation_source_keys) > 0
+             AND public.docslurp_normalized_key_array(pr.creation_source_keys) @> ARRAY[norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1
+         FROM (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND jsonb_typeof(pr.artifacts) = 'object'
+             AND pr.artifacts <> '{}'::jsonb
+             AND public.docslurp_normalized_artifact_uris(pr.artifacts) @> ARRAY[norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> p_org_id
        ) THEN
       RETURN false;
     END IF;
@@ -486,7 +536,10 @@ BEGIN
   END IF;
 
   IF OLD.artifacts_purged_at IS NOT NULL
-     OR (OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix)
+     OR NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
+     OR NEW.extract_id IS DISTINCT FROM OLD.extract_id
+     OR NEW.pipeline IS DISTINCT FROM OLD.pipeline
      OR NEW.org_id IS DISTINCT FROM OLD.org_id
      OR NEW.project_id IS DISTINCT FROM OLD.project_id
      OR NEW.user_id IS DISTINCT FROM OLD.user_id
@@ -498,22 +551,51 @@ BEGIN
     WHERE c.oid = 'public.project_runs'::regclass;
 
     IF NOT coalesce(is_table_owner, false) THEN
-      IF NEW.org_id IS DISTINCT FROM OLD.org_id
+      IF NEW.id IS DISTINCT FROM OLD.id
+         OR NEW.org_id IS DISTINCT FROM OLD.org_id
          OR NEW.project_id IS DISTINCT FROM OLD.project_id
          OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
-        RAISE EXCEPTION 'runtime role cannot mutate project_runs tenant ownership columns (org_id, project_id, user_id)'
+        RAISE EXCEPTION 'runtime role cannot mutate project_runs identity or tenant ownership columns (id, org_id, project_id, user_id)'
           USING ERRCODE = '55000';
       END IF;
-      -- Worker roles never write `creation_source_keys` (it is an API-written run-creation manifest);
-      -- freezing it unconditionally blocks cross-org indefinite retention holds.
-      IF NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys
-         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-        RAISE EXCEPTION 'worker role cannot mutate project_runs.creation_source_keys'
-          USING ERRCODE = '55000';
+      -- Worker roles never write `creation_source_keys`, `pipeline`, `storage_prefix`, or `extract_id`
+      -- (all are API-configured run properties); freezing them unconditionally blocks cross-org
+      -- retention holds, namespace redirection, and PII-policy bypass on unpurged runs.
+      IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        IF NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys THEN
+          RAISE EXCEPTION 'worker role cannot mutate project_runs.creation_source_keys'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NEW.pipeline IS DISTINCT FROM OLD.pipeline THEN
+          RAISE EXCEPTION 'worker role cannot mutate project_runs.pipeline'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix THEN
+          RAISE EXCEPTION 'worker role cannot mutate project_runs.storage_prefix'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NEW.extract_id IS DISTINCT FROM OLD.extract_id THEN
+          RAISE EXCEPTION 'worker role cannot mutate project_runs.extract_id'
+            USING ERRCODE = '55000';
+        END IF;
       END IF;
       IF OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix THEN
         RAISE EXCEPTION 'runtime role cannot mutate project_runs.storage_prefix once set'
           USING ERRCODE = '55000';
+      END IF;
+      IF OLD.storage_prefix IS NULL
+         AND NEW.storage_prefix IS NOT NULL
+         AND OLD.artifacts_purged_at IS NULL THEN
+        effective_org_id := coalesce(
+          NEW.org_id,
+          (SELECT p.org_id FROM public.projects p WHERE p.id = NEW.project_id)
+        );
+        IF NOT public.docslurp_storage_key_owned_by_org(
+          NEW.storage_prefix || '/x', effective_org_id, NEW.user_id, NEW.id, NULL
+        ) THEN
+          RAISE EXCEPTION 'project_runs.storage_prefix must belong to the run organization'
+            USING ERRCODE = '55000';
+        END IF;
       END IF;
       IF OLD.artifacts_purged_at IS NOT NULL THEN
         -- Once a run is marked artifact-purged, non-owner runtime roles cannot clear the marker,
@@ -526,6 +608,7 @@ BEGIN
            OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation
            OR NEW.artifacts IS DISTINCT FROM OLD.artifacts
            OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
+           OR NEW.extract_id IS DISTINCT FROM OLD.extract_id
            OR NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys
            OR NEW.control_state IS DISTINCT FROM OLD.control_state
            OR NEW.pipeline IS DISTINCT FROM OLD.pipeline THEN
@@ -880,6 +963,56 @@ CREATE INDEX IF NOT EXISTS project_run_stage_states_norm_uri_idx
 CREATE INDEX IF NOT EXISTS upload_session_files_norm_source_key_idx
   ON public.upload_session_files (public.docslurp_normalize_storage_key(source_key))
   WHERE status NOT IN ('aborted', 'rejected');
+--> statement-breakpoint
+-- Immutable normalized key-array helpers and partial GIN indexes so unpurged foreign-org
+-- `project_runs.creation_source_keys` and `project_runs.artifacts` probes execute in O(log N)
+-- via GIN Bitmap Index Scans instead of scanning all live runs per write.
+CREATE OR REPLACE FUNCTION public.docslurp_normalized_key_array(p_keys text[])
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+  SELECT coalesce(
+    array_agg(DISTINCT norm_k) FILTER (WHERE norm_k IS NOT NULL),
+    '{}'::text[]
+  )
+  FROM (
+    SELECT public.docslurp_normalize_storage_key(k) AS norm_k
+    FROM unnest(coalesce(p_keys, '{}'::text[])) AS k
+    WHERE k IS NOT NULL
+  ) s;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.docslurp_normalized_artifact_uris(p_artifacts jsonb)
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+  SELECT coalesce(
+    array_agg(DISTINCT norm_k) FILTER (WHERE norm_k IS NOT NULL),
+    '{}'::text[]
+  )
+  FROM (
+    SELECT public.docslurp_normalize_storage_key(a.val) AS norm_k
+    FROM jsonb_each_text(
+      CASE WHEN jsonb_typeof(p_artifacts) = 'object' THEN p_artifacts ELSE '{}'::jsonb END
+    ) AS a(key, val)
+    WHERE a.val IS NOT NULL
+      AND (a.val ~* '^s3://' OR position('/' in a.val) > 0)
+  ) s;
+$$;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS project_runs_live_creation_keys_gin_idx
+  ON public.project_runs USING gin (public.docslurp_normalized_key_array(creation_source_keys))
+  WHERE artifacts_purged_at IS NULL AND cardinality(creation_source_keys) > 0;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS project_runs_live_artifact_uris_gin_idx
+  ON public.project_runs USING gin (public.docslurp_normalized_artifact_uris(artifacts))
+  WHERE artifacts_purged_at IS NULL
+    AND jsonb_typeof(artifacts) = 'object'
+    AND artifacts <> '{}'::jsonb;
 --> statement-breakpoint
 -- Durable append-only ledger of artifact-purged / superseded-purged normalized source keys.
 -- Both runtime roles (docslurp_worker AND docslurp_app) have SELECT + INSERT only (never UPDATE
@@ -1238,35 +1371,12 @@ $$;
 -- (while the owning run/project/membership still exists), so offboarding and non-creator
 -- project deletions drain cleanly as `docslurp_worker` after supporting rows disappear,
 -- while direct worker forging, unverified legacy rows, or null-org prefix rows fail closed.
+-- Separately record `seg2_verified` ONLY when the second segment (run/session id) itself was
+-- affirmatively proven to belong to `org_id` at enqueue time, preventing circular self-verification
+-- of moved-user or backfilled shared-user prefixes.
 ALTER TABLE public.storage_cleanup_queue
-  ADD COLUMN IF NOT EXISTS prefix_authorized boolean NOT NULL DEFAULT false;
---> statement-breakpoint
--- Only backfill pre-existing rows whose root segment is affirmatively bound to `org_id`
--- by trusted database evidence; unverifiable legacy rows remain `prefix_authorized = false`
--- and replay preserves any previously rejected row.
-UPDATE public.storage_cleanup_queue q
-SET prefix_authorized = true
-WHERE q.kind = 'storage_prefix'
-  AND NOT q.prefix_authorized
-  AND q.org_id IS NOT NULL
-  AND length(btrim(q.org_id)) > 0
-  AND split_part(q.target, '/', 1) <> ''
-  AND public.docslurp_is_run_deletable_key(q.target || 'x')
-  AND (
-    (
-      split_part(q.target, '/', 1) = q.org_id
-      AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = q.org_id)
-    )
-    OR public.docslurp_user_belongs_to_org(split_part(q.target, '/', 1), q.org_id)
-    OR EXISTS (
-      SELECT 1 FROM public.project_runs r
-      WHERE r.org_id = q.org_id AND r.user_id = split_part(q.target, '/', 1)
-    )
-    OR EXISTS (
-      SELECT 1 FROM public.documents d
-      WHERE d.org_id = q.org_id AND d.user_id = split_part(q.target, '/', 1)
-    )
-  );
+  ADD COLUMN IF NOT EXISTS prefix_authorized boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS seg2_verified boolean NOT NULL DEFAULT false;
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_storage_prefix_queue_auth()
 RETURNS trigger
@@ -1277,7 +1387,9 @@ DECLARE
   is_table_owner boolean;
   is_worker_role boolean;
   target_root text;
+  target_seg2 text;
   root_verified boolean;
+  seg2_is_verified boolean;
 BEGIN
   IF TG_OP = 'INSERT' AND NEW.kind <> 'storage_prefix' THEN
     RETURN NEW;
@@ -1296,6 +1408,7 @@ BEGIN
     AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT');
 
   target_root := split_part(coalesce(NEW.target, ''), '/', 1);
+  target_seg2 := split_part(coalesce(NEW.target, ''), '/', 2);
   root_verified := NEW.kind = 'storage_prefix'
     AND NEW.org_id IS NOT NULL
     AND length(btrim(NEW.org_id)) > 0
@@ -1321,6 +1434,33 @@ BEGIN
       OR public.docslurp_storage_key_owned_by_org(NEW.target || 'x', NEW.org_id, NULL, NULL, NULL)
     );
 
+  seg2_is_verified := root_verified
+    AND target_seg2 <> ''
+    AND (
+      pg_trigger_depth() > 1
+      OR (
+        target_root = NEW.org_id
+        AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = NEW.org_id)
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.project_runs sr
+        LEFT JOIN public.projects sp ON sp.id = sr.project_id
+        WHERE sr.id = target_seg2 AND coalesce(sr.org_id, sp.org_id) = NEW.org_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.upload_sessions sus
+        WHERE sus.id = target_seg2 AND sus.org_id = NEW.org_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.run_artifact_cleanup_queue sracq
+        WHERE sracq.run_id = target_seg2 AND sracq.org_id = NEW.org_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.purged_source_keys spsk
+        WHERE spsk.source_run_id = target_seg2 AND spsk.org_id = NEW.org_id
+      )
+    );
+
   IF TG_OP = 'INSERT' THEN
     IF is_worker_role THEN
       IF pg_trigger_depth() <= 1 THEN
@@ -1338,8 +1478,10 @@ BEGIN
         WHERE left(coalesce(public.docslurp_normalize_storage_key(u), ''), length(NEW.target)) = NEW.target
       ), '{}'::text[]);
       NEW.prefix_authorized := true;
+      NEW.seg2_verified := seg2_is_verified;
     ELSE
       NEW.prefix_authorized := root_verified;
+      NEW.seg2_verified := seg2_is_verified;
     END IF;
     RETURN NEW;
   END IF;
@@ -1353,7 +1495,8 @@ BEGIN
          OR NEW.payload IS DISTINCT FROM OLD.payload
          OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
          OR NEW.reason IS DISTINCT FROM OLD.reason
-         OR NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized THEN
+         OR NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized
+         OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified THEN
         RAISE EXCEPTION 'worker role cannot mutate storage_prefix cleanup authorization fields'
           USING ERRCODE = '55000';
       END IF;
@@ -1371,12 +1514,14 @@ BEGIN
         ) merged
       ), '{}'::text[]);
       NEW.prefix_authorized := OLD.prefix_authorized OR root_verified;
+      NEW.seg2_verified := OLD.seg2_verified OR seg2_is_verified;
     END IF;
   ELSIF NEW.kind = 'storage_prefix'
     AND (NEW.org_id IS DISTINCT FROM OLD.org_id
       OR NEW.target IS DISTINCT FROM OLD.target
       OR OLD.kind IS DISTINCT FROM 'storage_prefix') THEN
     NEW.prefix_authorized := root_verified;
+    NEW.seg2_verified := seg2_is_verified;
   END IF;
 
   RETURN NEW;
@@ -1491,6 +1636,7 @@ BEGIN
                split_part(dk.norm_key, '/', 1) = 'extracts'
                AND split_part(dk.norm_key, '/', 2) = dk.org_id
                AND split_part(dk.norm_key, '/', 3) ~ '^ext_[0-9a-f]{32}$'
+               AND split_part(dk.norm_key, '/', 4) <> ''
              ) AS is_valid_extract
            FROM distinct_keys dk
            WHERE dk.norm_key IS NOT NULL
@@ -1617,6 +1763,7 @@ BEGIN
                           WHERE sscq.kind = 'storage_prefix'
                             AND sscq.target = ds.root_seg || '/' || ds.second_seg || '/'
                             AND sscq.org_id = ds.org_id
+                            AND sscq.seg2_verified = true
                         )
                         OR EXISTS (SELECT 1 FROM public.run_artifact_cleanup_queue sracq WHERE sracq.run_id = ds.second_seg AND sracq.org_id = ds.org_id)
                         OR EXISTS (SELECT 1 FROM public.purged_source_keys spsk WHERE spsk.source_run_id = ds.second_seg AND spsk.org_id = ds.org_id)
@@ -1694,10 +1841,54 @@ BEGIN
              AND public.docslurp_normalize_storage_key(usf.source_key) = uk.norm_key
            OFFSET 0
          ) usf
-         JOIN public.upload_sessions us ON us.id = usf.session_id
+         JOIN LATERAL (
+           SELECT us.org_id, us.status
+           FROM public.upload_sessions us
+           WHERE us.id = usf.session_id
+           OFFSET 0
+         ) us ON true
          WHERE us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
            AND us.org_id IS NOT NULL
            AND us.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND cardinality(pr.creation_source_keys) > 0
+             AND public.docslurp_normalized_key_array(pr.creation_source_keys) @> ARRAY[uk.norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND jsonb_typeof(pr.artifacts) = 'object'
+             AND pr.artifacts <> '{}'::jsonb
+             AND public.docslurp_normalized_artifact_uris(pr.artifacts) @> ARRAY[uk.norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> uk.org_id
          UNION ALL
          SELECT 1
          FROM unverified_keys uk
@@ -2109,6 +2300,7 @@ BEGIN
                split_part(dk.norm_key, '/', 1) = 'extracts'
                AND split_part(dk.norm_key, '/', 2) = dk.org_id
                AND split_part(dk.norm_key, '/', 3) ~ '^ext_[0-9a-f]{32}$'
+               AND split_part(dk.norm_key, '/', 4) <> ''
              ) AS is_valid_extract
            FROM distinct_keys dk
            WHERE dk.norm_key IS NOT NULL
@@ -2234,6 +2426,7 @@ BEGIN
                           WHERE sscq.kind = 'storage_prefix'
                             AND sscq.target = ds.root_seg || '/' || ds.second_seg || '/'
                             AND sscq.org_id = ds.org_id
+                            AND sscq.seg2_verified = true
                         )
                         OR EXISTS (SELECT 1 FROM public.run_artifact_cleanup_queue sracq WHERE sracq.run_id = ds.second_seg AND sracq.org_id = ds.org_id)
                         OR EXISTS (SELECT 1 FROM public.purged_source_keys spsk WHERE spsk.source_run_id = ds.second_seg AND spsk.org_id = ds.org_id)
@@ -2310,10 +2503,54 @@ BEGIN
              AND public.docslurp_normalize_storage_key(usf.source_key) = uk.norm_key
            OFFSET 0
          ) usf
-         JOIN public.upload_sessions us ON us.id = usf.session_id
+         JOIN LATERAL (
+           SELECT us.org_id, us.status
+           FROM public.upload_sessions us
+           WHERE us.id = usf.session_id
+           OFFSET 0
+         ) us ON true
          WHERE us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
            AND us.org_id IS NOT NULL
            AND us.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND cardinality(pr.creation_source_keys) > 0
+             AND public.docslurp_normalized_key_array(pr.creation_source_keys) @> ARRAY[uk.norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT pr.org_id, pr.project_id
+           FROM public.project_runs pr
+           WHERE pr.artifacts_purged_at IS NULL
+             AND jsonb_typeof(pr.artifacts) = 'object'
+             AND pr.artifacts <> '{}'::jsonb
+             AND public.docslurp_normalized_artifact_uris(pr.artifacts) @> ARRAY[uk.norm_key]
+           OFFSET 0
+         ) pr
+         LEFT JOIN LATERAL (
+           SELECT p.org_id
+           FROM public.projects p
+           WHERE p.id = pr.project_id
+           OFFSET 0
+         ) p ON pr.org_id IS NULL
+         WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
+           AND coalesce(pr.org_id, p.org_id) <> uk.org_id
          UNION ALL
          SELECT 1
          FROM unverified_keys uk
@@ -2902,6 +3139,63 @@ CREATE TABLE IF NOT EXISTS run_artifact_cleanup_queue (
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS run_artifact_cleanup_queue_due_idx
   ON run_artifact_cleanup_queue (not_before ASC, id ASC);
+--> statement-breakpoint
+-- Only backfill pre-existing `storage_prefix` rows after `run_artifact_cleanup_queue` exists so
+-- `docslurp_storage_key_owned_by_org` and positive `seg2` lookups run cleanly on fresh and replayed DBs.
+UPDATE public.storage_cleanup_queue q
+SET prefix_authorized = true,
+    seg2_verified = q.seg2_verified OR (
+      split_part(q.target, '/', 2) <> ''
+      AND (
+        (
+          split_part(q.target, '/', 1) = q.org_id
+          AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = q.org_id)
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.project_runs sr
+          LEFT JOIN public.projects sp ON sp.id = sr.project_id
+          WHERE sr.id = split_part(q.target, '/', 2)
+            AND coalesce(sr.org_id, sp.org_id) = q.org_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.upload_sessions sus
+          WHERE sus.id = split_part(q.target, '/', 2)
+            AND sus.org_id = q.org_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.run_artifact_cleanup_queue sracq
+          WHERE sracq.run_id = split_part(q.target, '/', 2)
+            AND sracq.org_id = q.org_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.purged_source_keys spsk
+          WHERE spsk.source_run_id = split_part(q.target, '/', 2)
+            AND spsk.org_id = q.org_id
+        )
+      )
+    )
+WHERE q.kind = 'storage_prefix'
+  AND NOT q.prefix_authorized
+  AND q.org_id IS NOT NULL
+  AND length(btrim(q.org_id)) > 0
+  AND split_part(q.target, '/', 1) <> ''
+  AND public.docslurp_is_run_deletable_key(q.target || 'x')
+  AND (
+    (
+      split_part(q.target, '/', 1) = q.org_id
+      AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = q.org_id)
+    )
+    OR public.docslurp_user_belongs_to_org(split_part(q.target, '/', 1), q.org_id)
+    OR EXISTS (
+      SELECT 1 FROM public.project_runs r
+      WHERE r.org_id = q.org_id AND r.user_id = split_part(q.target, '/', 1)
+    )
+    OR EXISTS (
+      SELECT 1 FROM public.documents d
+      WHERE d.org_id = q.org_id AND d.user_id = split_part(q.target, '/', 1)
+    )
+  )
+  AND public.docslurp_storage_key_owned_by_org(q.target || 'x', q.org_id, NULL, NULL, NULL);
 --> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_run_artifact_cleanup_queue_auth()
 RETURNS trigger
