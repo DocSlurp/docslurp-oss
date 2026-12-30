@@ -7,7 +7,7 @@ import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, leakedTextTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
-  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
+  placeFlattenedTables, reconcileTextLayerTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, uncroppableTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
@@ -707,5 +707,29 @@ describe("native table reconciliation safeguards", () => {
     expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: false, aligned: true })).toBeNull();
     expect(selectBornDigitalTableRegion(rotated, "", { textTables: false, aligned: false })).toBeNull();
     expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: true, aligned: true })?.source).toBe("text");
+  });
+});
+
+describe("native table barriers", () => {
+  const fragment = "<table><tr><td>GPU</td><td>East</td><td>4050</td><td>600</td></tr></table>";
+  const grid = "İ\n<table>\n<thead>\n<tr><th>Model</th><th>Location</th><th>Code</th><th>Quantity</th></tr>\n</thead>\n<tbody>\n" +
+    fragment.slice(7,-8) + "\n<tr><td>Jacket</td><td>West</td><td>4060</td><td>300</td></tr>\n</tbody>\n</table>";
+  it("never inserts a partial read within an existing grid", () => {
+    expect(replaceTextLayerTables(grid, [fragment])).toBe(grid);
+    for (const reads of [[grid.slice(2), fragment], [fragment, grid.slice(2)]]) {
+      expect(reconcileTextLayerTables(grid, reads).kept).not.toContain(fragment);
+      expect(replaceTextLayerTables(grid, reads).trim().replace(/\n+/g, "\n")).toBe(grid);
+    }
+    expect(placeFlattenedTables(grid, [fragment]).text).toContain(grid);
+  });
+  it("still replaces unrelated flat rows after a grid", () => {
+    const extra = "<table><tr><td>South</td><td>Shipment</td><td>8</td><td>900</td></tr></table>";
+    const text = replaceTextLayerTables(grid + "\n\nSouth Shipment 8 900", [extra]);
+    expect(text).toContain(grid);
+    expect(text).toContain(extra);
+    expect(text).not.toContain("South Shipment 8 900");
+    for (const pair of [[fragment, extra], [extra, fragment]]) {
+      expect(reconcileTextLayerTables(grid + "\n\nSouth Shipment 8 900", pair)).toEqual({ text, kept: [extra] });
+    }
   });
 });

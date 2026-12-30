@@ -1,3 +1,4 @@
+import { preserveNativeLabels } from "../lib/native-table-labels.js";
 /**
  * HTML tables in vision-model page transcriptions: read in the parser VM, validated and rendered on the host.
  *
@@ -891,10 +892,38 @@ export async function readVisionRegionTable(
   }
 }
 
+export function applyNativeLabels(
+  page: string, native: string[], reads: VisionRegionTable[], validated: Map<string, VisionTableRow[]>,
+): VisionRegionTable[] {
+  if (native.length > 8 || page.length > 200_000) return reads;
+  const original = new Set(native);
+  for (const source of validated.values()) {
+    const rendered = renderSections(source, false);
+    if (!("refused" in rendered)) original.add(rendered.markup);
+  }
+  return reads.map(read => {
+    if (original.has(read.markup)) return read;
+    let corrected: VisionTableRow[] | undefined;
+    for (const markup of native) {
+      const source = validated.get(markup);
+      if (!source) continue;
+      const preceding = page.slice(0, page.indexOf(markup)).trimEnd().split("\n").at(-1) ?? "";
+      const revised = preserveNativeLabels(read.rows, source, preceding);
+      if (revised === read.rows) continue;
+      if (corrected) return read;
+      corrected = revised;
+    }
+    if (!corrected) return read;
+    const rendered = renderSections(corrected, false);
+    return "refused" in rendered ? read : { ...read, rows: rendered.rows, markup: rendered.markup };
+  });
+}
+
 /** Normalize matching native grids once per distinct serialization, keeping duplicate occurrences.
- * Use the ordinary page batch limit and the same validated rows and renderer as region reads. */
+ * Strict region batches are bounded by input bytes and page count. */
 export async function normalizedNativeTables(
   candidates: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal,
+  validated?: Map<string, VisionTableRow[]>,
 ): Promise<string[]> {
   const distinct = [...new Set(candidates)];
   const normalized = new Map<string, string>();
@@ -931,7 +960,10 @@ export async function normalizedNativeTables(
         const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
           ({ ...cell, t: cleanCellText(cell.t) })) }));
         const rendered = renderSections(rows, false);
-        if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+        if (!("refused" in rendered)) {
+          normalized.set(text, rendered.markup);
+          validated?.set(text, rendered.rows);
+        }
       } catch (error) {
         if (!(error instanceof InvalidResult)) throw error;
       }
