@@ -481,28 +481,47 @@ export async function recordPostScanRunBriefCandidates(
                 and ps_scan.document_id = anc.id
                 and ps_scan.stage_name = 'pii-detect'
                 and ps_scan.status = 'completed'
+                and jsonb_typeof(ps_scan.stats) = 'object'
                 and ps_scan.stats->'blocked' = 'false'::jsonb
                 and ps_scan.stats->'redacted' = 'false'::jsonb
                 and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and (
-                  ps_scan.stats->>'withholding' = 'none'
+                and ps_scan.stats->>'withholding' = 'none'
+            )
+          )
+          -- Unconditional pii-detect stage conflict check: even when anc.metadata->'pii' is populated,
+          -- any non-completed or conflicting pii-detect stage row (blocked/redacted/reviewRequired/withheld page)
+          -- must reject the ancestor page.
+          or exists (
+            select 1
+            from document_run_stage_states ps_conflict
+            where ps_conflict.run_id = anc_run.id
+              and ps_conflict.document_id = anc.id
+              and ps_conflict.stage_name = 'pii-detect'
+              and (
+                ps_conflict.status <> 'completed'
+                or jsonb_typeof(ps_conflict.stats) is distinct from 'object'
+                or ps_conflict.stats->'blocked' is distinct from 'false'::jsonb
+                or ps_conflict.stats->'redacted' is distinct from 'false'::jsonb
+                or ps_conflict.stats->'reviewRequired' is distinct from 'false'::jsonb
+                or not (
+                  ps_conflict.stats->>'withholding' = 'none'
                   or (
-                    ps_scan.stats->>'withholding' = 'pages'
+                    ps_conflict.stats->>'withholding' = 'pages'
                     and jsonb_typeof(anc.metadata) = 'object'
                     and jsonb_typeof(anc.metadata->'pii') = 'object'
                     and anc.metadata->'pii'->>'scope' = 'pages'
-                    and jsonb_typeof(ps_scan.stats->'withheldPages') = 'array'
-                    and jsonb_array_length(ps_scan.stats->'withheldPages') > 0
+                    and jsonb_typeof(ps_conflict.stats->'withheldPages') = 'array'
+                    and jsonb_array_length(ps_conflict.stats->'withheldPages') > 0
                     and not exists (
                       select 1
-                      from jsonb_array_elements(ps_scan.stats->'withheldPages') as wp
+                      from jsonb_array_elements(ps_conflict.stats->'withheldPages') as wp
                       where jsonb_typeof(wp) is distinct from 'number'
                          or wp::text !~ '^[1-9][0-9]{0,8}$'
                          or (wp::text)::integer = p.page_number
                     )
                   )
                 )
-            )
+              )
           )
           -- Every deferred-mode ancestor hop must affirmatively prove ingest/full-index origin.
           or (
@@ -727,28 +746,47 @@ export async function recordReusedRunBriefCandidates(
                 and ps_scan.document_id = anc.id
                 and ps_scan.stage_name = 'pii-detect'
                 and ps_scan.status = 'completed'
+                and jsonb_typeof(ps_scan.stats) = 'object'
                 and ps_scan.stats->'blocked' = 'false'::jsonb
                 and ps_scan.stats->'redacted' = 'false'::jsonb
                 and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and (
-                  ps_scan.stats->>'withholding' = 'none'
+                and ps_scan.stats->>'withholding' = 'none'
+            )
+          )
+          -- Unconditional pii-detect stage conflict check: even when anc.metadata->'pii' is populated,
+          -- any non-completed or conflicting pii-detect stage row (blocked/redacted/reviewRequired/withheld page)
+          -- must reject the ancestor page.
+          or exists (
+            select 1
+            from document_run_stage_states ps_conflict
+            where ps_conflict.run_id = anc_run.id
+              and ps_conflict.document_id = anc.id
+              and ps_conflict.stage_name = 'pii-detect'
+              and (
+                ps_conflict.status <> 'completed'
+                or jsonb_typeof(ps_conflict.stats) is distinct from 'object'
+                or ps_conflict.stats->'blocked' is distinct from 'false'::jsonb
+                or ps_conflict.stats->'redacted' is distinct from 'false'::jsonb
+                or ps_conflict.stats->'reviewRequired' is distinct from 'false'::jsonb
+                or not (
+                  ps_conflict.stats->>'withholding' = 'none'
                   or (
-                    ps_scan.stats->>'withholding' = 'pages'
+                    ps_conflict.stats->>'withholding' = 'pages'
                     and jsonb_typeof(anc.metadata) = 'object'
                     and jsonb_typeof(anc.metadata->'pii') = 'object'
                     and anc.metadata->'pii'->>'scope' = 'pages'
-                    and jsonb_typeof(ps_scan.stats->'withheldPages') = 'array'
-                    and jsonb_array_length(ps_scan.stats->'withheldPages') > 0
+                    and jsonb_typeof(ps_conflict.stats->'withheldPages') = 'array'
+                    and jsonb_array_length(ps_conflict.stats->'withheldPages') > 0
                     and not exists (
                       select 1
-                      from jsonb_array_elements(ps_scan.stats->'withheldPages') as wp
+                      from jsonb_array_elements(ps_conflict.stats->'withheldPages') as wp
                       where jsonb_typeof(wp) is distinct from 'number'
                          or wp::text !~ '^[1-9][0-9]{0,8}$'
                          or (wp::text)::integer = p.page_number
                     )
                   )
                 )
-            )
+              )
           )
           or (
             coalesce(anc.indexing_mode, 'full') <> 'full'

@@ -20,7 +20,7 @@ import {
 } from "./run-brief-ledger.js";
 import { PostgresDocumentContent } from "./document-content.js";
 import { Maintenance } from "./maintenance.js";
-import { drainStorageCleanupQueue } from "./superseded-purge.js";
+import { drainDocumentCleanupQueue, drainStorageCleanupQueue, purgeSupersededDocuments } from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -1515,7 +1515,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`update documents set source_materialization_blocked = false where id = 'd_two_step'`),
-      ).rejects.toMatchObject({ code: "23514" });
+      ).rejects.toMatchObject({ code: "55000" });
     });
     // Mixed UPDATE with pre-existing live owner d_mix_live_owner -> ALLOWED!
     await sql`
@@ -1663,6 +1663,263 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
     );
     expect(reservedDeleted).toEqual([]);
+  }, 60_000);
+
+  it("Round 11 regressions: tombstoning on purged runs, reclaimReusedArtifacts live-ref protection, conflicting ancestor pii-detect, and worker org-membership / delete / unblock guards", async () => {
+    // 1. SQL vs TS fingerprint parity for omitted patterns vs explicit 9 defaults vs empty array.
+    const [fpRow] = await sql<{ omit: string; empty: string }[]>`
+      select
+        public.docslurp_run_brief_pii_policy_fingerprint('{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb) as omit,
+        public.docslurp_run_brief_pii_policy_fingerprint('{"piiPolicy":{"enabled":true,"action":"block_document","patterns":[]}}'::jsonb) as empty
+    `;
+    expect(fpRow!.omit).toBe(runBriefPiiPolicyFingerprint({ enabled: true, action: "block_document" }));
+    expect(fpRow!.empty).toBe(runBriefPiiPolicyFingerprint({ enabled: true, action: "block_document", patterns: [] }));
+    expect(fpRow!.omit).not.toBe(fpRow!.empty);
+
+    // 2. Architect R10-1: purgeSupersededDocuments can tombstone (purged_at: NULL -> NOT NULL) a doc on an artifact-purged run!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts_purged_at)
+      values
+        (100, 'r11_purged', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'g11p', now() - interval '7 days', now() - interval '1 day'),
+        (100, 'r11_new', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'g11n', now(), null)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, superseded_at, superseded_by_document_id, source_materialization_blocked)
+      values
+        ('d11_new', 'o1', 'u1', 'p_ret', 'r11_new', 'manifest.pdf', 'application/pdf', 'u1/r11_new/raw/manifest.pdf', 'completed', 1, null, null, false),
+        ('d11_old', 'o1', 'u1', 'p_ret', 'r11_purged', 'manifest.pdf', 'application/pdf', 'u1/r11_purged/raw/manifest.pdf', 'completed', 1, now() - interval '2 days', 'd11_new', true)
+    `;
+    const purgeRes = await purgeSupersededDocuments(
+      sql as never,
+      { bucket: "b", listKeys: async () => ({ keys: [], nextContinuationToken: undefined }), deleteKeys: async () => {} },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(purgeRes.failed).toBe(0);
+    expect(purgeRes.purged).toBeGreaterThanOrEqual(1);
+    const [tombstoned] = await sql<{ purged_at: Date | null }[]>`select purged_at from documents where id = 'd11_old'`;
+    expect(tombstoned?.purged_at).not.toBeNull();
+
+    // 3. Architect R10-2 & MEDIUM: reclaimReusedArtifacts respects live document_artifact_refs, and cleanDeletedDocuments defers listing-only holds.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d11_live_ref', 'o1', 'u1', 'p_ret', 'r11_new', 'live-ref.pdf', 'application/pdf', 'u1/r11_new/raw/live-ref.pdf', 'completed', 1)
+    `;
+    await sql`
+      insert into document_artifact_refs (document_id, run_id, slot, uri)
+      values ('d11_live_ref', 'r11_new', 'd11_live_ref:markdown', 's3://b/u1/r11_shared/md/shared.md')
+    `;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+      values ('d11_deleted_doc', 'o1', 'p_ret', 'u1', 'r11_deleted_run', null, false, false, '[]'::jsonb, array['s3://b/u1/r11_shared/md/shared.md'], '{}', now())
+    `;
+    const reclaimedDeleted: string[] = [];
+    const cleanRes = await drainDocumentCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async () => ({ keys: [] }),
+        deleteKeys: async (keys: string[]) => { reclaimedDeleted.push(...keys); },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(reclaimedDeleted).not.toContain("u1/r11_shared/md/shared.md");
+    expect(cleanRes.purged).toBe(1);
+
+    // 3b. Architect MEDIUM: listing-only temporary hold in cleanOneDocument returns "deferred" (not "cleaned")!
+    await sql`
+      insert into upload_sessions (id, org_id, user_id, status)
+      values ('us11_hold', 'o1', 'u1', 'uploading')
+    `;
+    await sql`
+      insert into upload_session_files (id, session_id, filename, mime_type, source_key, upload_mode, status)
+      values ('usf11_hold', 'us11_hold', 'held.pdf', 'application/pdf', 'u1/r11_new/markdown/d11_hold_doc.md', 'single', 'pending')
+    `;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+      values ('d11_hold_doc', 'o1', 'p_ret', 'u1', 'r11_new', null, false, false, '[]'::jsonb, '{}', '{}', now())
+    `;
+    const holdDeleted: string[] = [];
+    const holdCleanRes = await drainDocumentCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async () => ({ keys: ["u1/r11_new/markdown/d11_hold_doc.md"] }),
+        deleteKeys: async (keys: string[]) => { holdDeleted.push(...keys); },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(holdDeleted).toEqual([]);
+    expect(holdCleanRes.purged).toBe(0);
+    expect(holdCleanRes.deferred).toBeGreaterThanOrEqual(1);
+    const [stillQueued] = await sql<{ document_id: string }[]>`select document_id from document_cleanup_queue where document_id = 'd11_hold_doc'`;
+    expect(stillQueued?.document_id).toBe("d11_hold_doc");
+    await sql`delete from document_cleanup_queue where document_id = 'd11_hold_doc'`;
+    await sql`delete from upload_sessions where id = 'us11_hold'`;
+
+    // 4. Architect R10-3 & Adversarial R10-B3: conflicting ancestor pii-detect stage rejects page 1 even when anc.metadata.pii only lists page 2!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+      values
+        (100, 'r11_anc', 'o1', 'u1', 'p1', 'upload', 'completed', 'completed', '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":["ssn"]}}'::jsonb, 1, 'g11a'),
+        (100, 'r11_tgt', 'o1', 'u1', 'p1', 'upload', 'processing', 'page-index', '{}'::jsonb, 1, 'g11t')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata)
+      values
+        ('d11_anc', 'o1', 'u1', 'p1', 'r11_anc', 'anc.pdf', 'application/pdf', 'u1/r11_anc/raw/anc.pdf', 'completed', 2,
+         '{"pii":{"scope":"pages","withheldPages":[2],"blocked":false,"redacted":false,"reviewRequired":false}}'::jsonb),
+        ('d11_tgt', 'o1', 'u1', 'p1', 'r11_tgt', 'tgt.pdf', 'application/pdf', 'u1/r11_tgt/raw/tgt.pdf', 'processing', 2, '{}'::jsonb)
+    `;
+    await sql`update documents set reused_from_document_id = 'd11_anc' where id = 'd11_tgt'`;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, completed_at)
+      values
+        ('r11_anc', 'd11_anc', 'pii-detect', 'completed', 1, '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"pages","withheldPages":[1]}'::jsonb, now(), now()),
+        ('r11_tgt', 'd11_tgt', 'page-index', 'completed', 1, '{"reused":true}'::jsonb, now(), now())
+    `;
+    await sql`
+      insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values
+        ('d11_anc-p1', 'd11_anc', 'r11_anc', 'u1', 1, 'MVIDIA confidential ancestor page 1', 6),
+        ('d11_tgt-p1', 'd11_tgt', 'r11_tgt', 'u1', 1, 'MVIDIA confidential ancestor page 1', 6)
+    `;
+    await sql`
+      insert into project_run_briefs (run_id, org_id, project_id, execution_generation, enrolled)
+      values ('r11_tgt', 'o1', 'p1', 'g11t', true)
+    `;
+    const reusedConflict = await recordReusedRunBriefCandidates(sql as never, {
+      orgId: "o1",
+      runId: "r11_tgt",
+      executionGeneration: "g11t",
+      targetDocumentIds: ["d11_tgt"],
+      policyFingerprint: runBriefPiiPolicyFingerprint({ enabled: false }),
+      piiProof: { mode: "none", scanToken: null, coverageType: "no_policy", clearedAt: new Date().toISOString() },
+    });
+    expect(reusedConflict).toBe(false);
+
+    // 5. Adversarial R10-M1: page-index status = 'queued' with started_at = null & attempts = 1 is enforced for pii_basis!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+      values (100, 'r11_q', 'o1', 'u1', 'p1', 'upload', 'processing', 'page-index', '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":["ssn"]}}'::jsonb, 1, 'g11q')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, pii_epoch)
+      values ('d11_q', 'o1', 'u1', 'p1', 'r11_q', 'q.pdf', 'application/pdf', 'u1/r11_q/raw/q.pdf', 'processing', 1, 'tok11')
+    `;
+    await sql`
+      insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values ('d11_q-p1', 'd11_q', 'r11_q', 'u1', 1, 'Queued page-index text', 4)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, attempt_token, started_at, completed_at)
+      values ('r11_q', 'd11_q', 'pii-detect', 'completed', 1, '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"none"}'::jsonb, 'tok11', now(), now())
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, pii_basis, started_at)
+      values ('r11_q', 'd11_q', 'page-index', 'queued', 1, '{}'::jsonb, 'pre:tok11', null)
+    `;
+    await sql`
+      insert into project_run_briefs (run_id, org_id, project_id, execution_generation, enrolled)
+      values ('r11_q', 'o1', 'p1', 'g11q', true)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r11_q', 'g11q', 'd11_q', 1, 'd11_q-p1', 1,
+            ${runBriefTextSha256("Queued page-index text")}, 0, ${runBriefPiiPolicyFingerprint({ enabled: true, action: "block_indexing", patterns: ["ssn"] })},
+            '{"mode":"pii-detect","scanToken":"tok11","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/in-flight page-index pii_basis/) });
+    });
+
+    // 6. Adversarial R10-B1 & R10-B2: worker cannot forge project_runs.user_id to another org's user,
+    //    cannot unblock detached source_materialization_blocked doc, and cannot DELETE a blocked doc.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, source_materialization_blocked)
+      values ('d11_det_blk', 'o1', 'u1', 'p_ret', null, 'det-blk.pdf', 'application/pdf', 'u1/det/raw/blk.pdf', 'completed', 1, true)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+          values (100, 'r11_forged_u', 'o1', 'u2', 'p1', 'upload', 'completed', 'completed', '{}', 0, 'gfu')
+        `),
+      ).rejects.toMatchObject({ code: "55000", message: expect.stringMatching(/user_id outside org_id/) });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_runs set user_id = 'u2' where id = 'r11_new'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update organizations set created_by_user_id = 'u2' where id = 'o1'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update projects set user_id = 'u2' where id = 'p_ret'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set purged_at = now(), source_materialization_blocked = false where id = 'd11_det_blk'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          delete from documents where id = 'd11_det_blk'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // 7. Adversarial R10-B1: storage_prefix rejects forged roots (backups/prod/, u2/r_fake/), cross-run sibling URIs, and protects upload_cleanup_owners!
+    await sql`
+      insert into upload_sessions (id, org_id, user_id, status)
+      values ('us11_sealed', 'o1', 'u1', 'ingesting')
+    `;
+    await sql`
+      insert into upload_session_files (id, session_id, filename, mime_type, source_key, upload_mode, status)
+      values ('usf11_sealed', 'us11_sealed', 'held-upload.pdf', 'application/pdf', 'u1/r11_pfx/raw/orig-upload.pdf', 'single', 'pending')
+    `;
+    await sql`
+      insert into upload_cleanup_owners (original_key, sealed_key, org_id)
+      values ('u1/r11_pfx/raw/orig-upload.pdf', 'u1/r11_pfx/raw/sealed-held-upload.pdf', 'o1')
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values
+        ('storage_prefix', 'o1', 'backups/prod/', '{"projectId":"p_ret"}'::jsonb, array['backups/prod/dump.sql'], 'run_deleted', now()),
+        ('storage_prefix', 'o1', 'u2/r_fake/', '{"projectId":"p_ret"}'::jsonb, array['u2/r_fake/secret.pdf'], 'run_deleted', now()),
+        ('storage_prefix', 'o1', 'u1/r11_pfx/', '{"projectId":"p_ret"}'::jsonb, array['s3://b/u1/sibling/other.md', 's3://b/u1/r11_pfx/raw/sealed-held-upload.pdf'], 'run_deleted', now())
+    `;
+    const pfxR11Deleted: string[] = [];
+    let r11PfxKeys = ["u1/r11_pfx/raw/sealed-held-upload.pdf", "u1/r11_pfx/raw/safe.pdf"];
+    const pfxR11Res = await drainStorageCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async ({ prefix }: { prefix: string }) => ({
+          keys: prefix === "u1/r11_pfx/" ? [...r11PfxKeys] : [`${prefix}should-not-delete.bin`],
+        }),
+        deleteKeys: async (keys: string[]) => {
+          pfxR11Deleted.push(...keys);
+          r11PfxKeys = r11PfxKeys.filter((k) => !keys.includes(k));
+        },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(pfxR11Deleted).toEqual(["u1/r11_pfx/raw/safe.pdf"]);
+    expect(r11PfxKeys).toEqual(["u1/r11_pfx/raw/sealed-held-upload.pdf"]);
+    expect(pfxR11Res.failed).toBe(2);
+    expect(pfxR11Res.deferred).toBe(1);
+    await sql`delete from upload_sessions where id = 'us11_sealed'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

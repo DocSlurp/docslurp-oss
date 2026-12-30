@@ -1,6 +1,127 @@
 -- Adaptive upload brief state, bounded per-doc candidate deltas, non-cascading
 -- provider attempt accounting journal, retention purge fences,
 -- and database-enforced worker/tenant/PII integrity triggers.
+-- SECURITY INVOKER membership check allowing triggers and cleanup drainers (including worker roles
+-- without direct SELECT on `org_memberships`) to verify whether a user ID belongs to an organization
+-- without adding any new SECURITY DEFINER function outside Release N-1's runtime allowlist.
+-- Workers are prevented by triggers below from mutating organizations.created_by_user_id,
+-- projects.(org_id, user_id), or project_runs.(org_id, project_id, user_id), and upload_sessions
+-- is SELECT-only for workers.
+CREATE OR REPLACE FUNCTION public.docslurp_user_belongs_to_org(p_user_id text, p_org_id text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF p_user_id IS NULL OR p_org_id IS NULL OR p_user_id = '' OR p_org_id = '' THEN
+    RETURN false;
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM public.organizations o
+    WHERE o.id = p_org_id
+      AND o.created_by_user_id = p_user_id
+  ) OR EXISTS (
+    SELECT 1
+    FROM public.projects p
+    WHERE p.org_id = p_org_id
+      AND p.user_id = p_user_id
+  ) OR EXISTS (
+    SELECT 1
+    FROM public.upload_sessions us
+    WHERE us.org_id = p_org_id
+      AND us.user_id = p_user_id
+  ) THEN
+    RETURN true;
+  END IF;
+  IF has_table_privilege(current_user, 'public.org_memberships', 'SELECT') THEN
+    RETURN EXISTS (
+      SELECT 1
+      FROM public.org_memberships m
+      WHERE m.org_id = p_org_id
+        AND m.user_id = p_user_id
+    );
+  END IF;
+  RETURN false;
+END;
+$$;
+--> statement-breakpoint
+-- Freeze organizations.created_by_user_id and projects.(org_id, user_id) against worker role mutations
+-- so a compromised worker cannot forge org-membership roots.
+CREATE OR REPLACE FUNCTION public.enforce_org_owner_immutable_for_worker()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF NEW.created_by_user_id IS DISTINCT FROM OLD.created_by_user_id THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.organizations'::regclass;
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+      RAISE EXCEPTION 'worker role cannot mutate organizations.created_by_user_id'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.enforce_project_owner_immutable_for_worker()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.projects'::regclass;
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+      RAISE EXCEPTION 'worker role cannot mutate projects tenant ownership columns (org_id, user_id)'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_org_owner_immutable_for_worker'
+      AND tgrelid = 'public.organizations'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_org_owner_immutable_for_worker
+      BEFORE UPDATE ON public.organizations
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_org_owner_immutable_for_worker();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_project_owner_immutable_for_worker'
+      AND tgrelid = 'public.projects'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_project_owner_immutable_for_worker
+      BEFORE UPDATE ON public.projects
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_project_owner_immutable_for_worker();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_purged_run_no_revive()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -18,7 +139,11 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  IF OLD.artifacts_purged_at IS NOT NULL OR (OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix) THEN
+  IF OLD.artifacts_purged_at IS NOT NULL
+     OR (OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix)
+     OR NEW.org_id IS DISTINCT FROM OLD.org_id
+     OR NEW.project_id IS DISTINCT FROM OLD.project_id
+     OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -26,6 +151,12 @@ BEGIN
     WHERE c.oid = 'public.project_runs'::regclass;
 
     IF NOT coalesce(is_table_owner, false) THEN
+      IF NEW.org_id IS DISTINCT FROM OLD.org_id
+         OR NEW.project_id IS DISTINCT FROM OLD.project_id
+         OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+        RAISE EXCEPTION 'runtime role cannot mutate project_runs tenant ownership columns (org_id, project_id, user_id)'
+          USING ERRCODE = '55000';
+      END IF;
       IF OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix THEN
         RAISE EXCEPTION 'runtime role cannot mutate project_runs.storage_prefix once set'
           USING ERRCODE = '55000';
@@ -42,9 +173,6 @@ BEGIN
            OR NEW.artifacts IS DISTINCT FROM OLD.artifacts
            OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
            OR NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys
-           OR NEW.org_id IS DISTINCT FROM OLD.org_id
-           OR NEW.project_id IS DISTINCT FROM OLD.project_id
-           OR NEW.user_id IS DISTINCT FROM OLD.user_id
            OR NEW.control_state IS DISTINCT FROM OLD.control_state
            OR NEW.pipeline IS DISTINCT FROM OLD.pipeline THEN
           RAISE EXCEPTION 'cannot revive, mutate artifacts/scope, or rotate an artifact-purged project_runs row'
@@ -71,15 +199,29 @@ AS $$
 DECLARE
   is_table_owner boolean;
 BEGIN
-  IF NEW.artifacts_purged_at IS NOT NULL THEN
+  IF NEW.artifacts_purged_at IS NOT NULL OR (NEW.org_id IS NOT NULL AND NEW.user_id IS NOT NULL) THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
     WHERE c.oid = 'public.project_runs'::regclass;
     IF NOT coalesce(is_table_owner, false) THEN
-      RAISE EXCEPTION 'runtime role cannot insert a pre-purged project_runs row'
-        USING ERRCODE = '55000';
+      IF NEW.artifacts_purged_at IS NOT NULL THEN
+        RAISE EXCEPTION 'runtime role cannot insert a pre-purged project_runs row'
+          USING ERRCODE = '55000';
+      END IF;
+      -- Worker roles (denied project_run_brief_attempts SELECT) cannot forge a run attributed to a user outside org_id.
+      IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+         AND NOT public.docslurp_user_belongs_to_org(NEW.user_id, NEW.org_id)
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.project_runs er
+           WHERE er.org_id = NEW.org_id
+             AND er.user_id = NEW.user_id
+         ) THEN
+        RAISE EXCEPTION 'worker role cannot insert project_runs row with user_id outside org_id'
+          USING ERRCODE = '55000';
+      END IF;
     END IF;
   END IF;
   RETURN NEW;
@@ -506,16 +648,37 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  -- Block non-owners from detaching, attaching, unblocking, unpurging, or mutating keys on any document
-  -- whose OLD or NEW run is already artifact-purged, and block non-owner `purged_at: NOT NULL -> NULL` clears.
+  -- Block non-owners from detaching, attaching, unblocking, or mutating keys on any document
+  -- whose OLD or NEW run is already artifact-purged (while permitting legitimate one-way
+  -- `purged_at: NULL -> NOT NULL` tombstoning by superseded-version purge when run, keys, and
+  -- blocking state remain unchanged). Also unconditionally forbid non-owner `purged_at` clears
+  -- and `source_materialization_blocked: true -> false` clears using O(N) `INTERSECT`.
   IF NOT coalesce(is_table_owner, false) THEN
+    IF EXISTS (
+      SELECT o.id FROM old_rows o WHERE o.purged_at IS NOT NULL
+      INTERSECT
+      SELECT n.id FROM new_rows n WHERE n.purged_at IS NULL
+    ) THEN
+      RAISE EXCEPTION 'runtime role cannot clear documents.purged_at once set'
+        USING ERRCODE = '23514';
+    END IF;
+
+    IF EXISTS (
+      SELECT o.id FROM old_rows o WHERE o.source_materialization_blocked
+      INTERSECT
+      SELECT n.id FROM new_rows n WHERE NOT n.source_materialization_blocked
+    ) THEN
+      RAISE EXCEPTION 'runtime role cannot clear documents.source_materialization_blocked once set'
+        USING ERRCODE = '55000';
+    END IF;
+
     IF EXISTS (
       SELECT 1
       FROM (
-        SELECT n.id, n.run_id, n.source_key, n.parse_source_key, n.source_materialization_blocked, n.purged_at
+        SELECT n.id, n.run_id, n.source_key, n.parse_source_key, n.source_materialization_blocked
         FROM new_rows n
         EXCEPT
-        SELECT o.id, o.run_id, o.source_key, o.parse_source_key, o.source_materialization_blocked, o.purged_at
+        SELECT o.id, o.run_id, o.source_key, o.parse_source_key, o.source_materialization_blocked
         FROM old_rows o
       ) ch
       JOIN public.project_runs r ON r.id = ch.run_id
@@ -523,10 +686,10 @@ BEGIN
     ) OR EXISTS (
       SELECT 1
       FROM (
-        SELECT o.id, o.run_id, o.source_key, o.parse_source_key, o.source_materialization_blocked, o.purged_at
+        SELECT o.id, o.run_id, o.source_key, o.parse_source_key, o.source_materialization_blocked
         FROM old_rows o
         EXCEPT
-        SELECT n.id, n.run_id, n.source_key, n.parse_source_key, n.source_materialization_blocked, n.purged_at
+        SELECT n.id, n.run_id, n.source_key, n.parse_source_key, n.source_materialization_blocked
         FROM new_rows n
       ) ch_old
       JOIN public.project_runs r ON r.id = ch_old.run_id
@@ -534,17 +697,6 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'runtime role cannot attach, detach, unblock, or mutate document keys on an artifact-purged run'
         USING ERRCODE = '55000';
-    END IF;
-
-    IF EXISTS (
-      SELECT 1
-      FROM old_rows o
-      JOIN new_rows n ON n.id = o.id
-      WHERE o.purged_at IS NOT NULL
-        AND n.purged_at IS NULL
-    ) THEN
-      RAISE EXCEPTION 'runtime role cannot clear documents.purged_at once set'
-        USING ERRCODE = '23514';
     END IF;
   END IF;
 
@@ -808,6 +960,51 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- Prevent worker roles from deleting blocked or artifact-purged documents to erase purge evidence
+-- before cloning their purged source keys (`DELETE`-then-clone). Table owner cascades and API-role
+-- project/org deletions remain permitted.
+CREATE OR REPLACE FUNCTION public.enforce_purged_document_no_worker_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF OLD.source_materialization_blocked
+     OR (OLD.run_id IS NOT NULL AND EXISTS (
+       SELECT 1 FROM public.project_runs r WHERE r.id = OLD.run_id AND r.artifacts_purged_at IS NOT NULL
+     )) THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.documents'::regclass;
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+      RAISE EXCEPTION 'worker role cannot delete a source-blocked or artifact-purged document'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_purged_document_no_worker_delete'
+      AND tgrelid = 'public.documents'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_purged_document_no_worker_delete
+      BEFORE DELETE ON public.documents
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_purged_document_no_worker_delete();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
 -- Dedicated, DB-authorized manifest queue for single-transaction artifact retention recovery and
 -- temporary upload/creation holds. Survives run deletion (no ON DELETE CASCADE) and stays completely
 -- separate from legacy `storage_cleanup_queue` so older release drainers never touch or exhaust it.
@@ -858,25 +1055,48 @@ BEGIN
     END IF;
 
     -- Every authorized key must pass segment-level safety, reserved-namespace, AND positive
-    -- run/tenant namespace prefix checks (rejecting cross-org or unrelated top-level prefixes).
+    -- verified org-membership namespace checks (rejecting cross-org users even if forged on worker-writable rows).
     IF EXISTS (
       WITH allowed_roots AS (
-        SELECT run_user_id AS root
-        UNION
         SELECT NEW.org_id AS root
         UNION
-        SELECT d.user_id AS root
+        -- run_user_id is trustworthy because workers cannot mutate project_runs.user_id or insert
+        -- project_runs with an unverified user_id.
+        SELECT run_user_id AS root
+        WHERE run_user_id IS NOT NULL AND length(btrim(run_user_id)) > 0
+        UNION
+        SELECT o.created_by_user_id AS root
+        FROM public.organizations o
+        WHERE o.id = NEW.org_id AND o.created_by_user_id IS NOT NULL
+        UNION
+        SELECT p.user_id AS root
+        FROM public.projects p
+        WHERE p.id = NEW.project_id AND p.org_id = NEW.org_id AND p.user_id IS NOT NULL
+        UNION
+        SELECT DISTINCT d.user_id AS root
         FROM public.documents d
         WHERE d.run_id = NEW.run_id
           AND d.org_id = NEW.org_id
           AND d.user_id IS NOT NULL
+          AND public.docslurp_user_belongs_to_org(d.user_id, NEW.org_id)
       )
       SELECT 1
       FROM unnest(NEW.authorized_keys) AS k(val)
       WHERE NOT public.docslurp_is_run_deletable_key(k.val)
-         OR NOT (
-           (run_storage_prefix IS NOT NULL AND run_storage_prefix <> '' AND left(k.val, length(run_storage_prefix) + 1) = run_storage_prefix || '/')
-           OR EXISTS (SELECT 1 FROM allowed_roots ar WHERE ar.root = split_part(k.val, '/', 1))
+         OR NOT EXISTS (
+           SELECT 1
+           FROM allowed_roots ar
+           WHERE ar.root = split_part(k.val, '/', 1)
+         )
+         OR (
+           run_storage_prefix IS NOT NULL
+           AND run_storage_prefix <> ''
+           AND left(k.val, length(run_storage_prefix) + 1) = run_storage_prefix || '/'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM allowed_roots ar
+             WHERE ar.root = split_part(run_storage_prefix, '/', 1)
+           )
          )
     ) THEN
       RAISE EXCEPTION 'run_artifact_cleanup_queue authorized_keys must contain safe tenant-scoped normalized relative keys'
@@ -1135,8 +1355,10 @@ IMMUTABLE
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
+  default_patterns constant jsonb := '["ssn","credit-card","openai-api-key","anthropic-api-key","github-token","generic-api-key","aws-access-key","stripe-api-key","private-key"]'::jsonb;
   pol jsonb;
   act text;
+  pat_arr jsonb;
   pats text;
   allows text;
   canonical text;
@@ -1144,12 +1366,13 @@ BEGIN
   pol := CASE WHEN jsonb_typeof(p_pipeline) = 'object' THEN p_pipeline->'piiPolicy' ELSE NULL END;
   IF jsonb_typeof(pol) = 'object' AND pol->'enabled' = 'true'::jsonb THEN
     act := CASE WHEN jsonb_typeof(pol->'action') = 'string' THEN pol->>'action' ELSE 'block_document' END;
-    IF jsonb_typeof(pol->'patterns') = 'array' THEN
+    pat_arr := CASE WHEN pol ? 'patterns' THEN pol->'patterns' ELSE default_patterns END;
+    IF jsonb_typeof(pat_arr) = 'array' THEN
       SELECT coalesce(string_agg(to_json(val)::text, ',' ORDER BY val COLLATE "C"), '')
         INTO pats
       FROM (
         SELECT DISTINCT (elem #>> '{}') AS val
-        FROM jsonb_array_elements(pol->'patterns') AS elem
+        FROM jsonb_array_elements(pat_arr) AS elem
         WHERE jsonb_typeof(elem) = 'string'
       ) s;
     ELSE
@@ -1626,7 +1849,7 @@ BEGIN
         AND pi.stage_name = 'page-index'
         AND (
           pi.status = 'processing'
-          OR (pi.status = 'queued' AND pi.attempts > 0 AND pi.started_at IS NOT NULL)
+          OR (pi.status = 'queued' AND pi.attempts > 0)
         )
         AND pi.pii_basis IS DISTINCT FROM proof_token
     ) THEN

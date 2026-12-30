@@ -170,8 +170,27 @@ describe("run-brief shared schemas", () => {
       allowlistPatterns: ["a", "b"],
     });
     const fpOff = runBriefPiiPolicyFingerprint({ enabled: false, action: "block_document", patterns: ["ssn"] });
+    const fpOmitted = runBriefPiiPolicyFingerprint({ enabled: true, action: "block_document" });
+    const fpExplicitDefaults = runBriefPiiPolicyFingerprint({
+      enabled: true,
+      action: "block_document",
+      patterns: [
+        "ssn",
+        "credit-card",
+        "openai-api-key",
+        "anthropic-api-key",
+        "github-token",
+        "generic-api-key",
+        "aws-access-key",
+        "stripe-api-key",
+        "private-key",
+      ],
+    });
+    const fpEmpty = runBriefPiiPolicyFingerprint({ enabled: true, action: "block_document", patterns: [] });
     expect(fpA).toBe(fpB);
     expect(fpA).not.toBe(fpOff);
+    expect(fpOmitted).toBe(fpExplicitDefaults);
+    expect(fpOmitted).not.toBe(fpEmpty);
     expect(runBriefTextSha256("MVIDIA GPU order #42")).toMatch(/^[a-f0-9]{64}$/);
   });
 });

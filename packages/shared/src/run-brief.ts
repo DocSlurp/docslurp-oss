@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { sha256Hex } from "./hash.js";
-import type { PiiPolicy } from "./pii.js";
+import { piiPolicySchema, type PiiPolicy } from "./pii.js";
 
 /** Dedicated Postgres LISTEN/NOTIFY channel for coalesced brief queue wakes. */
 export const RUN_BRIEF_NOTIFY_CHANNEL = "brief_queue";
@@ -298,18 +298,24 @@ function compareUtf8Bytes(a: string, b: string): number {
   return ab.length - bb.length;
 }
 
+const DEFAULT_PII_FINGERPRINT_PATTERNS: readonly string[] = piiPolicySchema.parse({}).patterns;
+
 /** Deterministic canonical PII policy fingerprint shared by worker candidates and API verification. */
 export function runBriefPiiPolicyFingerprint(
   policy: Partial<PiiPolicy> | null | undefined,
 ): string {
   const enabled = policy?.enabled === true;
+  const rawPatterns =
+    policy && policy.patterns !== undefined
+      ? (policy.patterns as readonly unknown[])
+      : DEFAULT_PII_FINGERPRINT_PATTERNS;
   const canonical = enabled
     ? {
         enabled: true,
         action: typeof policy.action === "string" ? policy.action : "block_document",
         patterns: [
           ...new Set(
-            ((policy.patterns as readonly unknown[] | undefined) ?? []).filter(
+            (Array.isArray(rawPatterns) ? rawPatterns : []).filter(
               (p): p is string => typeof p === "string",
             ),
           ),
