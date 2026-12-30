@@ -2716,6 +2716,228 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(oldLegRow?.purged_at).not.toBeNull();
     await sql`delete from documents where id in ('new17_leg', 'old17_leg')`;
     await sql`delete from document_cleanup_queue where document_id in ('new17_leg', 'old17_leg')`;
+
+    // 7g. Round 18 regressions (Architect R17 #1/#2 + Adversarial R17-B1/B2/B3):
+    //     - Architect R17 #1: purgeSupersededDocuments defers when an artifact is temporarily held (creation_source_keys),
+    //       leaving purged_at NULL, and deletes it once on the follow-up sweep after the hold clears.
+    //     - Architect R17 #2 / R17-M1: Underscore in excludeDocumentId does NOT wildcard-match another doc's key in project_runs.artifacts.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, superseded_at)
+      values
+        ('old18_hold', 'o1', 'u1', 'p1', 'r_done', 'hold.pdf', 'application/pdf', 'u1/r_done/raw/shared-18.pdf', 'completed', 1, now() - interval '1 day'),
+        ('new18_hold', 'o1', 'u1', 'p1', 'r1', 'hold.pdf', 'application/pdf', 'u1/r_done/raw/shared-18.pdf', 'completed', 1, null)
+    `;
+    await sql`update documents set superseded_by_document_id = 'new18_hold' where id = 'old18_hold'`;
+    await sql`update documents set reindex_of = 'old18_hold' where id = 'new18_hold'`;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri)
+      values ('r_done', 'old18_hold', 'extract-markdown', 'completed', 1, 's3://b/u1/r_done/md/old18_hold.md')
+    `;
+    await sql`
+      update project_runs
+      set creation_source_keys = array['u1/r_done/md/old18_hold.md'],
+          artifacts = '{"old18Xhold:markdown": "s3://b/u1/r_done/md/old18Xhold.md"}'::jsonb
+      where id = 'r1'
+    `;
+    const r18HoldDeleted1: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const holdRes1 = await purgeSupersededDocuments(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: ["u1/r_done/md/old18_hold.md", "u1/r_done/md/old18Xhold.md"] }),
+          deleteKeys: async (keys: string[]) => { r18HoldDeleted1.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+      expect(holdRes1.deferred).toBeGreaterThanOrEqual(1);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r18HoldDeleted1).not.toContain("u1/r_done/md/old18_hold.md");
+    expect(r18HoldDeleted1).not.toContain("u1/r_done/md/old18Xhold.md");
+    const [holdRow1] = await sql<{ purged_at: string | null }[]>`select purged_at from documents where id = 'old18_hold'`;
+    expect(holdRow1?.purged_at).toBeNull();
+
+    // Release temporary hold (keep map-only old18Xhold:markdown protected in r1.artifacts) -> sweep 2 deletes ONLY old18_hold.md.
+    await sql`update project_runs set creation_source_keys = '{}'::text[] where id = 'r1'`;
+    const r18HoldDeleted2: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const holdRes2 = await purgeSupersededDocuments(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: ["u1/r_done/md/old18_hold.md", "u1/r_done/md/old18Xhold.md"] }),
+          deleteKeys: async (keys: string[]) => { r18HoldDeleted2.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+      expect(holdRes2.purged).toBeGreaterThanOrEqual(1);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r18HoldDeleted2).toContain("u1/r_done/md/old18_hold.md");
+    expect(r18HoldDeleted2).not.toContain("u1/r_done/md/old18Xhold.md");
+    expect(r18HoldDeleted2).not.toContain("u1/r_done/raw/shared-18.pdf");
+    const [holdRow2] = await sql<{ purged_at: string | null }[]>`select purged_at from documents where id = 'old18_hold'`;
+    expect(holdRow2?.purged_at).not.toBeNull();
+    await sql`update project_runs set artifacts = '{}'::jsonb where id = 'r1'`;
+    await sql`delete from documents where id in ('new18_hold', 'old18_hold')`;
+    await sql`delete from document_cleanup_queue where document_id in ('new18_hold', 'old18_hold')`;
+
+    // R17-B1: Authoritative extracts/<orgId>/ext_<32hex>/... and deleted-run seg2 delete cleanly despite Org 2 doc id collision.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d18_collide', 'o2', 'u2', 'p2', 'r_other', 'collide.pdf', 'application/pdf', 'u2/r_other/raw/collide.pdf', 'completed', 1)
+    `;
+    await sql`
+      insert into project_runs (
+        id, org_id, user_id, project_id, kind, status, stage, execution_generation,
+        artifacts, artifacts_purged_at
+      ) values (
+        'r18_o1_del', 'o1', 'u1', 'p12_ret', 'ingest', 'completed', 'completed', 'gen-18-del',
+        '{"d18_collide:markdown": "s3://b/u1/r18_o1_del/md/d18_collide.md"}'::jsonb,
+        now()
+      )
+    `;
+    await sql`
+      insert into run_artifact_cleanup_queue (org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, not_before)
+      values (
+        'o1', 'p12_ret', 'r18_o1_del', 'b',
+        array['u1/r18_o1_del/md/d18_collide.md'],
+        array['u1/r18_o1_del/md/d18_collide.md'],
+        now()
+      )
+    `;
+    // Simulate run deletion after enqueue so project_runs row no longer exists when drainRunArtifactCleanupQueue runs.
+    await sql`delete from project_runs where id = 'r18_o1_del'`;
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values (
+        'd18_ext_doc', 'o1', 'p12_ret', 'u1', 'r1', null,
+        false, false, '[]'::jsonb,
+        array['s3://b/extracts/o1/ext_0123456789abcdef0123456789abcdef/pages/d18_ext_doc/d18_collide.json'],
+        '{}', now()
+      )
+    `;
+    const r18B1Deleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainRunArtifactCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r18B1Deleted.push(...keys); },
+        },
+        { batchSize: 10 },
+      );
+      await drainDocumentCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r18B1Deleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r18B1Deleted).toContain("u1/r18_o1_del/md/d18_collide.md");
+    expect(r18B1Deleted).toContain("extracts/o1/ext_0123456789abcdef0123456789abcdef/pages/d18_ext_doc/d18_collide.json");
+    await sql`delete from documents where id = 'd18_collide'`;
+    await sql`delete from document_cleanup_queue where document_id in ('d18_collide', 'd18_ext_doc')`;
+
+    // R17-B2: Shared-user drainStorageCleanupQueue (storage_prefix) must NOT delete live Org 2 key held by project_runs.creation_source_keys.
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, creation_source_keys)
+      values ('r18_o2_csk', 'o2', 'u1', 'p2', 'ingest', 'running', 'queued', 'gen-18-o2', array['u1/r18_o2_csk/raw/o2-live.pdf'])
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values ('storage_prefix', 'o1', 'u1/r18_o2_csk/', '{"projectId":"p1"}'::jsonb, array['s3://b/u1/r18_o2_csk/raw/o2-live.pdf'], 'run_deleted', now())
+    `;
+    const r18B2Deleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainStorageCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: ["u1/r18_o2_csk/raw/o2-live.pdf"] }),
+          deleteKeys: async (keys: string[]) => { r18B2Deleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r18B2Deleted).not.toContain("u1/r18_o2_csk/raw/o2-live.pdf");
+    await sql`delete from storage_cleanup_queue where target = 'u1/r18_o2_csk/'`;
+    await sql`delete from project_runs where id = 'r18_o2_csk'`;
+
+    // R17-B3: Moved user (zero remaining Org 2 rows with user_id = u_moved18) cannot delete Org 2 colleague's live
+    // project_runs.artifacts, project_run_stage_states, or creation_source_keys via drainDocumentCleanupQueue.
+    await sql`
+      insert into "user" (id, email, name) values ('u_moved18', 'moved18@mvidia.test', 'Moved User')
+    `;
+    await sql`
+      insert into org_memberships (org_id, user_id, role) values ('o1', 'u_moved18', 'member')
+    `;
+    await sql`
+      insert into project_runs (
+        id, org_id, user_id, project_id, kind, status, stage, execution_generation,
+        artifacts, creation_source_keys
+      ) values (
+        'r18_o2_colleague', 'o2', 'u2', 'p2', 'ingest', 'running', 'processing', 'gen-18-col',
+        '{"d_col:markdown": "s3://b/u_moved18/r18_o2_colleague/md/a.md"}'::jsonb,
+        array['u_moved18/r18_o2_colleague/raw/c.pdf']
+      )
+    `;
+    await sql`
+      insert into project_run_stage_states (run_id, stage_name, status, attempts, artifact_uri)
+      values ('r18_o2_colleague', 'r18_stage', 'completed', 1, 's3://b/u_moved18/r18_o2_colleague/stage/s.json')
+    `;
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values (
+        'd18_moved_attack', 'o1', 'p1', 'u_moved18', 'r1',
+        'u_moved18/r18_o2_colleague/raw/c.pdf',
+        true, false, '[]'::jsonb,
+        array['s3://b/u_moved18/r18_o2_colleague/md/a.md', 's3://b/u_moved18/r18_o2_colleague/stage/s.json'],
+        '{}', now()
+      )
+    `;
+    const r18B3Deleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r18B3Deleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r18B3Deleted).not.toContain("u_moved18/r18_o2_colleague/raw/c.pdf");
+    expect(r18B3Deleted).not.toContain("u_moved18/r18_o2_colleague/md/a.md");
+    expect(r18B3Deleted).not.toContain("u_moved18/r18_o2_colleague/stage/s.json");
+    await sql`delete from document_cleanup_queue where document_id = 'd18_moved_attack'`;
+    await sql`delete from project_run_stage_states where run_id = 'r18_o2_colleague' and stage_name = 'r18_stage'`;
+    await sql`delete from project_runs where id = 'r18_o2_colleague'`;
+    await sql`delete from org_memberships where org_id = 'o1' and user_id = 'u_moved18'`;
+    await sql`delete from "user" where id = 'u_moved18'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

@@ -243,52 +243,46 @@ BEGIN
            AND fus.org_id <> p_org_id
        )
        OR (
-         NOT has_positive_same_org_seg2
-         AND (
-           EXISTS (
-             SELECT 1 FROM public.documents fdr
-             WHERE fdr.run_id = second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < p_org_id
-           )
-           OR EXISTS (
-             SELECT 1 FROM public.documents fdr
-             WHERE fdr.run_id = second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > p_org_id
-           )
-         )
-       )
-       OR EXISTS (
-         SELECT 1 FROM public.run_artifact_cleanup_queue fracq
-         WHERE fracq.run_id = second_seg
-           AND fracq.org_id <> p_org_id
-       )
-       OR EXISTS (
-         SELECT 1 FROM public.storage_cleanup_queue fscq
-         WHERE fscq.kind = 'storage_prefix'
-           AND fscq.target = root_seg || '/' || second_seg || '/'
-           AND (fscq.org_id IS NULL OR fscq.org_id <> p_org_id)
-       )
-       OR EXISTS (
-         SELECT 1 FROM public.purged_source_keys fpsk
-         WHERE fpsk.source_run_id = second_seg
-           AND fpsk.org_id <> p_org_id
-       ) THEN
+        NOT has_positive_same_org_seg2
+        AND (
+          (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < p_org_id ORDER BY fdr.org_id DESC LIMIT 1) IS NOT NULL
+          OR (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > p_org_id ORDER BY fdr.org_id ASC LIMIT 1) IS NOT NULL
+        )
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.run_artifact_cleanup_queue fracq
+        WHERE fracq.run_id = second_seg
+          AND fracq.org_id <> p_org_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.storage_cleanup_queue fscq
+        WHERE fscq.kind = 'storage_prefix'
+          AND fscq.target = root_seg || '/' || second_seg || '/'
+          AND (fscq.org_id IS NULL OR fscq.org_id <> p_org_id)
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.purged_source_keys fpsk
+        WHERE fpsk.source_run_id = second_seg
+          AND fpsk.org_id <> p_org_id
+      ) THEN
       RETURN false;
     END IF;
 
     -- 3. When second_seg is not positively owned in project_runs/upload_sessions, check if
     --    root_seg is shared across multiple orgs (including `documents.user_id` for invited
-    --    members) via strict `< / >` btree range probes and require positive same-org evidence.
+    --    members) via ordered scalar btree index seeks (`ORDER BY org_id DESC/ASC LIMIT 1`).
     IF NOT has_positive_same_org_seg2 AND root_seg <> p_org_id THEN
       is_shared_user := (
-        EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = root_seg AND o.id < p_org_id)
-        OR EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = root_seg AND o.id > p_org_id)
-        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = root_seg AND p.org_id IS NOT NULL AND p.org_id < p_org_id)
-        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = root_seg AND p.org_id IS NOT NULL AND p.org_id > p_org_id)
-        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = root_seg AND us.org_id IS NOT NULL AND us.org_id < p_org_id)
-        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = root_seg AND us.org_id IS NOT NULL AND us.org_id > p_org_id)
-        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = root_seg AND pr.org_id IS NOT NULL AND pr.org_id < p_org_id)
-        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = root_seg AND pr.org_id IS NOT NULL AND pr.org_id > p_org_id)
-        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = root_seg AND fd.org_id IS NOT NULL AND fd.org_id < p_org_id)
-        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = root_seg AND fd.org_id IS NOT NULL AND fd.org_id > p_org_id)
+        (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = root_seg AND o.id < p_org_id ORDER BY o.id DESC LIMIT 1) IS NOT NULL
+        OR (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = root_seg AND o.id > p_org_id ORDER BY o.id ASC LIMIT 1) IS NOT NULL
+        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = root_seg AND p.org_id IS NOT NULL AND p.org_id < p_org_id ORDER BY p.org_id DESC LIMIT 1) IS NOT NULL
+        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = root_seg AND p.org_id IS NOT NULL AND p.org_id > p_org_id ORDER BY p.org_id ASC LIMIT 1) IS NOT NULL
+        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = root_seg AND us.org_id IS NOT NULL AND us.org_id < p_org_id ORDER BY us.org_id DESC LIMIT 1) IS NOT NULL
+        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = root_seg AND us.org_id IS NOT NULL AND us.org_id > p_org_id ORDER BY us.org_id ASC LIMIT 1) IS NOT NULL
+        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = root_seg AND pr.org_id IS NOT NULL AND pr.org_id < p_org_id ORDER BY pr.org_id DESC LIMIT 1) IS NOT NULL
+        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = root_seg AND pr.org_id IS NOT NULL AND pr.org_id > p_org_id ORDER BY pr.org_id ASC LIMIT 1) IS NOT NULL
+        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = root_seg AND fd.org_id IS NOT NULL AND fd.org_id < p_org_id ORDER BY fd.org_id DESC LIMIT 1) IS NOT NULL
+        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = root_seg AND fd.org_id IS NOT NULL AND fd.org_id > p_org_id ORDER BY fd.org_id ASC LIMIT 1) IS NOT NULL
       );
       IF is_shared_user AND NOT (
         EXISTS (
@@ -315,9 +309,8 @@ BEGIN
     END IF;
   END IF;
 
-  -- 4. Unverified-seg2 key-level, artifact-ref, stage-URI, and non-`raw` embedded-docId checks
-  --    (protects live detached & inherited foreign documents/artifacts without allowing filename
-  --    or docId collisions to poison a positively owned run).
+  -- 4. Unverified-seg2 key-level, artifact-ref, stage-URI, upload-session, and path-anchored
+  --    Doppler/summary-tree foreign ownership checks (never unanchored docId collisions).
   IF NOT has_positive_same_org_seg2 THEN
     IF EXISTS (
          SELECT 1 FROM public.documents fd
@@ -349,15 +342,71 @@ BEGIN
            AND public.docslurp_normalize_storage_key(st.artifact_uri) = norm_key
            AND fd.org_id IS NOT NULL
            AND fd.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1
+         FROM public.project_run_stage_states pst
+         JOIN public.project_runs pr ON pr.id = pst.run_id
+         WHERE pst.artifact_uri IS NOT NULL
+           AND public.docslurp_normalize_storage_key(pst.artifact_uri) = norm_key
+           AND pr.org_id IS NOT NULL
+           AND pr.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1
+         FROM public.upload_session_files usf
+         JOIN public.upload_sessions us ON us.id = usf.session_id
+         WHERE usf.status NOT IN ('aborted', 'rejected')
+           AND us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
+           AND public.docslurp_normalize_storage_key(usf.source_key) = norm_key
+           AND us.org_id IS NOT NULL
+           AND us.org_id <> p_org_id
        ) THEN
       RETURN false;
     END IF;
 
-    IF third_seg <> 'raw' AND fourth_seg <> '' THEN
+    IF third_seg = 'doppler' AND fourth_seg <> '' THEN
+      embedded_doc_id := split_part(fourth_seg, '.', 1);
+      IF embedded_doc_id <> '' AND (
+        EXISTS (
+          SELECT 1
+          FROM public.document_assets da
+          JOIN public.documents fd ON fd.id = da.document_id
+          WHERE da.document_id = embedded_doc_id
+            AND public.docslurp_normalize_storage_key(da.storage_key) = norm_key
+            AND fd.org_id IS NOT NULL
+            AND fd.org_id <> p_org_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM public.document_extraction_levels dl
+          JOIN public.documents fd ON fd.id = dl.document_id
+          WHERE dl.document_id = embedded_doc_id
+            AND dl.manifest_key IS NOT NULL
+            AND public.docslurp_normalize_storage_key(dl.manifest_key) = norm_key
+            AND fd.org_id IS NOT NULL
+            AND fd.org_id <> p_org_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM public.document_extraction_shards ds
+          JOIN public.documents fd ON fd.id = ds.document_id
+          WHERE ds.document_id = embedded_doc_id
+            AND public.docslurp_normalize_storage_key(ds.manifest_key) = norm_key
+            AND fd.org_id IS NOT NULL
+            AND fd.org_id <> p_org_id
+        )
+      ) THEN
+        RETURN false;
+      END IF;
+    ELSIF third_seg = 'summary-tree' AND fourth_seg <> '' THEN
       embedded_doc_id := split_part(fourth_seg, '.', 1);
       IF embedded_doc_id <> '' AND EXISTS (
-        SELECT 1 FROM public.documents fd
-        WHERE fd.id = embedded_doc_id
+        SELECT 1
+        FROM public.document_summary_trees st
+        JOIN public.documents fd ON fd.id = st.document_id
+        WHERE st.document_id = embedded_doc_id
+          AND st.status <> 'skipped'
           AND fd.org_id IS NOT NULL
           AND fd.org_id <> p_org_id
       ) THEN
@@ -823,6 +872,14 @@ CREATE INDEX IF NOT EXISTS document_artifact_refs_norm_uri_idx
 CREATE INDEX IF NOT EXISTS document_run_stage_states_norm_uri_idx
   ON public.document_run_stage_states (public.docslurp_normalize_storage_key(artifact_uri))
   WHERE artifact_uri IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS project_run_stage_states_norm_uri_idx
+  ON public.project_run_stage_states (public.docslurp_normalize_storage_key(artifact_uri))
+  WHERE artifact_uri IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS upload_session_files_norm_source_key_idx
+  ON public.upload_session_files (public.docslurp_normalize_storage_key(source_key))
+  WHERE status NOT IN ('aborted', 'rejected');
 --> statement-breakpoint
 -- Durable append-only ledger of artifact-purged / superseded-purged normalized source keys.
 -- Both runtime roles (docslurp_worker AND docslurp_app) have SELECT + INSERT only (never UPDATE
@@ -1517,8 +1574,8 @@ BEGIN
                     OR (
                       NOT ds.has_positive_same_org_seg2
                       AND (
-                        EXISTS (SELECT 1 FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > ds.org_id)
+                        (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < ds.org_id ORDER BY fdr.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > ds.org_id ORDER BY fdr.org_id ASC LIMIT 1) IS NOT NULL
                       )
                     )
                     OR EXISTS (
@@ -1537,21 +1594,21 @@ BEGIN
                       WHERE fpsk.source_run_id = ds.second_seg
                         AND fpsk.org_id <> ds.org_id
                     )
-                    -- Shared-user positive same-org seg2 requirement (including documents.user_id for invited members)
+                    -- Shared-user positive same-org seg2 requirement via ordered scalar btree index seeks
                     OR (
                       NOT ds.has_positive_same_org_seg2
                       AND ds.root_seg <> ds.org_id
                       AND (
-                        EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id > ds.org_id)
+                        (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id < ds.org_id ORDER BY o.id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id > ds.org_id ORDER BY o.id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id < ds.org_id ORDER BY p.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id > ds.org_id ORDER BY p.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id < ds.org_id ORDER BY us.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id > ds.org_id ORDER BY us.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id < ds.org_id ORDER BY pr.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id > ds.org_id ORDER BY pr.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id < ds.org_id ORDER BY fd.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id > ds.org_id ORDER BY fd.org_id ASC LIMIT 1) IS NOT NULL
                       )
                       AND NOT (
                         EXISTS (SELECT 1 FROM public.documents sd WHERE sd.run_id = ds.second_seg AND sd.org_id = ds.org_id)
@@ -1570,7 +1627,7 @@ BEGIN
               )
             )
          UNION ALL
-         -- Indexed key-level, artifact-ref, stage-URI, and non-`raw` embedded-docId probes (unverified_keys only, LATERAL OFFSET 0).
+         -- Indexed key-level, artifact-ref, stage-URI, upload-session, and path-anchored probes (unverified_keys only).
          SELECT 1
          FROM unverified_keys uk
          CROSS JOIN LATERAL (
@@ -1619,14 +1676,87 @@ BEGIN
          SELECT 1
          FROM unverified_keys uk
          CROSS JOIN LATERAL (
-           SELECT x.org_id
-           FROM public.documents x
-           WHERE x.id = split_part(uk.fourth_seg, '.', 1)
+           SELECT pst.run_id
+           FROM public.project_run_stage_states pst
+           WHERE pst.artifact_uri IS NOT NULL
+             AND public.docslurp_normalize_storage_key(pst.artifact_uri) = uk.norm_key
            OFFSET 0
-         ) fd
-         WHERE uk.third_seg <> 'raw'
+         ) pst
+         JOIN public.project_runs pr ON pr.id = pst.run_id
+         WHERE pr.org_id IS NOT NULL AND pr.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT usf.session_id
+           FROM public.upload_session_files usf
+           WHERE usf.status NOT IN ('aborted', 'rejected')
+             AND public.docslurp_normalize_storage_key(usf.source_key) = uk.norm_key
+           OFFSET 0
+         ) usf
+         JOIN public.upload_sessions us ON us.id = usf.session_id
+         WHERE us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
+           AND us.org_id IS NOT NULL
+           AND us.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT da.document_id
+           FROM public.document_assets da
+           WHERE da.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND public.docslurp_normalize_storage_key(da.storage_key) = uk.norm_key
+           OFFSET 0
+         ) da
+         JOIN public.documents fd ON fd.id = da.document_id
+         WHERE uk.third_seg = 'doppler'
            AND uk.fourth_seg <> ''
-           AND split_part(uk.fourth_seg, '.', 1) <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dl.document_id
+           FROM public.document_extraction_levels dl
+           WHERE dl.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND dl.manifest_key IS NOT NULL
+             AND public.docslurp_normalize_storage_key(dl.manifest_key) = uk.norm_key
+           OFFSET 0
+         ) dl
+         JOIN public.documents fd ON fd.id = dl.document_id
+         WHERE uk.third_seg = 'doppler'
+           AND uk.fourth_seg <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dsh.document_id
+           FROM public.document_extraction_shards dsh
+           WHERE dsh.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND public.docslurp_normalize_storage_key(dsh.manifest_key) = uk.norm_key
+           OFFSET 0
+         ) dsh
+         JOIN public.documents fd ON fd.id = dsh.document_id
+         WHERE uk.third_seg = 'doppler'
+           AND uk.fourth_seg <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dst.document_id
+           FROM public.document_summary_trees dst
+           WHERE dst.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND dst.status <> 'skipped'
+           OFFSET 0
+         ) dst
+         JOIN public.documents fd ON fd.id = dst.document_id
+         WHERE uk.third_seg = 'summary-tree'
+           AND uk.fourth_seg <> ''
            AND fd.org_id IS NOT NULL
            AND fd.org_id <> uk.org_id
        ) THEN
@@ -2062,8 +2192,8 @@ BEGIN
                     OR (
                       NOT ds.has_positive_same_org_seg2
                       AND (
-                        EXISTS (SELECT 1 FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > ds.org_id)
+                        (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id < ds.org_id ORDER BY fdr.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT fdr.org_id FROM public.documents fdr WHERE fdr.run_id = ds.second_seg AND fdr.org_id IS NOT NULL AND fdr.org_id > ds.org_id ORDER BY fdr.org_id ASC LIMIT 1) IS NOT NULL
                       )
                     )
                     OR EXISTS (
@@ -2086,16 +2216,16 @@ BEGIN
                       NOT ds.has_positive_same_org_seg2
                       AND ds.root_seg <> ds.org_id
                       AND (
-                        EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id > ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id < ds.org_id)
-                        OR EXISTS (SELECT 1 FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id > ds.org_id)
+                        (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id < ds.org_id ORDER BY o.id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT o.id FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id > ds.org_id ORDER BY o.id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id < ds.org_id ORDER BY p.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT p.org_id FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id > ds.org_id ORDER BY p.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id < ds.org_id ORDER BY us.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT us.org_id FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id > ds.org_id ORDER BY us.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id < ds.org_id ORDER BY pr.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT pr.org_id FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id > ds.org_id ORDER BY pr.org_id ASC LIMIT 1) IS NOT NULL
+                        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id < ds.org_id ORDER BY fd.org_id DESC LIMIT 1) IS NOT NULL
+                        OR (SELECT fd.org_id FROM public.documents fd WHERE fd.user_id = ds.root_seg AND fd.org_id IS NOT NULL AND fd.org_id > ds.org_id ORDER BY fd.org_id ASC LIMIT 1) IS NOT NULL
                       )
                       AND NOT (
                         EXISTS (SELECT 1 FROM public.documents sd WHERE sd.run_id = ds.second_seg AND sd.org_id = ds.org_id)
@@ -2162,14 +2292,87 @@ BEGIN
          SELECT 1
          FROM unverified_keys uk
          CROSS JOIN LATERAL (
-           SELECT x.org_id
-           FROM public.documents x
-           WHERE x.id = split_part(uk.fourth_seg, '.', 1)
+           SELECT pst.run_id
+           FROM public.project_run_stage_states pst
+           WHERE pst.artifact_uri IS NOT NULL
+             AND public.docslurp_normalize_storage_key(pst.artifact_uri) = uk.norm_key
            OFFSET 0
-         ) fd
-         WHERE uk.third_seg <> 'raw'
+         ) pst
+         JOIN public.project_runs pr ON pr.id = pst.run_id
+         WHERE pr.org_id IS NOT NULL AND pr.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT usf.session_id
+           FROM public.upload_session_files usf
+           WHERE usf.status NOT IN ('aborted', 'rejected')
+             AND public.docslurp_normalize_storage_key(usf.source_key) = uk.norm_key
+           OFFSET 0
+         ) usf
+         JOIN public.upload_sessions us ON us.id = usf.session_id
+         WHERE us.status IN ('initializing', 'pending', 'uploading', 'ingesting')
+           AND us.org_id IS NOT NULL
+           AND us.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT da.document_id
+           FROM public.document_assets da
+           WHERE da.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND public.docslurp_normalize_storage_key(da.storage_key) = uk.norm_key
+           OFFSET 0
+         ) da
+         JOIN public.documents fd ON fd.id = da.document_id
+         WHERE uk.third_seg = 'doppler'
            AND uk.fourth_seg <> ''
-           AND split_part(uk.fourth_seg, '.', 1) <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dl.document_id
+           FROM public.document_extraction_levels dl
+           WHERE dl.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND dl.manifest_key IS NOT NULL
+             AND public.docslurp_normalize_storage_key(dl.manifest_key) = uk.norm_key
+           OFFSET 0
+         ) dl
+         JOIN public.documents fd ON fd.id = dl.document_id
+         WHERE uk.third_seg = 'doppler'
+           AND uk.fourth_seg <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dsh.document_id
+           FROM public.document_extraction_shards dsh
+           WHERE dsh.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND public.docslurp_normalize_storage_key(dsh.manifest_key) = uk.norm_key
+           OFFSET 0
+         ) dsh
+         JOIN public.documents fd ON fd.id = dsh.document_id
+         WHERE uk.third_seg = 'doppler'
+           AND uk.fourth_seg <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> uk.org_id
+         UNION ALL
+         SELECT 1
+         FROM unverified_keys uk
+         CROSS JOIN LATERAL (
+           SELECT dst.document_id
+           FROM public.document_summary_trees dst
+           WHERE dst.document_id = split_part(uk.fourth_seg, '.', 1)
+             AND dst.status <> 'skipped'
+           OFFSET 0
+         ) dst
+         JOIN public.documents fd ON fd.id = dst.document_id
+         WHERE uk.third_seg = 'summary-tree'
+           AND uk.fourth_seg <> ''
            AND fd.org_id IS NOT NULL
            AND fd.org_id <> uk.org_id
        ) THEN

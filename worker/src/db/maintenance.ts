@@ -11,9 +11,9 @@ import { invalidateRunBriefForRun } from "./run-brief-ledger.js";
 import { escapeHtml, recordNotificationEvent } from "./run-notifications.js";
 import { TableExistence } from "./sql-helpers.js";
 import {
+  classifyCleanupKeyOwnership,
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
-  findForeignOwnedCleanupKeys,
   findLiveOwnedStorageKeys,
   isRunDeletableStorageKey,
   purgeSupersededDocuments,
@@ -824,19 +824,7 @@ export class Maintenance {
             for (const { uri } of refs) allArtifactRefUris.add(uri);
           }
 
-          // Shared bulk live-ownership check across raw/parse keys, creation manifests, active upload sessions,
-          // and derived artifact URIs (including detached surviving documents with `run_id IS NULL`).
           const candidateUriList = [...allArtifactRefUris];
-          const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
-            bucket: storage.bucket,
-            rawKeys,
-            artifactUris: candidateUriList,
-            excludeRunId: row.run_id,
-            ownerOrgId: row.org_id,
-            hasUploadSessionFiles,
-            hasArtifactRefs,
-          });
-
           const allowedRoots = new Set<string>();
           if (row.user_id) allowedRoots.add(row.user_id);
           if (row.org_id) allowedRoots.add(row.org_id);
@@ -860,13 +848,31 @@ export class Maintenance {
             const norm = keyFromStorageUri(uri.trim(), storage.bucket);
             if (norm && isOwnedTenantKey(norm)) candidateKeys.add(norm);
           }
+          let verifiedSameOrgKeys: Set<string> | undefined;
           if (candidateKeys.size > 0 && row.org_id) {
-            const foreignOwned = await findForeignOwnedCleanupKeys(
+            const classified = await classifyCleanupKeyOwnership(
               client,
               [...candidateKeys].map((key) => ({ key, orgId: row.org_id })),
             );
-            for (const fk of foreignOwned) candidateKeys.delete(fk);
+            for (const fk of classified.foreignKeys) candidateKeys.delete(fk);
+            verifiedSameOrgKeys = classified.verifiedSameOrgKeys;
           }
+
+          // Shared bulk live-ownership check across raw/parse keys, creation manifests, active upload sessions,
+          // and derived artifact URIs (including detached surviving documents with `run_id IS NULL`).
+          const candidateKeyList = [...candidateKeys];
+          const { durableProtectedKeys, temporaryHeldKeys } = candidateKeyList.length > 0
+            ? await findLiveOwnedStorageKeys(client, {
+                bucket: storage.bucket,
+                rawKeys: candidateKeyList,
+                artifactUris: [],
+                excludeRunId: row.run_id,
+                ownerOrgId: row.org_id,
+                verifiedSameOrgKeys,
+                hasUploadSessionFiles,
+                hasArtifactRefs,
+              })
+            : { durableProtectedKeys: new Set<string>(), temporaryHeldKeys: new Set<string>() };
           const immediateKeys: string[] = [];
           const deferredHoldKeys: string[] = [];
           for (const key of candidateKeys) {
