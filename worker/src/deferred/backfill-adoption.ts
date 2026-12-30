@@ -129,11 +129,12 @@ export async function adoptBackfillDocuments(
     const [tempRow] = await client<{
       org_id: string | null;
       run_id: string | null;
+      reused_from_document_id: string | null;
       status: string | null;
       superseded_at: string | null;
       pii: unknown;
     }[]>`
-      select org_id, run_id, status, superseded_at, metadata->'pii' as pii
+      select org_id, run_id, reused_from_document_id, status, superseded_at, metadata->'pii' as pii
       from documents
       where id = ${temp}
       for no key update
@@ -149,6 +150,8 @@ export async function adoptBackfillDocuments(
     }
     if (
       !sourceRow ||
+      tempRow.reused_from_document_id !== source ||
+      sourceRow.run_id !== sourceRun ||
       sourceRow.superseded_at !== null ||
       sourceRow.purged_at !== null ||
       sourceRow.status !== "completed" ||

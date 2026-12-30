@@ -168,7 +168,11 @@ function mergeScan(stored: StoredPii, rawPii: unknown, match: DeferredPiiMatch):
   if (stored.scanComplete === true && stored.scanPending !== true && !match.scan.reset) return "unchanged";
   const pending = stored.scanPending === true;
   const before = pending && !match.scan.reset
-    ? new Set((Array.isArray(stored.scannedPages) ? stored.scannedPages : []).filter((page): page is number => Number.isSafeInteger(page) && page >= 1))
+    ? new Set(
+        (Array.isArray(stored.scannedPages) ? stored.scannedPages : []).filter(
+          (page): page is number => Number.isSafeInteger(page) && page >= 1 && page <= match.pageCount,
+        ),
+      )
     : new Set<number>();
   const size = before.size;
   for (const page of match.scan.pages) if (Number.isSafeInteger(page) && page >= 1 && page <= match.pageCount) before.add(page);

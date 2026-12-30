@@ -3,6 +3,10 @@
 -- and database-enforced worker/tenant/PII integrity triggers.
 ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claimed_generation text;
 --> statement-breakpoint
+ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claim_token uuid;
+--> statement-breakpoint
+ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claimed_at timestamptz;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_project_run_purge_claim_fence()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -10,7 +14,7 @@ SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF OLD.artifact_purge_claimed_generation IS NOT NULL
-     AND NEW.artifact_purge_claimed_generation IS NOT DISTINCT FROM OLD.artifact_purge_claimed_generation THEN
+     AND NEW.artifacts_purged_at IS NULL THEN
     IF NEW.status NOT IN ('completed', 'failed')
        OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
       RAISE EXCEPTION 'cannot revive or rotate project_runs row while artifact_purge_claimed_generation is held'
@@ -176,7 +180,7 @@ DECLARE
   pii jsonb;
   scope_val text;
   is_deferred boolean;
-  scan_pending boolean;
+  deferred_unmarked boolean;
   has_malformed boolean;
   is_withheld boolean;
   is_scanned boolean;
@@ -187,7 +191,7 @@ BEGIN
   IF p_metadata IS NULL THEN
     RETURN true;
   END IF;
-  IF jsonb_typeof(p_metadata) <> 'object' THEN
+  IF jsonb_typeof(p_metadata) IS DISTINCT FROM 'object' THEN
     RETURN false;
   END IF;
 
@@ -195,7 +199,7 @@ BEGIN
   IF pii IS NULL OR jsonb_typeof(pii) = 'null' THEN
     RETURN true;
   END IF;
-  IF jsonb_typeof(pii) <> 'object' THEN
+  IF jsonb_typeof(pii) IS DISTINCT FROM 'object' THEN
     RETURN false;
   END IF;
 
@@ -215,13 +219,16 @@ BEGIN
       RETURN false;
     END IF;
   ELSIF scope_val = 'pages' THEN
-    IF jsonb_typeof(pii->'withheldPages') <> 'array' OR jsonb_array_length(pii->'withheldPages') = 0 THEN
+    -- NULL-safe array check: a missing `withheldPages` key yields NULL jsonb_typeof and MUST fail closed.
+    IF NOT (pii ? 'withheldPages')
+       OR jsonb_typeof(pii->'withheldPages') IS DISTINCT FROM 'array'
+       OR jsonb_array_length(pii->'withheldPages') = 0 THEN
       RETURN false;
     END IF;
     SELECT EXISTS (
       SELECT 1
       FROM jsonb_array_elements(pii->'withheldPages') AS elem
-      WHERE jsonb_typeof(elem) <> 'number' OR elem::text !~ '^[1-9][0-9]{0,8}$'
+      WHERE jsonb_typeof(elem) IS DISTINCT FROM 'number' OR elem::text !~ '^[1-9][0-9]{0,8}$'
     ) INTO has_malformed;
     IF has_malformed THEN
       RETURN false;
@@ -243,12 +250,20 @@ BEGIN
     RETURN false;
   END IF;
 
+  -- Exact parity with `@docslurp/shared` `piiWithholding`:
+  -- An unmarked deferred outcome (neither scanPending=true nor scanComplete=true) is treated as
+  -- having scanned zero pages (every page is withheld). A raw `scannedPages` list is authoritative
+  -- only when `scanPending` is explicitly true.
   is_deferred := coalesce(p_indexing_mode, 'full') <> 'full';
-  scan_pending := (pii->'scanPending' = 'true'::jsonb)
-    OR (is_deferred AND pii->'scanComplete' IS DISTINCT FROM 'true'::jsonb);
+  deferred_unmarked := is_deferred
+    AND (pii->'scanPending' IS DISTINCT FROM 'true'::jsonb)
+    AND (pii->'scanComplete' IS DISTINCT FROM 'true'::jsonb);
+  IF deferred_unmarked THEN
+    RETURN false;
+  END IF;
 
-  IF scan_pending THEN
-    IF jsonb_typeof(pii->'scannedPages') <> 'array' THEN
+  IF pii->'scanPending' = 'true'::jsonb THEN
+    IF NOT (pii ? 'scannedPages') OR jsonb_typeof(pii->'scannedPages') IS DISTINCT FROM 'array' THEN
       RETURN false;
     END IF;
     SELECT EXISTS (
@@ -471,9 +486,12 @@ BEGIN
       USING ERRCODE = '23514';
   END IF;
 
-  policy_enabled := jsonb_typeof(target_row.run_pipeline) = 'object'
+  policy_enabled := coalesce(
+    jsonb_typeof(target_row.run_pipeline) = 'object'
     AND jsonb_typeof(target_row.run_pipeline->'piiPolicy') = 'object'
-    AND (target_row.run_pipeline->'piiPolicy'->'enabled') = 'true'::jsonb;
+    AND (target_row.run_pipeline->'piiPolicy'->'enabled') = 'true'::jsonb,
+    false
+  );
 
   IF (policy_enabled AND proof_mode = 'none') OR (NOT policy_enabled AND proof_mode <> 'none') THEN
     RAISE EXCEPTION 'candidate pii_proof mode disagrees with owning run PII policy enabled state'
@@ -501,6 +519,52 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'candidate page is not cleared by document PII metadata'
       USING ERRCODE = '23514';
+  END IF;
+
+  -- Deferred-map proof is permitted ONLY for deferred indexing modes with an actual map row,
+  -- non-query page ledger state, and affirmative deferred scan metadata under withholding policies.
+  IF proof_mode = 'deferred-map' THEN
+    IF coalesce(target_row.doc_indexing_mode, 'full') = 'full' THEN
+      RAISE EXCEPTION 'deferred-map candidate proof is not permitted for full-index documents'
+        USING ERRCODE = '23514';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.document_maps m
+      WHERE m.document_id = NEW.document_id
+        AND m.run_id = NEW.run_id
+    ) OR NOT EXISTS (
+      SELECT 1
+      FROM public.document_page_states ps
+      WHERE ps.document_id = NEW.document_id
+        AND ps.page_number = NEW.page_number
+        AND ps.state IN ('parsed', 'indexed')
+        AND coalesce(ps.materialized_by, 'ingest') <> 'query'
+    ) THEN
+      RAISE EXCEPTION 'deferred-map candidate proof requires a persisted document map and non-query parsed/indexed page state'
+        USING ERRCODE = '23514';
+    END IF;
+    IF coalesce(target_row.run_pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review' THEN
+      IF jsonb_typeof(target_row.doc_metadata) IS DISTINCT FROM 'object'
+         OR jsonb_typeof(target_row.doc_metadata->'pii') IS DISTINCT FROM 'object'
+         OR (
+           (target_row.doc_metadata->'pii'->'scanComplete') IS DISTINCT FROM 'true'::jsonb
+           AND NOT (
+             (target_row.doc_metadata->'pii'->'scanPending') = 'true'::jsonb
+             AND jsonb_typeof(target_row.doc_metadata->'pii'->'scannedPages') = 'array'
+             AND EXISTS (
+               SELECT 1
+               FROM jsonb_array_elements(target_row.doc_metadata->'pii'->'scannedPages') AS elem
+               WHERE jsonb_typeof(elem) = 'number'
+                 AND elem::text ~ '^[1-9][0-9]{0,8}$'
+                 AND (elem::text)::integer = NEW.page_number
+             )
+           )
+         ) THEN
+        RAISE EXCEPTION 'deferred-map candidate proof under withholding policy requires affirmative scanned page metadata'
+          USING ERRCODE = '23514';
+      END IF;
+    END IF;
   END IF;
 
   -- For full-scan PII proof, verify completed clean pii-detect stage, document pii_epoch, and in-flight page-index pii_basis.

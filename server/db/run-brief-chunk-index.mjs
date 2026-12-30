@@ -48,14 +48,16 @@ export async function briefChunkIndexState(client) {
     keys[0] === "run_id" &&
     keys[1] === "document_id" &&
     keys[2] === "page_number";
-  const valid =
-    row.ready === true &&
+  if (row.ready !== true) {
+    return { state: "invalid", bytes: Number(row.bytes), keys };
+  }
+  const matchesDefinition =
     row.non_unique === true &&
     row.method === "btree" &&
     row.non_partial === true &&
     row.plain_columns === true &&
     exactKeys;
-  return { state: valid ? "valid" : "invalid", bytes: Number(row.bytes), keys };
+  return { state: matchesDefinition ? "valid" : "mismatched", bytes: Number(row.bytes), keys };
 }
 
 export async function ensureBriefChunkIndex(
@@ -77,6 +79,11 @@ export async function ensureBriefChunkIndex(
         log(`[brief-chunk-index] ${INDEX_NAME} is valid (${before.bytes} bytes); nothing to do`);
         return { action: "present", ready: true, bytes: before.bytes };
       }
+      if (before.state === "mismatched") {
+        throw new Error(
+          `${INDEX_NAME} exists as a valid index with an unexpected definition (e.g. UNIQUE or partial); refusing to drop automatically — operator review required`,
+        );
+      }
       if (dryRun) {
         log(`[brief-chunk-index] dry run: ${INDEX_NAME} is ${before.state}`);
         return { action: "dry-run", ready: false, state: before.state };
@@ -95,7 +102,7 @@ export async function ensureBriefChunkIndex(
         await client.query("set statement_timeout = 0");
         await client.query("select set_config('maintenance_work_mem', $1, false)", [settings.maintenanceWorkMem]);
         if (before.state === "invalid") {
-          log(`[brief-chunk-index] dropping invalid or mismatched ${INDEX_NAME}`);
+          log(`[brief-chunk-index] dropping interrupted invalid build ${INDEX_NAME}`);
           await client.query(`drop index concurrently if exists public.${INDEX_NAME}`);
         }
         const started = Date.now();

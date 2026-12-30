@@ -668,8 +668,22 @@ export class Maintenance {
     storage: ArtifactStore,
     batchSize: number,
   ): Promise<void> {
-    // Select eligible run IDs first with LIMIT before inspecting any artifact collections
-    // (avoids multiplying documents x run artifacts x stage URIs across all expired runs).
+    const hasArtifactRefs = await this.tableExists("document_artifact_refs");
+    const hasEmbeddingReuseRefs = await this.tableExists("embedding_reuse_refs");
+    const hasKgNodes = await this.tableExists("kg_nodes");
+    const hasPageStates = await this.tableExists("document_page_states");
+    const hasPropositions = await this.tableExists("document_propositions");
+    const hasSummaries = await this.tableExists("document_summaries");
+    const hasSummaryTrees = await this.tableExists("document_summary_trees");
+    const hasChunks = await this.tableExists("document_chunks");
+    const hasPages = await this.tableExists("document_pages");
+    const hasVectorIndexes = await this.tableExists("vector_indexes");
+    const hasPurgeClaimCol = await this.columnExists("project_runs", "artifact_purge_claimed_generation");
+    const hasPurgeTokenCol = await this.columnExists("project_runs", "artifact_purge_claim_token");
+
+    // Select eligible runs first with LIMIT before inspecting any artifact collections.
+    // Include already-committed purge claims (`artifact_purge_claimed_generation IS NOT NULL`) so
+    // an interrupted purge or one whose retention policy changed mid-I/O always reconciles to completion.
     const rows = await this.sql.unsafe<Array<{
       run_id: string;
       execution_generation: string | null;
@@ -688,10 +702,14 @@ export class Maintenance {
         w.name as project_name
       from project_runs r
       join projects w on w.id = r.project_id
-      where w.artifact_retention_days is not null
-        and r.status in ('completed', 'failed')
+      where r.status in ('completed', 'failed')
         and r.artifacts_purged_at is null
-        and r.created_at < now() - make_interval(days => w.artifact_retention_days)
+        and (
+          (w.artifact_retention_days is not null
+            and r.created_at < now() - make_interval(days => w.artifact_retention_days))
+          ${hasPurgeClaimCol ? "or r.artifact_purge_claimed_generation is not null" : ""}
+        )
+        ${hasPurgeTokenCol ? "and (r.artifact_purge_claim_token is null or r.artifact_purge_claimed_at < now() - interval '15 minutes')" : ""}
         -- A partial reprocess still seeding from or running on this run's
         -- documents reads their artifacts; purge once it reaches a terminal state.
         and not exists (
@@ -708,25 +726,14 @@ export class Maintenance {
       [Math.max(1, batchSize)],
     );
 
-    const hasArtifactRefs = await this.tableExists("document_artifact_refs");
-    const hasEmbeddingReuseRefs = await this.tableExists("embedding_reuse_refs");
-    const hasKgNodes = await this.tableExists("kg_nodes");
-    const hasPageStates = await this.tableExists("document_page_states");
-    const hasPropositions = await this.tableExists("document_propositions");
-    const hasSummaries = await this.tableExists("document_summaries");
-    const hasSummaryTrees = await this.tableExists("document_summary_trees");
-    const hasChunks = await this.tableExists("document_chunks");
-    const hasPages = await this.tableExists("document_pages");
-    const hasVectorIndexes = await this.tableExists("vector_indexes");
-    const hasPurgeClaimCol = await this.columnExists("project_runs", "artifact_purge_claimed_generation");
-
     for (const row of rows) {
-      const claimToken = row.execution_generation ?? "";
-      // Phase 1: All-or-nothing non-blocking locks (`FOR UPDATE NOWAIT` on run -> documents -> brief)
-      // so maintenance NEVER deadlocks (40P01) against concurrent writers or readers.
-      // Stamps a durable generation-bound purge claim (`artifact_purge_claimed_generation`) blocking
-      // concurrent retry revival and reuse admission across external storage I/O, revokes source reads,
-      // withdraws the brief, and snapshots the exact storage keys belonging to this generation.
+      const claimGen = row.execution_generation ?? "";
+      const claimToken = randomUUID();
+      // Phase 1: All-or-nothing non-blocking locks (`FOR UPDATE NOWAIT` on run -> documents -> brief).
+      // Acquires an exclusive per-sweeper claim token (`artifact_purge_claim_token`) with a 15-minute
+      // lease so overlapping sweepers CANNOT hijack or release each other's claim while storage I/O is
+      // in flight, stamps `artifact_purge_claimed_generation` to block concurrent retry/reuse, revokes
+      // source reads, withdraws the brief, and snapshots ONLY keys not owned by any other live document.
       let phase1: { keys: string[]; artifactUris: string[] } | null = null;
       try {
         phase1 = await this.sql.begin(async (tx) => {
@@ -739,9 +746,15 @@ export class Maintenance {
               and r.execution_generation is not distinct from ${row.execution_generation}::text
               and r.status in ('completed', 'failed')
               and r.artifacts_purged_at is null
-              ${hasPurgeClaimCol ? client`and (r.artifact_purge_claimed_generation is null or r.artifact_purge_claimed_generation = ${claimToken})` : client``}
-              and w.artifact_retention_days is not null
-              and r.created_at < now() - make_interval(days => w.artifact_retention_days)
+              ${hasPurgeTokenCol ? client`and (r.artifact_purge_claim_token is null or r.artifact_purge_claimed_at < now() - interval '15 minutes')` : client``}
+              and (
+                (
+                  ${hasPurgeClaimCol ? client`r.artifact_purge_claimed_generation is null and ` : client``}
+                  w.artifact_retention_days is not null
+                  and r.created_at < now() - make_interval(days => w.artifact_retention_days)
+                )
+                ${hasPurgeClaimCol ? client`or r.artifact_purge_claimed_generation = ${claimGen}` : client``}
+              )
               and not exists (
                 select 1
                 from documents source
@@ -754,17 +767,65 @@ export class Maintenance {
           `;
           if (!lockedRun) return null;
 
-          const docs = await client<{ id: string; source_key: string | null; parse_source_key: string | null }[]>`
-            select id, source_key, parse_source_key
-            from documents
-            where run_id = ${row.run_id}
-            order by id asc
-            for update nowait
+          // Lock this run's documents in ascending ID order and exclude any raw source/parse keys
+          // still owned by another live (non-purged) version or in-progress upload.
+          const docs = await client<{
+            id: string;
+            deletable_source_key: string | null;
+            deletable_parse_source_key: string | null;
+            shared_source_key: string | null;
+            shared_parse_source_key: string | null;
+          }[]>`
+            select
+              d.id,
+              case
+                when d.source_key is not null
+                  and not exists (
+                    select 1 from documents other
+                    join project_runs other_run on other_run.id = other.run_id
+                    where other.run_id <> ${row.run_id}
+                      and other.purged_at is null
+                      and other_run.artifacts_purged_at is null
+                      and (other.source_key = d.source_key or other.parse_source_key = d.source_key)
+                  )
+                  and not exists (
+                    select 1 from project_runs cr
+                    where cr.id <> ${row.run_id}
+                      and cr.artifacts_purged_at is null
+                      and d.source_key = any(cr.creation_source_keys)
+                  )
+                then d.source_key else null
+              end as deletable_source_key,
+              case
+                when d.parse_source_key is not null
+                  and not exists (
+                    select 1 from documents other
+                    join project_runs other_run on other_run.id = other.run_id
+                    where other.run_id <> ${row.run_id}
+                      and other.purged_at is null
+                      and other_run.artifacts_purged_at is null
+                      and (other.source_key = d.parse_source_key or other.parse_source_key = d.parse_source_key)
+                  )
+                  and not exists (
+                    select 1 from project_runs cr
+                    where cr.id <> ${row.run_id}
+                      and cr.artifacts_purged_at is null
+                      and d.parse_source_key = any(cr.creation_source_keys)
+                  )
+                then d.parse_source_key else null
+              end as deletable_parse_source_key,
+              d.source_key as shared_source_key,
+              d.parse_source_key as shared_parse_source_key
+            from documents d
+            where d.run_id = ${row.run_id}
+            order by d.id asc
+            for update of d nowait
           `;
           if (hasPurgeClaimCol) {
             await client`
               update project_runs
-              set artifact_purge_claimed_generation = ${claimToken},
+              set artifact_purge_claimed_generation = ${claimGen},
+                  ${hasPurgeTokenCol ? client`artifact_purge_claim_token = ${claimToken}::uuid, artifact_purge_claimed_at = now(),` : client``}
                   updated_at = now()
               where id = ${row.run_id}
             `;
@@ -777,14 +838,23 @@ export class Maintenance {
           `;
           await invalidateRunBriefForRun(client, row.run_id, { orgId: row.org_id, nowait: true });
 
-          // Capture the complete generation-scoped storage key manifest INSIDE Phase 1 while locked.
+          // Track raw keys that MUST be protected because another live version references them.
+          const protectedKeys = new Set<string>();
           const keys = new Set<string>();
           const artifactUris = new Set<string>();
           for (const doc of docs) {
-            for (const sourceKey of [doc.source_key, doc.parse_source_key]) {
+            if (doc.shared_source_key && !doc.deletable_source_key) {
+              const norm = keyFromStorageUri(doc.shared_source_key, storage.bucket);
+              if (norm) protectedKeys.add(norm);
+            }
+            if (doc.shared_parse_source_key && !doc.deletable_parse_source_key) {
+              const norm = keyFromStorageUri(doc.shared_parse_source_key, storage.bucket);
+              if (norm) protectedKeys.add(norm);
+            }
+            for (const sourceKey of [doc.deletable_source_key, doc.deletable_parse_source_key]) {
               if (!sourceKey) continue;
               const normalized = keyFromStorageUri(sourceKey, storage.bucket);
-              if (normalized) keys.add(normalized);
+              if (normalized && !protectedKeys.has(normalized)) keys.add(normalized);
             }
           }
           if (lockedRun.artifacts && typeof lockedRun.artifacts === "object") {
@@ -792,7 +862,7 @@ export class Maintenance {
               if (typeof val === "string") {
                 artifactUris.add(val);
                 const normalized = keyFromStorageUri(val, storage.bucket);
-                if (normalized) keys.add(normalized);
+                if (normalized && !protectedKeys.has(normalized)) keys.add(normalized);
               }
             }
           }
@@ -806,7 +876,7 @@ export class Maintenance {
           for (const { uri } of stageUris) {
             artifactUris.add(uri);
             const normalized = keyFromStorageUri(uri, storage.bucket);
-            if (normalized) keys.add(normalized);
+            if (normalized && !protectedKeys.has(normalized)) keys.add(normalized);
           }
           if (hasArtifactRefs) {
             const refs = await client<{ uri: string }[]>`
@@ -814,7 +884,7 @@ export class Maintenance {
             `;
             for (const { uri } of refs) {
               const normalized = keyFromStorageUri(uri, storage.bucket);
-              if (normalized) keys.add(normalized);
+              if (normalized && !protectedKeys.has(normalized)) keys.add(normalized);
             }
           }
           return { keys: [...keys], artifactUris: [...artifactUris] };
@@ -825,14 +895,16 @@ export class Maintenance {
       }
       if (!phase1) continue;
 
-      // External storage deletion runs OUTSIDE any DB transaction/locks; resumable on retry because
-      // `artifact_purge_claimed_generation` stays stamped until Phase 2 completes.
+      // External storage deletion runs OUTSIDE any DB transaction/locks; resumable after lease expiry
+      // if this worker crashes because `artifact_purge_claimed_generation` stays stamped until Phase 2 commits.
       await storage.deleteKeys(phase1.keys);
 
       // Phase 2: Acquire non-blocking graph lock FIRST, then run -> documents -> brief (`FOR UPDATE NOWAIT`),
-      // re-verify the exact generation + purge claim + retention predicates, remove graph contributions and
-      // embedding reuse refs INSIDE this validated transaction, drop derived rows, stamp `artifacts_purged_at`,
-      // release the claim, and record the audit log atomically.
+      // re-verify the exact generation AND exclusive `artifact_purge_claim_token` ownership, remove graph
+      // contributions and embedding reuse refs INSIDE this validated transaction, drop derived rows, stamp
+      // `artifacts_purged_at`, release the claim, and record the audit log atomically.
+      // Note: Once Phase 1 committed and storage deletion ran, Phase 2 finalizes cleanly even if the
+      // project's `artifact_retention_days` changed during I/O (never stranding the claim or reopening deleted sources).
       let finalized = false;
       try {
         finalized = await this.sql.begin(async (tx) => {
@@ -846,22 +918,12 @@ export class Maintenance {
           const [lockedRun] = await client<{ id: string }[]>`
             select r.id
             from project_runs r
-            join projects w on w.id = r.project_id
             where r.id = ${row.run_id}
               and r.execution_generation is not distinct from ${row.execution_generation}::text
-              ${hasPurgeClaimCol ? client`and r.artifact_purge_claimed_generation = ${claimToken}` : client``}
+              ${hasPurgeClaimCol ? client`and r.artifact_purge_claimed_generation = ${claimGen}` : client``}
+              ${hasPurgeTokenCol ? client`and r.artifact_purge_claim_token = ${claimToken}::uuid` : client``}
               and r.status in ('completed', 'failed')
               and r.artifacts_purged_at is null
-              and w.artifact_retention_days is not null
-              and r.created_at < now() - make_interval(days => w.artifact_retention_days)
-              and not exists (
-                select 1
-                from documents source
-                join documents reusing on reusing.reused_from_document_id = source.id
-                join project_runs reusing_run on reusing_run.id = reusing.run_id
-                where source.run_id = r.id
-                  and reusing_run.status not in ('completed', 'failed')
-              )
             for update of r nowait
           `;
           if (!lockedRun) return false;
@@ -939,6 +1001,7 @@ export class Maintenance {
             set
               artifacts_purged_at = now(),
               ${hasPurgeClaimCol ? client`artifact_purge_claimed_generation = null,` : client``}
+              ${hasPurgeTokenCol ? client`artifact_purge_claim_token = null, artifact_purge_claimed_at = null,` : client``}
               updated_at = now()
             where id = ${row.run_id}
               and execution_generation is not distinct from ${row.execution_generation}::text

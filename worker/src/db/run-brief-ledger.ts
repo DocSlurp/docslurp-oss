@@ -191,6 +191,7 @@ export async function recordRunBriefCandidatesWithStatus(
   const pageNumbers = chosen.map((p) => p.pageNumber);
   const slots = chosen.map((_, i) => i + 1);
   const requireCompletedPiiScan = input.piiProof.mode === "pii-detect";
+  const requireDeferredMap = input.piiProof.mode === "deferred-map";
   const scanToken = input.piiProof.scanToken;
   if (requireCompletedPiiScan && (!scanToken || scanToken.length === 0)) {
     return { inserted: false, stopTrying: true };
@@ -250,6 +251,23 @@ export async function recordRunBriefCandidatesWithStatus(
           and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
       )
       and (
+        ${!requireDeferredMap}
+        or (
+          coalesce(d.indexing_mode, 'full') <> 'full'
+          and exists (
+            select 1 from document_maps m
+            where m.document_id = d.id and m.run_id = r.id
+          )
+          and exists (
+            select 1 from document_page_states ps
+            where ps.document_id = d.id
+              and ps.page_number = p.page_number
+              and ps.state in ('parsed', 'indexed')
+              and coalesce(ps.materialized_by, 'ingest') <> 'query'
+          )
+        )
+      )
+      and (
         ${!requireCompletedPiiScan}
         or (
           coalesce(d.pii_epoch, '') = ${scanToken}::text
@@ -281,7 +299,18 @@ export async function recordRunBriefCandidatesWithStatus(
     on conflict do nothing
     returning page_id
   `;
-  return { inserted: inserted.length > 0, stopTrying: inserted.length > 0 };
+  if (inserted.length > 0) {
+    return { inserted: true, stopTrying: true };
+  }
+  // If this document already filled both slots in a prior batch/replay, stop probing on later batches.
+  const [slotCheck] = await tx<{ filled: boolean }[]>`
+    select count(*) >= 2 as filled
+    from project_run_brief_candidates
+    where run_id = ${input.runId}
+      and execution_generation = ${input.executionGeneration}
+      and document_id = ${input.documentId}
+  `;
+  return { inserted: false, stopTrying: slotCheck?.filled === true };
 }
 
 export async function recordRunBriefCandidates(
@@ -345,12 +374,110 @@ export async function recordPostScanRunBriefCandidates(
   if (existing?.has_any) return false;
 
   // Fetch a small bounded sample of earliest non-query, non-blocked, metadata-cleared persisted pages.
+  // When the document reused `page-index` (or carries a `reused_from_document_id` link), enforce the
+  // full recursive reuse-ancestry provenance check (cycle/depth/missing-parent fail-closed, exact source
+  // text equality, source & ancestor PII clearance, query-origin & blocked-pii exclusion, and affirmative
+  // deferred-source origin) BEFORE applying LIMIT 16.
   const rows = await tx<{ page_id: string; page_number: number; text: string }[]>`
+    with recursive reuse_ancestry as (
+      select
+        d.id as target_id,
+        d.id as ancestor_id,
+        d.reused_from_document_id as next_id,
+        d.org_id,
+        0 as depth,
+        array[d.id]::text[] as visited,
+        false as hit_cycle
+      from documents d
+      where d.id = ${input.documentId}
+        and d.run_id = ${input.runId}
+        and d.org_id = ${input.orgId}
+      union all
+      select
+        ra.target_id,
+        parent.id as ancestor_id,
+        case when parent.id = any(ra.visited) then null else parent.reused_from_document_id end as next_id,
+        parent.org_id,
+        ra.depth + 1,
+        ra.visited || parent.id,
+        (parent.id = any(ra.visited)) as hit_cycle
+      from reuse_ancestry ra
+      join documents parent
+        on parent.id = ra.next_id
+       and parent.org_id = ra.org_id
+      where ra.next_id is not null
+        and not ra.hit_cycle
+        and ra.depth < 32
+    ),
+    doc_is_reused as (
+      select
+        d.id as document_id,
+        (d.reused_from_document_id is not null
+          or exists (
+            select 1 from document_run_stage_states st
+            where st.run_id = d.run_id
+              and st.document_id = d.id
+              and st.stage_name = 'page-index'
+              and st.stats->'reused' = 'true'::jsonb
+          )) as is_reused
+      from documents d
+      where d.id = ${input.documentId}
+        and d.run_id = ${input.runId}
+        and d.org_id = ${input.orgId}
+    ),
+    broken_chain as (
+      select distinct ra.target_id
+      from reuse_ancestry ra
+      left join reuse_ancestry child
+        on child.target_id = ra.target_id
+       and child.ancestor_id = ra.next_id
+      left join document_run_stage_states st
+        on ra.depth >= 1
+       and ra.next_id is null
+       and st.document_id = ra.ancestor_id
+       and st.stage_name = 'page-index'
+       and st.stats->'reused' = 'true'::jsonb
+      where ra.hit_cycle
+         or (ra.depth >= 32 and ra.next_id is not null)
+         or (ra.next_id is not null and child.ancestor_id is null)
+         or (ra.depth >= 1 and ra.next_id is null and st.document_id is not null)
+    ),
+    disallowed_pages as (
+      select distinct ps.page_number
+      from reuse_ancestry ra
+      join document_page_states ps on ps.document_id = ra.ancestor_id
+      where ps.materialized_by = 'query' or ps.state = 'blocked-pii'
+    ),
+    disallowed_ancestor_pii as (
+      select distinct p.page_number
+      from reuse_ancestry ra
+      join documents anc on anc.id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
+      where ra.depth >= 1
+        and (
+          anc.superseded_at is not null
+          or anc.purged_at is not null
+          or coalesce(anc.source_materialization_blocked, false) = true
+          or anc.status in ('failed', 'cancelled', 'pii_blocked')
+          or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
+        )
+    )
     select p.id as page_id, p.page_number, p.text
     from documents d
+    join doc_is_reused dir on dir.document_id = d.id
     join document_pages p
       on p.document_id = d.id
      and p.run_id = ${input.runId}
+    left join documents src
+      on src.id = d.reused_from_document_id
+     and src.org_id = d.org_id
+    left join document_pages src_p
+      on src_p.document_id = src.id
+     and src_p.page_number = p.page_number
+     and src_p.text = p.text
+    left join broken_chain bc on bc.target_id = d.id
+    left join disallowed_pages dp on dp.page_number = p.page_number
+    left join disallowed_ancestor_pii dap on dap.page_number = p.page_number
     where d.id = ${input.documentId}
       and d.run_id = ${input.runId}
       and d.org_id = ${input.orgId}
@@ -360,12 +487,26 @@ export async function recordPostScanRunBriefCandidates(
       and d.status not in ('failed', 'cancelled', 'pii_blocked')
       and length(btrim(p.text)) > 0
       and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
-      and not exists (
-        select 1
-        from document_page_states ps
-        where ps.document_id = d.id
-          and ps.page_number = p.page_number
-          and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
+      and dp.page_number is null
+      and (
+        not dir.is_reused
+        or (
+          bc.target_id is null
+          and dap.page_number is null
+          and src.id is not null
+          and src_p.id is not null
+          and (
+            coalesce(src.indexing_mode, 'full') = 'full'
+            or exists (
+              select 1
+              from document_page_states ps
+              where ps.document_id = src.id
+                and ps.page_number = p.page_number
+                and ps.materialized_by in ('ingest', 'full-index')
+                and ps.state in ('parsed', 'indexed')
+            )
+          )
+        )
       )
     order by p.page_number asc
     limit 16
@@ -449,9 +590,9 @@ export async function recordReusedRunBriefCandidates(
         d.id as ancestor_id,
         d.reused_from_document_id as next_id,
         d.org_id,
-        d.indexing_mode,
         0 as depth,
-        array[d.id]::text[] as visited
+        array[d.id]::text[] as visited,
+        false as hit_cycle
       from documents d
       where d.id = any(${targetIds}::text[])
         and d.run_id = ${input.runId}
@@ -460,33 +601,71 @@ export async function recordReusedRunBriefCandidates(
       select
         ra.target_id,
         parent.id as ancestor_id,
-        parent.reused_from_document_id as next_id,
+        case when parent.id = any(ra.visited) then null else parent.reused_from_document_id end as next_id,
         parent.org_id,
-        parent.indexing_mode,
         ra.depth + 1,
-        ra.visited || parent.id
+        ra.visited || parent.id,
+        (parent.id = any(ra.visited)) as hit_cycle
       from reuse_ancestry ra
       join documents parent
         on parent.id = ra.next_id
        and parent.org_id = ra.org_id
       where ra.next_id is not null
+        and not ra.hit_cycle
         and ra.depth < 32
-        and not (parent.id = any(ra.visited))
     ),
-    -- Fail closed if any ancestor in the chain reused page-index from a now-deleted/missing parent
-    -- (so query-origin provenance cannot be verified).
+    -- Fail closed if any chain hits a cycle, exceeds depth 32 without reaching a root,
+    -- points to a missing/cross-org parent, or terminates at an ancestor whose page-index was itself reused.
     broken_chain as (
       select distinct ra.target_id
       from reuse_ancestry ra
+      left join reuse_ancestry child
+        on child.target_id = ra.target_id
+       and child.ancestor_id = ra.next_id
+      left join document_run_stage_states st
+        on ra.depth >= 1
+       and ra.next_id is null
+       and st.document_id = ra.ancestor_id
+       and st.stage_name = 'page-index'
+       and st.stats->'reused' = 'true'::jsonb
+      where ra.hit_cycle
+         or (ra.depth >= 32 and ra.next_id is not null)
+         or (ra.next_id is not null and child.ancestor_id is null)
+         or (ra.depth >= 1 and ra.next_id is null and st.document_id is not null)
+    ),
+    -- Compute all disallowed (target_id, page_number) pairs ONCE via hash join instead of correlated scans.
+    disallowed_pages as (
+      select distinct ra.target_id, ps.page_number
+      from reuse_ancestry ra
+      join document_page_states ps
+        on ps.document_id = ra.ancestor_id
+      where ps.materialized_by = 'query' or ps.state = 'blocked-pii'
+    ),
+    disallowed_ancestor_pii as (
+      select distinct ra.target_id, p.page_number
+      from reuse_ancestry ra
+      join documents anc on anc.id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
-        and ra.next_id is null
-        and exists (
-          select 1
-          from document_run_stage_states st
-          where st.document_id = ra.ancestor_id
-            and st.stage_name = 'page-index'
-            and st.stats->'reused' = 'true'::jsonb
+        and (
+          anc.superseded_at is not null
+          or anc.purged_at is not null
+          or coalesce(anc.source_materialization_blocked, false) = true
+          or anc.status in ('failed', 'cancelled', 'pii_blocked')
+          or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
         )
+    ),
+    deferred_verified_pages as (
+      select distinct d.id as document_id, ps.page_number
+      from documents d
+      join documents src on src.id = d.reused_from_document_id and src.org_id = d.org_id
+      join document_page_states ps on ps.document_id = src.id
+      where d.id = any(${targetIds}::text[])
+        and d.run_id = ${input.runId}
+        and d.org_id = ${input.orgId}
+        and coalesce(src.indexing_mode, 'full') <> 'full'
+        and ps.materialized_by in ('ingest', 'full-index')
+        and ps.state in ('parsed', 'indexed')
     ),
     eligible_raw as (
       select
@@ -515,6 +694,10 @@ export async function recordReusedRunBriefCandidates(
         on src_p.document_id = src.id
        and src_p.page_number = p.page_number
        and src_p.text = p.text
+      left join broken_chain bc on bc.target_id = d.id
+      left join disallowed_pages dp on dp.target_id = d.id and dp.page_number = p.page_number
+      left join disallowed_ancestor_pii dap on dap.target_id = d.id and dap.page_number = p.page_number
+      left join deferred_verified_pages dvp on dvp.document_id = d.id and dvp.page_number = p.page_number
       where d.id = any(${targetIds}::text[])
         and d.run_id = ${input.runId}
         and d.org_id = ${input.orgId}
@@ -522,52 +705,36 @@ export async function recordReusedRunBriefCandidates(
         and d.purged_at is null
         and coalesce(d.source_materialization_blocked, false) = false
         and d.status not in ('failed', 'cancelled', 'pii_blocked')
-        and not exists (select 1 from broken_chain bc where bc.target_id = d.id)
+        and bc.target_id is null
+        and dp.target_id is null
+        and dap.target_id is null
         and length(btrim(p.text)) > 0
         and public.docslurp_doc_pii_page_clear(src.status, src.metadata, src.indexing_mode, p.page_number)
         and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
-        -- Exclude any page that was query-materialized or PII-blocked on the target or ANY ancestor.
-        and not exists (
-          select 1
-          from reuse_ancestry ra
-          join document_page_states ps
-            on ps.document_id = ra.ancestor_id
-           and ps.page_number = p.page_number
-          where ra.target_id = d.id
-            and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
-        )
-        -- For deferred-mode sources, do not infer non-query eligibility solely from missing page state:
-        -- require affirmative ingest/full-index materialization provenance.
-        and (
-          coalesce(src.indexing_mode, 'full') = 'full'
-          or exists (
-            select 1
-            from document_page_states ps
-            where ps.document_id = src.id
-              and ps.page_number = p.page_number
-              and ps.materialized_by in ('ingest', 'full-index')
-              and ps.state in ('parsed', 'indexed')
-          )
-        )
+        and (coalesce(src.indexing_mode, 'full') = 'full' or dvp.document_id is not null)
     ),
-    doc_has_substantive as (
-      select document_id, bool_or(is_substantive) as has_substantive
-      from eligible_raw
-      group by document_id
-    ),
-    eligible_keys as (
+    eligible_marked as (
       select
         er.document_id,
         er.materialization_generation,
         er.page_id,
         er.page_number,
-        row_number() over (
-          partition by er.document_id
-          order by er.page_number asc
-        ) as slot
+        er.is_substantive,
+        bool_or(er.is_substantive) over (partition by er.document_id) as has_substantive
       from eligible_raw er
-      join doc_has_substantive hs on hs.document_id = er.document_id
-      where (not hs.has_substantive) or er.is_substantive
+    ),
+    eligible_keys as (
+      select
+        em.document_id,
+        em.materialization_generation,
+        em.page_id,
+        em.page_number,
+        row_number() over (
+          partition by em.document_id
+          order by em.page_number asc
+        ) as slot
+      from eligible_marked em
+      where (not em.has_substantive) or em.is_substantive
     ),
     winners as (
       select ek.document_id, ek.materialization_generation, ek.page_id, ek.page_number, ek.slot, p.text

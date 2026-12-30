@@ -1,5 +1,5 @@
 export declare const INDEX_NAME: string;
-export type BriefChunkIndexStateValue = "missing" | "valid" | "invalid";
+export type BriefChunkIndexStateValue = "missing" | "valid" | "invalid" | "mismatched";
 export type BriefChunkIndexAction = "present" | "built" | "dry-run" | "busy";
 type QueryClient = { query(text: string, values?: unknown[]): Promise<{ rows: any[] }> };
 export declare function briefChunkIndexState(

@@ -1305,7 +1305,7 @@ export class PostgresRunLedger implements CheckpointStore {
     if (state.pendingParserEvaluations.length) await this.tableExists("parser_eval_results");
     // On the pool, whose answer is cached; a transaction client is new every run and would re-check each time.
     const lexicalKey = await lexicalIndexKeyColumnPresent(this.sql);
-    const briefTablesPresent = await runBriefTablesPresent(this.sql);
+    const briefTablesPresent = await runBriefTablesPresent(this.sql, { bypassNegativeCache: true });
     const afterCommit: Array<() => void> = [];
     const snapshot = { run: { ...state.run }, stage: state.stage, statuses: state.documents.map(document => document.status) };
     try {
@@ -2066,7 +2066,9 @@ export class PostgresRunLedger implements CheckpointStore {
         coalesce((select attempts from checkpoint limit 1), 0)::int as attempts
       from execution
     `;
-    const briefTablesPresent = stage === "pii-detect" ? await runBriefTablesPresent(this.sql) : false;
+    const briefTablesPresent = stage === "pii-detect"
+      ? await runBriefTablesPresent(this.sql, { bypassNegativeCache: true })
+      : false;
     const [written] = await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, async () => {
       if (stage !== "pii-detect" || !briefTablesPresent) return await startQuery(this.sql);
       return (await this.sql.begin(async (tx) => {
@@ -2537,7 +2539,7 @@ export class PostgresRunLedger implements CheckpointStore {
         coalesce((select superseded_self from document limit 1), false) as superseded_self
       from execution
     `;
-    const briefTablesPresent = await runBriefTablesPresent(this.sql);
+    const briefTablesPresent = await runBriefTablesPresent(this.sql, { bypassNegativeCache: true });
     const [written] = await retryTransaction(`fail-document-stage run=${state.run.id} stage=${stage}`, async () => {
       if (!briefTablesPresent) return await failQuery(this.sql);
       return (await this.sql.begin(async (tx) => {
@@ -2769,7 +2771,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // The locked check first, in its own short transaction: it waits for a settings save in flight and holds nothing
     // while the copies run, so a long save can never roll the copies back (it used to time out at commit).
     await checkRunPolicyLocked(this.sql as never, runId);
-    const briefTablesPresent = await runBriefTablesPresent(this.sql);
+    const briefTablesPresent = await runBriefTablesPresent(this.sql, { bypassNegativeCache: true });
     const seeded = await this.sql.begin(async (tx) => {
       if (owner.runId !== runId) throw new StaleExecutionError();
       await lockRunProjectKeyShare(tx as never, runId);

@@ -2,10 +2,10 @@ import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { runBriefPiiPolicyFingerprint, runBriefTextSha256 } from "@docslurp/shared";
+import { isPageWithheld, piiWithholding, runBriefPiiPolicyFingerprint, runBriefTextSha256 } from "@docslurp/shared";
 
 import { reconcileRoleGrants } from "../../../server/db/roles.mjs";
-import { briefChunkIndexState } from "../../../server/db/run-brief-chunk-index.mjs";
+import { briefChunkIndexState, ensureBriefChunkIndex } from "../../../server/db/run-brief-chunk-index.mjs";
 import { adoptBackfillDocuments } from "../deferred/backfill-adoption.js";
 import { DocumentOutOfScopeError } from "./missing-document.js";
 import { StaleExecutionError } from "./execution-ownership.js";
@@ -95,11 +95,12 @@ afterAll(async () => {
 describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
   const fp = runBriefPiiPolicyFingerprint({ enabled: false });
 
-  it("matches PostgreSQL docslurp_run_brief_pii_policy_fingerprint byte-for-byte with shared helper", async () => {
+  it("matches PostgreSQL docslurp_run_brief_pii_policy_fingerprint byte-for-byte with shared helper (including supplementary Unicode)", async () => {
     const cases = [
       {},
       { piiPolicy: { enabled: false, patterns: ["ssn"] } },
       { piiPolicy: { enabled: true, action: "block_indexing", patterns: ["ssn", "email", "ssn"], allowlistPatterns: ["z", "a"] } },
+      { piiPolicy: { enabled: true, action: "block_indexing", patterns: ["ssn"], allowlistPatterns: ["\uE000", "\u{1F600}", "alpha"] } },
       { piiPolicy: { enabled: true, patterns: ["credit_card"] } },
     ];
     for (const pipeline of cases) {
@@ -108,6 +109,25 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         select public.docslurp_run_brief_pii_policy_fingerprint(${sql.json(pipeline as never)}::jsonb) as fp
       `;
       expect(row?.fp).toBe(expected);
+    }
+
+    // Differential parity between SQL docslurp_doc_pii_page_clear and shared piiWithholding/isPageWithheld:
+    const piiCases: Array<{ label: string; indexingMode: string; metadata: Record<string, unknown>; expectedClear: boolean }> = [
+      { label: "full scope=pages missing withheldPages", indexingMode: "full", metadata: { pii: { scope: "pages" } }, expectedClear: false },
+      { label: "map unmarked scannedPages without pending/complete", indexingMode: "map", metadata: { pii: { scannedPages: [1] } }, expectedClear: false },
+      { label: "map explicit scanPending with page 1 scanned", indexingMode: "map", metadata: { pii: { scanPending: true, scannedPages: [1] } }, expectedClear: true },
+      { label: "full scope=none clean", indexingMode: "full", metadata: { pii: { scope: "none" } }, expectedClear: true },
+      { label: "full malformed blocked string", indexingMode: "full", metadata: { pii: { blocked: "unknown" } }, expectedClear: false },
+    ];
+    for (const tc of piiCases) {
+      const sharedClear = !isPageWithheld(piiWithholding({ status: "processing", metadata: tc.metadata, indexingMode: tc.indexingMode }), 1);
+      const [sqlRow] = await sql<{ clear: boolean }[]>`
+        select public.docslurp_doc_pii_page_clear('processing', ${sql.json(tc.metadata as never)}::jsonb, ${tc.indexingMode}, 1) as clear
+      `;
+      expect(sqlRow?.clear, tc.label).toBe(tc.expectedClear);
+      if (tc.label !== "full malformed blocked string") {
+        expect(sharedClear, tc.label).toBe(tc.expectedClear);
+      }
     }
   });
 
@@ -386,6 +406,34 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     );
     expect(forged).toBe(false);
 
+    // Deferred-map proof MUST be rejected on a full-index document even with matching policy fingerprint.
+    const deferredBypass = await sql.begin((tx) =>
+      recordRunBriefCandidates(tx as unknown as typeof sql, {
+        orgId: "o1",
+        runId: "r_pii",
+        executionGeneration: "gen-pii",
+        documentId: "d_pii",
+        pages: [{ pageId: "d_pii-page-0002", pageNumber: 2, text: "MVIDIA bulk GPU export shipping clause page two is clean." }],
+        policyFingerprint: piiFp,
+        piiProof: { mode: "deferred-map", scanToken: null, coverageType: "scanned_pages", clearedAt: "2026-12-30T08:00:00Z" },
+      }),
+    );
+    expect(deferredBypass).toBe(false);
+    await expect(
+      sql.begin((tx) =>
+        tx`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r_pii', 'gen-pii', 'd_pii', 1, 'd_pii-page-0002', 2,
+            ${runBriefTextSha256("MVIDIA bulk GPU export shipping clause page two is clean.")}, 0, ${piiFp},
+            '{"mode":"deferred-map","coverageType":"scanned_pages","clearedAt":"2026-12-30T08:00:00Z"}'::jsonb
+          )
+        `,
+      ),
+    ).rejects.toMatchObject({ code: "23514" });
+
     // Complete pii-detect cleanly and stamp pii_epoch; in-flight page-index with NULL pii_basis is STILL rejected!
     await sql`
       insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token, stats)
@@ -408,11 +456,11 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     );
     expect(wrongBasis).toBe(false);
 
-    // Mark page-index as reused completed and run post-scan exact-byte producer:
+    // Mark page-index as completed (non-reused) and run post-scan exact-byte producer:
     // page 1 contains an SSN and MUST be skipped; page 2 is clean and MUST be admitted!
     await sql`
       update document_run_stage_states
-      set status = 'completed', stats = '{"reused":true}'::jsonb
+      set status = 'completed', stats = '{}'::jsonb
       where run_id = 'r_pii' and document_id = 'd_pii' and stage_name = 'page-index'
     `;
     const postScanInserted = await sql.begin((tx) =>
@@ -430,6 +478,56 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       select page_number from project_run_brief_candidates where run_id = 'r_pii' and document_id = 'd_pii'
     `;
     expect(admitted.map((r) => r.page_number)).toEqual([2]);
+
+    // Post-scan on a REUSED document MUST enforce source query-origin and source withholding provenance!
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d_pii_src', 'o1', 'u1', 'p1', 'r_done', 'src.pdf', 'application/pdf', 'k_src', 'completed', 2)
+    `;
+    await sql`
+      insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values
+        ('d_pii_src-p1', 'd_pii_src', 'r_done', 'u1', 1, 'Query-materialized source page one text.', 8),
+        ('d_pii_src-p2', 'd_pii_src', 'r_done', 'u1', 2, 'Clean ingest-origin source page two text.', 8)
+    `;
+    await sql`
+      insert into document_page_states(document_id, page_number, state, materialized_by)
+      values
+        ('d_pii_src', 1, 'indexed', 'query'),
+        ('d_pii_src', 2, 'indexed', 'ingest')
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, reused_from_document_id, pii_epoch)
+      values ('d_pii_copy', 'o1', 'u1', 'p1', 'r_pii', 'copy.pdf', 'application/pdf', 'k_src', 'processing', 2, 'd_pii_src', 'tok-scan-copy')
+    `;
+    await sql`
+      insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values
+        ('d_pii_copy-p1', 'd_pii_copy', 'r_pii', 'u1', 1, 'Query-materialized source page one text.', 8),
+        ('d_pii_copy-p2', 'd_pii_copy', 'r_pii', 'u1', 2, 'Clean ingest-origin source page two text.', 8)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token, stats)
+      values
+        ('r_pii', 'd_pii_copy', 'page-index', 'completed', 1, null, '{"reused":true}'::jsonb),
+        ('r_pii', 'd_pii_copy', 'pii-detect', 'completed', 1, 'tok-scan-copy', '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"none"}'::jsonb)
+    `;
+    const postScanCopyInserted = await sql.begin((tx) =>
+      recordPostScanRunBriefCandidates(tx as unknown as typeof sql, {
+        orgId: "o1",
+        runId: "r_pii",
+        executionGeneration: "gen-pii",
+        documentId: "d_pii_copy",
+        scanToken: "tok-scan-copy",
+        policy: piiPolicy,
+      }),
+    );
+    expect(postScanCopyInserted).toBe(true);
+    const admittedCopy = await sql<{ page_number: number }[]>`
+      select page_number from project_run_brief_candidates where run_id = 'r_pii' and document_id = 'd_pii_copy'
+    `;
+    // Page 1 (query-origin on source) MUST be excluded; only clean ingest page 2 is admitted!
+    expect(admittedCopy.map((r) => r.page_number)).toEqual([2]);
   }, 60_000);
 
   it("blocks stale/wrong-org/colliding page writes, survives malformed PII JSON, checks 2-hop query reuse, and guards backfill org", async () => {
@@ -635,16 +733,20 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(outcome.withdrawnRuns).toBe(1);
     expect(outcome.wokenCompletedRun).toBe(false);
 
-    // briefChunkIndexState verifies exact non-partial non-unique btree index and rejects partial and UNIQUE indexes.
+    // briefChunkIndexState verifies exact non-partial non-unique btree index, classifies UNIQUE/partial as mismatched,
+    // and ensureBriefChunkIndex refuses to drop a live valid mismatched/unique index automatically.
     const validState = await briefChunkIndexState(db as unknown as Parameters<typeof briefChunkIndexState>[0]);
     expect(validState.state).toBe("valid");
     expect(validState.keys).toEqual(["run_id", "document_id", "page_number"]);
     await db.exec(`drop index public.document_chunks_run_doc_page_idx`);
     await db.exec(`create unique index document_chunks_run_doc_page_idx on public.document_chunks (run_id, document_id, page_number)`);
-    expect((await briefChunkIndexState(db as unknown as Parameters<typeof briefChunkIndexState>[0])).state).toBe("invalid");
+    expect((await briefChunkIndexState(db as unknown as Parameters<typeof briefChunkIndexState>[0])).state).toBe("mismatched");
+    await expect(
+      ensureBriefChunkIndex(db as unknown as Parameters<typeof ensureBriefChunkIndex>[0], { log: () => {} }),
+    ).rejects.toThrow(/unexpected definition/i);
     await db.exec(`drop index public.document_chunks_run_doc_page_idx`);
     await db.exec(`create index document_chunks_run_doc_page_idx on public.document_chunks (run_id, document_id, page_number) where page_number = 0`);
-    expect((await briefChunkIndexState(db as unknown as Parameters<typeof briefChunkIndexState>[0])).state).toBe("invalid");
+    expect((await briefChunkIndexState(db as unknown as Parameters<typeof briefChunkIndexState>[0])).state).toBe("mismatched");
     await db.exec(`drop index public.document_chunks_run_doc_page_idx`);
     await db.exec(`create index document_chunks_run_doc_page_idx on public.document_chunks (run_id, document_id, page_number)`);
 
@@ -653,64 +755,90 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(count).toBe(0); // already withdrawn
   }, 60_000);
 
-  it("fences artifact retention against retries/graph loss and audits two-run expired deletion without FK 23503", async () => {
+  it("fences artifact retention against overlapping sweepers/shared sources/policy changes and audits two-run expired deletion without FK 23503", async () => {
     await sql`
       insert into projects(id, org_id, user_id, name, artifact_retention_days, run_retention_days)
       values ('p_ret', 'o1', 'u1', 'Retention Project', 1, 1)
     `;
     await sql`
-      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at)
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts_purged_at)
       values
-        (100, 'r_art', 'o1', 'u1', 'p_ret', 'upload', 'failed', 'failed', '{}', 1, 'g1', now() - interval '5 days'),
-        (100, 'r_del1', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 0, 'gd1', now() - interval '5 days'),
-        (100, 'r_del2', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 0, 'gd2', now() - interval '4 days')
+        (100, 'r_art', 'o1', 'u1', 'p_ret', 'upload', 'failed', 'failed', '{}', 1, 'g1', now() - interval '5 days', null),
+        (100, 'r_live_copy', 'o1', 'u1', 'p_ret', 'upload', 'queued', 'queued', '{}', 1, 'glive', now(), null),
+        (100, 'r_del1', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 0, 'gd1', now() - interval '5 days', now()),
+        (100, 'r_del2', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 0, 'gd2', now() - interval '4 days', now())
     `;
     await sql`
       insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-      values ('d_art', 'o1', 'u1', 'p_ret', 'r_art', 'old.pdf', 'application/pdf', 'k_art', 'failed', 1)
+      values
+        ('d_art', 'o1', 'u1', 'p_ret', 'r_art', 'old.pdf', 'application/pdf', 'shared_raw_key', 'failed', 1),
+        ('d_live_copy', 'o1', 'u1', 'p_ret', 'r_live_copy', 'new.pdf', 'application/pdf', 'shared_raw_key', 'queued', 1)
     `;
     await sql`
       insert into kg_document_state(document_id, project_id, config_hash, source)
       values ('d_art', 'p_ret', 'g1', 'llm')
     `;
 
-    const maintenance = new Maintenance(sql as never);
-    // 1. Artifact purge claim blocks an in-flight retry revival via DB trigger, AND if forced rotation clears claim
-    //    to simulate a newer execution g2 during storage I/O, Phase 2 preserves g2's kg_document_state & artifacts_purged_at!
-    await (maintenance as unknown as {
+    const maintenanceA = new Maintenance(sql as never);
+    const maintenanceB = new Maintenance(sql as never);
+    const deletedKeysA: string[] = [];
+    let overlapCallsB = 0;
+
+    // 1. Overlapping sweeper B cannot hijack A's exclusive claim; shared raw source_key owned by live r_live_copy
+    //    is excluded from deleteKeys; ordinary revival fails with 55000 even if clearing the claim column;
+    //    and disabling artifact_retention_days mid-callback does NOT strand the claim (Phase 2 still finalizes cleanly!).
+    await (maintenanceA as unknown as {
       purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
     }).purgeExpiredArtifacts(
       {
         bucket: "b",
-        deleteKeys: async () => {
-          // Attempting ordinary revival while artifact_purge_claimed_generation is held MUST fail (55000).
+        deleteKeys: async (keys) => {
+          deletedKeysA.push(...keys);
+          // Attempting ordinary revival or claim-clearing rotation while purge claim is active MUST fail (55000).
           await expect(
             sql`update project_runs set status = 'queued', execution_generation = 'g2' where id = 'r_art'`,
           ).rejects.toMatchObject({ code: "55000" });
+          await expect(
+            sql`update project_runs set artifact_purge_claimed_generation = null, status = 'queued', execution_generation = 'g2' where id = 'r_art'`,
+          ).rejects.toMatchObject({ code: "55000" });
 
-          // Even if an operator forcefully clears the claim and rotates to g2 with new graph state, Phase 2 must NOT delete g2's graph state.
-          await sql`
-            update project_runs
-            set artifact_purge_claimed_generation = null, status = 'completed', execution_generation = 'g2'
-            where id = 'r_art'
-          `;
-          await sql`update kg_document_state set config_hash = 'g2' where document_id = 'd_art'`;
+          // Overlapping sweeper B sees A's fresh exclusive claim token and MUST NOT enter deleteKeys!
+          await (maintenanceB as unknown as {
+            purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
+          }).purgeExpiredArtifacts(
+            {
+              bucket: "b",
+              deleteKeys: async () => {
+                overlapCallsB += 1;
+              },
+            },
+            1,
+          );
+
+          // Disable artifact_retention_days mid-callback: Phase 2 must still finalize without stranding the claim!
+          await sql`update projects set artifact_retention_days = null where id = 'p_ret'`;
         },
       },
       1,
     );
-    const [kgAfter] = await sql<{ config_hash: string }[]>`
-      select config_hash from kg_document_state where document_id = 'd_art'
+    expect(deletedKeysA).not.toContain("shared_raw_key");
+    expect(overlapCallsB).toBe(0);
+    const [runAfter] = await sql<{
+      artifacts_purged_at: string | null;
+      artifact_purge_claimed_generation: string | null;
+      artifact_purge_claim_token: string | null;
+    }[]>`
+      select artifacts_purged_at, artifact_purge_claimed_generation, artifact_purge_claim_token::text
+      from project_runs where id = 'r_art'
     `;
-    const [runAfter] = await sql<{ execution_generation: string; artifacts_purged_at: string | null }[]>`
-      select execution_generation, artifacts_purged_at from project_runs where id = 'r_art'
-    `;
-    expect(kgAfter?.config_hash).toBe("g2");
-    expect(runAfter).toEqual({ execution_generation: "g2", artifacts_purged_at: null });
+    expect(runAfter?.artifacts_purged_at).not.toBeNull();
+    expect(runAfter?.artifact_purge_claimed_generation).toBeNull();
+    expect(runAfter?.artifact_purge_claim_token).toBeNull();
+    expect((await sql`select 1 from kg_document_state where document_id = 'd_art'`).length).toBe(0);
 
     // 2. Two-run batch in deleteExpiredRuns deletes BOTH runs cleanly with retention.run_deleted audit rows (no 23503!).
     await sql`update project_runs set created_at = now() where id = 'r_art'`;
-    await (maintenance as unknown as { deleteExpiredRuns(batchSize: number): Promise<void> }).deleteExpiredRuns(2);
+    await (maintenanceA as unknown as { deleteExpiredRuns(batchSize: number): Promise<void> }).deleteExpiredRuns(2);
     const remaining = await sql<{ id: string }[]>`select id from project_runs where id in ('r_del1', 'r_del2')`;
     expect(remaining).toEqual([]);
     const audits = await sql<{ run_id: string | null; resource_id: string; action: string }[]>`

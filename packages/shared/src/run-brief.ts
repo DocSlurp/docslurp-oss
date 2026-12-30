@@ -285,6 +285,19 @@ export const runBriefContributingSourceSchema = z
   .strict();
 export type RunBriefContributingSource = z.infer<typeof runBriefContributingSourceSchema>;
 
+const utf8Encoder = new TextEncoder();
+
+/** UTF-8 byte-order comparator matching PostgreSQL `COLLATE "C"` across all Unicode code points. */
+function compareUtf8Bytes(a: string, b: string): number {
+  const ab = utf8Encoder.encode(a);
+  const bb = utf8Encoder.encode(b);
+  const len = Math.min(ab.length, bb.length);
+  for (let i = 0; i < len; i += 1) {
+    if (ab[i]! !== bb[i]!) return ab[i]! - bb[i]!;
+  }
+  return ab.length - bb.length;
+}
+
 /** Deterministic canonical PII policy fingerprint shared by worker candidates and API verification. */
 export function runBriefPiiPolicyFingerprint(
   policy: Partial<PiiPolicy> | null | undefined,
@@ -300,14 +313,14 @@ export function runBriefPiiPolicyFingerprint(
               (p): p is string => typeof p === "string",
             ),
           ),
-        ].sort(),
+        ].sort(compareUtf8Bytes),
         allowlistPatterns: [
           ...new Set(
             ((policy.allowlistPatterns as readonly unknown[] | undefined) ?? []).filter(
               (p): p is string => typeof p === "string",
             ),
           ),
-        ].sort(),
+        ].sort(compareUtf8Bytes),
       }
     : { enabled: false };
   return sha256Hex(JSON.stringify(canonical));

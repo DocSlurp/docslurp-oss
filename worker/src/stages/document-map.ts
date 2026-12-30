@@ -167,6 +167,20 @@ export class DocumentMapStage implements Stage {
   async mapDocument(state: WorkflowState, document: Document, signal?: AbortSignal): Promise<BuiltMap> {
     const ops = this.ops();
     const sql = this.sqlFor(state);
+    // Capture expected materialization_generation BEFORE reading source bytes or PDF structure so any
+    // concurrent source revocation (retention or review) is rejected under the document lock on commit.
+    let expectedMaterializationGeneration: number | null = null;
+    if (state.executionGeneration !== undefined && state.run.orgId) {
+      const [preDoc] = await sql<{ materialization_generation: number | null }[]>`
+        select materialization_generation
+        from documents
+        where id = ${document.id} and org_id = ${state.run.orgId} and run_id = ${state.run.id}
+        limit 1
+      `;
+      if (preDoc !== undefined) {
+        expectedMaterializationGeneration = Number(preDoc.materialization_generation ?? 0);
+      }
+    }
     const source = await this.sources.get(document);
     // A corrupt or encrypted PDF degrades to text-only mapping instead of failing the stage.
     const structure = await ops.readStructure(source.path).catch((error): PdfStructure => {
@@ -357,7 +371,19 @@ export class DocumentMapStage implements Stage {
       ? uncoveredPages(nodes, pageCount, pageCount > COARSE_ALL_PAGES_ABOVE)
       : [];
 
-    await this.persist({ state, document, sql, built, structure, coarsePages, ops, sourcePath: source.path, text, signal });
+    await this.persist({
+      state,
+      document,
+      sql,
+      built,
+      structure,
+      coarsePages,
+      ops,
+      sourcePath: source.path,
+      text,
+      expectedMaterializationGeneration,
+      signal,
+    });
 
     // (7) coarse visual layer: scanned pages the map does not cover get page-image vectors (cost-capped).
     // Page-image embedding costs per page, so it runs only on explicit opt-in (`visualPages.coarseFallback`).
@@ -506,26 +532,14 @@ export class DocumentMapStage implements Stage {
 
   private async persist(args: {
     state: WorkflowState; document: Document; sql: Sql; built: BuiltMap; structure: PdfStructure; coarsePages: number[];
-    ops: DocumentMapOps; sourcePath: string; text: Map<number, string>; signal?: AbortSignal;
+    ops: DocumentMapOps; sourcePath: string; text: Map<number, string>; expectedMaterializationGeneration: number | null; signal?: AbortSignal;
   }): Promise<void> {
-    const { state, document, sql, built } = args;
+    const { state, document, sql, built, expectedMaterializationGeneration } = args;
     const pageCount = args.structure.pageCount;
     const orgId = state.run.orgId ?? null;
     if (!orgId) {
       throw new DocumentOutOfScopeError(document.id, "org");
     }
-    // Capture expected materialization_generation BEFORE extracting source text so any concurrent
-    // revocation (retention or review) is rejected under the document lock on commit.
-    const [preDoc] = state.executionGeneration !== undefined
-      ? await sql<{ materialization_generation: number | null }[]>`
-          select materialization_generation
-          from documents
-          where id = ${document.id} and org_id = ${orgId} and run_id = ${state.run.id}
-          limit 1
-        `
-      : [];
-    const expectedMaterializationGeneration =
-      preDoc !== undefined ? Number(preDoc.materialization_generation ?? 0) : null;
 
     // Coarse layer: one pdftotext call per contiguous span (not per page).
     const coarse = new Map<number, string>();
