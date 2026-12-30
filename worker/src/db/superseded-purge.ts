@@ -966,8 +966,9 @@ export async function drainDocumentCleanupQueue(
         `;
         claimed = rows.map((row) => row.document_id);
         if (rows.length === 0) return;
-        await cleanDeletedDocuments(client, storage, options, rows);
-        result.purged += rows.length;
+        const { purgedCount, deferredCount } = await cleanDeletedDocuments(client, storage, options, rows);
+        result.purged += purgedCount;
+        if (deferredCount > 0) result.deferred = (result.deferred ?? 0) + deferredCount;
       });
     } catch (error) {
       if (claimed.length <= 1) {
@@ -1062,7 +1063,7 @@ async function cleanDeletedDocuments(
   rawStorage: PurgeStorage,
   options: SupersededPurgeOptions,
   rows: CleanupRow[],
-): Promise<void> {
+): Promise<{ purgedCount: number; deferredCount: number }> {
   // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
   const storage = forgettingEmbeddingReuseRefs(client, rawStorage);
   const deleteVectorRows = options.deleteVectorRows ?? deleteLanceDbDocumentRows;
@@ -1167,7 +1168,26 @@ async function cleanDeletedDocuments(
     if (row.delete_source && !shared.has(row.source_key!)) keys.add(sourceKey);
     else keys.delete(sourceKey);
   }
-  await storage.deleteKeys([...keys]);
+  // Protect every key owned by a surviving live document (attached or detached, raw/parse/derived/asset)
+  // or held by an active upload session / creation manifest before issuing object-store deletes.
+  const candidateDocKeys = [...keys];
+  const { durableProtectedKeys, temporaryHeldKeys } = candidateDocKeys.length > 0
+    ? await findLiveOwnedStorageKeys(client, {
+        bucket: storage.bucket,
+        rawKeys: candidateDocKeys,
+        artifactUris: [],
+        excludeRunId: null,
+      })
+    : { durableProtectedKeys: new Set<string>(), temporaryHeldKeys: new Set<string>() };
+
+  const deletableDocKeys = candidateDocKeys.filter((rawKey) => {
+    const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
+    if (!norm) return false;
+    return !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm);
+  });
+  if (deletableDocKeys.length > 0) {
+    await storage.deleteKeys(deletableDocKeys);
+  }
   await reclaimReusedArtifacts(client, storage, [...foreignUris]);
 
   // The graph lock guards only the refresh of shared nodes and edges, so it is taken here, after the LanceDB and storage
@@ -1179,7 +1199,32 @@ async function cleanDeletedDocuments(
     await lockProjectGraph(client, projectId);
   }
   await refreshKnowledgeGraphNodes(client, [...new Set(rows.flatMap((row) => row.kg_node_ids))]);
-  await client`delete from document_cleanup_queue where document_id = any(${client.array(rows.map((row) => row.document_id))})`;
+
+  const deferredDocIds: string[] = [];
+  const completedDocIds: string[] = [];
+  for (const row of rows) {
+    const srcNorm = row.delete_source && row.source_key ? keyFromStorageUri(row.source_key.trim(), storage.bucket) : null;
+    const heldSource = Boolean(srcNorm && !durableProtectedKeys.has(srcNorm) && temporaryHeldKeys.has(srcNorm));
+    const heldArtifact = row.artifact_uris.some((uri) => {
+      const norm = keyFromStorageUri(uri.trim(), storage.bucket);
+      return Boolean(norm && !durableProtectedKeys.has(norm) && temporaryHeldKeys.has(norm));
+    });
+    if (heldSource || heldArtifact) deferredDocIds.push(row.document_id);
+    else completedDocIds.push(row.document_id);
+  }
+  if (deferredDocIds.length > 0) {
+    await client`
+      update document_cleanup_queue
+      set not_before = now() + interval '5 minutes',
+          vector_targets = '[]'::jsonb,
+          kg_node_ids = '{}'::text[]
+      where document_id = any(${client.array(deferredDocIds)})
+    `;
+  }
+  if (completedDocIds.length > 0) {
+    await client`delete from document_cleanup_queue where document_id = any(${client.array(completedDocIds)})`;
+  }
+  return { purgedCount: completedDocIds.length, deferredCount: deferredDocIds.length };
 }
 
 /**
@@ -1294,7 +1339,7 @@ async function referencedDocumentsUnderPrefix(
 
 type StorageCleanupRow = {
   id: string;
-  kind: "storage_prefix" | "artifact_keys" | "vector_table" | "vector_prefix" | "vector_rows" | "upload_original" | "upload_skipped" | "doppler_folder" | typeof SUMMARY_TREE_CLEANUP_KIND;
+  kind: "storage_prefix" | "vector_table" | "vector_prefix" | "vector_rows" | "upload_original" | "upload_skipped" | "doppler_folder" | typeof SUMMARY_TREE_CLEANUP_KIND;
   org_id: string | null;
   target: string;
   payload: Record<string, unknown>;
@@ -1509,20 +1554,9 @@ export function isRunDeletableStorageKey(key: string): boolean {
 const SAFE_RUN_PREFIX = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_-]+\/$/;
 
 /**
- * Shared bulk live-ownership resolver used by both immediate artifact retention
- * (`maintenance.ts:purgeExpiredArtifacts`) and crash/error recovery (`drainStorageCleanupQueue`
- * `artifact_keys`).
- *
- * Checks one bulk set query per reference type (zero correlated per-document scans, zero pairwise
- * `&&` array prefilter):
- * - `documents.source_key` and `documents.parse_source_key` with `LEFT JOIN project_runs` so
- *   detached surviving documents (`run_id IS NULL`) remain protected.
- * - `project_runs.creation_source_keys` expanded once and hash-joined against `rawKeys`.
- * - `upload_session_files` joined to `upload_sessions` in active lifecycle states only
- *   (`initializing`, `pending`, `uploading`, `ingesting`) so confirmed historical sessions never
- *   retain expired objects.
-/**
  * Shared bulk live-ownership resolver used by BOTH single-transaction artifact retention
+ * (`maintenance.ts:purgeExpiredArtifacts`), dedicated recovery (`drainRunArtifactCleanupQueue`),
+ * legacy prefix cleanup (`storage_prefix`), and document cleanup (`drainDocumentCleanupQueue`).
  * (`maintenance.ts:purgeExpiredArtifacts`) and crash/hold recovery (`drainRunArtifactCleanupQueue`).
  *
  * Normalizes every candidate raw key and URI into one canonical bucket-relative key set and
@@ -1568,8 +1602,8 @@ export async function findLiveOwnedStorageKeys(
   const excludeRunId = input.excludeRunId;
   const bucket = input.bucket;
 
-  // 1. Live document raw source_key owners (including detached surviving docs with `run_id IS NULL`,
-  //    whitespace-padded values, and uppercase `S3://` URIs via `docslurp_normalize_storage_key_for_bucket`).
+  // 1. Live document raw source_key owners (indexed via `documents_norm_source_key_idx`, narrowed with
+  //    exact bucket-aware equality, including detached surviving docs with `run_id IS NULL`).
   const liveSourceRefs = await client<{ k: string }[]>`
     with target_keys as (
       select unnest(${normalizedKeysArr}::text[]) as k
@@ -1577,7 +1611,8 @@ export async function findLiveOwnedStorageKeys(
     select distinct tk.k
     from documents other
     join target_keys tk
-      on public.docslurp_normalize_storage_key_for_bucket(other.source_key, ${bucket}) = tk.k
+      on public.docslurp_normalize_storage_key(other.source_key) = tk.k
+     and public.docslurp_normalize_storage_key_for_bucket(other.source_key, ${bucket}) = tk.k
     left join project_runs other_run on other_run.id = other.run_id
     where (${excludeRunId}::text is null or other.run_id is distinct from ${excludeRunId}::text)
       and other.purged_at is null
@@ -1586,7 +1621,8 @@ export async function findLiveOwnedStorageKeys(
   `;
   for (const r of liveSourceRefs) durableProtectedKeys.add(r.k);
 
-  // 2. Live document parse_source_key owners (hash-joined via unnest so generic plans stay fast).
+  // 2. Live document parse_source_key owners (indexed via `documents_norm_parse_key_idx`, narrowed with
+  //    exact bucket-aware equality so single-key probes stay sub-millisecond on 100k+ tables).
   const liveParseRefs = await client<{ k: string }[]>`
     with target_keys as (
       select unnest(${normalizedKeysArr}::text[]) as k
@@ -1595,6 +1631,7 @@ export async function findLiveOwnedStorageKeys(
     from documents other
     join target_keys tk
       on other.parse_source_key is not null
+     and public.docslurp_normalize_storage_key(other.parse_source_key) = tk.k
      and public.docslurp_normalize_storage_key_for_bucket(other.parse_source_key, ${bucket}) = tk.k
     left join project_runs other_run on other_run.id = other.run_id
     where (${excludeRunId}::text is null or other.run_id is distinct from ${excludeRunId}::text)
@@ -1672,7 +1709,7 @@ export async function findLiveOwnedStorageKeys(
       cross join lateral jsonb_each_text(pr.artifacts) as a(key, value)
       where (${excludeRunId}::text is null or pr.id is distinct from ${excludeRunId}::text)
         and pr.artifacts_purged_at is null
-        and pr.artifacts is not null
+        and jsonb_typeof(pr.artifacts) = 'object'
         and pr.artifacts <> '{}'::jsonb
         and (a.value ~* '^s3://' or position('/' in a.value) > 0)
     )
@@ -1681,6 +1718,92 @@ export async function findLiveOwnedStorageKeys(
     join target_keys tk on tk.k = lm.k
   `;
   for (const r of liveRunMapRefs) durableProtectedKeys.add(r.k);
+
+  // 5b. Live document figure assets, extraction level/shard manifests, and summary trees.
+  if (await tableExists(client, "document_assets")) {
+    const liveAssetRefs = await client<{ k: string }[]>`
+      with target_keys as (
+        select unnest(${normalizedKeysArr}::text[]) as k
+      )
+      select distinct tk.k
+      from document_assets a
+      join target_keys tk
+        on a.storage_key is not null
+       and public.docslurp_normalize_storage_key_for_bucket(a.storage_key, ${bucket}) = tk.k
+      join documents d on d.id = a.document_id
+      left join project_runs other_run on other_run.id = d.run_id
+      where d.purged_at is null
+        and coalesce(d.source_materialization_blocked, false) = false
+        and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+        and (other_run.id is null or other_run.artifacts_purged_at is null)
+    `;
+    for (const r of liveAssetRefs) durableProtectedKeys.add(r.k);
+  }
+  if (await tableExists(client, "document_extraction_levels")) {
+    const liveLevelRefs = await client<{ k: string }[]>`
+      with target_keys as (
+        select unnest(${normalizedKeysArr}::text[]) as k
+      )
+      select distinct tk.k
+      from document_extraction_levels l
+      join target_keys tk
+        on l.manifest_key is not null
+       and public.docslurp_normalize_storage_key_for_bucket(l.manifest_key, ${bucket}) = tk.k
+      join documents d on d.id = l.document_id
+      left join project_runs other_run on other_run.id = d.run_id
+      where d.purged_at is null
+        and coalesce(d.source_materialization_blocked, false) = false
+        and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+        and (other_run.id is null or other_run.artifacts_purged_at is null)
+    `;
+    for (const r of liveLevelRefs) durableProtectedKeys.add(r.k);
+  }
+  if (await tableExists(client, "document_extraction_shards")) {
+    const liveShardRefs = await client<{ k: string }[]>`
+      with target_keys as (
+        select unnest(${normalizedKeysArr}::text[]) as k
+      )
+      select distinct tk.k
+      from document_extraction_shards sh
+      join target_keys tk
+        on public.docslurp_normalize_storage_key_for_bucket(sh.manifest_key, ${bucket}) = tk.k
+      join documents d on d.id = sh.document_id
+      left join project_runs other_run on other_run.id = d.run_id
+      where d.purged_at is null
+        and coalesce(d.source_materialization_blocked, false) = false
+        and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+        and (other_run.id is null or other_run.artifacts_purged_at is null)
+    `;
+    for (const r of liveShardRefs) durableProtectedKeys.add(r.k);
+  }
+  const summaryTreeDocIds = new Map<string, string[]>();
+  for (const k of normalizedKeys) {
+    const m = /(?:^|\/)summary-tree\/([^/]+)\//.exec(k);
+    if (m?.[1]) {
+      const list = summaryTreeDocIds.get(m[1]) ?? [];
+      list.push(k);
+      summaryTreeDocIds.set(m[1], list);
+    }
+  }
+  if (summaryTreeDocIds.size > 0 && (await tableExists(client, "document_summary_trees"))) {
+    const liveTrees = await client<{ document_id: string }[]>`
+      select distinct t.document_id
+      from document_summary_trees t
+      join documents d on d.id = t.document_id
+      left join project_runs other_run on other_run.id = d.run_id
+      where t.document_id = any(${client.array([...summaryTreeDocIds.keys()])}::text[])
+        and t.status <> 'skipped'
+        and d.purged_at is null
+        and coalesce(d.source_materialization_blocked, false) = false
+        and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+        and (other_run.id is null or other_run.artifacts_purged_at is null)
+    `;
+    for (const { document_id } of liveTrees) {
+      for (const k of summaryTreeDocIds.get(document_id) ?? []) {
+        durableProtectedKeys.add(k);
+      }
+    }
+  }
 
   // 6. Temporary hold: unpurged creation manifests (hash-joined without `&&` pairwise array scan).
   const liveCreationRefs = await client<{ k: string }[]>`
@@ -1940,10 +2063,18 @@ export async function drainStorageCleanupQueue(
           const projectId = typeof row.payload.projectId === "string" ? row.payload.projectId : null;
           const kept = await referencedDocumentsUnderPrefix(client, txStorage, projectId, row.target);
           const keep = (key: string) => [...kept].some((documentId) => belongsToDocument(key, documentId));
+          const targetRoot = row.target.split("/")[0] ?? "";
           let sawTemporaryHold = false;
           const deletedByPrefix = new Set<string>();
-          const filterProtectedBatch = async (keys: string[]): Promise<string[]> => {
-            const candidates = keys.filter((key) => !keep(key));
+          const filterProtectedBatch = async (keys: string[], requireTargetRoot: boolean): Promise<string[]> => {
+            const candidates = keys.filter((key) => {
+              const norm = keyFromStorageUri(key.trim(), txStorage.bucket);
+              if (!norm || keep(norm) || !isRunDeletableStorageKey(norm)) return false;
+              if (requireTargetRoot && targetRoot && norm.split("/")[0] !== targetRoot && !norm.startsWith(row.target)) {
+                return false;
+              }
+              return true;
+            });
             if (candidates.length === 0) return [];
             const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
               bucket: txStorage.bucket,
@@ -1959,15 +2090,15 @@ export async function drainStorageCleanupQueue(
             });
           };
           await purgePrefix(txStorage, row.target, keep, async (keys) => {
-            const batch = await filterProtectedBatch(keys);
+            const batch = await filterProtectedBatch(keys, false);
             for (const k of batch) deletedByPrefix.add(k);
             return batch;
           });
           const explicitCandidates = row.artifact_uris.flatMap((uri) => {
-            const key = keyFromStorageUri(uri, txStorage.bucket);
-            return key && !keep(key) && !deletedByPrefix.has(key) ? [key] : [];
+            const key = keyFromStorageUri(uri.trim(), txStorage.bucket);
+            return key && !keep(key) && !deletedByPrefix.has(key) && isRunDeletableStorageKey(key) ? [key] : [];
           });
-          const explicitDeletable = await filterProtectedBatch(explicitCandidates);
+          const explicitDeletable = await filterProtectedBatch(explicitCandidates, true);
           if (explicitDeletable.length > 0) {
             await txStorage.deleteKeys(explicitDeletable);
           }

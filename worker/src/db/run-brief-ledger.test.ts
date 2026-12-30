@@ -1388,7 +1388,8 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       `;
     });
 
-    // (d) deferred-map with enabled piiPolicy and OMITTED patterns (default detectors) rejects unscanned page!
+    // (d) deferred-map with enabled piiPolicy and OMITTED patterns (default detectors) rejects unscanned page
+    //     even when document_maps and ingest-parsed document_page_states ARE present!
     await sql`
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
       values (100, 'r_def_omit', 'o1', 'u1', 'p1', 'upload', 'processing', 'document-map',
@@ -1397,6 +1398,14 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`
       insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, indexing_mode, metadata)
       values ('d_def_omit', 'o1', 'u1', 'p1', 'r_def_omit', 'omit.pdf', 'application/pdf', 'u1/omit.pdf', 'processing', 1, 'map', '{}'::jsonb)
+    `;
+    await sql`
+      insert into document_maps(document_id, run_id, nodes)
+      values ('d_def_omit', 'r_def_omit', '[]'::jsonb)
+    `;
+    await sql`
+      insert into document_page_states(document_id, page_number, state, materialized_by)
+      values ('d_def_omit', 1, 'indexed', 'ingest')
     `;
     await sql`
       insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
@@ -1420,7 +1429,21 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
             ${shaOmit}, 0, ${fpOmit}, '{"mode":"deferred-map","coverageType":"scanned_pages","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
           )
         `),
-      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/deferred-map/) });
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/affirmative scanned page metadata/) });
+    });
+    // Recording affirmative scanned page allows admission!
+    await sql`update documents set metadata = '{"pii":{"scanPending":true,"scannedPages":[1],"scope":"none"}}'::jsonb where id = 'd_def_omit'`;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`
+        insert into project_run_brief_candidates (
+          run_id, execution_generation, document_id, slot, page_id, page_number,
+          text_sha256, materialization_generation, policy_fingerprint, pii_proof
+        ) values (
+          'r_def_omit', 'gdo', 'd_def_omit', 1, 'd_def_omit-p1', 1,
+          ${shaOmit}, 0, ${fpOmit}, '{"mode":"deferred-map","coverageType":"scanned_pages","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+        )
+      `;
     });
   }, 60_000);
 
@@ -1489,7 +1512,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await tx`set local role docslurp_worker`;
       await expect(
         tx.savepoint((sp) => sp`update documents set run_id = null, source_materialization_blocked = false, purged_at = null where id = 'd_dots'`),
-      ).rejects.toMatchObject({ code: "23514" });
+      ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`update documents set source_materialization_blocked = false where id = 'd_two_step'`),
       ).rejects.toMatchObject({ code: "23514" });
@@ -1565,6 +1588,81 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(new Set(pfxDeleted)).toEqual(new Set(["u1/r_gone_pfx/raw/expired.pdf", "u1/r_gone_pfx/parse/held.pdf"]));
     expect(pfxDeleted).not.toContain("u1/r_gone_pfx/md/keep.md");
     expect(listedKeys).toEqual(["u1/r_gone_pfx/md/keep.md"]);
+
+    // 5. ECMAScript Unicode whitespace parity (U+00A0, U+2007, U+202F, U+FEFF) + SQL dot-segment rejection
+    //    + SECURITY DEFINER write_run_artifacts post-purge block + 2-step purged_at unblock rejection
+    //    + storage_prefix explicit reserved/metadata rejection!
+    const [normChecks] = await sql<{
+      nbsp: string | null;
+      bom: string | null;
+      nnbsp: string | null;
+      dotOk: boolean;
+      trav1: boolean;
+      trav2: boolean;
+      trav3: boolean;
+    }[]>`
+      select
+        public.docslurp_normalize_storage_key_for_bucket(chr(160) || 'S3://b/u1/nb/raw.pdf' || chr(160), 'b') as nbsp,
+        public.docslurp_normalize_storage_key(chr(65279) || 'u1/bom/a.pdf' || chr(65279)) as bom,
+        public.docslurp_normalize_storage_key(chr(8239) || 'u1/nnbsp/a.pdf' || chr(8239)) as nnbsp,
+        public.docslurp_is_run_deletable_key('u1/r1/raw/MVIDIA..Manifest.pdf') as "dotOk",
+        public.docslurp_is_run_deletable_key('u1/r1/../u2/secret.pdf') as trav1,
+        public.docslurp_is_run_deletable_key('u1/r1/./a.pdf') as trav2,
+        public.docslurp_is_run_deletable_key('./u1/a.pdf') as trav3
+    `;
+    expect(normChecks).toEqual({
+      nbsp: "u1/nb/raw.pdf",
+      bom: "u1/bom/a.pdf",
+      nnbsp: "u1/nnbsp/a.pdf",
+      dotOk: true,
+      trav1: false,
+      trav2: false,
+      trav3: false,
+    });
+
+    // SECURITY DEFINER write_run_artifacts cannot mutate artifacts on an already-purged run;
+    // non-owner worker cannot detach a purged-run document via purged_at=now() or insert pre-purged runs!
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          select write_run_artifacts('r_dots', '{"evil":"s3://b/u2/r_live/doppler/x.png"}'::jsonb, false, false, 'gdots')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set purged_at = now(), source_materialization_blocked = false, run_id = null where id = 'd_dots'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, artifacts_purged_at)
+          values (100, 'r_prepurged', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 0, 'gp', now())
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // storage_prefix explicit artifact_uris rejects metadata ('pdf','simple'), reserved roots, and cross-org roots!
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values (
+        'storage_prefix', 'o1', 'u1/r_reserved_test/',
+        '{"projectId":"p_ret"}'::jsonb,
+        array['pdf', 'simple', 's3://b/system/mvidia/manifest.json', 'exports/mvidia/out.zip', 's3://b/u2/other-org/secret.pdf'],
+        'run_deleted', now()
+      )
+    `;
+    const reservedDeleted: string[] = [];
+    await drainStorageCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async () => ({ keys: [], nextContinuationToken: undefined }),
+        deleteKeys: async (k: string[]) => { reservedDeleted.push(...k); },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(reservedDeleted).toEqual([]);
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

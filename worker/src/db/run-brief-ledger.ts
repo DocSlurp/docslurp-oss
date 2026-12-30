@@ -472,8 +472,7 @@ export async function recordPostScanRunBriefCandidates(
             and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
             and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
             and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
-            and jsonb_typeof(anc_run.pipeline->'piiPolicy'->'patterns') = 'array'
-            and jsonb_array_length(anc_run.pipeline->'piiPolicy'->'patterns') > 0
+            and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
             and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
             and not exists (
               select 1
@@ -485,7 +484,24 @@ export async function recordPostScanRunBriefCandidates(
                 and ps_scan.stats->'blocked' = 'false'::jsonb
                 and ps_scan.stats->'redacted' = 'false'::jsonb
                 and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and ps_scan.stats->>'withholding' in ('none', 'pages')
+                and (
+                  ps_scan.stats->>'withholding' = 'none'
+                  or (
+                    ps_scan.stats->>'withholding' = 'pages'
+                    and jsonb_typeof(anc.metadata) = 'object'
+                    and jsonb_typeof(anc.metadata->'pii') = 'object'
+                    and anc.metadata->'pii'->>'scope' = 'pages'
+                    and jsonb_typeof(ps_scan.stats->'withheldPages') = 'array'
+                    and jsonb_array_length(ps_scan.stats->'withheldPages') > 0
+                    and not exists (
+                      select 1
+                      from jsonb_array_elements(ps_scan.stats->'withheldPages') as wp
+                      where jsonb_typeof(wp) is distinct from 'number'
+                         or wp::text !~ '^[1-9][0-9]{0,8}$'
+                         or (wp::text)::integer = p.page_number
+                    )
+                  )
+                )
             )
           )
           -- Every deferred-mode ancestor hop must affirmatively prove ingest/full-index origin.
@@ -702,8 +718,7 @@ export async function recordReusedRunBriefCandidates(
             and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
             and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
             and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
-            and jsonb_typeof(anc_run.pipeline->'piiPolicy'->'patterns') = 'array'
-            and jsonb_array_length(anc_run.pipeline->'piiPolicy'->'patterns') > 0
+            and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
             and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
             and not exists (
               select 1
@@ -715,7 +730,24 @@ export async function recordReusedRunBriefCandidates(
                 and ps_scan.stats->'blocked' = 'false'::jsonb
                 and ps_scan.stats->'redacted' = 'false'::jsonb
                 and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and ps_scan.stats->>'withholding' in ('none', 'pages')
+                and (
+                  ps_scan.stats->>'withholding' = 'none'
+                  or (
+                    ps_scan.stats->>'withholding' = 'pages'
+                    and jsonb_typeof(anc.metadata) = 'object'
+                    and jsonb_typeof(anc.metadata->'pii') = 'object'
+                    and anc.metadata->'pii'->>'scope' = 'pages'
+                    and jsonb_typeof(ps_scan.stats->'withheldPages') = 'array'
+                    and jsonb_array_length(ps_scan.stats->'withheldPages') > 0
+                    and not exists (
+                      select 1
+                      from jsonb_array_elements(ps_scan.stats->'withheldPages') as wp
+                      where jsonb_typeof(wp) is distinct from 'number'
+                         or wp::text !~ '^[1-9][0-9]{0,8}$'
+                         or (wp::text)::integer = p.page_number
+                    )
+                  )
+                )
             )
           )
           or (

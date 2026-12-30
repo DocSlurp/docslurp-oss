@@ -744,8 +744,12 @@ export class Maintenance {
           `;
           if (!projLock?.acquired) return null;
 
-          const [lockedRun] = await client<{ id: string; artifacts: Record<string, unknown> | null }[]>`
-            select r.id, r.artifacts
+          const [lockedRun] = await client<{
+            id: string;
+            artifacts: Record<string, unknown> | null;
+            storage_prefix: string | null;
+          }[]>`
+            select r.id, r.artifacts, r.storage_prefix
             from project_runs r
             join projects w on w.id = r.project_id
             where r.id = ${row.run_id}
@@ -769,10 +773,11 @@ export class Maintenance {
           // Narrow lock selection (zero correlated subqueries inside LockRows).
           const docs = await client<{
             id: string;
+            user_id: string | null;
             source_key: string | null;
             parse_source_key: string | null;
           }[]>`
-            select id, source_key, parse_source_key
+            select id, user_id, source_key, parse_source_key
             from documents
             where run_id = ${row.run_id}
             order by id asc
@@ -828,14 +833,28 @@ export class Maintenance {
             hasArtifactRefs,
           });
 
+          const allowedRoots = new Set<string>();
+          if (row.user_id) allowedRoots.add(row.user_id);
+          if (row.org_id) allowedRoots.add(row.org_id);
+          for (const doc of docs) {
+            if (doc.user_id) allowedRoots.add(doc.user_id);
+          }
+          const storagePrefix = lockedRun.storage_prefix ? `${lockedRun.storage_prefix}/` : null;
+          const isOwnedTenantKey = (norm: string): boolean => {
+            if (!isRunDeletableStorageKey(norm)) return false;
+            if (storagePrefix && norm.startsWith(storagePrefix)) return true;
+            const firstSegment = norm.split("/")[0] ?? "";
+            return allowedRoots.has(firstSegment);
+          };
+
           const candidateKeys = new Set<string>();
           for (const rawKey of rawKeys) {
             const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
-            if (norm && isRunDeletableStorageKey(norm)) candidateKeys.add(norm);
+            if (norm && isOwnedTenantKey(norm)) candidateKeys.add(norm);
           }
           for (const uri of candidateUriList) {
             const norm = keyFromStorageUri(uri.trim(), storage.bucket);
-            if (norm && isRunDeletableStorageKey(norm)) candidateKeys.add(norm);
+            if (norm && isOwnedTenantKey(norm)) candidateKeys.add(norm);
           }
           const immediateKeys: string[] = [];
           const deferredHoldKeys: string[] = [];
