@@ -1,6 +1,7 @@
 import { deferredProfilesEnabled, piiWithholding } from "@docslurp/shared";
 
 import { scrubTitlesAndMapForPii } from "../lib/pii-document-map.js";
+import { invalidateRunBriefsForDocument, invalidateRunBriefsForDocuments } from "../db/run-brief-ledger.js";
 import type { Sql } from "postgres";
 
 /**
@@ -60,6 +61,7 @@ export async function adoptBackfillDocuments(
   // Sorted by source id: concurrent adoptions take the source row locks in one order.
   const pairs = adopting ? rows.filter((row) => row.adoptable).sort((a, b) => (a.source_id! < b.source_id! ? -1 : a.source_id! > b.source_id! ? 1 : 0)) : [];
   for (const other of rows.filter((row) => !pairs.includes(row))) {
+    await invalidateRunBriefsForDocument(client, other.temp_id);
     await retire(client, other.temp_id, other.adoptable ? "completed" : null);
   }
   for (const { temp_id: temp, source_id: source, mode, source_run_id: sourceRun, temp_policy: tempPolicy, source_policy: sourcePolicy } of pairs as Array<{ temp_id: string; source_id: string; mode: string; source_run_id: string | null; temp_policy: unknown; source_policy: unknown }>) {
@@ -70,6 +72,7 @@ export async function adoptBackfillDocuments(
     const [tempRow] = await client<{ pii: unknown }[]>`select metadata->'pii' as pii from documents where id = ${temp} for no key update`;
     if (piiCarry(tempRow?.pii) === "refuse") {
       // Retired as it is (its status kept), like any temp that is not adopted.
+      await invalidateRunBriefsForDocument(client, temp);
       await retire(client, temp, null);
       continue;
     }
@@ -135,6 +138,7 @@ export async function adoptBackfillDocuments(
     if (withheld.scope === "document" || withheld.scope === "pages") {
       await scrubTitlesAndMapForPii(client as never, source, withheld.scope === "document" ? "all" : new Set(withheld.pages), () => false);
     }
+    await invalidateRunBriefsForDocuments(client, [source, temp]);
     await retire(client, temp, "completed");
   }
   return rows.map((row) => row.temp_id);

@@ -126,6 +126,44 @@ export const WORKER_TABLES = Object.freeze({
   worker_maintenance_leases: { privileges: DML, evidence: "worker/src/db/worker-slot-store.ts" },
   worker_slot_tokens: { privileges: DML, evidence: "worker/src/db/worker-slot-store.ts; acquire/renew/release_worker_slot()" },
   project_corpus_stats: { privileges: DML, evidence: "documents trigger apply_project_corpus_stats()" },
+  project_run_briefs: {
+    privileges: [],
+    columns: {
+      select: [
+        "run_id",
+        "org_id",
+        "project_id",
+        "execution_generation",
+        "enrolled",
+        "work_status",
+        "pending_dirty",
+        "source_version",
+        "delivery_revision",
+      ],
+      update: [
+        "pending_dirty",
+        "last_dirty_at",
+        "next_due_at",
+        "run_completed_at",
+        "work_status",
+        "brief",
+        "contributing_sources",
+        "scan_telemetry",
+        "source_version",
+        "delivery_revision",
+        "claim_token",
+        "claimed_until",
+        "updated_at",
+      ],
+    },
+    evidence: "worker/src/db/run-brief-ledger.ts completion wake and transactional withdrawal",
+  },
+  project_run_brief_candidates: {
+    privileges: ["insert", "delete"],
+    columns: { select: ["run_id", "execution_generation", "document_id", "slot", "page_id"] },
+    grantSequences: false,
+    evidence: "worker/src/db/run-brief-ledger.ts per-doc cleared candidate writes and withdrawal deletes; automatic identity generation requires no sequence grant",
+  },
   project_run_events: { privileges: ["select", "insert"], evidence: "worker/src/db/run-event-store.ts" },
   project_run_stage_states: { privileges: DML, evidence: "worker/src/db/store.ts run stage state" },
   project_runs: { privileges: DML, evidence: "worker/src/db/store.ts and page-task-store.ts" },
@@ -213,6 +251,7 @@ export const WORKER_DENIED_TABLES = Object.freeze({
   user_settings: "user preferences",
   project_recommendation_seen_events: "per-user reviewed activity IDs; dashboard only",
   project_recommendation_visits: "per-user project review state; dashboard only",
+  project_run_brief_attempts: "brief synthesis provider-cost accounting journal (API only)",
   auth_otp_generations: "Better Auth OTP generation digests and recipient identifiers",
   verification: "Better Auth verification tokens",
   waitlist_signups: "marketing sign-ups (PII)",
@@ -322,7 +361,7 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       }
     }
     for (const [sequence, table] of Object.entries(sequences)) {
-      if (WORKER_TABLES[table]?.privileges.includes("insert")) {
+      if (WORKER_TABLES[table]?.privileges.includes("insert") && WORKER_TABLES[table]?.grantSequences !== false) {
         statements.push(`grant usage, select on sequence public.${quoteIdent(sequence)} to ${worker}`);
       }
     }

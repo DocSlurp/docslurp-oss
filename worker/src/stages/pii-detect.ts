@@ -46,6 +46,7 @@ import { extractTextForEmbedding } from "./embedding-runtime.js";
 import { refreshSummaryEvidence } from "./summary-evidence-refresh.js";
 import { withdrawSummaryTreeForPii } from "../summary-tree/state-store.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
+import { invalidateRunBriefsForDocument } from "../db/run-brief-ledger.js";
 
 export interface PiiDetectionArtifact {
   documentId: string;
@@ -264,7 +265,10 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
         if (attempt !== undefined) await assertScanHeld(tx, documentId, outcome.runId, attempt);
         // A summary tree the document already has was written from the text this outcome withholds: it stops being
         // served now and its rows and artifact are queued for strict removal (summary-tree/state-store.ts).
-        if (outcome.blocked || outcome.redacted || outcome.scope === "pages" || outcome.scope === "sections") await withdrawSummaryTreeForPii(tx as never, documentId);
+        if (outcome.blocked || outcome.redacted || outcome.scope === "pages" || outcome.scope === "sections") {
+          await withdrawSummaryTreeForPii(tx as never, documentId);
+          await invalidateRunBriefsForDocument(tx as never, documentId);
+        }
         // Operator-only findings (confidence and its basis): replaced per scan, scoped to the document's own organization
         // and project through the row itself. Never written to documents.metadata.
         // One primary-key-prefix delete per scan (a clean rescan clears an earlier scan's rows); the insert only when there

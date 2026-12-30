@@ -19,6 +19,7 @@ import type { Sql } from "postgres";
 
 import { lockProjectGraph, refreshGraphElements } from "../graph/graph-store.js";
 import { appendProjectRunEvent } from "./run-event-store.js";
+import { invalidateRunBriefsForDocument } from "./run-brief-ledger.js";
 import { keyFromStorageUri } from "../tools/storage.js";
 import { connectLanceDb } from "../stages/lancedb-connection.js";
 import { deleteLanceDbRecords, isRetryableLanceCommitError } from "../stages/lancedb-writer.js";
@@ -564,6 +565,7 @@ export async function purgeSupersededDocuments(
         if (!graphLock?.acquired) return;
 
         if (action === "archive") {
+          await invalidateRunBriefsForDocument(client, doc.id);
           await archiveDocument(client, doc, options, deleteVectorRows, archiveTables);
           result.archived = (result.archived ?? 0) + 1;
           return;
@@ -581,6 +583,7 @@ export async function purgeSupersededDocuments(
           await txStorage.deleteKeys(await artifactKeys(client, txStorage, doc, options.deleteSources));
         }
 
+        await invalidateRunBriefsForDocument(client, doc.id);
         const kgNodeIds = await knowledgeGraphNodesForDocument(client, doc.id);
         for (const table of tables) {
           await client`delete from ${client(table)} where document_id = ${doc.id}`;

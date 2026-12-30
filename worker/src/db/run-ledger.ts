@@ -14,7 +14,13 @@ import { Context } from "@temporalio/activity";
 
 import postgres, { type JSONValue, type PendingQuery, type Sql } from "postgres";
 import { flushAssetLedger, postgresDocumentAssets, writeDocumentAssetLedger, type DocumentAssets } from "./document-asset-ledger.js";
-import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, defaultPipelineFeatures, normalizeStoredPipelineFeatures, PII_BLOCKED_DOCUMENT_STATUS, planRunFailure, type PrivacyAuditEntry } from "@docslurp/shared";
+import { applyDefaultVisionOverride, applyPrivateModelMode, runModelModeStamp, applyKillSwitchesToPipeline, applyLadderLimits, defaultPipelineFeatures, normalizeStoredPipelineFeatures, PII_BLOCKED_DOCUMENT_STATUS, planRunFailure, runBriefPiiPolicyFingerprint, type PrivacyAuditEntry } from "@docslurp/shared";
+import {
+  invalidateRunBriefsForDocuments,
+  markRunBriefCompleted,
+  notifyBriefQueue,
+  recordRunBriefCandidates,
+} from "./run-brief-ledger.js";
 
 import { adoptBackfillDocuments } from "../deferred/backfill-adoption.js";
 import { completingDocumentStamp, runReusesExtraction, runStamp, runStampsIngestVersion, stampDocumentIngestVersion } from "./ingest-version.js";
@@ -1334,6 +1340,10 @@ export class PostgresRunLedger implements CheckpointStore {
         // Reported in the run's stats: the Fast pages charged now and the Rich pages their reads charged as they happened.
         state.run.stats = { ...state.run.stats, pageCharges };
         const replacements = await supersededInThisTransaction(client, completed.ids.filter(id => !adopted.has(id)));
+        const replacedIds = replacements.flatMap((replacement) => replacement.replacedDocumentIds);
+        if (replacedIds.length > 0) {
+          await invalidateRunBriefsForDocuments(client, replacedIds);
+        }
         await this.notifications.announceReplacements(state, replacements, client, logicalId);
         // The run's ingest stamp and its documents' (db/ingest-version.ts) ride on this statement: no extra round trip.
         const stamps = runStampsIngestVersion(state.run.kind);
@@ -1353,6 +1363,13 @@ export class PostgresRunLedger implements CheckpointStore {
           stats = coalesce(stats, '{}'::jsonb) || ${this.toJson({ pageCharges })}::jsonb,
           lease_expires_at = null, updated_at = now() ${stampRun} where id = ${state.run.id}`;
         await insertProjectRunEvents({ sql: client, events: [{ ...buildRunCompletedEvent(state, "pipeline completed"), id: logicalId }] });
+        const briefWoken = await markRunBriefCompleted(client, {
+          runId: state.run.id,
+          executionGeneration: owner.executionGeneration ?? state.executionGeneration ?? null,
+        });
+        if (briefWoken) {
+          afterCommit.push(() => { void notifyBriefQueue(this.sql); });
+        }
         await this.notifications.triggerWebhooks(state.run.id, "run.completed", client, logicalId);
       });
     } catch (error) {
@@ -2188,6 +2205,11 @@ export class PostgresRunLedger implements CheckpointStore {
               if (state.run.orgId) await client`update credit_leases set consumed = consumed + ${readCredits}, updated_at = now()
                 where holder_kind = 'run' and holder_id = ${state.run.id} and org_id = ${state.run.orgId}`;
             }
+            const supersededRows = (rows[supersedeIndex] as unknown as Array<{ replaced_ids?: string[] }>) ?? [];
+            const replacedIds = supersededRows.flatMap((row) => row.replaced_ids ?? []);
+            if (replacedIds.length > 0) {
+              await invalidateRunBriefsForDocuments(client, replacedIds);
+            }
           });
           readBatch?.commit();
           const tail = supersedeIndex;
@@ -2237,16 +2259,65 @@ export class PostgresRunLedger implements CheckpointStore {
         // it wrote under its own keys, recorded by its attempt, are stamped with its token: the document's PII epoch once
         // this commits). A crash after the completion can then never leave the slots on the pre-scan files.
         let flushed: { written: Record<string, string>; dropped: string[] } | null = null;
+        let briefCandidateInserted = false;
         const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
           if (!vetsFiles) return await completion(this.sql);
-          return await this.sql.begin(async (tx) => {
+          return (await this.sql.begin(async (tx) => {
             const client = tx as unknown as Sql<Record<string, unknown>>;
             const rows = await completion(client);
             flushed = rows[0]?.current === true ? await this.flushDocumentSlots(client, state, documentId) : null;
+            if (rows[0]?.current === true && stage === "pii-detect") {
+              const piiStats = (stats ?? {}) as {
+                blocked?: boolean;
+                redacted?: boolean;
+                withholding?: string;
+                withheldPages?: number[];
+              };
+              const scanToken = state.stageAttemptToken(documentId, "pii-detect");
+              if (
+                piiStats.blocked !== true &&
+                piiStats.redacted !== true &&
+                piiStats.withholding !== "document" &&
+                piiStats.withholding !== "sections" &&
+                scanToken
+              ) {
+                const withheldSet = new Set(
+                  Array.isArray(piiStats.withheldPages)
+                    ? piiStats.withheldPages.filter((p): p is number => Number.isSafeInteger(p))
+                    : [],
+                );
+                const existingPages = await client<{ id: string; page_number: number; text: string }[]>`
+                  select id, page_number, text
+                  from document_pages
+                  where document_id = ${documentId} and run_id = ${state.run.id}
+                  order by page_number asc
+                  limit 20
+                `;
+                const clearedPages = existingPages
+                  .filter((p) => !withheldSet.has(p.page_number))
+                  .map((p) => ({ pageId: p.id, pageNumber: p.page_number, text: p.text }));
+                if (clearedPages.length > 0) {
+                  briefCandidateInserted = await recordRunBriefCandidates(client, {
+                    runId: state.run.id,
+                    executionGeneration: state.executionGeneration ?? null,
+                    documentId,
+                    pages: clearedPages,
+                    policyFingerprint: runBriefPiiPolicyFingerprint(state.run.pipeline.piiPolicy),
+                    piiProof: {
+                      mode: "pii-detect",
+                      scanToken,
+                      coverageType: "full_scan",
+                      clearedAt: new Date().toISOString(),
+                    },
+                  });
+                }
+              }
+            }
             return rows;
-          }) as unknown as { current: boolean }[];
+          })) as unknown as { current: boolean }[];
         });
         if (flushed) settleFlushedSlots(state, flushed);
+        if (briefCandidateInserted) void notifyBriefQueue(this.sql);
         // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
         if (written?.current !== true) throw new StaleExecutionError();
       }
@@ -2616,7 +2687,7 @@ export class PostgresRunLedger implements CheckpointStore {
     // The locked check first, in its own short transaction: it waits for a settings save in flight and holds nothing
     // while the copies run, so a long save can never roll the copies back (it used to time out at commit).
     await checkRunPolicyLocked(this.sql as never, runId);
-    return await this.sql.begin(async (tx) => {
+    const seeded = await this.sql.begin(async (tx) => {
       if (owner.runId !== runId) throw new StaleExecutionError();
       await lockRunProjectKeyShare(tx as never, runId);
       await assertExecutionOwnership(tx, owner);
@@ -2671,7 +2742,7 @@ export class PostgresRunLedger implements CheckpointStore {
                 : null;
         return reason ? [{ documentId: doc.id, reason }] : [];
       });
-      if (unavailable.length > 0) return { seededDocuments: 0, unavailable };
+      if (unavailable.length > 0) return { seededDocuments: 0, unavailable, reusedBriefInserted: false };
 
       // Quarantine is never reused (council R7-H1): its parse decision and scanned copy belong to the run that made them,
       // and that run's retention purges the copy. Every partial plan re-runs it (stageDataFlow.quarantine.alwaysRerun);
@@ -2739,14 +2810,47 @@ export class PostgresRunLedger implements CheckpointStore {
       `;
       // pii-detect is never reused (alwaysRerun: its decision is not copied): a copy's files are vetted by its own scan, and
       // until then are not servable under a withholding policy.
+      let reusedBriefInserted = false;
       if (reused.includes("page-index")) {
-        await client`
+        const copiedPages = await client<{ id: string; document_id: string; page_number: number; text: string }[]>`
           insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
           select gen_random_uuid()::text, m.target_id, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
           from ${pairs}
           join document_pages pages on pages.document_id = m.source_id
           where not exists (select 1 from document_pages existing where existing.document_id = m.target_id)
+          returning id, document_id, page_number, text
         `;
+        if (copiedPages.length > 0 && owner.executionGeneration) {
+          const [targetRun] = await client<{ pii_policy: Partial<ProjectRun["pipeline"]["piiPolicy"]> | null }[]>`
+            select pipeline->'piiPolicy' as pii_policy from project_runs where id = ${runId} limit 1
+          `;
+          if (targetRun?.pii_policy?.enabled !== true) {
+            const byDoc = new Map<string, Array<{ pageId: string; pageNumber: number; text: string }>>();
+            for (const row of copiedPages) {
+              const list = byDoc.get(row.document_id) ?? [];
+              list.push({ pageId: row.id, pageNumber: row.page_number, text: row.text });
+              byDoc.set(row.document_id, list);
+            }
+            const policyFingerprint = runBriefPiiPolicyFingerprint(targetRun?.pii_policy);
+            const clearedAt = new Date().toISOString();
+            for (const [docId, docPages] of byDoc) {
+              const inserted = await recordRunBriefCandidates(client, {
+                runId,
+                executionGeneration: owner.executionGeneration,
+                documentId: docId,
+                pages: docPages,
+                policyFingerprint,
+                piiProof: {
+                  mode: "none",
+                  scanToken: null,
+                  coverageType: "no_policy",
+                  clearedAt,
+                },
+              });
+              if (inserted) reusedBriefInserted = true;
+            }
+          }
+        }
       }
       if (reused.includes("embed")) {
         await client`
@@ -2791,8 +2895,12 @@ export class PostgresRunLedger implements CheckpointStore {
         `;
       }
       await assertRunPolicyCoversProject(client as never, runId);
-      return { seededDocuments: docs.length, unavailable: [] };
+      return { seededDocuments: docs.length, unavailable: [], reusedBriefInserted };
     });
+    if (seeded.reusedBriefInserted) {
+      void notifyBriefQueue(this.sql);
+    }
+    return { seededDocuments: seeded.seededDocuments, unavailable: seeded.unavailable };
   }
 
   /** Records blocked hosted AI attempts for strict-privacy projects. */

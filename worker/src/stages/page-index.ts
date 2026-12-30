@@ -1,5 +1,6 @@
 import type { Sql } from "postgres";
-import { deferredProfilesEnabled, documentLadderPolicy, qualityAllowsPageReading, splitTextIntoPagesStrict, splitTextIntoRulePages, type NormalizedFormat } from "@docslurp/shared";
+import { deferredProfilesEnabled, documentLadderPolicy, qualityAllowsPageReading, runBriefPiiPolicyFingerprint, splitTextIntoPagesStrict, splitTextIntoRulePages, type NormalizedFormat } from "@docslurp/shared";
+import type { DocumentRowScope } from "../db/document-records.js";
 import { ensurePageRows } from "../deferred/page-ledger.js";
 import type { Stage, WorkflowState } from "../pipeline/pipeline.js";
 import { runDocumentStage, runDocuments } from "../pipeline/checkpoints.js";
@@ -91,7 +92,58 @@ export class PageIndexStage implements Stage {
 
           // Unbound states (unit tests) persist no page rows; every stage activity's state is bound (loadRunState).
           if (state.store) {
-            const scope = { orgId: state.run.orgId ?? null, runId: state.run.id, documentId: document.id };
+            const piiPolicy = state.run.pipeline.piiPolicy;
+            const policyFingerprint = runBriefPiiPolicyFingerprint(piiPolicy);
+            let briefCandidate: DocumentRowScope["briefCandidate"];
+            if (!piiPolicy?.enabled) {
+              briefCandidate = {
+                policyFingerprint,
+                piiProof: {
+                  mode: "none",
+                  scanToken: null,
+                  coverageType: "no_policy",
+                  clearedAt: new Date().toISOString(),
+                },
+              };
+            } else {
+              const piiStage = state.documentStages.get(document.id)?.get("pii-detect");
+              const piiStats = (piiStage?.stats ?? {}) as {
+                blocked?: boolean;
+                redacted?: boolean;
+                withholding?: string;
+                withheldPages?: number[];
+              };
+              const scanToken = state.stageAttemptToken(document.id, "pii-detect");
+              if (
+                piiStage?.status === "completed" &&
+                piiStats.blocked !== true &&
+                piiStats.redacted !== true &&
+                piiStats.withholding !== "document" &&
+                piiStats.withholding !== "sections" &&
+                scanToken
+              ) {
+                const withheldPages = Array.isArray(piiStats.withheldPages)
+                  ? new Set(piiStats.withheldPages.filter((p): p is number => Number.isSafeInteger(p)))
+                  : undefined;
+                briefCandidate = {
+                  policyFingerprint,
+                  piiProof: {
+                    mode: "pii-detect",
+                    scanToken,
+                    coverageType: "full_scan",
+                    clearedAt: new Date().toISOString(),
+                  },
+                  excludePageNumbers: withheldPages,
+                };
+              }
+            }
+            const scope: DocumentRowScope = {
+              orgId: state.run.orgId ?? null,
+              runId: state.run.id,
+              documentId: document.id,
+              expectedExecutionGeneration: state.executionGeneration ?? null,
+              ...(briefCandidate ? { briefCandidate } : {}),
+            };
             await state.store.content.insertPages(scope, pageRows);
             await state.store.content.linkChunksToPages(scope);
           }

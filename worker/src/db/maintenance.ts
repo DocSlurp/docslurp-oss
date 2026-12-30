@@ -8,6 +8,7 @@ import type { ProjectRun } from "../models.js";
 import { collectOrphanedStorageKeys, keyFromStorageUri, type ArtifactStore } from "../tools/storage.js";
 
 import { appendAuditLog } from "./audit-log.js";
+import { invalidateRunBriefForRun } from "./run-brief-ledger.js";
 import { escapeHtml, recordNotificationEvent } from "./run-notifications.js";
 import { TableExistence } from "./sql-helpers.js";
 import {
@@ -802,6 +803,7 @@ export class Maintenance {
         `;
       }
       if (await this.tableExists("document_pages")) {
+        await invalidateRunBriefForRun(this.sql, row.run_id);
         await this.sql`
           delete from document_pages
           where run_id = ${row.run_id}

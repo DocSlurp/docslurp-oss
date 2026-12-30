@@ -10,6 +10,7 @@ import {
 
 import { scrubTitlesAndMapForPii, type WithheldPagesForMap } from "./pii-document-map.js";
 import { withdrawSummaryTreeForPii } from "../summary-tree/state-store.js";
+import { invalidateRunBriefsForDocument } from "../db/run-brief-ledger.js";
 
 /**
  * The page-scoped PII outcome for pages a deferred read matched (docs/pii-page-withholding.md).
@@ -259,6 +260,7 @@ export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input
     const withheldForMap: WithheldPagesForMap = merged.blocked ? "all" : new Set(merged.withheldPages);
     await scrubTitlesAndMapForPii(sql, documentId, withheldForMap, input.matches ?? (() => false));
     await withdrawSummaryTreeForPii(sql as never, documentId);
+    await invalidateRunBriefsForDocument(sql as never, documentId);
   }
   return { blocked: merged.blocked, withheldPages: merged.withheldPages };
 }

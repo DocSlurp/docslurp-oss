@@ -1108,6 +1108,12 @@ export const documentChunks = pgTable(
       table.userId.asc().nullsLast().op("text_ops"),
       table.runId.asc().nullsLast().op("text_ops"),
     ),
+    index("document_chunks_run_doc_page_idx").using(
+      "btree",
+      table.runId.asc().nullsLast().op("text_ops"),
+      table.documentId.asc().nullsLast().op("text_ops"),
+      table.pageNumber.asc().nullsLast().op("int4_ops"),
+    ),
     foreignKey({
       columns: [table.documentId],
       foreignColumns: [documents.id],
@@ -1787,6 +1793,13 @@ export const chatTurns = pgTable(
     sessionId: text("session_id").notNull(),
     role: text().notNull(),
     content: text().notNull(),
+    turnOrigin: text("turn_origin"),
+    originRunId: text("origin_run_id"),
+    originExecutionGeneration: text("origin_execution_generation"),
+    originDeliveryRevision: bigint("origin_delivery_revision", { mode: "number" }),
+    originQuestionId: text("origin_question_id"),
+    originScopeJson: jsonb("origin_scope_json"),
+    privacyFloor: text("privacy_floor"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
       .defaultNow()
       .notNull(),
@@ -1802,6 +1815,10 @@ export const chatTurns = pgTable(
       foreignColumns: [chatSessions.id],
       name: "chat_turns_session_id_fkey",
     }).onDelete("cascade"),
+    check(
+      "chat_turns_turn_origin_check",
+      sql`turn_origin = ANY (ARRAY['user'::text, 'brief_suggestion'::text])`,
+    ),
   ],
 );
 
@@ -4061,3 +4078,158 @@ export const computeCalibrationObservations = pgTable("compute_calibration_obser
   transferMsPerMiB: numeric("transfer_ms_per_mib").notNull(), idleTailMs: integer("idle_tail_ms").notNull(),
   allocatedMs: bigint("allocated_ms", { mode: "number" }).notNull(), sourceHash: text("source_hash").notNull(),
 }, (table) => [foreignKey({ columns: [table.priceId, table.offerId], foreignColumns: [computePriceObservations.id, computePriceObservations.offerId] })]);
+
+export const projectRunBriefs = pgTable(
+  "project_run_briefs",
+  {
+    runId: text("run_id").primaryKey().notNull(),
+    orgId: text("org_id").notNull(),
+    projectId: text("project_id").notNull(),
+    executionGeneration: text("execution_generation").notNull(),
+    enrolled: boolean().default(false).notNull(),
+    workStatus: text("work_status").default("idle").notNull(),
+    passCompleted: text("pass_completed").default("none").notNull(),
+    pendingDirty: boolean("pending_dirty").default(false).notNull(),
+    lastDirtyAt: timestamp("last_dirty_at", { withTimezone: true, mode: "string" }),
+    nextDueAt: timestamp("next_due_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+    runCompletedAt: timestamp("run_completed_at", { withTimezone: true, mode: "string" }),
+    claimToken: uuid("claim_token"),
+    claimFence: bigint("claim_fence", { mode: "number" }).default(0).notNull(),
+    claimedUntil: timestamp("claimed_until", { withTimezone: true, mode: "string" }),
+    physicalAttemptsUsed: integer("physical_attempts_used").default(0).notNull(),
+    maxPhysicalAttempts: integer("max_physical_attempts").default(2).notNull(),
+    initialCandidateCount: integer("initial_candidate_count"),
+    lastEvaluatedAt: timestamp("last_evaluated_at", { withTimezone: true, mode: "string" }),
+    sourceVersion: bigint("source_version", { mode: "number" }).default(0).notNull(),
+    deliveryRevision: bigint("delivery_revision", { mode: "number" }).default(0).notNull(),
+    visibleVersion: integer("visible_version").default(0).notNull(),
+    typeBuckets: jsonb("type_buckets").default([]).notNull(),
+    scanTelemetry: jsonb("scan_telemetry").default({}).notNull(),
+    contributingSources: jsonb("contributing_sources").default([]).notNull(),
+    brief: jsonb(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.runId],
+      foreignColumns: [projectRuns.id],
+      name: "project_run_briefs_run_id_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.projectId],
+      foreignColumns: [projects.id],
+      name: "project_run_briefs_project_id_fkey",
+    }).onDelete("cascade"),
+    uniqueIndex("project_run_briefs_org_active_claim_idx")
+      .on(table.orgId)
+      .where(sql`${table.workStatus} = 'claimed'`),
+    index("project_run_briefs_due_idx")
+      .on(table.nextDueAt.asc(), table.runId.asc())
+      .where(sql`${table.enrolled} = true AND ${table.pendingDirty} = true AND ${table.workStatus} = 'idle'`),
+    index("project_run_briefs_claimed_expiry_idx")
+      .on(table.claimedUntil.asc(), table.runId.asc())
+      .where(sql`${table.workStatus} = 'claimed'`),
+    index("project_run_briefs_org_project_idx").on(table.orgId, table.projectId, table.updatedAt.desc()),
+    check(
+      "project_run_briefs_work_status_check",
+      sql`work_status = ANY (ARRAY['idle'::text, 'claimed'::text, 'settled'::text, 'skipped_policy'::text, 'skipped_budget'::text, 'withdrawn'::text, 'failed'::text])`,
+    ),
+    check(
+      "project_run_briefs_pass_completed_check",
+      sql`pass_completed = ANY (ARRAY['none'::text, 'initial'::text, 'settled'::text])`,
+    ),
+  ],
+);
+
+export const projectRunBriefCandidates = pgTable(
+  "project_run_brief_candidates",
+  {
+    runId: text("run_id").notNull(),
+    executionGeneration: text("execution_generation").notNull(),
+    documentId: text("document_id").notNull(),
+    slot: smallint().notNull(),
+    pageId: text("page_id").notNull(),
+    pageNumber: integer("page_number").notNull(),
+    textSha256: text("text_sha256").notNull(),
+    materializationGeneration: integer("materialization_generation").default(0).notNull(),
+    policyFingerprint: text("policy_fingerprint").notNull(),
+    piiProof: jsonb("pii_proof").notNull(),
+    processedAt: timestamp("processed_at", { withTimezone: true, mode: "string" }),
+    evaluatedPass: text("evaluated_pass"),
+    candidateSeq: bigint("candidate_seq", { mode: "number" }).generatedAlwaysAsIdentity().notNull(),
+    committedAt: timestamp("committed_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.runId, table.executionGeneration, table.documentId, table.slot],
+      name: "project_run_brief_candidates_pkey",
+    }),
+    unique("project_run_brief_candidates_run_id_execution_generation_page_id_key").on(
+      table.runId,
+      table.executionGeneration,
+      table.pageId,
+    ),
+    foreignKey({
+      columns: [table.runId],
+      foreignColumns: [projectRunBriefs.runId],
+      name: "project_run_brief_candidates_run_id_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.documentId],
+      foreignColumns: [documents.id],
+      name: "project_run_brief_candidates_document_id_fkey",
+    }).onDelete("cascade"),
+    index("project_run_brief_candidates_unprocessed_idx")
+      .on(table.committedAt.asc(), table.runId.asc())
+      .where(sql`${table.processedAt} IS NULL`),
+    index("project_run_brief_candidates_unseen_idx")
+      .on(table.runId, table.executionGeneration, table.candidateSeq.desc())
+      .where(sql`${table.evaluatedPass} IS NULL`),
+    index("project_run_brief_candidates_doc_idx").on(table.documentId),
+    check("project_run_brief_candidates_slot_check", sql`slot = ANY (ARRAY[1, 2])`),
+    check("project_run_brief_candidates_page_number_check", sql`page_number >= 1`),
+    check(
+      "project_run_brief_candidates_evaluated_pass_check",
+      sql`evaluated_pass = ANY (ARRAY['initial'::text, 'settled'::text])`,
+    ),
+  ],
+);
+
+export const projectRunBriefAttempts = pgTable(
+  "project_run_brief_attempts",
+  {
+    attemptId: uuid("attempt_id").primaryKey().notNull(),
+    runId: text("run_id").notNull(),
+    orgId: text("org_id").notNull(),
+    projectId: text("project_id").notNull(),
+    executionGeneration: text("execution_generation").notNull(),
+    passKind: text("pass_kind").notNull(),
+    userId: text("user_id").notNull(),
+    apiKeyId: text("api_key_id"),
+    estimatedMaxProviderCents: numeric("estimated_max_provider_cents", { precision: 12, scale: 4 }).notNull(),
+    status: text().notNull(),
+    providerRequestId: text("provider_request_id"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique("project_run_brief_attempts_run_id_execution_generation_pass_kind_key").on(
+      table.runId,
+      table.executionGeneration,
+      table.passKind,
+    ),
+    index("project_run_brief_attempts_open_idx")
+      .on(table.updatedAt.asc(), table.attemptId.asc())
+      .where(sql`${table.status} IN ('dispatched', 'ambiguous')`),
+    index("project_run_brief_attempts_org_daily_idx").on(table.orgId, table.createdAt.desc()),
+    check(
+      "project_run_brief_attempts_pass_kind_check",
+      sql`pass_kind = ANY (ARRAY['initial'::text, 'settled'::text])`,
+    ),
+    check(
+      "project_run_brief_attempts_status_check",
+      sql`status = ANY (ARRAY['dispatched'::text, 'usage_recorded'::text, 'ambiguous'::text, 'failed'::text])`,
+    ),
+  ],
+);

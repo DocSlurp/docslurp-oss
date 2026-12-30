@@ -26,7 +26,12 @@ import type { Document } from "../models.js";
 import { runDocumentStage, runDocuments, isCostCapExceeded } from "../pipeline/checkpoints.js";
 import { resolvePolicy } from "./pii-detect.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { piiPolicyWithholds } from "@docslurp/shared";
+import {
+  invalidateRunBriefsForDocument,
+  notifyBriefQueue,
+  recordRunBriefCandidates,
+} from "../db/run-brief-ledger.js";
+import { piiPolicyWithholds, runBriefPiiPolicyFingerprint } from "@docslurp/shared";
 import { mapSearchText, scrubDocumentMap } from "../lib/pii-document-map.js";
 import { loadDocumentPiiWithholding } from "../pipeline/pii-gate.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
@@ -550,6 +555,7 @@ export class DocumentMapStage implements Stage {
     }
 
     const decisions = built.siphon?.decisions ?? [];
+    let notifyBrief = false;
     await sql.begin(async (tx) => {
       const q = tx as unknown as Sql;
       await q`
@@ -576,11 +582,24 @@ export class DocumentMapStage implements Stage {
         where s.document_id = ${document.id} and s.page_number = v.page
       `;
 
+      let replacedExistingPages = false;
       if (coarseRows.length > 0) {
         const rows = coarseRows.map(([pageNumber, t]) => ({
           id: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`, document_id: document.id, run_id: state.run.id,
           user_id: document.userId, page_number: pageNumber, text: t, token_estimate: Math.ceil(t.length / 4),
         }));
+        const existingRows = await q<{ id: string; text: string }[]>`
+          select id, text
+          from document_pages
+          where document_id = ${document.id} and id = any(${rows.map((r) => r.id)}::text[])
+        `;
+        if (existingRows.length > 0) {
+          const existingById = new Map(existingRows.map((r) => [r.id, r.text]));
+          replacedExistingPages = rows.some((r) => {
+            const prev = existingById.get(r.id);
+            return prev !== undefined && prev !== r.text;
+          });
+        }
         for (let i = 0; i < rows.length; i += 200) {
           await q`
             insert into document_pages ${q(rows.slice(i, i + 200), "id", "document_id", "run_id", "user_id", "page_number", "text", "token_estimate")}
@@ -606,6 +625,9 @@ export class DocumentMapStage implements Stage {
           where document_id = ${document.id} and page_number = any(${blockedPages}::int[]) and read_text is not null
         `;
       }
+      if (replacedExistingPages || blockedPages.length > 0) {
+        await invalidateRunBriefsForDocument(q as never, document.id);
+      }
       // Deferred modes run no pii-detect: the match is the document's outcome (pages, types, findings, the source and
       // non-page artifacts withheld), merged with any earlier one, so every serve-side reader sees it. A full-index run's
       // pii-detect replaces it with the whole-text scan.
@@ -620,10 +642,38 @@ export class DocumentMapStage implements Stage {
         });
       }
 
+      if (!replacedExistingPages && blockedPages.length === 0 && matchedPages.size === 0 && coarseRows.length > 0) {
+        const candidatePages = coarseRows
+          .filter(([pageNumber]) => !policy.enabled || scannedPages.has(pageNumber))
+          .map(([pageNumber, text]) => ({
+            pageId: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`,
+            pageNumber,
+            text,
+          }));
+        if (candidatePages.length > 0) {
+          notifyBrief = await recordRunBriefCandidates(q as never, {
+            runId: state.run.id,
+            executionGeneration: state.executionGeneration ?? null,
+            documentId: document.id,
+            pages: candidatePages,
+            policyFingerprint: runBriefPiiPolicyFingerprint(policy),
+            piiProof: {
+              mode: policy.enabled ? "deferred-map" : "none",
+              scanToken: null,
+              coverageType: policy.enabled ? "scanned_pages" : "no_policy",
+              clearedAt: new Date().toISOString(),
+            },
+          });
+        }
+      }
+
       if (built.title) {
         await q`update documents set metadata = metadata || ${sql.json({ mapTitle: built.title })} where id = ${document.id}`;
       }
     });
+    if (notifyBrief) {
+      void notifyBriefQueue(sql as never);
+    }
 
     const fee = this.deps.pageMappedFeeUsd ?? Number.parseFloat(process.env.DOCSLURP_PAGE_MAPPED_FEE_USD ?? "0");
     if (built.pagesRead.length > 0) {

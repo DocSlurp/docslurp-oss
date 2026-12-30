@@ -60,6 +60,7 @@ import { executeVisionRuntime, isVisionModelRefusal, visionRenderLongEdge, type 
 import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from "../lib/guarded-vision-call.js";
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
+import { invalidateRunBriefsForDocument } from "../db/run-brief-ledger.js";
 import { billLockedMaterializedPages, lockPageRows } from "../db/page-base-fee.js";
 import { markPages } from "./page-ledger.js";
 import { OcrInfrastructureError } from "../ocr/mode.js";
@@ -927,6 +928,9 @@ export async function materializePageRange(
         { costCredits: 0, embeddingModel: profile.model, embeddingModelUri: embeddingRouteSpaceUri(profile, profile.dimensions), claimedBy });
       const ownedBlocked = blocked.filter((page) => held.has(page));
       if (ownedBlocked.length > 0) await markPages(client, documentId, ownedBlocked, "blocked-pii", { failureReason: "pii-policy", claimedBy });
+      if (publishedPages.length > 0 || ownedBlocked.length > 0) {
+        await invalidateRunBriefsForDocument(client as never, documentId);
+      }
       const byReason = new Map<string, number[]>();
       for (const [page, reason] of failed) {
         if (!held.has(page) || released.includes(page)) continue;

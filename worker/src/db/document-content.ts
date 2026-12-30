@@ -9,6 +9,11 @@ import { batchedRows, jsonRowsText, wellFormed } from "./sql-helpers.js";
 import { compareKeys } from "./lock-order.js";
 import { pipelineTransaction } from "./transaction-pipeline.js";
 import { retryTransaction } from "./transaction-retry.js";
+import {
+  invalidateRunBriefsForDocument,
+  notifyBriefQueue,
+  recordRunBriefCandidates,
+} from "./run-brief-ledger.js";
 
 /** The document content port stages write through (pipeline CheckpointStore.content). */
 export type DocumentContentWriter = Pick<PostgresDocumentContent, keyof PostgresDocumentContent>;
@@ -274,23 +279,71 @@ export class PostgresDocumentContent {
       token_estimate: page.tokenEstimate,
     }));
 
-    for (const batch of batchedRows(rows)) {
-      await this.scopedWrite(scope, (inScope) => this.sql`
-        insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
-        select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
-        from jsonb_to_recordset(${jsonRowsText(batch)}::text::jsonb) as r(
-          id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
-        )
-        where ${inScope}
-        on conflict (id) do update
-        set run_id = excluded.run_id,
-            user_id = excluded.user_id,
-            page_number = excluded.page_number,
-            text = excluded.text,
-            token_estimate = excluded.token_estimate
-        -- An id collision with another document's row never overwrites it.
-        where document_pages.document_id = excluded.document_id
-      `);
+    let notifyBrief = false;
+    await this.sql.begin(async (tx) => {
+      const client = tx as unknown as Sql<Record<string, unknown>>;
+      let replacedExisting = false;
+      for (const batch of batchedRows(rows)) {
+        const ids = batch.map((row) => row.id);
+        const existingRows = await client<{ id: string; text: string }[]>`
+          select id, text
+          from document_pages
+          where document_id = ${scope.documentId} and id = any(${ids}::text[])
+        `;
+        if (existingRows.length > 0) {
+          const existingById = new Map(existingRows.map((row) => [row.id, row.text]));
+          for (const row of batch) {
+            const prev = existingById.get(row.id);
+            if (prev !== undefined && prev !== row.text) {
+              replacedExisting = true;
+              break;
+            }
+          }
+        }
+        await this.scopedWrite(
+          scope,
+          (inScope) => client`
+            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+            select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
+            from jsonb_to_recordset(${jsonRowsText(batch)}::text::jsonb) as r(
+              id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
+            )
+            where ${inScope}
+            on conflict (id) do update
+            set run_id = excluded.run_id,
+                user_id = excluded.user_id,
+                page_number = excluded.page_number,
+                text = excluded.text,
+                token_estimate = excluded.token_estimate
+            -- An id collision with another document's row never overwrites it.
+            where document_pages.document_id = excluded.document_id
+          `,
+          client,
+        );
+      }
+
+      if (replacedExisting) {
+        await invalidateRunBriefsForDocument(client, scope.documentId);
+      } else if (scope.briefCandidate && scope.expectedExecutionGeneration) {
+        const excluded = scope.briefCandidate.excludePageNumbers;
+        const candidatePages = pages
+          .filter((page) => !excluded?.has(page.pageNumber))
+          .map((page) => ({ pageId: page.id, pageNumber: page.pageNumber, text: page.text }));
+        if (candidatePages.length > 0) {
+          notifyBrief = await recordRunBriefCandidates(client, {
+            runId: scope.runId,
+            executionGeneration: scope.expectedExecutionGeneration,
+            documentId: scope.documentId,
+            pages: candidatePages,
+            materializationGeneration: scope.briefCandidate.materializationGeneration,
+            policyFingerprint: scope.briefCandidate.policyFingerprint,
+            piiProof: scope.briefCandidate.piiProof,
+          });
+        }
+      }
+    });
+    if (notifyBrief) {
+      void notifyBriefQueue(this.sql);
     }
   }
 
@@ -458,18 +511,22 @@ export class PostgresDocumentContent {
    * predicate), in the same statement that reports whether it was. Out of scope writes nothing and throws: a document of
    * another organization or run (DocumentOutOfScopeError), or one that is gone (DocumentNotFoundError).
    */
-  private async scopedWrite(scope: DocumentRowScope, insert: (inScope: PendingQuery<Row[]>) => PendingQuery<Row[]>): Promise<void> {
+  private async scopedWrite(
+    scope: DocumentRowScope,
+    insert: (inScope: PendingQuery<Row[]>) => PendingQuery<Row[]>,
+    client: Sql<Record<string, unknown>> = this.sql,
+  ): Promise<void> {
     // A data-modifying CTE always runs; its rows exist only when the document is in scope.
-    const [row] = await this.sql<{ in_scope: boolean }[]>`
+    const [row] = await client<{ in_scope: boolean }[]>`
       with in_scope as (
         select 1 from documents where id = ${scope.documentId} and org_id = ${scope.orgId} and run_id = ${scope.runId}
       ),
-      written as (${insert(this.sql`exists (select 1 from in_scope)`)} returning 1)
+      written as (${insert(client`exists (select 1 from in_scope)`)} returning 1)
       select exists (select 1 from in_scope) as in_scope
     `;
     if (row?.in_scope) return;
     // Which predicate failed, as two booleans: no column of another tenant's row leaves the database.
-    const [found] = await this.sql<{ org_ok: boolean; run_ok: boolean }[]>`
+    const [found] = await client<{ org_ok: boolean; run_ok: boolean }[]>`
       select coalesce(org_id = ${scope.orgId}, false) as org_ok, coalesce(run_id = ${scope.runId}, false) as run_ok
       from documents where id = ${scope.documentId} limit 1`;
     if (found) {

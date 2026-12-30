@@ -5,11 +5,26 @@ import { assertParseSourceRecord, PARSE_SOURCE_SCAN_VERSION, resolveDocumentSour
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { beginGeoAttempt } from "./geo-final-source.js";
 
+import type { RunBriefPiiProof } from "./run-brief-ledger.js";
+
 /**
  * One document of a run, as its tenant scope: every document-row read or write names the run's organization and the run the
  * document belongs to, so a wrong (or null) organization or run matches no row.
  */
-export type DocumentRowScope = { orgId: string | null; runId: string; documentId: string };
+export type DocumentRowScope = {
+  orgId: string | null;
+  runId: string;
+  documentId: string;
+  /** Execution generation fencing optional run-brief candidate writes on page commits. */
+  expectedExecutionGeneration?: string | null;
+  /** Cleared PII proof for recording bounded run-brief candidates alongside page commits. */
+  briefCandidate?: {
+    policyFingerprint: string;
+    piiProof: RunBriefPiiProof;
+    materializationGeneration?: number;
+    excludePageNumbers?: ReadonlySet<number>;
+  };
+};
 
 /** The document records port stages write through (pipeline CheckpointStore.records). */
 export type DocumentRecords = Pick<PostgresDocumentRecords, keyof PostgresDocumentRecords>;
