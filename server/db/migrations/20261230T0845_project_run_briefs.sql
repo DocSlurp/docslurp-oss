@@ -122,6 +122,213 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+CREATE INDEX IF NOT EXISTS organizations_creator_idx
+  ON public.organizations (created_by_user_id)
+  WHERE created_by_user_id IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS projects_user_org_idx
+  ON public.projects (user_id, org_id);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS project_runs_user_org_idx
+  ON public.project_runs (user_id, org_id);
+--> statement-breakpoint
+-- SECURITY INVOKER tenant-namespace and cross-org storage-key validator shared by all document,
+-- stage-state, run-artifact, and retention-queue triggers (zero new SECURITY DEFINER functions).
+-- Enforces:
+--   1. Non-empty owning org_id and rejection of reserved namespaces (`lancedb/`, `system/`, `exports/`).
+--   2. Exact lowercase `extracts/<orgId>/ext_<32hex>/...` ownership for extract paths.
+--   3. Positive org-root membership for `<root>/<seg2>/...`.
+--   4. Rejection when `<seg2>` belongs to a foreign org in runs, sessions, documents, queues, or purge ledger.
+--   5. For users shared across multiple organizations, positive same-org evidence for `<seg2>` so
+--      deleted foreign runs cannot be hijacked.
+--   6. Key-level (`documents.source_key`/`parse_source_key`) and embedded `<docId>` foreign-org checks
+--      protecting detached live foreign documents and their assets (`doppler/`, `summary-tree/`, etc.).
+CREATE OR REPLACE FUNCTION public.docslurp_storage_key_owned_by_org(
+  p_raw_key text,
+  p_org_id text,
+  p_user_id text,
+  p_own_run_id text,
+  p_own_storage_prefix text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  norm_key text;
+  root_seg text;
+  second_seg text;
+  third_seg text;
+  fourth_seg text;
+  embedded_doc_id text;
+  has_positive_same_org_seg2 boolean;
+  is_shared_user boolean;
+BEGIN
+  IF p_org_id IS NULL OR length(btrim(p_org_id)) = 0 THEN
+    RETURN false;
+  END IF;
+  IF p_raw_key IS NULL THEN
+    RETURN true;
+  END IF;
+  norm_key := public.docslurp_normalize_storage_key(p_raw_key);
+  IF norm_key IS NULL OR position('/' in norm_key) = 0 THEN
+    RETURN true;
+  END IF;
+  IF norm_key ~* '^(lancedb|system|exports)/' THEN
+    RETURN false;
+  END IF;
+
+  root_seg := split_part(norm_key, '/', 1);
+  second_seg := split_part(norm_key, '/', 2);
+  third_seg := split_part(norm_key, '/', 3);
+  fourth_seg := split_part(norm_key, '/', 4);
+
+  IF lower(root_seg) = 'extracts' THEN
+    RETURN root_seg = 'extracts'
+       AND second_seg = p_org_id
+       AND third_seg ~ '^ext_[0-9a-f]{32}$';
+  END IF;
+
+  -- 1. Root segment must affirmatively belong to p_org_id.
+  IF NOT (
+    (root_seg = p_org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = p_org_id))
+    OR (p_user_id IS NOT NULL AND root_seg = p_user_id)
+    OR (p_own_storage_prefix IS NOT NULL AND split_part(p_own_storage_prefix, '/', 1) = root_seg)
+    OR public.docslurp_user_belongs_to_org(root_seg, p_org_id)
+    OR EXISTS (
+      SELECT 1 FROM public.project_runs pr
+      WHERE pr.user_id = root_seg AND pr.org_id = p_org_id
+    )
+  ) THEN
+    RETURN false;
+  END IF;
+
+  -- 2. Second segment (run_id / session_id) must NEVER belong to a different org.
+  IF second_seg <> '' THEN
+    IF EXISTS (
+         SELECT 1 FROM public.project_runs fr
+         LEFT JOIN public.projects fp ON fp.id = fr.project_id
+         WHERE fr.id = second_seg
+           AND coalesce(fr.org_id, fp.org_id) IS NOT NULL
+           AND coalesce(fr.org_id, fp.org_id) <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.upload_sessions fus
+         WHERE fus.id = second_seg
+           AND fus.org_id IS NOT NULL
+           AND fus.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.documents fdr
+         WHERE fdr.run_id = second_seg
+           AND fdr.org_id IS NOT NULL
+           AND fdr.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.run_artifact_cleanup_queue fracq
+         WHERE fracq.run_id = second_seg
+           AND fracq.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.storage_cleanup_queue fscq
+         WHERE fscq.kind = 'storage_prefix'
+           AND fscq.target = root_seg || '/' || second_seg || '/'
+           AND (fscq.org_id IS NULL OR fscq.org_id <> p_org_id)
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.purged_source_keys fpsk
+         WHERE fpsk.source_run_id = second_seg
+           AND fpsk.org_id <> p_org_id
+       ) THEN
+      RETURN false;
+    END IF;
+
+    -- 3. Check fast primary-key positive same-org evidence first; only check shared-user
+    --    status when second_seg is not already positively owned by p_org_id.
+    IF root_seg <> p_org_id THEN
+      has_positive_same_org_seg2 := (
+        (p_own_run_id IS NOT NULL AND second_seg = p_own_run_id)
+        OR EXISTS (
+          SELECT 1 FROM public.project_runs sr
+          LEFT JOIN public.projects sp ON sp.id = sr.project_id
+          WHERE sr.id = second_seg AND coalesce(sr.org_id, sp.org_id) = p_org_id
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.upload_sessions sus
+          WHERE sus.id = second_seg AND sus.org_id = p_org_id
+        )
+      );
+      IF NOT has_positive_same_org_seg2 THEN
+        is_shared_user := (
+          EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = root_seg AND o.id <> p_org_id)
+          OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = root_seg AND p.org_id IS NOT NULL AND p.org_id <> p_org_id)
+          OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = root_seg AND us.org_id IS NOT NULL AND us.org_id <> p_org_id)
+          OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = root_seg AND pr.org_id IS NOT NULL AND pr.org_id <> p_org_id)
+        );
+        IF is_shared_user AND NOT (
+          EXISTS (
+            SELECT 1 FROM public.documents sd
+            WHERE sd.run_id = second_seg AND sd.org_id = p_org_id
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.storage_cleanup_queue sscq
+            WHERE sscq.kind = 'storage_prefix'
+              AND sscq.target = root_seg || '/' || second_seg || '/'
+              AND sscq.org_id = p_org_id
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.run_artifact_cleanup_queue sracq
+            WHERE sracq.run_id = second_seg AND sracq.org_id = p_org_id
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.purged_source_keys spsk
+            WHERE spsk.source_run_id = second_seg AND spsk.org_id = p_org_id
+          )
+        ) THEN
+          RETURN false;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+
+  -- 4. Key-level foreign-org ownership check (protects live detached foreign documents whenever
+  --    second_seg is not already positively owned by p_org_id).
+  IF NOT coalesce(has_positive_same_org_seg2, false) THEN
+    IF EXISTS (
+         SELECT 1 FROM public.documents fd
+         WHERE public.docslurp_normalize_storage_key(fd.source_key) = norm_key
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> p_org_id
+       )
+       OR EXISTS (
+         SELECT 1 FROM public.documents fd
+         WHERE fd.parse_source_key IS NOT NULL
+           AND public.docslurp_normalize_storage_key(fd.parse_source_key) = norm_key
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> p_org_id
+       ) THEN
+      RETURN false;
+    END IF;
+  END IF;
+
+  -- 5. Embedded document-ID ownership check (`<kind>/<docId>[./]...`, e.g. doppler/summary-tree/extracts/pages).
+  IF fourth_seg <> '' THEN
+    embedded_doc_id := split_part(fourth_seg, '.', 1);
+    IF embedded_doc_id <> '' AND EXISTS (
+      SELECT 1 FROM public.documents fd
+      WHERE fd.id = embedded_doc_id
+        AND fd.org_id IS NOT NULL
+        AND fd.org_id <> p_org_id
+    ) THEN
+      RETURN false;
+    END IF;
+  END IF;
+
+  RETURN true;
+END;
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_purged_run_no_revive()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -129,6 +336,7 @@ SET search_path = pg_catalog, public
 AS $$
 DECLARE
   is_table_owner boolean;
+  effective_org_id text;
 BEGIN
   -- Unconditionally freeze `artifacts` on an already artifact-purged run (even via SECURITY DEFINER
   -- helpers such as `write_run_artifacts` that run as the table owner) unless the marker itself is cleared.
@@ -139,11 +347,48 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
+  -- Unconditionally validate newly written path-like values in `project_runs.artifacts` against
+  -- reserved namespaces, foreign-org roots, foreign second segments, and detached foreign owners
+  -- (covers both direct worker UPDATE and SECURITY DEFINER `write_run_artifacts`).
+  IF NEW.artifacts IS DISTINCT FROM OLD.artifacts
+     AND jsonb_typeof(NEW.artifacts) = 'object' THEN
+    effective_org_id := coalesce(
+      NEW.org_id,
+      (SELECT p.org_id FROM public.projects p WHERE p.id = NEW.project_id)
+    );
+    IF effective_org_id IS NOT NULL AND length(btrim(effective_org_id)) > 0 THEN
+      IF EXISTS (
+        SELECT 1
+        FROM jsonb_each_text(NEW.artifacts) AS a(k, val)
+        WHERE (
+          OLD.artifacts IS NULL
+          OR jsonb_typeof(OLD.artifacts) <> 'object'
+          OR (OLD.artifacts ->> a.k) IS DISTINCT FROM a.val
+        )
+          AND (
+            a.val ~* '^s3://'
+            OR a.val ~* '^(lancedb|system|exports)/'
+            OR (
+              position('/' in a.val) > 0
+              AND position('/' in substr(a.val, position('/' in a.val) + 1)) > 0
+            )
+          )
+          AND NOT public.docslurp_storage_key_owned_by_org(
+            a.val, effective_org_id, NEW.user_id, NEW.id, NEW.storage_prefix
+          )
+      ) THEN
+        RAISE EXCEPTION 'project_runs.artifacts cannot reference reserved or cross-organization storage keys'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+  END IF;
+
   IF OLD.artifacts_purged_at IS NOT NULL
      OR (OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix)
      OR NEW.org_id IS DISTINCT FROM OLD.org_id
      OR NEW.project_id IS DISTINCT FROM OLD.project_id
-     OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+     OR NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -155,6 +400,13 @@ BEGIN
          OR NEW.project_id IS DISTINCT FROM OLD.project_id
          OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
         RAISE EXCEPTION 'runtime role cannot mutate project_runs tenant ownership columns (org_id, project_id, user_id)'
+          USING ERRCODE = '55000';
+      END IF;
+      -- Worker roles never write `creation_source_keys` (it is an API-written run-creation manifest);
+      -- freezing it unconditionally blocks cross-org indefinite retention holds.
+      IF NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys
+         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        RAISE EXCEPTION 'worker role cannot mutate project_runs.creation_source_keys'
           USING ERRCODE = '55000';
       END IF;
       IF OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix THEN
@@ -254,18 +506,17 @@ SET search_path = pg_catalog, public
 AS $$
 DECLARE
   is_table_owner boolean;
+  is_worker_role boolean;
   run_org_id text;
   run_user_id text;
   run_storage_prefix text;
   run_purged_at timestamptz;
-  norm_uri text;
-  root_seg text;
-  second_seg text;
-  third_seg text;
+  doc_org_id text;
 BEGIN
-  SELECT r.org_id, r.user_id, r.storage_prefix, r.artifacts_purged_at
+  SELECT coalesce(r.org_id, p.org_id), r.user_id, r.storage_prefix, r.artifacts_purged_at
     INTO run_org_id, run_user_id, run_storage_prefix, run_purged_at
   FROM public.project_runs r
+  LEFT JOIN public.projects p ON p.id = r.project_id
   WHERE r.id = NEW.run_id;
 
   IF run_purged_at IS NOT NULL THEN
@@ -280,11 +531,12 @@ BEGIN
     END IF;
   END IF;
 
-  -- Defense-in-depth: block worker writes of reserved or cross-organization artifact URIs on
-  -- `document_run_stage_states` (which feed `document_cleanup_queue.artifact_uris` on deletion).
+  -- Enforce tenant ownership on BOTH `document_run_stage_states` AND `project_run_stage_states`:
+  --   - For `document_run_stage_states`, verify `NEW.document_id` belongs to `NEW.run_id`'s org.
+  --   - For both tables, validate newly written `NEW.artifact_uri` against reserved namespaces,
+  --     org-root ownership, foreign second segments, shared-user positive seg2, and foreign docs.
   IF TG_RELID = 'public.document_run_stage_states'::regclass
-     AND NEW.artifact_uri IS NOT NULL
-     AND (TG_OP = 'INSERT' OR NEW.artifact_uri IS DISTINCT FROM OLD.artifact_uri) THEN
+     OR (NEW.artifact_uri IS NOT NULL AND (TG_OP = 'INSERT' OR NEW.artifact_uri IS DISTINCT FROM OLD.artifact_uri)) THEN
     IF is_table_owner IS NULL THEN
       SELECT current_user = r.rolname
         INTO is_table_owner
@@ -292,72 +544,33 @@ BEGIN
       JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
       WHERE c.oid = TG_RELID;
     END IF;
-    IF NOT coalesce(is_table_owner, false)
-       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
-       AND run_org_id IS NOT NULL
-       AND length(btrim(run_org_id)) > 0 THEN
-      norm_uri := public.docslurp_normalize_storage_key(NEW.artifact_uri);
-      IF norm_uri IS NOT NULL AND position('/' in norm_uri) > 0 THEN
-        root_seg := split_part(norm_uri, '/', 1);
-        second_seg := split_part(norm_uri, '/', 2);
-        third_seg := split_part(norm_uri, '/', 3);
-        IF norm_uri ~* '^(lancedb|system|exports)/' THEN
-          RAISE EXCEPTION 'worker role cannot write reserved-namespace artifact_uri in document_run_stage_states'
+    is_worker_role := NOT coalesce(is_table_owner, false)
+      AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT');
+
+    IF is_worker_role THEN
+      IF TG_RELID = 'public.document_run_stage_states'::regclass THEN
+        SELECT coalesce(d.org_id, dp.org_id)
+          INTO doc_org_id
+        FROM public.documents d
+        LEFT JOIN public.projects dp ON dp.id = d.project_id
+        WHERE d.id = NEW.document_id;
+        IF run_org_id IS NULL OR length(btrim(run_org_id)) = 0 OR doc_org_id IS DISTINCT FROM run_org_id THEN
+          RAISE EXCEPTION 'worker role cannot link document_run_stage_states across organizations or missing org scope'
             USING ERRCODE = '55000';
         END IF;
-        IF lower(root_seg) = 'extracts' THEN
-          IF root_seg <> 'extracts' OR second_seg <> run_org_id OR third_seg !~ '^ext_[0-9a-f]{32}$' THEN
-            RAISE EXCEPTION 'worker role cannot write cross-organization or malformed extract artifact_uri'
-              USING ERRCODE = '55000';
-          END IF;
-        ELSE
-          IF NOT (
-            (root_seg = run_org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = run_org_id))
-            OR (run_user_id IS NOT NULL AND root_seg = run_user_id)
-            OR (run_storage_prefix IS NOT NULL AND split_part(run_storage_prefix, '/', 1) = root_seg)
-            OR public.docslurp_user_belongs_to_org(root_seg, run_org_id)
-            OR EXISTS (
-              SELECT 1 FROM public.project_runs pr
-              WHERE pr.org_id = run_org_id AND pr.user_id = root_seg
-            )
-          ) THEN
-            RAISE EXCEPTION 'worker role cannot write artifact_uri outside owning organization'
-              USING ERRCODE = '55000';
-          END IF;
-          IF second_seg <> '' AND (
-            EXISTS (
-              SELECT 1 FROM public.project_runs fr
-              LEFT JOIN public.projects fp ON fp.id = fr.project_id
-              WHERE fr.id = second_seg
-                AND coalesce(fr.org_id, fp.org_id) IS NOT NULL
-                AND coalesce(fr.org_id, fp.org_id) <> run_org_id
-            )
-            OR EXISTS (
-              SELECT 1 FROM public.upload_sessions fus
-              WHERE fus.id = second_seg
-                AND fus.org_id IS NOT NULL
-                AND fus.org_id <> run_org_id
-            )
-            OR EXISTS (
-              SELECT 1 FROM public.run_artifact_cleanup_queue fracq
-              WHERE fracq.run_id = second_seg
-                AND fracq.org_id <> run_org_id
-            )
-            OR EXISTS (
-              SELECT 1 FROM public.storage_cleanup_queue fscq
-              WHERE fscq.kind = 'storage_prefix'
-                AND fscq.target = root_seg || '/' || second_seg || '/'
-                AND (fscq.org_id IS NULL OR fscq.org_id <> run_org_id)
-            )
-            OR EXISTS (
-              SELECT 1 FROM public.purged_source_keys fpsk
-              WHERE fpsk.source_run_id = second_seg
-                AND fpsk.org_id <> run_org_id
-            )
-          ) THEN
-            RAISE EXCEPTION 'worker role cannot write artifact_uri referencing another organization run or session'
-              USING ERRCODE = '55000';
-          END IF;
+      END IF;
+
+      IF NEW.artifact_uri IS NOT NULL
+         AND (TG_OP = 'INSERT' OR NEW.artifact_uri IS DISTINCT FROM OLD.artifact_uri) THEN
+        IF run_org_id IS NULL OR length(btrim(run_org_id)) = 0 THEN
+          RAISE EXCEPTION 'worker role cannot write artifact_uri on a run without organization scope'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NOT public.docslurp_storage_key_owned_by_org(
+          NEW.artifact_uri, run_org_id, run_user_id, NEW.run_id, run_storage_prefix
+        ) THEN
+          RAISE EXCEPTION 'worker role cannot write reserved or cross-organization artifact_uri in stage states'
+            USING ERRCODE = '55000';
         END IF;
       END IF;
     END IF;
@@ -1073,9 +1286,10 @@ BEGIN
       RAISE EXCEPTION 'worker role cannot insert documents with missing org_id or user_id outside org_id'
         USING ERRCODE = '55000';
     END IF;
-    -- Set-based tenant-namespace check on worker-inserted source_key / parse_source_key:
-    -- collapses bulk inserts to distinct (org_id, root, second_seg) scopes so 10k-row runs pay
-    -- one lookup while blocking reserved namespaces, foreign-org roots, and shared-user foreign runs.
+    -- Set-based tenant-namespace & foreign-owner check on worker-inserted source_key / parse_source_key:
+    -- collapses scope checks to distinct (org_id, root, second_seg) tuples so 10k-row runs stay fast,
+    -- while blocking reserved namespaces, foreign-org roots, shared-user unverified runs, and live
+    -- detached foreign documents/assets (via indexed source/parse key and embedded docId probes).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
          WITH distinct_keys AS (
@@ -1125,7 +1339,7 @@ BEGIN
                   OR public.docslurp_user_belongs_to_org(ds.root_seg, ds.org_id)
                   OR EXISTS (
                     SELECT 1 FROM public.project_runs pr
-                    WHERE pr.org_id = ds.org_id AND pr.user_id = ds.root_seg
+                    WHERE pr.user_id = ds.root_seg AND pr.org_id = ds.org_id
                   )
                 )
                 OR (
@@ -1145,6 +1359,12 @@ BEGIN
                         AND fus.org_id <> ds.org_id
                     )
                     OR EXISTS (
+                      SELECT 1 FROM public.documents fdr
+                      WHERE fdr.run_id = ds.second_seg
+                        AND fdr.org_id IS NOT NULL
+                        AND fdr.org_id <> ds.org_id
+                    )
+                    OR EXISTS (
                       SELECT 1 FROM public.run_artifact_cleanup_queue fracq
                       WHERE fracq.run_id = ds.second_seg
                         AND fracq.org_id <> ds.org_id
@@ -1160,10 +1380,80 @@ BEGIN
                       WHERE fpsk.source_run_id = ds.second_seg
                         AND fpsk.org_id <> ds.org_id
                     )
+                    -- Shared-user positive same-org seg2 requirement (closes deleted foreign run hijack)
+                    OR (
+                      ds.root_seg <> ds.org_id
+                      AND NOT (
+                        (ds.run_id IS NOT NULL AND ds.second_seg = ds.run_id)
+                        OR EXISTS (
+                          SELECT 1 FROM public.project_runs sr
+                          LEFT JOIN public.projects sp ON sp.id = sr.project_id
+                          WHERE sr.id = ds.second_seg AND coalesce(sr.org_id, sp.org_id) = ds.org_id
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM public.upload_sessions sus
+                          WHERE sus.id = ds.second_seg AND sus.org_id = ds.org_id
+                        )
+                      )
+                      AND (
+                        EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id <> ds.org_id)
+                      )
+                      AND NOT (
+                        EXISTS (SELECT 1 FROM public.documents sd WHERE sd.run_id = ds.second_seg AND sd.org_id = ds.org_id)
+                        OR EXISTS (
+                          SELECT 1 FROM public.storage_cleanup_queue sscq
+                          WHERE sscq.kind = 'storage_prefix'
+                            AND sscq.target = ds.root_seg || '/' || ds.second_seg || '/'
+                            AND sscq.org_id = ds.org_id
+                        )
+                        OR EXISTS (SELECT 1 FROM public.run_artifact_cleanup_queue sracq WHERE sracq.run_id = ds.second_seg AND sracq.org_id = ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.purged_source_keys spsk WHERE spsk.source_run_id = ds.second_seg AND spsk.org_id = ds.org_id)
+                      )
+                    )
                   )
                 )
               )
             )
+         UNION ALL
+         -- Indexed key-level and embedded-<docId> foreign ownership check (protects live detached foreign docs/assets).
+         SELECT 1
+         FROM distinct_keys dk
+         CROSS JOIN LATERAL (
+           SELECT fd.org_id
+           FROM public.documents fd
+           WHERE public.docslurp_normalize_storage_key(fd.source_key) = dk.norm_key
+           OFFSET 0
+         ) fd
+         WHERE dk.norm_key IS NOT NULL
+           AND position('/' in dk.norm_key) > 0
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
+         UNION ALL
+         SELECT 1
+         FROM distinct_keys dk
+         CROSS JOIN LATERAL (
+           SELECT fd.org_id
+           FROM public.documents fd
+           WHERE fd.parse_source_key IS NOT NULL
+             AND public.docslurp_normalize_storage_key(fd.parse_source_key) = dk.norm_key
+           OFFSET 0
+         ) fd
+         WHERE dk.norm_key IS NOT NULL
+           AND position('/' in dk.norm_key) > 0
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
+         UNION ALL
+         SELECT 1
+         FROM distinct_keys dk
+         JOIN public.documents fd
+           ON fd.id = split_part(split_part(dk.norm_key, '/', 4), '.', 1)
+         WHERE dk.norm_key IS NOT NULL
+           AND split_part(dk.norm_key, '/', 4) <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
        ) THEN
       RAISE EXCEPTION 'worker role cannot insert documents referencing reserved or cross-organization storage keys'
         USING ERRCODE = '55000';
@@ -1440,34 +1730,48 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
 
-    -- Worker roles cannot point updated source_key / parse_source_key at reserved or cross-org namespaces.
+    -- Worker roles cannot point updated source_key / parse_source_key at reserved or cross-org namespaces,
+    -- nor mutate keys on legacy documents whose effective org_id cannot be resolved.
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
          WITH changed_docs AS (
-           SELECT n.id, n.org_id, n.user_id, n.run_id, n.source_key, n.parse_source_key
+           SELECT n.id, n.org_id, n.user_id, n.project_id, n.run_id, n.source_key, n.parse_source_key
            FROM new_rows n
            EXCEPT
-           SELECT o.id, o.org_id, o.user_id, o.run_id, o.source_key, o.parse_source_key
+           SELECT o.id, o.org_id, o.user_id, o.project_id, o.run_id, o.source_key, o.parse_source_key
            FROM old_rows o
+         ),
+         resolved_docs AS (
+           SELECT
+             cd.user_id,
+             cd.run_id,
+             coalesce(cd.org_id, own_run.org_id, p.org_id) AS eff_org_id,
+             own_run.storage_prefix AS run_storage_prefix,
+             cd.source_key,
+             cd.parse_source_key
+           FROM changed_docs cd
+           LEFT JOIN public.project_runs own_run ON own_run.id = cd.run_id
+           LEFT JOIN public.projects p ON p.id = cd.project_id
          ),
          distinct_keys AS (
            SELECT DISTINCT
-             cd.org_id,
-             cd.user_id,
-             cd.run_id,
+             rd.eff_org_id AS org_id,
+             rd.user_id,
+             rd.run_id,
+             rd.run_storage_prefix,
              public.docslurp_normalize_storage_key(k.raw_key) AS norm_key
-           FROM changed_docs cd
+           FROM resolved_docs rd
            CROSS JOIN LATERAL (
-             VALUES (cd.source_key), (cd.parse_source_key)
+             VALUES (rd.source_key), (rd.parse_source_key)
            ) AS k(raw_key)
            WHERE k.raw_key IS NOT NULL
-             AND cd.org_id IS NOT NULL
          ),
          distinct_scopes AS (
            SELECT DISTINCT
              dk.org_id,
              dk.user_id,
              dk.run_id,
+             dk.run_storage_prefix,
              split_part(dk.norm_key, '/', 1) AS root_seg,
              split_part(dk.norm_key, '/', 2) AS second_seg,
              (dk.norm_key ~* '^(lancedb|system|exports)/') AS is_reserved,
@@ -1483,10 +1787,9 @@ BEGIN
          )
          SELECT 1
          FROM distinct_scopes ds
-         LEFT JOIN public.project_runs own_run
-           ON own_run.id = ds.run_id
-          AND own_run.org_id = ds.org_id
-         WHERE ds.is_reserved
+         WHERE ds.org_id IS NULL
+            OR length(btrim(ds.org_id)) = 0
+            OR ds.is_reserved
             OR (ds.is_extract AND NOT ds.is_valid_extract)
             OR (
               NOT ds.is_extract
@@ -1494,11 +1797,11 @@ BEGIN
                 NOT (
                   (ds.root_seg = ds.org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = ds.org_id))
                   OR (ds.user_id IS NOT NULL AND ds.root_seg = ds.user_id)
-                  OR (own_run.storage_prefix IS NOT NULL AND split_part(own_run.storage_prefix, '/', 1) = ds.root_seg)
+                  OR (ds.run_storage_prefix IS NOT NULL AND split_part(ds.run_storage_prefix, '/', 1) = ds.root_seg)
                   OR public.docslurp_user_belongs_to_org(ds.root_seg, ds.org_id)
                   OR EXISTS (
                     SELECT 1 FROM public.project_runs pr
-                    WHERE pr.org_id = ds.org_id AND pr.user_id = ds.root_seg
+                    WHERE pr.user_id = ds.root_seg AND pr.org_id = ds.org_id
                   )
                 )
                 OR (
@@ -1518,6 +1821,12 @@ BEGIN
                         AND fus.org_id <> ds.org_id
                     )
                     OR EXISTS (
+                      SELECT 1 FROM public.documents fdr
+                      WHERE fdr.run_id = ds.second_seg
+                        AND fdr.org_id IS NOT NULL
+                        AND fdr.org_id <> ds.org_id
+                    )
+                    OR EXISTS (
                       SELECT 1 FROM public.run_artifact_cleanup_queue fracq
                       WHERE fracq.run_id = ds.second_seg
                         AND fracq.org_id <> ds.org_id
@@ -1533,10 +1842,81 @@ BEGIN
                       WHERE fpsk.source_run_id = ds.second_seg
                         AND fpsk.org_id <> ds.org_id
                     )
+                    OR (
+                      ds.root_seg <> ds.org_id
+                      AND NOT (
+                        (ds.run_id IS NOT NULL AND ds.second_seg = ds.run_id)
+                        OR EXISTS (
+                          SELECT 1 FROM public.project_runs sr
+                          LEFT JOIN public.projects sp ON sp.id = sr.project_id
+                          WHERE sr.id = ds.second_seg AND coalesce(sr.org_id, sp.org_id) = ds.org_id
+                        )
+                        OR EXISTS (
+                          SELECT 1 FROM public.upload_sessions sus
+                          WHERE sus.id = ds.second_seg AND sus.org_id = ds.org_id
+                        )
+                      )
+                      AND (
+                        EXISTS (SELECT 1 FROM public.organizations o WHERE o.created_by_user_id = ds.root_seg AND o.id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.projects p WHERE p.user_id = ds.root_seg AND p.org_id IS NOT NULL AND p.org_id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.upload_sessions us WHERE us.user_id = ds.root_seg AND us.org_id IS NOT NULL AND us.org_id <> ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.project_runs pr WHERE pr.user_id = ds.root_seg AND pr.org_id IS NOT NULL AND pr.org_id <> ds.org_id)
+                      )
+                      AND NOT (
+                        EXISTS (SELECT 1 FROM public.documents sd WHERE sd.run_id = ds.second_seg AND sd.org_id = ds.org_id)
+                        OR EXISTS (
+                          SELECT 1 FROM public.storage_cleanup_queue sscq
+                          WHERE sscq.kind = 'storage_prefix'
+                            AND sscq.target = ds.root_seg || '/' || ds.second_seg || '/'
+                            AND sscq.org_id = ds.org_id
+                        )
+                        OR EXISTS (SELECT 1 FROM public.run_artifact_cleanup_queue sracq WHERE sracq.run_id = ds.second_seg AND sracq.org_id = ds.org_id)
+                        OR EXISTS (SELECT 1 FROM public.purged_source_keys spsk WHERE spsk.source_run_id = ds.second_seg AND spsk.org_id = ds.org_id)
+                      )
+                    )
                   )
                 )
               )
             )
+         UNION ALL
+         SELECT 1
+         FROM distinct_keys dk
+         CROSS JOIN LATERAL (
+           SELECT fd.org_id
+           FROM public.documents fd
+           WHERE public.docslurp_normalize_storage_key(fd.source_key) = dk.norm_key
+           OFFSET 0
+         ) fd
+         WHERE dk.org_id IS NOT NULL
+           AND dk.norm_key IS NOT NULL
+           AND position('/' in dk.norm_key) > 0
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
+         UNION ALL
+         SELECT 1
+         FROM distinct_keys dk
+         CROSS JOIN LATERAL (
+           SELECT fd.org_id
+           FROM public.documents fd
+           WHERE fd.parse_source_key IS NOT NULL
+             AND public.docslurp_normalize_storage_key(fd.parse_source_key) = dk.norm_key
+           OFFSET 0
+         ) fd
+         WHERE dk.org_id IS NOT NULL
+           AND dk.norm_key IS NOT NULL
+           AND position('/' in dk.norm_key) > 0
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
+         UNION ALL
+         SELECT 1
+         FROM distinct_keys dk
+         JOIN public.documents fd
+           ON fd.id = split_part(split_part(dk.norm_key, '/', 4), '.', 1)
+         WHERE dk.org_id IS NOT NULL
+           AND dk.norm_key IS NOT NULL
+           AND split_part(dk.norm_key, '/', 4) <> ''
+           AND fd.org_id IS NOT NULL
+           AND fd.org_id <> dk.org_id
        ) THEN
       RAISE EXCEPTION 'worker role cannot update documents to reference reserved or cross-organization storage keys'
         USING ERRCODE = '55000';
@@ -2122,6 +2502,9 @@ BEGIN
            SELECT 1
            FROM allowed_roots ar
            WHERE ar.root = split_part(k.val, '/', 1)
+         )
+         OR NOT public.docslurp_storage_key_owned_by_org(
+           k.val, NEW.org_id, run_user_id, NEW.run_id, run_storage_prefix
          )
          OR (
            run_storage_prefix IS NOT NULL

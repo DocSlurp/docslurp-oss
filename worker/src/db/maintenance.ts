@@ -13,6 +13,7 @@ import { TableExistence } from "./sql-helpers.js";
 import {
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
+  findForeignOwnedCleanupKeys,
   findLiveOwnedStorageKeys,
   isRunDeletableStorageKey,
   purgeSupersededDocuments,
@@ -856,6 +857,13 @@ export class Maintenance {
           for (const uri of candidateUriList) {
             const norm = keyFromStorageUri(uri.trim(), storage.bucket);
             if (norm && isOwnedTenantKey(norm)) candidateKeys.add(norm);
+          }
+          if (candidateKeys.size > 0 && row.org_id) {
+            const foreignOwned = await findForeignOwnedCleanupKeys(
+              client,
+              [...candidateKeys].map((key) => ({ key, orgId: row.org_id })),
+            );
+            for (const fk of foreignOwned) candidateKeys.delete(fk);
           }
           const immediateKeys: string[] = [];
           const deferredHoldKeys: string[] = [];

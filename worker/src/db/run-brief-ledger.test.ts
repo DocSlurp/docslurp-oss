@@ -2504,6 +2504,103 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     `;
     expect(o2Grace?.due_now).toBe(false);
     await sql`delete from storage_cleanup_queue where target = 'u_shared/r15_o2_inflight/'`;
+
+    // 7e. Adversarial R15-B1, R15-B2, R15-B3, R15-B4 & R15-M1 regressions:
+    //     - R15-B1: Worker cannot insert cross-org (run_id, document_id) in document_run_stage_states (55000);
+    //       purgeSupersededDocuments does not match run_id segment in belongsToDocument or delete foreign artifacts.
+    //     - R15-B2: Worker cannot write foreign-org artifact_uri in project_run_stage_states OR project_runs.artifacts (55000).
+    //     - R15-B3: Worker cannot mutate project_runs.creation_source_keys on unpurged runs (55000), and owner-seeded
+    //       Org 2 creation_source_keys cannot defer Org 1's run_artifact_cleanup_queue erasure.
+    //     - R15-B4: Under shared user u_shared, worker cannot insert Org 1 doc targeting Org 2's live detached raw/figure
+    //       keys whose original run was deleted (55000), and even an owner-seeded queue row cannot delete them.
+    //     - R15-M1: Worker cannot update a legacy null-org document's source_key to a foreign org's key (55000).
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values (100, 'r16_o1_shared', 'o1', 'u_shared', 'p15_shared_o1', 'ingest', 'processing', 'extract', 'gen-16s')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values
+        ('d16_o2_det', 'o2', 'u_shared', 'p2', null, 'detached.pdf', 'application/pdf', 's3://b/u_shared/r16_o2_gone/raw/detached-live.pdf', 'completed', 1),
+        ('d16_null_upd', null, 'u1', 'p1', null, 'leg.pdf', 'application/pdf', 'u1/r16_leg/raw/leg.pdf', 'completed', 1)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // R15-B1: cross-org (run_id='r_other' in o2, document_id='d1' in o1) -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri)
+          values ('r_other', 'd1', 'extract', 'completed', 1, 's3://b/u2/r_other/extracts/d_other.json')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // R15-B2: project_run_stage_states + project_runs.artifacts cross-org URI under u_shared -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_stage_states (run_id, stage_name, status, attempts, artifact_uri)
+          values ('r16_o1_shared', 'extract', 'completed', 1, 's3://b/u_shared/r15_o2_shared/extracts/live.json')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_runs
+          set artifacts = '{"raw":"s3://b/u_shared/r15_o2_shared/raw/mvidia-live.pdf"}'::jsonb
+          where id = 'r16_o1_shared'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // R15-B3: worker cannot mutate creation_source_keys on unpurged run -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_runs
+          set creation_source_keys = array['u1/r15_o1_ret/raw/mvidia-secret.pdf']
+          where id = 'r_other'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // R15-B4: shared user u_shared cannot insert Org 1 doc pointing at Org 2 detached live raw/figure -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d16_atk4_raw', 'o1', 'u1', 'p1', 'r1', 'a.pdf', 'application/pdf', 'u_shared/r16_o2_gone/raw/detached-live.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d16_atk4_fig', 'o1', 'u1', 'p1', 'r1', 'b.pdf', 'application/pdf', 'u_shared/r16_o2_gone/doppler/d16_o2_det/fig1.png', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // R15-M1: worker cannot point legacy null-org document to foreign org key -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set source_key = 'u2/r_other/raw/live-o2.pdf' where id = 'd16_null_upd'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // R15-B4 cleanup layer: even an owner-seeded Org 1 queue row cannot delete Org 2's live detached raw/figure!
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+      values
+        ('d16_seed_det_raw', 'o1', 'p15_shared_o1', 'u_shared', null, 'u_shared/r16_o2_gone/raw/detached-live.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d16_seed_det_fig', 'o1', 'p15_shared_o1', 'u_shared', null, 'u_shared/r16_o2_gone/doppler/d16_o2_det/fig1.png', true, false, '[]'::jsonb, '{}', '{}', now())
+    `;
+    const r16DetDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r16DetDeleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r16DetDeleted).toEqual([]);
+    await sql`delete from documents where id in ('d16_o2_det', 'd16_null_upd')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d16_o2_det', 'd16_null_upd')`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

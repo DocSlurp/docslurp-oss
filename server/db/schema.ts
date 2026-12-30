@@ -178,6 +178,7 @@ export const documentCleanupQueue = pgTable(
     vectorTargets: jsonb("vector_targets").default([]).notNull(),
     artifactUris: text("artifact_uris").array().default(sql`'{}'::text[]`).notNull(),
     kgNodeIds: text("kg_node_ids").array().default(sql`'{}'::text[]`).notNull(),
+    userRootAuthorized: boolean("user_root_authorized").default(false).notNull(),
     attempts: integer().default(0).notNull(),
     lastError: text("last_error"),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })

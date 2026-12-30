@@ -699,8 +699,6 @@ export async function recordPostScanRunBriefCandidates(
      and src_p.page_number = p.page_number
      and src_p.text = p.text
     left join broken_chain bc on bc.target_id = d.id
-    left join disallowed_pages dp on dp.page_number = p.page_number
-    left join disallowed_ancestor_pii dap on dap.page_number = p.page_number
     where d.id = ${input.documentId}
       and d.run_id = ${input.runId}
       and d.org_id = ${input.orgId}
@@ -710,12 +708,20 @@ export async function recordPostScanRunBriefCandidates(
       and d.status not in ('failed', 'cancelled', 'pii_blocked')
       and length(btrim(p.text)) > 0
       and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
-      and dp.page_number is null
+      and p.page_number not in (
+        select dp.page_number
+        from disallowed_pages dp
+        where dp.page_number is not null
+      )
       and (
         not dir.is_reused
         or (
           bc.target_id is null
-          and dap.page_number is null
+          and p.page_number not in (
+            select dap.page_number
+            from disallowed_ancestor_pii dap
+            where dap.page_number is not null
+          )
           and src.id is not null
           and src_p.id is not null
           and (
@@ -1138,8 +1144,6 @@ export async function recordReusedRunBriefCandidates(
        and src_p.page_number = p.page_number
        and src_p.text = p.text
       left join broken_chain bc on bc.target_id = d.id
-      left join disallowed_pages dp on dp.target_id = d.id and dp.page_number = p.page_number
-      left join disallowed_ancestor_pii dap on dap.target_id = d.id and dap.page_number = p.page_number
       left join deferred_verified_pages dvp on dvp.document_id = d.id and dvp.page_number = p.page_number
       where d.id = any(${targetIds}::text[])
         and d.run_id = ${input.runId}
@@ -1149,8 +1153,18 @@ export async function recordReusedRunBriefCandidates(
         and coalesce(d.source_materialization_blocked, false) = false
         and d.status not in ('failed', 'cancelled', 'pii_blocked')
         and bc.target_id is null
-        and dp.target_id is null
-        and dap.target_id is null
+        -- Composite NOT IN (with explicit IS NOT NULL guards) forces a 2-key lookup on
+        -- (target_id, page_number) instead of a target_id-only Merge Anti Join with quadratic filter.
+        and (d.id, p.page_number) not in (
+          select dp.target_id, dp.page_number
+          from disallowed_pages dp
+          where dp.target_id is not null and dp.page_number is not null
+        )
+        and (d.id, p.page_number) not in (
+          select dap.target_id, dap.page_number
+          from disallowed_ancestor_pii dap
+          where dap.target_id is not null and dap.page_number is not null
+        )
         and length(btrim(p.text)) > 0
         and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
         and (coalesce(src.indexing_mode, 'full') = 'full' or dvp.document_id is not null)

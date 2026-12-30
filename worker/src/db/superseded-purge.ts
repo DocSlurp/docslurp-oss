@@ -442,7 +442,16 @@ export const dropLanceDbTable: DropVectorTable = async ({ uri, table }) => {
 const VECTOR_DELETE_CHUNK = 500;
 
 function belongsToDocument(key: string, documentId: string): boolean {
-  return key.includes(`/${documentId}.`) || key.includes(`/${documentId}/`);
+  const parts = key.split("/");
+  // Artifacts live under `<user>/<run>/<kind>/<documentId>[./]...` (index >= 3)
+  // or `extracts/<org>/<ext>/<kind>/<documentId>[./]...` (index >= 4).
+  // Never match segment 0 (`<user>` / `extracts`), segment 1 (`<run>` / `<org>`), or `<kind>`.
+  const startIdx = parts[0] === "extracts" ? 4 : 3;
+  for (let i = startIdx; i < parts.length; i += 1) {
+    const seg = parts[i] ?? "";
+    if (seg === documentId || seg.startsWith(`${documentId}.`)) return true;
+  }
+  return false;
 }
 
 /** Embedding artifact keys (`<user>/<run>/embeddings/<documentId>.json`) among deleted keys, as stored URIs. */
@@ -759,14 +768,34 @@ async function artifactKeys(
     select artifact_uri from document_run_stage_states
     where document_id = ${doc.id} and artifact_uri is not null
   `;
-  return await documentArtifactKeys(storage, {
+  const runOwnedByOrg = doc.run_id
+    ? (await sql<{ ok: boolean }[]>`
+        select (coalesce(r.org_id, p.org_id) = ${doc.org_id}) as ok
+        from project_runs r
+        left join projects p on p.id = r.project_id
+        where r.id = ${doc.run_id}
+      `)[0]?.ok === true
+    : false;
+  const rawCandidates = await documentArtifactKeys(storage, {
     documentId: doc.id,
     userId: doc.user_id,
-    runId: doc.run_id,
+    runId: runOwnedByOrg ? doc.run_id : null,
     sourceKey: doc.source_key,
     artifactUris: stageUris.map((row) => row.artifact_uri),
     deleteSource: deleteSources && !doc.source_shared,
   });
+  if (rawCandidates.length === 0) return [];
+  const orgId = doc.org_id?.trim() || null;
+  if (!orgId) return [];
+  const allowedRootsByOrg = await loadAllowedCleanupRootsByOrg(sql, [orgId]);
+  const allowedRoots = allowedRootsByOrg.get(orgId);
+  const orgChecked = rawCandidates.filter((k) => isDocumentCleanupKeyAllowedForOrg(k, orgId, allowedRoots));
+  if (orgChecked.length === 0) return [];
+  const foreign = await findForeignOwnedCleanupKeys(
+    sql,
+    orgChecked.map((key) => ({ key, orgId })),
+  );
+  return orgChecked.filter((k) => !foreign.has(k));
 }
 
 /** Storage keys of one document's artifacts; the raw source only when asked. */
@@ -1391,18 +1420,28 @@ async function reclaimReusedArtifacts(
     prefixOrgPairs.set(`${orgId}\u0000${owner.prefix}`, { prefix: owner.prefix, orgId });
   }
   const pairList = [...prefixOrgPairs.values()];
+  // Lock matching storage_cleanup_queue rows in stable primary-key order before updating so
+  // concurrent workers claiming overlapping inherited prefixes never deadlock (40P01).
   const queued = new Set(
     (await client<{ target: string; org_id: string }[]>`
+      with locked as materialized (
+        select q.id, q.target, q.org_id
+        from storage_cleanup_queue q
+        join unnest(
+          ${client.array(pairList.map((p) => p.prefix))}::text[],
+          ${client.array(pairList.map((p) => p.orgId))}::text[]
+        ) as t(target, org_id)
+          on q.target = t.target
+         and q.org_id = t.org_id
+        where q.kind = 'storage_prefix'
+        order by q.id asc
+        for update of q
+      )
       update storage_cleanup_queue q
       set not_before = least(q.not_before, now())
-      from unnest(
-        ${client.array(pairList.map((p) => p.prefix))}::text[],
-        ${client.array(pairList.map((p) => p.orgId))}::text[]
-      ) as t(target, org_id)
-      where q.kind = 'storage_prefix'
-        and q.target = t.target
-        and q.org_id = t.org_id
-      returning q.target, q.org_id
+      from locked
+      where q.id = locked.id
+      returning locked.target, locked.org_id
     `).map((row) => `${row.org_id}\u0000${row.target}`),
   );
   const keyOwnerOrg = new Map<string, string | null>();
@@ -1415,12 +1454,19 @@ async function reclaimReusedArtifacts(
     set.add(orgId);
     prefixesToList.set(prefix, set);
   }
+  const orphanedByPrefix = new Map<string, typeof orphaned>();
+  for (const owner of orphaned) {
+    const list = orphanedByPrefix.get(owner.prefix);
+    if (list) list.push(owner);
+    else orphanedByPrefix.set(owner.prefix, [owner]);
+  }
   for (const [prefix, allowedOrgsForPrefix] of prefixesToList) {
+    const prefixOwners = orphanedByPrefix.get(prefix) ?? [];
+    if (prefixOwners.length === 0) continue;
     const listed = await storage.listKeys({ prefix, maxKeys: 100_000 });
     for (const key of listed.keys) {
-      const matched = orphaned.filter(
+      const matched = prefixOwners.filter(
         (owner) =>
-          owner.prefix === prefix &&
           belongsToDocument(key, owner.documentId) &&
           allowedOrgsForPrefix.has([...owner.orgIds][0]!),
       );
@@ -1798,113 +1844,184 @@ async function loadAllowedCleanupRootsByOrg(
 }
 
 /**
- * Batch-verifies that no non-extract candidate cleanup key's second segment (`run_id` / `session_id`)
- * belongs to a DIFFERENT organization in `project_runs`, `upload_sessions`, `storage_cleanup_queue`,
- * `run_artifact_cleanup_queue`, `purged_source_keys`, or `documents`. Deduplicates `(orgId, seg2, prefix)`
- * so large batches pay one indexed probe per distinct run/session.
+ * Batch-verifies that no candidate cleanup key belongs to a DIFFERENT organization, checking:
+ *   1. Deduplicated `(orgId, seg2, prefix)` scopes across `project_runs`, `upload_sessions`,
+ *      `documents(run_id)`, `storage_cleanup_queue`, `run_artifact_cleanup_queue`, and `purged_source_keys`.
+ *   2. Key-level (`documents_norm_source_key_idx`, `documents_norm_parse_key_idx`) and embedded
+ *      `<docId>` (`documents(id)`) foreign ownership (protecting live detached foreign docs & assets).
  */
-async function findForeignOwnedCleanupKeys(
+export async function findForeignOwnedCleanupKeys(
   client: Sql<Record<string, unknown>>,
   entries: ReadonlyArray<{ key: string; orgId: string | null }>,
 ): Promise<Set<string>> {
   const foreignKeys = new Set<string>();
   const scopeToKeys = new Map<string, { orgId: string; seg2: string; prefix: string; keys: string[] }>();
+  const validEntries: Array<{ key: string; orgId: string; embeddedDocId: string | null }> = [];
   for (const { key, orgId } of entries) {
     if (!orgId) {
       foreignKeys.add(key);
       continue;
     }
     const parts = key.split("/");
-    if (parts[0] === "extracts") continue;
+    if (parts[0] === "extracts") {
+      const embedded = parts[4] ? (parts[4].split(".")[0] || null) : null;
+      validEntries.push({ key, orgId, embeddedDocId: embedded });
+      continue;
+    }
     const root = parts[0] ?? "";
     const seg2 = parts[1] ?? "";
     if (!root || !seg2) {
       foreignKeys.add(key);
       continue;
     }
+    const embedded = parts[3] ? (parts[3].split(".")[0] || null) : null;
+    validEntries.push({ key, orgId, embeddedDocId: embedded });
     const prefix = `${root}/${seg2}/`;
     const scopeId = `${orgId}\u0000${prefix}`;
     const existing = scopeToKeys.get(scopeId);
     if (existing) existing.keys.push(key);
     else scopeToKeys.set(scopeId, { orgId, seg2, prefix, keys: [key] });
   }
-  if (scopeToKeys.size === 0) return foreignKeys;
 
-  const scopes = [...scopeToKeys.values()];
-  const hasRacq = await tableExists(client, "run_artifact_cleanup_queue");
-  const hasPsk = await tableExists(client, "purged_source_keys");
-  const hasScq = await tableExists(client, "storage_cleanup_queue");
+  if (scopeToKeys.size > 0) {
+    const scopes = [...scopeToKeys.values()];
+    const hasRacq = await tableExists(client, "run_artifact_cleanup_queue");
+    const hasPsk = await tableExists(client, "purged_source_keys");
+    const hasScq = await tableExists(client, "storage_cleanup_queue");
 
-  const flagged = await client<{ scope_idx: number }[]>`
-    with scopes as (
-      select
-        idx::int as scope_idx,
-        t.org_id,
-        t.seg2,
-        t.prefix
-      from unnest(
-        ${client.array(scopes.map((s) => s.orgId))}::text[],
-        ${client.array(scopes.map((s) => s.seg2))}::text[],
-        ${client.array(scopes.map((s) => s.prefix))}::text[]
-      ) with ordinality as t(org_id, seg2, prefix, idx)
-    )
-    select s.scope_idx
-    from scopes s
-    where exists (
-        select 1
-        from project_runs r
-        left join projects p on p.id = r.project_id
-        where r.id = s.seg2
-          and coalesce(r.org_id, p.org_id) is not null
-          and coalesce(r.org_id, p.org_id) <> s.org_id
+    const flagged = await client<{ scope_idx: number }[]>`
+      with scopes as (
+        select
+          idx::int as scope_idx,
+          t.org_id,
+          t.seg2,
+          t.prefix
+        from unnest(
+          ${client.array(scopes.map((s) => s.orgId))}::text[],
+          ${client.array(scopes.map((s) => s.seg2))}::text[],
+          ${client.array(scopes.map((s) => s.prefix))}::text[]
+        ) with ordinality as t(org_id, seg2, prefix, idx)
       )
-      or exists (
-        select 1
-        from upload_sessions us
-        where us.id = s.seg2
-          and us.org_id is not null
-          and us.org_id <> s.org_id
+      select s.scope_idx
+      from scopes s
+      where exists (
+          select 1
+          from project_runs r
+          left join projects p on p.id = r.project_id
+          where r.id = s.seg2
+            and coalesce(r.org_id, p.org_id) is not null
+            and coalesce(r.org_id, p.org_id) <> s.org_id
+        )
+        or exists (
+          select 1
+          from upload_sessions us
+          where us.id = s.seg2
+            and us.org_id is not null
+            and us.org_id <> s.org_id
+        )
+        or exists (
+          select 1
+          from documents d
+          where d.run_id = s.seg2
+            and d.org_id is not null
+            and d.org_id <> s.org_id
+        )
+        or (
+          ${hasScq}::boolean
+          and exists (
+            select 1
+            from storage_cleanup_queue scq
+            where scq.kind = 'storage_prefix'
+              and scq.target = s.prefix
+              and (scq.org_id is null or scq.org_id <> s.org_id)
+          )
+        )
+        or (
+          ${hasRacq}::boolean
+          and exists (
+            select 1
+            from run_artifact_cleanup_queue racq
+            where racq.run_id = s.seg2
+              and racq.org_id <> s.org_id
+          )
+        )
+        or (
+          ${hasPsk}::boolean
+          and exists (
+            select 1
+            from purged_source_keys psk
+            where psk.source_run_id = s.seg2
+              and psk.org_id <> s.org_id
+          )
+        )
+    `;
+    for (const row of flagged) {
+      const scope = scopes[row.scope_idx - 1];
+      if (!scope) continue;
+      for (const k of scope.keys) foreignKeys.add(k);
+    }
+  }
+
+  // Key-level & embedded-<docId> indexed check for remaining candidates (protects live detached foreign docs/assets).
+  // Key-level source/parse checks apply only when `seg2` is NOT already positively owned by `org_id`
+  // (so a bogus cross-org document row cannot suppress an org from erasing its own run's retention keys).
+  const remaining = validEntries.filter((e) => !foreignKeys.has(e.key));
+  if (remaining.length > 0) {
+    const flaggedKeys = await client<{ k: string }[]>`
+      with candidates as (
+        select t.k, t.org_id, t.seg2, t.doc_id
+        from unnest(
+          ${client.array(remaining.map((e) => e.key))}::text[],
+          ${client.array(remaining.map((e) => e.orgId))}::text[],
+          ${client.array(remaining.map((e) => (e.key.startsWith("extracts/") ? null : (e.key.split("/")[1] || null))))}::text[],
+          ${client.array(remaining.map((e) => e.embeddedDocId))}::text[]
+        ) as t(k, org_id, seg2, doc_id)
+      ),
+      unverified_seg2 as (
+        select c.k, c.org_id
+        from candidates c
+        where c.seg2 is null
+           or (
+             not exists (
+               select 1 from project_runs sr
+               left join projects sp on sp.id = sr.project_id
+               where sr.id = c.seg2 and coalesce(sr.org_id, sp.org_id) = c.org_id
+             )
+             and not exists (
+               select 1 from upload_sessions sus
+               where sus.id = c.seg2 and sus.org_id = c.org_id
+             )
+           )
       )
-      or exists (
-        select 1
+      select distinct u.k
+      from unverified_seg2 u
+      cross join lateral (
+        select d.org_id
         from documents d
-        where d.run_id = s.seg2
-          and d.org_id is not null
-          and d.org_id <> s.org_id
-      )
-      or (
-        ${hasScq}::boolean
-        and exists (
-          select 1
-          from storage_cleanup_queue scq
-          where scq.kind = 'storage_prefix'
-            and scq.target = s.prefix
-            and (scq.org_id is null or scq.org_id <> s.org_id)
-        )
-      )
-      or (
-        ${hasRacq}::boolean
-        and exists (
-          select 1
-          from run_artifact_cleanup_queue racq
-          where racq.run_id = s.seg2
-            and racq.org_id <> s.org_id
-        )
-      )
-      or (
-        ${hasPsk}::boolean
-        and exists (
-          select 1
-          from purged_source_keys psk
-          where psk.source_run_id = s.seg2
-            and psk.org_id <> s.org_id
-        )
-      )
-  `;
-  for (const row of flagged) {
-    const scope = scopes[row.scope_idx - 1];
-    if (!scope) continue;
-    for (const k of scope.keys) foreignKeys.add(k);
+        where public.docslurp_normalize_storage_key(d.source_key) = u.k
+        offset 0
+      ) d
+      where d.org_id is not null and d.org_id <> u.org_id
+      union
+      select distinct u.k
+      from unverified_seg2 u
+      cross join lateral (
+        select d.org_id
+        from documents d
+        where d.parse_source_key is not null
+          and public.docslurp_normalize_storage_key(d.parse_source_key) = u.k
+        offset 0
+      ) d
+      where d.org_id is not null and d.org_id <> u.org_id
+      union
+      select distinct c.k
+      from candidates c
+      join documents d on d.id = c.doc_id
+      where c.doc_id is not null
+        and d.org_id is not null
+        and d.org_id <> c.org_id
+    `;
+    for (const row of flaggedKeys) foreignKeys.add(row.k);
   }
   return foreignKeys;
 }
@@ -2313,13 +2430,15 @@ export async function findLiveOwnedStorageKeys(
     }
   }
 
-  // 6. Temporary hold: unpurged creation manifests (hash-joined without `&&` pairwise array scan).
+  // 6. Temporary hold: unpurged creation manifests (hash-joined without `&&` pairwise array scan),
+  //    scoped to the key's owning org so another org's run cannot indefinitely defer retention erasure.
   const liveCreationRefs = await client<{ k: string }[]>`
     with target_keys as (
-      select unnest(${normalizedKeysArr}::text[]) as k
+      select t.k, t.owner_org_id
+      from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
     ),
     live_creation_keys as (
-      select public.docslurp_normalize_storage_key_for_bucket(ck.val, ${bucket}) as k
+      select cr.org_id, public.docslurp_normalize_storage_key_for_bucket(ck.val, ${bucket}) as k
       from project_runs cr
       cross join lateral unnest(cr.creation_source_keys) as ck(val)
       where (${excludeRunId}::text is null or cr.id is distinct from ${excludeRunId}::text)
@@ -2328,7 +2447,9 @@ export async function findLiveOwnedStorageKeys(
     )
     select distinct tk.k
     from live_creation_keys lc
-    join target_keys tk on tk.k = lc.k
+    join target_keys tk
+      on tk.k = lc.k
+     and (tk.owner_org_id is null or lc.org_id = tk.owner_org_id or lc.org_id is null)
   `;
   for (const r of liveCreationRefs) {
     if (!durableProtectedKeys.has(r.k)) temporaryHeldKeys.add(r.k);
@@ -2415,17 +2536,24 @@ export async function drainRunArtifactCleanupQueue(
         }
 
         if (pendingKeys.length > 0) {
-          const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
-            bucket: storage.bucket,
-            rawKeys: pendingKeys,
-            artifactUris: [],
-            excludeRunId: null,
-            ownerOrgId: row.org_id,
-          });
-          const toDelete = pendingKeys.filter(
+          const foreignPending = await findForeignOwnedCleanupKeys(
+            client,
+            pendingKeys.map((key) => ({ key, orgId: row.org_id })),
+          );
+          const safePending = pendingKeys.filter((key) => !foreignPending.has(key));
+          const { durableProtectedKeys, temporaryHeldKeys } = safePending.length > 0
+            ? await findLiveOwnedStorageKeys(client, {
+                bucket: storage.bucket,
+                rawKeys: safePending,
+                artifactUris: [],
+                excludeRunId: null,
+                ownerOrgId: row.org_id,
+              })
+            : { durableProtectedKeys: new Set<string>(), temporaryHeldKeys: new Set<string>() };
+          const toDelete = safePending.filter(
             (key) => !durableProtectedKeys.has(key) && !temporaryHeldKeys.has(key),
           );
-          const stillHeld = pendingKeys.filter(
+          const stillHeld = safePending.filter(
             (key) => !durableProtectedKeys.has(key) && temporaryHeldKeys.has(key),
           );
 
