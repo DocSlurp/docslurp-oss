@@ -221,12 +221,14 @@ commands use the "default" project: your organization's default project.
 the same project. Uploads and URL ingests into a name that matches no project create
 it with that name (and --template, if given); other commands answer project not found.
 --new-project (or --template alone) uploads into a fresh self-titled project.
+Chat --tier values are fastest (Standard), balanced (Balanced) and smart (Reasoning).
+Search --mode deep selects Deep Search.
 --quality sets the extraction option for the upload (default: the project's, native unless changed):
-native reads the text layer and structure of digital files (PDF text, Office, HTML) and keeps scans
+native (Text Extraction) reads the text layer and structure of digital files (PDF text, Office, HTML) and keeps scans
 and images as page images, not read (lowest price); ocr is OCR with smart escalation: digital pages
 are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a
 second read (hosted DocSlurp: up to 25 per document; self-hosted: needs DOCSLURP_TABLE_REGION_READS=on);
-for tables, charts or math in image files, choose vision, which sends every page that needs a read
+for tables, charts or math in image files, choose vision (Vision Parsing), which sends every page that needs a read
 (scans, images, hard math, layouts or fonts) to a vision model. Prices: https://docslurp.io/pricing
 (fastest, auto and smartest still work as native, ocr and vision; balanced, smart, fast and good are
 deprecated. --no-read-scans is deprecated: with ocr or auto it sends native.)
@@ -235,7 +237,7 @@ deployment's default, figures): none; figures keeps PDF figures as files; charts
 charts that carry their own data (Office charts, embedded chart specs, vector graphics) at no
 charge; charts-ai also reads other charts with AI, billed per chart read. upload --estimate and
 estimate price it. --chart-export off|free|models and --no-figures are deprecated aliases.
-smartest and charts-ai above the project's setting need project editor rights (or a key with
+vision and charts-ai above the project's setting need project editor rights (or a key with
 the pipeline:billed-features scope).
 --estimate prints the work estimate (pages, documents, credits, time) for the operation and exits without doing it.
 Mutations that queue background work print their job; follow it with docslurp jobs watch <jobId>.

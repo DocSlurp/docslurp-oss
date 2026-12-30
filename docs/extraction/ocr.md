@@ -300,7 +300,7 @@ every eligible run, whatever vision model a project configured.
   drawn-content and table-rescue pages, page-router groups and cascade legs, raster uploads, documents without triage,
   `local-only` and `strict-privacy` projects keep the hosted route. A run without an organization sends nothing. So does
   a cost-capped run (`maxCostCents`), which reads one page per admission on the hosted route, and a run whose ladder
-  forbids vision (Fastest, or quality `fast`): no reader stands in for a vision read such a run never makes.
+  forbids vision (Text Extraction, or quality `fast`): no reader stands in for a vision read such a run never makes.
 - The reader must declare where it processes pages (`hostCountry`) and the country of the company that operates its VMs
   by ownership and jurisdiction (`operatorCountry`), both ISO 3166-1 alpha-2, and the organization's provider-region
   policy must admit both: China (`CN`, `HK`, `MO`) needs `allowChinaProviders`, and a reader missing either is never used
