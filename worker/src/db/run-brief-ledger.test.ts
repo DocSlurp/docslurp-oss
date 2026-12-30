@@ -20,7 +20,12 @@ import {
 } from "./run-brief-ledger.js";
 import { PostgresDocumentContent } from "./document-content.js";
 import { Maintenance } from "./maintenance.js";
-import { drainDocumentCleanupQueue, drainStorageCleanupQueue, purgeSupersededDocuments } from "./superseded-purge.js";
+import {
+  drainDocumentCleanupQueue,
+  drainRunArtifactCleanupQueue,
+  drainStorageCleanupQueue,
+  purgeSupersededDocuments,
+} from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
 import { createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
@@ -2337,59 +2342,123 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
 
     // 7c. Adversarial R13-B1 & R13-B2:
     //     - 3-step Org-2 bounce cannot revive Org 1's purged_source_keys entry (live_doc is org-scoped).
-    //     - Org 1 blocked doc cannot DoS Org 2 ingestion (purged_matches is org-scoped).
-    //     - docslurp_app DELETE FROM projects cascade does NOT wipe Org 2 or sibling project purged_source_keys!
-    await sql`
-      insert into projects (id, org_id, user_id, name)
-      values ('p14_disp', 'o1', 'u1', 'Disposable Project')
-    `;
+    // 7c. Adversarial R14-B1, R14-B2, R14-B3, R14-M1 & Architect R14:
+    //     - Worker inserting Org 1's key into Org 2 fails immediately (55000, R14-B3), and even if an
+    //       owner-seeded Org 2 row references Org 1's key, Org 1 revival still fails (23514) AND Org 1's
+    //       run_artifact_cleanup_queue still deletes Org 1's S3 key!
+    //     - Direct worker document_cleanup_queue insert rejects spoofed user_id (55000, R14-B1) while
+    //       accepting legacy null-org vector-only rows matching d (Architect R14).
+    //     - Adding a vector-only or foreign-user row cannot widen another row's allowed cleanup roots.
+    //     - Shared user `u_shared` belonging to Org 1 + owning Org 2 run/in-flight prefix cannot delete
+    //       Org 2 objects or expire Org 2's storage_cleanup_queue grace window (R14-B2).
+    //     - Mixed-case `Extracts/...` is rejected (R14-M1).
     await sql`
       insert into purged_source_keys (normalized_key, org_id, project_id)
-      values
-        ('u1/r14_bounce/raw/secret.pdf', 'o1', 'p12_ret'),
-        ('u2/r14_keep/raw/o2.pdf', 'o2', 'p2')
+      values ('u1/r14_bounce/raw/secret.pdf', 'o1', 'p12_ret')
     `;
-    await sql`
-      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-      values ('d14_disp', 'o1', 'u1', 'p14_disp', null, 'o2.pdf', 'application/pdf', 'u2/r14_keep/raw/o2.pdf', 'completed', 1)
-    `;
-    await sql.begin(async (tx) => {
-      await tx`set local role docslurp_app`;
-      await tx`delete from projects where id = 'p14_disp'`;
-    });
-    const survivingPsk = await sql<{ normalized_key: string; org_id: string }[]>`
-      select normalized_key, org_id from purged_source_keys
-      where normalized_key in ('u1/r14_bounce/raw/secret.pdf', 'u2/r14_keep/raw/o2.pdf')
-      order by org_id asc
-    `;
-    expect(survivingPsk).toEqual([
-      { normalized_key: "u1/r14_bounce/raw/secret.pdf", org_id: "o1" },
-      { normalized_key: "u2/r14_keep/raw/o2.pdf", org_id: "o2" },
-    ]);
+
+    // R14-B3: Worker inserting Org 1's key into Org 2 is blocked at INSERT (55000).
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
-      // Insert Org 1's key into Org 2 (dummy bounce), then attempt to revive in Org 1 -> MUST FAIL (23514)!
-      await tx`
-        insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-        values ('d14_o2_bounce', 'o2', 'u2', 'p2', 'r_other', 'secret.pdf', 'application/pdf', 'u1/r14_bounce/raw/secret.pdf', 'completed', 1)
-      `;
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d14_o1_revive', 'o1', 'u1', 'p12_ret', 'r12_live', 'secret.pdf', 'application/pdf', 'u1/r14_bounce/raw/secret.pdf', 'completed', 1)
+          values ('d14_o2_bounce', 'o2', 'u2', 'p2', 'r_other', 'secret.pdf', 'application/pdf', 'u1/r14_bounce/raw/secret.pdf', 'completed', 1)
         `),
-      ).rejects.toMatchObject({ code: "23514" });
-      await tx`delete from documents where id = 'd14_o2_bounce'`;
-      // Direct worker INSERT into document_cleanup_queue with delete_source = true or artifact_uris -> 55000!
+      ).rejects.toMatchObject({ code: "55000" });
+      // Direct worker INSERT into document_cleanup_queue with delete_source = true or spoofed user_id -> 55000!
       await expect(
         tx.savepoint((sp) => sp`
           insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
           values ('d14_forged', 'o1', 'p1', 'u1', null, 'exports/o2/exp_1/bundle.zip', true, false, '[]'::jsonb, '{}', '{}', now())
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+          values ('d1', 'o1', 'p1', 'u2', 'r1', null, false, false, '[]'::jsonb, '{}', '{}', now())
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
     });
 
-    // 7d. Adversarial R13-B3: cleanDeletedDocuments rejects reserved prefixes, foreign-org roots, AND null-org upload_cleanup_owners!
+    // R14-B3 Layer 2: Even if an owner-seeded Org 2 doc references Org 1's retention-purged key,
+    // Org 1 revival still fails (23514) AND Org 1's run_artifact_cleanup_queue still deletes Org 1's S3 key!
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r15_o1_ret', 'o1', 'u1', 'p12_ret', 'ingest', 'completed', 'completed', 'gen-15')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d15_o1_ret', 'o1', 'u1', 'p12_ret', 'r15_o1_ret', 'mvidia-secret.pdf', 'application/pdf', 'u1/r15_o1_ret/raw/mvidia-secret.pdf', 'completed', 1)
+    `;
+    await sql`
+      update project_runs set artifacts_purged_at = now() where id = 'r15_o1_ret'
+    `;
+    await sql`
+      insert into run_artifact_cleanup_queue (org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, not_before)
+      values ('o1', 'p12_ret', 'r15_o1_ret', 'b', array['u1/r15_o1_ret/raw/mvidia-secret.pdf'], array['u1/r15_o1_ret/raw/mvidia-secret.pdf'], now())
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d15_o2_seeded', 'o2', 'u2', 'p2', 'r_other', 'mvidia-secret.pdf', 'application/pdf', 'u1/r15_o1_ret/raw/mvidia-secret.pdf', 'completed', 1)
+    `;
+    const r15RetDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainRunArtifactCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r15RetDeleted.push(...keys); },
+        },
+        { batchSize: 10 },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r15RetDeleted).toContain("u1/r15_o1_ret/raw/mvidia-secret.pdf");
+    await sql`delete from documents where id = 'd15_o2_seeded'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd15_o2_seeded'`;
+
+    // Architect R14: Legacy document with d.org_id IS NULL and vector-only cleanup insert as docslurp_worker succeeds!
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d15_legacy_nullorg', null, 'u1', 'p1', null, 'legacy.pdf', 'application/pdf', 'u1/r_leg/raw/legacy.pdf', 'completed', 1)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`
+        insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key, delete_source, vector_targets)
+        select d.id, coalesce(d.org_id, ''), d.user_id, d.project_id, d.run_id, d.source_key, false, '[]'::jsonb
+        from documents d
+        where d.id = 'd15_legacy_nullorg'
+      `;
+    });
+    await sql`delete from document_cleanup_queue where document_id = 'd15_legacy_nullorg'`;
+    await sql`delete from documents where id = 'd15_legacy_nullorg'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd15_legacy_nullorg'`;
+
+    // 7d. Adversarial R13-B3, R14-B1, R14-B2 & R14-M1:
+    //     - Reserved prefixes, mixed-case `Extracts/`, foreign-org roots, null-org upload_cleanup_owners,
+    //       batch user_id widening, AND shared-user (`u_shared`) Org 2 keys/grace windows all stay protected!
+    await sql`
+      insert into "user" (id, name, email)
+      values ('u_shared', 'Shared User', 'shared@mvidia.example')
+      on conflict (id) do nothing
+    `;
+    await sql`
+      insert into projects (id, org_id, user_id, name)
+      values ('p15_shared_o1', 'o1', 'u_shared', 'Shared User O1 Project')
+    `;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r15_o2_shared', 'o2', 'u_shared', 'p2', 'ingest', 'completed', 'completed', 'gen-s2')
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values ('storage_prefix', 'o2', 'u_shared/r15_o2_inflight/', '{}'::jsonb, '{}', 'run_deleted', now() + interval '15 minutes')
+    `;
     await sql`
       insert into upload_cleanup_owners (original_key, sealed_key, org_id)
       values ('u1/s14_null/raw/orig.pdf', 'u1/s14_null/raw/sealed-nullorg.pdf', null)
@@ -2399,7 +2468,10 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       values
         ('d14_res_exp', 'o1', 'p1', 'u1', null, 'exports/o2/exp_1/bundle.zip', true, false, '[]'::jsonb, '{}', '{}', now()),
         ('d14_res_ldb', 'o1', 'p1', 'u1', null, 'lancedb/o2/p2/chunks.lance/_versions/1.manifest', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d15_mixed_ext', 'o1', 'p1', 'u1', null, 'Extracts/o1/ext_00000000000000000000000000000000/d_x.json', true, false, '[]'::jsonb, '{}', '{}', now()),
         ('d14_xorg_u2', 'o1', 'p1', 'u1', null, 'u2/r_o2/raw/victim.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d15_poison_uid', 'o1', 'p1', 'u2', null, null, false, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d15_shared_o2', 'o1', 'p1', 'u1', null, 'u_shared/r15_o2_shared/raw/secret.pdf', true, false, '[]'::jsonb, array['s3://b/u_shared/r15_o2_inflight/extracts/d_gone.json'], '{}', now()),
         ('d14_nullorg_uco', 'o1', 'p1', 'u1', null, 'u1/s14_null/raw/sealed-nullorg.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
         ('d14_ok_o1', 'o1', 'p1', 'u1', null, 'u1/r14_ok/raw/allowed.pdf', true, false, '[]'::jsonb, '{}', '{}', now())
     `;
@@ -2421,8 +2493,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(r14DocDeleted).toContain("u1/r14_ok/raw/allowed.pdf");
     expect(r14DocDeleted).not.toContain("exports/o2/exp_1/bundle.zip");
     expect(r14DocDeleted).not.toContain("lancedb/o2/p2/chunks.lance/_versions/1.manifest");
+    expect(r14DocDeleted).not.toContain("Extracts/o1/ext_00000000000000000000000000000000/d_x.json");
     expect(r14DocDeleted).not.toContain("u2/r_o2/raw/victim.pdf");
+    expect(r14DocDeleted).not.toContain("u_shared/r15_o2_shared/raw/secret.pdf");
     expect(r14DocDeleted).not.toContain("u1/s14_null/raw/sealed-nullorg.pdf");
+    const [o2Grace] = await sql<{ due_now: boolean }[]>`
+      select (not_before <= now()) as due_now
+      from storage_cleanup_queue
+      where kind = 'storage_prefix' and org_id = 'o2' and target = 'u_shared/r15_o2_inflight/'
+    `;
+    expect(o2Grace?.due_now).toBe(false);
+    await sql`delete from storage_cleanup_queue where target = 'u_shared/r15_o2_inflight/'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {
@@ -2491,6 +2572,40 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         estimated_max_provider_cents: "0.3000",
         status: "dispatched",
       },
+    ]);
+  }, 60_000);
+
+  it("preserves cross-org and sibling-project purged_source_keys on docslurp_app DELETE FROM projects under real session identity", async () => {
+    await sql`
+      insert into projects (id, org_id, user_id, name)
+      values
+        ('p14_disp', 'o1', 'u1', 'Disposable Project'),
+        ('p14_sib', 'o1', 'u1', 'Sibling Project')
+    `;
+    await sql`
+      insert into purged_source_keys (normalized_key, org_id, project_id)
+      values
+        ('u1/r14_sib/raw/keep.pdf', 'o1', 'p14_sib'),
+        ('u2/r14_keep/raw/o2.pdf', 'o2', 'p2')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d14_disp', 'o1', 'u1', 'p14_disp', null, 'o2.pdf', 'application/pdf', 'u2/r14_keep/raw/o2.pdf', 'completed', 1)
+    `;
+    // Run last: PGlite retains session_user after SET LOCAL SESSION AUTHORIZATION, matching a real docslurp_app login.
+    await sql.begin(async (tx) => {
+      await tx`set local session authorization docslurp_app`;
+      await tx`delete from projects where id = 'p14_disp'`;
+    });
+    const survivingPsk = await sql<{ normalized_key: string; org_id: string }[]>`
+      select normalized_key, org_id from purged_source_keys
+      where normalized_key in ('u1/r14_bounce/raw/secret.pdf', 'u1/r14_sib/raw/keep.pdf', 'u2/r14_keep/raw/o2.pdf')
+      order by org_id asc, normalized_key asc
+    `;
+    expect(survivingPsk).toEqual([
+      { normalized_key: "u1/r14_bounce/raw/secret.pdf", org_id: "o1" },
+      { normalized_key: "u1/r14_sib/raw/keep.pdf", org_id: "o1" },
+      { normalized_key: "u2/r14_keep/raw/o2.pdf", org_id: "o2" },
     ]);
   }, 60_000);
 });

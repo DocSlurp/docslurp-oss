@@ -460,6 +460,11 @@ export async function recordPostScanRunBriefCandidates(
         coalesce(anc.source_materialization_blocked, false) as anc_blocked,
         anc_run.id as anc_run_id,
         (
+          jsonb_typeof(anc.metadata) = 'object'
+          and jsonb_typeof(anc.metadata->'pii') = 'object'
+          and anc.metadata->'pii'->'scanPending' = 'true'::jsonb
+        ) as anc_pii_scan_pending,
+        (
           anc_run.id is not null
           and jsonb_typeof(anc_run.pipeline) = 'object'
           and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
@@ -633,9 +638,7 @@ export async function recordPostScanRunBriefCandidates(
       from ancestor_docs ad
       cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
       where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
-        and jsonb_typeof(ad.anc_metadata) = 'object'
-        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-        and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+        and ad.anc_pii_scan_pending
         and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
         and jsonb_typeof(sp) = 'number'
         and sp::text ~ '^[1-9][0-9]{0,8}$'
@@ -657,12 +660,11 @@ export async function recordPostScanRunBriefCandidates(
       join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
+        and (ad.anc_pii_scan_pending or coalesce(ad.anc_indexing_mode, 'full') <> 'full')
         and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
         and (
           (
-            jsonb_typeof(ad.anc_metadata) = 'object'
-            and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-            and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+            ad.anc_pii_scan_pending
             and not exists (
               select 1
               from ancestor_deferred_scanned_pages adsp
@@ -874,6 +876,11 @@ export async function recordReusedRunBriefCandidates(
         coalesce(anc.source_materialization_blocked, false) as anc_blocked,
         anc_run.id as anc_run_id,
         (
+          jsonb_typeof(anc.metadata) = 'object'
+          and jsonb_typeof(anc.metadata->'pii') = 'object'
+          and anc.metadata->'pii'->'scanPending' = 'true'::jsonb
+        ) as anc_pii_scan_pending,
+        (
           anc_run.id is not null
           and jsonb_typeof(anc_run.pipeline) = 'object'
           and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
@@ -1044,9 +1051,7 @@ export async function recordReusedRunBriefCandidates(
       from ancestor_docs ad
       cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
       where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
-        and jsonb_typeof(ad.anc_metadata) = 'object'
-        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-        and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+        and ad.anc_pii_scan_pending
         and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
         and jsonb_typeof(sp) = 'number'
         and sp::text ~ '^[1-9][0-9]{0,8}$'
@@ -1068,12 +1073,11 @@ export async function recordReusedRunBriefCandidates(
       join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
+        and (ad.anc_pii_scan_pending or coalesce(ad.anc_indexing_mode, 'full') <> 'full')
         and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
         and (
           (
-            jsonb_typeof(ad.anc_metadata) = 'object'
-            and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-            and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+            ad.anc_pii_scan_pending
             and not exists (
               select 1
               from ancestor_deferred_scanned_pages adsp
