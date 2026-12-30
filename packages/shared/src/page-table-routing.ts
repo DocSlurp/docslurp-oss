@@ -225,7 +225,7 @@ function isListAsTable(table: Pick<PipeTable, "header" | "body">): boolean {
   return rows.length >= 3 && table.header.length >= 2 && rows.every((cells) => BULLET_CELL.test(cells[0] ?? ""));
 }
 
-export interface TableRepairs { mergedHeaders: number; listsRestored: number; expandedGroupedColumns?: number }
+export interface TableRepairs { mergedHeaders: number; listsRestored: number; expandedGroupedColumns?: number; joinedRows?: number; restoredProse?: number }
 
 /**
  * An HTML table in one page's Markdown (Doppler's `--html` output, which the VM guest emits): its character span and its
@@ -296,7 +296,7 @@ export function escapeMarkdownCellText(value: string): string {
 export function scanPageTables(page: string): HtmlTableScan {
   assertTableScanAllowed();
   const tables: ScannedHtmlTable[] = page.length > TABLE_SCAN_MAX_PAGE_CHARS ? [] : htmlElements(page, ["table"]).map((table) => {
-    let simple = true;
+    let simple = !/<(?:caption|tfoot)\b/i.test(table.inner);
     const rows = htmlElements(table.inner, ["tr"]).map((row) => htmlElements(row.inner, ["td", "th"]).map((cell) => {
       if (/\b(?:colspan|rowspan)\s*=/i.test(cell.attributes) || /<(?!br\s*\/?>)[a-z]/i.test(cell.inner)) simple = false;
       return htmlText(cell.inner);
@@ -380,6 +380,66 @@ function expandGroupedNumericColumn(table: HtmlTable): string | null {
   return `<table>\n<thead>\n${htmlRow(header, "th")}\n</thead>\n<tbody>\n${body.join("\n")}\n</tbody>\n</table>`;
 }
 
+// Only join physical lines with independent continuation evidence in multiple columns.
+// A missing row label alone is common in legitimate groups of measurements.
+function joinWrappedRows({ header, body }: HtmlTable): string[][] | null {
+  if (header.length < 3 || body.length < 4 || !header.slice(1).every(Boolean)) return null;
+  const rows: string[][] = [];
+  let groups = 0;
+  let depth = 0;
+  for (const cells of body) {
+    if (cells.length !== header.length) return null;
+    if (cells[0]) {
+      rows.push([...cells]);
+      depth = 0;
+      continue;
+    }
+    const previous = rows.at(-1);
+    // Bound work on the growing strings, even for thousands of tiny physical lines.
+    if (!previous || ++depth > 8) return null;
+    let unfinished = false;
+    let evidence = 0;
+    for (let i = 1; i < cells.length; i++) {
+      const value = cells[i]!;
+      if (!value) continue;
+      const before = previous[i]!;
+      if (!/^\p{Ll}/u.test(value) || !/\s/u.test(before) || !/\p{L}$/u.test(before)
+          || /\p{N}/u.test(value + before)) return null;
+      // Lowercase product options can be separate rows. Require a dangling connective too.
+      if (/\b(?:the|a|an|of|for|to|and|or|with|from|in|inside|on|by|at)$/i.test(before)
+          || /^(?:from|with|of|for|and|or|to)\s/.test(value)) unfinished = true;
+      previous[i] = before + " " + value;
+      evidence++;
+    }
+    if (evidence < 2 || !unfinished) return null;
+    if (depth === 1) groups++;
+  }
+  return groups >= 2 ? rows : null;
+}
+
+// Sparse margin headings with long paragraphs wrapped onto otherwise unlabelled lines.
+function marginProse(table: HtmlTable): string | null {
+  const rows = [table.header, ...table.body];
+  if (rows.length < 6 || !rows[0]![0] || rows.some(row => row.length !== 2)) return null;
+  const lines: string[] = [];
+  let headings = 0;
+  let wraps = 0;
+  let previous = "";
+  for (const row of rows) {
+    const label = row[0]!;
+    const text = row[1]!;
+    if (text.split(" ").length < 4 || !/\p{L}/u.test(text)) return null;
+    if (label) {
+      if (label.length > 60 || !/\p{L}/u.test(label)) return null;
+      lines.push(escapeMarkdownCellText(label));
+      headings++;
+    } else if (/\p{L}$/u.test(previous) && /^\p{Ll}/u.test(text)) wraps++;
+    lines.push(escapeMarkdownCellText(text));
+    previous = text;
+  }
+  return headings >= 2 && wraps >= rows.length * 0.6 ? lines.join("\n") : null;
+}
+
 /**
  * Structural repairs of a born-digital PDF's tables, from the extractor's own Markdown (no model reads the page): a two-line
  * header Doppler split becomes one header row (`Revenue Q1`, `Revenue Q2`, ...); a bulleted or numbered list it laid out
@@ -410,7 +470,15 @@ export function repairMarkdownTables(markdown: string, scanFor: ScanFor = localS
         repairs.listsRestored += 1;
       } else {
         const header = mergedTwoLineHeader(table);
-        if (header) {
+        const joined = joinWrappedRows(table);
+        const prose = marginProse(table);
+        if (prose !== null) {
+          replacement = prose;
+          repairs.restoredProse = (repairs.restoredProse ?? 0) + 1;
+        } else if (joined) {
+          replacement = `<table>\n<thead>\n${htmlRow(table.header, "th")}\n</thead>\n<tbody>\n${joined.map(row => htmlRow(row, "td")).join("\n")}\n</tbody>\n</table>`;
+          repairs.joinedRows = (repairs.joinedRows ?? 0) + table.body.length - joined.length;
+        } else if (header) {
           replacement = `<table>\n<thead>\n${htmlRow(header, "th")}\n</thead>\n<tbody>\n${table.body.slice(1).map((cells) => htmlRow(cells, "td")).join("\n")}\n</tbody>\n</table>`;
           repairs.mergedHeaders += 1;
         } else {

@@ -709,3 +709,12 @@ describe("native table reconciliation safeguards", () => {
     expect(selectBornDigitalTableRegion(rotated, "<table><tr><td>SKU</td><td>Qty</td></tr></table>", { textTables: true, aligned: true })?.source).toBe("text");
   });
 });
+
+it.each(["Preliminary", "2025", "MVIDIA"])("retains an adjacent note with an unmatched qualifier %s", qualifier => {
+  const native = "<table><tr><td>GPU</td><td>40</td></tr><tr><td>Jacket</td><td>20</td></tr></table>";
+  const read = native.replace("<table>", "<table><tr><th>MVIDIA shipping</th><th>manifest totals</th></tr>");
+  const note = qualifier + " MVIDIA shipping manifest totals";
+  const result = replaceTextLayerTables(note + "\n" + native, read);
+  expect(result).toContain(note);
+  expect(result).toContain(read);
+});

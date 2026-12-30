@@ -333,3 +333,42 @@ describe("tables that leaked out of the extracted tables (authored pages)", () =
     }
   });
 });
+
+describe("physical line repairs", () => {
+  const grid = (rows: string[][]) => "<table>" + rows.map(row =>
+    "<tr>" + row.map(cell => "<td>" + cell + "</td>").join("") + "</tr>").join("") + "</table>";
+  const wrapped = [
+    ["MVIDIA", "Packaging", "Shipping"],
+    ["GPU", "Place units inside", "Keep away from"], ["", "a sealed box", "salt water"],
+    ["Jacket", "Protect the leather", "Use the original"], ["", "from &lt;dust&gt;", "shipping box"],
+  ];
+  it("joins repeated parallel wraps, escaping decoded text and preserving page boundaries", () => {
+    const page = grid(wrapped);
+    const out = repairMarkdownTables("a\f" + page + "\fb");
+    expect(out.repairs.joinedRows).toBe(2);
+    expect(out.markdown).toContain("Protect the leather from &lt;dust&gt;");
+    expect(out.markdown.split("\f")).toEqual(["a", expect.stringContaining("Keep away from salt water"), "b"]);
+    expect(repairMarkdownTables(out.markdown).markdown).toBe(out.markdown);
+    for (const input of [page.replace("salt water", "42 kg"), page.replace("salt water", ""),
+      page.replace("<table>", "<table><caption>Shipping</caption>"), page.replace("<td>", '<td rowspan="2">')]) {
+      expect(repairMarkdownTables(input).markdown).toBe(input);
+    }
+  });
+  it("leaves long runs and grouped shipping options intact", () => {
+    const options = grid([wrapped[0]!, ...["GPU", "Jacket"].flatMap(label =>
+      [[label, "standard shipping", "sealed cartons"], ["", "express shipping", "padded cartons"]])]);
+    const long = grid([...wrapped, ...Array.from({ length: 500 }, () => ["", "with a", "with the"])]);
+    for (const input of [long, options]) expect(repairMarkdownTables(input).markdown).toBe(input);
+  });
+  it("recovers margin prose without turning decoded text into markup", () => {
+    const page = grid(["GPU", "Leather"].flatMap(label => [[label, "Every MVIDIA shipment must include"],
+      ["", "a copy of the manifest"], ["", "inside the &lt;box&gt; at dispatch."]]));
+    const out = repairMarkdownTables(page);
+    expect(out.repairs.restoredProse).toBe(1);
+    expect(out.markdown).toContain("inside the &lt;box&gt;");
+    expect(out.markdown).not.toContain("<table>");
+    expect(repairMarkdownTables(page, () => null).markdown).toBe(page);
+    const amounts = page.replace("a copy of the manifest", "$320");
+    expect(repairMarkdownTables(amounts).markdown).toBe(amounts);
+  });
+});
