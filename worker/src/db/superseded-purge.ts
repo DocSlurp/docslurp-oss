@@ -1124,17 +1124,36 @@ async function cleanDeletedDocuments(
     await deleteVectorRows({ uri: location.uri, table: location.table, documentIds: [...documentIds], purgeHistory: true });
   }
 
-  const keysByOrg = new Map<string, Set<string>>();
-  const addKeyForOrg = (orgId: string | null | undefined, key: string) => {
-    const orgKey = orgId?.trim() ?? "";
-    let set = keysByOrg.get(orgKey);
-    if (!set) {
-      set = new Set<string>();
-      keysByOrg.set(orgKey, set);
+  // Load allowed root segments per distinct org in the batch in ONE batched query, and verify every
+  // candidate key passes segment safety, reserved-namespace exclusion (lancedb/system/exports),
+  // and org-scoped root / extract ownership before any storage delete.
+  const distinctOrgs = [...new Set(rows.map((r) => r.org_id?.trim()).filter((v): v is string => Boolean(v)))];
+  const allowedRootsByOrg = await loadAllowedCleanupRootsByOrg(client, distinctOrgs);
+  for (const row of rows) {
+    const orgId = row.org_id?.trim();
+    if (!orgId) continue;
+    const roots = allowedRootsByOrg.get(orgId) ?? new Set<string>([orgId]);
+    if (row.user_id?.trim()) roots.add(row.user_id.trim());
+    allowedRootsByOrg.set(orgId, roots);
+  }
+
+  // Track originating org per normalized key (null = missing or conflicting orgs -> fail closed in step 5c).
+  const keyOwnerOrg = new Map<string, string | null>();
+  const allCandidateKeys = new Set<string>();
+  const addKeyForOrg = (orgId: string | null | undefined, rawKey: string) => {
+    const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
+    const trimmedOrg = orgId?.trim() || null;
+    if (!norm || !isDocumentCleanupKeyAllowedForOrg(norm, trimmedOrg, trimmedOrg ? allowedRootsByOrg.get(trimmedOrg) : undefined)) {
+      return;
     }
-    set.add(key);
+    allCandidateKeys.add(norm);
+    if (!keyOwnerOrg.has(norm)) {
+      keyOwnerOrg.set(norm, trimmedOrg);
+    } else if (keyOwnerOrg.get(norm) !== trimmedOrg) {
+      keyOwnerOrg.set(norm, null);
+    }
   };
-  const foreignUrisByOrg = new Map<string, { uri: string; orgId: string | null }>();
+  const foreignUrisByOrg = new Map<string, { uri: string; orgId: string | null; userId: string | null }>();
   for (const row of rows) {
     for (const uri of row.artifact_uris) {
       // Dedup copies and partial reprocesses inherit another document's
@@ -1142,7 +1161,7 @@ async function cleanDeletedDocuments(
       const key = keyFromStorageUri(uri.trim(), storage.bucket);
       if (!key) continue;
       if (!belongsToDocument(key, row.document_id)) {
-        foreignUrisByOrg.set(`${row.org_id ?? ""}\u0000${uri}`, { uri, orgId: row.org_id ?? null });
+        foreignUrisByOrg.set(`${row.org_id ?? ""}\u0000${uri}`, { uri, orgId: row.org_id ?? null, userId: row.user_id ?? null });
       } else if (!row.keep_shared_artifacts) {
         addKeyForOrg(row.org_id, key);
       }
@@ -1181,45 +1200,33 @@ async function cleanDeletedDocuments(
         `).map((row) => row.source_key),
   );
   for (const row of rows) {
-    const sourceKey = row.source_key ? keyFromStorageUri(row.source_key, storage.bucket) : null;
+    const sourceKey = row.source_key ? keyFromStorageUri(row.source_key.trim(), storage.bucket) : null;
     if (!sourceKey) continue;
     if (row.delete_source && !shared.has(row.source_key!)) {
       addKeyForOrg(row.org_id, sourceKey);
     } else {
-      for (const set of keysByOrg.values()) set.delete(sourceKey);
+      allCandidateKeys.delete(sourceKey);
+      keyOwnerOrg.delete(sourceKey);
     }
   }
-  // Protect every key owned by a surviving live document (attached or detached, raw/parse/derived/asset)
-  // or held by an active upload session / creation manifest / cross-org sealed upload owner, preserving
-  // each row's originating organization scope.
-  const durableProtectedKeys = new Set<string>();
-  const temporaryHeldKeys = new Set<string>();
-  const candidateDocKeysSet = new Set<string>();
-  for (const [orgKey, orgKeys] of keysByOrg) {
-    const rawKeys = [...orgKeys];
-    if (rawKeys.length === 0) continue;
-    for (const k of rawKeys) candidateDocKeysSet.add(k);
-    const res = await findLiveOwnedStorageKeys(client, {
-      bucket: storage.bucket,
-      rawKeys,
-      artifactUris: [],
-      excludeRunId: null,
-      ownerOrgId: orgKey || null,
-    });
-    for (const k of res.durableProtectedKeys) durableProtectedKeys.add(k);
-    for (const k of res.temporaryHeldKeys) temporaryHeldKeys.add(k);
-  }
-  const candidateDocKeys = [...candidateDocKeysSet];
+  // Protect every key in ONE batched call (constant query count regardless of how many orgs share
+  // this claim), carrying per-key originating org into step 5c's indexed upload_cleanup_owners lookup.
+  const candidateDocKeys = [...allCandidateKeys];
+  const { durableProtectedKeys, temporaryHeldKeys } = candidateDocKeys.length > 0
+    ? await findLiveOwnedStorageKeys(client, {
+        bucket: storage.bucket,
+        rawKeys: candidateDocKeys,
+        artifactUris: [],
+        excludeRunId: null,
+        rawKeyOwnerOrgs: keyOwnerOrg,
+      })
+    : { durableProtectedKeys: new Set<string>(), temporaryHeldKeys: new Set<string>() };
 
-  const deletableDocKeys = candidateDocKeys.filter((rawKey) => {
-    const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
-    if (!norm) return false;
-    return !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm);
-  });
+  const deletableDocKeys = candidateDocKeys.filter((norm) => !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
   if (deletableDocKeys.length > 0) {
     await storage.deleteKeys(deletableDocKeys);
   }
-  const heldReclaimUris = await reclaimReusedArtifacts(client, storage, [...foreignUrisByOrg.values()]);
+  const heldReclaimUris = await reclaimReusedArtifacts(client, storage, [...foreignUrisByOrg.values()], allowedRootsByOrg);
 
   // The graph lock guards only the refresh of shared nodes and edges, so it is taken here, after the LanceDB and storage
   // I/O above (seconds per batch: S3 listings and batch deletes). Taken first, it made every worker's sweep of the same
@@ -1289,7 +1296,8 @@ export function artifactOwner(key: string): { prefix: string; documentId: string
 async function reclaimReusedArtifacts(
   client: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
-  items: Array<{ uri: string; orgId: string | null }>,
+  items: Array<{ uri: string; orgId: string | null; userId?: string | null }>,
+  preloadedAllowedRoots?: Map<string, Set<string>>,
 ): Promise<Set<string>> {
   const heldUris = new Set<string>();
   if (items.length === 0) return heldUris;
@@ -1303,19 +1311,32 @@ async function reclaimReusedArtifacts(
       where states.artifact_uri = any(${client.array(uris)}) and d.purged_at is null
     `).map((row) => row.artifact_uri),
   );
+  const distinctOrgs = [...new Set(items.map((i) => i.orgId?.trim()).filter((v): v is string => Boolean(v)))];
+  const allowedRootsByOrg = preloadedAllowedRoots ?? (await loadAllowedCleanupRootsByOrg(client, distinctOrgs));
+  for (const item of items) {
+    const oid = item.orgId?.trim();
+    if (!oid) continue;
+    const roots = allowedRootsByOrg.get(oid) ?? new Set<string>([oid]);
+    if (item.userId?.trim()) roots.add(item.userId.trim());
+    allowedRootsByOrg.set(oid, roots);
+  }
   const owners = new Map<string, { prefix: string; documentId: string; uris: string[]; orgIds: Set<string> }>();
   for (const { uri, orgId } of items) {
     if (referenced.has(uri)) continue;
     const key = keyFromStorageUri(uri.trim(), storage.bucket);
-    const owner = key ? artifactOwner(key) : null;
+    const trimmedOrg = orgId?.trim() || null;
+    if (!key || !isDocumentCleanupKeyAllowedForOrg(key, trimmedOrg, trimmedOrg ? allowedRootsByOrg.get(trimmedOrg) : undefined)) {
+      continue;
+    }
+    const owner = artifactOwner(key);
     if (owner) {
       const mapKey = `${owner.prefix}${owner.documentId}`;
       const existing = owners.get(mapKey);
       if (existing) {
         existing.uris.push(uri);
-        existing.orgIds.add(orgId?.trim() ?? "");
+        existing.orgIds.add(trimmedOrg ?? "");
       } else {
-        owners.set(mapKey, { ...owner, uris: [uri], orgIds: new Set([orgId?.trim() ?? ""]) });
+        owners.set(mapKey, { ...owner, uris: [uri], orgIds: new Set([trimmedOrg ?? ""]) });
       }
     }
   }
@@ -1338,7 +1359,7 @@ async function reclaimReusedArtifacts(
       returning target
     `).map((row) => row.target),
   );
-  const keysByOrg = new Map<string, Set<string>>();
+  const keyOwnerOrg = new Map<string, string | null>();
   const keyToOwners = new Map<string, { prefix: string; documentId: string; uris: string[]; orgIds: Set<string> }[]>();
   const allKeys = new Set<string>();
   for (const prefix of prefixes) {
@@ -1347,48 +1368,39 @@ async function reclaimReusedArtifacts(
     for (const key of listed.keys) {
       const matched = orphaned.filter((owner) => owner.prefix === prefix && belongsToDocument(key, owner.documentId));
       if (matched.length > 0) {
-        allKeys.add(key);
         const norm = keyFromStorageUri(key.trim(), storage.bucket);
-        if (norm) keyToOwners.set(norm, [...(keyToOwners.get(norm) ?? []), ...matched]);
-        // Preserve originating org scope (or "" -> fail closed if multiple/missing orgs).
-        const distinctOrgs = new Set<string>();
+        if (!norm) continue;
+        // Preserve originating org scope (null -> fail closed if multiple/missing orgs).
+        const distinctMatchedOrgs = new Set<string>();
         for (const m of matched) {
-          for (const oid of m.orgIds) distinctOrgs.add(oid);
+          for (const oid of m.orgIds) distinctMatchedOrgs.add(oid);
         }
-        const scopeOrg = distinctOrgs.size === 1 ? [...distinctOrgs][0]! : "";
-        let set = keysByOrg.get(scopeOrg);
-        if (!set) {
-          set = new Set<string>();
-          keysByOrg.set(scopeOrg, set);
+        const scopeOrg = distinctMatchedOrgs.size === 1 ? ([...distinctMatchedOrgs][0] || null) : null;
+        if (!isDocumentCleanupKeyAllowedForOrg(norm, scopeOrg, scopeOrg ? allowedRootsByOrg.get(scopeOrg) : undefined)) {
+          continue;
         }
-        set.add(key);
+        allKeys.add(norm);
+        keyToOwners.set(norm, [...(keyToOwners.get(norm) ?? []), ...matched]);
+        if (!keyOwnerOrg.has(norm)) keyOwnerOrg.set(norm, scopeOrg);
+        else if (keyOwnerOrg.get(norm) !== scopeOrg) keyOwnerOrg.set(norm, null);
       }
     }
   }
   if (allKeys.size === 0) return heldUris;
-  // Apply the shared live-ownership and temporary-hold check per originating organization.
-  const durableProtectedKeys = new Set<string>();
-  const temporaryHeldKeys = new Set<string>();
-  for (const [orgKey, orgKeys] of keysByOrg) {
-    const res = await findLiveOwnedStorageKeys(client, {
-      bucket: storage.bucket,
-      rawKeys: [...orgKeys],
-      artifactUris: [],
-      excludeRunId: null,
-      ownerOrgId: orgKey || null,
-    });
-    for (const k of res.durableProtectedKeys) durableProtectedKeys.add(k);
-    for (const k of res.temporaryHeldKeys) temporaryHeldKeys.add(k);
-  }
+  // ONE batched call across all orgs in this reclaim pass (zero per-org scan multiplication).
+  const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
+    bucket: storage.bucket,
+    rawKeys: [...allKeys],
+    artifactUris: [],
+    excludeRunId: null,
+    rawKeyOwnerOrgs: keyOwnerOrg,
+  });
   for (const heldKey of temporaryHeldKeys) {
     for (const owner of keyToOwners.get(heldKey) ?? []) {
       for (const uri of owner.uris) heldUris.add(uri);
     }
   }
-  const deletable = [...allKeys].filter((key) => {
-    const norm = keyFromStorageUri(key.trim(), storage.bucket);
-    return Boolean(norm && !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
-  });
+  const deletable = [...allKeys].filter((norm) => !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
   if (deletable.length > 0) {
     await storage.deleteKeys(deletable);
   }
@@ -1635,6 +1647,7 @@ const unsafeCleanupKey = (key: string): boolean =>
   key.split("/").some((segment) => segment === "" || segment === "." || segment === "..");
 
 const RESERVED_CLEANUP_PREFIX_RE = /^(lancedb|system|exports|extracts)\//i;
+const DOC_CLEANUP_RESERVED_PREFIX_RE = /^(lancedb|system|exports)\//i;
 
 export function isRunDeletableStorageKey(key: string): boolean {
   return (
@@ -1644,6 +1657,58 @@ export function isRunDeletableStorageKey(key: string): boolean {
     key.includes("/") &&
     !RESERVED_CLEANUP_PREFIX_RE.test(key)
   );
+}
+
+/**
+ * Segment safety + reserved-namespace + tenant-root check for document/inherited cleanup keys.
+ * Allows `<allowedRoot>/...` and `<orgId>`-owned `extracts/<orgId>/ext_<32hex>/...`, while
+ * refusing `lancedb/`, `system/`, `exports/`, traversal segments, and foreign-org roots.
+ */
+function isDocumentCleanupKeyAllowedForOrg(
+  key: string,
+  orgId: string | null,
+  allowedRoots: ReadonlySet<string> | undefined,
+): boolean {
+  if (!key || !orgId || unsafeCleanupKey(key) || /^s3:\/\//i.test(key) || !key.includes("/")) return false;
+  if (DOC_CLEANUP_RESERVED_PREFIX_RE.test(key)) return false;
+  const parts = key.split("/");
+  if (/^extracts$/i.test(parts[0] ?? "")) {
+    return parts[1] === orgId && /^ext_[0-9a-f]{32}$/.test(parts[2] ?? "");
+  }
+  return Boolean(allowedRoots && allowedRoots.has(parts[0] ?? ""));
+}
+
+/** Loads trusted tenant root IDs for a set of organizations in one batched query. */
+async function loadAllowedCleanupRootsByOrg(
+  client: Sql<Record<string, unknown>>,
+  orgIds: readonly string[],
+): Promise<Map<string, Set<string>>> {
+  const map = new Map<string, Set<string>>();
+  for (const oid of orgIds) map.set(oid, new Set([oid]));
+  if (orgIds.length === 0) return map;
+  const orgArr = client.array([...orgIds]);
+  const rows = await client<{ org_id: string; root: string }[]>`
+    select o.id as org_id, o.created_by_user_id as root
+    from organizations o
+    where o.id = any(${orgArr}::text[]) and o.created_by_user_id is not null
+    union
+    select p.org_id, p.user_id as root
+    from projects p
+    where p.org_id = any(${orgArr}::text[]) and p.user_id is not null
+    union
+    select us.org_id, us.user_id as root
+    from upload_sessions us
+    where us.org_id = any(${orgArr}::text[]) and us.user_id is not null
+    union
+    select r.org_id, r.user_id as root
+    from project_runs r
+    where r.org_id = any(${orgArr}::text[]) and r.user_id is not null
+  `;
+  for (const row of rows) {
+    const set = map.get(row.org_id);
+    if (set && row.root) set.add(row.root);
+  }
+  return map;
 }
 
 /** `<userId>/<runId>/`: two safe segments, never a bucket root or a whole user. */
@@ -1675,6 +1740,7 @@ export async function findLiveOwnedStorageKeys(
     artifactUris: readonly string[];
     excludeRunId: string | null;
     ownerOrgId?: string | null;
+    rawKeyOwnerOrgs?: ReadonlyMap<string, string | null>;
     hasUploadSessionFiles?: boolean;
     hasArtifactRefs?: boolean;
   },
@@ -1930,18 +1996,22 @@ export async function findLiveOwnedStorageKeys(
   // 5c. Sealed original uploads in `upload_cleanup_owners` (only queried for `/raw/` candidates).
   //     Split `sealed_key` and `original_key` into two indexed LATERAL equality branches so 20k raw
   //     misses probe `upload_cleanup_owners_norm_sealed_idx` and `upload_cleanup_owners_norm_orig_idx`
-  //     in O(N) instead of a quadratic OR-join NestLoop. Also protect cross-org `upload_cleanup_owners`
-  //     records unconditionally (even after `upload_sessions` reaches `confirmed` or is removed).
+  //     in O(N) in ONE query across all organizations in the batch. Fail closed whenever either the
+  //     ownership record's `org_id` OR the caller's `owner_org_id` is null or disagrees.
   const rawUploadKeys = normalizedKeys.filter((k) => k.includes("/raw/"));
   if (rawUploadKeys.length > 0 && (await tableExists(client, "upload_cleanup_owners"))) {
     const rawUploadArr = client.array(rawUploadKeys);
-    const ownerOrgId = input.ownerOrgId ?? null;
+    const defaultOrgId = input.ownerOrgId ?? null;
+    const rawUploadOrgsArr = client.array(
+      rawUploadKeys.map((k) => (input.rawKeyOwnerOrgs ? (input.rawKeyOwnerOrgs.get(k) ?? null) : defaultOrgId)),
+    );
     const liveSealedRefs = await client<{ k: string; cross_org: boolean }[]>`
       with target_keys as (
-        select unnest(${rawUploadArr}::text[]) as k
+        select t.k, t.owner_org_id
+        from unnest(${rawUploadArr}::text[], ${rawUploadOrgsArr}::text[]) as t(k, owner_org_id)
       ),
       matched_uco as (
-        select tk.k, uco.original_key, uco.sealed_key, uco.org_id
+        select tk.k, tk.owner_org_id, uco.original_key, uco.sealed_key, uco.org_id
         from target_keys tk
         cross join lateral (
           select uco.original_key, uco.sealed_key, uco.org_id
@@ -1951,7 +2021,7 @@ export async function findLiveOwnedStorageKeys(
         ) uco
         where public.docslurp_normalize_storage_key_for_bucket(uco.sealed_key, ${bucket}) = tk.k
         union all
-        select tk.k, uco.original_key, uco.sealed_key, uco.org_id
+        select tk.k, tk.owner_org_id, uco.original_key, uco.sealed_key, uco.org_id
         from target_keys tk
         cross join lateral (
           select uco.original_key, uco.sealed_key, uco.org_id
@@ -1963,9 +2033,9 @@ export async function findLiveOwnedStorageKeys(
       )
       select distinct
         m.k,
-        (m.org_id is not null and (${ownerOrgId}::text is null or m.org_id <> ${ownerOrgId}::text)) as cross_org
+        (m.org_id is null or m.owner_org_id is null or m.org_id <> m.owner_org_id) as cross_org
       from matched_uco m
-      where (m.org_id is not null and (${ownerOrgId}::text is null or m.org_id <> ${ownerOrgId}::text))
+      where (m.org_id is null or m.owner_org_id is null or m.org_id <> m.owner_org_id)
          or exists (
            select 1
            from upload_session_files usf

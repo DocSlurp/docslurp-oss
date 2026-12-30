@@ -2279,6 +2279,150 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       scanToken: "ep12_tgt",
     });
     expect({ arrReuseOk, arrPsOk }).toEqual({ arrReuseOk: false, arrPsOk: false });
+
+    // 7. Round 14 regressions:
+    // 7a. Security HIGH 1: non-existent org_id === target_root stays prefix_authorized = false!
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values ('storage_prefix', 'ghost_org', 'ghost_org/r_ghost/', '{}'::jsonb, '{}'::text[], 'legacy', now())
+    `;
+    const [ghostRow] = await sql<{ prefix_authorized: boolean }[]>`
+      select prefix_authorized from storage_cleanup_queue where kind = 'storage_prefix' and target = 'ghost_org/r_ghost/'
+    `;
+    expect(ghostRow?.prefix_authorized).toBe(false);
+    await sql`delete from storage_cleanup_queue where target = 'ghost_org/r_ghost/'`;
+
+    // 7b. Architect R13-1 & Security HIGH 2: 5-case differential matrix matching docslurp_doc_pii_page_clear on BOTH reuse & post-scan!
+    await sql`delete from document_run_stage_states where run_id = 'r12_anc' and document_id = 'd12_anc' and stage_name = 'pii-detect'`;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, attempt_token, started_at, completed_at)
+      values ('r12_anc', 'd12_anc', 'pii-detect', 'completed', 1, '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"none"}'::jsonb, 'ep12', now(), now())
+    `;
+    const diffCases: Array<{ name: string; pii: Record<string, unknown>; expectClear: boolean }> = [
+      { name: "none without withheldPages", pii: { scope: "none", blocked: false, redacted: false, reviewRequired: false, scanComplete: true }, expectClear: true },
+      { name: "none with withheldPages: []", pii: { scope: "none", withheldPages: [], blocked: false, redacted: false, reviewRequired: false, scanComplete: true }, expectClear: false },
+      { name: "none with withheldPages: null", pii: { scope: "none", withheldPages: null, blocked: false, redacted: false, reviewRequired: false, scanComplete: true }, expectClear: false },
+      { name: "full-index scanPending=true scannedPages=[2]", pii: { scope: "none", scanPending: true, scannedPages: [2], blocked: false, redacted: false, reviewRequired: false }, expectClear: false },
+      { name: "full-index scanPending=true scannedPages=[1]", pii: { scope: "none", scanPending: true, scannedPages: [1], blocked: false, redacted: false, reviewRequired: false }, expectClear: true },
+    ];
+    for (const dc of diffCases) {
+      await sql`delete from project_run_brief_candidates where run_id in ('r12_reuse', 'r12_ps')`;
+      await sql`update documents set metadata = ${sql.json({ pii: dc.pii } as never)}::jsonb where id = 'd12_anc'`;
+      const [sqlClear] = await sql<{ ok: boolean }[]>`
+        select public.docslurp_doc_pii_page_clear(status, metadata, indexing_mode, 1) as ok from documents where id = 'd12_anc'
+      `;
+      const reuseOk = await recordReusedRunBriefCandidates(sql as never, {
+        orgId: "o1",
+        runId: "r12_reuse",
+        executionGeneration: "g12r",
+        targetDocumentIds: ["d12_reuse"],
+        policyFingerprint: runBriefPiiPolicyFingerprint({ enabled: false }),
+        piiProof: { mode: "none", scanToken: null, coverageType: "no_policy", clearedAt: new Date().toISOString() },
+      });
+      const psOk = await recordPostScanRunBriefCandidates(sql as never, {
+        orgId: "o1",
+        runId: "r12_ps",
+        executionGeneration: "g12ps",
+        documentId: "d12_ps",
+        policy: { enabled: true, action: "block_indexing", patterns: ["ssn"], allowlistPatterns: [] },
+        scanToken: "ep12_tgt",
+      });
+      expect({ case: dc.name, sqlClear: sqlClear?.ok, reuseOk, psOk }).toEqual({
+        case: dc.name,
+        sqlClear: dc.expectClear,
+        reuseOk: dc.expectClear,
+        psOk: dc.expectClear,
+      });
+    }
+
+    // 7c. Adversarial R13-B1 & R13-B2:
+    //     - 3-step Org-2 bounce cannot revive Org 1's purged_source_keys entry (live_doc is org-scoped).
+    //     - Org 1 blocked doc cannot DoS Org 2 ingestion (purged_matches is org-scoped).
+    //     - docslurp_app DELETE FROM projects cascade does NOT wipe Org 2 or sibling project purged_source_keys!
+    await sql`
+      insert into projects (id, org_id, user_id, name)
+      values ('p14_disp', 'o1', 'u1', 'Disposable Project')
+    `;
+    await sql`
+      insert into purged_source_keys (normalized_key, org_id, project_id)
+      values
+        ('u1/r14_bounce/raw/secret.pdf', 'o1', 'p12_ret'),
+        ('u2/r14_keep/raw/o2.pdf', 'o2', 'p2')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d14_disp', 'o1', 'u1', 'p14_disp', null, 'o2.pdf', 'application/pdf', 'u2/r14_keep/raw/o2.pdf', 'completed', 1)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await tx`delete from projects where id = 'p14_disp'`;
+    });
+    const survivingPsk = await sql<{ normalized_key: string; org_id: string }[]>`
+      select normalized_key, org_id from purged_source_keys
+      where normalized_key in ('u1/r14_bounce/raw/secret.pdf', 'u2/r14_keep/raw/o2.pdf')
+      order by org_id asc
+    `;
+    expect(survivingPsk).toEqual([
+      { normalized_key: "u1/r14_bounce/raw/secret.pdf", org_id: "o1" },
+      { normalized_key: "u2/r14_keep/raw/o2.pdf", org_id: "o2" },
+    ]);
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Insert Org 1's key into Org 2 (dummy bounce), then attempt to revive in Org 1 -> MUST FAIL (23514)!
+      await tx`
+        insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d14_o2_bounce', 'o2', 'u2', 'p2', 'r_other', 'secret.pdf', 'application/pdf', 'u1/r14_bounce/raw/secret.pdf', 'completed', 1)
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d14_o1_revive', 'o1', 'u1', 'p12_ret', 'r12_live', 'secret.pdf', 'application/pdf', 'u1/r14_bounce/raw/secret.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      await tx`delete from documents where id = 'd14_o2_bounce'`;
+      // Direct worker INSERT into document_cleanup_queue with delete_source = true or artifact_uris -> 55000!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+          values ('d14_forged', 'o1', 'p1', 'u1', null, 'exports/o2/exp_1/bundle.zip', true, false, '[]'::jsonb, '{}', '{}', now())
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // 7d. Adversarial R13-B3: cleanDeletedDocuments rejects reserved prefixes, foreign-org roots, AND null-org upload_cleanup_owners!
+    await sql`
+      insert into upload_cleanup_owners (original_key, sealed_key, org_id)
+      values ('u1/s14_null/raw/orig.pdf', 'u1/s14_null/raw/sealed-nullorg.pdf', null)
+    `;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+      values
+        ('d14_res_exp', 'o1', 'p1', 'u1', null, 'exports/o2/exp_1/bundle.zip', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d14_res_ldb', 'o1', 'p1', 'u1', null, 'lancedb/o2/p2/chunks.lance/_versions/1.manifest', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d14_xorg_u2', 'o1', 'p1', 'u1', null, 'u2/r_o2/raw/victim.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d14_nullorg_uco', 'o1', 'p1', 'u1', null, 'u1/s14_null/raw/sealed-nullorg.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d14_ok_o1', 'o1', 'p1', 'u1', null, 'u1/r14_ok/raw/allowed.pdf', true, false, '[]'::jsonb, '{}', '{}', now())
+    `;
+    const r14DocDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r14DocDeleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r14DocDeleted).toContain("u1/r14_ok/raw/allowed.pdf");
+    expect(r14DocDeleted).not.toContain("exports/o2/exp_1/bundle.zip");
+    expect(r14DocDeleted).not.toContain("lancedb/o2/p2/chunks.lance/_versions/1.manifest");
+    expect(r14DocDeleted).not.toContain("u2/r_o2/raw/victim.pdf");
+    expect(r14DocDeleted).not.toContain("u1/s14_null/raw/sealed-nullorg.pdf");
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

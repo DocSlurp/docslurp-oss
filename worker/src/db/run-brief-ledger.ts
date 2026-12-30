@@ -558,24 +558,21 @@ export async function recordPostScanRunBriefCandidates(
            and (
              jsonb_typeof(ad.anc_metadata) is distinct from 'object'
              or jsonb_typeof(ad.anc_metadata->'pii') is distinct from 'object'
-             or coalesce(ad.anc_metadata->'pii'->'blocked', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->'redacted', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->'reviewRequired', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->>'scope', '') not in ('none', 'pages')
+             or ((ad.anc_metadata->'pii' ? 'blocked') and ad.anc_metadata->'pii'->'blocked' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'blocked' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'redacted') and ad.anc_metadata->'pii'->'redacted' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'redacted' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'reviewRequired') and ad.anc_metadata->'pii'->'reviewRequired' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'reviewRequired' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'scope') and jsonb_typeof(ad.anc_metadata->'pii'->'scope') not in ('null', 'string'))
+             or coalesce(ad.anc_metadata->'pii'->>'scope', 'none') not in ('none', 'pages')
+             -- Exact parity with docslurp_doc_pii_page_clear / piiWithholding: ANY presence of withheldPages under scope='none' (even [] or null) rejects.
              or (
-               ad.anc_metadata->'pii'->>'scope' = 'none'
+               coalesce(ad.anc_metadata->'pii'->>'scope', 'none') = 'none'
                and (ad.anc_metadata->'pii' ? 'withheldPages')
-               and ad.anc_metadata->'pii'->'withheldPages' is not null
-               and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') <> 'null'
-               and not (
-                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
-                 and jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
-               )
              )
              or (
-               ad.anc_metadata->'pii'->>'scope' = 'pages'
+               coalesce(ad.anc_metadata->'pii'->>'scope', 'none') = 'pages'
                and (
-                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
+                 not (ad.anc_metadata->'pii' ? 'withheldPages')
+                 or jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
                  or jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
                  or exists (
                    select 1
@@ -585,18 +582,20 @@ export async function recordPostScanRunBriefCandidates(
                  )
                )
              )
+             or ((ad.anc_metadata->'pii' ? 'scanPending') and jsonb_typeof(ad.anc_metadata->'pii'->'scanPending') not in ('boolean', 'null'))
+             or ((ad.anc_metadata->'pii' ? 'scanComplete') and jsonb_typeof(ad.anc_metadata->'pii'->'scanComplete') not in ('boolean', 'null'))
+             -- Unmarked deferred outcome (neither scanPending=true nor scanComplete=true) withholds all pages.
              or (
                coalesce(ad.anc_indexing_mode, 'full') <> 'full'
-               and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
-               and not (
-                 coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
-                 and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
-                 and not exists (
-                   select 1
-                   from jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
-                   where jsonb_typeof(sp) is distinct from 'number'
-                      or sp::text !~ '^[1-9][0-9]{0,8}$'
-                 )
+               and ad.anc_metadata->'pii'->'scanPending' is distinct from 'true'::jsonb
+               and ad.anc_metadata->'pii'->'scanComplete' is distinct from 'true'::jsonb
+             )
+             -- Across ALL indexing modes (full and deferred), scanPending=true requires a scannedPages array.
+             or (
+               ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+               and (
+                 not (ad.anc_metadata->'pii' ? 'scannedPages')
+                 or jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') is distinct from 'array'
                )
              )
            )
@@ -634,11 +633,9 @@ export async function recordPostScanRunBriefCandidates(
       from ancestor_docs ad
       cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
       where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
-        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
         and jsonb_typeof(ad.anc_metadata) = 'object'
         and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-        and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
-        and coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+        and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
         and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
         and jsonb_typeof(sp) = 'number'
         and sp::text ~ '^[1-9][0-9]{0,8}$'
@@ -660,13 +657,12 @@ export async function recordPostScanRunBriefCandidates(
       join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
-        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
         and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
         and (
           (
             jsonb_typeof(ad.anc_metadata) = 'object'
             and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-            and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+            and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
             and not exists (
               select 1
               from ancestor_deferred_scanned_pages adsp
@@ -674,13 +670,16 @@ export async function recordPostScanRunBriefCandidates(
                 and adsp.page_number = p.page_number
             )
           )
-          or not exists (
-            select 1
-            from document_page_states ps_def
-            where ps_def.document_id = ad.ancestor_id
-              and ps_def.page_number = p.page_number
-              and ps_def.materialized_by in ('ingest', 'full-index')
-              and ps_def.state in ('parsed', 'indexed')
+          or (
+            coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+            and not exists (
+              select 1
+              from document_page_states ps_def
+              where ps_def.document_id = ad.ancestor_id
+                and ps_def.page_number = p.page_number
+                and ps_def.materialized_by in ('ingest', 'full-index')
+                and ps_def.state in ('parsed', 'indexed')
+            )
           )
         )
     )
@@ -970,24 +969,21 @@ export async function recordReusedRunBriefCandidates(
            and (
              jsonb_typeof(ad.anc_metadata) is distinct from 'object'
              or jsonb_typeof(ad.anc_metadata->'pii') is distinct from 'object'
-             or coalesce(ad.anc_metadata->'pii'->'blocked', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->'redacted', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->'reviewRequired', 'false'::jsonb) is distinct from 'false'::jsonb
-             or coalesce(ad.anc_metadata->'pii'->>'scope', '') not in ('none', 'pages')
+             or ((ad.anc_metadata->'pii' ? 'blocked') and ad.anc_metadata->'pii'->'blocked' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'blocked' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'redacted') and ad.anc_metadata->'pii'->'redacted' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'redacted' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'reviewRequired') and ad.anc_metadata->'pii'->'reviewRequired' is distinct from 'false'::jsonb and ad.anc_metadata->'pii'->'reviewRequired' is distinct from 'null'::jsonb)
+             or ((ad.anc_metadata->'pii' ? 'scope') and jsonb_typeof(ad.anc_metadata->'pii'->'scope') not in ('null', 'string'))
+             or coalesce(ad.anc_metadata->'pii'->>'scope', 'none') not in ('none', 'pages')
+             -- Exact parity with docslurp_doc_pii_page_clear / piiWithholding: ANY presence of withheldPages under scope='none' (even [] or null) rejects.
              or (
-               ad.anc_metadata->'pii'->>'scope' = 'none'
+               coalesce(ad.anc_metadata->'pii'->>'scope', 'none') = 'none'
                and (ad.anc_metadata->'pii' ? 'withheldPages')
-               and ad.anc_metadata->'pii'->'withheldPages' is not null
-               and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') <> 'null'
-               and not (
-                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
-                 and jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
-               )
              )
              or (
-               ad.anc_metadata->'pii'->>'scope' = 'pages'
+               coalesce(ad.anc_metadata->'pii'->>'scope', 'none') = 'pages'
                and (
-                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
+                 not (ad.anc_metadata->'pii' ? 'withheldPages')
+                 or jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
                  or jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
                  or exists (
                    select 1
@@ -997,18 +993,20 @@ export async function recordReusedRunBriefCandidates(
                  )
                )
              )
+             or ((ad.anc_metadata->'pii' ? 'scanPending') and jsonb_typeof(ad.anc_metadata->'pii'->'scanPending') not in ('boolean', 'null'))
+             or ((ad.anc_metadata->'pii' ? 'scanComplete') and jsonb_typeof(ad.anc_metadata->'pii'->'scanComplete') not in ('boolean', 'null'))
+             -- Unmarked deferred outcome (neither scanPending=true nor scanComplete=true) withholds all pages.
              or (
                coalesce(ad.anc_indexing_mode, 'full') <> 'full'
-               and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
-               and not (
-                 coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
-                 and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
-                 and not exists (
-                   select 1
-                   from jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
-                   where jsonb_typeof(sp) is distinct from 'number'
-                      or sp::text !~ '^[1-9][0-9]{0,8}$'
-                 )
+               and ad.anc_metadata->'pii'->'scanPending' is distinct from 'true'::jsonb
+               and ad.anc_metadata->'pii'->'scanComplete' is distinct from 'true'::jsonb
+             )
+             -- Across ALL indexing modes (full and deferred), scanPending=true requires a scannedPages array.
+             or (
+               ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
+               and (
+                 not (ad.anc_metadata->'pii' ? 'scannedPages')
+                 or jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') is distinct from 'array'
                )
              )
            )
@@ -1046,11 +1044,9 @@ export async function recordReusedRunBriefCandidates(
       from ancestor_docs ad
       cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
       where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
-        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
         and jsonb_typeof(ad.anc_metadata) = 'object'
         and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-        and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
-        and coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+        and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
         and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
         and jsonb_typeof(sp) = 'number'
         and sp::text ~ '^[1-9][0-9]{0,8}$'
@@ -1072,13 +1068,12 @@ export async function recordReusedRunBriefCandidates(
       join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
-        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
         and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
         and (
           (
             jsonb_typeof(ad.anc_metadata) = 'object'
             and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
-            and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+            and ad.anc_metadata->'pii'->'scanPending' = 'true'::jsonb
             and not exists (
               select 1
               from ancestor_deferred_scanned_pages adsp
@@ -1086,13 +1081,16 @@ export async function recordReusedRunBriefCandidates(
                 and adsp.page_number = p.page_number
             )
           )
-          or not exists (
-            select 1
-            from document_page_states ps_def
-            where ps_def.document_id = ad.ancestor_id
-              and ps_def.page_number = p.page_number
-              and ps_def.materialized_by in ('ingest', 'full-index')
-              and ps_def.state in ('parsed', 'indexed')
+          or (
+            coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+            and not exists (
+              select 1
+              from document_page_states ps_def
+              where ps_def.document_id = ad.ancestor_id
+                and ps_def.page_number = p.page_number
+                and ps_def.materialized_by in ('ingest', 'full-index')
+                and ps_def.state in ('parsed', 'indexed')
+            )
           )
         )
     ),
