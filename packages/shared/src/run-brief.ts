@@ -102,7 +102,23 @@ export const runBriefSearchableCoverageSchema = z
     hasSearchablePages: z.boolean(),
     searchablePages: z.number().int().nonnegative().nullable(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.searchablePages !== null) {
+      if (val.hasSearchablePages && val.searchablePages === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "hasSearchablePages cannot be true when searchablePages is 0",
+        });
+      }
+      if (!val.hasSearchablePages && val.searchablePages > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "hasSearchablePages cannot be false when searchablePages is positive",
+        });
+      }
+    }
+  });
 export type RunBriefSearchableCoverage = z.infer<typeof runBriefSearchableCoverageSchema>;
 
 /** Bounded per-file pipeline failure visible outside Details. */

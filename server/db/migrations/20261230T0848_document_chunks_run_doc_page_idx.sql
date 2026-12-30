@@ -19,6 +19,7 @@ BEGIN
       AND n.nspname = 'public'
       AND t.relname = 'document_chunks'
       AND am.amname = 'btree'
+      AND NOT i.indisunique
       AND i.indisvalid
       AND i.indisready
       AND i.indpred IS NULL

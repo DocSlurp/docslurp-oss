@@ -4,6 +4,7 @@ import {
   runBriefPiiPolicyFingerprint,
   runBriefQuestionHandleSchema,
   runBriefResponseSchema,
+  runBriefSearchableCoverageSchema,
   runBriefTextSha256,
 } from "./run-brief.js";
 
@@ -115,6 +116,13 @@ describe("run-brief shared schemas", () => {
     const dupIds = baseResponse();
     dupIds.brief.questions.push({ ...dupIds.brief.questions[0]! });
     expect(() => runBriefResponseSchema.parse(dupIds)).toThrow(/duplicate question id/);
+
+    expect(() =>
+      runBriefSearchableCoverageSchema.parse({ hasSearchablePages: true, searchablePages: 0 }),
+    ).toThrow(/cannot be true when searchablePages is 0/);
+    expect(() =>
+      runBriefSearchableCoverageSchema.parse({ hasSearchablePages: false, searchablePages: 3 }),
+    ).toThrow(/cannot be false when searchablePages is positive/);
   });
 
   it("matches node:crypto SHA-256 on Unicode text and remains browser-safe", async () => {

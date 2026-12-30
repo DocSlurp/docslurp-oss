@@ -19,6 +19,7 @@ export async function briefChunkIndexState(client) {
   const { rows } = await client.query(
     `select
        i.indisvalid and i.indisready as ready,
+       not i.indisunique as non_unique,
        am.amname as method,
        i.indpred is null as non_partial,
        i.indexprs is null as plain_columns,
@@ -49,6 +50,7 @@ export async function briefChunkIndexState(client) {
     keys[2] === "page_number";
   const valid =
     row.ready === true &&
+    row.non_unique === true &&
     row.method === "btree" &&
     row.non_partial === true &&
     row.plain_columns === true &&

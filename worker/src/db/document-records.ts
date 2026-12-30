@@ -150,6 +150,18 @@ export class PostgresDocumentRecords {
     `;
     return rows.length > 0;
   }
+
+  /** Returns the current `documents.materialization_generation` within the document's tenant scope, or null if absent. */
+  async documentMaterializationGeneration(scope: DocumentRowScope): Promise<number | null> {
+    if (!scope.orgId) return null;
+    const [row] = await this.sql<{ materialization_generation: number | null }[]>`
+      select materialization_generation
+      from documents
+      where id = ${scope.documentId} and run_id = ${scope.runId} and org_id = ${scope.orgId}
+      limit 1
+    `;
+    return row ? Number(row.materialization_generation ?? 0) : null;
+  }
 }
 
 /**

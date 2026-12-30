@@ -1,5 +1,10 @@
-import { RUN_BRIEF_NOTIFY_CHANNEL } from "@docslurp/shared";
+import {
+  RUN_BRIEF_NOTIFY_CHANNEL,
+  runBriefPiiPolicyFingerprint,
+  type PiiPolicy,
+} from "@docslurp/shared";
 import type { JSONValue, Sql } from "postgres";
+import { createPiiTextScanner } from "../lib/pii-redaction.js";
 
 export interface RunBriefPiiProof {
   mode: "none" | "pii-detect" | "deferred-map";
@@ -26,6 +31,12 @@ export interface RecordRunBriefCandidatesInput {
   tablesPresent?: boolean;
 }
 
+export interface RecordRunBriefCandidatesResult {
+  inserted: boolean;
+  /** True when the run's brief cannot accept any further candidates in this execution (unenrolled/withdrawn/settled/paused). */
+  stopTrying: boolean;
+}
+
 const MIN_CANDIDATE_NONSPACE_CHARS = 24;
 const TABLE_ABSENT_RECHECK_MS = 5_000;
 const NOTIFY_COALESCE_MS = 25;
@@ -37,18 +48,24 @@ const tableProbeInFlight = new WeakMap<object, Promise<boolean>>();
 
 /**
  * Checks whether the run-brief tables exist, cached per SQL client/pool.
- * Caches `true` permanently on a pool; rechecks `false` every 5s so online rollouts
- * pick up newly applied migrations without per-statement catalog queries.
+ * Caches `true` permanently on a pool; for optional candidate writes rechecks `false` every 5s.
+ * Mandatory invalidations pass `bypassNegativeCache: true` so a newly migrated table is never missed.
  */
-export async function runBriefTablesPresent(client: SqlClient): Promise<boolean> {
+export async function runBriefTablesPresent(
+  client: SqlClient,
+  options?: { bypassNegativeCache?: boolean },
+): Promise<boolean> {
   const cached = tableProbeCache.get(client);
   if (cached) {
-    if (cached.present || Date.now() - cached.checkedAt < TABLE_ABSENT_RECHECK_MS) {
-      return cached.present;
+    if (cached.present) return true;
+    if (!options?.bypassNegativeCache && Date.now() - cached.checkedAt < TABLE_ABSENT_RECHECK_MS) {
+      return false;
     }
   }
-  const existing = tableProbeInFlight.get(client);
-  if (existing) return existing;
+  if (!options?.bypassNegativeCache) {
+    const existing = tableProbeInFlight.get(client);
+    if (existing) return existing;
+  }
 
   const probe = (async () => {
     const [row] = await client<{ present: boolean }[]>`
@@ -59,21 +76,25 @@ export async function runBriefTablesPresent(client: SqlClient): Promise<boolean>
     tableProbeCache.set(client, { present, checkedAt: Date.now() });
     return present;
   })().finally(() => {
-    tableProbeInFlight.delete(client);
+    if (tableProbeInFlight.get(client) === probe) {
+      tableProbeInFlight.delete(client);
+    }
   });
 
-  tableProbeInFlight.set(client, probe);
+  if (!options?.bypassNegativeCache) {
+    tableProbeInFlight.set(client, probe);
+  }
   return probe;
 }
 
 /**
  * Single-pass bounded selector picking up to 2 earliest substantive cleared pages
- * (falling back to the earliest 2 non-empty pages). Avoids sorting or copying large
+ * and up to 2 earliest non-empty fallback pages. Avoids sorting or copying large
  * 20,000-page arrays in memory.
  */
-export function selectBriefCandidatePages(
+export function selectBriefCandidatePagesDetailed(
   pages: readonly RunBriefCandidatePageInput[],
-): RunBriefCandidatePageInput[] {
+): { substantive: RunBriefCandidatePageInput[]; fallback: RunBriefCandidatePageInput[] } {
   const substantive: RunBriefCandidatePageInput[] = [];
   const fallback: RunBriefCandidatePageInput[] = [];
 
@@ -117,6 +138,13 @@ export function selectBriefCandidatePages(
     }
   }
 
+  return { substantive, fallback };
+}
+
+export function selectBriefCandidatePages(
+  pages: readonly RunBriefCandidatePageInput[],
+): RunBriefCandidatePageInput[] {
+  const { substantive, fallback } = selectBriefCandidatePagesDetailed(pages);
   return substantive.length > 0 ? substantive : fallback;
 }
 
@@ -124,18 +152,19 @@ export function selectBriefCandidatePages(
  * Inserts up to 2 cleared page pointers (slot 1..2) for a document inside the caller's
  * page-commit transaction. Locks parent `project_run_briefs` with `FOR KEY SHARE` (compatible
  * with ordinary `FOR NO KEY UPDATE` claims, serialized against `FOR UPDATE` withdrawal/rotation),
- * verifies live owning `documents` and `document_pages` rows inside PostgreSQL, computes SHA-256
- * from the persisted `document_pages.text`, and never reads or returns `candidate_seq`.
+ * verifies live owning `documents`, `document_pages`, PII clearance, and policy fingerprint
+ * inside PostgreSQL, computes SHA-256 from persisted `document_pages.text`, and returns whether
+ * subsequent batches in the same execution can stop trying.
  */
-export async function recordRunBriefCandidates(
+export async function recordRunBriefCandidatesWithStatus(
   tx: SqlClient,
   input: RecordRunBriefCandidatesInput,
-): Promise<boolean> {
-  if (!input.orgId || !input.executionGeneration) return false;
+): Promise<RecordRunBriefCandidatesResult> {
+  if (!input.orgId || !input.executionGeneration) return { inserted: false, stopTrying: true };
   const chosen = selectBriefCandidatePages(input.pages);
-  if (chosen.length === 0) return false;
+  if (chosen.length === 0) return { inserted: false, stopTrying: false };
   const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
-  if (!present) return false;
+  if (!present) return { inserted: false, stopTrying: true };
 
   // FOR KEY SHARE is compatible with ordinary claim locks (FOR NO KEY UPDATE)
   // and conflicts with FOR UPDATE withdrawal/generation rotation.
@@ -156,7 +185,7 @@ export async function recordRunBriefCandidates(
       and b.work_status not in ('withdrawn', 'settled')
     for key share of b
   `;
-  if (!brief) return false;
+  if (!brief) return { inserted: false, stopTrying: true };
 
   const pageIds = chosen.map((p) => p.pageId);
   const pageNumbers = chosen.map((p) => p.pageNumber);
@@ -164,7 +193,7 @@ export async function recordRunBriefCandidates(
   const requireCompletedPiiScan = input.piiProof.mode === "pii-detect";
   const scanToken = input.piiProof.scanToken;
   if (requireCompletedPiiScan && (!scanToken || scanToken.length === 0)) {
-    return false;
+    return { inserted: false, stopTrying: true };
   }
 
   const inserted = await tx<{ page_id: string }[]>`
@@ -192,59 +221,191 @@ export async function recordRunBriefCandidates(
       ${input.policyFingerprint},
       ${tx.json(input.piiProof as unknown as JSONValue)}::jsonb
     from unnest(${slots}::int[], ${pageIds}::text[], ${pageNumbers}::int[]) as v(slot, page_id, page_number)
+    join project_runs r
+      on r.id = ${input.runId}
+     and r.org_id = ${input.orgId}
+     and r.execution_generation = ${input.executionGeneration}
+     and r.control_state is null
+     and public.docslurp_run_brief_pii_policy_fingerprint(r.pipeline) = ${input.policyFingerprint}
     join documents d
       on d.id = ${input.documentId}
-     and d.run_id = ${input.runId}
-     and d.org_id = ${input.orgId}
+     and d.run_id = r.id
+     and d.org_id = r.org_id
      and d.superseded_at is null
      and d.purged_at is null
      and coalesce(d.source_materialization_blocked, false) = false
      and d.status not in ('failed', 'cancelled', 'pii_blocked')
-     and coalesce((d.metadata->'pii'->>'blocked')::boolean, false) = false
-     and coalesce((d.metadata->'pii'->>'redacted')::boolean, false) = false
-     and coalesce((d.metadata->'pii'->>'reviewRequired')::boolean, false) = false
-     and coalesce(d.metadata->'pii'->>'scope', 'none') in ('none', 'pages')
     join document_pages p
       on p.id = v.page_id
      and p.document_id = d.id
-     and p.run_id = ${input.runId}
+     and p.run_id = r.id
      and p.page_number = v.page_number
     where length(btrim(p.text)) > 0
-      and not (
-        jsonb_typeof(d.metadata->'pii'->'withheldPages') = 'array'
-        and exists (
-          select 1
-          from jsonb_array_elements_text(d.metadata->'pii'->'withheldPages') as wp(val)
-          where wp.val = p.page_number::text
-        )
+      and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
+      and not exists (
+        select 1
+        from document_page_states ps
+        where ps.document_id = d.id
+          and ps.page_number = p.page_number
+          and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
       )
       and (
         ${!requireCompletedPiiScan}
-        or exists (
-          select 1
-          from document_run_stage_states s
-          where s.run_id = ${input.runId}
-            and s.document_id = d.id
-            and s.stage_name = 'pii-detect'
-            and s.status = 'completed'
-            and s.attempt_token = ${scanToken}::text
-            and (s.stats->>'blocked')::boolean = false
-            and (s.stats->>'redacted')::boolean = false
-            and (s.stats->>'reviewRequired')::boolean = false
-            and s.stats->>'withholding' in ('none', 'pages')
+        or (
+          coalesce(d.pii_epoch, '') = ${scanToken}::text
+          and exists (
+            select 1
+            from document_run_stage_states s
+            where s.run_id = r.id
+              and s.document_id = d.id
+              and s.stage_name = 'pii-detect'
+              and s.status = 'completed'
+              and s.attempt_token = ${scanToken}::text
+              and s.stats->'blocked' = 'false'::jsonb
+              and s.stats->'redacted' = 'false'::jsonb
+              and s.stats->'reviewRequired' = 'false'::jsonb
+              and s.stats->>'withholding' in ('none', 'pages')
+          )
+          and not exists (
+            select 1
+            from document_run_stage_states pi
+            where pi.run_id = r.id
+              and pi.document_id = d.id
+              and pi.stage_name = 'page-index'
+              and pi.status = 'processing'
+              and coalesce(pi.stats->'reused', 'false'::jsonb) is distinct from 'true'::jsonb
+              and pi.pii_basis is distinct from ${scanToken}::text
+          )
         )
       )
     on conflict do nothing
     returning page_id
   `;
-  return inserted.length > 0;
+  return { inserted: inserted.length > 0, stopTrying: inserted.length > 0 };
+}
+
+export async function recordRunBriefCandidates(
+  tx: SqlClient,
+  input: RecordRunBriefCandidatesInput,
+): Promise<boolean> {
+  const res = await recordRunBriefCandidatesWithStatus(tx, input);
+  return res.inserted;
+}
+
+/**
+ * Post-scan bounded candidate admission for a document whose `pii-detect` stage just completed
+ * cleanly while persisted `document_pages` already exist (e.g. reused `page-index` checkpoint).
+ * Scans the exact persisted page text with `createPiiTextScanner` under the run's live policy
+ * before inserting up to 2 candidates; never reopens a withdrawn/settled brief.
+ */
+export async function recordPostScanRunBriefCandidates(
+  tx: SqlClient,
+  input: {
+    orgId: string | null;
+    runId: string;
+    executionGeneration: string | null | undefined;
+    documentId: string;
+    scanToken: string | null | undefined;
+    policy: PiiPolicy;
+    tablesPresent?: boolean;
+  },
+): Promise<boolean> {
+  if (!input.orgId || !input.executionGeneration || !input.policy.enabled || !input.scanToken) return false;
+  const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
+  if (!present) return false;
+
+  const [brief] = await tx<{ run_id: string }[]>`
+    select b.run_id
+    from project_run_briefs b
+    join project_runs r
+      on r.id = b.run_id
+     and r.org_id = ${input.orgId}
+     and r.execution_generation = ${input.executionGeneration}
+     and r.control_state is null
+     and r.status in ('queued', 'processing', 'completed')
+    where b.run_id = ${input.runId}
+      and b.org_id = ${input.orgId}
+      and b.enrolled = true
+      and b.execution_generation = ${input.executionGeneration}
+      and b.work_status not in ('withdrawn', 'settled')
+    for key share of b
+  `;
+  if (!brief) return false;
+
+  // Skip immediately if this document already has candidate slots in this generation.
+  const [existing] = await tx<{ has_any: boolean }[]>`
+    select exists (
+      select 1
+      from project_run_brief_candidates
+      where run_id = ${input.runId}
+        and execution_generation = ${input.executionGeneration}
+        and document_id = ${input.documentId}
+    ) as has_any
+  `;
+  if (existing?.has_any) return false;
+
+  // Fetch a small bounded sample of earliest non-query, non-blocked, metadata-cleared persisted pages.
+  const rows = await tx<{ page_id: string; page_number: number; text: string }[]>`
+    select p.id as page_id, p.page_number, p.text
+    from documents d
+    join document_pages p
+      on p.document_id = d.id
+     and p.run_id = ${input.runId}
+    where d.id = ${input.documentId}
+      and d.run_id = ${input.runId}
+      and d.org_id = ${input.orgId}
+      and d.superseded_at is null
+      and d.purged_at is null
+      and coalesce(d.source_materialization_blocked, false) = false
+      and d.status not in ('failed', 'cancelled', 'pii_blocked')
+      and length(btrim(p.text)) > 0
+      and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
+      and not exists (
+        select 1
+        from document_page_states ps
+        where ps.document_id = d.id
+          and ps.page_number = p.page_number
+          and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
+      )
+    order by p.page_number asc
+    limit 16
+  `;
+  if (rows.length === 0) return false;
+
+  // Scan the exact persisted page text bytes directly under the run's live PII policy before admission.
+  const scanner = input.policy.patterns.length > 0
+    ? createPiiTextScanner(input.policy.patterns, input.policy.allowlistPatterns)
+    : null;
+  const clearedPages: RunBriefCandidatePageInput[] = [];
+  for (const row of rows) {
+    if (scanner && scanner(row.text, row.page_number).matches.length > 0) continue;
+    clearedPages.push({ pageId: row.page_id, pageNumber: row.page_number, text: row.text });
+  }
+  if (clearedPages.length === 0) return false;
+
+  return recordRunBriefCandidates(tx, {
+    orgId: input.orgId,
+    runId: input.runId,
+    executionGeneration: input.executionGeneration,
+    documentId: input.documentId,
+    pages: clearedPages,
+    policyFingerprint: runBriefPiiPolicyFingerprint(input.policy),
+    piiProof: {
+      mode: "pii-detect",
+      scanToken: input.scanToken,
+      coverageType: "full_scan",
+      clearedAt: new Date().toISOString(),
+    },
+    tablesPresent: present,
+  });
 }
 
 /**
  * Single set-based SQL insertion of up to 2 cleared candidates per newly copied target document
- * during `seedReusedStageOutputs` (zero page text transferred over the wire, O(1) round trips
- * regardless of whether 1 or 10,000 files are copied). Excludes source documents with any PII
- * withholding/redaction/review outcome and excludes query-materialized pages.
+ * during `seedReusedStageOutputs` (zero page text transferred over the wire, O(1) round trips).
+ * Verifies BOTH source and target PII clearance, non-blocked/non-superseded status, exact page
+ * text equality, and full recursive `reused_from_document_id` ancestry for query-origin / blocked
+ * exclusion (declining broken-chain or unverified deferred reuse).
  */
 export async function recordReusedRunBriefCandidates(
   tx: SqlClient,
@@ -282,28 +443,71 @@ export async function recordReusedRunBriefCandidates(
 
   const targetIds = [...new Set(input.targetDocumentIds)];
   const [result] = await tx<{ inserted: boolean }[]>`
-    with eligible_keys as (
+    with recursive reuse_ancestry as (
+      select
+        d.id as target_id,
+        d.id as ancestor_id,
+        d.reused_from_document_id as next_id,
+        d.org_id,
+        d.indexing_mode,
+        0 as depth,
+        array[d.id]::text[] as visited
+      from documents d
+      where d.id = any(${targetIds}::text[])
+        and d.run_id = ${input.runId}
+        and d.org_id = ${input.orgId}
+      union all
+      select
+        ra.target_id,
+        parent.id as ancestor_id,
+        parent.reused_from_document_id as next_id,
+        parent.org_id,
+        parent.indexing_mode,
+        ra.depth + 1,
+        ra.visited || parent.id
+      from reuse_ancestry ra
+      join documents parent
+        on parent.id = ra.next_id
+       and parent.org_id = ra.org_id
+      where ra.next_id is not null
+        and ra.depth < 32
+        and not (parent.id = any(ra.visited))
+    ),
+    -- Fail closed if any ancestor in the chain reused page-index from a now-deleted/missing parent
+    -- (so query-origin provenance cannot be verified).
+    broken_chain as (
+      select distinct ra.target_id
+      from reuse_ancestry ra
+      where ra.depth >= 1
+        and ra.next_id is null
+        and exists (
+          select 1
+          from document_run_stage_states st
+          where st.document_id = ra.ancestor_id
+            and st.stage_name = 'page-index'
+            and st.stats->'reused' = 'true'::jsonb
+        )
+    ),
+    eligible_raw as (
       select
         d.id as document_id,
         d.materialization_generation,
         p.id as page_id,
         p.page_number,
-        row_number() over (
-          partition by d.id
-          order by
-            (length(regexp_replace(p.text, '[[:space:]]+', '', 'g')) >= ${MIN_CANDIDATE_NONSPACE_CHARS}) desc,
-            p.page_number asc
-        ) as slot
+        (length(regexp_replace(p.text, '[[:space:]]+', '', 'g')) >= ${MIN_CANDIDATE_NONSPACE_CHARS}) as is_substantive
       from documents d
+      join project_runs r
+        on r.id = d.run_id
+       and r.org_id = d.org_id
+       and r.execution_generation = ${input.executionGeneration}
+       and public.docslurp_run_brief_pii_policy_fingerprint(r.pipeline) = ${input.policyFingerprint}
       join documents src
         on src.id = d.reused_from_document_id
        and src.org_id = d.org_id
+       and src.superseded_at is null
        and src.purged_at is null
+       and coalesce(src.source_materialization_blocked, false) = false
        and src.status not in ('failed', 'cancelled', 'pii_blocked')
-       and coalesce((src.metadata->'pii'->>'blocked')::boolean, false) = false
-       and coalesce((src.metadata->'pii'->>'redacted')::boolean, false) = false
-       and coalesce((src.metadata->'pii'->>'reviewRequired')::boolean, false) = false
-       and coalesce(src.metadata->'pii'->>'scope', 'none') = 'none'
       join document_pages p
         on p.document_id = d.id
        and p.run_id = ${input.runId}
@@ -318,14 +522,52 @@ export async function recordReusedRunBriefCandidates(
         and d.purged_at is null
         and coalesce(d.source_materialization_blocked, false) = false
         and d.status not in ('failed', 'cancelled', 'pii_blocked')
+        and not exists (select 1 from broken_chain bc where bc.target_id = d.id)
         and length(btrim(p.text)) > 0
+        and public.docslurp_doc_pii_page_clear(src.status, src.metadata, src.indexing_mode, p.page_number)
+        and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
+        -- Exclude any page that was query-materialized or PII-blocked on the target or ANY ancestor.
         and not exists (
           select 1
-          from document_page_states ps
-          where ps.document_id in (src.id, d.id)
-            and ps.page_number = p.page_number
+          from reuse_ancestry ra
+          join document_page_states ps
+            on ps.document_id = ra.ancestor_id
+           and ps.page_number = p.page_number
+          where ra.target_id = d.id
             and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
         )
+        -- For deferred-mode sources, do not infer non-query eligibility solely from missing page state:
+        -- require affirmative ingest/full-index materialization provenance.
+        and (
+          coalesce(src.indexing_mode, 'full') = 'full'
+          or exists (
+            select 1
+            from document_page_states ps
+            where ps.document_id = src.id
+              and ps.page_number = p.page_number
+              and ps.materialized_by in ('ingest', 'full-index')
+              and ps.state in ('parsed', 'indexed')
+          )
+        )
+    ),
+    doc_has_substantive as (
+      select document_id, bool_or(is_substantive) as has_substantive
+      from eligible_raw
+      group by document_id
+    ),
+    eligible_keys as (
+      select
+        er.document_id,
+        er.materialization_generation,
+        er.page_id,
+        er.page_number,
+        row_number() over (
+          partition by er.document_id
+          order by er.page_number asc
+        ) as slot
+      from eligible_raw er
+      join doc_has_substantive hs on hs.document_id = er.document_id
+      where (not hs.has_substantive) or er.is_substantive
     ),
     winners as (
       select ek.document_id, ek.materialization_generation, ek.page_id, ek.page_number, ek.slot, p.text
@@ -375,7 +617,7 @@ export async function markRunBriefCompleted(
   input: { runId: string; executionGeneration: string | null | undefined; tablesPresent?: boolean },
 ): Promise<boolean> {
   if (!input.executionGeneration) return false;
-  const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
+  const present = input.tablesPresent ?? (await runBriefTablesPresent(tx, { bypassNegativeCache: true }));
   if (!present) return false;
   const rows = await tx<{ run_id: string }[]>`
     update project_run_briefs
@@ -399,28 +641,48 @@ export async function markRunBriefCompleted(
  * `ORDER BY run_id ASC FOR UPDATE` (serializing strictly against concurrent candidate
  * producers taking `FOR KEY SHARE`), withdraws non-withdrawn briefs atomically, and THEN
  * deletes `project_run_brief_candidates` rows for those documents.
+ * Always bypasses negative table-presence caching so mandatory withdrawals never skip newly migrated tables.
  */
 export async function invalidateRunBriefsForDocuments(
   tx: SqlClient,
   documentIds: readonly string[],
-  options?: { tablesPresent?: boolean },
+  options?: { tablesPresent?: boolean; orgId?: string | null; nowait?: boolean },
 ): Promise<number> {
   const uniqueIds = [...new Set(documentIds.filter((id) => typeof id === "string" && id.length > 0))].sort();
   if (uniqueIds.length === 0) return 0;
-  const present = options?.tablesPresent ?? (await runBriefTablesPresent(tx));
+  const present =
+    options?.tablesPresent === true
+      ? true
+      : await runBriefTablesPresent(tx, { bypassNegativeCache: true });
   if (!present) return 0;
 
-  const locked = await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
-    select b.run_id, b.work_status, b.pending_dirty
-    from project_run_briefs b
-    where b.run_id in (
-      select d.run_id from documents d where d.id = any(${uniqueIds}::text[])
-      union
-      select c.run_id from project_run_brief_candidates c where c.document_id = any(${uniqueIds}::text[])
-    )
-    order by b.run_id asc
-    for update
-  `;
+  const orgScope = options?.orgId ?? null;
+  const lockClause = options?.nowait ? tx`for update nowait` : tx`for update`;
+
+  const locked = orgScope
+    ? await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
+        select b.run_id, b.work_status, b.pending_dirty
+        from project_run_briefs b
+        where b.org_id = ${orgScope}
+          and b.run_id in (
+            select d.run_id from documents d where d.id = any(${uniqueIds}::text[]) and d.org_id = ${orgScope}
+            union
+            select c.run_id from project_run_brief_candidates c where c.document_id = any(${uniqueIds}::text[])
+          )
+        order by b.run_id asc
+        ${lockClause}
+      `
+    : await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
+        select b.run_id, b.work_status, b.pending_dirty
+        from project_run_briefs b
+        where b.run_id in (
+          select d.run_id from documents d where d.id = any(${uniqueIds}::text[])
+          union
+          select c.run_id from project_run_brief_candidates c where c.document_id = any(${uniqueIds}::text[])
+        )
+        order by b.run_id asc
+        ${lockClause}
+      `;
 
   const toWithdraw = locked
     .filter((row) => row.work_status !== "withdrawn" || row.pending_dirty)
@@ -443,10 +705,20 @@ export async function invalidateRunBriefsForDocuments(
     `;
   }
 
-  await tx`
-    delete from project_run_brief_candidates
-    where document_id = any(${uniqueIds}::text[])
-  `;
+  if (orgScope) {
+    await tx`
+      delete from project_run_brief_candidates c
+      using project_run_briefs b
+      where c.run_id = b.run_id
+        and b.org_id = ${orgScope}
+        and c.document_id = any(${uniqueIds}::text[])
+    `;
+  } else {
+    await tx`
+      delete from project_run_brief_candidates
+      where document_id = any(${uniqueIds}::text[])
+    `;
+  }
 
   return toWithdraw.length;
 }
@@ -455,7 +727,7 @@ export async function invalidateRunBriefsForDocuments(
 export async function invalidateRunBriefsForDocument(
   tx: SqlClient,
   documentId: string,
-  options?: { tablesPresent?: boolean },
+  options?: { tablesPresent?: boolean; orgId?: string | null; nowait?: boolean },
 ): Promise<number> {
   return invalidateRunBriefsForDocuments(tx, [documentId], options);
 }
@@ -473,6 +745,7 @@ export async function settleTerminalRunBriefs(
     invalidateDocumentIds: readonly string[];
     completeRunId?: string | null;
     completeExecutionGeneration?: string | null;
+    orgId?: string | null;
     tablesPresent?: boolean;
   },
 ): Promise<{ withdrawnRuns: number; wokenCompletedRun: boolean }> {
@@ -483,17 +756,31 @@ export async function settleTerminalRunBriefs(
   if (uniqueDocIds.length === 0 && !completeRunId) {
     return { withdrawnRuns: 0, wokenCompletedRun: false };
   }
-  const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
+  const present =
+    input.tablesPresent === true
+      ? true
+      : await runBriefTablesPresent(tx, { bypassNegativeCache: true });
   if (!present) return { withdrawnRuns: 0, wokenCompletedRun: false };
 
+  const orgScope = input.orgId ?? null;
   const affectedRuns = uniqueDocIds.length > 0
-    ? await tx<{ run_id: string }[]>`
-        select distinct run_id from (
-          select d.run_id from documents d where d.id = any(${uniqueDocIds}::text[])
-          union
-          select c.run_id from project_run_brief_candidates c where c.document_id = any(${uniqueDocIds}::text[])
-        ) s
-      `
+    ? orgScope
+      ? await tx<{ run_id: string }[]>`
+          select distinct run_id from (
+            select d.run_id from documents d where d.id = any(${uniqueDocIds}::text[]) and d.org_id = ${orgScope}
+            union
+            select c.run_id from project_run_brief_candidates c
+            join project_run_briefs b on b.run_id = c.run_id and b.org_id = ${orgScope}
+            where c.document_id = any(${uniqueDocIds}::text[])
+          ) s
+        `
+      : await tx<{ run_id: string }[]>`
+          select distinct run_id from (
+            select d.run_id from documents d where d.id = any(${uniqueDocIds}::text[])
+            union
+            select c.run_id from project_run_brief_candidates c where c.document_id = any(${uniqueDocIds}::text[])
+          ) s
+        `
     : [];
   const invalidateRunSet = new Set(affectedRuns.map((row) => row.run_id));
   const allTargetRunIds = [
@@ -504,19 +791,34 @@ export async function settleTerminalRunBriefs(
   let wokenCompletedRun = false;
 
   if (allTargetRunIds.length > 0) {
-    const locked = await tx<{
-      run_id: string;
-      enrolled: boolean;
-      execution_generation: string;
-      work_status: string;
-      pending_dirty: boolean;
-    }[]>`
-      select run_id, enrolled, execution_generation, work_status, pending_dirty
-      from project_run_briefs
-      where run_id = any(${allTargetRunIds}::text[])
-      order by run_id asc
-      for update
-    `;
+    const locked = orgScope
+      ? await tx<{
+          run_id: string;
+          enrolled: boolean;
+          execution_generation: string;
+          work_status: string;
+          pending_dirty: boolean;
+        }[]>`
+          select run_id, enrolled, execution_generation, work_status, pending_dirty
+          from project_run_briefs
+          where run_id = any(${allTargetRunIds}::text[])
+            and org_id = ${orgScope}
+          order by run_id asc
+          for update
+        `
+      : await tx<{
+          run_id: string;
+          enrolled: boolean;
+          execution_generation: string;
+          work_status: string;
+          pending_dirty: boolean;
+        }[]>`
+          select run_id, enrolled, execution_generation, work_status, pending_dirty
+          from project_run_briefs
+          where run_id = any(${allTargetRunIds}::text[])
+          order by run_id asc
+          for update
+        `;
 
     const toWithdraw = locked
       .filter((row) => invalidateRunSet.has(row.run_id) && (row.work_status !== "withdrawn" || row.pending_dirty))
@@ -541,10 +843,20 @@ export async function settleTerminalRunBriefs(
     }
 
     if (uniqueDocIds.length > 0) {
-      await tx`
-        delete from project_run_brief_candidates
-        where document_id = any(${uniqueDocIds}::text[])
-      `;
+      if (orgScope) {
+        await tx`
+          delete from project_run_brief_candidates c
+          using project_run_briefs b
+          where c.run_id = b.run_id
+            and b.org_id = ${orgScope}
+            and c.document_id = any(${uniqueDocIds}::text[])
+        `;
+      } else {
+        await tx`
+          delete from project_run_brief_candidates
+          where document_id = any(${uniqueDocIds}::text[])
+        `;
+      }
     }
 
     if (completeRunId && input.completeExecutionGeneration && !invalidateRunSet.has(completeRunId)) {
@@ -578,24 +890,37 @@ export async function settleTerminalRunBriefs(
 
 /**
  * Transactional withdrawal by run ID (MUST be called inside an active transaction!).
- * Takes `FOR UPDATE` on `project_run_briefs` before deleting candidates so concurrent
- * candidate producers and drains serialize cleanly.
+ * Takes `FOR UPDATE` (or `FOR UPDATE NOWAIT` when `nowait: true`) on `project_run_briefs`
+ * before deleting candidates so concurrent candidate producers and drains serialize cleanly.
  */
 export async function invalidateRunBriefForRun(
   tx: SqlClient,
   runId: string,
-  options?: { tablesPresent?: boolean },
+  options?: { tablesPresent?: boolean; orgId?: string | null; nowait?: boolean },
 ): Promise<number> {
   if (!runId) return 0;
-  const present = options?.tablesPresent ?? (await runBriefTablesPresent(tx));
+  const present =
+    options?.tablesPresent === true
+      ? true
+      : await runBriefTablesPresent(tx, { bypassNegativeCache: true });
   if (!present) return 0;
 
-  const locked = await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
-    select run_id, work_status, pending_dirty
-    from project_run_briefs
-    where run_id = ${runId}
-    for update
-  `;
+  const orgScope = options?.orgId ?? null;
+  const lockClause = options?.nowait ? tx`for update nowait` : tx`for update`;
+  const locked = orgScope
+    ? await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
+        select run_id, work_status, pending_dirty
+        from project_run_briefs
+        where run_id = ${runId}
+          and org_id = ${orgScope}
+        ${lockClause}
+      `
+    : await tx<{ run_id: string; work_status: string; pending_dirty: boolean }[]>`
+        select run_id, work_status, pending_dirty
+        from project_run_briefs
+        where run_id = ${runId}
+        ${lockClause}
+      `;
 
   let withdrawn = 0;
   if (locked.length > 0 && (locked[0]!.work_status !== "withdrawn" || locked[0]!.pending_dirty)) {
@@ -616,10 +941,20 @@ export async function invalidateRunBriefForRun(
     withdrawn = 1;
   }
 
-  await tx`
-    delete from project_run_brief_candidates
-    where run_id = ${runId}
-  `;
+  if (orgScope) {
+    await tx`
+      delete from project_run_brief_candidates c
+      using project_run_briefs b
+      where c.run_id = b.run_id
+        and b.org_id = ${orgScope}
+        and c.run_id = ${runId}
+    `;
+  } else {
+    await tx`
+      delete from project_run_brief_candidates
+      where run_id = ${runId}
+    `;
+  }
 
   return withdrawn;
 }

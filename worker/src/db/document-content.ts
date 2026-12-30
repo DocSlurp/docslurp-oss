@@ -13,8 +13,10 @@ import { retryTransaction } from "./transaction-retry.js";
 import {
   invalidateRunBriefsForDocument,
   notifyBriefQueue,
-  recordRunBriefCandidates,
+  recordRunBriefCandidatesWithStatus,
   runBriefTablesPresent,
+  selectBriefCandidatePagesDetailed,
+  type RunBriefCandidatePageInput,
 } from "./run-brief-ledger.js";
 
 /** The document content port stages write through (pipeline CheckpointStore.content). */
@@ -285,12 +287,16 @@ export class PostgresDocumentContent {
       throw new DocumentOutOfScopeError(scope.documentId, "org");
     }
 
-    let briefCandidatesInserted = false;
+    let briefCandidatesDone = !scope.briefCandidate || !scope.expectedExecutionGeneration;
     const tablesPresent = await runBriefTablesPresent(this.sql);
+    const fallbackCandidates: RunBriefCandidatePageInput[] = [];
+    const batches = [...batchedRows(rows)];
 
     // Bounded per-batch commits (1,000 rows per transaction) keep first-page visibility fast
     // and avoid holding document/page-counter trigger locks across a 20,000-page document.
-    for (const batch of batchedRows(rows)) {
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+      const batch = batches[batchIndex]!;
+      const isLastBatch = batchIndex === batches.length - 1;
       let batchInsertedBrief = false;
       await this.sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
@@ -419,34 +425,55 @@ export class PostgresDocumentContent {
 
         const replacedExisting = writtenRows.some((row) => row.replaced);
         if (replacedExisting) {
-          await invalidateRunBriefsForDocument(client, scope.documentId, { tablesPresent });
+          await invalidateRunBriefsForDocument(client, scope.documentId, {
+            orgId: scope.orgId,
+            tablesPresent,
+          });
+          briefCandidatesDone = true;
         } else if (
-          !briefCandidatesInserted &&
+          !briefCandidatesDone &&
           scope.briefCandidate &&
           scope.expectedExecutionGeneration &&
           writtenRows.length > 0
         ) {
           const writtenIdSet = new Set(writtenRows.map((row) => row.id));
           const excluded = scope.briefCandidate.excludePageNumbers;
-          const candidatePages = batch
+          const batchCandidates = batch
             .filter((row) => writtenIdSet.has(row.id) && !excluded?.has(row.page_number) && row.text.trim().length > 0)
             .map((row) => ({ pageId: row.id, pageNumber: row.page_number, text: row.text }));
-          if (candidatePages.length > 0) {
-            batchInsertedBrief = await recordRunBriefCandidates(client, {
+          const { substantive, fallback } = selectBriefCandidatePagesDetailed(batchCandidates);
+          for (const fb of fallback) {
+            if (
+              fallbackCandidates.length < 2 &&
+              !fallbackCandidates.some((existing) => existing.pageId === fb.pageId || existing.pageNumber === fb.pageNumber)
+            ) {
+              fallbackCandidates.push(fb);
+            }
+          }
+          const toInsert =
+            substantive.length > 0
+              ? substantive
+              : isLastBatch && fallbackCandidates.length > 0
+                ? fallbackCandidates
+                : [];
+          if (toInsert.length > 0) {
+            const res = await recordRunBriefCandidatesWithStatus(client, {
               orgId: scope.orgId,
               runId: scope.runId,
               executionGeneration: scope.expectedExecutionGeneration,
               documentId: scope.documentId,
-              pages: candidatePages,
+              pages: toInsert,
               policyFingerprint: scope.briefCandidate.policyFingerprint,
               piiProof: scope.briefCandidate.piiProof,
               tablesPresent,
             });
+            batchInsertedBrief = res.inserted;
+            if (res.stopTrying) briefCandidatesDone = true;
           }
         }
       });
       if (batchInsertedBrief) {
-        briefCandidatesInserted = true;
+        briefCandidatesDone = true;
         // Wake immediately after the first committed batch with candidates rather than waiting for later batches.
         notifyBriefQueue(this.sql);
       }

@@ -599,7 +599,7 @@ export async function purgeSupersededDocuments(
         });
         await reclaimReusedArtifacts(client, txStorage, inheritedUris);
         // Withdraw after remote storage/vector cleanup so unrelated runs do not wait on external I/O.
-        await invalidateRunBriefsForDocument(client, doc.id);
+        await invalidateRunBriefsForDocument(client, doc.id, { orgId: doc.org_id });
 
         if (doc.replacement_run_id && doc.replacement_user_id) {
           await appendProjectRunEvent({
@@ -736,7 +736,7 @@ async function archiveDocument(
 ): Promise<void> {
   if (!doc.vectors_shared) await deleteDocumentVectors(client, doc, options, deleteVectorRows);
   await deleteDocumentSummaries(client, doc, options, deleteVectorRows);
-  await invalidateRunBriefsForDocument(client, doc.id);
+  await invalidateRunBriefsForDocument(client, doc.id, { orgId: doc.org_id });
   const kgNodeIds = await knowledgeGraphNodesForDocument(client, doc.id);
   for (const table of archiveTables) {
     await client`delete from ${client(table)} where document_id = ${doc.id}`;

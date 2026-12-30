@@ -865,10 +865,29 @@ export async function materializePageRange(
           union all select d.project_id from documents d where d.id = ${documentId})
         order by p.id for key share
       `;
-      if (billsHere) {
-        await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for update), ${claimedBy}), true)`;
+      // Lock BOTH the claiming run and the source document's run (when distinct) in stable ascending
+      // order BEFORE locking the document row so page/chunk FK checks on `document.runId` never invert
+      // lock order against retention sweeps holding `project_runs FOR UPDATE`.
+      const lockClaimedRun = async () => {
+        if (billsHere) {
+          await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for update), ${claimedBy}), true)`;
+        } else {
+          await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for no key update), ${claimedBy}), true)`;
+        }
+      };
+      const lockSourceRun = async () => {
+        await client`select id from project_runs where id = ${document.runId} for key share`;
+      };
+      if (document.runId && document.runId !== claimedBy) {
+        if (document.runId < claimedBy) {
+          await lockSourceRun();
+          await lockClaimedRun();
+        } else {
+          await lockClaimedRun();
+          await lockSourceRun();
+        }
       } else {
-        await client`select docslurp_assert_stage_write(coalesce((select r.id from project_runs r where r.id = ${claimedBy} for no key update), ${claimedBy}), true)`;
+        await lockClaimedRun();
       }
       // A document deleted meanwhile took its ledger rows with it: stop the range (the activity reports it), never
       // mistake the missing rows for a lost claim.

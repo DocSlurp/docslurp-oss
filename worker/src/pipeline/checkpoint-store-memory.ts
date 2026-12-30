@@ -201,6 +201,10 @@ export class MemoryDocumentRecords implements DocumentRecords {
     return true;
   }
 
+  async documentMaterializationGeneration(_scope: DocumentRowScope): Promise<number | null> {
+    return null;
+  }
+
   async setDocumentParseSource(runId: string, documentId: string, decision: ParseSourceDecisionRecord | null): Promise<boolean> {
     const row = this.documents.get(documentId);
     if (!row || row.runId !== runId) return false;

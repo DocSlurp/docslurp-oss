@@ -8,6 +8,8 @@ import type { CommandRunner } from "../tools/runner.js";
 import type { ArtifactStore } from "../tools/storage.js";
 import { extractTextForEmbedding, estimateTokens } from "./embedding-runtime.js";
 import { indexableDocuments } from "../pipeline/pii-gate.js";
+import { createPiiTextScanner } from "../lib/pii-redaction.js";
+import { resolvePolicy } from "./pii-detect.js";
 import { runArtifactRoot } from "../lib/artifact-root.js";
 import { TEXT_RULE_FORMATS } from "../lib/text-page-count.js";
 
@@ -61,6 +63,17 @@ export class PageIndexStage implements Stage {
         artifactSlot,
         "page index ready",
         async () => {
+          // Capture expected materialization_generation BEFORE reading source/artifacts so any
+          // concurrent revocation (retention/review) is rejected under the document lock on commit.
+          const expectedMaterializationGeneration =
+            state.store && typeof state.store.records?.documentMaterializationGeneration === "function"
+              ? await state.store.records.documentMaterializationGeneration({
+                  orgId: state.run.orgId ?? null,
+                  runId: state.run.id,
+                  documentId: document.id,
+                })
+              : null;
+
           const markdown = state.artifactLedger.readDocument(document.id, "markdown");
           const canonical = state.artifactLedger.readDocument(document.id, "canonical-document");
           const nativeOnly = !qualityAllowsPageReading(documentLadderPolicy(state.run.pipeline, Math.max(1, document.pageCount)).quality);
@@ -92,10 +105,10 @@ export class PageIndexStage implements Stage {
 
           // Unbound states (unit tests) persist no page rows; every stage activity's state is bound (loadRunState).
           if (state.store) {
-            const piiPolicy = state.run.pipeline.piiPolicy;
-            const policyFingerprint = runBriefPiiPolicyFingerprint(piiPolicy);
+            const resolvedPiiPolicy = resolvePolicy(state.run.pipeline);
+            const policyFingerprint = runBriefPiiPolicyFingerprint(resolvedPiiPolicy);
             let briefCandidate: DocumentRowScope["briefCandidate"];
-            if (!piiPolicy?.enabled) {
+            if (!resolvedPiiPolicy.enabled) {
               briefCandidate = {
                 policyFingerprint,
                 piiProof: {
@@ -125,10 +138,20 @@ export class PageIndexStage implements Stage {
                     Array.isArray(piiStats.withheldPages) &&
                     piiStats.withheldPages.every((p): p is number => Number.isSafeInteger(p) && p >= 1)));
               if (piiStage?.status === "completed" && validWithholding && typeof scanToken === "string" && scanToken.length > 0) {
-                const withheldPages =
-                  piiStats.withholding === "pages"
-                    ? new Set(piiStats.withheldPages as number[])
-                    : undefined;
+                const excludedPages = new Set<number>(
+                  piiStats.withholding === "pages" ? (piiStats.withheldPages as number[]) : [],
+                );
+                // Verify the exact page text bytes being persisted against the run's live PII scanner
+                // so bytes that diverged from an earlier scan can never be admitted as brief candidates.
+                if (resolvedPiiPolicy.patterns.length > 0) {
+                  const scanner = createPiiTextScanner(resolvedPiiPolicy.patterns, resolvedPiiPolicy.allowlistPatterns);
+                  for (const row of pageRows) {
+                    if (excludedPages.has(row.pageNumber) || row.text.trim().length === 0) continue;
+                    if (scanner(row.text, row.pageNumber).matches.length > 0) {
+                      excludedPages.add(row.pageNumber);
+                    }
+                  }
+                }
                 briefCandidate = {
                   policyFingerprint,
                   piiProof: {
@@ -137,7 +160,7 @@ export class PageIndexStage implements Stage {
                     coverageType: "full_scan",
                     clearedAt: new Date().toISOString(),
                   },
-                  excludePageNumbers: withheldPages,
+                  excludePageNumbers: excludedPages.size > 0 ? excludedPages : undefined,
                 };
               }
             }
@@ -146,6 +169,7 @@ export class PageIndexStage implements Stage {
               runId: state.run.id,
               documentId: document.id,
               expectedExecutionGeneration: state.executionGeneration ?? null,
+              ...(expectedMaterializationGeneration !== null ? { expectedMaterializationGeneration } : {}),
               stageName: this.name,
               attemptToken: state.stageAttemptToken(document.id, this.name),
               ...(briefCandidate ? { briefCandidate } : {}),

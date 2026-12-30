@@ -20,10 +20,12 @@ import {
   invalidateRunBriefsForDocument,
   invalidateRunBriefsForDocuments,
   notifyBriefQueue,
+  recordPostScanRunBriefCandidates,
   recordReusedRunBriefCandidates,
   runBriefTablesPresent,
   settleTerminalRunBriefs,
 } from "./run-brief-ledger.js";
+import { resolvePolicy } from "../stages/pii-detect.js";
 
 import { adoptBackfillDocuments } from "../deferred/backfill-adoption.js";
 import { completingDocumentStamp, runReusesExtraction, runStamp, runStampsIngestVersion, stampDocumentIngestVersion } from "./ingest-version.js";
@@ -1379,6 +1381,7 @@ export class PostgresRunLedger implements CheckpointStore {
           invalidateDocumentIds: terminalInvalidatedDocIds,
           completeRunId: state.run.id,
           completeExecutionGeneration: owner.executionGeneration ?? state.executionGeneration ?? null,
+          orgId: owner.orgId ?? state.run.orgId ?? null,
           tablesPresent: briefTablesPresent,
         });
         if (briefOutcome.wokenCompletedRun) {
@@ -1484,7 +1487,7 @@ export class PostgresRunLedger implements CheckpointStore {
       const deadLettered = plan.deadLettered;
       const nextStats = plan.stats as JsonMap;
 
-      const [row] = await client<{ user_id: string; stats: JsonMap | null }[]>`
+      const [row] = await client<{ org_id: string | null; user_id: string; stats: JsonMap | null }[]>`
         update project_runs
         set
           status = 'failed',
@@ -1498,7 +1501,7 @@ export class PostgresRunLedger implements CheckpointStore {
           stats = ${this.toJson(nextStats)}::jsonb,
           updated_at = now()
         where id = ${runId}
-        returning user_id, stats
+        returning org_id, user_id, stats
       `;
 
       if (!row) {
@@ -1523,9 +1526,9 @@ export class PostgresRunLedger implements CheckpointStore {
       const retiredRows = await client<{ id: string }[]>`
         select id from documents where run_id = ${runId} and (superseded_at = now() or status in ('failed', 'cancelled'))
       `;
-      await invalidateRunBriefForRun(client, runId);
+      await invalidateRunBriefForRun(client, runId, { orgId: row.org_id });
       if (retiredRows.length > 0) {
-        await invalidateRunBriefsForDocuments(client, retiredRows.map((r) => r.id));
+        await invalidateRunBriefsForDocuments(client, retiredRows.map((r) => r.id), { orgId: row.org_id });
       }
 
       await insertProjectRunEvents({ sql: client, events: [{
@@ -1882,7 +1885,7 @@ export class PostgresRunLedger implements CheckpointStore {
         select id from documents where run_id = ${state.run.id} and superseded_at = now()
       `;
       if (superseded.length > 0) {
-        await invalidateRunBriefsForDocuments(client, superseded.map((row) => row.id));
+        await invalidateRunBriefsForDocuments(client, superseded.map((row) => row.id), { orgId: state.run.orgId ?? null });
       }
     })).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
 
@@ -2084,7 +2087,10 @@ export class PostgresRunLedger implements CheckpointStore {
             hasPriorExposure = exp?.exposed === true;
           }
           if (hasPriorExposure) {
-            await invalidateRunBriefsForDocument(client, documentId, { tablesPresent: briefTablesPresent });
+            await invalidateRunBriefsForDocument(client, documentId, {
+              orgId: state.run.orgId ?? null,
+              tablesPresent: briefTablesPresent,
+            });
           }
         }
         return rows;
@@ -2283,7 +2289,7 @@ export class PostgresRunLedger implements CheckpointStore {
             `;
             if (selfSuperseded) invalidatedIds.push(selfSuperseded.id);
             if (invalidatedIds.length > 0) {
-              await invalidateRunBriefsForDocuments(client, invalidatedIds);
+              await invalidateRunBriefsForDocuments(client, invalidatedIds, { orgId: state.run.orgId ?? null });
             }
           });
           readBatch?.commit();
@@ -2334,16 +2340,38 @@ export class PostgresRunLedger implements CheckpointStore {
         // it wrote under its own keys, recorded by its attempt, are stamped with its token: the document's PII epoch once
         // this commits). A crash after the completion can then never leave the slots on the pre-scan files.
         let flushed: { written: Record<string, string>; dropped: string[] } | null = null;
+        let postScanBriefInserted = false;
+        const piiCleanForBrief =
+          vetsFiles &&
+          state.run.pipeline.piiPolicy?.enabled === true &&
+          stats.blocked === false &&
+          stats.redacted === false &&
+          stats.reviewRequired === false &&
+          stats.withholding === "none" &&
+          typeof attemptToken === "string" &&
+          attemptToken.length > 0;
+        const resolvedPiiPolicy = piiCleanForBrief ? resolvePolicy(state.run.pipeline) : null;
         const [written] = await retryTransaction(`complete-document-stage run=${state.run.id} stage=${stage}`, async () => {
           if (!vetsFiles) return await completion(this.sql);
           return (await this.sql.begin(async (tx) => {
             const client = tx as unknown as Sql<Record<string, unknown>>;
             const rows = await completion(client);
             flushed = rows[0]?.current === true ? await this.flushDocumentSlots(client, state, documentId) : null;
+            if (rows[0]?.current === true && resolvedPiiPolicy && attemptToken) {
+              postScanBriefInserted = await recordPostScanRunBriefCandidates(client, {
+                orgId: state.run.orgId ?? null,
+                runId: state.run.id,
+                executionGeneration: state.executionGeneration ?? null,
+                documentId,
+                scanToken: attemptToken,
+                policy: resolvedPiiPolicy,
+              });
+            }
             return rows;
           })) as unknown as { current: boolean }[];
         });
         if (flushed) settleFlushedSlots(state, flushed);
+        if (postScanBriefInserted) notifyBriefQueue(this.sql);
         // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
         if (written?.current !== true) throw new StaleExecutionError();
       }
@@ -2526,7 +2554,10 @@ export class PostgresRunLedger implements CheckpointStore {
             superseded = sup?.s === true;
           }
           if (superseded) {
-            await invalidateRunBriefsForDocument(client, documentId, { tablesPresent: briefTablesPresent });
+            await invalidateRunBriefsForDocument(client, documentId, {
+              orgId: state.run.orgId ?? null,
+              tablesPresent: briefTablesPresent,
+            });
           }
         }
         return rows;
@@ -2755,6 +2786,13 @@ export class PostgresRunLedger implements CheckpointStore {
       // one committing after that last read lands mid-run: the run finishes under its admitted policy, and no refused
       // run is ever left holding seeded rows.
       await assertRunPolicyCoversProject(client as never, runId);
+      const [hasPurgeClaimColRow] = await client<{ present: boolean }[]>`
+        select exists (
+          select 1 from information_schema.columns
+          where table_schema = 'public' and table_name = 'project_runs' and column_name = 'artifact_purge_claimed_generation'
+        ) as present
+      `;
+      const hasPurgeClaimCol = hasPurgeClaimColRow?.present === true;
       const docs = await client<{
         id: string;
         reused_from_document_id: string | null;
@@ -2768,7 +2806,9 @@ export class PostgresRunLedger implements CheckpointStore {
           -- The run as joined (same organization), never the document's raw run_id: an unmatched run is no source.
           source_run.id as source_run_id,
           source.purged_at is not null as source_purged,
-          source_run.artifacts_purged_at is not null as source_artifacts_purged,
+          (source_run.artifacts_purged_at is not null
+            or coalesce(source.source_materialization_blocked, false)
+            ${hasPurgeClaimCol ? client`or source_run.artifact_purge_claimed_generation is not null` : client``}) as source_artifacts_purged,
           -- Reused outputs (pii-detect's verdict, extracted text) carry the source run's privacy and PII policy: a source
           -- run whose policy does not cover this run's is no source (the same ranking as the run admission fence).
           source_run.id is not null and docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers

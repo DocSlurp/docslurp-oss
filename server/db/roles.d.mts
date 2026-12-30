@@ -24,6 +24,8 @@ export declare function roleGrantStatements(options: {
   migrationsTable?: boolean;
   migrationLedger?: boolean;
   nativeSchema?: boolean;
+  /** Optional table -> column names map used to drop grants for columns not yet present. */
+  columns?: Readonly<Record<string, readonly string[]>> | null;
   /** write_run_artifacts and the two reference triggers exist (20261217T2101). */
   artifactRefWriters?: boolean;
 }): string[];

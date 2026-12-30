@@ -1,8 +1,10 @@
 export declare const INDEX_NAME: string;
+export type BriefChunkIndexStateValue = "missing" | "valid" | "invalid";
+export type BriefChunkIndexAction = "present" | "built" | "dry-run" | "busy";
 type QueryClient = { query(text: string, values?: unknown[]): Promise<{ rows: any[] }> };
 export declare function briefChunkIndexState(
   client: QueryClient,
-): Promise<{ state: "missing" | "valid" | "invalid"; bytes: number; keys: string[] }>;
+): Promise<{ state: BriefChunkIndexStateValue; bytes: number; keys: string[] }>;
 export declare function ensureBriefChunkIndex(
   client: QueryClient,
   options?: {
@@ -11,4 +13,4 @@ export declare function ensureBriefChunkIndex(
     sleep?: (ms: number) => Promise<void>;
     dryRun?: boolean;
   },
-): Promise<{ action: string; ready: boolean; bytes?: number; ms?: number; state?: string }>;
+): Promise<{ action: BriefChunkIndexAction; ready: boolean; bytes?: number; ms?: number; state?: BriefChunkIndexStateValue }>;

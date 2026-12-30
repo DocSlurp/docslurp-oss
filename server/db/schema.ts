@@ -2378,6 +2378,7 @@ export const projectRuns = pgTable(
       withTimezone: true,
       mode: "string",
     }),
+    artifactPurgeClaimedGeneration: text("artifact_purge_claimed_generation"),
     failureCount: integer("failure_count").default(0).notNull(),
     deadLetteredAt: timestamp("dead_lettered_at", {
       withTimezone: true,

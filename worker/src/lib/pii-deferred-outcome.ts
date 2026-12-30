@@ -218,21 +218,36 @@ export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input
   if (!row) return null;
   // Detect coverage loss on a scan reset (e.g. a previously scanned page omitted from the new scan)
   // or ANY PII match (including flag_for_review): revoke briefs atomically before returning.
+  // Normalize scan pages once to valid [1..pageCount] integers so out-of-range page numbers cannot mask a shrink.
+  const normalizedScanPages = input.scan
+    ? new Set(
+        [...input.scan.pages].filter(
+          (page): page is number => Number.isSafeInteger(page) && page >= 1 && page <= input.pageCount,
+        ),
+      )
+    : null;
   const priorPii = row.pii && typeof row.pii === "object" && !Array.isArray(row.pii) ? (row.pii as Record<string, unknown>) : null;
   const priorScanned = Array.isArray(priorPii?.scannedPages)
-    ? priorPii.scannedPages.filter((p): p is number => Number.isSafeInteger(p) && p >= 1)
+    ? priorPii.scannedPages.filter(
+        (p): p is number => Number.isSafeInteger(p) && p >= 1 && p <= input.pageCount,
+      )
     : [];
   const coverageShrank =
     input.scan?.reset === true &&
-    ((priorPii?.scanComplete === true && input.scan.pages.size < input.pageCount) ||
-      priorScanned.some((page) => !input.scan!.pages.has(page)));
+    normalizedScanPages !== null &&
+    ((priorPii?.scanComplete === true && normalizedScanPages.size < input.pageCount) ||
+      priorScanned.some((page) => !normalizedScanPages.has(page)));
   const mustWithdrawBrief = input.pages.size > 0 || coverageShrank;
 
   const existingPages = piiWithholding({ status: row.status, metadata: { pii: row.pii ?? null } });
   const withheld = new Set<number>([...(existingPages.scope === "pages" ? existingPages.pages : []), ...(input.action === "redact_artifacts" ? [] : input.pages.keys())]);
   // Under redaction the matched pages' own images still show the value: withheld too.
   for (const page of input.action === "redact_artifacts" ? input.pages.keys() : []) withheld.add(page);
-  const match: DeferredPiiMatch = { ...input, withheldArtifactUris: deferredWithheldArtifactUris(row.artifacts, documentId, input.sourceUri, withheld) };
+  const normalizedInput: DeferredPiiMatchInput =
+    input.scan && normalizedScanPages !== null
+      ? { ...input, scan: { ...input.scan, pages: normalizedScanPages } }
+      : input;
+  const match: DeferredPiiMatch = { ...normalizedInput, withheldArtifactUris: deferredWithheldArtifactUris(row.artifacts, documentId, input.sourceUri, withheld) };
   const merged = mergeDeferredPiiOutcome(row, match);
   if (!merged) {
     if (mustWithdrawBrief) {

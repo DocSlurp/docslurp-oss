@@ -26,7 +26,7 @@ import type { Document } from "../models.js";
 import { runDocumentStage, runDocuments, isCostCapExceeded } from "../pipeline/checkpoints.js";
 import { resolvePolicy } from "./pii-detect.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { DocumentOutOfScopeError } from "../db/missing-document.js";
+import { DocumentNotFoundError, DocumentOutOfScopeError } from "../db/missing-document.js";
 import { StaleExecutionError } from "../db/execution-ownership.js";
 import { jsonRowsText } from "../db/sql-helpers.js";
 import {
@@ -35,7 +35,7 @@ import {
   recordRunBriefCandidates,
   runBriefTablesPresent,
 } from "../db/run-brief-ledger.js";
-import { piiPolicyWithholds, piiWithholding, runBriefPiiPolicyFingerprint } from "@docslurp/shared";
+import { isPageWithheld, piiPolicyWithholds, piiWithholding, runBriefPiiPolicyFingerprint } from "@docslurp/shared";
 import { mapSearchText, scrubDocumentMap } from "../lib/pii-document-map.js";
 import { loadDocumentPiiWithholding } from "../pipeline/pii-gate.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
@@ -514,6 +514,18 @@ export class DocumentMapStage implements Stage {
     if (!orgId) {
       throw new DocumentOutOfScopeError(document.id, "org");
     }
+    // Capture expected materialization_generation BEFORE extracting source text so any concurrent
+    // revocation (retention or review) is rejected under the document lock on commit.
+    const [preDoc] = state.executionGeneration !== undefined
+      ? await sql<{ materialization_generation: number | null }[]>`
+          select materialization_generation
+          from documents
+          where id = ${document.id} and org_id = ${orgId} and run_id = ${state.run.id}
+          limit 1
+        `
+      : [];
+    const expectedMaterializationGeneration =
+      preDoc !== undefined ? Number(preDoc.materialization_generation ?? 0) : null;
 
     // Coarse layer: one pdftotext call per contiguous span (not per page).
     const coarse = new Map<number, string>();
@@ -594,25 +606,43 @@ export class DocumentMapStage implements Stage {
         superseded_at: string | null;
         purged_at: string | null;
         source_materialization_blocked: boolean | null;
+        materialization_generation: number | null;
       }[]>`
-        select id, status, superseded_at, purged_at, source_materialization_blocked
+        select id, status, superseded_at, purged_at, source_materialization_blocked, materialization_generation
         from documents
         where id = ${document.id}
           and org_id = ${orgId}
           and run_id = ${state.run.id}
         for no key update
       `;
-      if (!ownedDoc) throw new DocumentOutOfScopeError(document.id, "org and run");
+      if (!ownedDoc) {
+        const [found] = await q<{ org_ok: boolean; run_ok: boolean }[]>`
+          select coalesce(org_id = ${orgId}, false) as org_ok,
+                 coalesce(run_id = ${state.run.id}, false) as run_ok
+          from documents
+          where id = ${document.id}
+          limit 1
+        `;
+        if (found) {
+          const mismatch = !found.org_ok && !found.run_ok ? "org and run" as const : !found.org_ok ? "org" as const : "run" as const;
+          throw new DocumentOutOfScopeError(document.id, mismatch);
+        }
+        throw new DocumentNotFoundError(document.id);
+      }
       if (
         state.executionGeneration !== undefined &&
         (ownedDoc.superseded_at !== null ||
           ownedDoc.purged_at !== null ||
           ownedDoc.source_materialization_blocked === true ||
-          ["failed", "cancelled", "pii_blocked"].includes(ownedDoc.status))
+          ["failed", "cancelled", "pii_blocked"].includes(ownedDoc.status) ||
+          (expectedMaterializationGeneration !== null &&
+            Number(ownedDoc.materialization_generation ?? 0) !== expectedMaterializationGeneration))
       ) {
         throw new StaleExecutionError();
       }
-      const mapAttemptToken = state.stageAttemptToken(document.id, this.name);
+      const mapAttemptToken = typeof state.stageAttemptToken === "function"
+        ? state.stageAttemptToken(document.id, this.name)
+        : null;
       if (mapAttemptToken !== null) {
         const [heldStage] = await q<{ ok: boolean }[]>`
           select true as ok
@@ -732,66 +762,82 @@ export class DocumentMapStage implements Stage {
         if (outcome?.withdrewBrief || matchedPages.size > 0) withdrewBrief = true;
       }
       if (!withdrewBrief && (replacedExistingPages || blockedPages.length > 0)) {
-        await invalidateRunBriefsForDocument(q as never, document.id, { tablesPresent });
+        await invalidateRunBriefsForDocument(q as never, document.id, { orgId, tablesPresent });
         withdrewBrief = true;
       }
 
-      if (!withdrewBrief && !replacedExistingPages && blockedPages.length === 0 && matchedPages.size === 0 && writtenCoarseIds.size > 0) {
-        // Verify effective persisted PII outcome under the document lock before admitting candidates.
-        const [docPiiRow] = await q<{ status: string | null; metadata: unknown; indexing_mode: string | null }[]>`
-          select status, metadata, indexing_mode from documents where id = ${document.id}
+      if (
+        !withdrewBrief &&
+        !replacedExistingPages &&
+        blockedPages.length === 0 &&
+        matchedPages.size === 0 &&
+        writtenCoarseIds.size > 0 &&
+        tablesPresent &&
+        state.executionGeneration
+      ) {
+        // Fast-path enrollment check before reading full document metadata or building candidate arrays.
+        const [briefEnrolled] = await q<{ ok: boolean }[]>`
+          select true as ok
+          from project_run_briefs
+          where run_id = ${state.run.id}
+            and org_id = ${orgId}
+            and enrolled = true
+            and execution_generation = ${state.executionGeneration}
+            and work_status not in ('withdrawn', 'settled')
+          limit 1
         `;
-        const effective = docPiiRow
-          ? piiWithholding({ status: docPiiRow.status, metadata: docPiiRow.metadata, indexingMode: docPiiRow.indexing_mode })
-          : { scope: "document" as const };
-        const rawPii =
-          docPiiRow?.metadata && typeof docPiiRow.metadata === "object" && !Array.isArray(docPiiRow.metadata)
-            ? ((docPiiRow.metadata as Record<string, unknown>).pii as Record<string, unknown> | null | undefined)
-            : null;
-        const effectiveBlockedOrRedacted =
-          effective.scope === "document" ||
-          effective.scope === "sections" ||
-          rawPii?.blocked === true ||
-          rawPii?.redacted === true ||
-          rawPii?.reviewRequired === true;
+        if (briefEnrolled?.ok) {
+          // Verify effective persisted PII outcome under the document lock before admitting candidates.
+          const [docPiiRow] = await q<{ status: string | null; metadata: unknown; indexing_mode: string | null }[]>`
+            select status, metadata, indexing_mode from documents where id = ${document.id}
+          `;
+          const effective = docPiiRow
+            ? piiWithholding({ status: docPiiRow.status, metadata: docPiiRow.metadata, indexingMode: docPiiRow.indexing_mode })
+            : { scope: "document" as const };
+          const rawPii =
+            docPiiRow?.metadata && typeof docPiiRow.metadata === "object" && !Array.isArray(docPiiRow.metadata)
+              ? ((docPiiRow.metadata as Record<string, unknown>).pii as Record<string, unknown> | null | undefined)
+              : null;
+          const effectiveBlockedOrRedacted =
+            effective.scope === "document" ||
+            effective.scope === "sections" ||
+            rawPii?.blocked === true ||
+            rawPii?.redacted === true ||
+            rawPii?.reviewRequired === true;
 
-        if (!effectiveBlockedOrRedacted) {
-          const effectiveWithheldPages = effective.scope === "pages" ? effective.pages : new Set<number>();
-          const effectiveScannedSet =
-            rawPii?.scanComplete === true
-              ? null
-              : Array.isArray(rawPii?.scannedPages)
-                ? new Set(rawPii.scannedPages.filter((p): p is number => Number.isSafeInteger(p) && p >= 1))
-                : scannedPages;
-          const candidatePages = coarseRows
-            .filter(([pageNumber]) => {
-              const pageId = `${document.id}-page-${String(pageNumber).padStart(4, "0")}`;
-              if (!writtenCoarseIds.has(pageId)) return false;
-              if (effectiveWithheldPages.has(pageNumber)) return false;
-              if (policy.enabled && effectiveScannedSet !== null && !effectiveScannedSet.has(pageNumber)) return false;
-              return true;
-            })
-            .map(([pageNumber, text]) => ({
-              pageId: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`,
-              pageNumber,
-              text,
-            }));
-          if (candidatePages.length > 0) {
-            notifyBrief = await recordRunBriefCandidates(q as never, {
-              orgId: state.run.orgId ?? null,
-              runId: state.run.id,
-              executionGeneration: state.executionGeneration ?? null,
-              documentId: document.id,
-              pages: candidatePages,
-              policyFingerprint: runBriefPiiPolicyFingerprint(policy),
-              piiProof: {
-                mode: policy.enabled ? "deferred-map" : "none",
-                scanToken: null,
-                coverageType: policy.enabled ? "scanned_pages" : "no_policy",
-                clearedAt: new Date().toISOString(),
-              },
-              tablesPresent,
-            });
+          if (!effectiveBlockedOrRedacted) {
+            const candidatePages = coarseRows
+              .filter(([pageNumber]) => {
+                const pageId = `${document.id}-page-${String(pageNumber).padStart(4, "0")}`;
+                if (!writtenCoarseIds.has(pageId)) return false;
+                if (isPageWithheld(effective, pageNumber)) return false;
+                if (policy.enabled && !scannedPages.has(pageNumber) && effective.scannedPages !== undefined && !effective.scannedPages.has(pageNumber)) {
+                  return false;
+                }
+                return true;
+              })
+              .map(([pageNumber, text]) => ({
+                pageId: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`,
+                pageNumber,
+                text,
+              }));
+            if (candidatePages.length > 0) {
+              notifyBrief = await recordRunBriefCandidates(q as never, {
+                orgId,
+                runId: state.run.id,
+                executionGeneration: state.executionGeneration,
+                documentId: document.id,
+                pages: candidatePages,
+                policyFingerprint: runBriefPiiPolicyFingerprint(policy),
+                piiProof: {
+                  mode: policy.enabled ? "deferred-map" : "none",
+                  scanToken: null,
+                  coverageType: policy.enabled ? "scanned_pages" : "no_policy",
+                  clearedAt: new Date().toISOString(),
+                },
+                tablesPresent,
+              });
+            }
           }
         }
       }

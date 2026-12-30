@@ -1,6 +1,7 @@
 import { deferredProfilesEnabled, piiWithholding } from "@docslurp/shared";
 
 import { scrubTitlesAndMapForPii } from "../lib/pii-document-map.js";
+import { DocumentOutOfScopeError } from "../db/missing-document.js";
 import { invalidateRunBriefsForDocuments } from "../db/run-brief-ledger.js";
 import type { Sql } from "postgres";
 
@@ -29,12 +30,31 @@ export async function adoptBackfillDocuments(
   env: Record<string, string | undefined> = process.env,
   options?: { onInvalidateDocuments?: (documentIds: string[]) => void },
 ): Promise<string[]> {
-  const raw = await client<{ temp_id: string; source_id: string | null; mode: string; source_run_id: string | null; healthy: boolean; temp_status: string | null; temp_pii: unknown; temp_policy: unknown; source_policy: unknown }[]>`
-    select t.id as temp_id, s.id as source_id, t.indexing_mode as mode, s.run_id as source_run_id,
-      (select tr.pipeline->'piiPolicy' from project_runs tr where tr.id = t.run_id) as temp_policy,
-      (select sr.pipeline->'piiPolicy' from project_runs sr where sr.id = s.run_id) as source_policy,
+  const raw = await client<{
+    temp_id: string;
+    source_id: string | null;
+    reused_from_id: string | null;
+    mode: string;
+    source_run_id: string | null;
+    run_org_id: string | null;
+    temp_org_id: string | null;
+    source_org_id: string | null;
+    source_run_org_id: string | null;
+    healthy: boolean;
+    temp_status: string | null;
+    temp_pii: unknown;
+    temp_policy: unknown;
+    source_policy: unknown;
+  }[]>`
+    select t.id as temp_id, s.id as source_id, t.reused_from_document_id as reused_from_id,
+      t.indexing_mode as mode, s.run_id as source_run_id,
+      r.org_id as run_org_id, t.org_id as temp_org_id, s.org_id as source_org_id, sr.org_id as source_run_org_id,
+      r.pipeline->'piiPolicy' as temp_policy,
+      sr.pipeline->'piiPolicy' as source_policy,
       t.status as temp_status, t.metadata->'pii' as temp_pii,
-      (s.id is not null and s.superseded_at is null and s.purged_at is null and s.status = 'completed'
+      (s.id is not null and sr.id is not null
+        and r.org_id is not null and t.org_id = r.org_id and s.org_id = r.org_id and sr.org_id = r.org_id
+        and s.superseded_at is null and s.purged_at is null and s.status = 'completed'
         and t.status not in ('failed', 'cancelled', 'pii_blocked')
         and not exists (
           select 1 from document_run_stage_states st
@@ -46,10 +66,29 @@ export async function adoptBackfillDocuments(
     join project_runs r on r.id = t.run_id and r.kind = 'full-index'
       and jsonb_typeof(r.pipeline -> 'stageSubset') = 'array' and jsonb_array_length(r.pipeline -> 'stageSubset') > 0
     left join documents s on s.id = t.reused_from_document_id
+    left join project_runs sr on sr.id = s.run_id
     where t.run_id = ${runId}
       and t.indexing_mode <> 'full'
       and t.superseded_at is null
   `;
+  // Fail closed BEFORE any move, retirement, or brief withdrawal if a persisted reuse link
+  // crosses organizations or has a missing/mismatched owning organization on any side.
+  // Preserve intentional missing-source retirement when the source document was deleted (s.id IS NULL).
+  for (const row of raw) {
+    if (row.source_id !== null) {
+      if (
+        !row.run_org_id ||
+        row.temp_org_id !== row.run_org_id ||
+        row.source_org_id !== row.run_org_id ||
+        row.source_run_org_id !== row.run_org_id
+      ) {
+        throw new DocumentOutOfScopeError(row.source_id, "org");
+      }
+    } else if (row.run_org_id !== null && row.temp_org_id !== null && row.temp_org_id !== row.run_org_id) {
+      throw new DocumentOutOfScopeError(row.temp_id, "org");
+    }
+  }
+
   // The PII outcome must travel with what is adopted. A temporary version with no outcome, or one that withheld and
   // redacted nothing (scan progress only: the map stage always records it under a withholding policy), is adopted and
   // its scan progress is carried onto the source. One that withheld or redacted something is retired (fail closed).
@@ -62,18 +101,62 @@ export async function adoptBackfillDocuments(
   // Sorted by source id: concurrent adoptions take the source row locks in one order.
   const pairs = adopting ? rows.filter((row) => row.adoptable).sort((a, b) => (a.source_id! < b.source_id! ? -1 : a.source_id! > b.source_id! ? 1 : 0)) : [];
   const invalidatedDocIds: string[] = [];
+  const runOrgId = raw[0]?.run_org_id ?? null;
   for (const other of rows.filter((row) => !pairs.includes(row))) {
     invalidatedDocIds.push(other.temp_id);
     await retire(client, other.temp_id, other.adoptable ? "completed" : null);
   }
-  for (const { temp_id: temp, source_id: source, mode, source_run_id: sourceRun, temp_policy: tempPolicy, source_policy: sourcePolicy } of pairs as Array<{ temp_id: string; source_id: string; mode: string; source_run_id: string | null; temp_policy: unknown; source_policy: unknown }>) {
+  for (const { temp_id: temp, source_id: source, mode, source_run_id: sourceRun, run_org_id: expectedOrgId, temp_policy: tempPolicy, source_policy: sourcePolicy } of pairs as Array<{ temp_id: string; source_id: string; mode: string; source_run_id: string | null; run_org_id: string | null; temp_policy: unknown; source_policy: unknown }>) {
     // Lock order: the source document's row, then the temp's, before their page rows (as a query-time materialization
-    // takes them). The temp's outcome is read again under its lock, so a match recorded on it after the first read is
-    // never lost: a temp that now withheld or redacted something is retired instead of adopted.
-    const [sourceRow] = await client<{ pii: unknown }[]>`select metadata->'pii' as pii from documents where id = ${source} for no key update`;
-    const [tempRow] = await client<{ pii: unknown }[]>`select metadata->'pii' as pii from documents where id = ${temp} for no key update`;
-    if (piiCarry(tempRow?.pii) === "refuse") {
-      // Retired as it is (its status kept), like any temp that is not adopted.
+    // takes them). Revalidate tenant ownership and live eligibility under the row locks so a concurrent change or
+    // mismatched link fails closed before any move or withdrawal.
+    const [sourceRow] = await client<{
+      org_id: string | null;
+      run_id: string | null;
+      status: string | null;
+      superseded_at: string | null;
+      purged_at: string | null;
+      pii: unknown;
+      source_run_org_id: string | null;
+    }[]>`
+      select d.org_id, d.run_id, d.status, d.superseded_at, d.purged_at, d.metadata->'pii' as pii,
+             sr.org_id as source_run_org_id
+      from documents d
+      left join project_runs sr on sr.id = d.run_id
+      where d.id = ${source}
+      for no key update of d
+    `;
+    const [tempRow] = await client<{
+      org_id: string | null;
+      run_id: string | null;
+      status: string | null;
+      superseded_at: string | null;
+      pii: unknown;
+    }[]>`
+      select org_id, run_id, status, superseded_at, metadata->'pii' as pii
+      from documents
+      where id = ${temp}
+      for no key update
+    `;
+    if (
+      !expectedOrgId ||
+      !tempRow ||
+      tempRow.org_id !== expectedOrgId ||
+      tempRow.run_id !== runId ||
+      (sourceRow && (sourceRow.org_id !== expectedOrgId || sourceRow.source_run_org_id !== expectedOrgId))
+    ) {
+      throw new DocumentOutOfScopeError(source, "org");
+    }
+    if (
+      !sourceRow ||
+      sourceRow.superseded_at !== null ||
+      sourceRow.purged_at !== null ||
+      sourceRow.status !== "completed" ||
+      tempRow.superseded_at !== null ||
+      ["failed", "cancelled", "pii_blocked"].includes(tempRow.status ?? "") ||
+      piiCarry(tempRow.pii) === "refuse"
+    ) {
+      // Retired as it is (its status kept), like any temp that is not adopted; never touch the source or its brief.
       invalidatedDocIds.push(temp);
       await retire(client, temp, null);
       continue;
@@ -147,7 +230,7 @@ export async function adoptBackfillDocuments(
     if (options?.onInvalidateDocuments) {
       options.onInvalidateDocuments(invalidatedDocIds);
     } else {
-      await invalidateRunBriefsForDocuments(client, invalidatedDocIds);
+      await invalidateRunBriefsForDocuments(client, invalidatedDocIds, { orgId: runOrgId });
     }
   }
   return rows.map((row) => row.temp_id);

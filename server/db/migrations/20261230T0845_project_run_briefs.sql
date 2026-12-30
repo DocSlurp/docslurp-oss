@@ -1,5 +1,41 @@
 -- Adaptive upload brief state, bounded per-doc candidate deltas, non-cascading
--- provider attempt accounting journal, and database-enforced worker/tenant integrity triggers.
+-- provider attempt accounting journal, generation-bound artifact purge claim,
+-- and database-enforced worker/tenant/PII integrity triggers.
+ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claimed_generation text;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.enforce_project_run_purge_claim_fence()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF OLD.artifact_purge_claimed_generation IS NOT NULL
+     AND NEW.artifact_purge_claimed_generation IS NOT DISTINCT FROM OLD.artifact_purge_claimed_generation THEN
+    IF NEW.status NOT IN ('completed', 'failed')
+       OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
+      RAISE EXCEPTION 'cannot revive or rotate project_runs row while artifact_purge_claimed_generation is held'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_project_run_purge_claim_fence'
+      AND tgrelid = 'public.project_runs'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_project_run_purge_claim_fence
+      BEFORE UPDATE ON public.project_runs
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_project_run_purge_claim_fence();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS project_run_briefs (
   run_id text PRIMARY KEY REFERENCES project_runs(id) ON DELETE CASCADE,
   org_id text NOT NULL,
@@ -75,6 +111,162 @@ CREATE TABLE IF NOT EXISTS project_run_brief_attempts (
     UNIQUE (run_id, execution_generation, pass_kind)
 );
 --> statement-breakpoint
+-- Deterministic canonical PII policy fingerprint matching `@docslurp/shared` `runBriefPiiPolicyFingerprint`.
+CREATE OR REPLACE FUNCTION public.docslurp_run_brief_pii_policy_fingerprint(p_pipeline jsonb)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  pol jsonb;
+  act text;
+  pats text;
+  allows text;
+  canonical text;
+BEGIN
+  pol := CASE WHEN jsonb_typeof(p_pipeline) = 'object' THEN p_pipeline->'piiPolicy' ELSE NULL END;
+  IF jsonb_typeof(pol) = 'object' AND pol->'enabled' = 'true'::jsonb THEN
+    act := CASE WHEN jsonb_typeof(pol->'action') = 'string' THEN pol->>'action' ELSE 'block_document' END;
+    IF jsonb_typeof(pol->'patterns') = 'array' THEN
+      SELECT coalesce(string_agg(to_json(val)::text, ',' ORDER BY val COLLATE "C"), '')
+        INTO pats
+      FROM (
+        SELECT DISTINCT (elem #>> '{}') AS val
+        FROM jsonb_array_elements(pol->'patterns') AS elem
+        WHERE jsonb_typeof(elem) = 'string'
+      ) s;
+    ELSE
+      pats := '';
+    END IF;
+    IF jsonb_typeof(pol->'allowlistPatterns') = 'array' THEN
+      SELECT coalesce(string_agg(to_json(val)::text, ',' ORDER BY val COLLATE "C"), '')
+        INTO allows
+      FROM (
+        SELECT DISTINCT (elem #>> '{}') AS val
+        FROM jsonb_array_elements(pol->'allowlistPatterns') AS elem
+        WHERE jsonb_typeof(elem) = 'string'
+      ) s;
+    ELSE
+      allows := '';
+    END IF;
+    canonical := '{"enabled":true,"action":' || to_json(act)::text || ',"patterns":[' || pats || '],"allowlistPatterns":[' || allows || ']}';
+  ELSE
+    canonical := '{"enabled":false}';
+  END IF;
+  RETURN encode(pg_catalog.sha256(convert_to(canonical, 'UTF8')), 'hex');
+END;
+$$;
+--> statement-breakpoint
+-- Fail-closed, type-safe check that a document page is cleared under stored `documents.metadata.pii`.
+-- Never raises 22P02 on malformed JSONB values; returns false whenever metadata is malformed, withheld,
+-- redacted, flagged for review, blocked, or unscanned in deferred mode.
+CREATE OR REPLACE FUNCTION public.docslurp_doc_pii_page_clear(
+  p_status text,
+  p_metadata jsonb,
+  p_indexing_mode text,
+  p_page_number integer
+)
+RETURNS boolean
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  pii jsonb;
+  scope_val text;
+  is_deferred boolean;
+  scan_pending boolean;
+  has_malformed boolean;
+  is_withheld boolean;
+  is_scanned boolean;
+BEGIN
+  IF p_status = 'pii_blocked' OR p_page_number IS NULL OR p_page_number < 1 THEN
+    RETURN false;
+  END IF;
+  IF p_metadata IS NULL THEN
+    RETURN true;
+  END IF;
+  IF jsonb_typeof(p_metadata) <> 'object' THEN
+    RETURN false;
+  END IF;
+
+  pii := p_metadata->'pii';
+  IF pii IS NULL OR jsonb_typeof(pii) = 'null' THEN
+    RETURN true;
+  END IF;
+  IF jsonb_typeof(pii) <> 'object' THEN
+    RETURN false;
+  END IF;
+
+  IF (pii ? 'blocked' AND pii->'blocked' IS DISTINCT FROM 'false'::jsonb AND pii->'blocked' IS DISTINCT FROM 'null'::jsonb)
+     OR (pii ? 'redacted' AND pii->'redacted' IS DISTINCT FROM 'false'::jsonb AND pii->'redacted' IS DISTINCT FROM 'null'::jsonb)
+     OR (pii ? 'reviewRequired' AND pii->'reviewRequired' IS DISTINCT FROM 'false'::jsonb AND pii->'reviewRequired' IS DISTINCT FROM 'null'::jsonb) THEN
+    RETURN false;
+  END IF;
+
+  IF pii ? 'scope' AND jsonb_typeof(pii->'scope') NOT IN ('null', 'string') THEN
+    RETURN false;
+  END IF;
+  scope_val := coalesce(pii->>'scope', 'none');
+
+  IF scope_val = 'none' THEN
+    IF pii ? 'withheldPages' THEN
+      RETURN false;
+    END IF;
+  ELSIF scope_val = 'pages' THEN
+    IF jsonb_typeof(pii->'withheldPages') <> 'array' OR jsonb_array_length(pii->'withheldPages') = 0 THEN
+      RETURN false;
+    END IF;
+    SELECT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(pii->'withheldPages') AS elem
+      WHERE jsonb_typeof(elem) <> 'number' OR elem::text !~ '^[1-9][0-9]{0,8}$'
+    ) INTO has_malformed;
+    IF has_malformed THEN
+      RETURN false;
+    END IF;
+    SELECT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(pii->'withheldPages') AS elem
+      WHERE (elem::text)::integer = p_page_number
+    ) INTO is_withheld;
+    IF is_withheld THEN
+      RETURN false;
+    END IF;
+  ELSE
+    RETURN false;
+  END IF;
+
+  IF (pii ? 'scanPending' AND jsonb_typeof(pii->'scanPending') NOT IN ('boolean', 'null'))
+     OR (pii ? 'scanComplete' AND jsonb_typeof(pii->'scanComplete') NOT IN ('boolean', 'null')) THEN
+    RETURN false;
+  END IF;
+
+  is_deferred := coalesce(p_indexing_mode, 'full') <> 'full';
+  scan_pending := (pii->'scanPending' = 'true'::jsonb)
+    OR (is_deferred AND pii->'scanComplete' IS DISTINCT FROM 'true'::jsonb);
+
+  IF scan_pending THEN
+    IF jsonb_typeof(pii->'scannedPages') <> 'array' THEN
+      RETURN false;
+    END IF;
+    SELECT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(pii->'scannedPages') AS elem
+      WHERE jsonb_typeof(elem) = 'number'
+        AND elem::text ~ '^[1-9][0-9]{0,8}$'
+        AND (elem::text)::integer = p_page_number
+    ) INTO is_scanned;
+    IF NOT is_scanned THEN
+      RETURN false;
+    END IF;
+  END IF;
+
+  RETURN true;
+END;
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_project_run_brief_integrity()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -83,6 +275,7 @@ AS $$
 DECLARE
   run_row record;
   is_trusted_publisher boolean;
+  immutable_cols_unchanged boolean;
   is_completion_wake boolean;
   is_withdrawal boolean;
 BEGIN
@@ -111,8 +304,21 @@ BEGIN
         USING ERRCODE = '42501';
     END IF;
 
+    immutable_cols_unchanged :=
+      NEW.enrolled = OLD.enrolled
+      AND NEW.pass_completed = OLD.pass_completed
+      AND NEW.claim_fence = OLD.claim_fence
+      AND NEW.physical_attempts_used = OLD.physical_attempts_used
+      AND NEW.max_physical_attempts = OLD.max_physical_attempts
+      AND NEW.initial_candidate_count IS NOT DISTINCT FROM OLD.initial_candidate_count
+      AND NEW.last_evaluated_at IS NOT DISTINCT FROM OLD.last_evaluated_at
+      AND NEW.visible_version = OLD.visible_version
+      AND NEW.type_buckets IS NOT DISTINCT FROM OLD.type_buckets
+      AND NEW.created_at = OLD.created_at;
+
     is_completion_wake :=
-      OLD.enrolled = true
+      immutable_cols_unchanged
+      AND OLD.enrolled = true
       AND OLD.work_status NOT IN ('withdrawn', 'settled')
       AND run_row.status = 'completed'
       AND run_row.execution_generation = OLD.execution_generation
@@ -128,7 +334,9 @@ BEGIN
       AND NEW.delivery_revision = OLD.delivery_revision;
 
     is_withdrawal :=
-      NEW.work_status = 'withdrawn'
+      immutable_cols_unchanged
+      AND NEW.run_completed_at IS NOT DISTINCT FROM OLD.run_completed_at
+      AND NEW.work_status = 'withdrawn'
       AND NEW.pending_dirty = false
       AND NEW.brief IS NULL
       AND NEW.contributing_sources = '[]'::jsonb
@@ -171,6 +379,11 @@ AS $$
 DECLARE
   parent_row record;
   target_row record;
+  proof_mode text;
+  proof_coverage text;
+  proof_token text;
+  policy_enabled boolean;
+  expected_fingerprint text;
 BEGIN
   IF NEW.processed_at IS NOT NULL OR NEW.evaluated_pass IS NOT NULL THEN
     RAISE EXCEPTION 'candidate inserts must leave processed_at and evaluated_pass null'
@@ -180,13 +393,24 @@ BEGIN
   -- Database-managed ordering timestamp: callers cannot spoof committed_at.
   NEW.committed_at := clock_timestamp();
 
-  -- Validate non-empty policy fingerprint and structured pii_proof shape.
+  -- Validate non-empty policy fingerprint and structured pii_proof shape + mode/coverage/token pairing.
   IF length(btrim(coalesce(NEW.policy_fingerprint, ''))) = 0
      OR jsonb_typeof(NEW.pii_proof) IS DISTINCT FROM 'object'
-     OR coalesce(NEW.pii_proof->>'mode', '') NOT IN ('none', 'pii-detect', 'deferred-map')
-     OR coalesce(NEW.pii_proof->>'coverageType', '') NOT IN ('no_policy', 'full_scan', 'scanned_pages')
      OR length(btrim(coalesce(NEW.pii_proof->>'clearedAt', ''))) = 0 THEN
     RAISE EXCEPTION 'candidate must supply a valid policy_fingerprint and pii_proof object'
+      USING ERRCODE = '23514';
+  END IF;
+
+  proof_mode := coalesce(NEW.pii_proof->>'mode', '');
+  proof_coverage := coalesce(NEW.pii_proof->>'coverageType', '');
+  proof_token := NULLIF(btrim(coalesce(NEW.pii_proof->>'scanToken', '')), '');
+
+  IF NOT (
+    (proof_mode = 'none' AND proof_coverage = 'no_policy' AND proof_token IS NULL)
+    OR (proof_mode = 'pii-detect' AND proof_coverage = 'full_scan' AND proof_token IS NOT NULL)
+    OR (proof_mode = 'deferred-map' AND proof_coverage = 'scanned_pages' AND proof_token IS NULL)
+  ) THEN
+    RAISE EXCEPTION 'candidate pii_proof mode, coverageType, and scanToken combination is invalid'
       USING ERRCODE = '23514';
   END IF;
 
@@ -206,10 +430,14 @@ BEGIN
   SELECT
     r.status AS run_status,
     r.control_state AS run_control_state,
+    r.pipeline AS run_pipeline,
     d.superseded_at AS doc_superseded_at,
     d.purged_at AS doc_purged_at,
     coalesce(d.source_materialization_blocked, false) AS doc_source_blocked,
-    d.status AS doc_status
+    d.status AS doc_status,
+    d.metadata AS doc_metadata,
+    d.indexing_mode AS doc_indexing_mode,
+    d.pii_epoch AS doc_pii_epoch
     INTO target_row
   FROM public.project_runs r
   JOIN public.documents d
@@ -234,6 +462,80 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'candidate must reference an owning page with matching tenant scope, generation, and SHA-256 digest'
       USING ERRCODE = '23514';
+  END IF;
+
+  -- Verify policy_fingerprint and proof mode against the authoritative run pipeline PII policy.
+  expected_fingerprint := public.docslurp_run_brief_pii_policy_fingerprint(target_row.run_pipeline);
+  IF NEW.policy_fingerprint IS DISTINCT FROM expected_fingerprint THEN
+    RAISE EXCEPTION 'candidate policy_fingerprint does not match owning run PII policy'
+      USING ERRCODE = '23514';
+  END IF;
+
+  policy_enabled := jsonb_typeof(target_row.run_pipeline) = 'object'
+    AND jsonb_typeof(target_row.run_pipeline->'piiPolicy') = 'object'
+    AND (target_row.run_pipeline->'piiPolicy'->'enabled') = 'true'::jsonb;
+
+  IF (policy_enabled AND proof_mode = 'none') OR (NOT policy_enabled AND proof_mode <> 'none') THEN
+    RAISE EXCEPTION 'candidate pii_proof mode disagrees with owning run PII policy enabled state'
+      USING ERRCODE = '23514';
+  END IF;
+
+  -- Reject query-materialized or PII-blocked page ledger rows.
+  IF EXISTS (
+    SELECT 1
+    FROM public.document_page_states ps
+    WHERE ps.document_id = NEW.document_id
+      AND ps.page_number = NEW.page_number
+      AND (ps.materialized_by = 'query' OR ps.state = 'blocked-pii')
+  ) THEN
+    RAISE EXCEPTION 'candidate cannot reference a query-materialized or PII-blocked page'
+      USING ERRCODE = '23514';
+  END IF;
+
+  -- Verify stored document PII metadata clears this exact page (fail closed on malformed JSON).
+  IF NOT public.docslurp_doc_pii_page_clear(
+    target_row.doc_status,
+    target_row.doc_metadata,
+    target_row.doc_indexing_mode,
+    NEW.page_number
+  ) THEN
+    RAISE EXCEPTION 'candidate page is not cleared by document PII metadata'
+      USING ERRCODE = '23514';
+  END IF;
+
+  -- For full-scan PII proof, verify completed clean pii-detect stage, document pii_epoch, and in-flight page-index pii_basis.
+  IF proof_mode = 'pii-detect' THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.document_run_stage_states s
+      WHERE s.run_id = NEW.run_id
+        AND s.document_id = NEW.document_id
+        AND s.stage_name = 'pii-detect'
+        AND s.status = 'completed'
+        AND s.attempt_token = proof_token
+        AND coalesce(target_row.doc_pii_epoch, '') = proof_token
+        AND s.stats->'blocked' = 'false'::jsonb
+        AND s.stats->'redacted' = 'false'::jsonb
+        AND s.stats->'reviewRequired' = 'false'::jsonb
+        AND s.stats->>'withholding' IN ('none', 'pages')
+    ) THEN
+      RAISE EXCEPTION 'candidate pii-detect proof must match completed clean pii-detect stage and document pii_epoch'
+        USING ERRCODE = '23514';
+    END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM public.document_run_stage_states pi
+      WHERE pi.run_id = NEW.run_id
+        AND pi.document_id = NEW.document_id
+        AND pi.stage_name = 'page-index'
+        AND pi.status = 'processing'
+        AND coalesce(pi.stats->'reused', 'false'::jsonb) IS DISTINCT FROM 'true'::jsonb
+        AND pi.pii_basis IS DISTINCT FROM proof_token
+    ) THEN
+      RAISE EXCEPTION 'in-flight page-index pii_basis must match candidate pii-detect scanToken'
+        USING ERRCODE = '23514';
+    END IF;
   END IF;
 
   -- Ephemeral scheduling ineligibility (e.g. pause_requested, brief settled concurrently,

@@ -84,6 +84,7 @@ async function setup(options: TestPdfOptions, texts: string[], extra: { pipeline
   const state = {
     run: { id: "run-1", orgId: "o1", userId: "u1", projectId: "w", pipeline: { ...defaultPipelineFeatures, ...extra.pipeline, materialization: extra.materialization ?? {} } },
     usageLedger: usage, documents: [], store: undefined,
+    stageAttemptToken: () => null,
   } as never;
   return { stage, state, calls, decide, usage };
 }
@@ -449,6 +450,47 @@ describe("document-map OCR under the vision guard", () => {
     }).ocrPages({ document: document(2), first: 1, last: 2, state });
     expect(result).toEqual({ pageTexts: ["", ""], costCents: 0 });
     expect(render).not.toHaveBeenCalled();
+  });
+
+  it("refuses map persistence and writes no map, page, or brief candidate after stage attempt takeover", async () => {
+    const texts = bodyPages(6, () => null);
+    await db.exec(`
+      update project_runs set status = 'processing', execution_generation = 'gen-map-1', control_state = null where id = 'run-1';
+      delete from document_run_stage_states where run_id = 'run-1' and document_id = 'd1';
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token)
+      values ('run-1', 'd1', 'document-map', 'processing', 1, 'tok-map-old');
+      delete from project_run_briefs where run_id = 'run-1';
+      insert into project_run_briefs (run_id, org_id, project_id, execution_generation, enrolled, work_status)
+      values ('run-1', 'o1', 'w', 'gen-map-1', true, 'idle');
+    `);
+    let rotated = false;
+    const { stage, state } = await setup(
+      { pages: texts, outline: [{ title: "MVIDIA Export Rules", page: 1 }] },
+      texts,
+      {
+        ops: {
+          extractText: async (_p, first, last) => {
+            if (!rotated) {
+              rotated = true;
+              await db.exec(`
+                update document_run_stage_states
+                set attempt_token = 'tok-map-new', attempts = 2
+                where run_id = 'run-1' and document_id = 'd1' and stage_name = 'document-map';
+              `);
+            }
+            return Array.from({ length: last - first + 1 }, (_, i) => texts[first + i - 1] ?? "");
+          },
+        },
+      },
+    );
+    (state as unknown as { executionGeneration: string; stageAttemptToken: (docId: string, stage: string) => string | null }).executionGeneration = "gen-map-1";
+    (state as unknown as { stageAttemptToken: (docId: string, stage: string) => string | null }).stageAttemptToken = () => "tok-map-old";
+
+    await expect(stage.mapDocument(state, document(6))).rejects.toThrow(/execution ownership does not match/i);
+    expect((await db.query(`select 1 from document_maps where document_id = 'd1'`)).rows).toHaveLength(0);
+    expect((await db.query(`select 1 from document_pages where document_id = 'd1'`)).rows).toHaveLength(0);
+    expect((await db.query(`select 1 from document_page_states where document_id = 'd1'`)).rows).toHaveLength(0);
+    expect((await db.query(`select 1 from project_run_brief_candidates where document_id = 'd1'`)).rows).toHaveLength(0);
   });
 });
 
