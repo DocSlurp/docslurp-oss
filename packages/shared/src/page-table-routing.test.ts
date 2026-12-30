@@ -334,6 +334,27 @@ describe("tables that leaked out of the extracted tables (authored pages)", () =
   });
 });
 
+describe("detached measurement headers", () => {
+  const table = (rows: string[][]) => "<table><tbody>" + rows.map(row =>
+    "<tr>" + row.map(v => "<td>" + v + "</td>").join("") + "</tr>").join("") + "</tbody></table>";
+  const sample = "Product Grade Facility\n\n" + table([["Thermal","Maximum","Flow"], ["lag","rise","(L/s)"], ["(min)","(K)",""]]) + "\n\n" +
+    table([["","","","Test 1","Test 2","Test 1","Test 2",""],["80","B","North","1","2","3","4","GPU rack 120 × 2.5"],
+      ...["West","South","East"].map(site => ["","",site,"2","3","4","5","3.2"])]);
+  it("preserves the rate and restores a wrapped dimension and two header tiers", () => {
+    const result = repairMarkdownTables(sample);
+    expect(result.markdown).toContain("<td>GPU rack 120 × 80</td>");
+    expect(result.markdown).toContain("<td>2.5</td>");
+    expect(result.markdown).toContain('<th colspan="2">Maximum rise (K)</th>');
+    expect(result.repairs.mergedHeaders).toEqual(1);
+    expect(repairMarkdownTables(result.markdown).markdown).toEqual(result.markdown);
+  });
+  it("leaves uncertain columns and unscanned markup alone", () => {
+    for (const other of [sample.replace("Test 2","Test 3"), sample.replace("3.2","ND"), sample.replace("L/s","L")])
+      expect(repairMarkdownTables(other).markdown).toBe(other);
+    expect(repairMarkdownTables(sample, () => null).markdown).toBe(sample);
+  });
+});
+
 describe("physical line repairs", () => {
   const grid = (rows: string[][]) => "<table>" + rows.map(row =>
     "<tr>" + row.map(cell => "<td>" + cell + "</td>").join("") + "</tr>").join("") + "</table>";

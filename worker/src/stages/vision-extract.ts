@@ -12,7 +12,7 @@ import { cascadePages, ESCALATION_MIN_TOKEN_F1, escalationTrigger, readTableEsca
 import { AUTO_OCR_LAYER_RESCAN_SIGNAL, autoOcrLayerScanReaderEnabled, OCR_LAYER_PAGE_READ_REASON, smartestOcrLayerPageReads, smartestOcrLayerVisionAllowed } from "../lib/ocr-layer-page-reader.js";
 import { MATH_PAGE_READ_REASON, smartestMathPageReads, smartestMathVisionAllowed } from "../lib/math-page-vision.js";
 import { isTablePage, isTableReaderPage, recordTablePageReadOutcome, smartestTablePageReads, smartestTableVisionAllowed, TABLE_PAGE_READ_REASON, tablePageRead, tablePageReaderPaused, TABLE_PAGE_READ_REASONING, type TablePageRead } from "../lib/table-page-reader.js";
-import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, nativeTableCandidates, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, reconcileTextLayerTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
+import { autoImageTableReadsEnabled, autoTableReadLongEdge, htmlTables, imageScanTableRegion, isWholeFrameRegion, maxTableRegions, MAX_REGION_READ_TABLES, nativeTableCandidates, ocrSupportsTable, ocrTextHasTableRun, pageHoldsAnyTable, tableRegionRetryEnabled, pageHoldsTable, placeFlattenedTables, reconcileTextLayerTables, regionReadTables, replaceFlattenedRows, replaceTextLayerTables, tableRegionDocument, tableRegionReadsAllowed, tokenF1, wholePageTableRegion, WHOLE_FRAME_IMAGE_MAX_BYTES, WHOLE_FRAME_IMAGE_TYPES } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
 import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
@@ -158,7 +158,7 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { escapeMarkdownText, isStandaloneVisionTable, normalizedNativeTables, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
+import { recoverNativeRuns, applyNativeLabels, escapeMarkdownText, isStandaloneVisionTable, normalizedNativeTables, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
 import { autoScanPageImageReaderProvider, imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
 import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
@@ -187,6 +187,7 @@ export interface VisionPageOutput {
   mixedRasterRegion?: NonNullable<AdaptivePageRoutingEntry["mixedRasterRegion"]>;
   /** A table region's text is markup the VM table reader already rebuilt from validated rows. */
   regionTableRebuilt?: true;
+  atomicTableRun?: true;
   tableDescription?: string;
   runtime: string;
   model: string;
@@ -1519,8 +1520,10 @@ export class VisionExtractStage implements Stage {
     // Why the last read kept nothing, and the page's text it was weighed against (for the second read below).
     let missed: { reason: "no-table" | "refused"; existing: string } | null = null;
     let tableDescription: string | undefined;
+    let atomicTableRun: true | undefined;
     const accept = async (text: string, finishReason?: string | null): Promise<string | null> => {
       missed = null;
+      atomicTableRun = undefined;
       outcome = "rejected";
       tableDescription = undefined;
       // An empty response (the figure guard) or prose holds no table, and the page keeps its text.
@@ -1593,21 +1596,35 @@ export class VisionExtractStage implements Stage {
       const correctedTables = region.source === "text" ? preserveTableRegionIdentifiers(existing, rebuiltTables) : rebuiltTables;
       let kept = correctedTables.map((table) => table.markup);
       if (region.source === "text") {
-        // Identical cells, roles, and spans need no replacement even when serializers differ.
         const native = htmlTables(existing);
-        const unmatched: string[] = [];
-        for (const table of kept) {
-          const index = native.indexOf(table);
-          if (index < 0) unmatched.push(table);
+        const pending: VisionRegionTable[] = [];
+        const indexes: number[] = [];
+        for (const [i, table] of correctedTables.entries()) {
+          const index = native.indexOf(table.markup);
+          if (index < 0) { pending.push(table); indexes.push(i); }
           else native.splice(index, 1);
         }
-        if (unmatched.length) {
-          const likely = nativeTableCandidates(native, unmatched);
-          for (const markup of await normalizedNativeTables(likely, this.runner, signal)) {
-            const index = unmatched.indexOf(markup);
-            if (index >= 0) unmatched.splice(index, 1);
-            if (!unmatched.length) break;
+        const unmatched: string[] = [];
+        if (pending.length) {
+          const validated = new Map<string, VisionRegionTable["rows"]>();
+          const likely = native.length <= MAX_REGION_READ_TABLES && pending.some(table => table.rows[0]?.head)
+            ? native : nativeTableCandidates(native, pending.map(table => table.markup));
+          const normalized = await normalizedNativeTables(likely, this.runner, signal, validated);
+          const labelled = applyNativeLabels(existing, native, pending, validated);
+          const revised = recoverNativeRuns(native, labelled, validated, pending.length !== correctedTables.length);
+          if (!revised.length) return null;
+          if (revised !== labelled) {
+            atomicTableRun = true;
+            correctedTables.splice(0, correctedTables.length, ...revised);
+            indexes.splice(0, indexes.length, ...revised.map((_, i) => i));
           }
+          for (const [i, table] of revised.entries()) {
+            correctedTables[indexes[i]!] = table;
+            const index = normalized.indexOf(table.markup);
+            if (index >= 0) normalized.splice(index, 1);
+            else unmatched.push(table.markup);
+          }
+          kept = correctedTables.map(table => table.markup);
         }
         if (!unmatched.length) {
           // Only a complete answer settles the check.
@@ -1616,7 +1633,7 @@ export class VisionExtractStage implements Stage {
           }
           return null;
         }
-        const reconciled = reconcileTextLayerTables(existing, kept);
+        const reconciled = reconcileTextLayerTables(existing, atomicTableRun ? [kept.join("\n\n")] : kept);
         if (reconciled.text.trim() === existing.trim()) return null;
         // A rejected repair alongside an unchanged table must not make reserialization billable.
         const identical = [...kept];
@@ -1703,7 +1720,7 @@ export class VisionExtractStage implements Stage {
       if (first.reason === "refused") outcome = "rejected";
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read kept=${output.text.trim() ? "table" : "none"}`);
     }
-    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, tableDescription } : outcome;
+    return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, atomicTableRun, tableDescription } : outcome;
   }
 
   /** Validated Doppler page facts persisted by extract-markdown, strictly scoped to this document's Doppler folder. */
@@ -4435,7 +4452,7 @@ export class VisionExtractStage implements Stage {
         }
         // A born-digital page's text-layer tables: the read's tables take the place of those they cover, the rest stays.
         if (output.mixedRasterRegion.source === "text" && existing.trim()) {
-          markdown = replaceTextLayerTables(existing, tables);
+          markdown = replaceTextLayerTables(existing, output.atomicTableRun ? [tables.join("\n\n")] : tables);
           append = false;
         }
         const pairedMath = rasterMathByPage.get(output.pageNumber);

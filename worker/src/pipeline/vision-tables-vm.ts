@@ -1,3 +1,5 @@
+import { recoverRowRun, splitProseTail, shiftedFigures } from "../lib/native-row-run.js";
+import { preserveNativeLabels } from "../lib/native-table-labels.js";
 /**
  * HTML tables in vision-model page transcriptions: read in the parser VM, validated and rendered on the host.
  *
@@ -891,10 +893,91 @@ export async function readVisionRegionTable(
   }
 }
 
+export function recoverNativeRuns(native: string[], reads: VisionRegionTable[], validated: Map<string, VisionTableRow[]>, checkOnly = false): VisionRegionTable[] {
+  if (native.length > 8 || reads.length > 8 || native.join("").length > 200_000) return reads;
+  const results: VisionRegionTable[][] = [];
+  for (const read of reads) {
+    for (const markup of native) {
+      const source = validated.get(markup);
+      if (!source) continue;
+      if (shiftedFigures(source, read.rows)) return [];
+      if (checkOnly) continue;
+      const groups = recoverRowRun(source, read.rows);
+      if (!groups || (groups.length > 1 && native.length !== 1 && groups[1] !== read.rows)) continue;
+      if (reads.length > 1) {
+        if (reads.length !== 2 || reads[0] !== read || groups.length < 2 || native.length !== 1) continue;
+        const tail = groups.at(-1)!;
+        const split = splitProseTail(tail, reads[1]!.rows);
+        if (split) groups.splice(-1, 1, ...split);
+        else {
+          // A summary already preserved in the trailing rows may be omitted
+          // only if all of its tokens occur in order there.
+          const words = (rows: VisionTableRow[]) => rows.flatMap(r => r.cells.flatMap(c => c.t.split(/\s+/).filter(Boolean)));
+          const expected = words(reads[1]!.rows);
+          let i = 0;
+          for (const word of words(tail)) if (word === expected[i]) i++;
+          // Each amount must already occupy a separate native cell on the
+          // same row as its label. Packed item text is not a summary.
+          const nativeAmounts = new Map<string, Set<string>>();
+          for (const row of tail) {
+            const line = words([row]).join(" ");
+            const last = row.cells.filter(c => c.t).at(-1)?.t;
+            if (!last) continue;
+            const lines = nativeAmounts.get(last) ?? new Set<string>();
+            lines.add(line);
+            nativeAmounts.set(last, lines);
+          }
+          const amountRows = reads[1]!.rows.every(r => r.cells.length === 2 &&
+            /\b(?:tax(?:able)?|(?:sub)?total|balance|freight|discount|shipping|vat)\b/i.test(r.cells[0]!.t) &&
+            [...(nativeAmounts.get(r.cells[1]!.t) ?? [])].some(line => line.endsWith(words([r]).join(" "))) &&
+            /^[-+]?\p{Sc}\d[\d,.]*$/u.test(r.cells[1]!.t));
+          if (!amountRows || !reads[1]!.rows.some(r => !r.head && /\b(?:sub)?total\b/i.test(r.cells[0]?.t ?? "")) || reads[1]!.rows.length > 16 || !expected.some(w => /\p{Sc}/u.test(w)) || !expected.length || i !== expected.length || expected.length * 2 >= words(tail).length) continue;
+        }
+      }
+      const result: VisionRegionTable[] = [];
+      for (const group of groups) {
+        const rendered = renderSections(group, false);
+        if ("refused" in rendered) return reads;
+        result.push({ rows: rendered.rows, markup: rendered.markup });
+      }
+      results.push(result);
+    }
+  }
+  return results.length === 1 && (reads.length === 1 || native.length === 1) ? results[0]! : reads;
+}
+
+export function applyNativeLabels(
+  page: string, native: string[], reads: VisionRegionTable[], validated: Map<string, VisionTableRow[]>,
+): VisionRegionTable[] {
+  if (native.length > 8 || page.length > 200_000) return reads;
+  const original = new Set(native);
+  for (const source of validated.values()) {
+    const rendered = renderSections(source, false);
+    if (!("refused" in rendered)) original.add(rendered.markup);
+  }
+  return reads.map(read => {
+    if (original.has(read.markup)) return read;
+    let corrected: VisionTableRow[] | undefined;
+    for (const markup of native) {
+      const source = validated.get(markup);
+      if (!source) continue;
+      const preceding = page.slice(0, page.indexOf(markup)).trimEnd().split("\n").at(-1) ?? "";
+      const revised = preserveNativeLabels(read.rows, source, preceding);
+      if (revised === read.rows) continue;
+      if (corrected) return read;
+      corrected = revised;
+    }
+    if (!corrected) return read;
+    const rendered = renderSections(corrected, false);
+    return "refused" in rendered ? read : { ...read, rows: rendered.rows, markup: rendered.markup };
+  });
+}
+
 /** Normalize matching native grids once per distinct serialization, keeping duplicate occurrences.
- * Use the ordinary page batch limit and the same validated rows and renderer as region reads. */
+ * Strict region batches are bounded by input bytes and page count. */
 export async function normalizedNativeTables(
   candidates: string[], runner: Pick<CommandRunner, "run">, signal?: AbortSignal,
+  validated?: Map<string, VisionTableRow[]>,
 ): Promise<string[]> {
   const distinct = [...new Set(candidates)];
   const normalized = new Map<string, string>();
@@ -931,7 +1014,10 @@ export async function normalizedNativeTables(
         const rows = validRows(table.rows).map(row => ({ head: row.head, cells: row.cells.map(cell =>
           ({ ...cell, t: cleanCellText(cell.t) })) }));
         const rendered = renderSections(rows, false);
-        if (!("refused" in rendered)) normalized.set(text, rendered.markup);
+        if (!("refused" in rendered)) {
+          normalized.set(text, rendered.markup);
+          validated?.set(text, rendered.rows);
+        }
       } catch (error) {
         if (!(error instanceof InvalidResult)) throw error;
       }

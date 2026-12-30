@@ -524,7 +524,7 @@ const PIPE_TABLE = /(?:^[ \t]*\|.*\|[ \t]*$\n?){2,}/gm;
 
 /** Each `<table …>…</table>` span of the text, found by index scans (no backtracking on hostile text). */
 export function htmlTables(text: string): string[] {
-  const lower = text.slice(0, MAX_COMPARED_CHARS).toLowerCase();
+  const lower = text.slice(0, MAX_COMPARED_CHARS).replace(/[A-Z]/g, c => c.toLowerCase());
   const tables: string[] = [];
   let from = 0;
   for (;;) {
@@ -617,7 +617,7 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
  * a line half of whose tokens (a figure among them) a table holds stays outside its place (a row the OCR split or misread would then be on the page
  * twice).
  */
-export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
+export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[], requireFigures = false): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
   if (!tables.length) return { text: pageText, placed: true };
   const tableBags = tables.map((table) => bag(rowTokens(table)));
@@ -627,8 +627,17 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   // Lines half of whose tokens, a figure among them, a table holds: a row the OCR split or misread stays a near copy of it
   // (a title naming a column holds no figure).
   const nearRow: boolean[] = [];
-  for (const line of lines) {
-    const lineBag = /<table\b/i.test(line) ? new Map<string, number>() : bag(rowTokens(line));
+  // A partial read must never replace lines inside a grid or bridge its boundaries.
+  const barriers = new Set<number>();
+  let depth = 0;
+  for (const [index, line] of lines.entries()) {
+    let protectedLine = depth > 0 || /^\s*\|.*\|\s*$/.test(line);
+    for (const tag of line.matchAll(/<\/?table\b/gi)) {
+      protectedLine = true;
+      depth = tag[0][1] === "/" ? Math.max(0, depth - 1) : depth + 1;
+    }
+    if (protectedLine) barriers.add(index);
+    const lineBag = protectedLine ? new Map<string, number>() : bag(rowTokens(line));
     const size = bagSize(lineBag);
     let best = -1;
     let bestShare = 0;
@@ -651,6 +660,7 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   const blocks: Block[] = [];
   let textSince = 0;
   for (let index = 0; index < lines.length; index += 1) {
+    if (barriers.has(index)) { textSince = Infinity; continue; }
     const table = rowOf[index]!;
     const last = blocks.at(-1);
     if (table >= 0) {
@@ -679,6 +689,8 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   for (const index of [...remove]) {
     if (rowTokens(lines[index]!).some((token) => NUMERIC_TOKEN.test(token) && !tableFigures.has(token))) remove.delete(index);
   }
+  if (requireFigures && [...remove].filter(i => rowTokens(lines[i]!).some(t => NUMERIC_TOKEN.test(t))).length < 2)
+    return { text: pageText, placed: false };
   const out: string[] = [];
   lines.forEach((line, index) => {
     const table = placeAt.get(index);
@@ -756,7 +768,10 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
   if (split.omitted.size) {
     return reconcileTextLayerTables(pageText, tables.filter((_table, i) => !split.omitted.has(i)));
   }
-  const result = placeNativeTables(pageText, tables, split.targets);
+  const rejected = new Set<number>();
+  const result = placeNativeTables(pageText, tables, split.targets, rejected);
+  if (rejected.size) return reconcileTextLayerTables(pageText, tables.filter((_, i) => !rejected.has(i)));
+  if (result === pageText) return { text: pageText, kept: [] };
   if (pageText.length > MAX_COMPARED_CHARS || result.length > MAX_COMPARED_CHARS) return { text: result, kept: tables };
   const native = htmlTables(pageText);
   if (!native.length) return { text: result, kept: tables };
@@ -812,7 +827,7 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
     const check = splitGridReads(pageText, subset);
     if (check.omitted.size) continue;
     const attempt = placeNativeTables(pageText, subset, check.targets);
-    if (damagesPage(attempt)) continue;
+    if (attempt === pageText || damagesPage(attempt)) continue;
     safe.push(...group);
     partial = attempt;
   }
@@ -876,11 +891,11 @@ function splitGridReads(pageText: string, tables: string[]) {
   return { targets, omitted };
 }
 
-function placeNativeTables(pageText: string, tables: string[], targets: Map<number, number>): string {
+function placeNativeTables(pageText: string, tables: string[], targets: Map<number, number>, rejected?: Set<number>): string {
   const read = bag(tokens(tables.join("\n")));
   const text = pageText.slice(0, MAX_COMPARED_CHARS);
   const spans: Array<{ start: number; end: number }> = [];
-  const lower = text.toLowerCase();
+  const lower = text.replace(/[A-Z]/g, c => c.toLowerCase());
   for (let from = 0; spans.length < MAX_COMPARED_TABLES;) {
     const start = openingTableTag(lower, from);
     if (start < 0) break;
@@ -917,6 +932,55 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   const coveredSet = new Set<number>();
   const splitSpans = new Set(targets.values());
   const assignments = new Map(targets);
+  // A proper subset cannot replace an entire grid and silently drop its totals.
+  const figures = (counts: Map<string, number>) => {
+    let total = 0;
+    for (const [word,n] of counts) if (NUMERIC_TOKEN.test(word)) total += n;
+    return total;
+  };
+  const edges = spanEntries.map(span => {
+    const words = tokens(text.slice(span.start,span.end));
+    // Preserve edge identifiers even on narrow tables or beside repeated labels.
+    const boundary = (ordered: string[]) => {
+      const i = ordered.findIndex(w => /\d/.test(w));
+      return i < 0 ? [] : ordered.slice(Math.max(0,i-3),i+1);
+    };
+    return [boundary(words), boundary(words.reverse())];
+  });
+  const preservesFigures = (index: number, counts: Map<string, number>, candidate: string) => {
+    // Additional figures in another row cannot make up for an absent
+    // metadata or totals block. Allow a correction beside its existing label.
+    if (edges[index]!.some(edge => {
+      const figure = edge.length - 1;
+      if (figure < 0 || counts.has(edge[figure]!)) return false;
+      const absent = edge.filter(w => !counts.has(w)).length;
+      return (edge.length === 1 && /[a-z]\d{3,}/.test(edge[0]!)) || absent >= 2 && (absent === edge.length || absent >= 3 ||
+        edge.some(w => /^(?:id|total|subtotal|due|manifest|balance)$/.test(w) && !counts.has(w)));
+    })) return false;
+    if (figures(counts) >= figures(spanEntries[index]!.counts)) return true;
+    const span = spanEntries[index]!;
+    // A wrapped identifier may have a space after its hyphen.
+    const raw = text.slice(span.start, span.end);
+    const parts = htmlTables(candidate);
+    if (parts.length === 2) {
+      const meta = tableCorroborationTokens(parts[0]!, true);
+      const label = meta.findIndex(w => w.endsWith(":"));
+      const value = meta.slice(label+1);
+      const original = tableCorroborationTokens(raw,true);
+      const body = tableCorroborationTokens(parts[1]!,true);
+      if (label >= 0 && value.length && meta.length <= 24 && meta.slice(0,label+1).every((w,i) => w === original[i])) {
+        let at = label+1;
+        for (const word of body) {
+          if (original[at] !== word && value.every((w,i) => original[at+i] === w)) at += value.length;
+          if (original[at++] !== word) return false;
+        }
+        if (at === original.length && at > body.length + meta.length) return true;
+      }
+    }
+    if (!raw.includes("- ")) return false;
+    const joined = (value: string) => stripPlacementTags(value).replace(/(\w-) +(?=\w)/g, "$1").replace(/\s+/g, " ").trim();
+    return joined(raw) === joined(candidate);
+  };
   // Pass 1: primary 1:1 assignment — evaluate each returned table against ALL native spans so a duplicate read
   // cannot fall through to delete an unrelated table. Relaxed 65% match also requires all numeric figures covered.
   for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
@@ -936,8 +1000,8 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       if (size <= 0) return;
       const shared = sharedTokens(span.counts, tb);
       const share = shared / size;
-      const qualifies = share >= TEXT_TABLE_COVERED_MIN_SHARE
-        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb));
+      const qualifies = (share >= TEXT_TABLE_COVERED_MIN_SHARE && preservesFigures(index, tb, tables[tIdx]!))
+        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb) && preservesFigures(index, tb, tables[tIdx]!));
       if (qualifies && (shared > bestShared || (shared === bestShared && share > bestShare))) {
         bestIndex = index;
         bestShared = shared;
@@ -961,7 +1025,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
     const matchIdx = remainingBags.findIndex((rem) =>
       sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE && allFiguresCovered(span.counts, rem),
     );
-    if (matchIdx >= 0) {
+    if (matchIdx >= 0 && preservesFigures(index, remainingBags[matchIdx]!, tables[matchIdx]!)) {
       coveredSet.add(index);
       deductTokens(remainingBags[matchIdx]!, span.counts);
     }
@@ -969,11 +1033,32 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   // Single native table fallback: if one native table was split into two returned tables, allow union >= 80%.
   if (spanEntries.length === 1 && !coveredSet.size) {
     const size = bagSize(spanEntries[0]!.counts);
-    if (size > 0 && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
+    if (size > 0 && preservesFigures(0,read,tables.join("\n")) && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
       coveredSet.add(0);
     }
   }
   const covered = spanEntries.filter((_span, index) => coveredSet.has(index)).sort((a, b) => a.start - b.start);
+  // Check only unclaimed grids after split/union placement. An overlapping
+  // fragment must not attach to another grid or suppress a neighboring repair.
+  if (tables.length <= MAX_REGION_READ_TABLES) {
+    const untouched = spanEntries.filter((_, i) => !coveredSet.has(i));
+    for (const [i, counts] of tableBags.entries()) {
+      if (assignments.has(i) || bagSize(counts) < 4) continue;
+      const fragment = tokens(tables[i]!).join(" ");
+      if ([...assignments.keys()].some(j => bagSize(tableBags[j]!) > bagSize(counts)
+          && (" " + tokens(tables[j]!).join(" ") + " ").includes(" " + fragment + " "))) {
+        if (!rejected) return pageText;
+        rejected.add(i);
+        continue;
+      }
+      if (untouched.some(grid => sharedTokens(grid.counts, counts) >= bagSize(counts) * 0.6)
+          && (covered.length || !placeFlattenedTables(pageText, tables[i]!, true).placed)) {
+        if (!rejected) return pageText;
+        rejected.add(i);
+      }
+    }
+    if (rejected?.size) return pageText;
+  }
   if (!covered.length) return replaceFlattenedRows(pageText, tables);
   // Each read table at the covered table it shares the most tokens with.
   const placed: string[][] = covered.map(() => []);
@@ -1017,7 +1102,15 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   }
   const leftover = (line: string): boolean => {
     if (/<table\b|^\s*\|/i.test(line)) return false;
-    const list = tokens(line);
+    // A bare URL or email repeated as its own link destination contributes
+    // one visible occurrence. Keep distinct destinations in the evidence.
+    const visible = line.replace(/\[([^\[\]\n]{1,512})\]\(([^()\s]{1,512})\)/g,
+      (full: string, label: string, target: string) => {
+        const address = target.replace(/^mailto:/i, "").replace(/\/$/, "");
+        return /^(?:mailto:|https?:\/\/)/i.test(target) &&
+          label.replace(/^\(/, "").replace(/[),.]+$/, "") === address ? label : full;
+      });
+    const list = tokens(visible);
     if (list.length < 2) return false;
     const counts = bag(list);
     if (sharedTokens(counts, unused) !== list.length) return false;

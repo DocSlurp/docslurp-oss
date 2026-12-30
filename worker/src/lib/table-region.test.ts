@@ -7,7 +7,7 @@ import type { PageLayoutFacts } from "./page-layout-facts.js";
 import {
   discoverTableRegion, leakedTextTableRegion, maxTableRegions, ocrTextHasTableRun, pageHoldsAnyTable, pageHoldsTable, readTableRegionReads, regionReadTables,
   autoImageTableReadsEnabled, autoTableReadLongEdge, AUTO_TABLE_READ_LONG_EDGE, ocrRulingsSuggestTable, RULED_PAGE_MIN_RULES, wholePageTableRegion,
-  placeFlattenedTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
+  placeFlattenedTables, reconcileTextLayerTables, readAutoTextTableReads, replaceFlattenedRows, replaceTextLayerTables, scanTableRegion, selectBornDigitalTableRegion, tableRegionReadsAllowed,
   TABLE_REGION_SIGNAL, textTableRegion, uncroppableTableRegion, untrustedTextTables, imageScanTableRegion, isWholeFrameRegion, tableRegionDocument,
 } from "./table-region.js";
 import { imageTableRegionLayout } from "../stages/extract-markdown.js";
@@ -710,6 +710,41 @@ describe("native table reconciliation safeguards", () => {
   });
 });
 
+describe("native table barriers", () => {
+  const fragment = "<table><tr><td>GPU</td><td>East</td><td>4050</td><td>600</td></tr></table>";
+  const grid = "İ\n<table>\n<thead>\n<tr><th>Model</th><th>Location</th><th>Code</th><th>Quantity</th></tr>\n</thead>\n<tbody>\n" +
+    fragment.slice(7,-8) + "\n<tr><td>Jacket</td><td>West</td><td>4060</td><td>300</td></tr>\n</tbody>\n</table>";
+  it("never inserts a partial read within an existing grid", () => {
+    expect(replaceTextLayerTables(grid, [fragment])).toBe(grid);
+    for (const reads of [[grid.slice(2), fragment], [fragment, grid.slice(2)]]) {
+      expect(reconcileTextLayerTables(grid, reads).kept).not.toContain(fragment);
+      expect(replaceTextLayerTables(grid, reads).trim().replace(/\n+/g, "\n")).toBe(grid);
+    }
+    expect(placeFlattenedTables(grid, [fragment]).text).toContain(grid);
+  });
+  it("still replaces unrelated flat rows after a grid", () => {
+    const extra = "<table><tr><td>South</td><td>Shipment</td><td>8</td><td>900</td></tr></table>";
+    const text = replaceTextLayerTables(grid + "\n\nSouth Shipment 8 900", [extra]);
+    expect(text).toContain(grid);
+    expect(text).toContain(extra);
+    expect(text).not.toContain("South Shipment 8 900");
+    for (const pair of [[fragment, extra], [extra, fragment]]) {
+      expect(reconcileTextLayerTables(grid + "\n\nSouth Shipment 8 900", pair)).toEqual({ text, kept: [extra] });
+    }
+  });
+});
+
+it("does not spend duplicated amounts on a missing manifest and total", () => {
+  const row = (value: string) => "<tr><td>" + value + "</td></tr>";
+  const items = Array.from({ length: 15 }, (_, i) => row("GPU" + i + " East" + i + " " + (200+i) + " " + (400+i)));
+  const grid = "<table>" + row("MVIDIA Manifest ID PO9001") + items.join("") + row("Total due USD 9800") + "</table>";
+  const partial = "<table>" + items.join("") + items.at(-1) + "</table>";
+  const other = "<table>" + row("Jackets 700") + "</table>";
+  for (const page of [grid, grid + "\n\n" + other]) {
+    expect(replaceTextLayerTables(page, [partial])).toBe(page);
+  }
+});
+
 it.each(["Preliminary", "2025", "MVIDIA"])("retains an adjacent note with an unmatched qualifier %s", qualifier => {
   const native = "<table><tr><td>GPU</td><td>40</td></tr><tr><td>Jacket</td><td>20</td></tr></table>";
   const read = native.replace("<table>", "<table><tr><th>MVIDIA shipping</th><th>manifest totals</th></tr>");
@@ -717,4 +752,12 @@ it.each(["Preliminary", "2025", "MVIDIA"])("retains an adjacent note with an unm
   const result = replaceTextLayerTables(note + "\n" + native, read);
   expect(result).toContain(note);
   expect(result).toContain(read);
+});
+
+it("counts a repeated visible URL once and preserves a different destination", () => {
+  const grid = "<table><tr><td>Jackets</td><td>200</td></tr></table>";
+  const read = grid.replace("Jackets", "MVIDIA shipping https://example.org Jackets");
+  const page = "MVIDIA shipping [https://example.org](https://example.org/)\n\n" + grid;
+  expect(replaceTextLayerTables(page, [read])).not.toContain("[https");
+  expect(replaceTextLayerTables(page.replace("org/)", "org/other)"), [read])).toContain("org/other)");
 });

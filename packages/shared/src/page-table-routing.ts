@@ -380,6 +380,36 @@ function expandGroupedNumericColumn(table: HtmlTable): string | null {
   return `<table>\n<thead>\n${htmlRow(header, "th")}\n</thead>\n<tbody>\n${body.join("\n")}\n</tbody>\n</table>`;
 }
 
+/** Recover a detached measurement header followed by repeated trial columns.
+ * The stub labels are single words on their own line. Only join a displaced
+ * dimension when the last column is a rate with a consistent decimal format. */
+function trialGrid(raw: string, top: HtmlTable, grid: HtmlTable, lowerBound: number) {
+  if (!top.simple || !grid.simple || top.header.length !== 3 || top.body.length !== 2 ||
+      grid.body.length < 4 || grid.header.length !== 8 || grid.body.some(row => row.length !== 8) ||
+      raw.slice(top.end, grid.start).trim()) return null;
+  const sub = grid.header;
+  if (sub.slice(0, 3).some(Boolean) || sub[7] || sub[3] !== sub[5] || sub[4] !== sub[6]
+      || !/^\p{L}+ 1$/u.test(sub[3]!) || sub[4] !== sub[3]!.slice(0, -1) + "2") return null;
+  const labels = raw.slice(Math.max(lowerBound, top.start - 160), top.start).trimEnd().split("\n").at(-1) ?? "";
+  if (!/^\p{L}+(?: \p{L}+){2}$/u.test(labels) || labels.length >= 150) return null;
+  const start = raw.lastIndexOf(labels, top.start);
+  if (start < lowerBound || (start && raw[start - 1] !== "\n")) return null;
+  const tiers = [top.header, ...top.body];
+  if (tiers.some(row => row.length !== 3) || tiers[2]![2] || !/^\(\p{L}+\/\p{L}+\)$/u.test(tiers[1]![2]!)
+      || !tiers[2]!.slice(0, 2).every(unit => /^\(\p{L}+\)$/u.test(unit))) return null;
+  const first = grid.body[0]!;
+  const split = /^([\p{L} -]+ \d+ ×) (\d+\.\d+)$/u.exec(first[7]!);
+  if (!split || !/^\d+$/.test(first[0]!) || !first[1] || grid.body.some(row =>
+    !row[2] || !row.slice(3, 7).every(v => /^\d+(?:\.\d+)?$/.test(v)))
+    || grid.body.slice(1).some(row => row[0] || row[1] || !/^\d+\.\d+$/.test(row[7]!))) return null;
+  const measures = top.header.map((_, col) => tiers.map(row => row[col]).filter(Boolean).join(" "));
+  const stubs = labels.split(" ").map(label => `<th rowspan="2">${escapeHtml(label)}</th>`).join("");
+  const heads = measures.map((label,i) => `<th ${i === 2 ? 'rowspan' : 'colspan'}="2">${escapeHtml(label)}</th>`).join("");
+  const rows = [[split[1] + " " + first[0], ...first.slice(1,7), split[2]!], ...grid.body.slice(1)];
+  const text = `<table>\n<thead>\n<tr>${stubs}${heads}</tr>\n${htmlRow(sub.slice(3,7), "th")}\n</thead>\n<tbody>\n${rows.map(row => htmlRow(row, "td")).join("\n")}\n</tbody>\n</table>`;
+  return { start, text };
+}
+
 // Only join physical lines with independent continuation evidence in multiple columns.
 // A missing row label alone is common in legitimate groups of measurements.
 function joinWrappedRows({ header, body }: HtmlTable): string[][] | null {
@@ -458,8 +488,19 @@ export function repairMarkdownTables(markdown: string, scanFor: ScanFor = localS
     // on a page of many small tables (council K #1).
     const parts: string[] = [];
     let at = 0;
-    for (const table of htmlTables(scan?.tables ?? [])) {
+    const grids = htmlTables(scan?.tables ?? []);
+    for (let i = 0; i < grids.length; i++) {
+      const table = grids[i]!;
       if (!table.simple) continue;
+      const nextGrid = grids[i + 1];
+      const trial = nextGrid && trialGrid(raw, table, nextGrid, Math.max(at, grids[i - 1]?.end ?? 0));
+      if (trial && nextGrid) {
+        parts.push(raw.slice(at, trial.start), trial.text);
+        at = nextGrid.end;
+        repairs.mergedHeaders++;
+        i++;
+        continue;
+      }
       let replacement: string | null = null;
       if (isListAsTable(table)) {
         replacement = [table.header, ...table.body].map((cells) => {
