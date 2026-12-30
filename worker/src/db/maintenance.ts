@@ -14,6 +14,7 @@ import {
   drainDocumentCleanupQueue,
   drainStorageCleanupQueue,
   findLiveOwnedStorageKeys,
+  isRunDeletableStorageKey,
   purgeSupersededDocuments,
   refreshKnowledgeGraphNodes,
   type PurgeStorage,
@@ -680,7 +681,10 @@ export class Maintenance {
     const hasPages = await this.tableExists("document_pages");
     const hasVectorIndexes = await this.tableExists("vector_indexes");
     const hasUploadSessionFiles = await this.tableExists("upload_session_files");
-    const hasRunArtifactCleanupQueue = await this.tableExists("run_artifact_cleanup_queue");
+    const [queueCheck] = await this.sql<{ present: boolean }[]>`
+      select to_regclass('public.run_artifact_cleanup_queue') is not null as present
+    `;
+    const hasRunArtifactCleanupQueue = queueCheck?.present === true;
 
     // Select eligible runs first with LIMIT before inspecting any artifact collections.
     const rows = await this.sql.unsafe<Array<{
@@ -786,7 +790,10 @@ export class Maintenance {
           const artifactUris = new Set<string>();
           if (lockedRun.artifacts && typeof lockedRun.artifacts === "object") {
             for (const val of Object.values(lockedRun.artifacts)) {
-              if (typeof val === "string") artifactUris.add(val);
+              // Skip non-file metadata slots (e.g. format='pdf', playbook='simple') in `project_runs.artifacts`.
+              if (typeof val === "string" && (/^s3:\/\//i.test(val.trim()) || val.includes("/"))) {
+                artifactUris.add(val);
+              }
             }
           }
           const docIds = docs.map((d) => d.id);
@@ -824,11 +831,11 @@ export class Maintenance {
           const candidateKeys = new Set<string>();
           for (const rawKey of rawKeys) {
             const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
-            if (norm) candidateKeys.add(norm);
+            if (norm && isRunDeletableStorageKey(norm)) candidateKeys.add(norm);
           }
           for (const uri of candidateUriList) {
             const norm = keyFromStorageUri(uri.trim(), storage.bucket);
-            if (norm) candidateKeys.add(norm);
+            if (norm && isRunDeletableStorageKey(norm)) candidateKeys.add(norm);
           }
           const immediateKeys: string[] = [];
           const deferredHoldKeys: string[] = [];
@@ -923,7 +930,10 @@ export class Maintenance {
               and execution_generation is not distinct from ${row.execution_generation}::text
           `;
           let queueRowId: string | null = null;
-          if (hasRunArtifactCleanupQueue && row.org_id && manifestKeys.length > 0) {
+          if (manifestKeys.length > 0) {
+            if (!hasRunArtifactCleanupQueue || !row.org_id) {
+              throw new Error(`Cannot stamp artifact purge for run ${row.run_id}: run_artifact_cleanup_queue or org_id unavailable`);
+            }
             const [queued] = await client<{ id: string }[]>`
               insert into run_artifact_cleanup_queue (
                 org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, not_before

@@ -9,25 +9,41 @@ AS $$
 DECLARE
   is_table_owner boolean;
 BEGIN
-  IF OLD.artifacts_purged_at IS NOT NULL THEN
+  IF OLD.artifacts_purged_at IS NOT NULL OR (OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix) THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
     WHERE c.oid = 'public.project_runs'::regclass;
+
     IF NOT coalesce(is_table_owner, false) THEN
-      -- Non-owner runtime roles (app, worker) may never clear a committed purge marker,
-      -- change status, or rotate execution_generation on an artifact-purged run.
-      IF NEW.artifacts_purged_at IS NULL THEN
-        RAISE EXCEPTION 'runtime role cannot clear artifacts_purged_at once committed'
+      IF OLD.storage_prefix IS NOT NULL AND NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix THEN
+        RAISE EXCEPTION 'runtime role cannot mutate project_runs.storage_prefix once set'
           USING ERRCODE = '55000';
       END IF;
-      IF NEW.status IS DISTINCT FROM OLD.status
-         OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
-        RAISE EXCEPTION 'cannot revive, change status, or rotate an artifact-purged project_runs row'
-          USING ERRCODE = '55000';
+      IF OLD.artifacts_purged_at IS NOT NULL THEN
+        -- Once a run is marked artifact-purged, non-owner runtime roles cannot clear the marker,
+        -- revive/rotate the run, or poison its artifact map, prefix, manifest, or scope columns.
+        IF NEW.artifacts_purged_at IS NULL THEN
+          RAISE EXCEPTION 'runtime role cannot clear artifacts_purged_at once committed'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NEW.status IS DISTINCT FROM OLD.status
+           OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation
+           OR NEW.artifacts IS DISTINCT FROM OLD.artifacts
+           OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
+           OR NEW.creation_source_keys IS DISTINCT FROM OLD.creation_source_keys
+           OR NEW.org_id IS DISTINCT FROM OLD.org_id
+           OR NEW.project_id IS DISTINCT FROM OLD.project_id
+           OR NEW.user_id IS DISTINCT FROM OLD.user_id
+           OR NEW.control_state IS DISTINCT FROM OLD.control_state
+           OR NEW.pipeline IS DISTINCT FROM OLD.pipeline THEN
+          RAISE EXCEPTION 'cannot revive, mutate artifacts/scope, or rotate an artifact-purged project_runs row'
+            USING ERRCODE = '55000';
+        END IF;
       END IF;
-    ELSIF NEW.artifacts_purged_at IS NOT NULL
+    ELSIF OLD.artifacts_purged_at IS NOT NULL
+       AND NEW.artifacts_purged_at IS NOT NULL
        AND (NEW.status NOT IN ('completed', 'failed')
          OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation) THEN
       RAISE EXCEPTION 'cannot revive or rotate an artifact-purged project_runs row'
@@ -53,7 +69,62 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
--- Normalize a raw storage key or s3://<bucket>/<key> URI to its trimmed bucket-relative key.
+-- Block non-owner runtime roles from attaching stage state artifacts to an already artifact-purged run.
+CREATE OR REPLACE FUNCTION public.enforce_stage_state_run_not_purged()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM public.project_runs r
+    WHERE r.id = NEW.run_id
+      AND r.artifacts_purged_at IS NOT NULL
+  ) THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = TG_RELID;
+    IF NOT coalesce(is_table_owner, false) THEN
+      RAISE EXCEPTION 'runtime role cannot write stage states for an artifact-purged run'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_project_run_stage_not_purged'
+      AND tgrelid = 'public.project_run_stage_states'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_project_run_stage_not_purged
+      BEFORE INSERT OR UPDATE ON public.project_run_stage_states
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_stage_state_run_not_purged();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_document_run_stage_not_purged'
+      AND tgrelid = 'public.document_run_stage_states'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_document_run_stage_not_purged
+      BEFORE INSERT OR UPDATE ON public.document_run_stage_states
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_stage_state_run_not_purged();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Normalize a raw storage key or s3://<bucket>/<key> URI to its trimmed bucket-relative key,
+-- stripping all Unicode/ASCII whitespace (matching JS `.trim()`) and case-insensitive `s3://`.
 CREATE OR REPLACE FUNCTION public.docslurp_normalize_storage_key(p_raw text)
 RETURNS text
 LANGUAGE sql
@@ -62,7 +133,7 @@ SET search_path = pg_catalog, public
 AS $$
   SELECT nullif(
     regexp_replace(
-      btrim(p_raw),
+      regexp_replace(p_raw, '^\s+|\s+$', '', 'g'),
       '^s3://[^/]+/',
       '',
       'i'
@@ -71,7 +142,8 @@ AS $$
   );
 $$;
 --> statement-breakpoint
--- Normalize a storage key/URI only when it is a relative key or belongs to the exact bucket `p_bucket`.
+-- Normalize a storage key/URI only when it is a relative key or matches exact `p_bucket`
+-- (case-insensitive `s3://` scheme, exact bucket equality matching `@docslurp/shared` `keyFromArtifactUri`).
 CREATE OR REPLACE FUNCTION public.docslurp_normalize_storage_key_for_bucket(p_raw text, p_bucket text)
 RETURNS text
 LANGUAGE sql
@@ -80,40 +152,96 @@ SET search_path = pg_catalog, public
 AS $$
   SELECT CASE
     WHEN p_raw IS NULL THEN NULL
-    WHEN btrim(p_raw) ~* '^s3://' THEN
-      CASE
-        WHEN p_bucket IS NOT NULL
-             AND p_bucket <> ''
-             AND position('/' in substr(btrim(p_raw), 6)) = length(p_bucket) + 1
-             AND lower(split_part(substr(btrim(p_raw), 6), '/', 1)) = lower(p_bucket)
-          THEN nullif(substr(btrim(p_raw), 6 + length(p_bucket) + 1), '')
-        ELSE NULL
+    ELSE (
+      SELECT CASE
+        WHEN t ~* '^s3://' THEN
+          CASE
+            WHEN p_bucket IS NOT NULL
+                 AND p_bucket <> ''
+                 AND position('/' in substr(t, 6)) = length(p_bucket) + 1
+                 AND split_part(substr(t, 6), '/', 1) = p_bucket
+              THEN nullif(substr(t, 6 + length(p_bucket) + 1), '')
+            ELSE NULL
+          END
+        ELSE nullif(t, '')
       END
-    ELSE nullif(btrim(p_raw), '')
+      FROM (SELECT regexp_replace(p_raw, '^\s+|\s+$', '', 'g') AS t) s
+    )
   END;
+$$;
+--> statement-breakpoint
+-- Segment-level storage key validator aligned with `worker/src/tools/storage.ts:validateStorageKey`
+-- and `unsafeCleanupKey`: permits embedded dots (e.g. `MVIDIA..Manifest.pdf`) while rejecting
+-- empty/dot/dot-dot segments, backslashes, control chars, schemes, surrounding whitespace,
+-- non-path metadata values (e.g. `pdf`/`simple`), and reserved namespaces (`lancedb/`, `system/`, `exports/`, `extracts/`).
+CREATE OR REPLACE FUNCTION public.docslurp_is_run_deletable_key(p_key text)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+  SELECT p_key IS NOT NULL
+     AND p_key <> ''
+     AND p_key = regexp_replace(p_key, '^\s+|\s+$', '', 'g')
+     AND NOT (p_key ~* '^s3://')
+     AND position('/' in p_key) > 0
+     AND left(p_key, 1) <> '/'
+     AND right(p_key, 1) <> '/'
+     AND position('//' in p_key) = 0
+     AND position(E'\\' in p_key) = 0
+     AND NOT (p_key ~ E'[\\x00-\\x1f\\x7f]')
+     AND NOT (p_key ~ '(^|/)(\\.|\\.{2})(/|$)')
+     AND NOT (p_key ~* '^(lancedb|system|exports|extracts)/');
 $$;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS documents_blocked_norm_source_key_idx
   ON public.documents (public.docslurp_normalize_storage_key(source_key))
-  WHERE source_key IS NOT NULL AND source_materialization_blocked = true;
+  WHERE source_materialization_blocked;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS documents_blocked_norm_parse_key_idx
   ON public.documents (public.docslurp_normalize_storage_key(parse_source_key))
-  WHERE parse_source_key IS NOT NULL AND source_materialization_blocked = true;
+  WHERE source_materialization_blocked AND parse_source_key IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS documents_norm_source_key_idx
+  ON public.documents (public.docslurp_normalize_storage_key(source_key));
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS documents_norm_parse_key_idx
+  ON public.documents (public.docslurp_normalize_storage_key(parse_source_key))
+  WHERE parse_source_key IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS project_runs_artifacts_purged_idx
   ON public.project_runs (id)
   WHERE artifacts_purged_at IS NOT NULL;
 --> statement-breakpoint
--- Statement-level fence preventing newly admitted or updated documents (including full reprocesses,
--- s3:// URI forms, whitespace padding, cross-project copies, and parse_source_key reuses) from
--- pointing at a source key whose owning run was artifact-purged with no pre-existing live owner.
+-- Statement-level INSERT fence preventing newly admitted documents (including full reprocesses,
+-- s3:// URI forms, Unicode/ASCII whitespace padding, cross-project copies, parse_source_key reuses,
+-- and multi-row self-authorization) from pointing at a source key whose owning run was artifact-purged
+-- with no pre-existing live owner, and blocking non-owners from attaching new documents to purged runs.
 CREATE OR REPLACE FUNCTION public.enforce_document_source_not_purged_ins()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
+DECLARE
+  is_table_owner boolean;
 BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM new_rows n
+    JOIN public.project_runs r ON r.id = n.run_id
+    WHERE r.artifacts_purged_at IS NOT NULL
+  ) THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.documents'::regclass;
+    IF NOT coalesce(is_table_owner, false) THEN
+      RAISE EXCEPTION 'runtime role cannot insert documents into an artifact-purged run'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+
   IF EXISTS (
     WITH incoming AS (
       SELECT DISTINCT key_val
@@ -122,13 +250,13 @@ BEGIN
         FROM new_rows n
         WHERE n.source_key IS NOT NULL
           AND n.purged_at IS NULL
-          AND coalesce(n.source_materialization_blocked, false) = false
+          AND NOT n.source_materialization_blocked
         UNION ALL
         SELECT public.docslurp_normalize_storage_key(n.parse_source_key) AS key_val
         FROM new_rows n
         WHERE n.parse_source_key IS NOT NULL
           AND n.purged_at IS NULL
-          AND coalesce(n.source_materialization_blocked, false) = false
+          AND NOT n.source_materialization_blocked
       ) raw_in
       WHERE key_val IS NOT NULL
     ),
@@ -136,35 +264,36 @@ BEGIN
       SELECT i.key_val
       FROM incoming i
       JOIN public.documents src
-        ON src.source_materialization_blocked = true
-       AND src.source_key IS NOT NULL
+        ON src.source_materialization_blocked
        AND public.docslurp_normalize_storage_key(src.source_key) = i.key_val
       WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
       UNION
       SELECT i.key_val
       FROM incoming i
       JOIN public.documents src
-        ON src.source_materialization_blocked = true
+        ON src.source_materialization_blocked
        AND src.parse_source_key IS NOT NULL
        AND public.docslurp_normalize_storage_key(src.parse_source_key) = i.key_val
       WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
       UNION
       SELECT i.key_val
       FROM incoming i
-      JOIN (
-        SELECT src.id, public.docslurp_normalize_storage_key(src.source_key) AS k
-        FROM public.project_runs src_run
-        JOIN public.documents src ON src.run_id = src_run.id
-        WHERE src_run.artifacts_purged_at IS NOT NULL
-          AND src.source_key IS NOT NULL
-        UNION ALL
-        SELECT src.id, public.docslurp_normalize_storage_key(src.parse_source_key) AS k
-        FROM public.project_runs src_run
-        JOIN public.documents src ON src.run_id = src_run.id
-        WHERE src_run.artifacts_purged_at IS NOT NULL
-          AND src.parse_source_key IS NOT NULL
-      ) purged_run_src ON purged_run_src.k = i.key_val
-      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = purged_run_src.id)
+      JOIN public.documents src
+        ON public.docslurp_normalize_storage_key(src.source_key) = i.key_val
+      JOIN public.project_runs src_run
+        ON src_run.id = src.run_id
+       AND src_run.artifacts_purged_at IS NOT NULL
+      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
+      UNION
+      SELECT i.key_val
+      FROM incoming i
+      JOIN public.documents src
+        ON src.parse_source_key IS NOT NULL
+       AND public.docslurp_normalize_storage_key(src.parse_source_key) = i.key_val
+      JOIN public.project_runs src_run
+        ON src_run.id = src.run_id
+       AND src_run.artifacts_purged_at IS NOT NULL
+      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
     )
     SELECT 1
     FROM purged_matches pm
@@ -173,11 +302,11 @@ BEGIN
       FROM public.documents live_doc
       LEFT JOIN public.project_runs live_run ON live_run.id = live_doc.run_id
       WHERE live_doc.purged_at IS NULL
-        AND coalesce(live_doc.source_materialization_blocked, false) = false
+        AND NOT live_doc.source_materialization_blocked
         AND (live_run.id IS NULL OR live_run.artifacts_purged_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = live_doc.id)
         AND (
-          (live_doc.source_key IS NOT NULL AND public.docslurp_normalize_storage_key(live_doc.source_key) = pm.key_val)
+          public.docslurp_normalize_storage_key(live_doc.source_key) = pm.key_val
           OR (live_doc.parse_source_key IS NOT NULL AND public.docslurp_normalize_storage_key(live_doc.parse_source_key) = pm.key_val)
         )
     )
@@ -189,69 +318,154 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- Statement-level UPDATE fence using set-difference (`EXCEPT`) so ordinary bulk updates
+-- (e.g. page_count/status) exit in O(N) without cached transition-table nested loops, while
+-- closing mixed-UPDATE hiding, 1-step/2-step unblock/unpurge bypasses, and purged-run attachment.
 CREATE OR REPLACE FUNCTION public.enforce_document_source_not_purged_upd()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
+DECLARE
+  is_table_owner boolean;
 BEGIN
+  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership column changed.
+  IF NOT EXISTS (
+    SELECT n.id, n.source_key, n.parse_source_key, n.purged_at, n.source_materialization_blocked, n.run_id
+    FROM new_rows n
+    EXCEPT
+    SELECT o.id, o.source_key, o.parse_source_key, o.purged_at, o.source_materialization_blocked, o.run_id
+    FROM old_rows o
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.documents'::regclass;
+
+  -- Allow the table owner's test-harness reset of `source_materialization_blocked` when no key/run changed,
+  -- while enforcing the full fence against every runtime role (`docslurp_app`, `docslurp_worker`) and
+  -- against any key or run reassignment even by the owner.
+  IF coalesce(is_table_owner, false)
+     AND NOT EXISTS (
+       SELECT n.id, n.source_key, n.parse_source_key, n.purged_at, n.run_id
+       FROM new_rows n
+       EXCEPT
+       SELECT o.id, o.source_key, o.parse_source_key, o.purged_at, o.run_id
+       FROM old_rows o
+     ) THEN
+    RETURN NULL;
+  END IF;
+
+  -- Block non-owners from attaching or mutating keys on an already artifact-purged run.
+  IF NOT coalesce(is_table_owner, false) AND EXISTS (
+    SELECT 1
+    FROM (
+      SELECT n.id, n.run_id, n.source_key, n.parse_source_key
+      FROM new_rows n
+      EXCEPT
+      SELECT o.id, o.run_id, o.source_key, o.parse_source_key
+      FROM old_rows o
+    ) ch
+    JOIN public.project_runs r ON r.id = ch.run_id
+    WHERE r.artifacts_purged_at IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'runtime role cannot attach or mutate document keys on an artifact-purged run'
+      USING ERRCODE = '55000';
+  END IF;
+
   IF EXISTS (
-    WITH incoming AS (
-      SELECT DISTINCT key_val
+    WITH new_recipients AS (
+      SELECT id, key_val
       FROM (
-        SELECT public.docslurp_normalize_storage_key(n.source_key) AS key_val
+        SELECT n.id, public.docslurp_normalize_storage_key(n.source_key) AS key_val
         FROM new_rows n
-        JOIN old_rows o ON o.id = n.id
         WHERE n.source_key IS NOT NULL
           AND n.purged_at IS NULL
-          AND coalesce(n.source_materialization_blocked, false) = false
-          AND public.docslurp_normalize_storage_key(n.source_key)
-              IS DISTINCT FROM public.docslurp_normalize_storage_key(o.source_key)
-        UNION ALL
-        SELECT public.docslurp_normalize_storage_key(n.parse_source_key) AS key_val
+          AND NOT n.source_materialization_blocked
+        UNION
+        SELECT n.id, public.docslurp_normalize_storage_key(n.parse_source_key) AS key_val
         FROM new_rows n
-        JOIN old_rows o ON o.id = n.id
         WHERE n.parse_source_key IS NOT NULL
           AND n.purged_at IS NULL
-          AND coalesce(n.source_materialization_blocked, false) = false
-          AND public.docslurp_normalize_storage_key(n.parse_source_key)
-              IS DISTINCT FROM public.docslurp_normalize_storage_key(o.parse_source_key)
-      ) raw_in
+          AND NOT n.source_materialization_blocked
+      ) new_live
+      WHERE key_val IS NOT NULL
+      EXCEPT
+      SELECT id, key_val
+      FROM (
+        SELECT o.id, public.docslurp_normalize_storage_key(o.source_key) AS key_val
+        FROM old_rows o
+        LEFT JOIN public.project_runs old_run ON old_run.id = o.run_id
+        WHERE o.source_key IS NOT NULL
+          AND o.purged_at IS NULL
+          AND NOT o.source_materialization_blocked
+          AND (old_run.id IS NULL OR old_run.artifacts_purged_at IS NULL)
+        UNION
+        SELECT o.id, public.docslurp_normalize_storage_key(o.parse_source_key) AS key_val
+        FROM old_rows o
+        LEFT JOIN public.project_runs old_run ON old_run.id = o.run_id
+        WHERE o.parse_source_key IS NOT NULL
+          AND o.purged_at IS NULL
+          AND NOT o.source_materialization_blocked
+          AND (old_run.id IS NULL OR old_run.artifacts_purged_at IS NULL)
+      ) old_live
       WHERE key_val IS NOT NULL
     ),
+    incoming AS (
+      SELECT DISTINCT key_val FROM new_recipients
+    ),
     purged_matches AS (
+      -- Current table purged/blocked evidence (includes unchanged blocked rows in mixed UPDATEs).
       SELECT i.key_val
       FROM incoming i
       JOIN public.documents src
-        ON src.source_materialization_blocked = true
-       AND src.source_key IS NOT NULL
+        ON src.source_materialization_blocked
        AND public.docslurp_normalize_storage_key(src.source_key) = i.key_val
-      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
       UNION
       SELECT i.key_val
       FROM incoming i
       JOIN public.documents src
-        ON src.source_materialization_blocked = true
+        ON src.source_materialization_blocked
        AND src.parse_source_key IS NOT NULL
        AND public.docslurp_normalize_storage_key(src.parse_source_key) = i.key_val
-      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = src.id)
       UNION
+      SELECT i.key_val
+      FROM incoming i
+      JOIN public.documents src
+        ON public.docslurp_normalize_storage_key(src.source_key) = i.key_val
+      JOIN public.project_runs src_run
+        ON src_run.id = src.run_id
+       AND src_run.artifacts_purged_at IS NOT NULL
+      UNION
+      SELECT i.key_val
+      FROM incoming i
+      JOIN public.documents src
+        ON src.parse_source_key IS NOT NULL
+       AND public.docslurp_normalize_storage_key(src.parse_source_key) = i.key_val
+      JOIN public.project_runs src_run
+        ON src_run.id = src.run_id
+       AND src_run.artifacts_purged_at IS NOT NULL
+      UNION
+      -- Pre-update blocked/purged evidence from old_rows (closes 1-step & 2-step self-unblock).
       SELECT i.key_val
       FROM incoming i
       JOIN (
-        SELECT src.id, public.docslurp_normalize_storage_key(src.source_key) AS k
-        FROM public.project_runs src_run
-        JOIN public.documents src ON src.run_id = src_run.id
-        WHERE src_run.artifacts_purged_at IS NOT NULL
-          AND src.source_key IS NOT NULL
+        SELECT public.docslurp_normalize_storage_key(o.source_key) AS k
+        FROM old_rows o
+        LEFT JOIN public.project_runs old_run ON old_run.id = o.run_id
+        WHERE o.source_key IS NOT NULL
+          AND (o.source_materialization_blocked OR old_run.artifacts_purged_at IS NOT NULL)
         UNION ALL
-        SELECT src.id, public.docslurp_normalize_storage_key(src.parse_source_key) AS k
-        FROM public.project_runs src_run
-        JOIN public.documents src ON src.run_id = src_run.id
-        WHERE src_run.artifacts_purged_at IS NOT NULL
-          AND src.parse_source_key IS NOT NULL
-      ) purged_run_src ON purged_run_src.k = i.key_val
-      WHERE NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = purged_run_src.id)
+        SELECT public.docslurp_normalize_storage_key(o.parse_source_key) AS k
+        FROM old_rows o
+        LEFT JOIN public.project_runs old_run ON old_run.id = o.run_id
+        WHERE o.parse_source_key IS NOT NULL
+          AND (o.source_materialization_blocked OR old_run.artifacts_purged_at IS NOT NULL)
+      ) prev_purged ON prev_purged.k = i.key_val
     )
     SELECT 1
     FROM purged_matches pm
@@ -260,12 +474,17 @@ BEGIN
       FROM public.documents live_doc
       LEFT JOIN public.project_runs live_run ON live_run.id = live_doc.run_id
       WHERE live_doc.purged_at IS NULL
-        AND coalesce(live_doc.source_materialization_blocked, false) = false
+        AND NOT live_doc.source_materialization_blocked
         AND (live_run.id IS NULL OR live_run.artifacts_purged_at IS NULL)
-        AND NOT EXISTS (SELECT 1 FROM new_rows nr WHERE nr.id = live_doc.id)
         AND (
-          (live_doc.source_key IS NOT NULL AND public.docslurp_normalize_storage_key(live_doc.source_key) = pm.key_val)
+          public.docslurp_normalize_storage_key(live_doc.source_key) = pm.key_val
           OR (live_doc.parse_source_key IS NOT NULL AND public.docslurp_normalize_storage_key(live_doc.parse_source_key) = pm.key_val)
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM new_recipients nr
+          WHERE nr.id = live_doc.id
+            AND nr.key_val = pm.key_val
         )
     )
   ) THEN
@@ -307,6 +526,8 @@ $$;
 -- Dedicated, DB-authorized manifest queue for single-transaction artifact retention recovery and
 -- temporary upload/creation holds. Survives run deletion (no ON DELETE CASCADE) and stays completely
 -- separate from legacy `storage_cleanup_queue` so older release drainers never touch or exhaust it.
+-- Set containment (`pending_keys` subset of `authorized_keys` / `OLD.pending_keys`) is enforced in O(N)
+-- via `HashSetOp Except` in the trigger rather than a quadratic `<@` array table CHECK.
 CREATE TABLE IF NOT EXISTS run_artifact_cleanup_queue (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   org_id text NOT NULL CHECK (org_id <> ''),
@@ -314,13 +535,14 @@ CREATE TABLE IF NOT EXISTS run_artifact_cleanup_queue (
   run_id text NOT NULL CHECK (run_id <> ''),
   storage_bucket text NOT NULL CHECK (storage_bucket <> ''),
   authorized_keys text[] NOT NULL CHECK (cardinality(authorized_keys) > 0),
-  pending_keys text[] NOT NULL CHECK (cardinality(pending_keys) > 0 AND pending_keys <@ authorized_keys),
+  pending_keys text[] NOT NULL,
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   last_error text,
   not_before timestamptz NOT NULL DEFAULT now(),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT run_artifact_cleanup_queue_run_bucket_uniq UNIQUE (run_id, storage_bucket)
+  CONSTRAINT run_artifact_cleanup_queue_run_bucket_uniq UNIQUE (run_id, storage_bucket),
+  CONSTRAINT run_artifact_cleanup_queue_pending_keys_check CHECK (cardinality(pending_keys) > 0)
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS run_artifact_cleanup_queue_due_idx
@@ -348,24 +570,34 @@ BEGIN
         USING ERRCODE = '23514';
     END IF;
 
-    -- Every authorized key must be a safe normalized relative key actually owned by this purged run.
+    -- Every authorized key must pass segment-level safety and reserved-namespace checks.
     IF EXISTS (
       SELECT 1
       FROM unnest(NEW.authorized_keys) AS k(val)
-      WHERE k.val IS NULL
-         OR k.val = ''
-         OR k.val <> btrim(k.val)
-         OR k.val ~* '^s3://'
-         OR left(k.val, 1) = '/'
-         OR position('..' in k.val) > 0
-         OR position('//' in k.val) > 0
+      WHERE NOT public.docslurp_is_run_deletable_key(k.val)
     ) THEN
       RAISE EXCEPTION 'run_artifact_cleanup_queue authorized_keys must contain safe normalized relative keys'
         USING ERRCODE = '23514';
     END IF;
 
+    -- O(N) HashSetOp Except verifying pending_keys subset of authorized_keys (skipping when identical).
+    IF NEW.pending_keys IS DISTINCT FROM NEW.authorized_keys THEN
+      IF EXISTS (
+        SELECT k FROM unnest(NEW.pending_keys) AS k
+        EXCEPT
+        SELECT k FROM unnest(NEW.authorized_keys) AS k
+      ) THEN
+        RAISE EXCEPTION 'run_artifact_cleanup_queue pending_keys must be a subset of authorized_keys'
+          USING ERRCODE = '23514';
+      END IF;
+    END IF;
+
+    -- O(N) HashSetOp Except verifying every authorized key is actually owned by this purged run.
     IF EXISTS (
-      WITH owned_keys AS (
+      SELECT req.k
+      FROM unnest(NEW.authorized_keys) AS req(k)
+      EXCEPT
+      (
         SELECT public.docslurp_normalize_storage_key_for_bucket(d.source_key, NEW.storage_bucket) AS k
         FROM public.documents d
         WHERE d.run_id = NEW.run_id AND d.source_key IS NOT NULL
@@ -376,6 +608,7 @@ BEGIN
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(a.value, NEW.storage_bucket) AS k
         FROM jsonb_each_text(run_artifacts) AS a(key, value)
+        WHERE a.value ~* '^s3://' OR position('/' in a.value) > 0
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(ps.artifact_uri, NEW.storage_bucket) AS k
         FROM public.project_run_stage_states ps
@@ -389,11 +622,6 @@ BEGIN
         SELECT public.docslurp_normalize_storage_key_for_bucket(ar.uri, NEW.storage_bucket) AS k
         FROM public.document_artifact_refs ar
         WHERE ar.run_id = NEW.run_id OR ar.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id)
-      )
-      SELECT 1
-      FROM unnest(NEW.authorized_keys) AS req(k)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM owned_keys o WHERE o.k = req.k
       )
     ) THEN
       RAISE EXCEPTION 'run_artifact_cleanup_queue authorized_keys contains a key not owned by purged run %', NEW.run_id
@@ -415,9 +643,16 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  IF NOT (NEW.pending_keys <@ OLD.pending_keys) THEN
-    RAISE EXCEPTION 'run_artifact_cleanup_queue pending_keys may only shrink'
-      USING ERRCODE = '23514';
+  -- Skip set-diff entirely on timestamp/attempt-only deferrals; otherwise validate shrink in O(N) via HashSetOp Except.
+  IF NEW.pending_keys IS DISTINCT FROM OLD.pending_keys THEN
+    IF EXISTS (
+      SELECT k FROM unnest(NEW.pending_keys) AS k
+      EXCEPT
+      SELECT k FROM unnest(OLD.pending_keys) AS k
+    ) THEN
+      RAISE EXCEPTION 'run_artifact_cleanup_queue pending_keys may only shrink'
+        USING ERRCODE = '23514';
+    END IF;
   END IF;
 
   IF NEW.attempts < OLD.attempts THEN
@@ -510,7 +745,8 @@ CREATE TABLE IF NOT EXISTS project_run_brief_attempts (
   pass_kind text NOT NULL CHECK (pass_kind IN ('initial','settled')),
   user_id text NOT NULL,
   api_key_id text,
-  estimated_max_provider_cents numeric(12,4) NOT NULL CHECK (estimated_max_provider_cents >= 0),
+  estimated_max_provider_cents numeric(12,4) NOT NULL
+    CHECK (estimated_max_provider_cents >= 0 AND estimated_max_provider_cents <> 'NaN'::numeric),
   status text NOT NULL CHECK (status IN ('dispatched','usage_recorded','ambiguous','failed')),
   provider_request_id text,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -1018,8 +1254,10 @@ BEGIN
         USING ERRCODE = '23514';
     END IF;
     IF coalesce(target_row.run_pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
-       AND jsonb_typeof(target_row.run_pipeline->'piiPolicy'->'patterns') = 'array'
-       AND jsonb_array_length(target_row.run_pipeline->'piiPolicy'->'patterns') > 0 THEN
+       AND NOT (
+         jsonb_typeof(target_row.run_pipeline->'piiPolicy'->'patterns') = 'array'
+         AND jsonb_array_length(target_row.run_pipeline->'piiPolicy'->'patterns') = 0
+       ) THEN
       IF jsonb_typeof(target_row.doc_metadata) IS DISTINCT FROM 'object'
          OR jsonb_typeof(target_row.doc_metadata->'pii') IS DISTINCT FROM 'object'
          OR (
@@ -1087,7 +1325,6 @@ BEGIN
         AND pi.document_id = NEW.document_id
         AND pi.stage_name = 'page-index'
         AND pi.status = 'processing'
-        AND coalesce(pi.stats->'reused', 'false'::jsonb) IS DISTINCT FROM 'true'::jsonb
         AND pi.pii_basis IS DISTINCT FROM proof_token
     ) THEN
       RAISE EXCEPTION 'in-flight page-index pii_basis must match candidate pii-detect scanToken'
@@ -1140,8 +1377,8 @@ DECLARE
   cur_epoch text;
 BEGIN
   IF TG_OP = 'UPDATE' AND NEW.pii_basis IS DISTINCT FROM OLD.pii_basis THEN
-    IF NEW.attempt_token IS NOT DISTINCT FROM OLD.attempt_token
-       AND NEW.attempts <= OLD.attempts THEN
+    IF NEW.attempts <= OLD.attempts
+       OR (OLD.attempt_token IS NOT NULL AND (NEW.attempt_token IS NULL OR NEW.attempt_token IS NOT DISTINCT FROM OLD.attempt_token)) THEN
       RAISE EXCEPTION 'cannot mutate document_run_stage_states.pii_basis in place without starting a new stage attempt'
         USING ERRCODE = '23514';
     END IF;

@@ -1214,6 +1214,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           )
         `),
       ).rejects.toMatchObject({ code: "23514" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_attempts (
+            attempt_id, run_id, org_id, project_id, execution_generation, pass_kind,
+            user_id, api_key_id, estimated_max_provider_cents, status
+          ) values (
+            '55555555-5555-4555-8555-555555555556', 'r_nan', 'o1', 'p1', 'g-nan', 'initial',
+            'u1', null, 'NaN'::numeric, 'dispatched'
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
 
       // Existing '33333333-...' is finalized (`usage_recorded`): status downgrade, provider_request_id wipe, and updated_at bump all rejected (55000).
       await expect(
@@ -1310,6 +1321,29 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           where run_id = 'r_pii_b5' and document_id = 'd_b5' and stage_name = 'page-index'
         `),
       ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/pii_basis/) });
+      // (a2) Incrementing attempts while keeping the SAME attempt_token is ALSO blocked!
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states set attempts = attempts + 1, pii_basis = 'tok-b5'
+          where run_id = 'r_pii_b5' and document_id = 'd_b5' and stage_name = 'page-index'
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/pii_basis/) });
+      // (a3) Setting stats.reused = true on an in-flight processing page-index with NULL pii_basis STILL blocks admission!
+      await tx`
+        update document_run_stage_states set stats = '{"reused":true}'::jsonb
+        where run_id = 'r_pii_b5' and document_id = 'd_b5' and stage_name = 'page-index'
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r_pii_b5', 'gb5', 'd_b5', 1, 'd_b5-p2', 2,
+            ${shaB5p2}, 0, ${fpB5}, '{"mode":"pii-detect","scanToken":"tok-b5","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
       // (b) Even after a fresh page-index attempt with valid pii_basis, page 1 listed in stats.withheldPages is rejected!
       await tx`
         update document_run_stage_states
@@ -1353,6 +1387,184 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         )
       `;
     });
+
+    // (d) deferred-map with enabled piiPolicy and OMITTED patterns (default detectors) rejects unscanned page!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+      values (100, 'r_def_omit', 'o1', 'u1', 'p1', 'upload', 'processing', 'document-map',
+              '{"piiPolicy":{"enabled":true,"action":"block_document"}}'::jsonb, 1, 'gdo')
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, indexing_mode, metadata)
+      values ('d_def_omit', 'o1', 'u1', 'p1', 'r_def_omit', 'omit.pdf', 'application/pdf', 'u1/omit.pdf', 'processing', 1, 'map', '{}'::jsonb)
+    `;
+    await sql`
+      insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values ('d_def_omit-p1', 'd_def_omit', 'r_def_omit', 'u1', 1, 'Unscanned SSN 123-45-6789', 5)
+    `;
+    await sql`
+      insert into project_run_briefs(run_id, org_id, project_id, execution_generation, enrolled)
+      values ('r_def_omit', 'o1', 'p1', 'gdo', true)
+    `;
+    const fpOmit = runBriefPiiPolicyFingerprint({ enabled: true, action: "block_document" });
+    const shaOmit = runBriefTextSha256("Unscanned SSN 123-45-6789");
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r_def_omit', 'gdo', 'd_def_omit', 1, 'd_def_omit-p1', 1,
+            ${shaOmit}, 0, ${fpOmit}, '{"mode":"deferred-map","coverageType":"scanned_pages","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/deferred-map/) });
+    });
+  }, 60_000);
+
+  it("handles embedded dots, legacy storage_prefix protection, post-purge immutability, padded/uppercase URIs, and mixed/unblock UPDATEs", async () => {
+    const validParseSha = "b".repeat(64);
+    const maintenance = new Maintenance(sql as never);
+    // 1. Embedded-dot filename + non-file metadata ('pdf', 'simple') + padded/uppercase live owners + run-level map URI!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
+      values
+        (100, 'r_dots', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 2, 'gdots', now() - interval '7 days',
+         '{"d_dots:format":"pdf","d_dots:playbook":"simple","run_manifest":"s3://b/u2/live/run-manifest.json"}'::jsonb),
+        (100, 'r_live_ws', 'o2', 'u2', 'p2', 'upload', 'completed', 'completed', '{}', 1, 'glws', now(),
+         '{"run_manifest":"s3://b/u2/live/run-manifest.json"}'::jsonb)
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, parse_source_key, parse_source_sha256, parse_source_scan_version, status, page_count)
+      values
+        ('d_dots', 'o1', 'u1', 'p_ret', 'r_dots', 'MVIDIA..Manifest.pdf', 'application/pdf', 'u1/r_dots/raw/MVIDIA..Manifest.pdf', 'u2/live/upper.pdf', ${validParseSha}, 1, 'completed', 1),
+        ('d_dots_ws', 'o1', 'u1', 'p_ret', 'r_dots', 'ws.pdf', 'application/pdf', 'u2/live/ws.pdf', null, null, null, 'completed', 1),
+        ('d_live_ws', 'o2', 'u2', 'p2', 'r_live_ws', 'ws.pdf', 'application/pdf', E'\tu2/live/ws.pdf ', '  S3://b/u2/live/upper.pdf  ', ${validParseSha}, 1, 'completed', 1)
+    `;
+    const deletedDots: string[] = [];
+    await (maintenance as unknown as {
+      purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
+    }).purgeExpiredArtifacts({ bucket: "b", deleteKeys: async (k) => { deletedDots.push(...k); } }, 5);
+    expect(deletedDots).toEqual(["u1/r_dots/raw/MVIDIA..Manifest.pdf"]);
+
+    // 2. Post-purge poisoning of project_runs.artifacts and project_run_stage_states blocked for docslurp_worker (55000)!
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set artifacts = '{"evil":"lancedb/o2/p2/vectors.lance"}'::jsonb where id = 'r_dots'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_stage_states (run_id, stage_name, status, artifact_uri)
+          values ('r_dots', 'evil-stage', 'completed', 's3://b/system/integrity/prod-manifest.json')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // 3. Mixed UPDATE hiding blocked owner + 1-step/2-step unblock bypasses ALL blocked (23514),
+    //    while mixed UPDATE with an already-live owner succeeds!
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values
+        ('d_mix_target', 'o1', 'u1', 'p_ret', 'r_live_copy', 'mix.pdf', 'application/pdf', 'u1/fresh/mix.pdf', 'queued', 1),
+        ('d_mix_live_owner', 'o1', 'u1', 'p_ret', 'r_live_copy', 'shared.pdf', 'application/pdf', 'shared_live_raw_key', 'completed', 1)
+    `;
+    // Mixed UPDATE touching both d_mix_target (changing key to purged MVIDIA..Manifest.pdf) and d_dots (unchanged blocked owner) -> 23514!
+    await expect(
+      sql`
+        update documents
+        set source_key = case when id = 'd_mix_target' then 'u1/r_dots/raw/MVIDIA..Manifest.pdf' else source_key end,
+            page_count = 2
+        where id in ('d_mix_target', 'd_dots')
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    // 1-step unblock & 2-step unblock under runtime roles (`docslurp_worker` and `docslurp_app`) -> 23514!
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, source_materialization_blocked)
+      values ('d_two_step', 'o1', 'u1', 'p_ret', 'r_live_copy', 'ts.pdf', 'application/pdf', 'u1/r_dots/raw/MVIDIA..Manifest.pdf', 'queued', 1, true)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`update documents set run_id = null, source_materialization_blocked = false, purged_at = null where id = 'd_dots'`),
+      ).rejects.toMatchObject({ code: "23514" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set source_materialization_blocked = false where id = 'd_two_step'`),
+      ).rejects.toMatchObject({ code: "23514" });
+    });
+    // Mixed UPDATE with pre-existing live owner d_mix_live_owner -> ALLOWED!
+    await sql`
+      update documents
+      set source_key = case when id = 'd_mix_target' then 'shared_live_raw_key' else source_key end,
+          page_count = 3
+      where id in ('d_mix_target', 'd_mix_live_owner')
+    `;
+
+    // 4. Legacy storage_prefix drainer protects live parse key, detached/attached active Markdown ref,
+    //    AND defers temporary creation_source_keys holds!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, creation_source_keys)
+      values (100, 'r_hold_create', 'o1', 'u1', 'p_ret', 'upload', 'queued', 'queued', '{}', 1, 'ghc', now(), array['u1/r_gone_pfx/parse/held.pdf'])
+    `;
+    await sql`
+      insert into document_artifact_refs(document_id, slot, uri, run_id, active)
+      values ('d_mix_live_owner', 'd_mix_live_owner:md', 's3://b/u1/r_gone_pfx/md/keep.md', null, true)
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values (
+        'storage_prefix', 'o1', 'u1/r_gone_pfx/',
+        '{"projectId":"p_ret"}'::jsonb,
+        array['s3://b/u1/r_gone_pfx/md/keep.md', 's3://b/u1/r_gone_pfx/raw/expired.pdf'],
+        'run_deleted', now()
+      )
+    `;
+    let listedKeys = [
+      "u1/r_gone_pfx/md/keep.md",
+      "u1/r_gone_pfx/parse/held.pdf",
+      "u1/r_gone_pfx/raw/expired.pdf",
+    ];
+    const pfxDeleted: string[] = [];
+    const pfxDrain1 = await drainStorageCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async ({ prefix }) => ({
+          keys: listedKeys.filter((k) => !prefix || k.startsWith(prefix)),
+          nextContinuationToken: undefined,
+        }),
+        deleteKeys: async (keys: string[]) => {
+          pfxDeleted.push(...keys);
+          listedKeys = listedKeys.filter((k) => !keys.includes(k));
+        },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(pfxDeleted).toEqual(["u1/r_gone_pfx/raw/expired.pdf"]);
+    expect(pfxDrain1.deferred).toBeGreaterThanOrEqual(1);
+    // Once creation hold clears, re-draining deletes `held.pdf` while STILL protecting live `keep.md`!
+    await sql`update project_runs set creation_source_keys = '{}'::text[] where id = 'r_hold_create'`;
+    await sql`update storage_cleanup_queue set not_before = now() where target = 'u1/r_gone_pfx/'`;
+    await drainStorageCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async ({ prefix }) => ({
+          keys: listedKeys.filter((k) => !prefix || k.startsWith(prefix)),
+          nextContinuationToken: undefined,
+        }),
+        deleteKeys: async (keys: string[]) => {
+          pfxDeleted.push(...keys);
+          listedKeys = listedKeys.filter((k) => !keys.includes(k));
+        },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(new Set(pfxDeleted)).toEqual(new Set(["u1/r_gone_pfx/raw/expired.pdf", "u1/r_gone_pfx/parse/held.pdf"]));
+    expect(pfxDeleted).not.toContain("u1/r_gone_pfx/md/keep.md");
+    expect(listedKeys).toEqual(["u1/r_gone_pfx/md/keep.md"]);
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

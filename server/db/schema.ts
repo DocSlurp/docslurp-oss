@@ -4227,7 +4227,7 @@ export const projectRunBriefAttempts = pgTable(
     index("project_run_brief_attempts_org_daily_idx").on(table.orgId, table.createdAt.desc()),
     check(
       "project_run_brief_attempts_estimated_max_provider_cents_check",
-      sql`estimated_max_provider_cents >= (0)::numeric`,
+      sql`estimated_max_provider_cents >= (0)::numeric AND estimated_max_provider_cents <> 'NaN'::numeric`,
     ),
     check(
       "project_run_brief_attempts_pass_kind_check",
@@ -4264,7 +4264,7 @@ export const runArtifactCleanupQueue = pgTable(
     check("run_artifact_cleanup_queue_run_id_check", sql`run_id <> ''::text`),
     check("run_artifact_cleanup_queue_storage_bucket_check", sql`storage_bucket <> ''::text`),
     check("run_artifact_cleanup_queue_authorized_keys_check", sql`cardinality(authorized_keys) > 0`),
-    check("run_artifact_cleanup_queue_pending_keys_check", sql`cardinality(pending_keys) > 0 AND pending_keys <@ authorized_keys`),
+    check("run_artifact_cleanup_queue_pending_keys_check", sql`cardinality(pending_keys) > 0`),
     check("run_artifact_cleanup_queue_attempts_check", sql`attempts >= 0`),
   ],
 );
