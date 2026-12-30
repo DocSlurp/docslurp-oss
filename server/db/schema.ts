@@ -4130,7 +4130,9 @@ export const projectRunBriefs = pgTable(
     index("project_run_briefs_claimed_expiry_idx")
       .on(table.claimedUntil.asc(), table.runId.asc())
       .where(sql`${table.workStatus} = 'claimed'`),
+    index("project_run_briefs_project_id_idx").on(table.projectId),
     index("project_run_briefs_org_project_idx").on(table.orgId, table.projectId, table.updatedAt.desc()),
+    unique("project_run_briefs_run_gen_uniq").on(table.runId, table.executionGeneration),
     check(
       "project_run_briefs_work_status_check",
       sql`work_status = ANY (ARRAY['idle'::text, 'claimed'::text, 'settled'::text, 'skipped_policy'::text, 'skipped_budget'::text, 'withdrawn'::text, 'failed'::text])`,
@@ -4165,15 +4167,15 @@ export const projectRunBriefCandidates = pgTable(
       columns: [table.runId, table.executionGeneration, table.documentId, table.slot],
       name: "project_run_brief_candidates_pkey",
     }),
-    unique("project_run_brief_candidates_run_id_execution_generation_page_id_key").on(
+    unique("project_run_brief_candidates_run_gen_page_uniq").on(
       table.runId,
       table.executionGeneration,
       table.pageId,
     ),
     foreignKey({
-      columns: [table.runId],
-      foreignColumns: [projectRunBriefs.runId],
-      name: "project_run_brief_candidates_run_id_fkey",
+      columns: [table.runId, table.executionGeneration],
+      foreignColumns: [projectRunBriefs.runId, projectRunBriefs.executionGeneration],
+      name: "project_run_brief_candidates_run_gen_fkey",
     }).onDelete("cascade"),
     foreignKey({
       columns: [table.documentId],
@@ -4214,7 +4216,7 @@ export const projectRunBriefAttempts = pgTable(
     updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
   },
   (table) => [
-    unique("project_run_brief_attempts_run_id_execution_generation_pass_kind_key").on(
+    unique("project_run_brief_attempts_run_gen_pass_uniq").on(
       table.runId,
       table.executionGeneration,
       table.passKind,

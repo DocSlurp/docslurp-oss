@@ -61,6 +61,7 @@ import { guardedVisionCall, priceVisionResult, type GuardedVisionOutcome } from 
 import { recordVisionRead, type VisionRequestGate } from "../lib/vision-attempt-guard.js";
 import { DocumentNotFoundError } from "../db/missing-document.js";
 import { invalidateRunBriefsForDocument } from "../db/run-brief-ledger.js";
+import { jsonRowsText } from "../db/sql-helpers.js";
 import { billLockedMaterializedPages, lockPageRows } from "../db/page-base-fee.js";
 import { markPages } from "./page-ledger.js";
 import { OcrInfrastructureError } from "../ocr/mode.js";
@@ -291,19 +292,44 @@ type ChunkRow = {
   headingPath: string[]; pageNumber: number; tokenEstimate: number; metadata: Record<string, unknown>;
 };
 
-/** Store.insertPages on the publication transaction. */
-async function insertPageRows(client: Sql, pages: PageRow[]): Promise<void> {
-  if (pages.length === 0) return;
+/** Store.insertPages on the publication transaction. Returns whether any existing page row had its text or page number replaced. */
+async function insertPageRows(client: Sql, documentId: string, pages: PageRow[]): Promise<boolean> {
+  if (pages.length === 0) return false;
   const rows = pages.map((page) => ({
     id: page.id, document_id: page.documentId, run_id: page.runId, user_id: page.userId,
     page_number: page.pageNumber, text: page.text, token_estimate: page.tokenEstimate,
   }));
-  await client`
-    insert into document_pages ${client(rows, "id", "document_id", "run_id", "user_id", "page_number", "text", "token_estimate")}
-    on conflict (id) do update
-    set run_id = excluded.run_id, user_id = excluded.user_id, page_number = excluded.page_number,
-        text = excluded.text, token_estimate = excluded.token_estimate
+  const [result] = await client<{ replaced: boolean }[]>`
+    with incoming as (
+      select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
+      from jsonb_to_recordset(${jsonRowsText(rows)}::text::jsonb) as r(
+        id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
+      )
+    ),
+    prior as (
+      select p.id, p.page_number, p.text
+      from document_pages p
+      join incoming inc on inc.id = p.id
+      where p.document_id = ${documentId}
+    ),
+    written as (
+      insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+      select inc.id, inc.document_id, inc.run_id, inc.user_id, inc.page_number, inc.text, inc.token_estimate
+      from incoming inc
+      on conflict (id) do update
+      set run_id = excluded.run_id,
+          user_id = excluded.user_id,
+          page_number = excluded.page_number,
+          text = excluded.text,
+          token_estimate = excluded.token_estimate
+      where document_pages.document_id = excluded.document_id
+      returning id, page_number, text
+    )
+    select coalesce(bool_or(pr.id is not null and (pr.text is distinct from w.text or pr.page_number is distinct from w.page_number)), false) as replaced
+    from written w
+    left join prior pr on pr.id = w.id
   `;
+  return result?.replaced === true;
 }
 
 /** Store.insertChunks on the publication transaction. */
@@ -897,7 +923,7 @@ export async function materializePageRange(
       discard = [...discard, ...written.filter((id) => !publishedIds.has(id))];
       written = written.filter((id) => publishedIds.has(id));
       const publishedPages = [...prepared.values()].filter((p) => held.has(p.page));
-      await insertPageRows(client, publishedPages.map((p) => ({
+      const replacedExistingPage = await insertPageRows(client, documentId, publishedPages.map((p) => ({
         id: `${documentId}-page-${String(p.page).padStart(4, "0")}`, documentId, runId: document.runId, userId: document.userId,
         pageNumber: p.page, text: p.text, tokenEstimate: estimateTokens(p.text),
       })));
@@ -928,7 +954,7 @@ export async function materializePageRange(
         { costCredits: 0, embeddingModel: profile.model, embeddingModelUri: embeddingRouteSpaceUri(profile, profile.dimensions), claimedBy });
       const ownedBlocked = blocked.filter((page) => held.has(page));
       if (ownedBlocked.length > 0) await markPages(client, documentId, ownedBlocked, "blocked-pii", { failureReason: "pii-policy", claimedBy });
-      if (publishedPages.length > 0 || ownedBlocked.length > 0) {
+      if (replacedExistingPage || ownedBlocked.length > 0) {
         await invalidateRunBriefsForDocument(client as never, documentId);
       }
       const byReason = new Map<string, number[]>();

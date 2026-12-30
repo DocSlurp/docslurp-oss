@@ -5,6 +5,7 @@ import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
 import type { PageFactUpsert } from "../pipeline/page-facts.js";
 import type { DocumentRowScope } from "./document-records.js";
 import { DocumentNotFoundError, DocumentOutOfScopeError } from "./missing-document.js";
+import { StaleExecutionError } from "./execution-ownership.js";
 import { batchedRows, jsonRowsText, wellFormed } from "./sql-helpers.js";
 import { compareKeys } from "./lock-order.js";
 import { pipelineTransaction } from "./transaction-pipeline.js";
@@ -13,6 +14,7 @@ import {
   invalidateRunBriefsForDocument,
   notifyBriefQueue,
   recordRunBriefCandidates,
+  runBriefTablesPresent,
 } from "./run-brief-ledger.js";
 
 /** The document content port stages write through (pipeline CheckpointStore.content). */
@@ -280,35 +282,78 @@ export class PostgresDocumentContent {
     }));
 
     let notifyBrief = false;
-    await this.sql.begin(async (tx) => {
-      const client = tx as unknown as Sql<Record<string, unknown>>;
-      let replacedExisting = false;
-      for (const batch of batchedRows(rows)) {
-        const ids = batch.map((row) => row.id);
-        const existingRows = await client<{ id: string; text: string }[]>`
-          select id, text
-          from document_pages
-          where document_id = ${scope.documentId} and id = any(${ids}::text[])
-        `;
-        if (existingRows.length > 0) {
-          const existingById = new Map(existingRows.map((row) => [row.id, row.text]));
-          for (const row of batch) {
-            const prev = existingById.get(row.id);
-            if (prev !== undefined && prev !== row.text) {
-              replacedExisting = true;
-              break;
-            }
+    let briefCandidateAttempted = false;
+    const tablesPresent = await runBriefTablesPresent(this.sql);
+
+    // Bounded per-batch commits (1,000 rows per transaction) keep first-page visibility fast
+    // and avoid holding document/page-counter trigger locks across a 20,000-page document.
+    for (const batch of batchedRows(rows)) {
+      let batchInsertedBrief = false;
+      await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+
+        // 1. Fence execution generation on the run row BEFORE any document/page read or write.
+        if (scope.expectedExecutionGeneration !== undefined) {
+          const [liveRun] = await client<{ ok: boolean }[]>`
+            select true as ok
+            from project_runs
+            where id = ${scope.runId}
+              and org_id is not distinct from ${scope.orgId}
+              and execution_generation is not distinct from ${scope.expectedExecutionGeneration}::text
+              and status not in ('failed', 'cancelled')
+              and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
+            for key share
+          `;
+          if (!liveRun?.ok) {
+            throw new StaleExecutionError();
           }
         }
-        await this.scopedWrite(
-          scope,
-          (inScope) => client`
-            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+
+        // 2. Lock and validate the owning document row FIRST (canonical lock order: run -> document -> pages).
+        // Never read any document_pages bytes before tenant ownership is verified.
+        const [ownedDoc] = await client<{ id: string }[]>`
+          select id
+          from documents
+          where id = ${scope.documentId}
+            and org_id is not distinct from ${scope.orgId}
+            and run_id = ${scope.runId}
+          for no key update
+        `;
+        if (!ownedDoc) {
+          const [found] = await client<{ org_ok: boolean; run_ok: boolean }[]>`
+            select coalesce(org_id is not distinct from ${scope.orgId}, false) as org_ok,
+                   coalesce(run_id = ${scope.runId}, false) as run_ok
+            from documents
+            where id = ${scope.documentId}
+            limit 1
+          `;
+          if (found) {
+            const mismatch = !found.org_ok && !found.run_ok ? "org and run" as const : !found.org_ok ? "org" as const : "run" as const;
+            console.error(`[document-content] write out of scope document=${scope.documentId} run=${scope.runId} mismatch=${mismatch}`);
+            throw new DocumentOutOfScopeError(scope.documentId, mismatch);
+          }
+          throw new DocumentNotFoundError(scope.documentId);
+        }
+
+        // 3. Compare existing page rows inside PostgreSQL under the document lock (zero text returned
+        // over the wire) and upsert only rows belonging to scope.documentId.
+        const writtenRows = await client<{ id: string; page_number: number; replaced: boolean }[]>`
+          with incoming as (
             select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
             from jsonb_to_recordset(${jsonRowsText(batch)}::text::jsonb) as r(
               id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
             )
-            where ${inScope}
+          ),
+          prior as (
+            select p.id, p.page_number, p.text
+            from document_pages p
+            join incoming i on i.id = p.id
+            where p.document_id = ${scope.documentId}
+          ),
+          upserted as (
+            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+            select i.id, i.document_id, i.run_id, i.user_id, i.page_number, i.text, i.token_estimate
+            from incoming i
             on conflict (id) do update
             set run_id = excluded.run_id,
                 user_id = excluded.user_id,
@@ -317,33 +362,49 @@ export class PostgresDocumentContent {
                 token_estimate = excluded.token_estimate
             -- An id collision with another document's row never overwrites it.
             where document_pages.document_id = excluded.document_id
-          `,
-          client,
-        );
-      }
+            returning id, page_number, text
+          )
+          select
+            u.id,
+            u.page_number,
+            (pr.id is not null and (pr.text is distinct from u.text or pr.page_number is distinct from u.page_number)) as replaced
+          from upserted u
+          left join prior pr on pr.id = u.id
+        `;
 
-      if (replacedExisting) {
-        await invalidateRunBriefsForDocument(client, scope.documentId);
-      } else if (scope.briefCandidate && scope.expectedExecutionGeneration) {
-        const excluded = scope.briefCandidate.excludePageNumbers;
-        const candidatePages = pages
-          .filter((page) => !excluded?.has(page.pageNumber))
-          .map((page) => ({ pageId: page.id, pageNumber: page.pageNumber, text: page.text }));
-        if (candidatePages.length > 0) {
-          notifyBrief = await recordRunBriefCandidates(client, {
-            runId: scope.runId,
-            executionGeneration: scope.expectedExecutionGeneration,
-            documentId: scope.documentId,
-            pages: candidatePages,
-            materializationGeneration: scope.briefCandidate.materializationGeneration,
-            policyFingerprint: scope.briefCandidate.policyFingerprint,
-            piiProof: scope.briefCandidate.piiProof,
-          });
+        const replacedExisting = writtenRows.some((row) => row.replaced);
+        if (replacedExisting) {
+          await invalidateRunBriefsForDocument(client, scope.documentId, { tablesPresent });
+        } else if (
+          !briefCandidateAttempted &&
+          scope.briefCandidate &&
+          scope.expectedExecutionGeneration &&
+          writtenRows.length > 0
+        ) {
+          const writtenIdSet = new Set(writtenRows.map((row) => row.id));
+          const excluded = scope.briefCandidate.excludePageNumbers;
+          const candidatePages = batch
+            .filter((row) => writtenIdSet.has(row.id) && !excluded?.has(row.page_number))
+            .map((row) => ({ pageId: row.id, pageNumber: row.page_number, text: row.text }));
+          if (candidatePages.length > 0) {
+            briefCandidateAttempted = true;
+            batchInsertedBrief = await recordRunBriefCandidates(client, {
+              orgId: scope.orgId,
+              runId: scope.runId,
+              executionGeneration: scope.expectedExecutionGeneration,
+              documentId: scope.documentId,
+              pages: candidatePages,
+              policyFingerprint: scope.briefCandidate.policyFingerprint,
+              piiProof: scope.briefCandidate.piiProof,
+              tablesPresent,
+            });
+          }
         }
-      }
-    });
+      });
+      if (batchInsertedBrief) notifyBrief = true;
+    }
     if (notifyBrief) {
-      void notifyBriefQueue(this.sql);
+      notifyBriefQueue(this.sql);
     }
   }
 

@@ -720,10 +720,28 @@ export class Maintenance {
     );
 
     for (const row of rows) {
-      // Revoke source reads before external deletion. A failed purge retries
-      // cleanup, but cannot make content eligible for materialization again.
-      await this.sql`update documents set materialization_generation = materialization_generation + 1,
-        source_materialization_blocked = true where run_id = ${row.run_id}`;
+      // Revoke source reads AND withdraw any run brief atomically BEFORE external deletion.
+      // If storage deletion fails, the brief is already withdrawn and retries are idempotent.
+      const revoked = await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+        const [lockedRun] = await client<{ id: string }[]>`
+          select id from project_runs
+          where id = ${row.run_id}
+            and status in ('completed', 'failed')
+            and artifacts_purged_at is null
+          for update
+        `;
+        if (!lockedRun) return false;
+        await client`
+          update documents
+          set materialization_generation = materialization_generation + 1,
+              source_materialization_blocked = true
+          where run_id = ${row.run_id}
+        `;
+        await invalidateRunBriefForRun(client, row.run_id);
+        return true;
+      });
+      if (!revoked) continue;
       const keys = new Set<string>();
 
       for (const sourceKey of row.source_keys ?? []) {
@@ -803,11 +821,22 @@ export class Maintenance {
         `;
       }
       if (await this.tableExists("document_pages")) {
-        await invalidateRunBriefForRun(this.sql, row.run_id);
-        await this.sql`
-          delete from document_pages
-          where run_id = ${row.run_id}
-        `;
+        await this.sql.begin(async (tx) => {
+          const client = tx as unknown as Sql<Record<string, unknown>>;
+          const [lockedRun] = await client<{ id: string }[]>`
+            select id from project_runs
+            where id = ${row.run_id}
+              and status in ('completed', 'failed')
+              and artifacts_purged_at is null
+            for update
+          `;
+          if (!lockedRun) return;
+          await invalidateRunBriefForRun(client, row.run_id);
+          await client`
+            delete from document_pages
+            where run_id = ${row.run_id}
+          `;
+        });
       }
       if (await this.tableExists("vector_indexes")) {
         // The documents stay, but their LanceDB rows must go too: hand the
@@ -910,6 +939,16 @@ export class Maintenance {
       await this.removeRunGraphContributions(row.project_id, row.run_id);
       await this.sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
+        // Canonical lock order: lock the run and withdraw/clear its brief BEFORE deleting documents
+        // (avoids 40P01 deadlock where document cascade deletes candidates before run cascade locks the brief).
+        const [lockedRun] = await client<{ id: string }[]>`
+          select id from project_runs
+          where id = ${row.run_id}
+            and status in ('completed', 'failed')
+          for update
+        `;
+        if (!lockedRun) return;
+        await invalidateRunBriefForRun(client, row.run_id);
         // Newer versions in other runs keep a valid (null) predecessor link.
         await client`
           update documents set previous_version_id = null

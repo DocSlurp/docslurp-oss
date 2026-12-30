@@ -3,6 +3,8 @@ export type DbRoles = { owner: string; app: string; worker: string; backup: stri
 export type WorkerTableSpec = {
   /** Installed only with optional spatial migrations. */
   optional?: boolean;
+  /** Whether to auto-grant serial/identity sequences owned by this table when INSERT is granted (default true). */
+  grantSequences?: boolean;
   privileges: readonly string[];
   columns?: Readonly<Record<string, readonly string[]>>;
   evidence: string;

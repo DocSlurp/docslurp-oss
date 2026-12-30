@@ -565,7 +565,6 @@ export async function purgeSupersededDocuments(
         if (!graphLock?.acquired) return;
 
         if (action === "archive") {
-          await invalidateRunBriefsForDocument(client, doc.id);
           await archiveDocument(client, doc, options, deleteVectorRows, archiveTables);
           result.archived = (result.archived ?? 0) + 1;
           return;
@@ -583,7 +582,6 @@ export async function purgeSupersededDocuments(
           await txStorage.deleteKeys(await artifactKeys(client, txStorage, doc, options.deleteSources));
         }
 
-        await invalidateRunBriefsForDocument(client, doc.id);
         const kgNodeIds = await knowledgeGraphNodesForDocument(client, doc.id);
         for (const table of tables) {
           await client`delete from ${client(table)} where document_id = ${doc.id}`;
@@ -600,6 +598,8 @@ export async function purgeSupersededDocuments(
           return key !== null && !belongsToDocument(key, doc.id);
         });
         await reclaimReusedArtifacts(client, txStorage, inheritedUris);
+        // Withdraw after remote storage/vector cleanup so unrelated runs do not wait on external I/O.
+        await invalidateRunBriefsForDocument(client, doc.id);
 
         if (doc.replacement_run_id && doc.replacement_user_id) {
           await appendProjectRunEvent({
@@ -736,6 +736,7 @@ async function archiveDocument(
 ): Promise<void> {
   if (!doc.vectors_shared) await deleteDocumentVectors(client, doc, options, deleteVectorRows);
   await deleteDocumentSummaries(client, doc, options, deleteVectorRows);
+  await invalidateRunBriefsForDocument(client, doc.id);
   const kgNodeIds = await knowledgeGraphNodesForDocument(client, doc.id);
   for (const table of archiveTables) {
     await client`delete from ${client(table)} where document_id = ${doc.id}`;

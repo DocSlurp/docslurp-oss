@@ -330,6 +330,15 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       statements.push(`revoke all on ${target} from ${app}`, `grant select on ${target} to ${app}`);
       if (table === "compute_calibration_observations") statements.push(`grant insert on ${target} to ${app}`);
     }
+    // Brief attempt attribution is immutable: the API role may read, append, and update settlement columns only (no DELETE).
+    if (relations.includes("project_run_brief_attempts")) {
+      const target = `public.${quoteIdent("project_run_brief_attempts")}`;
+      statements.push(
+        `revoke all on ${target} from ${app}`,
+        `grant select, insert on ${target} to ${app}`,
+        `grant update ("status", "provider_request_id", "updated_at") on ${target} to ${app}`,
+      );
+    }
   }
   if (has(roles.app)) {
     // pii_page_findings is operator-only (detector confidence): the API role reads and writes none of it, after the

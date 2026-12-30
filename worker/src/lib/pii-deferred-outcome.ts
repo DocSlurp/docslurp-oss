@@ -208,7 +208,7 @@ export async function findingsStatement<T>(run: () => Promise<T>): Promise<T> {
  * findings rows of the matched pages, and the page rows of withheld pages. Returns the pages now withheld, or null when
  * the document was already withheld whole (nothing to add).
  */
-export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input: DeferredPiiMatchInput): Promise<{ blocked: boolean; withheldPages: number[] } | null> {
+export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input: DeferredPiiMatchInput): Promise<{ blocked: boolean; withheldPages: number[]; withdrewBrief?: boolean } | null> {
   if (input.pages.size === 0 && !input.scan) return null;
   const [row] = await sql<Array<{ status: string | null; pii: unknown; artifacts: Record<string, string> | null }>>`
     select d.status, d.metadata->'pii' as pii, r.artifacts
@@ -216,13 +216,30 @@ export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input
     where d.id = ${documentId} for update of d
   `;
   if (!row) return null;
+  // Detect coverage loss on a scan reset (e.g. a previously scanned page omitted from the new scan)
+  // or ANY PII match (including flag_for_review): revoke briefs atomically before returning.
+  const priorPii = row.pii && typeof row.pii === "object" && !Array.isArray(row.pii) ? (row.pii as Record<string, unknown>) : null;
+  const priorScanned = Array.isArray(priorPii?.scannedPages)
+    ? priorPii.scannedPages.filter((p): p is number => Number.isSafeInteger(p) && p >= 1)
+    : [];
+  const coverageShrank =
+    input.scan?.reset === true &&
+    ((priorPii?.scanComplete === true && input.scan.pages.size < input.pageCount) ||
+      priorScanned.some((page) => !input.scan!.pages.has(page)));
+  const mustWithdrawBrief = input.pages.size > 0 || coverageShrank;
+
   const existingPages = piiWithholding({ status: row.status, metadata: { pii: row.pii ?? null } });
   const withheld = new Set<number>([...(existingPages.scope === "pages" ? existingPages.pages : []), ...(input.action === "redact_artifacts" ? [] : input.pages.keys())]);
   // Under redaction the matched pages' own images still show the value: withheld too.
   for (const page of input.action === "redact_artifacts" ? input.pages.keys() : []) withheld.add(page);
   const match: DeferredPiiMatch = { ...input, withheldArtifactUris: deferredWithheldArtifactUris(row.artifacts, documentId, input.sourceUri, withheld) };
   const merged = mergeDeferredPiiOutcome(row, match);
-  if (!merged) return null;
+  if (!merged) {
+    if (mustWithdrawBrief) {
+      await invalidateRunBriefsForDocument(sql as never, documentId);
+    }
+    return null;
+  }
   await sql`
     update documents
     set metadata = (coalesce(metadata, '{}'::jsonb) - 'piiBlocked') || jsonb_build_object('pii', ${sql.json(merged.pii)}::jsonb),
@@ -260,7 +277,9 @@ export async function recordDeferredPiiMatch(sql: Sql, documentId: string, input
     const withheldForMap: WithheldPagesForMap = merged.blocked ? "all" : new Set(merged.withheldPages);
     await scrubTitlesAndMapForPii(sql, documentId, withheldForMap, input.matches ?? (() => false));
     await withdrawSummaryTreeForPii(sql as never, documentId);
+  }
+  if (mustWithdrawBrief) {
     await invalidateRunBriefsForDocument(sql as never, documentId);
   }
-  return { blocked: merged.blocked, withheldPages: merged.withheldPages };
+  return { blocked: merged.blocked, withheldPages: merged.withheldPages, withdrewBrief: mustWithdrawBrief };
 }

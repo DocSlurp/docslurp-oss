@@ -267,6 +267,9 @@ export function createPostgresPiiDetectionSink(databaseUrl: string): PiiDetectio
         // served now and its rows and artifact are queued for strict removal (summary-tree/state-store.ts).
         if (outcome.blocked || outcome.redacted || outcome.scope === "pages" || outcome.scope === "sections") {
           await withdrawSummaryTreeForPii(tx as never, documentId);
+        }
+        // Any PII match (including flag_for_review) revokes upload briefs for this document atomically.
+        if (outcome.blocked || outcome.redacted || outcome.reviewRequired || outcome.matchCount > 0 || outcome.scope !== "none") {
           await invalidateRunBriefsForDocument(tx as never, documentId);
         }
         // Operator-only findings (confidence and its basis): replaced per scan, scoped to the document's own organization

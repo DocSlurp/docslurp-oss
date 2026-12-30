@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
+import { sha256Hex } from "./hash.js";
 import type { PiiPolicy } from "./pii.js";
 
 /** Dedicated Postgres LISTEN/NOTIFY channel for coalesced brief queue wakes. */
@@ -114,6 +114,8 @@ export const runBriefFailedFileItemSchema = z
   })
   .strict();
 export type RunBriefFailedFileItem = z.infer<typeof runBriefFailedFileItemSchema>;
+/** Singular alias matching the upload-brief contract name. */
+export type RunBriefFailedFile = RunBriefFailedFileItem;
 
 export const runBriefFailedFilesSchema = z
   .object({
@@ -194,7 +196,15 @@ export const runBriefResponseSchema = z
       });
     }
     if (val.brief) {
+      const seenQuestionIds = new Set<string>();
       for (const q of val.brief.questions) {
+        if (seenQuestionIds.has(q.id)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `duplicate question id '${q.id}'`,
+          });
+        }
+        seenQuestionIds.add(q.id);
         const gp = val.brief.groundedPages[q.groundedPageIndex];
         if (!gp || gp.documentId !== q.documentId) {
           ctx.addIssue({
@@ -274,10 +284,10 @@ export function runBriefPiiPolicyFingerprint(
         ].sort(),
       }
     : { enabled: false };
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+  return sha256Hex(JSON.stringify(canonical));
 }
 
-/** SHA-256 hex digest of UTF-8 page text for provenance verification. */
+/** Browser-safe SHA-256 hex digest of UTF-8 page text for provenance verification. */
 export function runBriefTextSha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+  return sha256Hex(text);
 }

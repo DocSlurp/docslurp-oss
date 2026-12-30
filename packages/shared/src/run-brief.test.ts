@@ -111,6 +111,17 @@ describe("run-brief shared schemas", () => {
     const zeroSearchable = baseResponse();
     zeroSearchable.searchableCoverage = { hasSearchablePages: false, searchablePages: 0 };
     expect(() => runBriefResponseSchema.parse(zeroSearchable)).toThrow(/zero searchable coverage/);
+
+    const dupIds = baseResponse();
+    dupIds.brief.questions.push({ ...dupIds.brief.questions[0]! });
+    expect(() => runBriefResponseSchema.parse(dupIds)).toThrow(/duplicate question id/);
+  });
+
+  it("matches node:crypto SHA-256 on Unicode text and remains browser-safe", async () => {
+    const { createHash } = await import("node:crypto");
+    const unicodeText = "MVIDIA GPU export — café 日本語 🚀 leather jackets #42";
+    const expected = createHash("sha256").update(unicodeText, "utf8").digest("hex");
+    expect(runBriefTextSha256(unicodeText)).toBe(expected);
   });
 
   it("rejects unknown fields on model output and question handles", () => {

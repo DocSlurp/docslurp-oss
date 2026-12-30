@@ -107,24 +107,28 @@ export class PageIndexStage implements Stage {
               };
             } else {
               const piiStage = state.documentStages.get(document.id)?.get("pii-detect");
-              const piiStats = (piiStage?.stats ?? {}) as {
-                blocked?: boolean;
-                redacted?: boolean;
-                withholding?: string;
-                withheldPages?: number[];
-              };
+              const piiStats = (piiStage?.stats ?? null) as {
+                blocked?: unknown;
+                redacted?: unknown;
+                reviewRequired?: unknown;
+                withholding?: unknown;
+                withheldPages?: unknown;
+              } | null;
               const scanToken = state.stageAttemptToken(document.id, "pii-detect");
-              if (
-                piiStage?.status === "completed" &&
-                piiStats.blocked !== true &&
-                piiStats.redacted !== true &&
-                piiStats.withholding !== "document" &&
-                piiStats.withholding !== "sections" &&
-                scanToken
-              ) {
-                const withheldPages = Array.isArray(piiStats.withheldPages)
-                  ? new Set(piiStats.withheldPages.filter((p): p is number => Number.isSafeInteger(p)))
-                  : undefined;
+              const validWithholding =
+                piiStats !== null &&
+                piiStats.blocked === false &&
+                piiStats.redacted === false &&
+                piiStats.reviewRequired === false &&
+                (piiStats.withholding === "none" ||
+                  (piiStats.withholding === "pages" &&
+                    Array.isArray(piiStats.withheldPages) &&
+                    piiStats.withheldPages.every((p): p is number => Number.isSafeInteger(p) && p >= 1)));
+              if (piiStage?.status === "completed" && validWithholding && typeof scanToken === "string" && scanToken.length > 0) {
+                const withheldPages =
+                  piiStats.withholding === "pages"
+                    ? new Set(piiStats.withheldPages as number[])
+                    : undefined;
                 briefCandidate = {
                   policyFingerprint,
                   piiProof: {
