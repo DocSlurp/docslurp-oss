@@ -18,7 +18,7 @@ in a VM once the read is admitted.
 
 ## Limits
 
-Two project settings cap the ladder. The highest rung is also the extraction option: `fast` is Native (formerly Fastest with Read scans off), `ocr` is OCR (formerly Auto, or Fastest with Read scans on), `intelligent` is Vision (formerly Smartest), under which a page that needs a read goes straight to the vision model (no OCR step; a share cap lowers it to OCR). Both apply in `auto` only: Fast reads no page, whatever
+Two project settings cap the ladder. The highest rung is also the extraction option: `fast` is Text Extraction (formerly Fastest with Read scans off), `ocr` is OCR (formerly Auto, or Fastest with Read scans on), `intelligent` is Vision Parsing (formerly Smartest), under which a page that needs a read goes straight to the vision model (no OCR step; a share cap lowers it to OCR). Both apply in `auto` only: Text Extraction reads no page, whatever
 the ladder says.
 
 ```json
@@ -60,7 +60,7 @@ A capped page stays on the highest rung it is allowed, and the document never fa
 - **Chart & diagram export** keeps its free tier under any limit (a rung below `intelligent` or a share): the `models`
   tier reads chart candidates outside the page plan, so it is off while a limit is set.
 - **At `fast`**: the page is not read. A page with a text layer keeps it; a page without one (a scan) is kept as its page
-  image, exactly as Fast keeps it (`kept-as-image`). With `maxRung: "fast"` the whole run reads as Fast.
+  image, exactly as Text Extraction keeps it (`kept-as-image`). With `maxRung: "fast"` the whole run reads as Text Extraction.
 
 ### Which pages escalate under a share
 
@@ -92,7 +92,7 @@ Reads that would happen outside the plan are off while a limit is set:
 - Under an above-fast share, query-time materialization (deferred indexing) and the document map's OCR read no page;
   they have no document-wide plan to count against.
 - Page-image embeddings (visual indexing, the map's coarse visual fallback) do not run. Visual indexing mode is refused
-  (`visual_mode_quality`, 400) with any ladder limit, as with Fast.
+  (`visual_mode_quality`, 400) with any ladder limit, as with Text Extraction.
 
 ## Who can set a limit
 
@@ -100,10 +100,10 @@ A limit is a project setting. A per-upload `pipeline.ladder` override from a cal
 settings (not an editor, or an API key without the `pipeline:billed-features` or `projects:manage` scope, as for chart
 export's `models` tier) can only tighten the project's limits: the run gets the lower rung and the smaller share of
 each. While the project has a limit, such a caller cannot raise quality above the project's either (an upload asking
-Vision on a Native or OCR project is refused, 403, for a caller who may not raise). The override is clamped, not refused; on a visual-mode project a limit the project does not have is dropped from the
+Vision Parsing on a Text Extraction or OCR project is refused, 403, for a caller who may not raise). The override is clamped, not refused; on a visual-mode project a limit the project does not have is dropped from the
 run. A replay (reprocess, bulk reprocess, retry as new) and query-time materialization carry an older run's pipeline:
 the project's limits as they are now tighten it, whoever asks, and while the project has a limit its quality is capped
-at the project's (a Vision source run replays at the project's OCR or Native). A stored share or rung that is not a valid value
+at the project's (a Vision Parsing source run replays at the project's OCR or Text Extraction). A stored share or rung that is not a valid value
 reads as the tightest limit. Adding a limit to a visual-mode project is refused
 (`visual_mode_quality`).
 
@@ -111,13 +111,13 @@ reads as the tightest limit. Adding a limit to a visual-mode project is refused
 
 Limits never change prices. Under flat per-option pricing ([option-page-pricing.md](../billing/option-page-pricing.md)) every
 page bills its option's price whatever reads it; on per-read pricing a page bills OCR when OCR reads it, Rich when a vision model
-reads it, and Fast otherwise. Either way the ladder only decides which pages are read.
+reads it, and Text Extraction otherwise. Either way the ladder only decides which pages are read.
 
 Estimates follow the limits. Under flat per-option pricing a `maxRung` limit lowers the option, so `maxRung: "fast"` is
-quoted and billed as Fast on every page, while a fractional share (`aboveFast`, `aboveOcr` between 0 and 1) only limits
+quoted and billed as Text Extraction on every page, while a fractional share (`aboveFast`, `aboveOcr` between 0 and 1) only limits
 which pages are read: every page still bills the option's price. On per-read pricing an above-fast share caps an upload
 quote, the project estimate (`POST /v1/estimate`, setting `aboveFastShare`) and reprocess or settings-change estimates at
-Fast plus the Rich surcharge of the pages the share allows. The run cost cap
+Text Extraction plus the Rich surcharge of the pages the share allows. The run cost cap
 (`maxCostCents`) applies as before.
 
 Raising a limit (a higher rung, a larger or removed share) is `reindex-recommended`; lowering one applies to new uploads.
@@ -129,6 +129,6 @@ needed, the rung it was read on, why (`no-native-text`, `mixed-scan`, `table-res
 `figure:chart-or-figure`, ...) and the limit that lowered it (`max-rung`, `share-above-fast`, `share-above-ocr`).
 The `vision-extract` stage stats carry a summary: the limits, rung counts, budgets, capped pages and the first 200
 pages. Pages a limit kept off every model are `not-selected` in the page facts, or `kept-as-image` when kept as their page
-image (within Fast's per-document and per-run page-image caps; pages past them are `not-read`); extraction logs `[ocr] ladder share cap` and the `ladder-capped-pages` metric, and vision logs one `[ladder]` line
+image (within Text Extraction's per-document and per-run page-image caps; pages past them are `not-read`); extraction logs `[ocr] ladder share cap` and the `ladder-capped-pages` metric, and vision logs one `[ladder]` line
 per document. Without a limit nothing new is recorded: stats and manifests keep their shape, and the default ladder is
 left out of the pipeline version hash.

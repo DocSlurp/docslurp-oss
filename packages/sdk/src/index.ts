@@ -40,8 +40,8 @@ export type IndexingMode = "full" | "map" | "visual";
 export type ExtractionOption = "native" | "ocr" | "vision";
 
 /**
- * The stored quality level the API reads back (`project.extraction.quality`): `fastest` covers Native and OCR
- * (`readScans` tells them apart), `smartest` is Vision. Also accepted on input as `native`/`ocr` and `vision`.
+ * The stored quality level the API reads back (`project.extraction.quality`): `fastest` covers Text Extraction and OCR
+ * (`readScans` tells them apart), `smartest` is Vision Parsing. Also accepted on input as `native`/`ocr` and `vision`.
  */
 export type Quality = "fastest" | "smartest";
 
@@ -67,7 +67,7 @@ export type QualityMode = ExtractionOption | Quality | LegacyQualityMode;
 export type DeprecatedFieldWarning = { code: "deprecated_field"; field: string; replacement: string; message: string };
 
 /** A project's extraction settings in the current names (`ProjectRecord.extraction`). */
-export type ExtractionSettings = { quality: Quality; /** Fastest only: false keeps scans as page images. */ readScans?: boolean; visuals: Visuals | null };
+export type ExtractionSettings = { quality: Quality; /** `fastest` only: false keeps scans as page images. */ readScans?: boolean; visuals: Visuals | null };
 
 /** What unset visuals run as on this deployment per origin, and the rungs a caller may choose (`ProjectRecord.visualsDefaults`). */
 export type VisualsDefaults = { app: Visuals; machine: Visuals; available: Visuals[] };
@@ -390,11 +390,11 @@ export type ChartExportOverride = { tier: ChartExportTier };
 /** The knobs of a quote, in customer terms; omitted ones take a new project's defaults. */
 export type QuoteSettings = {
   /**
-   * `fastest` or `smartest` (deprecated words accepted). Quotes answer with the pricing profile: `fast` (Fastest with
+   * `fastest` or `smartest` (deprecated words accepted). Quotes answer with the pricing profile: `fast` (Text Extraction, `fastest` with
    * `readScans: false`), `fastest`, `smartest`, or `visual` (visual indexing).
    */
   quality: QualityMode | "visual";
-  /** Fastest only: `false` quotes scans kept as page images, not read. */
+  /** `fastest` only: `false` quotes scans kept as page images, not read. */
   readScans?: boolean;
   /** Visuals to quote with (`charts-ai` adds a `charts` line); replaces `chartExport`. */
   visuals?: Visuals;
@@ -709,7 +709,7 @@ export type UploadOptions = RequestOptions & {
   indexingMode?: IndexingMode;
   /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
-  /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
+  /** `fastest` only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;
   /** Figures and charts for these files (`pipeline.visuals`); omitted uses the project's, else the deployment default. */
   visuals?: Visuals;
@@ -756,7 +756,7 @@ export type UploadInput = {
   indexingMode?: IndexingMode;
   /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
-  /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
+  /** `fastest` only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;
   /** Figures and charts for these files (`pipeline.visuals`); omitted uses the project's, else the deployment default. */
   visuals?: Visuals;
@@ -842,7 +842,7 @@ export type UploadUrlsInput = {
   indexingMode?: IndexingMode;
   /** Processing quality for these files (`pipeline.quality`); omitted uses the project's (native by default). */
   quality?: QualityMode;
-  /** Fastest only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
+  /** `fastest` only: `false` keeps scanned pages and images as page images, not read. Omitted uses the project's. */
   readScans?: boolean;
   /** Figures and charts for these files (`pipeline.visuals`); omitted uses the project's, else the deployment default. */
   visuals?: Visuals;
@@ -882,7 +882,7 @@ export type SearchInput = {
   /** Relevance floor, 0..1: drop results with a lower raw match strength. 0 disables it; omitted uses the project/server default. */
   minScore?: number;
   /**
-   * `keyword` (keyword matching, no model calls), `hybrid` (adds vector search) or `deep` (adds graph expansion,
+   * `keyword` (keyword matching, no model calls), `hybrid` (adds vector search) or `deep` (Deep Search adds graph expansion,
    * hosted rerank and AI query strategies). Omitted: the most the key's search scope allows; never more.
    */
   mode?: "keyword" | "hybrid" | "deep";
@@ -1067,7 +1067,7 @@ export type ChatInput = {
   /** Project ID, slug or name; omitted: the client project. */
   project?: string;
   /**
-   * Chat tier for this request: `fastest` (default), `balanced` or `smart`. DocSlurp manages the model behind each
+   * Chat tier for this request: `fastest` (Standard, default), `balanced` (Balanced) or `smart` (Reasoning). DocSlurp manages the model behind each
    * tier; backend model ids are not accepted (the server answers 400 `model_not_allowed`).
    */
   tier?: ChatTier;

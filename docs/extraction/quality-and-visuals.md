@@ -13,31 +13,31 @@ stay accepted during a deprecation window (see [Deprecated names](#deprecated-na
 
 | Option | Reads | Billing |
 |---|---|---|
-| `native` (default) | For digital-native files: native readers extract the existing text layer and document structure, text-layer tables included. Scans and images without text stay page images, unread. | Every page at the Native price |
+| `native` (default) | For digital-native files: native readers extract the existing text layer and document structure, text-layer tables included. Scans and images without text stay page images, unread. | Every page at the Text Extraction price |
 | `ocr` | OCR with smart escalation: digital pages are read natively, scanned PDF pages and image files are OCR'd, and table regions on PDF pages get a second read (hosted DocSlurp: up to 25 per document; self-hosted deployments need `DOCSLURP_TABLE_REGION_READS=on`). The second read also gives born-digital tables their row and column structure. Image files get plain OCR text: for tables, charts or math in image files, use `vision`. | Every page at the OCR price |
-| `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, images, hard math, layouts or fonts) goes to a vision model, with no OCR step. | Every page at the Vision price |
+| `vision` | Native readers for pages with a usable text layer; every page that needs a read (scans, images, hard math, layouts or fonts) goes to a vision model, with no OCR step. | Every page at the Vision Parsing price |
 
 A page bills at its option's list price whatever reader ran on it ([option-page-pricing.md](../billing/option-page-pricing.md)).
-The API reads a project back as `quality: "fastest"` (Native, or OCR with `readScans: true`) or `"smartest"` (Vision). As an ingest request word, `fastest` without `readScans` is Native. An estimate reads a bare `fastest` as the OCR profile, so a Native upload is never under-quoted (hosted DocSlurp also answers an `ambiguous_quality` warning); send `native` or `ocr` to quote exactly what an upload runs.
+The API reads a project back as `quality: "fastest"` (Text Extraction, or OCR with `readScans: true`) or `"smartest"` (Vision Parsing). As an ingest request word, `fastest` without `readScans` is Text Extraction. An estimate reads a bare `fastest` as the OCR profile, so a Text Extraction upload is never under-quoted (hosted DocSlurp also answers an `ambiguous_quality` warning); send `native` or `ocr` to quote exactly what an upload runs.
 
-Stored, an option is `quality: "auto"` plus the ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Native,
-`ocr` for OCR, `intelligent` for Vision ([auto-ladder.md](auto-ladder.md)). The retired `good`
-(a vision model on every page) is read as Vision; `balanced` is read as OCR. AI chart reads (`visuals: charts-ai`)
-and visual indexing (`indexingMode: visual`) are vision reads, so they run on Vision only. If vision cannot read a
-Vision run (vision off, or refused by the privacy mode), OCR reads its scans instead, so no scan is left unread.
+Stored, an option is `quality: "auto"` plus the ladder's highest rung (`pipeline.ladder.maxRung`): `fast` for Text Extraction,
+`ocr` for OCR, `intelligent` for Vision Parsing ([auto-ladder.md](auto-ladder.md)). The retired `good`
+(a vision model on every page) is read as Vision Parsing; `balanced` is read as OCR. AI chart reads (`visuals: charts-ai`)
+and visual indexing (`indexingMode: visual`) are vision reads, so they run on Vision Parsing only. If vision cannot read a
+Vision Parsing run (vision off, or refused by the privacy mode), OCR reads its scans instead, so no scan is left unread.
 
 Pages read at query time (on-demand indexing, `indexingMode: map`) follow the same rule: OCR reads a page without a
-text layer with the OCR engine, Vision with the vision model, and Native leaves it as a page image.
+text layer with the OCR engine, Vision Parsing with the vision model, and Text Extraction leaves it as a page image.
 
-With Native and page images enabled, a PDF page with selectable prose can also carry a table
+With Text Extraction and page images enabled, a PDF page with selectable prose can also carry a table
 drawn as shapes or embedded as an image. When the PDF provider reports such a table and native
 extraction returned no table on that page, the worker can append a link to the rendered page
 after its text. The original prose stays searchable. This preview uses the existing page image
 limits, requires image preservation and does not run OCR or vision.
 
 **Page images** (`pageImages`, default `true`) store the rendered page images used for thumbnails, the reader and
-cited-page previews. `false` (Native and OCR only) renders no new viewer image; images already stored are still served, and
-OCR still renders the pages it reads. **Vision always keeps page images**: `pageImages: false` on a Vision project or
+cited-page previews. `false` (Text Extraction and OCR only) renders no new viewer image; images already stored are still served, and
+OCR still renders the pages it reads. **Vision Parsing always keeps page images**: `pageImages: false` on a Vision Parsing project or
 request is kept `true`, and a request that sends both gets a `warnings[]` entry `{ "code": "page_images_forced",
 "field": "pipeline.pageImages" }` (no `Deprecation` header).
 
@@ -114,7 +114,7 @@ Every run resolves both settings once, the same way on every surface (`resolveEx
    revoked or unknown key never qualifies. Raising to `figures` or (where allowed) `charts`, choosing OCR, and every lowering, needs
    nothing.
 3. Replays (reprocess, bulk reprocess, reindex, full index) inherit the source run's values, capped at what the project
-   allows now: a document read with Vision before the project moved to Native is reprocessed with Native unless the
+   allows now: a document read with Vision Parsing before the project moved to Text Extraction is reprocessed with Text Extraction unless the
    request asks for `vision` explicitly (and passes step 2).
 4. The result is intersected with the project's `privacyMode`, its `vision.profile` locality and the deployment's
    switches. Scopes never override these.
@@ -151,7 +151,7 @@ Run snapshots may carry `pipeline.configVersion` (the semantics version). Absent
 under before this release. Run start fails a run whose version this release does not know, and the worker refuses to
 load one; a request that sends an unknown `configVersion` is a `400` validation error.
 
-An upload that creates a project (`newProject`, a new `project` name, `templateKey`) never saves Vision or `charts-ai`
+An upload that creates a project (`newProject`, a new `project` name, `templateKey`) never saves Vision Parsing or `charts-ai`
 on the new project: the run still asks for them, and step 2 decides.
 
 Estimates price what you ask for; they do not apply the privacy cap, so under `local-only` or `strict-privacy` they can
@@ -171,7 +171,7 @@ VM is started, and keep the recogniser's text. See [extractor plugins](extractor
 |---|---|
 | `quality: "fast"` / `"good"`; `"balanced"` / `"smart"` | `quality: "native"` / `"vision"`; `"ocr"` / `"vision"` |
 | `quality: "fastest"` (with `readScans`) / `"auto"` / `"smartest"` | `"native"` (`"ocr"`) / `"ocr"` / `"vision"` (accepted without a deprecation warning) |
-| `visionFallback` | `quality` (Vision turns vision on; Native and OCR never use it) |
+| `visionFallback` | `quality` (Vision Parsing turns vision on; Text Extraction and OCR never use it) |
 | `figures: false` | `visuals: "none"` |
 | `chartExport.tier: "off"` / `"free"` / `"models"` | `visuals: "figures"` / `"charts"` / `"charts-ai"` |
 | `chartExportDefaults` | `visualsDefaults` |

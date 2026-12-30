@@ -25,7 +25,7 @@ Every search runs in one mode. Pass `mode` on `GET`/`POST /v1/search`, batches a
 | --- | --- | --- |
 | `keyword` | Keyword matching and the free BM25 rerank; no embedding or model call | `search:keyword` or higher |
 | `hybrid` | Adds the query embedding and vector search | `search:hybrid` or higher |
-| `deep` | Adds graph and community expansion, the hosted reranker, deferred pages and LLM query strategies the project or request turns on | `search:deep` |
+| `deep` | Deep Search adds graph and community expansion, the hosted reranker, deferred pages and LLM query strategies the project or request turns on | `search:deep` |
 
 Omitted, a search runs in the key's mode (sessions: `deep`). A mode above the key's scope runs at the key's mode. Keys can cap searches per mode with `searches` limits; see [rate limits](api-sdk.md#rate-limits-and-headers).
 
@@ -215,7 +215,7 @@ Callers choose a chat **tier**, never a backend model or provider. DocSlurp mana
 | `balanced` | Fast, thorough answers for analysis and comparisons. |
 | `smart` | Complex reasoning and detailed answers (the slowest and most expensive tier). |
 
-Omit `tier` for the project default (`fastest`). Responses report the tier that answered in `debug.model` (`"fastest"`, `"balanced"` or `"smart"`; if the answering model failed over, the tier of the model that answered), never a backend model id. A request that names a backend model (`model`, a vendor id, an `llm://` URI) gets HTTP 400 `model_not_allowed` with a message naming the tiers; the value is not echoed. The same check applies to `/v1/chat/stream` (before the stream opens), the dashboard chat routes, MCP `chat` and `/v1/chat/completions` (`docslurp.tier`). A project's tier mapping can only be changed by DocSlurp operators.
+Use `fastest` for Standard, `balanced` for Balanced or `smart` for Reasoning. Omit `tier` for the project default (`fastest`). Responses report the tier that answered in `debug.model` (`"fastest"`, `"balanced"` or `"smart"`; if the answering model failed over, the tier of the model that answered), never a backend model id. A request that names a backend model (`model`, a vendor id, an `llm://` URI) gets HTTP 400 `model_not_allowed` with a message naming the tiers; the value is not echoed. The same check applies to `/v1/chat/stream` (before the stream opens), the dashboard chat routes, MCP `chat` and `/v1/chat/completions` (`docslurp.tier`). A project's tier mapping can only be changed by DocSlurp operators.
 
 `speedBoost: true` runs the tier on faster, speed-boosted routing at the speed-boost rate ([speed boost](openrouter-nitro.md)). Only `balanced` has a fast route today; Speed boost on another tier answers HTTP 400 `speed_boost_unavailable` naming the tiers that support it.
 
