@@ -4282,15 +4282,5 @@ export const purgedSourceKeys = pgTable(
     primaryKey({ columns: [table.normalizedKey, table.orgId], name: "purged_source_keys_pkey" }),
     index("purged_source_keys_project_idx").on(table.projectId).where(sql`project_id IS NOT NULL`),
     index("purged_source_keys_run_idx").on(table.sourceRunId).where(sql`source_run_id IS NOT NULL`),
-    foreignKey({
-      columns: [table.orgId],
-      foreignColumns: [organizations.id],
-      name: "purged_source_keys_org_id_fkey",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [table.projectId],
-      foreignColumns: [projects.id],
-      name: "purged_source_keys_project_id_fkey",
-    }).onDelete("cascade"),
   ],
 );

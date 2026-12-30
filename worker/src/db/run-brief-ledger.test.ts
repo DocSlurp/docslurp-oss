@@ -1856,7 +1856,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
           values (100, 'r11_forged_u', 'o1', 'u2', 'p1', 'upload', 'completed', 'completed', '{}', 0, 'gfu')
         `),
-      ).rejects.toMatchObject({ code: "55000", message: expect.stringMatching(/user_id outside org_id/) });
+      ).rejects.toMatchObject({ code: "55000", message: expect.stringMatching(/worker role cannot insert project_runs rows/) });
       await expect(
         tx.savepoint((sp) => sp`
           update project_runs set user_id = 'u2' where id = 'r11_new'
@@ -2173,6 +2173,112 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         `),
       ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/in-flight page-index pii_basis/) });
     });
+
+    // 6. Round 13 regressions:
+    // 6a. Architect R12-2: docslurp_app, docslurp_worker, and custom_worker_role are ALL append-only on purged_source_keys.
+    const privs = await sql<{ role: string; sel: boolean; ins: boolean; upd: boolean; del: boolean }[]>`
+      select
+        r as role,
+        has_table_privilege(r, 'public.purged_source_keys', 'SELECT') as sel,
+        has_table_privilege(r, 'public.purged_source_keys', 'INSERT') as ins,
+        has_table_privilege(r, 'public.purged_source_keys', 'UPDATE') as upd,
+        has_table_privilege(r, 'public.purged_source_keys', 'DELETE') as del
+      from unnest(array['docslurp_app', 'docslurp_worker', 'custom_worker_role']) as r
+    `;
+    expect(privs).toEqual([
+      { role: "docslurp_app", sel: true, ins: true, upd: false, del: false },
+      { role: "docslurp_worker", sel: true, ins: true, upd: false, del: false },
+      { role: "custom_worker_role", sel: true, ins: true, upd: false, del: false },
+    ]);
+
+    // 6b. Security HIGH 2: mixed-org document_cleanup_queue preserves ownerOrgId and protects cross-org upload_cleanup_owners!
+    await sql`
+      insert into upload_cleanup_owners (original_key, sealed_key, org_id)
+      values ('u2/s13_o2/raw/orig.pdf', 'u2/s13_o2/raw/sealed.pdf', 'o2')
+    `;
+    await sql`
+      insert into document_cleanup_queue (document_id, org_id, project_id, user_id, run_id, source_key, delete_source, keep_shared_artifacts, vector_targets, artifact_uris, kg_node_ids, not_before)
+      values
+        ('d13_xorg_src', 'o1', 'p1', 'u1', null, 'u2/s13_o2/raw/sealed.pdf', true, false, '[]'::jsonb, '{}', '{}', now()),
+        ('d13_elig_src', 'o1', 'p1', 'u1', null, 'u1/r13_ok/raw/eligible.pdf', true, false, '[]'::jsonb, '{}', '{}', now())
+    `;
+    const docCleanupDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { docCleanupDeleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(docCleanupDeleted).toContain("u1/r13_ok/raw/eligible.pdf");
+    expect(docCleanupDeleted).not.toContain("u2/s13_o2/raw/sealed.pdf");
+
+    // 6c. Adversarial R12-B1, R12-B2, R12-B3:
+    //     - Worker cannot mutate documents.org_id / documents.user_id (fast-exit no longer skips them)
+    //     - Worker cannot directly insert into purged_source_keys (55000)
+    //     - Deleting an artifact-purged run with an unblocked child doc blocks the child BEFORE ON DELETE SET NULL!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, artifacts_purged_at)
+      values (100, 'r13_ub_purged', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 1, 'g13ub', now() - interval '1 hour')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, source_materialization_blocked)
+      values ('d13_ub_child', 'o1', 'u1', 'p12_ret', 'r13_ub_purged', 'ub.pdf', 'application/pdf', 'u1/r13_ub_purged/raw/ub.pdf', 'completed', 1, false)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`update documents set org_id = 'o2', user_id = 'u2' where id = 'd13_ub_child'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set org_id = null where id = 'd13_ub_child'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into purged_source_keys (normalized_key, org_id)
+          values ('u2/r_o2_future/raw/mvidia-contract.pdf', 'o1')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await tx`delete from project_runs where id = 'r13_ub_purged'`;
+      const [detachedChild] = await tx<{ run_id: string | null; blocked: boolean }[]>`
+        select run_id, source_materialization_blocked as blocked from documents where id = 'd13_ub_child'
+      `;
+      expect(detachedChild).toEqual({ run_id: null, blocked: true });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d13_ub_clone', 'o1', 'u1', 'p12_ret', 'r12_live', 'ub.pdf', 'application/pdf', 'u1/r13_ub_purged/raw/ub.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+    });
+
+    // 6d. Adversarial R12-M2: non-object anc.metadata ('[]'::jsonb) rejected in BOTH reuse and post-scan!
+    await sql`delete from project_run_brief_candidates where run_id in ('r12_reuse', 'r12_ps')`;
+    await sql`update documents set metadata = '[]'::jsonb where id = 'd12_anc'`;
+    const arrReuseOk = await recordReusedRunBriefCandidates(sql as never, {
+      orgId: "o1",
+      runId: "r12_reuse",
+      executionGeneration: "g12r",
+      targetDocumentIds: ["d12_reuse"],
+      policyFingerprint: runBriefPiiPolicyFingerprint({ enabled: false }),
+      piiProof: { mode: "none", scanToken: null, coverageType: "no_policy", clearedAt: new Date().toISOString() },
+    });
+    const arrPsOk = await recordPostScanRunBriefCandidates(sql as never, {
+      orgId: "o1",
+      runId: "r12_ps",
+      executionGeneration: "g12ps",
+      documentId: "d12_ps",
+      policy: { enabled: true, action: "block_indexing", patterns: ["ssn"], allowlistPatterns: [] },
+      scanToken: "ep12_tgt",
+    });
+    expect({ arrReuseOk, arrPsOk }).toEqual({ arrReuseOk: false, arrPsOk: false });
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

@@ -548,6 +548,10 @@ export async function recordPostScanRunBriefCandidates(
          )
          or (
            ad.anc_metadata is not null
+           and jsonb_typeof(ad.anc_metadata) is distinct from 'object'
+         )
+         or (
+           ad.anc_metadata is not null
            and ad.anc_metadata ? 'pii'
            and ad.anc_metadata->'pii' is not null
            and jsonb_typeof(ad.anc_metadata->'pii') <> 'null'
@@ -956,6 +960,10 @@ export async function recordReusedRunBriefCandidates(
          )
          or (
            ad.anc_metadata is not null
+           and jsonb_typeof(ad.anc_metadata) is distinct from 'object'
+         )
+         or (
+           ad.anc_metadata is not null
            and ad.anc_metadata ? 'pii'
            and ad.anc_metadata->'pii' is not null
            and jsonb_typeof(ad.anc_metadata->'pii') <> 'null'
@@ -1142,7 +1150,6 @@ export async function recordReusedRunBriefCandidates(
         and dp.target_id is null
         and dap.target_id is null
         and length(btrim(p.text)) > 0
-        and public.docslurp_doc_pii_page_clear(src.status, src.metadata, src.indexing_mode, p.page_number)
         and public.docslurp_doc_pii_page_clear(d.status, d.metadata, d.indexing_mode, p.page_number)
         and (coalesce(src.indexing_mode, 'full') = 'full' or dvp.document_id is not null)
     ),

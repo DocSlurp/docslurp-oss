@@ -597,7 +597,11 @@ export async function purgeSupersededDocuments(
           const key = keyFromStorageUri(uri, txStorage.bucket);
           return key !== null && !belongsToDocument(key, doc.id);
         });
-        await reclaimReusedArtifacts(client, txStorage, inheritedUris);
+        await reclaimReusedArtifacts(
+          client,
+          txStorage,
+          inheritedUris.map((uri) => ({ uri, orgId: doc.org_id ?? null })),
+        );
         // Withdraw after remote storage/vector cleanup so unrelated runs do not wait on external I/O.
         await invalidateRunBriefsForDocument(client, doc.id, { orgId: doc.org_id });
 
@@ -1120,16 +1124,28 @@ async function cleanDeletedDocuments(
     await deleteVectorRows({ uri: location.uri, table: location.table, documentIds: [...documentIds], purgeHistory: true });
   }
 
-  const keys = new Set<string>();
-  const foreignUris = new Set<string>();
+  const keysByOrg = new Map<string, Set<string>>();
+  const addKeyForOrg = (orgId: string | null | undefined, key: string) => {
+    const orgKey = orgId?.trim() ?? "";
+    let set = keysByOrg.get(orgKey);
+    if (!set) {
+      set = new Set<string>();
+      keysByOrg.set(orgKey, set);
+    }
+    set.add(key);
+  };
+  const foreignUrisByOrg = new Map<string, { uri: string; orgId: string | null }>();
   for (const row of rows) {
     for (const uri of row.artifact_uris) {
       // Dedup copies and partial reprocesses inherit another document's
       // artifact URIs; those are reclaimed below only once unreferenced.
       const key = keyFromStorageUri(uri.trim(), storage.bucket);
       if (!key) continue;
-      if (!belongsToDocument(key, row.document_id)) foreignUris.add(uri);
-      else if (!row.keep_shared_artifacts) keys.add(key);
+      if (!belongsToDocument(key, row.document_id)) {
+        foreignUrisByOrg.set(`${row.org_id ?? ""}\u0000${uri}`, { uri, orgId: row.org_id ?? null });
+      } else if (!row.keep_shared_artifacts) {
+        addKeyForOrg(row.org_id, key);
+      }
     }
   }
   // Artifacts live under `${userId}/${runId}/<kind>/${documentId}...`. List
@@ -1150,7 +1166,8 @@ async function cleanDeletedDocuments(
   for (const [prefix, prefixRows] of byPrefix) {
     const listed = await storage.listKeys({ prefix, maxKeys: 100_000 });
     for (const key of listed.keys) {
-      if (prefixRows.some((row) => belongsToDocument(key, row.document_id))) keys.add(key);
+      const ownerRow = prefixRows.find((row) => belongsToDocument(key, row.document_id));
+      if (ownerRow) addKeyForOrg(ownerRow.org_id, key);
     }
   }
 
@@ -1166,20 +1183,33 @@ async function cleanDeletedDocuments(
   for (const row of rows) {
     const sourceKey = row.source_key ? keyFromStorageUri(row.source_key, storage.bucket) : null;
     if (!sourceKey) continue;
-    if (row.delete_source && !shared.has(row.source_key!)) keys.add(sourceKey);
-    else keys.delete(sourceKey);
+    if (row.delete_source && !shared.has(row.source_key!)) {
+      addKeyForOrg(row.org_id, sourceKey);
+    } else {
+      for (const set of keysByOrg.values()) set.delete(sourceKey);
+    }
   }
   // Protect every key owned by a surviving live document (attached or detached, raw/parse/derived/asset)
-  // or held by an active upload session / creation manifest before issuing object-store deletes.
-  const candidateDocKeys = [...keys];
-  const { durableProtectedKeys, temporaryHeldKeys } = candidateDocKeys.length > 0
-    ? await findLiveOwnedStorageKeys(client, {
-        bucket: storage.bucket,
-        rawKeys: candidateDocKeys,
-        artifactUris: [],
-        excludeRunId: null,
-      })
-    : { durableProtectedKeys: new Set<string>(), temporaryHeldKeys: new Set<string>() };
+  // or held by an active upload session / creation manifest / cross-org sealed upload owner, preserving
+  // each row's originating organization scope.
+  const durableProtectedKeys = new Set<string>();
+  const temporaryHeldKeys = new Set<string>();
+  const candidateDocKeysSet = new Set<string>();
+  for (const [orgKey, orgKeys] of keysByOrg) {
+    const rawKeys = [...orgKeys];
+    if (rawKeys.length === 0) continue;
+    for (const k of rawKeys) candidateDocKeysSet.add(k);
+    const res = await findLiveOwnedStorageKeys(client, {
+      bucket: storage.bucket,
+      rawKeys,
+      artifactUris: [],
+      excludeRunId: null,
+      ownerOrgId: orgKey || null,
+    });
+    for (const k of res.durableProtectedKeys) durableProtectedKeys.add(k);
+    for (const k of res.temporaryHeldKeys) temporaryHeldKeys.add(k);
+  }
+  const candidateDocKeys = [...candidateDocKeysSet];
 
   const deletableDocKeys = candidateDocKeys.filter((rawKey) => {
     const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
@@ -1189,7 +1219,7 @@ async function cleanDeletedDocuments(
   if (deletableDocKeys.length > 0) {
     await storage.deleteKeys(deletableDocKeys);
   }
-  const heldReclaimUris = await reclaimReusedArtifacts(client, storage, [...foreignUris]);
+  const heldReclaimUris = await reclaimReusedArtifacts(client, storage, [...foreignUrisByOrg.values()]);
 
   // The graph lock guards only the refresh of shared nodes and edges, so it is taken here, after the LanceDB and storage
   // I/O above (seconds per batch: S3 listings and batch deletes). Taken first, it made every worker's sweep of the same
@@ -1259,10 +1289,11 @@ export function artifactOwner(key: string): { prefix: string; documentId: string
 async function reclaimReusedArtifacts(
   client: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
-  uris: string[],
+  items: Array<{ uri: string; orgId: string | null }>,
 ): Promise<Set<string>> {
   const heldUris = new Set<string>();
-  if (uris.length === 0) return heldUris;
+  if (items.length === 0) return heldUris;
+  const uris = [...new Set(items.map((item) => item.uri))];
   const referenced = new Set(
     (await client<{ artifact_uri: string }[]>`
       select distinct states.artifact_uri
@@ -1272,16 +1303,20 @@ async function reclaimReusedArtifacts(
       where states.artifact_uri = any(${client.array(uris)}) and d.purged_at is null
     `).map((row) => row.artifact_uri),
   );
-  const owners = new Map<string, { prefix: string; documentId: string; uris: string[] }>();
-  for (const uri of uris) {
+  const owners = new Map<string, { prefix: string; documentId: string; uris: string[]; orgIds: Set<string> }>();
+  for (const { uri, orgId } of items) {
     if (referenced.has(uri)) continue;
     const key = keyFromStorageUri(uri.trim(), storage.bucket);
     const owner = key ? artifactOwner(key) : null;
     if (owner) {
       const mapKey = `${owner.prefix}${owner.documentId}`;
       const existing = owners.get(mapKey);
-      if (existing) existing.uris.push(uri);
-      else owners.set(mapKey, { ...owner, uris: [uri] });
+      if (existing) {
+        existing.uris.push(uri);
+        existing.orgIds.add(orgId?.trim() ?? "");
+      } else {
+        owners.set(mapKey, { ...owner, uris: [uri], orgIds: new Set([orgId?.trim() ?? ""]) });
+      }
     }
   }
   if (owners.size === 0) return heldUris;
@@ -1303,34 +1338,54 @@ async function reclaimReusedArtifacts(
       returning target
     `).map((row) => row.target),
   );
-  const keys: string[] = [];
-  const keyToOwners = new Map<string, { prefix: string; documentId: string; uris: string[] }[]>();
+  const keysByOrg = new Map<string, Set<string>>();
+  const keyToOwners = new Map<string, { prefix: string; documentId: string; uris: string[]; orgIds: Set<string> }[]>();
+  const allKeys = new Set<string>();
   for (const prefix of prefixes) {
     if (queued.has(prefix)) continue;
     const listed = await storage.listKeys({ prefix, maxKeys: 100_000 });
     for (const key of listed.keys) {
       const matched = orphaned.filter((owner) => owner.prefix === prefix && belongsToDocument(key, owner.documentId));
       if (matched.length > 0) {
-        keys.push(key);
+        allKeys.add(key);
         const norm = keyFromStorageUri(key.trim(), storage.bucket);
         if (norm) keyToOwners.set(norm, [...(keyToOwners.get(norm) ?? []), ...matched]);
+        // Preserve originating org scope (or "" -> fail closed if multiple/missing orgs).
+        const distinctOrgs = new Set<string>();
+        for (const m of matched) {
+          for (const oid of m.orgIds) distinctOrgs.add(oid);
+        }
+        const scopeOrg = distinctOrgs.size === 1 ? [...distinctOrgs][0]! : "";
+        let set = keysByOrg.get(scopeOrg);
+        if (!set) {
+          set = new Set<string>();
+          keysByOrg.set(scopeOrg, set);
+        }
+        set.add(key);
       }
     }
   }
-  if (keys.length === 0) return heldUris;
-  // Apply the shared live-ownership and temporary-hold check before deleting inherited artifacts.
-  const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
-    bucket: storage.bucket,
-    rawKeys: keys,
-    artifactUris: [],
-    excludeRunId: null,
-  });
+  if (allKeys.size === 0) return heldUris;
+  // Apply the shared live-ownership and temporary-hold check per originating organization.
+  const durableProtectedKeys = new Set<string>();
+  const temporaryHeldKeys = new Set<string>();
+  for (const [orgKey, orgKeys] of keysByOrg) {
+    const res = await findLiveOwnedStorageKeys(client, {
+      bucket: storage.bucket,
+      rawKeys: [...orgKeys],
+      artifactUris: [],
+      excludeRunId: null,
+      ownerOrgId: orgKey || null,
+    });
+    for (const k of res.durableProtectedKeys) durableProtectedKeys.add(k);
+    for (const k of res.temporaryHeldKeys) temporaryHeldKeys.add(k);
+  }
   for (const heldKey of temporaryHeldKeys) {
     for (const owner of keyToOwners.get(heldKey) ?? []) {
       for (const uri of owner.uris) heldUris.add(uri);
     }
   }
-  const deletable = keys.filter((key) => {
+  const deletable = [...allKeys].filter((key) => {
     const norm = keyFromStorageUri(key.trim(), storage.bucket);
     return Boolean(norm && !durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
   });
@@ -1908,9 +1963,9 @@ export async function findLiveOwnedStorageKeys(
       )
       select distinct
         m.k,
-        (${ownerOrgId}::text is not null and m.org_id is not null and m.org_id <> ${ownerOrgId}::text) as cross_org
+        (m.org_id is not null and (${ownerOrgId}::text is null or m.org_id <> ${ownerOrgId}::text)) as cross_org
       from matched_uco m
-      where (${ownerOrgId}::text is not null and m.org_id is not null and m.org_id <> ${ownerOrgId}::text)
+      where (m.org_id is not null and (${ownerOrgId}::text is null or m.org_id <> ${ownerOrgId}::text))
          or exists (
            select 1
            from upload_session_files usf

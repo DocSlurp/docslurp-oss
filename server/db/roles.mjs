@@ -399,6 +399,17 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       );
     }
   }
+  if (relations.includes("purged_source_keys")) {
+    // Append-only purge evidence ledger: both runtime roles may only read and append via retention triggers,
+    // never update or delete recorded keys.
+    statements.push("revoke all on public.purged_source_keys from public");
+    for (const role of [roles.app, roles.worker].filter(has)) {
+      statements.push(
+        `revoke all on public.purged_source_keys from ${quoteIdent(role)}`,
+        `grant select, insert on public.purged_source_keys to ${quoteIdent(role)}`,
+      );
+    }
+  }
   if (relations.includes("document_artifact_refs")) {
     // Runtime roles only read the table (the cleanup trigger and the file proxy as the API, the worker's probes); the
     // schema-wide DML and default privileges above are taken back. Its only writers are the owner's SECURITY DEFINER
