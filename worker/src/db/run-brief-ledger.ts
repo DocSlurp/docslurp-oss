@@ -1138,6 +1138,7 @@ export async function recordReusedRunBriefCandidates(
        and src.status not in ('failed', 'cancelled', 'pii_blocked')
       join document_pages p
         on p.document_id = d.id
+       and p.document_id = any(${targetIds}::text[])
        and p.run_id = ${input.runId}
       join document_pages src_p
         on src_p.document_id = src.id
@@ -1153,8 +1154,7 @@ export async function recordReusedRunBriefCandidates(
         and coalesce(d.source_materialization_blocked, false) = false
         and d.status not in ('failed', 'cancelled', 'pii_blocked')
         and bc.target_id is null
-        -- Composite NOT IN (with explicit IS NOT NULL guards) forces a 2-key lookup on
-        -- (target_id, page_number) instead of a target_id-only Merge Anti Join with quadratic filter.
+        -- Composite NOT IN (with explicit IS NOT NULL guards) avoids target_id-only join filters.
         and (d.id, p.page_number) not in (
           select dp.target_id, dp.page_number
           from disallowed_pages dp

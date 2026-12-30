@@ -2601,6 +2601,121 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(r16DetDeleted).toEqual([]);
     await sql`delete from documents where id in ('d16_o2_det', 'd16_null_upd')`;
     await sql`delete from document_cleanup_queue where document_id in ('d16_o2_det', 'd16_null_upd')`;
+
+    // 7f. Round 17 regressions (R16-B1..B5 + Architect R16 legacy reindex & 23503 FK contract):
+    //     - R16-B1: Org 2 doc with id matching Org 1 raw filename stem does NOT suppress Org 1 retention or ingestion.
+    //     - R16-B2: Worker cannot insert Org 1 doc with Org 2 run_id or mutate documents.project_id (55000).
+    //     - R16-B4: Worker cannot reassign run_id / document_id on project_run_stage_states or document_run_stage_states (55000).
+    //     - Architect R16-3: Worker inserting stage state for missing document raises 23503 FK violation (not 55000).
+    //     - Architect R16-1: Legacy null-org reindexed doc resolves org via project/run, deletes old Markdown, keeps shared raw.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('mvidia-r17', 'o2', 'u2', 'p2', 'r_other', 'innocent.pdf', 'application/pdf', 'u2/r_other/raw/innocent.pdf', 'completed', 1)
+    `;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r17_o1_ret', 'o1', 'u1', 'p12_ret', 'ingest', 'completed', 'completed', 'gen-17')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d17_o1_ret', 'o1', 'u1', 'p12_ret', 'r17_o1_ret', 'mvidia-r17.pdf', 'application/pdf', 'u1/r17_o1_ret/raw/mvidia-r17.pdf', 'completed', 1)
+    `;
+    await sql`update project_runs set artifacts_purged_at = now() where id = 'r17_o1_ret'`;
+    await sql`
+      insert into run_artifact_cleanup_queue (org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, not_before)
+      values ('o1', 'p12_ret', 'r17_o1_ret', 'b', array['u1/r17_o1_ret/raw/mvidia-r17.pdf'], array['u1/r17_o1_ret/raw/mvidia-r17.pdf'], now())
+    `;
+    const r17RetDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainRunArtifactCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [] }),
+          deleteKeys: async (keys: string[]) => { r17RetDeleted.push(...keys); },
+        },
+        { batchSize: 10 },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r17RetDeleted).toContain("u1/r17_o1_ret/raw/mvidia-r17.pdf");
+
+    await sql`
+      insert into project_run_stage_states (run_id, stage_name, status, attempts, artifact_uri)
+      values ('r_other', 'r17_stage', 'completed', 1, 's3://b/u2/r_other/extracts/run.json')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // R16-B1 ingestion: Org 1 can still ingest u1/r1/raw/mvidia-r17.pdf despite Org 2 doc id='mvidia-r17'.
+      await tx`
+        insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d17_o1_ing', 'o1', 'u1', 'p1', 'r1', 'mvidia-r17.pdf', 'application/pdf', 'u1/r1/raw/mvidia-r17.pdf', 'completed', 1)
+      `;
+      // R16-B2: Cross-org run_id insert & project_id update rejected (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d17_poison_run', 'o1', 'u1', 'p1', 'r_other', 'ok.pdf', 'application/pdf', 'u1/r1/raw/ok.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set project_id = 'p2' where id = 'd17_o1_ing'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // R16-B4: Reassigning run_id on project_run_stage_states rejected (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_stage_states set run_id = 'r1' where run_id = 'r_other' and stage_name = 'r17_stage'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Architect R16-3: Missing document on live run raises PostgreSQL 23503 FK error (not 55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts)
+          values ('r1', 'd17_deleted_mid_run', 'extract', 'processing', 1)
+        `),
+      ).rejects.toMatchObject({ code: "23503" });
+    });
+    await sql`delete from documents where id in ('mvidia-r17', 'd17_o1_ing')`;
+    await sql`delete from document_cleanup_queue where document_id in ('mvidia-r17', 'd17_o1_ing')`;
+    await sql`delete from project_run_stage_states where run_id = 'r_other' and stage_name = 'r17_stage'`;
+
+    // Architect R16-1: Legacy null-org reindex cleanup deletes old Markdown while keeping shared raw key.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, superseded_at)
+      values
+        ('old17_leg', null, 'u1', 'p1', 'r_done', 'leg.pdf', 'application/pdf', 'u1/r_done/raw/shared-leg.pdf', 'completed', 1, now() - interval '1 day'),
+        ('new17_leg', 'o1', 'u1', 'p1', 'r1', 'leg.pdf', 'application/pdf', 'u1/r_done/raw/shared-leg.pdf', 'completed', 1, null)
+    `;
+    await sql`update documents set superseded_by_document_id = 'new17_leg' where id = 'old17_leg'`;
+    await sql`update documents set reindex_of = 'old17_leg' where id = 'new17_leg'`;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri)
+      values ('r_done', 'old17_leg', 'extract-markdown', 'completed', 1, 's3://b/u1/r_done/md/old17_leg.md')
+    `;
+    const r17LegDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const legRes = await purgeSupersededDocuments(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: ["u1/r_done/md/old17_leg.md"] }),
+          deleteKeys: async (keys: string[]) => { r17LegDeleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/unused" },
+      );
+      expect(legRes.purged).toBeGreaterThanOrEqual(1);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r17LegDeleted).toContain("u1/r_done/md/old17_leg.md");
+    expect(r17LegDeleted).not.toContain("u1/r_done/raw/shared-leg.pdf");
+    const [oldLegRow] = await sql<{ purged_at: string | null }[]>`select purged_at from documents where id = 'old17_leg'`;
+    expect(oldLegRow?.purged_at).not.toBeNull();
+    await sql`delete from documents where id in ('new17_leg', 'old17_leg')`;
+    await sql`delete from document_cleanup_queue where document_id in ('new17_leg', 'old17_leg')`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

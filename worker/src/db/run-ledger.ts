@@ -1997,11 +1997,10 @@ export class PostgresRunLedger implements CheckpointStore {
     const guard = stageWriteGuard(state, documentId, stage, true);
     const startQuery = (client: Sql<Record<string, unknown>>) => client<{ current: boolean; attempts: number }[]>`
       with execution as (select ${guard(client)} as current),
-      owned as (
-        select id from documents
+      wrong_scope as (
+        select 1 from documents
         where id = ${documentId}
-          and run_id = ${state.run.id}
-          and org_id = ${state.run.orgId ?? null}
+          and (run_id is distinct from ${state.run.id} or org_id is distinct from ${state.run.orgId ?? null})
       ),
       checkpoint as (
         insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token, pii_basis)
@@ -2014,7 +2013,7 @@ export class PostgresRunLedger implements CheckpointStore {
           (select case when ${stageFollowsPiiScan(stage)} then '' else 'pre:' end || coalesce(p.attempt_token, '')
             from document_run_stage_states p
             where p.run_id = ${state.run.id} and p.document_id = ${documentId} and p.stage_name = 'pii-detect' and p.status = 'completed')
-        where (select current from execution) and exists (select 1 from owned)
+        where (select current from execution) and not exists (select 1 from wrong_scope)
         on conflict (run_id, document_id, stage_name) do update
         set status = 'processing',
             attempts = document_run_stage_states.attempts + 1,

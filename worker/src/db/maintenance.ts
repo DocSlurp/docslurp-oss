@@ -771,7 +771,8 @@ export class Maintenance {
           `;
           if (!lockedRun) return null;
 
-          // Narrow lock selection (zero correlated subqueries inside LockRows).
+          // Narrow lock selection (zero correlated subqueries inside LockRows), scoped to the run's org
+          // (allowing legacy null-org docs attached to this run).
           const docs = await client<{
             id: string;
             user_id: string | null;
@@ -781,6 +782,7 @@ export class Maintenance {
             select id, user_id, source_key, parse_source_key
             from documents
             where run_id = ${row.run_id}
+              and (${row.org_id}::text is null or org_id is null or org_id = ${row.org_id}::text)
             order by id asc
             for update nowait
           `;

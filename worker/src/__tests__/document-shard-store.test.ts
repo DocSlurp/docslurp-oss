@@ -30,7 +30,7 @@ beforeAll(async () => {
   await sql`insert into organizations(id, name, slug, created_by_user_id, worker_slots, credit_balance_cents) values ('big', 'Big', 'big', 'u1', 64, 1000), ('small', 'Small', 'small', 'u1', 2, 1000)`;
   await sql`insert into projects(id, org_id, user_id, name) values ('wb', 'big', 'u1', 'B'), ('ws', 'small', 'u1', 'S')`;
   await sql`insert into project_runs (monthly_reservation_cents,id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts) values
-    (100, 'run-big', 'big', 'u1', 'wb', 'bulk-upload', 'processing', 'document-summary', '{}', '{"doc-0:markdown":"s3://m0"}'),
+    (100, 'run-big', 'big', 'u1', 'wb', 'bulk-upload', 'processing', 'document-summary', '{}', '{"doc-0:markdown":"s3://b/u1/run-big/outputs/m0"}'),
     (100, 'run-small', 'small', 'u1', 'ws', 'bulk-upload', 'processing', 'document-summary', '{}', '{}')`;
   // Spend from before the shards, counted by the usage_events trigger (0056).
   await sql`insert into usage_events (id, user_id, run_id, provider, model, metric, amount, unit, cost_cents)
@@ -55,13 +55,13 @@ describe("document shard checkpoints", () => {
   it("merge artifacts and add cost from concurrent shards without clobbering", async () => {
     await store.setRunShardDemand("run-big", 2);
     const [a, b] = await Promise.all([shardState("run-big", ["doc-1"]), shardState("run-big", ["doc-2"])]);
-    a.artifactLedger.record("doc-1:embeddings", "s3://e1");
+    a.artifactLedger.record("doc-1:embeddings", "s3://b/u1/run-big/outputs/e1");
     const spend = (state: WorkflowState, costCents: number) => state.usageLedger.enqueue({
       provider: "docslurp", model: "price-card", metric: "ingest-page-fast", amount: 1, unit: "page", costCents,
       metadata: { billable: true, unitCharge: true } });
     expect(a.run.spentCents).toBe(10);
     spend(a, 3);
-    b.artifactLedger.record("doc-2:embeddings", "s3://e2");
+    b.artifactLedger.record("doc-2:embeddings", "s3://b/u1/run-big/outputs/e2");
     spend(b, 4);
 
     await store.updateProgress(a);
@@ -69,7 +69,7 @@ describe("document shard checkpoints", () => {
     await store.finishShard(b);
     // Each checkpoint refreshes the run-wide figure, other shards' spend included.
     expect(b.run.spentCents).toBe(17);
-    a.artifactLedger.record("doc-1:document-summary", "s3://s1");
+    a.artifactLedger.record("doc-1:document-summary", "s3://b/u1/run-big/outputs/s1");
     spend(a, 1);
     await store.finishShard(a);
     expect(a.run.spentCents).toBe(18);
@@ -77,10 +77,10 @@ describe("document shard checkpoints", () => {
     const [row] = await sql<{ artifacts: Record<string, string>; spent_cents: string; status: string; stage: string; shard_demand: number }[]>`
       select artifacts, spent_cents, status, stage, shard_demand from project_runs where id = 'run-big'`;
     expect(row!.artifacts).toEqual({
-      "doc-0:markdown": "s3://m0",
-      "doc-1:embeddings": "s3://e1",
-      "doc-1:document-summary": "s3://s1",
-      "doc-2:embeddings": "s3://e2",
+      "doc-0:markdown": "s3://b/u1/run-big/outputs/m0",
+      "doc-1:embeddings": "s3://b/u1/run-big/outputs/e1",
+      "doc-1:document-summary": "s3://b/u1/run-big/outputs/s1",
+      "doc-2:embeddings": "s3://b/u1/run-big/outputs/e2",
     });
     expect(Number(row!.spent_cents)).toBe(18);
     expect(row!.status).toBe("processing");
