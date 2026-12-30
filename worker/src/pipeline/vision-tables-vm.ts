@@ -1,3 +1,4 @@
+import { recoverRowRun, splitProseTail, shiftedFigures } from "../lib/native-row-run.js";
 import { preserveNativeLabels } from "../lib/native-table-labels.js";
 /**
  * HTML tables in vision-model page transcriptions: read in the parser VM, validated and rendered on the host.
@@ -890,6 +891,44 @@ export async function readVisionRegionTable(
     console.error("[vision-tables] invalid region table rows; table refused", formatLogError(error));
     return refuse("invalid-rows");
   }
+}
+
+export function recoverNativeRuns(native: string[], reads: VisionRegionTable[], validated: Map<string, VisionTableRow[]>, checkOnly = false): VisionRegionTable[] {
+  if (native.length > 8 || reads.length > 8 || native.join("").length > 200_000) return reads;
+  const results: VisionRegionTable[][] = [];
+  for (const read of reads) {
+    for (const markup of native) {
+      const source = validated.get(markup);
+      if (!source) continue;
+      if (shiftedFigures(source, read.rows)) return [];
+      if (checkOnly) continue;
+      const groups = recoverRowRun(source, read.rows);
+      if (!groups || (groups.length > 1 && native.length !== 1 && groups[1] !== read.rows)) continue;
+      if (reads.length > 1) {
+        if (reads.length !== 2 || reads[0] !== read || groups.length < 2 || native.length !== 1) continue;
+        const tail = groups.at(-1)!;
+        const split = splitProseTail(tail, reads[1]!.rows);
+        if (split) groups.splice(-1, 1, ...split);
+        else {
+          // A summary already preserved in the trailing rows may be omitted
+          // only if all of its tokens occur in order there.
+          const words = (rows: VisionTableRow[]) => rows.flatMap(r => r.cells.flatMap(c => c.t.split(/\s+/).filter(Boolean)));
+          const expected = words(reads[1]!.rows);
+          let i = 0;
+          for (const word of words(tail)) if (word === expected[i]) i++;
+          if (!expected.some(w => /^(?:sub)?total$/i.test(w)) || reads[1]!.rows.length > 16 || !expected.some(w => /\p{Sc}/u.test(w)) || !expected.length || i !== expected.length || expected.length * 2 >= words(tail).length) continue;
+        }
+      }
+      const result: VisionRegionTable[] = [];
+      for (const group of groups) {
+        const rendered = renderSections(group, false);
+        if ("refused" in rendered) return reads;
+        result.push({ rows: rendered.rows, markup: rendered.markup });
+      }
+      results.push(result);
+    }
+  }
+  return results.length === 1 && (reads.length === 1 || native.length === 1) ? results[0]! : reads;
 }
 
 export function applyNativeLabels(

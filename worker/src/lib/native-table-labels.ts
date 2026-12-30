@@ -23,6 +23,11 @@ export function preserveNativeLabels(read: Rows, native: Rows, precedingLine: st
       && JSON.stringify(source.cells.map(c => c.t)) === JSON.stringify(first.cells.map(c => c.t)) && native.length >= 4) {
     const children = words(native[1]);
     const prefixes: string[] = [];
+    const columns = source.cells.flatMap((c,i) => Array.from({ length: c.cs }, () => ({ c, i })));
+    const childColumns = columns.flatMap(({ c }, i) => c.rs === 1 ? [i] : []);
+    if (childColumns.length !== children.length || native[1].cells.some(c => !c.t || c.cs !== 1 || c.rs !== 1)
+        || first.cells.some((c,i) => c.cs !== source.cells[i]?.cs || c.rs !== 1)
+        || read[1]?.cells.length !== columns.length || read[1].cells.some(c => c.cs !== 1)) return read;
     const same = read.slice(1).every((row,i) => {
       const original = native[i+2]!;
       return !original.head && row.cells.length === original.cells.length && row.cells.every((cell,j) => {
@@ -30,6 +35,7 @@ export function preserveNativeLabels(read: Rows, native: Rows, precedingLine: st
         if (cell.rs !== original.cells[j]!.rs || cell.cs !== original.cells[j]!.cs) return false;
         if (cell.t === value) return true;
         if (i || !value || !cell.t.endsWith(": " + value)) return false;
+        if (childColumns[prefixes.length] !== j) return false;
         prefixes.push(cell.t.slice(0, -value.length-2));
         return true;
       });

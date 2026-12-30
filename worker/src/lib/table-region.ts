@@ -617,7 +617,7 @@ export function replaceFlattenedRows(pageText: string, tableOrTables: string | r
  * a line half of whose tokens (a figure among them) a table holds stays outside its place (a row the OCR split or misread would then be on the page
  * twice).
  */
-export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[]): { text: string; placed: boolean } {
+export function placeFlattenedTables(pageText: string, tableOrTables: string | readonly string[], requireFigures = false): { text: string; placed: boolean } {
   const tables = (typeof tableOrTables === "string" ? [tableOrTables] : [...tableOrTables]).filter((table) => table.trim());
   if (!tables.length) return { text: pageText, placed: true };
   const tableBags = tables.map((table) => bag(rowTokens(table)));
@@ -689,6 +689,8 @@ export function placeFlattenedTables(pageText: string, tableOrTables: string | r
   for (const index of [...remove]) {
     if (rowTokens(lines[index]!).some((token) => NUMERIC_TOKEN.test(token) && !tableFigures.has(token))) remove.delete(index);
   }
+  if (requireFigures && [...remove].filter(i => rowTokens(lines[i]!).some(t => NUMERIC_TOKEN.test(t))).length < 2)
+    return { text: pageText, placed: false };
   const out: string[] = [];
   lines.forEach((line, index) => {
     const table = placeAt.get(index);
@@ -830,7 +832,7 @@ export function reconcileTextLayerTables(pageText: string, tables: string[]): { 
     const check = splitGridReads(pageText, subset);
     if (check.omitted.size) continue;
     const attempt = placeNativeTables(pageText, subset, check.targets);
-    if (damagesPage(attempt)) continue;
+    if (attempt === pageText || damagesPage(attempt)) continue;
     safe.push(...group);
     partial = attempt;
   }
@@ -935,6 +937,51 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   const coveredSet = new Set<number>();
   const splitSpans = new Set(targets.values());
   const assignments = new Map(targets);
+  // A proper subset cannot replace an entire grid and silently drop its totals.
+  const figures = (counts: Map<string, number>) => {
+    let total = 0;
+    for (const [word,n] of counts) if (NUMERIC_TOKEN.test(word)) total += n;
+    return total;
+  };
+  const edges = spanEntries.map(span => {
+    const words = tokens(text.slice(span.start,span.end));
+    // Preserve edge identifiers even on narrow tables or beside repeated labels.
+    return [words.slice(0,4), words.slice(-4).reverse()];
+  });
+  const preservesFigures = (index: number, counts: Map<string, number>, candidate: string) => {
+    // Additional figures in another row cannot make up for an absent
+    // metadata or totals block. Allow a correction beside its existing label.
+    if (edges[index]!.some(edge => {
+      const figure = edge.findIndex(w => /\d/.test(w));
+      if (figure < 0 || counts.has(edge[figure]!)) return false;
+      const absent = edge.filter(w => !counts.has(w)).length;
+      return absent >= 2 && (absent === edge.length || absent >= 3 ||
+        edge.some(w => /^(?:id|total|subtotal|due|manifest|balance)$/.test(w) && !counts.has(w)));
+    })) return false;
+    if (figures(counts) >= figures(spanEntries[index]!.counts)) return true;
+    const span = spanEntries[index]!;
+    // A wrapped identifier may have a space after its hyphen.
+    const raw = text.slice(span.start, span.end);
+    const parts = htmlTables(candidate);
+    if (parts.length === 2) {
+      const meta = tableCorroborationTokens(parts[0]!, true);
+      const label = meta.findIndex(w => w.endsWith(":"));
+      const value = meta.slice(label+1);
+      const original = tableCorroborationTokens(raw,true);
+      const body = tableCorroborationTokens(parts[1]!,true);
+      if (label >= 0 && value.length && meta.length <= 24 && meta.slice(0,label+1).every((w,i) => w === original[i])) {
+        let at = label+1;
+        for (const word of body) {
+          if (original[at] !== word && value.every((w,i) => original[at+i] === w)) at += value.length;
+          if (original[at++] !== word) return false;
+        }
+        if (at === original.length && at > body.length + meta.length) return true;
+      }
+    }
+    if (!raw.includes("- ")) return false;
+    const joined = (value: string) => stripPlacementTags(value).replace(/(\w-) +(?=\w)/g, "$1").replace(/\s+/g, " ").trim();
+    return joined(raw) === joined(candidate);
+  };
   // Pass 1: primary 1:1 assignment — evaluate each returned table against ALL native spans so a duplicate read
   // cannot fall through to delete an unrelated table. Relaxed 65% match also requires all numeric figures covered.
   for (let tIdx = 0; tIdx < tableBags.length; tIdx += 1) {
@@ -954,7 +1001,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       if (size <= 0) return;
       const shared = sharedTokens(span.counts, tb);
       const share = shared / size;
-      const qualifies = share >= TEXT_TABLE_COVERED_MIN_SHARE
+      const qualifies = (share >= TEXT_TABLE_COVERED_MIN_SHARE && preservesFigures(index, tb, tables[tIdx]!))
         || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb));
       if (qualifies && (shared > bestShared || (shared === bestShared && share > bestShare))) {
         bestIndex = index;
@@ -979,7 +1026,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
     const matchIdx = remainingBags.findIndex((rem) =>
       sharedTokens(span.counts, rem) / size >= TEXT_TABLE_COVERED_MIN_SHARE && allFiguresCovered(span.counts, rem),
     );
-    if (matchIdx >= 0) {
+    if (matchIdx >= 0 && preservesFigures(index, remainingBags[matchIdx]!, tables[matchIdx]!)) {
       coveredSet.add(index);
       deductTokens(remainingBags[matchIdx]!, span.counts);
     }
@@ -987,7 +1034,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
   // Single native table fallback: if one native table was split into two returned tables, allow union >= 80%.
   if (spanEntries.length === 1 && !coveredSet.size) {
     const size = bagSize(spanEntries[0]!.counts);
-    if (size > 0 && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
+    if (size > 0 && preservesFigures(0,read,tables.join("\n")) && sharedTokens(spanEntries[0]!.counts, read) / size >= TEXT_TABLE_COVERED_MIN_SHARE) {
       coveredSet.add(0);
     }
   }
@@ -1006,7 +1053,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
         continue;
       }
       if (untouched.some(grid => sharedTokens(grid.counts, counts) >= bagSize(counts) * 0.6)
-          && (covered.length || !placeFlattenedTables(pageText, tables[i]!).placed)) {
+          && (covered.length || !placeFlattenedTables(pageText, tables[i]!, true).placed)) {
         if (!rejected) return pageText;
         rejected.add(i);
       }

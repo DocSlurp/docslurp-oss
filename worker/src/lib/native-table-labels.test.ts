@@ -22,7 +22,10 @@ describe("corroborating extracted labels", () => {
     group.cells[1]!.cs = 2;
     const source = [group, row(true, "East", "West"), north, south];
     const read = [row(true, "Branch", "Orders"), row(false, "North", "East: 32", "West: 45"), south];
+    read[0]!.cells[1]!.cs = 2;
     expect(preserveNativeLabels(read, source, "")).toBe(source);
+    const shiftedLabels = [read[0]!, row(false, "East: North", "West: 32", "45"), south];
+    expect(preserveNativeLabels(shiftedLabels, source, "")).toBe(shiftedLabels);
     const shifted = row(false, "South", "18", "21");
     shifted.cells[1]!.cs = 2;
     expect(preserveNativeLabels(read, [...source.slice(0,3), shifted], "")).toBe(read);

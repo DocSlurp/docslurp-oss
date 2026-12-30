@@ -733,3 +733,14 @@ describe("native table barriers", () => {
     }
   });
 });
+
+it("does not spend duplicated amounts on a missing manifest and total", () => {
+  const row = (value: string) => "<tr><td>" + value + "</td></tr>";
+  const items = Array.from({ length: 15 }, (_, i) => row("GPU" + i + " East" + i + " " + (200+i) + " " + (400+i)));
+  const grid = "<table>" + row("MVIDIA Manifest ID PO9001") + items.join("") + row("Total due USD 9800") + "</table>";
+  const partial = "<table>" + items.join("") + items.at(-1) + "</table>";
+  const other = "<table>" + row("Jackets 700") + "</table>";
+  for (const page of [grid, grid + "\n\n" + other]) {
+    expect(replaceTextLayerTables(page, [partial])).toBe(page);
+  }
+});
