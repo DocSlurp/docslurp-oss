@@ -1035,7 +1035,7 @@ async function cleanOneDocument(
 export const CLEANUP_ATTEMPT_LIMIT = 10;
 
 /** The stable error line for a cleanup row that reached `CLEANUP_ATTEMPT_LIMIT`. Ids only; never an error message. */
-function logCleanupAttemptLimit(queue: "document_cleanup_queue" | "storage_cleanup_queue", row: { id: string; kind?: string; orgId?: string | null }): void {
+function logCleanupAttemptLimit(queue: "document_cleanup_queue" | "storage_cleanup_queue" | "run_artifact_cleanup_queue", row: { id: string; kind?: string; orgId?: string | null }): void {
   console.error(
     `[cleanup] status=attempt-limit-reached queue=${queue} id=${row.id}${row.kind ? ` kind=${row.kind}` : ""}${row.orgId ? ` org=${row.orgId}` : ""}` +
       ` attempts=${CLEANUP_ATTEMPT_LIMIT} action=manual-reconciliation-required`,
@@ -1507,8 +1507,21 @@ const SAFE_RUN_PREFIX = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_-]+\/$/;
  * - `upload_session_files` joined to `upload_sessions` in active lifecycle states only
  *   (`initializing`, `pending`, `uploading`, `ingesting`) so confirmed historical sessions never
  *   retain expired objects.
- * - Active `document_artifact_refs` and `document_run_stage_states` joined to surviving documents
- *   (including detached `run_id IS NULL` owners) so shared derived artifacts stay protected.
+/**
+ * Shared bulk live-ownership resolver used by BOTH single-transaction artifact retention
+ * (`maintenance.ts:purgeExpiredArtifacts`) and crash/hold recovery (`drainRunArtifactCleanupQueue`).
+ *
+ * Normalizes every candidate raw key and URI into one canonical bucket-relative key set and
+ * cross-checks both bare keys (`<k>`) and `s3://<bucket>/<k>` URI forms across all tables so
+ * URI-prefix/raw-key formatting mismatches never delete live objects.
+ *
+ * Separates:
+ * - `durableProtectedKeys`: owned by a surviving live document (`purged_at IS NULL AND NOT source_materialization_blocked`,
+ *   attached to an unpurged run OR detached with `run_id IS NULL`) or an unpurged run stage state.
+ *   Cleanup responsibility transfers to that surviving owner.
+ * - `temporaryHeldKeys`: NOT durably owned, but temporarily held by an active `upload_sessions` row
+ *   (`initializing | pending | uploading | ingesting`) or an unpurged run's `creation_source_keys`.
+ *   Must stay queued in `run_artifact_cleanup_queue` and retry later rather than being dropped.
  */
 export async function findLiveOwnedStorageKeys(
   client: Sql<Record<string, unknown>>,
@@ -1520,108 +1533,287 @@ export async function findLiveOwnedStorageKeys(
     hasUploadSessionFiles?: boolean;
     hasArtifactRefs?: boolean;
   },
-): Promise<{ protectedRawKeys: Set<string>; protectedArtifactUris: Set<string> }> {
-  const protectedRawKeys = new Set<string>();
-  const protectedArtifactUris = new Set<string>();
-  const rawKeys = [...new Set(input.rawKeys.filter(Boolean))];
-  const artifactUris = [...new Set(input.artifactUris.filter(Boolean))];
+): Promise<{ durableProtectedKeys: Set<string>; temporaryHeldKeys: Set<string> }> {
+  const durableProtectedKeys = new Set<string>();
+  const temporaryHeldKeys = new Set<string>();
+  const normalizedSet = new Set<string>();
 
-  if (rawKeys.length > 0) {
-    const rawKeyArr = client.array(rawKeys);
-    const addProtectedRaw = (k: string) => {
-      protectedRawKeys.add(k);
-      const norm = keyFromStorageUri(k, input.bucket);
-      if (norm) protectedRawKeys.add(norm);
-    };
+  for (const entry of [...input.rawKeys, ...input.artifactUris]) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const norm = keyFromStorageUri(trimmed, input.bucket);
+    if (norm) normalizedSet.add(norm);
+  }
+  const normalizedKeys = [...normalizedSet];
+  if (normalizedKeys.length === 0) {
+    return { durableProtectedKeys, temporaryHeldKeys };
+  }
 
-    const liveSourceRefs = await client<{ k: string }[]>`
-      select distinct other.source_key as k
-      from documents other
-      left join project_runs other_run on other_run.id = other.run_id
-      where other.run_id is distinct from ${input.excludeRunId}
-        and other.purged_at is null
-        and other_run.artifacts_purged_at is null
-        and other.source_key = any(${rawKeyArr}::text[])
-    `;
-    for (const r of liveSourceRefs) addProtectedRaw(r.k);
+  const allForms = [...new Set([
+    ...normalizedKeys,
+    ...normalizedKeys.map((k) => `s3://${input.bucket}/${k}`),
+  ])];
+  const allFormsArr = client.array(allForms);
+  const excludeRunId = input.excludeRunId;
 
-    const liveParseRefs = await client<{ k: string }[]>`
-      select distinct other.parse_source_key as k
-      from documents other
-      left join project_runs other_run on other_run.id = other.run_id
-      where other.run_id is distinct from ${input.excludeRunId}
-        and other.purged_at is null
-        and other_run.artifacts_purged_at is null
-        and other.parse_source_key is not null
-        and other.parse_source_key = any(${rawKeyArr}::text[])
-    `;
-    for (const r of liveParseRefs) addProtectedRaw(r.k);
+  const addNormalized = (target: Set<string>, rawOrUri: string) => {
+    const norm = keyFromStorageUri(rawOrUri.trim(), input.bucket);
+    if (norm) target.add(norm);
+  };
 
-    // Hash-join expanded creation manifests without a pairwise `&&` array prefilter (avoids O(M*N) stalls on disjoint 10k manifests).
-    const liveCreationRefs = await client<{ k: string }[]>`
-      with target_keys as (
-        select unnest(${rawKeyArr}::text[]) as k
-      ),
-      live_creation_keys as (
-        select unnest(cr.creation_source_keys) as k
-        from project_runs cr
-        where cr.id is distinct from ${input.excludeRunId}
-          and cr.artifacts_purged_at is null
-          and cardinality(cr.creation_source_keys) > 0
+  // 1. Live document raw source_key owners (including detached surviving docs with `run_id IS NULL`).
+  const liveSourceRefs = await client<{ k: string }[]>`
+    with target_forms as (
+      select unnest(${allFormsArr}::text[]) as form
+    )
+    select distinct other.source_key as k
+    from documents other
+    join target_forms tf on other.source_key = tf.form
+    left join project_runs other_run on other_run.id = other.run_id
+    where (${excludeRunId}::text is null or other.run_id is distinct from ${excludeRunId}::text)
+      and other.purged_at is null
+      and coalesce(other.source_materialization_blocked, false) = false
+      and (other_run.id is null or other_run.artifacts_purged_at is null)
+  `;
+  for (const r of liveSourceRefs) addNormalized(durableProtectedKeys, r.k);
+
+  // 2. Live document parse_source_key owners (hash-joined via unnest so generic plans stay fast).
+  const liveParseRefs = await client<{ k: string }[]>`
+    with target_forms as (
+      select unnest(${allFormsArr}::text[]) as form
+    )
+    select distinct other.parse_source_key as k
+    from documents other
+    join target_forms tf on other.parse_source_key = tf.form
+    left join project_runs other_run on other_run.id = other.run_id
+    where (${excludeRunId}::text is null or other.run_id is distinct from ${excludeRunId}::text)
+      and other.purged_at is null
+      and coalesce(other.source_materialization_blocked, false) = false
+      and other.parse_source_key is not null
+      and (other_run.id is null or other_run.artifacts_purged_at is null)
+  `;
+  for (const r of liveParseRefs) addNormalized(durableProtectedKeys, r.k);
+
+  // 3. Active derived artifact references: liveness is governed strictly by the OWNING document `d`
+  //    and its current run (when attached), NEVER by an earlier recording run (`ref.run_id`).
+  const hasRefs = input.hasArtifactRefs ?? (await tableExists(client, "document_artifact_refs"));
+  if (hasRefs) {
+    const liveArtRefs = await client<{ k: string }[]>`
+      with target_forms as (
+        select unnest(${allFormsArr}::text[]) as form
       )
-      select distinct lc.k
-      from live_creation_keys lc
-      join target_keys tk on tk.k = lc.k
+      select distinct ref.uri as k
+      from document_artifact_refs ref
+      join target_forms tf on ref.uri = tf.form
+      join documents d on d.id = ref.document_id
+      left join project_runs other_run on other_run.id = d.run_id
+      where ref.active = true
+        and d.purged_at is null
+        and coalesce(d.source_materialization_blocked, false) = false
+        and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+        and (other_run.id is null or other_run.artifacts_purged_at is null)
     `;
-    for (const r of liveCreationRefs) addProtectedRaw(r.k);
+    for (const r of liveArtRefs) addNormalized(durableProtectedKeys, r.k);
+  }
 
-    const hasUploads = input.hasUploadSessionFiles ?? (await tableExists(client, "upload_session_files"));
-    if (hasUploads) {
-      const liveUploadRefs = await client<{ k: string }[]>`
-        select distinct usf.source_key as k
-        from upload_session_files usf
-        join upload_sessions us on us.id = usf.session_id
-        where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
-          and usf.status not in ('aborted', 'rejected')
-          and usf.source_key = any(${rawKeyArr}::text[])
-      `;
-      for (const r of liveUploadRefs) addProtectedRaw(r.k);
+  // 4. Document stage state artifacts: governed by owning document `d` and its current run.
+  const liveDocStageRefs = await client<{ k: string }[]>`
+    with target_forms as (
+      select unnest(${allFormsArr}::text[]) as form
+    )
+    select distinct st.artifact_uri as k
+    from document_run_stage_states st
+    join target_forms tf on st.artifact_uri = tf.form
+    join documents d on d.id = st.document_id
+    left join project_runs other_run on other_run.id = d.run_id
+    where st.artifact_uri is not null
+      and d.purged_at is null
+      and coalesce(d.source_materialization_blocked, false) = false
+      and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
+      and (other_run.id is null or other_run.artifacts_purged_at is null)
+  `;
+  for (const r of liveDocStageRefs) addNormalized(durableProtectedKeys, r.k);
+
+  // 5. Run-level stage state artifacts on other unpurged runs.
+  const liveRunStageRefs = await client<{ k: string }[]>`
+    with target_forms as (
+      select unnest(${allFormsArr}::text[]) as form
+    )
+    select distinct st.artifact_uri as k
+    from project_run_stage_states st
+    join target_forms tf on st.artifact_uri = tf.form
+    join project_runs other_run on other_run.id = st.run_id
+    where st.artifact_uri is not null
+      and (${excludeRunId}::text is null or other_run.id is distinct from ${excludeRunId}::text)
+      and other_run.artifacts_purged_at is null
+  `;
+  for (const r of liveRunStageRefs) addNormalized(durableProtectedKeys, r.k);
+
+  // 6. Temporary hold: unpurged creation manifests (hash-joined without `&&` pairwise array scan).
+  const liveCreationRefs = await client<{ k: string }[]>`
+    with target_forms as (
+      select unnest(${allFormsArr}::text[]) as form
+    ),
+    live_creation_keys as (
+      select unnest(cr.creation_source_keys) as k
+      from project_runs cr
+      where (${excludeRunId}::text is null or cr.id is distinct from ${excludeRunId}::text)
+        and cr.artifacts_purged_at is null
+        and cardinality(cr.creation_source_keys) > 0
+    )
+    select distinct lc.k
+    from live_creation_keys lc
+    join target_forms tf on tf.form = lc.k
+  `;
+  for (const r of liveCreationRefs) {
+    const norm = keyFromStorageUri(r.k.trim(), input.bucket);
+    if (norm && !durableProtectedKeys.has(norm)) temporaryHeldKeys.add(norm);
+  }
+
+  // 7. Temporary hold: active (non-confirmed, non-aborted) direct upload sessions.
+  const hasUploads = input.hasUploadSessionFiles ?? (await tableExists(client, "upload_session_files"));
+  if (hasUploads) {
+    const liveUploadRefs = await client<{ k: string }[]>`
+      with target_forms as (
+        select unnest(${allFormsArr}::text[]) as form
+      )
+      select distinct usf.source_key as k
+      from upload_session_files usf
+      join target_forms tf on usf.source_key = tf.form
+      join upload_sessions us on us.id = usf.session_id
+      where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
+        and usf.status not in ('aborted', 'rejected')
+    `;
+    for (const r of liveUploadRefs) {
+      const norm = keyFromStorageUri(r.k.trim(), input.bucket);
+      if (norm && !durableProtectedKeys.has(norm)) temporaryHeldKeys.add(norm);
     }
   }
 
-  if (artifactUris.length > 0) {
-    const uriArr = client.array(artifactUris);
-    const hasRefs = input.hasArtifactRefs ?? (await tableExists(client, "document_artifact_refs"));
-    if (hasRefs) {
-      const liveArtRefs = await client<{ uri: string }[]>`
-        select distinct ref.uri
-        from document_artifact_refs ref
-        join documents d on d.id = ref.document_id
-        left join project_runs other_run on other_run.id = coalesce(d.run_id, ref.run_id)
-        where ref.active = true
-          and d.purged_at is null
-          and d.run_id is distinct from ${input.excludeRunId}
-          and ref.run_id is distinct from ${input.excludeRunId}
-          and other_run.artifacts_purged_at is null
-          and ref.uri = any(${uriArr}::text[])
-      `;
-      for (const r of liveArtRefs) protectedArtifactUris.add(r.uri);
+  return { durableProtectedKeys, temporaryHeldKeys };
+}
+
+type RunArtifactCleanupRow = {
+  id: number;
+  org_id: string;
+  project_id: string;
+  run_id: string;
+  storage_bucket: string;
+  authorized_keys: string[];
+  pending_keys: string[];
+  attempts: number;
+};
+
+/**
+ * Drains the dedicated, DB-authorized `run_artifact_cleanup_queue` populated by
+ * `Maintenance.purgeExpiredArtifacts`. Kept strictly separate from `storage_cleanup_queue` so
+ * older release drainers never misroute or exhaust new artifact-retention manifests.
+ *
+ * - Never drops a key held only by a temporary upload session or creation manifest: shrinks
+ *   `pending_keys` to the still-held subset and defers `not_before` without consuming a failure attempt.
+ * - Drops keys now owned by a surviving live document (`durableProtectedKeys`) because cleanup
+ *   responsibility transferred to that surviving owner.
+ * - Retries storage failures with capped exponential backoff (never permanently abandoned).
+ */
+export async function drainRunArtifactCleanupQueue(
+  sql: Sql<Record<string, unknown>>,
+  storage: PurgeStorage,
+  options: { batchSize: number },
+): Promise<{ purged: number; failed: number; deferred: number }> {
+  const result = { purged: 0, failed: 0, deferred: 0 };
+  if (!(await tableExists(sql, "run_artifact_cleanup_queue"))) return result;
+  const skippedIds: number[] = [];
+
+  for (let i = 0; i < options.batchSize; i += 1) {
+    let claimed: RunArtifactCleanupRow | null = null;
+    try {
+      await sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+        const [row] = await client<RunArtifactCleanupRow[]>`
+          select id, org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, attempts
+          from run_artifact_cleanup_queue
+          where not_before <= now()
+            and storage_bucket = ${storage.bucket}
+            and not (id = any(${skippedIds}::bigint[]))
+          order by not_before asc, id asc
+          for update skip locked
+          limit 1
+        `;
+        if (!row) return;
+        claimed = row;
+
+        const authorizedSet = new Set(row.authorized_keys ?? []);
+        const pendingKeys = (row.pending_keys ?? []).filter(
+          (key) => typeof key === "string" && key.length > 0 && !unsafeCleanupKey(key) && authorizedSet.has(key),
+        );
+        if (pendingKeys.length !== (row.pending_keys ?? []).length) {
+          throw new Error(`Refusing unauthorized or unsafe keys in run_artifact_cleanup_queue row ${row.id}`);
+        }
+
+        if (pendingKeys.length > 0) {
+          const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
+            bucket: storage.bucket,
+            rawKeys: pendingKeys,
+            artifactUris: [],
+            excludeRunId: null,
+          });
+          const toDelete = pendingKeys.filter(
+            (key) => !durableProtectedKeys.has(key) && !temporaryHeldKeys.has(key),
+          );
+          const stillHeld = pendingKeys.filter(
+            (key) => !durableProtectedKeys.has(key) && temporaryHeldKeys.has(key),
+          );
+
+          if (toDelete.length > 0) {
+            await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete);
+            await storage.deleteKeys(toDelete);
+          }
+
+          if (stillHeld.length > 0) {
+            await client`
+              update run_artifact_cleanup_queue
+              set pending_keys = ${client.array(stillHeld)}::text[],
+                  last_error = null,
+                  not_before = now() + interval '5 minutes',
+                  updated_at = now()
+              where id = ${row.id}
+            `;
+            skippedIds.push(row.id);
+            result.deferred += 1;
+            return;
+          }
+        }
+
+        await client`delete from run_artifact_cleanup_queue where id = ${row.id}`;
+        result.purged += 1;
+      });
+    } catch (error) {
+      result.failed += 1;
+      const message = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
+      const row = claimed as RunArtifactCleanupRow | null;
+      if (row) {
+        skippedIds.push(row.id);
+        const backoffSecs = Math.min(3600, 60 * Math.pow(2, Math.min(row.attempts, 6)));
+        const updated = await sql<{ attempts: number }[]>`
+          update run_artifact_cleanup_queue
+          set attempts = attempts + 1,
+              last_error = ${message.slice(0, 2000)},
+              not_before = now() + make_interval(secs => ${backoffSecs}),
+              updated_at = now()
+          where id = ${row.id}
+          returning attempts
+        `.catch(() => []);
+        if (Number(updated[0]?.attempts) === CLEANUP_ATTEMPT_LIMIT) {
+          logCleanupAttemptLimit("run_artifact_cleanup_queue", { id: String(row.id), kind: "run_artifact_cleanup", orgId: row.org_id });
+        }
+      }
+      console.warn(`[run-artifact-cleanup] failed run=${row?.run_id ?? "?"} error=${message}`, formatLogError(error));
     }
-    const liveStageRefs = await client<{ uri: string }[]>`
-      select distinct st.artifact_uri as uri
-      from document_run_stage_states st
-      join documents d on d.id = st.document_id
-      left join project_runs other_run on other_run.id = coalesce(d.run_id, st.run_id)
-      where d.purged_at is null
-        and d.run_id is distinct from ${input.excludeRunId}
-        and st.run_id is distinct from ${input.excludeRunId}
-        and other_run.artifacts_purged_at is null
-        and st.artifact_uri = any(${uriArr}::text[])
-    `;
-    for (const r of liveStageRefs) protectedArtifactUris.add(r.uri);
+    if (!claimed) break;
   }
 
-  return { protectedRawKeys, protectedArtifactUris };
+  return result;
 }
 
 /**
@@ -1727,29 +1919,6 @@ export async function drainStorageCleanupQueue(
             await client`update storage_cleanup_queue set not_before = now() + interval '1 day' where id = ${row.id}`;
             result.purged += 1;
             return;
-          }
-        } else if (row.kind === "artifact_keys") {
-          // Exact storage keys queued by single-transaction artifact retention (`maintenance.ts:purgeExpiredArtifacts`)
-          // for crash/error recovery. Uses the shared bulk live-ownership resolver so detached surviving documents,
-          // active upload sessions, creation manifests, and newly referenced derived artifacts are all respected.
-          const candidateKeys = (row.artifact_uris ?? []).filter((key) => typeof key === "string" && key.length > 0 && !unsafeCleanupKey(key));
-          if (candidateKeys.length > 0) {
-            const candidateUris = candidateKeys.map((key) => `s3://${storage.bucket}/${key}`);
-            const { protectedRawKeys, protectedArtifactUris } = await findLiveOwnedStorageKeys(client, {
-              bucket: storage.bucket,
-              rawKeys: candidateKeys,
-              artifactUris: candidateUris,
-              excludeRunId: null,
-            });
-            const toDelete = candidateKeys.filter(
-              (key) =>
-                !protectedRawKeys.has(key) &&
-                !protectedArtifactUris.has(`s3://${storage.bucket}/${key}`),
-            );
-            if (toDelete.length > 0) {
-              await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete);
-              await storage.deleteKeys(toDelete);
-            }
           }
         } else if (row.kind === "doppler_folder") {
           // An earlier run's figure folder of a document whose figures moved to a newer run (document-asset-ledger.ts).
@@ -1858,6 +2027,13 @@ export async function drainStorageCleanupQueue(
       console.warn(`[storage-cleanup] failed target=${row?.target ?? "?"} error=${message}`, formatLogError(error));
     }
     if (!claimed) break;
+  }
+
+  const artifactDrain = await drainRunArtifactCleanupQueue(sql, storage, { batchSize: options.batchSize });
+  result.purged += artifactDrain.purged;
+  result.failed += artifactDrain.failed;
+  if (artifactDrain.deferred > 0) {
+    result.deferred = (result.deferred ?? 0) + artifactDrain.deferred;
   }
 
   if (result.purged > 0 || result.failed > 0) {

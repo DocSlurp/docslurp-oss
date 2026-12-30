@@ -4226,6 +4226,10 @@ export const projectRunBriefAttempts = pgTable(
       .where(sql`${table.status} IN ('dispatched', 'ambiguous')`),
     index("project_run_brief_attempts_org_daily_idx").on(table.orgId, table.createdAt.desc()),
     check(
+      "project_run_brief_attempts_estimated_max_provider_cents_check",
+      sql`estimated_max_provider_cents >= (0)::numeric`,
+    ),
+    check(
       "project_run_brief_attempts_pass_kind_check",
       sql`pass_kind = ANY (ARRAY['initial'::text, 'settled'::text])`,
     ),
@@ -4233,5 +4237,34 @@ export const projectRunBriefAttempts = pgTable(
       "project_run_brief_attempts_status_check",
       sql`status = ANY (ARRAY['dispatched'::text, 'usage_recorded'::text, 'ambiguous'::text, 'failed'::text])`,
     ),
+  ],
+);
+
+export const runArtifactCleanupQueue = pgTable(
+  "run_artifact_cleanup_queue",
+  {
+    id: bigint({ mode: "number" }).primaryKey().generatedAlwaysAsIdentity().notNull(),
+    orgId: text("org_id").notNull(),
+    projectId: text("project_id").notNull(),
+    runId: text("run_id").notNull(),
+    storageBucket: text("storage_bucket").notNull(),
+    authorizedKeys: text("authorized_keys").array().notNull(),
+    pendingKeys: text("pending_keys").array().notNull(),
+    attempts: integer().default(0).notNull(),
+    lastError: text("last_error"),
+    notBefore: timestamp("not_before", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique("run_artifact_cleanup_queue_run_bucket_uniq").on(table.runId, table.storageBucket),
+    index("run_artifact_cleanup_queue_due_idx").on(table.notBefore.asc(), table.id.asc()),
+    check("run_artifact_cleanup_queue_org_id_check", sql`org_id <> ''::text`),
+    check("run_artifact_cleanup_queue_project_id_check", sql`project_id <> ''::text`),
+    check("run_artifact_cleanup_queue_run_id_check", sql`run_id <> ''::text`),
+    check("run_artifact_cleanup_queue_storage_bucket_check", sql`storage_bucket <> ''::text`),
+    check("run_artifact_cleanup_queue_authorized_keys_check", sql`cardinality(authorized_keys) > 0`),
+    check("run_artifact_cleanup_queue_pending_keys_check", sql`cardinality(pending_keys) > 0 AND pending_keys <@ authorized_keys`),
+    check("run_artifact_cleanup_queue_attempts_check", sql`attempts >= 0`),
   ],
 );

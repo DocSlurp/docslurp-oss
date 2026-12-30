@@ -680,7 +680,7 @@ export class Maintenance {
     const hasPages = await this.tableExists("document_pages");
     const hasVectorIndexes = await this.tableExists("vector_indexes");
     const hasUploadSessionFiles = await this.tableExists("upload_session_files");
-    const hasStorageCleanupQueue = await this.tableExists("storage_cleanup_queue");
+    const hasRunArtifactCleanupQueue = await this.tableExists("run_artifact_cleanup_queue");
 
     // Select eligible runs first with LIMIT before inspecting any artifact collections.
     const rows = await this.sql.unsafe<Array<{
@@ -729,8 +729,9 @@ export class Maintenance {
       // 3. Narrow document lock + shared bulk live-ownership resolver (`findLiveOwnedStorageKeys`).
       // 4. Revokes reads, withdraws brief, removes graph/derived rows, stamps `artifacts_purged_at = now()`
       //    (activating DB triggers blocking revival and purged source_key reuse), writes audit log, and
-      //    durably queues exact keys in `storage_cleanup_queue` for crash/error recovery.
-      let purged: { keys: string[]; queueRowId: string | null } | null = null;
+      //    durably queues DB-authorized keys in `run_artifact_cleanup_queue` for crash/error recovery
+      //    and temporary upload/creation holds.
+      let purged: { immediateKeys: string[]; deferredHoldKeys: string[]; queueRowId: string | null } | null = null;
       try {
         purged = await this.sql.begin(async (tx) => {
           const client = tx as unknown as Sql<Record<string, unknown>>;
@@ -788,18 +789,22 @@ export class Maintenance {
               if (typeof val === "string") artifactUris.add(val);
             }
           }
+          const docIds = docs.map((d) => d.id);
           const stageUris = await client<{ uri: string }[]>`
             select distinct uri from (
               select artifact_uri as uri from project_run_stage_states where run_id = ${row.run_id} and artifact_uri is not null
               union all
-              select artifact_uri as uri from document_run_stage_states where run_id = ${row.run_id} and artifact_uri is not null
+              select artifact_uri as uri from document_run_stage_states
+              where (run_id = ${row.run_id} or document_id = any(${client.array(docIds)}::text[]))
+                and artifact_uri is not null
             ) s
           `;
           for (const { uri } of stageUris) artifactUris.add(uri);
           const allArtifactRefUris = new Set<string>(artifactUris);
           if (hasArtifactRefs) {
             const refs = await client<{ uri: string }[]>`
-              select distinct uri from document_artifact_refs where run_id = ${row.run_id}
+              select distinct uri from document_artifact_refs
+              where run_id = ${row.run_id} or document_id = any(${client.array(docIds)}::text[])
             `;
             for (const { uri } of refs) allArtifactRefUris.add(uri);
           }
@@ -807,7 +812,7 @@ export class Maintenance {
           // Shared bulk live-ownership check across raw/parse keys, creation manifests, active upload sessions,
           // and derived artifact URIs (including detached surviving documents with `run_id IS NULL`).
           const candidateUriList = [...allArtifactRefUris];
-          const { protectedRawKeys, protectedArtifactUris } = await findLiveOwnedStorageKeys(client, {
+          const { durableProtectedKeys, temporaryHeldKeys } = await findLiveOwnedStorageKeys(client, {
             bucket: storage.bucket,
             rawKeys,
             artifactUris: candidateUriList,
@@ -816,21 +821,23 @@ export class Maintenance {
             hasArtifactRefs,
           });
 
-          const keys = new Set<string>();
+          const candidateKeys = new Set<string>();
           for (const rawKey of rawKeys) {
-            const norm = keyFromStorageUri(rawKey, storage.bucket);
-            if (norm && !protectedRawKeys.has(rawKey) && !protectedRawKeys.has(norm)) {
-              keys.add(norm);
-            }
+            const norm = keyFromStorageUri(rawKey.trim(), storage.bucket);
+            if (norm) candidateKeys.add(norm);
           }
           for (const uri of candidateUriList) {
-            if (protectedArtifactUris.has(uri)) continue;
-            const norm = keyFromStorageUri(uri, storage.bucket);
-            if (norm && !protectedRawKeys.has(norm)) {
-              keys.add(norm);
-            }
+            const norm = keyFromStorageUri(uri.trim(), storage.bucket);
+            if (norm) candidateKeys.add(norm);
           }
-          const deletableKeys = [...keys];
+          const immediateKeys: string[] = [];
+          const deferredHoldKeys: string[] = [];
+          for (const key of candidateKeys) {
+            if (durableProtectedKeys.has(key)) continue;
+            if (temporaryHeldKeys.has(key)) deferredHoldKeys.push(key);
+            else immediateKeys.push(key);
+          }
+          const manifestKeys = [...immediateKeys, ...deferredHoldKeys];
 
           // Revoke source reads, withdraw brief, drop graph & derived data, stamp `artifacts_purged_at`.
           await client`
@@ -843,7 +850,10 @@ export class Maintenance {
           if (hasKgNodes) {
             await this.removeRunGraphContributionsInTx(client, row.project_id, row.run_id);
           }
-          const unsharedArtifactUris = [...artifactUris].filter((u) => !protectedArtifactUris.has(u));
+          const unsharedArtifactUris = [...artifactUris].filter((u) => {
+            const norm = keyFromStorageUri(u.trim(), storage.bucket);
+            return !norm || (!durableProtectedKeys.has(norm) && !temporaryHeldKeys.has(norm));
+          });
           if (unsharedArtifactUris.length > 0 && hasEmbeddingReuseRefs) {
             await client`
               delete from embedding_reuse_refs
@@ -913,16 +923,18 @@ export class Maintenance {
               and execution_generation is not distinct from ${row.execution_generation}::text
           `;
           let queueRowId: string | null = null;
-          if (hasStorageCleanupQueue && deletableKeys.length > 0) {
+          if (hasRunArtifactCleanupQueue && row.org_id && manifestKeys.length > 0) {
             const [queued] = await client<{ id: string }[]>`
-              insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+              insert into run_artifact_cleanup_queue (
+                org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys, not_before
+              )
               values (
-                'artifact_keys',
                 ${row.org_id},
-                ${`retention:${row.run_id}`},
-                ${client.json({ runId: row.run_id, projectId: row.project_id } as never)}::jsonb,
-                ${client.array(deletableKeys)}::text[],
-                'artifact_retention',
+                ${row.project_id},
+                ${row.run_id},
+                ${storage.bucket},
+                ${client.array(manifestKeys)}::text[],
+                ${client.array(manifestKeys)}::text[],
                 now() + interval '5 minutes'
               )
               returning id::text
@@ -939,10 +951,11 @@ export class Maintenance {
             resourceId: row.run_id,
             metadata: {
               projectName: row.project_name,
-              deletedObjectCount: deletableKeys.length,
+              deletedObjectCount: immediateKeys.length,
+              deferredObjectCount: deferredHoldKeys.length,
             },
           });
-          return { keys: deletableKeys, queueRowId };
+          return { immediateKeys, deferredHoldKeys, queueRowId };
         });
       } catch (error) {
         if (this.isLockNotAvailable(error)) continue;
@@ -951,12 +964,24 @@ export class Maintenance {
       if (!purged) continue;
 
       // External storage deletion runs strictly AFTER commit (zero DB locks held).
-      // If it succeeds, remove the recovery row; if it throws or crashes, `drainStorageCleanupQueue`
-      // retries the exact key manifest durably after `not_before`.
-      if (purged.keys.length > 0) {
-        await storage.deleteKeys(purged.keys);
-        if (purged.queueRowId) {
-          await this.sql`delete from storage_cleanup_queue where id = ${purged.queueRowId}::bigint`;
+      // - If all immediate keys delete and no keys are temporarily held, remove the recovery row.
+      // - If temporary upload/creation holds remain, shrink `pending_keys` to the held subset so
+      //   `drainRunArtifactCleanupQueue` rechecks and deletes them once the hold clears.
+      // - If deletion throws or crashes, the full committed manifest stays queued for recovery.
+      if (purged.immediateKeys.length > 0) {
+        await storage.deleteKeys(purged.immediateKeys);
+      }
+      if (purged.queueRowId) {
+        if (purged.deferredHoldKeys.length === 0) {
+          await this.sql`delete from run_artifact_cleanup_queue where id = ${purged.queueRowId}::bigint`;
+        } else if (purged.immediateKeys.length > 0) {
+          await this.sql`
+            update run_artifact_cleanup_queue
+            set pending_keys = ${this.sql.array(purged.deferredHoldKeys)}::text[],
+                not_before = now() + interval '5 minutes',
+                updated_at = now()
+            where id = ${purged.queueRowId}::bigint
+          `;
         }
       }
       await this.notifySearchEligibilityChanged([row.project_id]);

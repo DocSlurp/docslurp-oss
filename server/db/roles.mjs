@@ -96,6 +96,7 @@ export const WORKER_TABLES = Object.freeze({
   upload_cleanup_owners: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts original-upload ownership verification" },
   summary_tree_jobs: { privileges: DML, evidence: "worker/src/summary-tree/backfill-job.ts" },
   storage_cleanup_queue: { privileges: DML, evidence: "worker/src/db/superseded-purge.ts drainStorageCleanupQueue; project_runs trigger" },
+  run_artifact_cleanup_queue: { privileges: DML, evidence: "worker/src/db/maintenance.ts purgeExpiredArtifacts; worker/src/db/superseded-purge.ts drainRunArtifactCleanupQueue (DB trigger enforces run-owned keys & immutable scope)" },
   upload_session_files: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts retained source keys" },
   upload_sessions: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts" },
   usage_attribution: { privileges: ["select"], evidence: "worker/src/db/store.ts budget alerts; page-base-fee.ts (view)" },

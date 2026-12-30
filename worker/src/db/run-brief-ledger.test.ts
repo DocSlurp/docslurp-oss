@@ -935,29 +935,80 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(deletedKeysB).toContain("u1/r_art_b/md/d_art_b.md");
     expect((await sql`select 1 from kg_document_state where document_id = 'd_art_a'`).length).toBe(0);
     // Recovery queue rows were cleaned up on success.
-    expect((await sql`select 1 from storage_cleanup_queue where kind = 'artifact_keys'`).length).toBe(0);
+    expect((await sql`select 1 from run_artifact_cleanup_queue`).length).toBe(0);
 
-    // 1b. Full reprocess copying an older purged v1 key while setting previous_version_id = v2 (different key)
-    //     and reused_from_document_id = NULL MUST still fail with 23514; runtime app role cannot clear artifacts_purged_at!
+    // 1b. Statement-level source_not_purged fence:
+    //     - Full reprocess copying older purged v1 key with previous_version_id = v2 & reused_from_document_id = NULL -> 23514
+    //     - s3:// URI form, leading/trailing whitespace, cross-project copy, UPDATE bypass, parse_source_key reuse,
+    //       and multi-row self-authorization -> ALL rejected with 23514!
+    //     - Runtime docslurp_app role cannot clear artifacts_purged_at or flip status on purged runs -> 55000!
     await expect(
       sql`
         insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, previous_version_id, reused_from_document_id)
         values ('d_full_reproc_v3', 'o1', 'u1', 'p_ret', 'r_live_copy', 'v3.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1, 'd_live_copy', null)
       `,
     ).rejects.toMatchObject({ code: "23514" });
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d_uri_bypass', 'o1', 'u1', 'p_ret', 'r_live_copy', 'u.pdf', 'application/pdf', 's3://b/u1/shared/same.pdf', 'queued', 1)
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d_ws_bypass', 'o1', 'u1', 'p_ret', 'r_live_copy', 'w.pdf', 'application/pdf', ' u1/shared/same.pdf ', 'queued', 1)
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d_xproj_bypass', 'o1', 'u1', 'p1', 'r1', 'x.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1)
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    const validParseSha = "a".repeat(64);
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, parse_source_key, parse_source_sha256, parse_source_scan_version, status, page_count)
+        values ('d_parse_bypass', 'o1', 'u1', 'p_ret', 'r_live_copy', 'p.pdf', 'application/pdf', 'u1/fresh/ok.pdf', 'u1/shared/same.pdf', ${validParseSha}, 1, 'queued', 1)
+      `,
+    ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/artifact-purged/) });
+    // Two rows in one INSERT cannot authorize each other!
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values
+          ('d_self_1', 'o1', 'u1', 'p_ret', 'r_live_copy', 's1.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1),
+          ('d_self_2', 'o1', 'u1', 'p_ret', 'r_live_copy', 's2.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1)
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    // UPDATE bypass blocked!
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d_upd_placeholder', 'o1', 'u1', 'p_ret', 'r_live_copy', 'ph.pdf', 'application/pdf', 'u1/fresh/placeholder.pdf', 'queued', 1)
+    `;
+    await expect(
+      sql`update documents set source_key = 'u1/shared/same.pdf' where id = 'd_upd_placeholder'`,
+    ).rejects.toMatchObject({ code: "23514" });
+
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_app`;
       await expect(
         tx.savepoint((sp) => sp`update project_runs set artifacts_purged_at = null, status = 'queued', execution_generation = 'g9' where id = 'r_art_a'`),
       ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set status = 'completed' where id = 'r_art_a'`),
+      ).rejects.toMatchObject({ code: "55000" });
     });
 
-    // 1c. Confirmed direct upload session does NOT retain expired raw key; detached surviving document (run_id IS NULL)
-    //     STILL protects both its raw key and active derived Markdown artifact!
+    // 1c. Confirmed direct upload session does NOT retain expired raw key;
+    //     detached surviving document (run_id IS NULL) protects raw + derived Markdown;
+    //     cross-org URI-form vs raw-key match protects org o2's live object;
+    //     recording-run derived ref for a surviving owner stays protected on first sweep!
     await sql`
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
       values
-        (100, 'r_art_confirmed', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 2, 'gc1', now() - interval '6 days', '{"d_detached_src:md":"s3://b/u1/r_art_confirmed/md/detached.md"}'::jsonb),
+        (100, 'r_art_confirmed', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 3, 'gc1', now() - interval '6 days', '{"d_detached_src:md":"s3://b/u1/r_art_confirmed/md/detached.md","d_live_copy:md":"s3://b/u1/r_art_confirmed/md/recorded-for-live.md"}'::jsonb),
         (100, 'r_temp_deleted', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gtd', now(), '{}'::jsonb)
     `;
     await sql`
@@ -973,11 +1024,15 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       values
         ('d_conf_1', 'o1', 'u1', 'p_ret', 'r_art_confirmed', 'sealed.pdf', 'application/pdf', 'u1/r_art_confirmed/raw/sealed.pdf', 'completed', 1),
         ('d_detached_src', 'o1', 'u1', 'p_ret', 'r_art_confirmed', 'det.pdf', 'application/pdf', 'u1/shared/detached.pdf', 'completed', 1),
+        ('d_uri_collision_exp', 'o1', 'u1', 'p_ret', 'r_art_confirmed', 'uri.pdf', 'application/pdf', 'u2/live/uri-stored.pdf', 'completed', 1),
+        ('d_uri_collision_live', 'o2', 'u2', 'p2', 'r_other', 'uri.pdf', 'application/pdf', 's3://b/u2/live/uri-stored.pdf', 'completed', 1),
         ('d_detached_live', 'o1', 'u1', 'p_ret', 'r_temp_deleted', 'det.pdf', 'application/pdf', 'u1/shared/detached.pdf', 'completed', 1)
     `;
+    // Note: project_runs trigger already creates the active document_artifact_refs row for d_live_copy:md recorded by r_art_confirmed!
     await sql`
       insert into document_artifact_refs(document_id, slot, uri, run_id, active)
       values ('d_detached_live', 'd_detached_live:md', 's3://b/u1/r_art_confirmed/md/detached.md', 'r_temp_deleted', true)
+      on conflict do nothing
     `;
     // Delete r_temp_deleted so d_detached_live survives with run_id = NULL!
     await sql`delete from project_runs where id = 'r_temp_deleted'`;
@@ -995,16 +1050,77 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(deletedConfirmed).toContain("u1/r_art_confirmed/raw/sealed.pdf");
     expect(deletedConfirmed).not.toContain("u1/shared/detached.pdf");
     expect(deletedConfirmed).not.toContain("u1/r_art_confirmed/md/detached.md");
+    expect(deletedConfirmed).not.toContain("u1/r_art_confirmed/md/recorded-for-live.md");
+    expect(deletedConfirmed).not.toContain("u2/live/uri-stored.pdf");
 
-    // 2. Transient storage error leaves durable `artifact_keys` row in `storage_cleanup_queue`.
-    //    If a derived URI becomes newly referenced before retry, recovery skips it while deleting the unshared raw key!
+    // 1d. Temporary upload hold (`ingesting` session) defers key in `run_artifact_cleanup_queue` instead of dropping it;
+    //     once session becomes `confirmed`, recovery deletes it cleanly!
     await sql`
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
-      values (100, 'r_art_err', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gerr', now() - interval '5 days', '{"d_art_err:txt":"s3://b/u1/r_art_err/txt/new.txt"}'::jsonb)
+      values (100, 'r_art_hold', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'ghold', now() - interval '6 days', '{"d_hold:md":"s3://b/u1/r_art_hold/md/hold.md"}'::jsonb)
+    `;
+    await sql`
+      insert into upload_sessions (id, org_id, user_id, project_id, status, expires_at)
+      values ('r_art_hold', 'o1', 'u1', 'p_ret', 'ingesting', now() + interval '1 day')
+    `;
+    await sql`
+      insert into upload_session_files (id, session_id, filename, mime_type, size_bytes, source_key, upload_mode, status)
+      values ('usf_hold_1', 'r_art_hold', 'hold.pdf', 'application/pdf', 100, 'u1/r_art_hold/raw/hold.pdf', 'single', 'completed')
     `;
     await sql`
       insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-      values ('d_art_err', 'o1', 'u1', 'p_ret', 'r_art_err', 'err.pdf', 'application/pdf', 'u1/r_art_err/raw/err.pdf', 'completed', 1)
+      values ('d_hold', 'o1', 'u1', 'p_ret', 'r_art_hold', 'hold.pdf', 'application/pdf', 'u1/r_art_hold/raw/hold.pdf', 'completed', 1)
+    `;
+    const deletedHoldFirst: string[] = [];
+    await (maintenanceA as unknown as {
+      purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
+    }).purgeExpiredArtifacts(
+      { bucket: "b", deleteKeys: async (keys) => { deletedHoldFirst.push(...keys); } },
+      1,
+    );
+    expect(deletedHoldFirst).toEqual(["u1/r_art_hold/md/hold.md"]);
+    const holdQueueRow = await sql<{ pending_keys: string[] }[]>`
+      select pending_keys from run_artifact_cleanup_queue where run_id = 'r_art_hold'
+    `;
+    expect(holdQueueRow).toEqual([{ pending_keys: ["u1/r_art_hold/raw/hold.pdf"] }]);
+    // Draining while still ingesting defers without consuming failure attempts.
+    await sql`update run_artifact_cleanup_queue set not_before = now() where run_id = 'r_art_hold'`;
+    const holdDeletedWhileIngesting: string[] = [];
+    const holdDrain1 = await drainStorageCleanupQueue(
+      sql as never,
+      { bucket: "b", deleteKeys: async (k) => { holdDeletedWhileIngesting.push(...k); }, listKeys: async () => ({ keys: [], nextContinuationToken: undefined }) },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(holdDeletedWhileIngesting).toEqual([]);
+    expect(holdDrain1.deferred).toBeGreaterThanOrEqual(1);
+    expect((await sql<{ attempts: number }[]>`select attempts from run_artifact_cleanup_queue where run_id = 'r_art_hold'`)[0]?.attempts).toBe(0);
+    // Confirm session -> drain now deletes the raw key and removes the queue row!
+    await sql`update upload_sessions set status = 'confirmed' where id = 'r_art_hold'`;
+    await sql`update run_artifact_cleanup_queue set not_before = now() where run_id = 'r_art_hold'`;
+    const holdDeletedAfterConfirm: string[] = [];
+    await drainStorageCleanupQueue(
+      sql as never,
+      { bucket: "b", deleteKeys: async (k) => { holdDeletedAfterConfirm.push(...k); }, listKeys: async () => ({ keys: [], nextContinuationToken: undefined }) },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(holdDeletedAfterConfirm).toEqual(["u1/r_art_hold/raw/hold.pdf"]);
+    expect(await sql`select 1 from run_artifact_cleanup_queue where run_id = 'r_art_hold'`).toEqual([]);
+
+    // 2. Transient storage error leaves durable DB-authorized row in `run_artifact_cleanup_queue`.
+    //    If a DETACHED surviving document (`run_id IS NULL`) holds a raw, parse, or derived reference before retry,
+    //    recovery MUST protect ALL of them while deleting only the unshared key!
+    //    Also verify `docslurp_worker` cannot forge cross-org keys or expand `pending_keys` in `run_artifact_cleanup_queue`.
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
+      values
+        (100, 'r_art_err', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gerr', now() - interval '5 days', '{"d_art_err:txt":"s3://b/u1/r_art_err/txt/new.txt"}'::jsonb),
+        (100, 'r_det_retry', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gdr', now(), '{}'::jsonb)
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, parse_source_key, parse_source_sha256, parse_source_scan_version, status, page_count)
+      values
+        ('d_art_err', 'o1', 'u1', 'p_ret', 'r_art_err', 'err.pdf', 'application/pdf', 'u1/r_art_err/raw/err.pdf', 'u1/r_art_err/parse/err.pdf', ${validParseSha}, 1, 'completed', 1),
+        ('d_det_retry', 'o1', 'u1', 'p_ret', 'r_det_retry', 'det-retry.pdf', 'application/pdf', 'u1/r_art_err/raw/shared-det.pdf', 'u1/r_art_err/parse/err.pdf', ${validParseSha}, 1, 'completed', 1)
     `;
     await expect(
       (maintenanceA as unknown as {
@@ -1014,17 +1130,42 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         1,
       ),
     ).rejects.toThrow(/transient S3 error/);
-    // Before retry, a surviving document acquires an active reference to the derived text URI.
+    // Before retry, d_det_retry acquires an active reference to the derived text URI, AND its run is deleted so d_det_retry becomes detached (`run_id IS NULL`)!
     await sql`
       insert into document_artifact_refs(document_id, slot, uri, run_id, active)
-      values ('d_live_copy', 'd_live_copy:txt', 's3://b/u1/r_art_err/txt/new.txt', 'r_live_copy', true)
+      values ('d_det_retry', 'd_det_retry:txt', 's3://b/u1/r_art_err/txt/new.txt', 'r_det_retry', true)
     `;
-    const queuedBeforeDrain = await sql<{ target: string; artifact_uris: string[] }[]>`
-      select target, artifact_uris from storage_cleanup_queue where kind = 'artifact_keys'
+    await sql`delete from project_runs where id = 'r_det_retry'`;
+
+    // Verify `docslurp_worker` cannot inject cross-org keys or mutate scope/pending_keys on `run_artifact_cleanup_queue`!
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into run_artifact_cleanup_queue (org_id, project_id, run_id, storage_bucket, authorized_keys, pending_keys)
+          values ('o1', 'p_ret', 'r_art_a', 'b', array['lancedb/o2/p2/vectors.lance'], array['lancedb/o2/p2/vectors.lance'])
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update run_artifact_cleanup_queue
+          set pending_keys = array['u1/r_art_err/raw/err.pdf', 'extracts/o2/secret.pdf']
+          where run_id = 'r_art_err'
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update run_artifact_cleanup_queue set org_id = 'o2' where run_id = 'r_art_err'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    const queuedBeforeDrain = await sql<{ run_id: string; pending_keys: string[] }[]>`
+      select run_id, pending_keys from run_artifact_cleanup_queue
     `;
     expect(queuedBeforeDrain).toHaveLength(1);
-    expect(queuedBeforeDrain[0]?.target).toBe("retention:r_art_err");
-    await sql`update storage_cleanup_queue set not_before = now() where kind = 'artifact_keys'`;
+    expect(queuedBeforeDrain[0]?.run_id).toBe("r_art_err");
+    await sql`update run_artifact_cleanup_queue set not_before = now() where run_id = 'r_art_err'`;
     const recovered: string[] = [];
     const drainRes = await drainStorageCleanupQueue(
       sql as never,
@@ -1037,11 +1178,12 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     );
     expect(drainRes.failed).toBe(0);
     expect(drainRes.purged).toBeGreaterThanOrEqual(1);
-    expect(await sql`select 1 from storage_cleanup_queue where kind = 'artifact_keys'`).toEqual([]);
+    expect(await sql`select 1 from run_artifact_cleanup_queue`).toEqual([]);
+    // Detached `d_det_retry` protected BOTH `u1/r_art_err/txt/new.txt` AND `u1/r_art_err/parse/err.pdf`!
     expect(recovered).toEqual(["u1/r_art_err/raw/err.pdf"]);
 
     // 3. Two-run batch in deleteExpiredRuns deletes BOTH runs cleanly with retention.run_deleted audit rows (no 23503!).
-    await sql`update project_runs set created_at = now() where id in ('r_art_a', 'r_art_b', 'r_art_confirmed', 'r_art_err')`;
+    await sql`update project_runs set created_at = now() where id in ('r_art_a', 'r_art_b', 'r_art_confirmed', 'r_art_hold', 'r_art_err')`;
     await (maintenanceA as unknown as { deleteExpiredRuns(batchSize: number): Promise<void> }).deleteExpiredRuns(2);
     const remaining = await sql<{ id: string }[]>`select id from project_runs where id in ('r_del1', 'r_del2')`;
     expect(remaining).toEqual([]);
@@ -1055,6 +1197,162 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       { run_id: null, resource_id: "r_del1", action: "retention.run_deleted" },
       { run_id: null, resource_id: "r_del2", action: "retention.run_deleted" },
     ]);
+  }, 60_000);
+
+  it("enforces finalized attempt immutability, non-negative costs, stats.withheldPages, and stage pii_basis integrity", async () => {
+    // 1. project_run_brief_attempts: negative cost rejected; finalized rows frozen; ambiguous reconciles cleanly under docslurp_app.
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_attempts (
+            attempt_id, run_id, org_id, project_id, execution_generation, pass_kind,
+            user_id, api_key_id, estimated_max_provider_cents, status
+          ) values (
+            '55555555-5555-4555-8555-555555555555', 'r_neg', 'o1', 'p1', 'g-neg', 'initial',
+            'u1', null, -1.0000, 'dispatched'
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+
+      // Existing '33333333-...' is finalized (`usage_recorded`): status downgrade, provider_request_id wipe, and updated_at bump all rejected (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_brief_attempts set status = 'failed'
+          where attempt_id = '33333333-3333-4333-8333-333333333333'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_brief_attempts set provider_request_id = null
+          where attempt_id = '33333333-3333-4333-8333-333333333333'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_brief_attempts set updated_at = updated_at + interval '1 second'
+          where attempt_id = '33333333-3333-4333-8333-333333333333'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Exact idempotent no-op retry succeeds!
+      await tx`
+        update project_run_brief_attempts
+        set status = status, provider_request_id = provider_request_id, updated_at = updated_at
+        where attempt_id = '33333333-3333-4333-8333-333333333333'
+      `;
+
+      // Insert an ambiguous attempt, verify it cannot regress to 'dispatched' or overwrite provider_request_id, then reconcile to 'usage_recorded'.
+      await tx`
+        insert into project_run_brief_attempts (
+          attempt_id, run_id, org_id, project_id, execution_generation, pass_kind,
+          user_id, api_key_id, estimated_max_provider_cents, status, provider_request_id
+        ) values (
+          '66666666-6666-4666-8666-666666666666', 'r_reconcile', 'o1', 'p1', 'g-rec', 'initial',
+          'u1', null, 0.2500, 'ambiguous', 'req_orig'
+        )
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_brief_attempts set status = 'dispatched'
+          where attempt_id = '66666666-6666-4666-8666-666666666666'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_run_brief_attempts set provider_request_id = 'req_other'
+          where attempt_id = '66666666-6666-4666-8666-666666666666'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await tx`
+        update project_run_brief_attempts set status = 'usage_recorded', updated_at = now()
+        where attempt_id = '66666666-6666-4666-8666-666666666666'
+      `;
+    });
+
+    // 2. stats.withheldPages check when withholding = 'pages', AND in-place pii_basis forgery blocked!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+      values (100, 'r_pii_b5', 'o1', 'u1', 'p1', 'upload', 'processing', 'page-index',
+              '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":["ssn"]}}'::jsonb, 1, 'gb5')
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata, pii_epoch)
+      values ('d_b5', 'o1', 'u1', 'p1', 'r_pii_b5', 'b5.pdf', 'application/pdf', 'u1/b5.pdf', 'processing', 2, '{}'::jsonb, 'tok-b5')
+    `;
+    await sql`
+      insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values ('d_b5-p1', 'd_b5', 'r_pii_b5', 'u1', 1, 'SSN 123-45-6789 confidential', 6)
+    `;
+    await sql`
+      insert into project_run_briefs(run_id, org_id, project_id, execution_generation, enrolled)
+      values ('r_pii_b5', 'o1', 'p1', 'gb5', true)
+    `;
+    await sql`
+      insert into document_run_stage_states(run_id, document_id, stage_name, status, attempts, attempt_token, stats)
+      values
+        ('r_pii_b5', 'd_b5', 'pii-detect', 'completed', 1, 'tok-b5',
+         '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"pages","withheldPages":[1]}'::jsonb),
+        ('r_pii_b5', 'd_b5', 'page-index', 'processing', 1, 'tok-pi', '{}'::jsonb)
+    `;
+    const fpB5 = runBriefPiiPolicyFingerprint({ enabled: true, action: "block_indexing", patterns: ["ssn"] });
+    const shaB5 = runBriefTextSha256("SSN 123-45-6789 confidential");
+    await sql`
+      insert into document_pages(id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values ('d_b5-p2', 'd_b5', 'r_pii_b5', 'u1', 2, 'MVIDIA shipping schedule clean page 2', 7)
+    `;
+    const shaB5p2 = runBriefTextSha256("MVIDIA shipping schedule clean page 2");
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // (a) Cannot mutate page-index pii_basis in place without starting a new attempt!
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states set pii_basis = 'tok-b5'
+          where run_id = 'r_pii_b5' and document_id = 'd_b5' and stage_name = 'page-index'
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/pii_basis/) });
+      // (b) Even after a fresh page-index attempt with valid pii_basis, page 1 listed in stats.withheldPages is rejected!
+      await tx`
+        update document_run_stage_states
+        set attempts = attempts + 1, attempt_token = 'tok-pi-2', pii_basis = 'tok-b5'
+        where run_id = 'r_pii_b5' and document_id = 'd_b5' and stage_name = 'page-index'
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r_pii_b5', 'gb5', 'd_b5', 1, 'd_b5-p1', 1,
+            ${shaB5}, 0, ${fpB5}, '{"mode":"pii-detect","scanToken":"tok-b5","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/pii-detect proof/) });
+    });
+    // (c) With corroborating documents.metadata.pii.scope = 'pages', page 1 STILL fails while clean page 2 succeeds!
+    await sql`update documents set metadata = '{"pii":{"scope":"pages","withheldPages":[1]}}'::jsonb where id = 'd_b5'`;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r_pii_b5', 'gb5', 'd_b5', 1, 'd_b5-p1', 1,
+            ${shaB5}, 0, ${fpB5}, '{"mode":"pii-detect","scanToken":"tok-b5","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      await tx`
+        insert into project_run_brief_candidates (
+          run_id, execution_generation, document_id, slot, page_id, page_number,
+          text_sha256, materialization_generation, policy_fingerprint, pii_proof
+        ) values (
+          'r_pii_b5', 'gb5', 'd_b5', 1, 'd_b5-p2', 2,
+          ${shaB5p2}, 0, ${fpB5}, '{"mode":"pii-detect","scanToken":"tok-b5","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+        )
+      `;
+    });
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {
