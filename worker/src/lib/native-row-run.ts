@@ -138,7 +138,7 @@ export function splitProseTail(tail: Rows, second: Rows): Rows[] | undefined {
       // packed cell. Never detach a second set of structured columns.
       const finalCell = row.cells.filter(c => c.t.trim()).at(-1);
       if (!n || !finalCell || line.length === n || line.length - n > terms(finalCell.t).length ||
-          line.slice(n).some(w => /\p{Sc}/u.test(w))) break;
+          line.slice(n).some(w => /[\p{Sc}\p{N}%]|^[A-Z]{3}$/u.test(w))) break;
       rest.push({ head: false, cells: [{ t: line.slice(n).join(" "), h: false, rs: 1, cs: 1 }] });
     }
     if (cursor === expected.length && rest.length === tail.length - i &&

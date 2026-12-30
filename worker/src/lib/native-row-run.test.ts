@@ -80,3 +80,11 @@ it("separates a headerless price grid from adjacent dispatch instructions", () =
   const packed = rows.map(r => row(false, r.cells.map(c => c.t).join(" ") + " Ship only on next dispatch"));
   expect(splitProseTail(packed,rows)?.[0]).toEqual(rows);
 });
+
+it("keeps numeric, currency and percentage suffixes attached to their items", () => {
+  const read = [row(false,"Jacket","32"),row(false,"Coat","44"),row(false,"Vest","51")];
+  for (const suffix of ["USD 900 per unit", "900 per unit", "EUR each per shipment", "discount ５% per item"]) {
+    const packed = read.map(r => row(false,...r.cells.map(c => c.t), "", suffix));
+    expect(splitProseTail(packed, read)).toBeUndefined();
+  }
+});
