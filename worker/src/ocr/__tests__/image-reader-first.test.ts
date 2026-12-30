@@ -10,8 +10,10 @@ import {
 import type { ProjectRun } from "../../models.js";
 import { WorkflowState } from "../../pipeline/pipeline.js";
 import { CommandTeardownError } from "../../sandbox/teardown.js";
+import { RunPolicyError } from "../../lib/document-failure.js";
+import { UnfundedPagesError } from "../../pipeline/page-basis.js";
 import { fakeOcrRunner, pngHeader } from "../../test/fake-ocr.js";
-import { OcrDeterministicFailure, OcrInfrastructureError } from "../mode.js";
+import { OcrDeterministicFailure, OcrInfrastructureError, OcrRefusedError } from "../mode.js";
 import { assertOcrPageReaderConfiguration } from "../page-reader-mode.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
 import { resetPageReaderWarmForTest } from "../page-reader-warm.js";
@@ -164,6 +166,9 @@ describe("Auto images, reader first", () => {
     ["returns a malformed reply", { read: async () => ({ results: [{ key: "other", status: "read", markdown: "x" }], usage: [] }) as never }, 2],
     ["times out", { read: async () => { throw new Error("deadline"); } }, 2],
     ["refuses the job locally", { read: async () => { throw Object.assign(new Error("refused"), { ocrRefused: true }); } }, 1],
+    ["returns a per-page refusal", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "refused" as const })), usage: [] }) }, 1],
+    ["returns oversized", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "oversized" as const })), usage: [] }) }, 1],
+    ["returns invalid", { read: async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "failed" as const, reason: "invalid" as const })), usage: [] }) }, 1],
   ];
   it.each(failures)("reads the image with the recogniser once when the reader %s", async (_label, options, expectedCalls) => {
     const run = setup(options);
@@ -195,6 +200,22 @@ describe("Auto images, reader first", () => {
     expect(run.read).toHaveBeenCalledTimes(2);
     expect(result.pages).toEqual([expect.objectContaining({ pageNumber: 1, text: READ, reader: "page-reader:scan-reader" })]);
     expect(run.charges()).toHaveLength(1);
+  });
+
+  it("propagates policy, funding, OCR refusal, and teardown errors from the reader without retry or recogniser fallback", async () => {
+    for (const terminal of [
+      new RunPolicyError("cost cap reached"),
+      new UnfundedPagesError("unfunded", true, 0, 1),
+      new OcrRefusedError("refused", "policy"),
+      new CommandTeardownError("stuck", {} as never),
+    ]) {
+      resetExtractorPluginsForTest();
+      const run = setup({ read: async () => { throw terminal; } });
+      await expect(ocrDocument(run.input)).rejects.toBe(terminal);
+      expect(run.read).toHaveBeenCalledOnce();
+      expect(run.passes()).toEqual(["render"]);
+      expect(run.charges()).toEqual([]);
+    }
   });
 
   it("charges once when the reader's own charge fails after its text was applied", async () => {

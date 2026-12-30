@@ -325,7 +325,7 @@ export function leakedTextTableRegion(page: DopplerPageFacts, pageText: string):
 
 // ── Scanned pages: table evidence from the OCR text ──
 
-const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%,;]{0,2}$/u;
+const NUMERIC_TOKEN = /^(?:\([\-+−$€£¥]?\d[\d.,:/%]*[;)]?|[+\-−$€£¥]?\d[\d.,:/%]*%?\)?)$/u;
 
 /**
  * Whether OCR text reads like a table flattened into lines: within any six consecutive non-empty lines, at least three
@@ -333,8 +333,9 @@ const NUMERIC_TOKEN = /^[(\-+−$€£¥]?\d[\d.,:/%]*[)%,;]{0,2}$/u;
  * heading inside the table may sit between them). Prose rarely packs rows of figures that densely; a table of figures does.
  */
 export function ocrTextHasTableRun(text: string, minRows = 3, window = 6, numericTail = false): boolean {
+  const bounded = text.length > MAX_COMPARED_CHARS ? text.slice(0, MAX_COMPARED_CHARS) : text;
   const rows: boolean[] = [];
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of bounded.split(/\r?\n/)) {
     const tokens = line.trim().split(/\s+/).filter(Boolean);
     if (!tokens.length) continue;
     const numbers = (numericTail ? tokens.slice(-2) : tokens).filter((token) => NUMERIC_TOKEN.test(token)).length;
@@ -690,8 +691,10 @@ export function ocrSupportsTable(pageText: string, table: string): boolean {
   return size > 0 && sharedTokens(cells, bag(tokens(pageText))) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
 }
 
-/** Non-blank lines either side of a removed text-layer table checked for the text layer's leftovers of it. */
-export const TEXT_TABLE_ADJACENT_LINES = 24;
+/** Non-blank lines either side of a removed text-layer table checked at TEXT_TABLE_LEFTOVER_MIN_SHARE. */
+export const TEXT_TABLE_ADJACENT_LINES = 3;
+/** Extended non-blank lines either side checked only when 100% of a line's tokens are unused read-table tokens (zero lost prose). */
+export const TEXT_TABLE_EXTENDED_ADJACENT_LINES = 24;
 
 /** A line next to a removed table goes when at least this share of its tokens are read-table tokens not yet accounted for. */
 export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;
@@ -1001,12 +1004,12 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       else unused.delete(token);
     }
   }
-  const leftover = (line: string): boolean => {
+  const leftover = (line: string, minShare: number): boolean => {
     if (/<table\b|^\s*\|/i.test(line)) return false;
     const list = tokens(line);
     if (list.length < 2) return false;
     const counts = bag(list);
-    if (sharedTokens(counts, unused) / list.length < TEXT_TABLE_LEFTOVER_MIN_SHARE) return false;
+    if (sharedTokens(counts, unused) / list.length < minShare) return false;
     for (const [token, count] of counts) {
       const left = (unused.get(token) ?? 0) - count;
       if (left > 0) unused.set(token, left);
@@ -1015,6 +1018,8 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
     return true;
   };
   // Drop leftover lines from one end of a piece of text between tables, walking outward from the table.
+  // Lines 1..TEXT_TABLE_ADJACENT_LINES allow minor OCR drift (TEXT_TABLE_LEFTOVER_MIN_SHARE); lines 4..24
+  // require 100% exact token coverage so no adjacent prose word can ever be dropped.
   const trim = (piece: string, fromEnd: boolean): string => {
     const lines = piece.split("\n");
     const order = fromEnd ? lines.map((_line, index) => lines.length - 1 - index) : lines.map((_line, index) => index);
@@ -1022,7 +1027,10 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
     let seen = 0;
     for (const index of order) {
       if (!lines[index]!.trim()) continue;
-      if (seen++ >= TEXT_TABLE_ADJACENT_LINES || !leftover(lines[index]!)) break;
+      seen += 1;
+      if (seen > TEXT_TABLE_EXTENDED_ADJACENT_LINES) break;
+      const minShare = seen <= TEXT_TABLE_ADJACENT_LINES ? TEXT_TABLE_LEFTOVER_MIN_SHARE : 1;
+      if (!leftover(lines[index]!, minShare)) break;
       drop.add(index);
     }
     return drop.size ? lines.filter((_line, index) => !drop.has(index)).join("\n") : piece;

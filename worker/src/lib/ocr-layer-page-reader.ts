@@ -136,11 +136,11 @@ const MAX_OCR_LAYER_SCAN_CHARS = 65_536;
 // Algebraic equation: requires an actual mathematical operator, script, non-ASCII relation, or parenthesized/multi-term
 // expression on one side (so plain key-value assignments like "a = 10 and b = 20" never trigger).
 const OCR_LAYER_ALGEBRA_EQ = /(?:^|[\s(,;])(?:[a-zA-Z](?:[\^_]\w+|\d)?|\d+(?:\.\d+)?|[)\]}])[ \t]*(?:(?:[+−\-–—*/^_][ \t]*[a-zA-Z0-9(\[{][^=\n]{0,24}[=≠≤≥≈±])|(?:[≠≤≥≈±][ \t]*[-+−–—]?[a-zA-Z0-9(\[{])|(?:=[ \t]*[-+−–—]?[a-zA-Z0-9(\[{][^\n]{0,24}[+−\-–—*/^_][ \t]*[a-zA-Z0-9(\[{]))/g;
-const PROSE_WORD_IN_EQ = /\b(?!(?:sin|cos|tan|cot|sec|csc|log|ln|lim|exp|mod|max|min|det|dim)\b)[a-zA-Z]{3,}\b|\b\d{4}-\d{2}-\d{1,2}\b/i;
+const PROSE_WORD_IN_EQ = /\b(?!(?:sin|cos|tan|cot|sec|csc|log|ln|lim|exp|mod|max|min|det|dim)\b)[a-zA-Z]{3,}\b|\b\d{4}-\d{2}-\d{1,2}\b|\b\d+[ \t]*[–—][ \t]*\d+[ \t]*=/i;
 const OCR_LAYER_MATH_NOTATION = /\b(?:sin|cos|tan|cot|sec|csc|log|ln|lim)\s*\(|\b(?:integral|derivative|polynomial|determinant|quadratic|differential|trigonometric|logarithm)\b|[∑∫√∂∇∏±×÷∞≤≥≠≈∈⊂α-ωΑ-Ω]/iu;
 const OCR_LAYER_ALGEBRA_VAR = /\b(?:[fFgGpP]\([a-zA-Z]\)|[a-zA-Z][ \t]*[+−–—][ \t]*[a-zA-Z])\b/g;
 const OCR_LAYER_EXERCISE_LINE = /(?:^|\n)[ \t]*(?:§[ \t]*\d+|Ex\.[ \t]*\d+|\d+\.[ \t]+[a-zA-Z0-9(\[+−=]{1,40})/g;
-const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?!~£%*^`|][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]/g;
+const OCR_LAYER_CORRUPT_TOKEN = /[a-zA-Z][?!~£%*^`][a-zA-Z0-9]|[a-zA-Z]\(\)[a-zA-Z]/g;
 
 /** Strip URLs and email tokens in strictly linear O(N) time without overlapping regexes. */
 function stripUrlsAndEmails(text: string): string {
@@ -160,7 +160,7 @@ function stripUrlsAndEmails(text: string): string {
     while (j < text.length && text.charCodeAt(j) > 32) j += 1;
     const token = text.slice(i, j);
     const lower = token.toLowerCase();
-    const isUrl = lower.startsWith("http://") || lower.startsWith("https://");
+    const isUrl = lower.includes("http://") || lower.includes("https://");
     const at = token.indexOf("@");
     const isEmail = at > 0 && at < token.length - 2 && token.indexOf(".", at + 1) > at + 1;
     out.push(isUrl || isEmail ? " " : token);

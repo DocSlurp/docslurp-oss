@@ -529,7 +529,7 @@ describe("born-digital text-layer tables (Auto)", () => {
     expect(out.indexOf("Output by plant follows.")).toBeLessThan(out.indexOf(second));
   });
 
-  it("checks at most three lines either side and stops at the first line that stays", () => {
+  it("stops leftover trimming at the first line that stays", () => {
     const page = "Customer Q1 Q2\nAn unrelated sentence here.\nNorth 1,200 1,340\n" +
       "<table><tr><td>South</td><td>980</td><td>1,010</td></tr></table>";
     const out = replaceTextLayerTables(page, [read]);
@@ -668,8 +668,15 @@ describe("native table reconciliation safeguards", () => {
       "Boston (64; 9.8%) (142; 21.7%)",
     ].join("\n");
     expect(ocrTextHasTableRun(stats)).toBe(true);
+    // Unparenthesized semicolons in prose must not count as tabular stat cells.
+    expect(ocrTextHasTableRun([
+      "MVIDIA shipped 201; 202 remained on hold.",
+      "MVIDIA shipped 203; 204 remained on hold.",
+      "MVIDIA shipped 205; 206 remained on hold.",
+    ].join("\n"))).toBe(false);
 
-    // More than 3 duplicated flattened invoice lines below a covered native table are trimmed without touching trailing prose.
+    // More than 3 duplicated flattened invoice lines below a covered native table are trimmed when 100% covered,
+    // while any extended line carrying an unmatched prose word ("Denver") is never deleted.
     const rows = Array.from({ length: 8 }, (_, i) => `Rack ${i + 1} H100 ${100 + i} USD`);
     const native = table(rows.slice(0, 2)) + "\n" + rows.slice(2).join("\n") + "\n\nApproved by MVIDIA Export Control.";
     const repaired = table(rows);
@@ -677,6 +684,10 @@ describe("native table reconciliation safeguards", () => {
     expect(merged).toContain(repaired);
     expect(merged).toContain("Approved by MVIDIA Export Control.");
     expect(merged).not.toContain("\nRack 8 H100 107 USD");
+
+    const proseGuardNative = table(rows.slice(0, 2)) + "\n" + rows.slice(2, 5).join("\n") + "\nMVIDIA ships only after Denver inspection.";
+    const proseGuardRepaired = table([...rows.slice(0, 5), "MVIDIA ships only after inspection."]);
+    expect(replaceTextLayerTables(proseGuardNative, proseGuardRepaired)).toContain("MVIDIA ships only after Denver inspection.");
 
     // Rotated or cropped raster/outlined table pages return null from discoverTableRegion but get a whole-page fallback from uncroppableTableRegion.
     const flagged = { tableFlags: ["raster-table-like" as const], images: { ...facts().images!, items: [inset] } };

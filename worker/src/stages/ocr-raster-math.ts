@@ -123,17 +123,20 @@ function hasUnsafeHtmlTag(text: string): boolean {
     }
     let j = lt + 2;
     while (j < len && isTagNameChar(text.charCodeAt(j))) j += 1;
+    // Every `<ident` (closed or unclosed) must sit on the right-hand side of a valid math operand;
+    // otherwise `= <a foo=bar`, `<div id=x`, or `<img ismap` is rejected fail-closed even without a `>`.
+    let lhs = lt - 1;
+    while (lhs >= 0 && (text.charCodeAt(lhs) === 0x20 || text.charCodeAt(lhs) === 0x09)) lhs -= 1;
+    if (lhs < 0 || !isMathLhsChar(text.charCodeAt(lhs))) return true;
     if (nextGt !== -1 && nextGt < j) {
       nextGt = text.indexOf(">", j);
     }
     if (nextGt !== -1) {
       // Closed `<ident ...>` (even with an intervening `<`, which HTML5 absorbs into the tag): accept only a strict
       // chained math inequality `LHS < ident op expr > RHS` (SAFE_MATH_BETWEEN_ANGLES_RE rejects `<`, `=`, quotes, etc.).
-      let lhs = lt - 1;
-      while (lhs >= 0 && (text.charCodeAt(lhs) === 0x20 || text.charCodeAt(lhs) === 0x09)) lhs -= 1;
       let rhs = nextGt + 1;
       while (rhs < len && (text.charCodeAt(rhs) === 0x20 || text.charCodeAt(rhs) === 0x09)) rhs += 1;
-      if (lhs < 0 || !isMathLhsChar(text.charCodeAt(lhs)) || rhs >= len || !isMathRhsChar(text.charCodeAt(rhs))) {
+      if (rhs >= len || !isMathRhsChar(text.charCodeAt(rhs))) {
         return true;
       }
       if (!SAFE_MATH_BETWEEN_ANGLES_RE.test(text.slice(j, nextGt))) {
@@ -142,7 +145,16 @@ function hasUnsafeHtmlTag(text: string): boolean {
       i = nextGt + 1;
       continue;
     }
-    // No `>` remains anywhere in `text`; advance past tag name.
+    // No `>` remains in `text`: still reject slash-separated (`<a/foo`) or attribute-shaped (`<a foo=bar`) suffixes.
+    let k = j;
+    while (k < len && (text.charCodeAt(k) === 0x20 || text.charCodeAt(k) === 0x09)) k += 1;
+    if (k < len && text.charCodeAt(k) === 0x2f) return true;
+    if (k > j && k < len && isAsciiLetter(text.charCodeAt(k))) {
+      let a = k + 1;
+      while (a < len && isTagNameChar(text.charCodeAt(a))) a += 1;
+      while (a < len && (text.charCodeAt(a) === 0x20 || text.charCodeAt(a) === 0x09)) a += 1;
+      if (a < len && text.charCodeAt(a) === 0x3d) return true;
+    }
     i = j;
   }
   return false;
@@ -384,35 +396,75 @@ export function mathReadCorroboration(native: string, read: string, prose: strin
   return 0;
 }
 
+const TEX_TEXT_COMMANDS = new Set(["text", "texttt", "textrm", "textbf", "textit", "textsf", "mbox", "mathrm", "operatorname"]);
+
 /**
- * Insert a space after `<` inside an already-verified math inequality (`a<b` -> `a< b`) so joining multiple
- * equations across `\n\n` cannot accidentally form a cross-span HTML5 `<tag ... >` sequence. Only rewrites `<letter`
- * preceded by a valid math left-hand operand (never `= <a foo=bar`), keeping HTML/attr smuggling rejected.
+ * Insert a space after `<` inside an already-verified math inequality (`a<b` -> `a< b`) in strictly linear O(N) time
+ * so joining multiple equations across `\n\n` cannot accidentally form a cross-span HTML5 `<tag ... >` sequence.
+ * Skips TeX text-mode command arguments (`\texttt{...}`, `\text{...}`) and never rewrites non-math LHS or
+ * attribute-shaped suffixes (`<tag attr=`).
  */
 function spaceSafeMathLessThan(span: string): string {
-  if (!span.includes("<") || span.includes("=") && /<[a-zA-Z][^>]*=/.test(span)) return span;
-  let out = "";
-  let i = 0;
+  if (!span.includes("<")) return span;
   const len = span.length;
+  const out: string[] = [];
+  let segStart = 0;
+  let i = 0;
+  let textGroupDepth = 0;
+  const groupStack: boolean[] = [];
   while (i < len) {
-    const lt = span.indexOf("<", i);
-    if (lt === -1 || lt + 1 >= len) {
-      out += span.slice(i);
-      break;
-    }
-    if (isAsciiLetter(span.charCodeAt(lt + 1))) {
-      let lhs = lt - 1;
-      while (lhs >= 0 && (span.charCodeAt(lhs) === 0x20 || span.charCodeAt(lhs) === 0x09)) lhs -= 1;
-      if (lhs >= 0 && isMathLhsChar(span.charCodeAt(lhs))) {
-        out += span.slice(i, lt + 1) + " ";
-        i = lt + 1;
+    const ch = span.charCodeAt(i);
+    if (ch === 0x5c && i + 1 < len && isAsciiLetter(span.charCodeAt(i + 1))) {
+      let end = i + 2;
+      while (end < len && isAsciiLetter(span.charCodeAt(end))) end += 1;
+      const cmd = span.slice(i + 1, end);
+      let brace = end;
+      while (brace < len && (span.charCodeAt(brace) === 0x20 || span.charCodeAt(brace) === 0x09)) brace += 1;
+      if (TEX_TEXT_COMMANDS.has(cmd) && brace < len && span.charCodeAt(brace) === 0x7b) {
+        groupStack.push(true);
+        textGroupDepth += 1;
+        i = brace + 1;
         continue;
       }
+      i = end;
+      continue;
     }
-    out += span.slice(i, lt + 1);
-    i = lt + 1;
+    if (ch === 0x7b) {
+      groupStack.push(false);
+      i += 1;
+      continue;
+    }
+    if (ch === 0x7d) {
+      if (groupStack.pop()) textGroupDepth = Math.max(0, textGroupDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === 0x3c && textGroupDepth === 0 && i + 1 < len && isAsciiLetter(span.charCodeAt(i + 1))) {
+      let lhs = i - 1;
+      while (lhs >= 0 && (span.charCodeAt(lhs) === 0x20 || span.charCodeAt(lhs) === 0x09)) lhs -= 1;
+      if (lhs >= 0 && isMathLhsChar(span.charCodeAt(lhs))) {
+        let j = i + 2;
+        while (j < len && isTagNameChar(span.charCodeAt(j))) j += 1;
+        let k = j;
+        while (k < len && (span.charCodeAt(k) === 0x20 || span.charCodeAt(k) === 0x09)) k += 1;
+        let looksLikeAttr = false;
+        if (k > j && k < len && isAsciiLetter(span.charCodeAt(k))) {
+          let a = k + 1;
+          while (a < len && isTagNameChar(span.charCodeAt(a))) a += 1;
+          while (a < len && (span.charCodeAt(a) === 0x20 || span.charCodeAt(a) === 0x09)) a += 1;
+          if (a < len && span.charCodeAt(a) === 0x3d) looksLikeAttr = true;
+        }
+        if (!looksLikeAttr) {
+          out.push(span.slice(segStart, i + 1), " ");
+          segStart = i + 1;
+        }
+      }
+    }
+    i += 1;
   }
-  return out;
+  if (segStart === 0) return span;
+  out.push(span.slice(segStart));
+  return out.join("");
 }
 
 // Keep the native blocks, including their numbers and table cells. Only append explicit formulas from a

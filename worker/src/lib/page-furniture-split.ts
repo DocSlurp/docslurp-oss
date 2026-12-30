@@ -115,8 +115,8 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
   /^isbn\b/iu,
   /^\[?single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?\]?$/iu,
   /\bauthor manuscript\b.{0,40}\bavailable in pmc\b/iu,
-  /^patent application publication\b[^\n]{0,120}\bsheet\s+\d{1,4}\s+of\s+\d{1,4}\b/iu,
-  /^us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d\b/iu,
+  /^patent application publication\b[^\n]{0,80}\bsheet\s+\d{1,4}\s+of\s+\d{1,4}(?:\s+us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d)?$/iu,
+  /^us\s+(?:19|20)\d{2}\/\d{6,8}\s+[a-z]\d(?:\s*\(\d{2}\))?$/iu,
   /^dieses dokument ist nur für den persönlichen gebrauch\b/iu,
   /^ce document est réservé à un usage personnel\b/iu,
   /^\[\s*doi\s*:\s*10\.\d{4,9}\/\S+\s*\]$/iu,
@@ -124,8 +124,8 @@ const ATTRIBUTION_ANY_EDGE: readonly RegExp[] = [
 const INTERIOR_WATERMARK = /^\[?(?:downloaded from\s+(?:https?:\/\/|www\.|[a-z0-9.-]+\.[a-z]{2,}(?:\/|\b))[^\n]{0,140}\b(?:on|at)\s+\d[^\n]{0,80}|single[- ]user licen[cs]e only\.?(?:\s+copying and networking prohibited\.?)?)\]?$/iu;
 /** Bottom edge only: alone at a page's top these are as often a citation or a cover line as furniture. */
 const ATTRIBUTION_BOTTOM: readonly RegExp[] = [
-  /^(?:[A-Z]{2,10}\s+)?(?:vol\.?|volume)\s*\d{1,4}\s*[,.;•·]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}\b/iu,
-  /^v\.\s*\d{1,4}\s*,\s*n\.\s*\d{1,4}\s*\((?:19|20)\d{2}\)/iu,
+  /^(?:[A-Z]{2,10}\s+)?(?:vol\.?|volume)\s*\d{1,4}\s*[,.;•·]?\s*(?:no\.?|nr\.?|num\.?|number|issue|iss\.?)\s*\d{1,4}(?:\s*[,.;•·(]\s*(?:(?:19|20)\d{2}|[A-Za-z]{3,9}\.?\s+(?:19|20)\d{2})\)?)?$/iu,
+  /^v\.\s*\d{1,4}\s*,\s*n\.\s*\d{1,4}\s*\((?:19|20)\d{2}\)$/iu,
   /^\[?(?:doi\s*:?\s*|https?:\/\/(?:dx\.)?doi\.org\/)10\.\d{4,9}\/\S+\]?$/iu,
   /\ball rights reserved\.?$/iu,
 ];
@@ -218,10 +218,14 @@ function unwrapMarkdownLinks(raw: string): string {
   let out = "";
   let pos = 0;
   while (pos < raw.length) {
-    const open = raw.indexOf("[", pos);
-    if (open === -1) { out += raw.slice(pos); break; }
-    const mid = raw.indexOf("](", open + 1);
+    const mid = raw.indexOf("](", pos);
     if (mid === -1) { out += raw.slice(pos); break; }
+    const open = raw.lastIndexOf("[", mid - 1);
+    if (open < pos || raw.indexOf("]", open + 1) !== mid) {
+      out += raw.slice(pos, mid + 2);
+      pos = mid + 2;
+      continue;
+    }
     const close = raw.indexOf(")", mid + 2);
     if (close === -1) { out += raw.slice(pos); break; }
     out += raw.slice(pos, open) + raw.slice(open + 1, mid);
@@ -683,7 +687,9 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
   // A single page cannot establish repetition. Require isolated, small line(s) near the physical edge
   // whose furnitureKey covers 100% of the candidate line (zero leftover body characters), while protecting
   // identifiers, footnotes, legal clauses, figures (except bare page numbers) and prose sentences.
-  const margins = pages.length === 1 ? [...(options.margins ?? [])] : [];
+  const margins = pages.length === 1
+    ? (options.margins ?? []).slice(0, MAX_FURNITURE_LINES_PER_PAGE).map((m) => ({ m, key: furnitureKey(m.text.normalize("NFKC")) }))
+    : [];
   function isQualifiedMargin(m: MarginHint, edge: DopplerFurnitureEdge, maxSizeOverride?: number): boolean {
     if (m.page !== 1 || m.edge !== edge) return false;
     const inPrimary = edge === "top" ? m.y1 <= 0.1 : m.y0 >= 0.9;
@@ -717,9 +723,9 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
     if (!targetKey) return false;
     const pool: Array<{ idx: number; key: string }> = [];
     for (let idx = 0; idx < margins.length; idx += 1) {
-      const m = margins[idx]!;
-      if (!isQualifiedMargin(m, edge, opts.maxSizeRatio)) continue;
-      const mKey = furnitureKey(m.text.normalize("NFKC"));
+      const entry = margins[idx]!;
+      if (!isQualifiedMargin(entry.m, edge, opts.maxSizeRatio)) continue;
+      const mKey = entry.key;
       if (!mKey) continue;
       if (mKey === targetKey) {
         margins.splice(idx, 1);
@@ -730,21 +736,34 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
       }
     }
     if (pool.length < 2) return false;
-    // Bounded exact-cover DFS (at most 8 hints/page, depth <= 4): consumes 100% of targetKey with zero body residue.
+    // Quick length upper-bound: at most 4 hints may participate, so reject immediately if the top 4 cannot reach targetKey.
+    const maxCover = pool.map((item) => item.key.length).sort((a, b) => b - a).slice(0, 4).reduce((sum, n) => sum + n, 0);
+    if (maxCover < targetKey.length) return false;
+    // Bounded exact-cover DFS (at most 8 hints/page, depth <= 4) with per-depth key dedup and (offset, mask) memoization
+    // so repeated identical hints stay O(1) instead of exploring permutations.
     const used: number[] = [];
-    const dfs = (offset: number, depth: number): boolean => {
+    const failedStates = new Set<number>();
+    const dfs = (offset: number, depth: number, mask: number): boolean => {
       if (offset === targetKey.length) return used.length >= 2;
       if (depth >= 4) return false;
-      for (const item of pool) {
-        if (used.includes(item.idx)) continue;
+      const stateKey = (offset << 8) | mask;
+      if (failedStates.has(stateKey)) return false;
+      const triedKeys = new Set<string>();
+      for (let pi = 0; pi < pool.length; pi += 1) {
+        const bit = 1 << pi;
+        if ((mask & bit) !== 0) continue;
+        const item = pool[pi]!;
+        if (triedKeys.has(item.key)) continue;
+        triedKeys.add(item.key);
         if (!targetKey.startsWith(item.key, offset)) continue;
         used.push(item.idx);
-        if (dfs(offset + item.key.length, depth + 1)) return true;
+        if (dfs(offset + item.key.length, depth + 1, mask | bit)) return true;
         used.pop();
       }
+      failedStates.add(stateKey);
       return false;
     };
-    if (!dfs(0, 0)) return false;
+    if (!dfs(0, 0, 0)) return false;
     for (const idx of [...used].sort((a, b) => b - a)) margins.splice(idx, 1);
     return true;
   }
@@ -818,16 +837,20 @@ export function splitPageFurniture(pages: readonly string[], options: PageFurnit
         if (removed.size >= pageBudget) break;
         const candidate = candidateOf(text, span);
         if (candidate.raw === null || candidate.indented) continue;
-        const unwrapped = unwrapMarkdownLinks(candidate.raw);
-        if (isBodyLine(text, { ...candidate, raw: unwrapped })) continue;
-        const plain = plainOf(unwrapped);
-        if (!plain) continue;
-        if (hasInteriorWatermarkCandidate && INTERIOR_WATERMARK.test(plain)) {
-          removed.set(span.start, { start: span.start, end: span.end, line: { page, edge: "bottom", text: plain, kind: "attribution" }, bare: false });
-          continue;
+        if (hasInteriorWatermarkCandidate && !isBodyLine(text, candidate)) {
+          const rawPlain = plainOf(candidate.raw);
+          if (rawPlain && INTERIOR_WATERMARK.test(rawPlain)) {
+            removed.set(span.start, { start: span.start, end: span.end, line: { page, edge: "bottom", text: rawPlain, kind: "attribution" }, bare: false });
+            continue;
+          }
         }
         if (margins.length > 0 && pages.length === 1) {
+          const unwrapped = unwrapMarkdownLinks(candidate.raw);
+          if (isBodyLine(text, { ...candidate, raw: unwrapped })) continue;
+          const plain = plainOf(unwrapped);
+          if (!plain) continue;
           for (const edge of ["top", "bottom"] as const) {
+            if (!margins.some((entry) => entry.m.edge === edge)) continue;
             if (consumeMarginCover(plain, edge, { maxSizeRatio: 1.0 })) {
               removed.set(span.start, { start: span.start, end: span.end, line: { page, edge, text: plain, kind: "margin" }, bare: false, marginConfirmed: true });
               break;

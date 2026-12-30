@@ -775,8 +775,13 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["text-math"]).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     // `actualtext-tex` / `alt-tex` only suppress raster-math rescue when authored math actually survived into the text layer.
     expect(surface(["actualtext-tex", "raster-strips"], true, native + " $x^2$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(surface(["actualtext-tex"], true, native + " $2x<3$").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex", "raster-strips"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["actualtext-tex"], true, native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    // Oversized pages with `actualtext-tex` stay bounded and never emit RASTER_MATH_SIGNAL (which recoveredFormulas would reject).
+    const tBig = performance.now();
+    expect(surface(["actualtext-tex"], true, "\\[".repeat(50_000) + "a".repeat(2000) + "\\]").pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
+    expect(performance.now() - tBig).toBeLessThan(100);
     const dense = native + " ∑ x = y ≥ z ≤ w";
     expect(surface(["text-math"], true, dense).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     expect(surface(["text-math"], false, dense).pages[0]?.signals).not.toContain(RASTER_MATH_SIGNAL);
@@ -899,8 +904,17 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<ab + z>1$$")?.text).toBe("$$x<ab + z>1$$");
     expect(recoveredFormulas(native, native + " $f'(x)<g'(x)$")?.text).toBe("$f'(x)<g'(x)$");
     expect(recoveredFormulas(native, native + " $x<area + 1$")?.text).toBe("$x<area + 1$");
-    // Cross-equation `<var` in one span plus `>` in a later span does not wipe out the whole page's math.
+    // Cross-equation `<var` in one span plus `>` in a later span does not wipe out the whole page's math,
+    // including equations that also contain `=`, while preserving `\texttt{...}` untouched and rejecting unclosed HTML tags.
     expect(recoveredFormulas(native, native + " $r<p$ and $$\\epsilon_0 > 0$$")?.text).toBe("$r< p$\n\n$$\\epsilon_0 > 0$$");
+    expect(recoveredFormulas(native, native + " $$x<a + 1 = 2$$ and $$y > 0$$")?.text).toBe("$$x< a + 1 = 2$$\n\n$$y > 0$$");
+    expect(recoveredFormulas(native, native + " $x<y, x=2$ and $y>0$")?.text).toBe("$x< y, x=2$\n\n$y>0$");
+    expect(recoveredFormulas(native, native + " $a<z$ and $\\texttt{sku}$ and $y>0$")?.text).toBe("$a< z$\n\n$\\texttt{sku}$\n\n$y>0$");
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <div id=x$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <img ismap$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<a foo=bar$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x<a/foo$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<y foo <script$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noembed + y>1$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x<noframes + y>1$$")).toBeNull();
@@ -911,7 +925,7 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, native + " $$x<foo 1 <y + 1>2$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <b + <1>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <div id=x name=y <1>$$")).toBeNull();
-    expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$ $$x < 1 > 0$$")).toBeNull();
+    expect(recoveredFormulas(native, native + " $$x = <a foo=bar$$ $$x < 1 > 0$$")?.text).toBe("$$x < 1 > 0$$");
     expect(recoveredFormulas(native, native + " $$x = <br +>$$")).toBeNull();
     expect(recoveredFormulas(native, native + " $$x = <b + >$$")).toBeNull();
     expect(recoveredFormulas(native, native + ' $$x = <div 1="x">$$')).toBeNull();
@@ -963,6 +977,8 @@ describe("raster math on the OCR rung", () => {
     expect(recoveredFormulas(native, "\\(".repeat(25_000) + "x".repeat(5_000) + "\\)")).toBeNull();
     const trailingLtPayload = `${native} $$y > 0$$ ` + Array.from({ length: 16 }, (_, i) => `$$x_${i} = ${"<a b ".repeat(600)}$$`).join(" ");
     recoveredFormulas(native, trailingLtPayload);
+    const repeatedEqLt = `${native} $$y > 0$$ $$x = 1 + ${"a<b + ".repeat(600)}c$$`;
+    recoveredFormulas(native, repeatedEqLt);
     const hostileMath = `$foo$\n$${"=".repeat(55_000)}`;
     buildAdaptiveRoutingDecisionSurface({
       documentId: "doc-redos", filename: "MVIDIA-redos.pdf", text: hostileMath, pageCount: 1,

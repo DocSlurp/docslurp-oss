@@ -314,14 +314,17 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     signal?.throwIfAborted();
     const read = sent.pages[0]!;
     // One transient retry before falling back to the flat CPU recogniser: a single remote reader hiccup
-    // otherwise degrades complex images to flat OCR. Never retry local refusals (`job-refused`) or empty reads;
-    // policy, funding, teardown and abort errors throw above and propagate fail-closed.
+    // otherwise degrades complex images to flat OCR. Retry only an explicit allowlist of transient reasons
+    // (never `job-refused`, `refused`, `oversized`, `invalid`, or empty/declined reads); policy, funding,
+    // spend-check, OCR refusal, teardown and abort errors throw above and propagate fail-closed.
+    const transientReasons = new Set(["timeout", "vm-lost", "job-failed", "invalid-response", "missing", "capacity"]);
     if (pageReader && pageReader.replaced === 0 && pageReader.attempted > 0) {
-      const transientFailure = Object.entries(pageReader.failed).some(([reason, count]) => count > 0 && reason !== "job-refused");
+      const transientFailure = Object.entries(pageReader.failed).some(([reason, count]) => count > 0 && transientReasons.has(reason));
       if (transientFailure && !signal?.aborted) {
         console.warn(`[ocr] reader-first retrying transient failure document=${documentId} failed=${JSON.stringify(pageReader.failed)}`);
-        pageReader = await runReader();
+        const retry = await runReader();
         signal?.throwIfAborted();
+        if (retry && (retry.attempted > 0 || retry.replaced > 0)) pageReader = retry;
       }
     }
     if (pageReader?.replaced !== 1 || !read.recogniser.startsWith("page-reader:")) {

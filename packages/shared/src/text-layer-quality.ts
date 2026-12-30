@@ -365,8 +365,9 @@ export function assessTextLayer(text: string): TextLayerAssessment {
   for (const script of Object.keys(pairs) as AlphabeticScript[]) {
     const base = pairs[script];
     const extra = shortCapsPairs[script];
-    // Fold short uppercase tokens only on predominantly ALL-CAPS pages that are not uniform 3-letter code lists.
-    const useShortCaps = mostlyAllCaps && extra.words > 0 && (base.words > 0 || extra.count / extra.words >= 4.5);
+    // Fold short uppercase tokens only on predominantly ALL-CAPS pages that also carry meaningful >=7-letter prose words
+    // (preventing uniform 3- or 4-letter SKU/acronym tables, even with a few long headings, from triggering false positives).
+    const useShortCaps = mostlyAllCaps && extra.words > 0 && base.words >= 5 && base.words / (base.words + extra.words) >= 0.1;
     const sum = base.sum + (useShortCaps ? extra.sum : 0);
     const count = base.count + (useShortCaps ? extra.count : 0);
     const words = base.words + (useShortCaps ? extra.words : 0);

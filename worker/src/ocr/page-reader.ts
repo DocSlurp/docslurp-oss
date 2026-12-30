@@ -37,9 +37,14 @@ import type { UsageEvent } from "../models.js";
 import { modelImageTarget } from "../lib/raster-fit.js";
 import { collapseRunawayRepeats } from "../lib/runaway-repeats.js";
 import { isCostCapExceeded } from "../pipeline/checkpoints.js";
+import { RunPolicyError } from "../lib/document-failure.js";
+import { SpendCheckUnavailableError } from "../db/spend-check.js";
+import { UnfundedPagesError } from "../pipeline/page-basis.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { OCR_PAGE_READ_METRICS } from "../pipeline/usage-ledger.js";
+import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import type { OcrPageRead, OcrReadOutcome } from "./engine.js";
+import { OcrRefusedError } from "./mode.js";
 import { processPageReaderOrgBudget, type PageReaderOrgBudget } from "./page-reader-budget.js";
 import { logPageReaderWarmSummary, pageReaderReadyNow, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation } from "./page-reader-warm.js";
 import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
@@ -498,7 +503,9 @@ export async function readPageImagesWithProvider(
         jobCostCents += tokens.costCents;
         costComplete = pageReaderCostComplete(error);
         logAiUsage(provider, tokens, summary, use.metric);
-        if (ctx.signal?.aborted) throw error;
+        rethrowIfTeardown(error);
+        if (ctx.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+            || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
         const capacity = pageReaderJobFailureOf(error) === "capacity";
         // A warm-start (requireReady) miss is a momentary race for a ready VM: it never stops the document, and a give-way
         // there runs nothing, so it is released below. Any other capacity failure sends the rest of the document to its fallback.
@@ -850,9 +857,11 @@ export async function readOcrPagesWithConfiguredReader(
     const threshold = autoImage ? autoScanPageReaderWarmMinPages(env) ?? warm.minPages : warm.minPages;
     return await readPagesWithProvider(outcome, provider, readerCtx, { ...options, ocrWarmMinPages: threshold });
   } catch (error) {
-    // The reader never fails a page or document: anything it throws (a ledger write, a file check) is telemetry, and the
-    // pages keep the recogniser's text (or a reader text already validated and applied). Only an abort propagates.
-    if (ctx.signal?.aborted) throw error;
+    // The reader never fails a page or document on recoverable errors: anything non-policy it throws is telemetry, and
+    // the pages keep the recogniser's text. Aborts, teardown, funding, spend-check, policy and OCR refusals propagate.
+    rethrowIfTeardown(error);
+    if (ctx.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+        || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
     console.error(`[ocr] page-reader error document=${ctx.documentId}; pages keep their reads: ${formatLogError(error)}`);
     return null;
   }

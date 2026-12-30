@@ -139,6 +139,9 @@ describe("assessTextLayer: broken layers", () => {
     expect(assessTextLayer(PROSE.english.toUpperCase()).verdict).toBe("ok");
     const skuGrid = Array.from({ length: 24 }, (_, i) => `GPU CPU RAM SSD PSU NIC HBM DDR PCB BGA QFP SMD ${i + 1}`).join(" ");
     expect(assessTextLayer(skuGrid).verdict).toBe("ok");
+    expect(assessTextLayer(`HARDWARE ${skuGrid}`).verdict).toBe("ok");
+    const fourLetterGrid = Array.from({ length: 20 }, (_, i) => `HTTP JSON HTML YAML GRPC MQTT NVME PCIE ${i + 1}`).join(" ");
+    expect(assessTextLayer(fourLetterGrid).verdict).toBe("ok");
   });
 
   it("a Latin unit inside CJK text is not judged as a Latin page", () => {
