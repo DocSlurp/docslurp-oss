@@ -1294,7 +1294,7 @@ async function referencedDocumentsUnderPrefix(
 
 type StorageCleanupRow = {
   id: string;
-  kind: "storage_prefix" | "vector_table" | "vector_prefix" | "vector_rows" | "upload_original" | "upload_skipped" | "doppler_folder" | typeof SUMMARY_TREE_CLEANUP_KIND;
+  kind: "storage_prefix" | "artifact_keys" | "vector_table" | "vector_prefix" | "vector_rows" | "upload_original" | "upload_skipped" | "doppler_folder" | typeof SUMMARY_TREE_CLEANUP_KIND;
   org_id: string | null;
   target: string;
   payload: Record<string, unknown>;
@@ -1597,6 +1597,54 @@ export async function drainStorageCleanupQueue(
             await client`update storage_cleanup_queue set not_before = now() + interval '1 day' where id = ${row.id}`;
             result.purged += 1;
             return;
+          }
+        } else if (row.kind === "artifact_keys") {
+          // Exact storage keys queued by single-transaction artifact retention (`maintenance.ts:purgeExpiredArtifacts`)
+          // for crash/error recovery. Re-excludes any key currently owned by a live unpurged document, creation manifest,
+          // or active upload session (note: artifact-purged runs keep `documents.purged_at IS NULL` while setting
+          // `project_runs.artifacts_purged_at IS NOT NULL`, so we check `r.artifacts_purged_at IS NULL` directly).
+          const candidateKeys = (row.artifact_uris ?? []).filter((key) => typeof key === "string" && key.length > 0 && !unsafeCleanupKey(key));
+          if (candidateKeys.length > 0) {
+            const keyArr = client.array(candidateKeys);
+            const liveKeys = new Set<string>();
+            for (const r of await client<{ k: string }[]>`
+              select distinct d.source_key as k
+              from documents d
+              join project_runs r on r.id = d.run_id
+              where d.purged_at is null
+                and r.artifacts_purged_at is null
+                and d.source_key = any(${keyArr}::text[])
+            `) liveKeys.add(r.k);
+            for (const r of await client<{ k: string }[]>`
+              select distinct d.parse_source_key as k
+              from documents d
+              join project_runs r on r.id = d.run_id
+              where d.purged_at is null
+                and r.artifacts_purged_at is null
+                and d.parse_source_key is not null
+                and d.parse_source_key = any(${keyArr}::text[])
+            `) liveKeys.add(r.k);
+            for (const r of await client<{ k: string }[]>`
+              select distinct k
+              from project_runs cr
+              cross join lateral unnest(cr.creation_source_keys) as k
+              where cr.artifacts_purged_at is null
+                and cr.creation_source_keys && ${keyArr}::text[]
+                and k = any(${keyArr}::text[])
+            `) liveKeys.add(r.k);
+            if (await tableExists(client, "upload_session_files")) {
+              for (const r of await client<{ k: string }[]>`
+                select distinct f.source_key as k
+                from upload_session_files f
+                where f.status not in ('aborted', 'rejected')
+                  and f.source_key = any(${keyArr}::text[])
+              `) liveKeys.add(r.k);
+            }
+            const toDelete = candidateKeys.filter((key) => !liveKeys.has(key));
+            if (toDelete.length > 0) {
+              await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete);
+              await storage.deleteKeys(toDelete);
+            }
           }
         } else if (row.kind === "doppler_folder") {
           // An earlier run's figure folder of a document whose figures moved to a newer run (document-asset-ledger.ts).

@@ -492,5 +492,41 @@ describe("document-map OCR under the vision guard", () => {
     expect((await db.query(`select 1 from document_page_states where document_id = 'd1'`)).rows).toHaveLength(0);
     expect((await db.query(`select 1 from project_run_brief_candidates where document_id = 'd1'`)).rows).toHaveLength(0);
   });
+
+  it("persists map and coarse pages cleanly on an enrolled run with enabled PII policy and empty detector list", async () => {
+    const texts = bodyPages(30, () => null);
+    const piiPolicy = { enabled: true, action: "block_indexing", patterns: [], allowlistPatterns: [] };
+    await db.exec(`
+      update project_runs
+      set status = 'processing', execution_generation = 'gen-empty-pii', control_state = null,
+          pipeline = '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":[],"allowlistPatterns":[]}}'::jsonb
+      where id = 'run-1';
+      update documents set indexing_mode = 'map' where id = 'd1';
+      delete from document_run_stage_states where run_id = 'run-1' and document_id = 'd1';
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token)
+      values ('run-1', 'd1', 'document-map', 'processing', 1, 'tok-empty-pii');
+      delete from project_run_briefs where run_id = 'run-1';
+      insert into project_run_briefs (run_id, org_id, project_id, execution_generation, enrolled, work_status)
+      values ('run-1', 'o1', 'w', 'gen-empty-pii', true, 'idle');
+    `);
+    const { stage, state } = await setup(
+      {
+        pages: texts,
+        outline: [
+          { title: "Methods", page: 11 },
+          { title: "Results", page: 21 },
+        ],
+      },
+      texts,
+      { pipeline: { piiPolicy } },
+    );
+    (state as unknown as { executionGeneration: string; stageAttemptToken: (docId: string, stage: string) => string | null }).executionGeneration = "gen-empty-pii";
+    (state as unknown as { stageAttemptToken: (docId: string, stage: string) => string | null }).stageAttemptToken = () => "tok-empty-pii";
+
+    await stage.mapDocument(state, document(30));
+    expect((await db.query(`select 1 from document_maps where document_id = 'd1'`)).rows).toHaveLength(1);
+    expect((await db.query(`select count(*)::int as c from document_pages where document_id = 'd1'`)).rows[0]).toEqual({ c: 10 });
+    expect((await db.query(`select count(*)::int as c from project_run_brief_candidates where run_id = 'run-1' and document_id = 'd1'`)).rows[0]).toEqual({ c: 2 });
+  });
 });
 

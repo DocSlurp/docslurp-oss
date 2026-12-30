@@ -48,16 +48,18 @@ export async function briefChunkIndexState(client) {
     keys[0] === "run_id" &&
     keys[1] === "document_id" &&
     keys[2] === "page_number";
-  if (row.ready !== true) {
-    return { state: "invalid", bytes: Number(row.bytes), keys };
-  }
   const matchesDefinition =
     row.non_unique === true &&
     row.method === "btree" &&
     row.non_partial === true &&
     row.plain_columns === true &&
     exactKeys;
-  return { state: matchesDefinition ? "valid" : "mismatched", bytes: Number(row.bytes), keys };
+  // Check definition BEFORE readiness so an interrupted build of an unrelated UNIQUE/partial/wrong-key
+  // index is classified as `mismatched` and never auto-dropped by repair.
+  if (!matchesDefinition) {
+    return { state: "mismatched", bytes: Number(row.bytes), keys };
+  }
+  return { state: row.ready === true ? "valid" : "invalid", bytes: Number(row.bytes), keys };
 }
 
 export async function ensureBriefChunkIndex(

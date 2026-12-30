@@ -452,14 +452,54 @@ export async function recordPostScanRunBriefCandidates(
       select distinct p.page_number
       from reuse_ancestry ra
       join documents anc on anc.id = ra.ancestor_id
+      left join project_runs anc_run
+        on anc_run.id = anc.run_id
+       and anc_run.org_id = anc.org_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
         and (
-          anc.superseded_at is not null
+          anc_run.id is null
+          or anc.superseded_at is not null
           or anc.purged_at is not null
           or coalesce(anc.source_materialization_blocked, false) = true
           or anc.status in ('failed', 'cancelled', 'pii_blocked')
           or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
+          -- Policy-dependent pending scan check matching @docslurp/shared piiScanPending:
+          -- if the ancestor's run has an enabled withholding policy and neither a stored outcome nor
+          -- a completed clean pii-detect stage exists, its scan is still pending (fail closed).
+          or (
+            jsonb_typeof(anc_run.pipeline) = 'object'
+            and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
+            and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
+            and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
+            and jsonb_typeof(anc_run.pipeline->'piiPolicy'->'patterns') = 'array'
+            and jsonb_array_length(anc_run.pipeline->'piiPolicy'->'patterns') > 0
+            and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
+            and not exists (
+              select 1
+              from document_run_stage_states ps_scan
+              where ps_scan.run_id = anc_run.id
+                and ps_scan.document_id = anc.id
+                and ps_scan.stage_name = 'pii-detect'
+                and ps_scan.status = 'completed'
+                and ps_scan.stats->'blocked' = 'false'::jsonb
+                and ps_scan.stats->'redacted' = 'false'::jsonb
+                and ps_scan.stats->'reviewRequired' = 'false'::jsonb
+                and ps_scan.stats->>'withholding' in ('none', 'pages')
+            )
+          )
+          -- Every deferred-mode ancestor hop must affirmatively prove ingest/full-index origin.
+          or (
+            coalesce(anc.indexing_mode, 'full') <> 'full'
+            and not exists (
+              select 1
+              from document_page_states ps_def
+              where ps_def.document_id = anc.id
+                and ps_def.page_number = p.page_number
+                and ps_def.materialized_by in ('ingest', 'full-index')
+                and ps_def.state in ('parsed', 'indexed')
+            )
+          )
         )
     )
     select p.id as page_id, p.page_number, p.text
@@ -645,14 +685,50 @@ export async function recordReusedRunBriefCandidates(
       select distinct ra.target_id, p.page_number
       from reuse_ancestry ra
       join documents anc on anc.id = ra.ancestor_id
+      left join project_runs anc_run
+        on anc_run.id = anc.run_id
+       and anc_run.org_id = anc.org_id
       join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
         and (
-          anc.superseded_at is not null
+          anc_run.id is null
+          or anc.superseded_at is not null
           or anc.purged_at is not null
           or coalesce(anc.source_materialization_blocked, false) = true
           or anc.status in ('failed', 'cancelled', 'pii_blocked')
           or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
+          or (
+            jsonb_typeof(anc_run.pipeline) = 'object'
+            and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
+            and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
+            and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
+            and jsonb_typeof(anc_run.pipeline->'piiPolicy'->'patterns') = 'array'
+            and jsonb_array_length(anc_run.pipeline->'piiPolicy'->'patterns') > 0
+            and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
+            and not exists (
+              select 1
+              from document_run_stage_states ps_scan
+              where ps_scan.run_id = anc_run.id
+                and ps_scan.document_id = anc.id
+                and ps_scan.stage_name = 'pii-detect'
+                and ps_scan.status = 'completed'
+                and ps_scan.stats->'blocked' = 'false'::jsonb
+                and ps_scan.stats->'redacted' = 'false'::jsonb
+                and ps_scan.stats->'reviewRequired' = 'false'::jsonb
+                and ps_scan.stats->>'withholding' in ('none', 'pages')
+            )
+          )
+          or (
+            coalesce(anc.indexing_mode, 'full') <> 'full'
+            and not exists (
+              select 1
+              from document_page_states ps_def
+              where ps_def.document_id = anc.id
+                and ps_def.page_number = p.page_number
+                and ps_def.materialized_by in ('ingest', 'full-index')
+                and ps_def.state in ('parsed', 'indexed')
+            )
+          )
         )
     ),
     deferred_verified_pages as (

@@ -2788,13 +2788,6 @@ export class PostgresRunLedger implements CheckpointStore {
       // one committing after that last read lands mid-run: the run finishes under its admitted policy, and no refused
       // run is ever left holding seeded rows.
       await assertRunPolicyCoversProject(client as never, runId);
-      const [hasPurgeClaimColRow] = await client<{ present: boolean }[]>`
-        select exists (
-          select 1 from information_schema.columns
-          where table_schema = 'public' and table_name = 'project_runs' and column_name = 'artifact_purge_claimed_generation'
-        ) as present
-      `;
-      const hasPurgeClaimCol = hasPurgeClaimColRow?.present === true;
       const docs = await client<{
         id: string;
         reused_from_document_id: string | null;
@@ -2809,8 +2802,7 @@ export class PostgresRunLedger implements CheckpointStore {
           source_run.id as source_run_id,
           source.purged_at is not null as source_purged,
           (source_run.artifacts_purged_at is not null
-            or coalesce(source.source_materialization_blocked, false)
-            ${hasPurgeClaimCol ? client`or source_run.artifact_purge_claimed_generation is not null` : client``}) as source_artifacts_purged,
+            or coalesce(source.source_materialization_blocked, false)) as source_artifacts_purged,
           -- Reused outputs (pii-detect's verdict, extracted text) carry the source run's privacy and PII policy: a source
           -- run whose policy does not cover this run's is no source (the same ranking as the run admission fence).
           source_run.id is not null and docslurp_pipeline_policy_covers(source_run.pipeline, target_run.pipeline) is true as source_policy_covers

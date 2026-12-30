@@ -1,23 +1,16 @@
 -- Adaptive upload brief state, bounded per-doc candidate deltas, non-cascading
--- provider attempt accounting journal, generation-bound artifact purge claim,
+-- provider attempt accounting journal, retention purge fences,
 -- and database-enforced worker/tenant/PII integrity triggers.
-ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claimed_generation text;
---> statement-breakpoint
-ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claim_token uuid;
---> statement-breakpoint
-ALTER TABLE project_runs ADD COLUMN IF NOT EXISTS artifact_purge_claimed_at timestamptz;
---> statement-breakpoint
-CREATE OR REPLACE FUNCTION public.enforce_project_run_purge_claim_fence()
+CREATE OR REPLACE FUNCTION public.enforce_purged_run_no_revive()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  IF OLD.artifact_purge_claimed_generation IS NOT NULL
-     AND NEW.artifacts_purged_at IS NULL THEN
+  IF OLD.artifacts_purged_at IS NOT NULL AND NEW.artifacts_purged_at IS NOT NULL THEN
     IF NEW.status NOT IN ('completed', 'failed')
        OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
-      RAISE EXCEPTION 'cannot revive or rotate project_runs row while artifact_purge_claimed_generation is held'
+      RAISE EXCEPTION 'cannot revive or rotate an artifact-purged project_runs row'
         USING ERRCODE = '55000';
     END IF;
   END IF;
@@ -29,16 +22,73 @@ DO $$
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_trigger
-    WHERE tgname = 'trg_enforce_project_run_purge_claim_fence'
+    WHERE tgname = 'trg_enforce_purged_run_no_revive'
       AND tgrelid = 'public.project_runs'::regclass
   ) THEN
-    CREATE TRIGGER trg_enforce_project_run_purge_claim_fence
+    CREATE TRIGGER trg_enforce_purged_run_no_revive
       BEFORE UPDATE ON public.project_runs
       FOR EACH ROW
-      EXECUTE FUNCTION public.enforce_project_run_purge_claim_fence();
+      EXECUTE FUNCTION public.enforce_purged_run_no_revive();
   END IF;
 END;
 $$;
+--> statement-breakpoint
+-- Prevent a newly admitted document version from copying a raw source_key out of a run
+-- whose artifacts have already been marked purged by retention.
+CREATE OR REPLACE FUNCTION public.enforce_document_source_not_purged()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF NEW.source_key IS NOT NULL
+     AND (NEW.previous_version_id IS NOT NULL OR NEW.reused_from_document_id IS NOT NULL) THEN
+    IF EXISTS (
+      SELECT 1
+      FROM public.documents src
+      JOIN public.project_runs src_run ON src_run.id = src.run_id
+      WHERE src.id IN (NEW.previous_version_id, NEW.reused_from_document_id)
+        AND src.source_key = NEW.source_key
+        AND src_run.artifacts_purged_at IS NOT NULL
+    ) THEN
+      RAISE EXCEPTION 'cannot reuse source_key from an artifact-purged run'
+        USING ERRCODE = '23514';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_document_source_not_purged'
+      AND tgrelid = 'public.documents'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_document_source_not_purged
+      BEFORE INSERT ON public.documents
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_document_source_not_purged();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Extend storage_cleanup_queue kind check with 'artifact_keys' (NOT VALID; validated in 0847)
+-- so single-transaction artifact retention durably recovers storage deletions after errors/crashes.
+DO $idem$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'storage_cleanup_queue_kind_check'
+      AND conrelid = 'public.storage_cleanup_queue'::regclass
+      AND pg_get_constraintdef(oid) LIKE '%''artifact_keys''%'
+  ) THEN
+    ALTER TABLE public.storage_cleanup_queue DROP CONSTRAINT IF EXISTS storage_cleanup_queue_kind_check;
+    ALTER TABLE public.storage_cleanup_queue ADD CONSTRAINT storage_cleanup_queue_kind_check
+      CHECK (kind IN ('storage_prefix', 'vector_table', 'vector_prefix', 'vector_rows', 'upload_original', 'doppler_folder', 'summary_tree_document', 'upload_skipped', 'artifact_keys')) NOT VALID;
+  END IF;
+END $idem$;
 --> statement-breakpoint
 CREATE TABLE IF NOT EXISTS project_run_briefs (
   run_id text PRIMARY KEY REFERENCES project_runs(id) ON DELETE CASCADE,
@@ -544,7 +594,9 @@ BEGIN
       RAISE EXCEPTION 'deferred-map candidate proof requires a persisted document map and non-query parsed/indexed page state'
         USING ERRCODE = '23514';
     END IF;
-    IF coalesce(target_row.run_pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review' THEN
+    IF coalesce(target_row.run_pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
+       AND jsonb_typeof(target_row.run_pipeline->'piiPolicy'->'patterns') = 'array'
+       AND jsonb_array_length(target_row.run_pipeline->'piiPolicy'->'patterns') > 0 THEN
       IF jsonb_typeof(target_row.doc_metadata) IS DISTINCT FROM 'object'
          OR jsonb_typeof(target_row.doc_metadata->'pii') IS DISTINCT FROM 'object'
          OR (
