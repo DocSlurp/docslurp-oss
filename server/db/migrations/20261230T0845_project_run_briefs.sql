@@ -6,10 +6,25 @@ RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
+DECLARE
+  is_table_owner boolean;
 BEGIN
-  IF OLD.artifacts_purged_at IS NOT NULL AND NEW.artifacts_purged_at IS NOT NULL THEN
-    IF NEW.status NOT IN ('completed', 'failed')
-       OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
+  IF OLD.artifacts_purged_at IS NOT NULL THEN
+    -- Non-owner runtime roles (app, worker) may never clear a committed purge marker.
+    IF NEW.artifacts_purged_at IS NULL THEN
+      SELECT current_user = r.rolname
+        INTO is_table_owner
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE c.oid = 'public.project_runs'::regclass;
+      IF NOT coalesce(is_table_owner, false) THEN
+        RAISE EXCEPTION 'runtime role cannot clear artifacts_purged_at once committed'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+    IF NEW.artifacts_purged_at IS NOT NULL
+       AND (NEW.status NOT IN ('completed', 'failed')
+         OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation) THEN
       RAISE EXCEPTION 'cannot revive or rotate an artifact-purged project_runs row'
         USING ERRCODE = '55000';
     END IF;
@@ -33,23 +48,31 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
--- Prevent a newly admitted document version from copying a raw source_key out of a run
--- whose artifacts have already been marked purged by retention.
+-- Prevent a newly admitted document version (including a full reprocess whose predecessor is a
+-- newer version at a different key and whose reuse link is NULL) from reusing a raw source_key
+-- whose owning run has already been marked artifact-purged with no surviving unpurged owner.
 CREATE OR REPLACE FUNCTION public.enforce_document_source_not_purged()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  IF NEW.source_key IS NOT NULL
-     AND (NEW.previous_version_id IS NOT NULL OR NEW.reused_from_document_id IS NOT NULL) THEN
+  IF NEW.source_key IS NOT NULL THEN
     IF EXISTS (
       SELECT 1
       FROM public.documents src
       JOIN public.project_runs src_run ON src_run.id = src.run_id
-      WHERE src.id IN (NEW.previous_version_id, NEW.reused_from_document_id)
+      WHERE src.project_id = NEW.project_id
         AND src.source_key = NEW.source_key
         AND src_run.artifacts_purged_at IS NOT NULL
+    ) AND NOT EXISTS (
+      SELECT 1
+      FROM public.documents live_doc
+      LEFT JOIN public.project_runs live_run ON live_run.id = live_doc.run_id
+      WHERE live_doc.project_id = NEW.project_id
+        AND live_doc.source_key = NEW.source_key
+        AND live_doc.purged_at IS NULL
+        AND live_run.artifacts_purged_at IS NULL
     ) THEN
       RAISE EXCEPTION 'cannot reuse source_key from an artifact-purged run'
         USING ERRCODE = '23514';

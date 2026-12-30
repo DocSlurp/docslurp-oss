@@ -83,7 +83,7 @@ export async function ensureBriefChunkIndex(
       }
       if (before.state === "mismatched") {
         throw new Error(
-          `${INDEX_NAME} exists as a valid index with an unexpected definition (e.g. UNIQUE or partial); refusing to drop automatically — operator review required`,
+          `${INDEX_NAME} exists with an unexpected definition (e.g. UNIQUE, partial, or wrong keys); refusing to drop automatically — operator review required`,
         );
       }
       if (dryRun) {
@@ -103,7 +103,19 @@ export async function ensureBriefChunkIndex(
         await client.query("set lock_timeout = 0");
         await client.query("set statement_timeout = 0");
         await client.query("select set_config('maintenance_work_mem', $1, false)", [settings.maintenanceWorkMem]);
-        if (before.state === "invalid") {
+        // Re-check catalog definition and readiness AFTER waiting on the table lock so an independent
+        // DDL that finished or installed a mismatched/UNIQUE index during the wait is never dropped.
+        const current = await briefChunkIndexState(client);
+        if (current.state === "valid") {
+          log(`[brief-chunk-index] ${INDEX_NAME} became valid (${current.bytes} bytes); nothing to do`);
+          return { action: "present", ready: true, bytes: current.bytes };
+        }
+        if (current.state === "mismatched") {
+          throw new Error(
+            `${INDEX_NAME} exists with an unexpected definition (e.g. UNIQUE, partial, or wrong keys); refusing to drop automatically — operator review required`,
+          );
+        }
+        if (current.state === "invalid") {
           log(`[brief-chunk-index] dropping interrupted invalid build ${INDEX_NAME}`);
           await client.query(`drop index concurrently if exists public.${INDEX_NAME}`);
         }

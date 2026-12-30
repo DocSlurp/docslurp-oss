@@ -1495,6 +1495,136 @@ const unsafeCleanupKey = (key: string): boolean =>
 const SAFE_RUN_PREFIX = /^[A-Za-z0-9_.@-]+\/[A-Za-z0-9_-]+\/$/;
 
 /**
+ * Shared bulk live-ownership resolver used by both immediate artifact retention
+ * (`maintenance.ts:purgeExpiredArtifacts`) and crash/error recovery (`drainStorageCleanupQueue`
+ * `artifact_keys`).
+ *
+ * Checks one bulk set query per reference type (zero correlated per-document scans, zero pairwise
+ * `&&` array prefilter):
+ * - `documents.source_key` and `documents.parse_source_key` with `LEFT JOIN project_runs` so
+ *   detached surviving documents (`run_id IS NULL`) remain protected.
+ * - `project_runs.creation_source_keys` expanded once and hash-joined against `rawKeys`.
+ * - `upload_session_files` joined to `upload_sessions` in active lifecycle states only
+ *   (`initializing`, `pending`, `uploading`, `ingesting`) so confirmed historical sessions never
+ *   retain expired objects.
+ * - Active `document_artifact_refs` and `document_run_stage_states` joined to surviving documents
+ *   (including detached `run_id IS NULL` owners) so shared derived artifacts stay protected.
+ */
+export async function findLiveOwnedStorageKeys(
+  client: Sql<Record<string, unknown>>,
+  input: {
+    bucket: string;
+    rawKeys: readonly string[];
+    artifactUris: readonly string[];
+    excludeRunId: string | null;
+    hasUploadSessionFiles?: boolean;
+    hasArtifactRefs?: boolean;
+  },
+): Promise<{ protectedRawKeys: Set<string>; protectedArtifactUris: Set<string> }> {
+  const protectedRawKeys = new Set<string>();
+  const protectedArtifactUris = new Set<string>();
+  const rawKeys = [...new Set(input.rawKeys.filter(Boolean))];
+  const artifactUris = [...new Set(input.artifactUris.filter(Boolean))];
+
+  if (rawKeys.length > 0) {
+    const rawKeyArr = client.array(rawKeys);
+    const addProtectedRaw = (k: string) => {
+      protectedRawKeys.add(k);
+      const norm = keyFromStorageUri(k, input.bucket);
+      if (norm) protectedRawKeys.add(norm);
+    };
+
+    const liveSourceRefs = await client<{ k: string }[]>`
+      select distinct other.source_key as k
+      from documents other
+      left join project_runs other_run on other_run.id = other.run_id
+      where other.run_id is distinct from ${input.excludeRunId}
+        and other.purged_at is null
+        and other_run.artifacts_purged_at is null
+        and other.source_key = any(${rawKeyArr}::text[])
+    `;
+    for (const r of liveSourceRefs) addProtectedRaw(r.k);
+
+    const liveParseRefs = await client<{ k: string }[]>`
+      select distinct other.parse_source_key as k
+      from documents other
+      left join project_runs other_run on other_run.id = other.run_id
+      where other.run_id is distinct from ${input.excludeRunId}
+        and other.purged_at is null
+        and other_run.artifacts_purged_at is null
+        and other.parse_source_key is not null
+        and other.parse_source_key = any(${rawKeyArr}::text[])
+    `;
+    for (const r of liveParseRefs) addProtectedRaw(r.k);
+
+    // Hash-join expanded creation manifests without a pairwise `&&` array prefilter (avoids O(M*N) stalls on disjoint 10k manifests).
+    const liveCreationRefs = await client<{ k: string }[]>`
+      with target_keys as (
+        select unnest(${rawKeyArr}::text[]) as k
+      ),
+      live_creation_keys as (
+        select unnest(cr.creation_source_keys) as k
+        from project_runs cr
+        where cr.id is distinct from ${input.excludeRunId}
+          and cr.artifacts_purged_at is null
+          and cardinality(cr.creation_source_keys) > 0
+      )
+      select distinct lc.k
+      from live_creation_keys lc
+      join target_keys tk on tk.k = lc.k
+    `;
+    for (const r of liveCreationRefs) addProtectedRaw(r.k);
+
+    const hasUploads = input.hasUploadSessionFiles ?? (await tableExists(client, "upload_session_files"));
+    if (hasUploads) {
+      const liveUploadRefs = await client<{ k: string }[]>`
+        select distinct usf.source_key as k
+        from upload_session_files usf
+        join upload_sessions us on us.id = usf.session_id
+        where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
+          and usf.status not in ('aborted', 'rejected')
+          and usf.source_key = any(${rawKeyArr}::text[])
+      `;
+      for (const r of liveUploadRefs) addProtectedRaw(r.k);
+    }
+  }
+
+  if (artifactUris.length > 0) {
+    const uriArr = client.array(artifactUris);
+    const hasRefs = input.hasArtifactRefs ?? (await tableExists(client, "document_artifact_refs"));
+    if (hasRefs) {
+      const liveArtRefs = await client<{ uri: string }[]>`
+        select distinct ref.uri
+        from document_artifact_refs ref
+        join documents d on d.id = ref.document_id
+        left join project_runs other_run on other_run.id = coalesce(d.run_id, ref.run_id)
+        where ref.active = true
+          and d.purged_at is null
+          and d.run_id is distinct from ${input.excludeRunId}
+          and ref.run_id is distinct from ${input.excludeRunId}
+          and other_run.artifacts_purged_at is null
+          and ref.uri = any(${uriArr}::text[])
+      `;
+      for (const r of liveArtRefs) protectedArtifactUris.add(r.uri);
+    }
+    const liveStageRefs = await client<{ uri: string }[]>`
+      select distinct st.artifact_uri as uri
+      from document_run_stage_states st
+      join documents d on d.id = st.document_id
+      left join project_runs other_run on other_run.id = coalesce(d.run_id, st.run_id)
+      where d.purged_at is null
+        and d.run_id is distinct from ${input.excludeRunId}
+        and st.run_id is distinct from ${input.excludeRunId}
+        and other_run.artifacts_purged_at is null
+        and st.artifact_uri = any(${uriArr}::text[])
+    `;
+    for (const r of liveStageRefs) protectedArtifactUris.add(r.uri);
+  }
+
+  return { protectedRawKeys, protectedArtifactUris };
+}
+
+/**
  * Drains storage_cleanup_queue: whole run prefixes (every artifact of a deleted
  * run in one listing loop, instead of one listing per document) and whole
  * LanceDB tables (a project's vector tables after project or org deletion). Entries for runs
@@ -1600,47 +1730,22 @@ export async function drainStorageCleanupQueue(
           }
         } else if (row.kind === "artifact_keys") {
           // Exact storage keys queued by single-transaction artifact retention (`maintenance.ts:purgeExpiredArtifacts`)
-          // for crash/error recovery. Re-excludes any key currently owned by a live unpurged document, creation manifest,
-          // or active upload session (note: artifact-purged runs keep `documents.purged_at IS NULL` while setting
-          // `project_runs.artifacts_purged_at IS NOT NULL`, so we check `r.artifacts_purged_at IS NULL` directly).
+          // for crash/error recovery. Uses the shared bulk live-ownership resolver so detached surviving documents,
+          // active upload sessions, creation manifests, and newly referenced derived artifacts are all respected.
           const candidateKeys = (row.artifact_uris ?? []).filter((key) => typeof key === "string" && key.length > 0 && !unsafeCleanupKey(key));
           if (candidateKeys.length > 0) {
-            const keyArr = client.array(candidateKeys);
-            const liveKeys = new Set<string>();
-            for (const r of await client<{ k: string }[]>`
-              select distinct d.source_key as k
-              from documents d
-              join project_runs r on r.id = d.run_id
-              where d.purged_at is null
-                and r.artifacts_purged_at is null
-                and d.source_key = any(${keyArr}::text[])
-            `) liveKeys.add(r.k);
-            for (const r of await client<{ k: string }[]>`
-              select distinct d.parse_source_key as k
-              from documents d
-              join project_runs r on r.id = d.run_id
-              where d.purged_at is null
-                and r.artifacts_purged_at is null
-                and d.parse_source_key is not null
-                and d.parse_source_key = any(${keyArr}::text[])
-            `) liveKeys.add(r.k);
-            for (const r of await client<{ k: string }[]>`
-              select distinct k
-              from project_runs cr
-              cross join lateral unnest(cr.creation_source_keys) as k
-              where cr.artifacts_purged_at is null
-                and cr.creation_source_keys && ${keyArr}::text[]
-                and k = any(${keyArr}::text[])
-            `) liveKeys.add(r.k);
-            if (await tableExists(client, "upload_session_files")) {
-              for (const r of await client<{ k: string }[]>`
-                select distinct f.source_key as k
-                from upload_session_files f
-                where f.status not in ('aborted', 'rejected')
-                  and f.source_key = any(${keyArr}::text[])
-              `) liveKeys.add(r.k);
-            }
-            const toDelete = candidateKeys.filter((key) => !liveKeys.has(key));
+            const candidateUris = candidateKeys.map((key) => `s3://${storage.bucket}/${key}`);
+            const { protectedRawKeys, protectedArtifactUris } = await findLiveOwnedStorageKeys(client, {
+              bucket: storage.bucket,
+              rawKeys: candidateKeys,
+              artifactUris: candidateUris,
+              excludeRunId: null,
+            });
+            const toDelete = candidateKeys.filter(
+              (key) =>
+                !protectedRawKeys.has(key) &&
+                !protectedArtifactUris.has(`s3://${storage.bucket}/${key}`),
+            );
             if (toDelete.length > 0) {
               await forgetEmbeddingReuseRefsForKeys(client, storage.bucket, toDelete);
               await storage.deleteKeys(toDelete);

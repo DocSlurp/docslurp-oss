@@ -870,6 +870,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
       values
         ('d_art_a', 'o1', 'u1', 'p_ret', 'r_art_a', 'a.pdf', 'application/pdf', 'u1/shared/same.pdf', 'failed', 1),
+        ('d_art_solo', 'o1', 'u1', 'p_ret', 'r_art_a', 'solo.pdf', 'application/pdf', 'u1/r_art_a/raw/solo.pdf', 'failed', 1),
         ('d_art_b', 'o1', 'u1', 'p_ret', 'r_art_b', 'b.pdf', 'application/pdf', 'u1/shared/same.pdf', 'completed', 1),
         ('d_art_live_ref', 'o1', 'u1', 'p_ret', 'r_art_a', 'shared-live.pdf', 'application/pdf', 'shared_live_raw_key', 'failed', 1),
         ('d_live_copy', 'o1', 'u1', 'p_ret', 'r_live_copy', 'new.pdf', 'application/pdf', 'shared_live_raw_key', 'queued', 1)
@@ -886,9 +887,10 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
 
     // 1. Run A commits `artifacts_purged_at = now()` atomically BEFORE storage.deleteKeys.
     //    While A is paused in storage.deleteKeys:
-    //    - A excluded `shared_live_raw_key` (held by live `r_live_copy`) AND `u1/shared/same.pdf` (held by still-unpurged `r_art_b`).
+    //    - A excluded `shared_live_raw_key` (held by live `r_live_copy`) AND `u1/shared/same.pdf` (held by still-unpurged `r_art_b`),
+    //      while scheduling sole-owned `u1/r_art_a/raw/solo.pdf` for deletion.
     //    - Ordinary revival of `r_art_a` fails with 55000 (`enforce_purged_run_no_revive`).
-    //    - Concurrent version admission reusing `u1/shared/same.pdf` from purged `d_art_a` fails with 23514 (`enforce_document_source_not_purged`).
+    //    - Concurrent version admission reusing sole-owned purged `u1/r_art_a/raw/solo.pdf` fails with 23514 (`enforce_document_source_not_purged`).
     //    - Sweeper B runs to completion, sees `r_art_a.artifacts_purged_at IS NOT NULL`, skips `r_art_a`, and DELETES `u1/shared/same.pdf`!
     await (maintenanceA as unknown as {
       purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
@@ -904,7 +906,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           await expect(
             sql`
               insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, previous_version_id)
-              values ('d_late_v2', 'o1', 'u1', 'p_ret', 'r_live_copy', 'v2.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1, 'd_art_a')
+              values ('d_late_v2', 'o1', 'u1', 'p_ret', 'r_live_copy', 'v2.pdf', 'application/pdf', 'u1/r_art_a/raw/solo.pdf', 'queued', 1, 'd_art_solo')
             `,
           ).rejects.toMatchObject({ code: "23514" });
 
@@ -926,6 +928,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
 
     expect(deletedKeysA).not.toContain("shared_live_raw_key");
     expect(deletedKeysA).not.toContain("u1/shared/same.pdf");
+    expect(deletedKeysA).toContain("u1/r_art_a/raw/solo.pdf");
     expect(deletedKeysA).toContain("u1/r_art_a/md/d_art_a.md");
     // Combined deletions include the shared raw source once the last owner (B) purges!
     expect(deletedKeysB).toContain("u1/shared/same.pdf");
@@ -934,10 +937,70 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     // Recovery queue rows were cleaned up on success.
     expect((await sql`select 1 from storage_cleanup_queue where kind = 'artifact_keys'`).length).toBe(0);
 
-    // 2. Transient storage error leaves durable `artifact_keys` row in `storage_cleanup_queue`, drained cleanly on retry.
+    // 1b. Full reprocess copying an older purged v1 key while setting previous_version_id = v2 (different key)
+    //     and reused_from_document_id = NULL MUST still fail with 23514; runtime app role cannot clear artifacts_purged_at!
+    await expect(
+      sql`
+        insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, previous_version_id, reused_from_document_id)
+        values ('d_full_reproc_v3', 'o1', 'u1', 'p_ret', 'r_live_copy', 'v3.pdf', 'application/pdf', 'u1/shared/same.pdf', 'queued', 1, 'd_live_copy', null)
+      `,
+    ).rejects.toMatchObject({ code: "23514" });
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set artifacts_purged_at = null, status = 'queued', execution_generation = 'g9' where id = 'r_art_a'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // 1c. Confirmed direct upload session does NOT retain expired raw key; detached surviving document (run_id IS NULL)
+    //     STILL protects both its raw key and active derived Markdown artifact!
     await sql`
-      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at)
-      values (100, 'r_art_err', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gerr', now() - interval '5 days')
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
+      values
+        (100, 'r_art_confirmed', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 2, 'gc1', now() - interval '6 days', '{"d_detached_src:md":"s3://b/u1/r_art_confirmed/md/detached.md"}'::jsonb),
+        (100, 'r_temp_deleted', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gtd', now(), '{}'::jsonb)
+    `;
+    await sql`
+      insert into upload_sessions (id, org_id, user_id, project_id, status, expires_at)
+      values ('r_art_confirmed', 'o1', 'u1', 'p_ret', 'confirmed', now() + interval '1 day')
+    `;
+    await sql`
+      insert into upload_session_files (id, session_id, filename, mime_type, size_bytes, source_key, upload_mode, status)
+      values ('usf_conf_1', 'r_art_confirmed', 'sealed.pdf', 'application/pdf', 100, 'u1/r_art_confirmed/raw/sealed.pdf', 'single', 'completed')
+    `;
+    await sql`
+      insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values
+        ('d_conf_1', 'o1', 'u1', 'p_ret', 'r_art_confirmed', 'sealed.pdf', 'application/pdf', 'u1/r_art_confirmed/raw/sealed.pdf', 'completed', 1),
+        ('d_detached_src', 'o1', 'u1', 'p_ret', 'r_art_confirmed', 'det.pdf', 'application/pdf', 'u1/shared/detached.pdf', 'completed', 1),
+        ('d_detached_live', 'o1', 'u1', 'p_ret', 'r_temp_deleted', 'det.pdf', 'application/pdf', 'u1/shared/detached.pdf', 'completed', 1)
+    `;
+    await sql`
+      insert into document_artifact_refs(document_id, slot, uri, run_id, active)
+      values ('d_detached_live', 'd_detached_live:md', 's3://b/u1/r_art_confirmed/md/detached.md', 'r_temp_deleted', true)
+    `;
+    // Delete r_temp_deleted so d_detached_live survives with run_id = NULL!
+    await sql`delete from project_runs where id = 'r_temp_deleted'`;
+
+    const deletedConfirmed: string[] = [];
+    await (maintenanceA as unknown as {
+      purgeExpiredArtifacts(storage: { bucket: string; deleteKeys(keys: string[]): Promise<void> }, batchSize: number): Promise<void>;
+    }).purgeExpiredArtifacts(
+      {
+        bucket: "b",
+        deleteKeys: async (keys) => { deletedConfirmed.push(...keys); },
+      },
+      1,
+    );
+    expect(deletedConfirmed).toContain("u1/r_art_confirmed/raw/sealed.pdf");
+    expect(deletedConfirmed).not.toContain("u1/shared/detached.pdf");
+    expect(deletedConfirmed).not.toContain("u1/r_art_confirmed/md/detached.md");
+
+    // 2. Transient storage error leaves durable `artifact_keys` row in `storage_cleanup_queue`.
+    //    If a derived URI becomes newly referenced before retry, recovery skips it while deleting the unshared raw key!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts)
+      values (100, 'r_art_err', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'gerr', now() - interval '5 days', '{"d_art_err:txt":"s3://b/u1/r_art_err/txt/new.txt"}'::jsonb)
     `;
     await sql`
       insert into documents(id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
@@ -951,6 +1014,16 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         1,
       ),
     ).rejects.toThrow(/transient S3 error/);
+    // Before retry, a surviving document acquires an active reference to the derived text URI.
+    await sql`
+      insert into document_artifact_refs(document_id, slot, uri, run_id, active)
+      values ('d_live_copy', 'd_live_copy:txt', 's3://b/u1/r_art_err/txt/new.txt', 'r_live_copy', true)
+    `;
+    const queuedBeforeDrain = await sql<{ target: string; artifact_uris: string[] }[]>`
+      select target, artifact_uris from storage_cleanup_queue where kind = 'artifact_keys'
+    `;
+    expect(queuedBeforeDrain).toHaveLength(1);
+    expect(queuedBeforeDrain[0]?.target).toBe("retention:r_art_err");
     await sql`update storage_cleanup_queue set not_before = now() where kind = 'artifact_keys'`;
     const recovered: string[] = [];
     const drainRes = await drainStorageCleanupQueue(
@@ -962,11 +1035,13 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       },
       { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
     );
-    expect(drainRes.purged).toBe(1);
+    expect(drainRes.failed).toBe(0);
+    expect(drainRes.purged).toBeGreaterThanOrEqual(1);
+    expect(await sql`select 1 from storage_cleanup_queue where kind = 'artifact_keys'`).toEqual([]);
     expect(recovered).toEqual(["u1/r_art_err/raw/err.pdf"]);
 
     // 3. Two-run batch in deleteExpiredRuns deletes BOTH runs cleanly with retention.run_deleted audit rows (no 23503!).
-    await sql`update project_runs set created_at = now() where id in ('r_art_a', 'r_art_b', 'r_art_err')`;
+    await sql`update project_runs set created_at = now() where id in ('r_art_a', 'r_art_b', 'r_art_confirmed', 'r_art_err')`;
     await (maintenanceA as unknown as { deleteExpiredRuns(batchSize: number): Promise<void> }).deleteExpiredRuns(2);
     const remaining = await sql<{ id: string }[]>`select id from project_runs where id in ('r_del1', 'r_del2')`;
     expect(remaining).toEqual([]);
