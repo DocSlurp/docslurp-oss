@@ -9,22 +9,51 @@ import { buildSettings, directDatabaseUrl } from "./folded-search-index.mjs";
 export const INDEX_NAME = "document_chunks_run_doc_page_idx";
 const BUILD_LOCK_KEY = 7_142_771_003; // distinct from migrate.mjs and folded-search-index.mjs
 
+/**
+ * Inspects exact catalog validity for `document_chunks_run_doc_page_idx`:
+ * requires table `public.document_chunks`, access method `btree`, `indisvalid AND indisready`,
+ * no partial predicate (`indpred IS NULL`), no expressions (`indexprs IS NULL`), and exact
+ * ordered key columns `(run_id, document_id, page_number)`.
+ */
 export async function briefChunkIndexState(client) {
   const { rows } = await client.query(
-    `select i.indisvalid and i.indisready as valid,
-       pg_get_indexdef(i.indexrelid) as def,
+    `select
+       i.indisvalid and i.indisready as ready,
+       am.amname as method,
+       i.indpred is null as non_partial,
+       i.indexprs is null as plain_columns,
+       (
+         select array_agg(a.attname::text order by ord)
+         from unnest(i.indkey::int2[]) with ordinality as k(attnum, ord)
+         join pg_attribute a on a.attrelid = t.oid and a.attnum = k.attnum
+         where ord <= i.indnkeyatts
+       ) as keys,
        pg_relation_size(i.indexrelid) as bytes
      from pg_index i
+     join pg_class c on c.oid = i.indexrelid
      join pg_class t on t.oid = i.indrelid
      join pg_namespace n on n.oid = t.relnamespace
-     where i.indexrelid = to_regclass($1)
+     join pg_am am on am.oid = c.relam
+     where c.oid = to_regclass($1)
        and n.nspname = 'public'
        and t.relname = 'document_chunks'`,
     [`public.${INDEX_NAME}`],
   );
-  if (rows.length === 0) return { state: "missing", bytes: 0, def: null };
-  const valid = rows[0].valid === true && /\(run_id,\s*document_id,\s*page_number\)/i.test(rows[0].def ?? "");
-  return { state: valid ? "valid" : "invalid", bytes: Number(rows[0].bytes), def: rows[0].def };
+  if (rows.length === 0) return { state: "missing", bytes: 0, keys: [] };
+  const row = rows[0];
+  const keys = Array.isArray(row.keys) ? row.keys : [];
+  const exactKeys =
+    keys.length === 3 &&
+    keys[0] === "run_id" &&
+    keys[1] === "document_id" &&
+    keys[2] === "page_number";
+  const valid =
+    row.ready === true &&
+    row.method === "btree" &&
+    row.non_partial === true &&
+    row.plain_columns === true &&
+    exactKeys;
+  return { state: valid ? "valid" : "invalid", bytes: Number(row.bytes), keys };
 }
 
 export async function ensureBriefChunkIndex(
@@ -35,19 +64,20 @@ export async function ensureBriefChunkIndex(
   if (!tbl?.present) throw new Error("public.document_chunks does not exist");
   const { rows: [{ locked }] } = await client.query("select pg_try_advisory_lock($1) as locked", [BUILD_LOCK_KEY]);
   if (!locked) {
-    log(`[brief-chunk-index] another build holds the lock; nothing to do`);
-    return { action: "busy" };
+    const current = await briefChunkIndexState(client);
+    log(`[brief-chunk-index] another build holds the lock (current state=${current.state})`);
+    return { action: "busy", ready: current.state === "valid", state: current.state };
   }
   try {
     for (let attempt = 1; ; attempt += 1) {
       const before = await briefChunkIndexState(client);
       if (before.state === "valid") {
         log(`[brief-chunk-index] ${INDEX_NAME} is valid (${before.bytes} bytes); nothing to do`);
-        return { action: "present", bytes: before.bytes };
+        return { action: "present", ready: true, bytes: before.bytes };
       }
       if (dryRun) {
         log(`[brief-chunk-index] dry run: ${INDEX_NAME} is ${before.state}`);
-        return { action: "dry-run", state: before.state };
+        return { action: "dry-run", ready: false, state: before.state };
       }
       try {
         await client.query("begin");
@@ -63,7 +93,7 @@ export async function ensureBriefChunkIndex(
         await client.query("set statement_timeout = 0");
         await client.query("select set_config('maintenance_work_mem', $1, false)", [settings.maintenanceWorkMem]);
         if (before.state === "invalid") {
-          log(`[brief-chunk-index] dropping invalid ${INDEX_NAME}`);
+          log(`[brief-chunk-index] dropping invalid or mismatched ${INDEX_NAME}`);
           await client.query(`drop index concurrently if exists public.${INDEX_NAME}`);
         }
         const started = Date.now();
@@ -74,7 +104,7 @@ export async function ensureBriefChunkIndex(
         const after = await briefChunkIndexState(client);
         if (after.state !== "valid") throw new Error(`${INDEX_NAME} is ${after.state} after build`);
         log(`[brief-chunk-index] built ${INDEX_NAME}: ${after.bytes} bytes in ${Date.now() - started}ms`);
-        return { action: "built", bytes: after.bytes, ms: Date.now() - started };
+        return { action: "built", ready: true, bytes: after.bytes, ms: Date.now() - started };
       } catch (error) {
         const retryable = error?.code === "55P03" || error?.code === "40P01";
         log(`[brief-chunk-index] attempt ${attempt} failed: ${error?.message ?? error}`);
@@ -98,9 +128,11 @@ async function main() {
     if (process.argv.includes("--status")) {
       const state = await briefChunkIndexState(client);
       console.log(`[brief-chunk-index] ${INDEX_NAME}: ${state.state}${state.state === "missing" ? "" : ` (${state.bytes} bytes)`}`);
+      if (state.state !== "valid") process.exitCode = 1;
       return;
     }
-    await ensureBriefChunkIndex(client, { dryRun: process.argv.includes("--dry-run") });
+    const result = await ensureBriefChunkIndex(client, { dryRun: process.argv.includes("--dry-run") });
+    if (result.ready !== true) process.exitCode = 1;
   } finally {
     await client.end();
   }

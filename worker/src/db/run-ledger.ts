@@ -1876,7 +1876,15 @@ export class PostgresRunLedger implements CheckpointStore {
     `,
       ...failProcessingDocumentStagesStatements(client, state.run.id, stage, message,
         options.preserveProcessingDocuments ? client`false` : client`true`),
-    ] as const)).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
+    ] as const, async (client) => {
+      // Trigger 0021 can retire an older failed document if a newer canonical version already completed.
+      const superseded = await client<{ id: string }[]>`
+        select id from documents where run_id = ${state.run.id} and superseded_at = now()
+      `;
+      if (superseded.length > 0) {
+        await invalidateRunBriefsForDocuments(client, superseded.map((row) => row.id));
+      }
+    })).catch((error: unknown) => { throw staleIfRunNotLive(asStaleExecution(error)); });
 
     // A provider throttle leaves unfinished checkpoints resumable on the next attempt.
     for (const stages of options.preserveProcessingDocuments ? [] : state.documentStages.values()) {
@@ -1984,8 +1992,14 @@ export class PostgresRunLedger implements CheckpointStore {
     // execution's late start writes nothing and is a StaleExecutionError: it must not reopen a stage, which would refuse
     // the document's files and lift its pii_blocked status.
     const guard = stageWriteGuard(state, documentId, stage, true);
-    const startQuery = (client: Sql<Record<string, unknown>>) => client<{ current: boolean }[]>`
+    const startQuery = (client: Sql<Record<string, unknown>>) => client<{ current: boolean; attempts: number }[]>`
       with execution as (select ${guard(client)} as current),
+      owned as (
+        select id from documents
+        where id = ${documentId}
+          and run_id = ${state.run.id}
+          and org_id = ${state.run.orgId ?? null}
+      ),
       checkpoint as (
         insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, started_at, updated_at, attempt_token, pii_basis)
         select ${state.run.id}, ${documentId}, ${stage}, 'processing', 1, '{}'::jsonb, now(), now(), ${token},
@@ -1997,7 +2011,7 @@ export class PostgresRunLedger implements CheckpointStore {
           (select case when ${stageFollowsPiiScan(stage)} then '' else 'pre:' end || coalesce(p.attempt_token, '')
             from document_run_stage_states p
             where p.run_id = ${state.run.id} and p.document_id = ${documentId} and p.stage_name = 'pii-detect' and p.status = 'completed')
-        where (select current from execution)
+        where (select current from execution) and exists (select 1 from owned)
         on conflict (run_id, document_id, stage_name) do update
         set status = 'processing',
             attempts = document_run_stage_states.attempts + 1,
@@ -2018,7 +2032,7 @@ export class PostgresRunLedger implements CheckpointStore {
             or split_part(document_run_stage_states.attempt_token, '|', 1) || '|' || split_part(document_run_stage_states.attempt_token, '|', 2)
               <= ${identity.order}))
           or (${options.reopenCompleted === true} and document_run_stage_states.attempt_token is not distinct from ${reopenToken}::text)
-        returning 1
+        returning attempts
       ),
       document as (
       update documents
@@ -2038,22 +2052,43 @@ export class PostgresRunLedger implements CheckpointStore {
           -- Its LanceDB text rows are that attempt's too (documents.lexical_index_key, migration 20261127T2148).
           ${lexicalKey ? client`lexical_index_key = case when ${stage} in ('pii-detect', 'embed') then null else lexical_index_key end,` : client``}
           updated_at = now()
-      where id = ${documentId} and (select current from execution) and exists (select 1 from checkpoint)
+      where id = ${documentId}
+        and run_id = ${state.run.id}
+        and org_id = ${state.run.orgId ?? null}
+        and (select current from execution)
+        and exists (select 1 from checkpoint)
       returning 1
       )
-      select current and exists (select 1 from checkpoint) as current from execution
+      select current and exists (select 1 from checkpoint) as current,
+        coalesce((select attempts from checkpoint limit 1), 0)::int as attempts
+      from execution
     `;
+    const briefTablesPresent = stage === "pii-detect" ? await runBriefTablesPresent(this.sql) : false;
     const [written] = await retryTransaction(`start-document-stage run=${state.run.id} stage=${stage}`, async () => {
-      if (stage !== "pii-detect") return await startQuery(this.sql);
+      if (stage !== "pii-detect" || !briefTablesPresent) return await startQuery(this.sql);
       return (await this.sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
         const rows = await startQuery(client);
-        if (rows[0]?.current === true) {
-          // Reopening or starting a PII scan revokes any pre-existing upload brief before external rewrites begin.
-          await invalidateRunBriefsForDocument(client, documentId);
+        const started = rows[0];
+        if (started?.current === true) {
+          // Only withdraw when reopening/retrying a scan OR when the document already has candidate exposure.
+          // A clean initial scan on an idle, unrepresented enrolled run must NOT withdraw the brief.
+          const isRescan = options.reopenCompleted === true || started.attempts > 1;
+          let hasPriorExposure = isRescan;
+          if (!hasPriorExposure) {
+            const [exp] = await client<{ exposed: boolean }[]>`
+              select exists (
+                select 1 from project_run_brief_candidates where document_id = ${documentId}
+              ) as exposed
+            `;
+            hasPriorExposure = exp?.exposed === true;
+          }
+          if (hasPriorExposure) {
+            await invalidateRunBriefsForDocument(client, documentId, { tablesPresent: briefTablesPresent });
+          }
         }
         return rows;
-      })) as unknown as { current: boolean }[];
+      })) as unknown as { current: boolean; attempts: number }[];
     }).catch((error: unknown) => { throw staleIfRunNotLive(error); });
     // Not written: a superseded or ended execution, or a completed stage this start may not reopen.
     if (written?.current !== true) throw new StaleExecutionError();
@@ -2442,8 +2477,8 @@ export class PostgresRunLedger implements CheckpointStore {
     const attemptToken = state.stageAttemptToken(documentId, stage);
     // Only an update of the attempt's own row: no row (a stage that was never started, or whose row a later path removed)
     // is a stale attempt and records nothing, so a late failure never adds a row whose artifact_uri grants file access.
-    const [written] = await retryTransaction(`fail-document-stage run=${state.run.id} stage=${stage}`, () => this.sql<{ current: boolean }[]>`
-      with execution as (select ${guard(this.sql)} as current),
+    const failQuery = (client: Sql<Record<string, unknown>>) => client<{ current: boolean; superseded_self: boolean }[]>`
+      with execution as (select ${guard(client)} as current),
       checkpoint as (
       update document_run_stage_states
       set status = 'failed',
@@ -2466,12 +2501,37 @@ export class PostgresRunLedger implements CheckpointStore {
           -- A cancelled document stays cancelled (a superseded or user-cancelled document is never revived as failed).
           and status not in ('completed', 'failed', 'pii_blocked', 'cancelled')
           and exists (select 1 from checkpoint)
-        returning 1
+        returning superseded_at = now() as superseded_self
       )
       -- A document deleted mid-stage took its stage rows with it (cascade): nothing to record, and not an error.
-      select current and (exists (select 1 from checkpoint) or not exists (select 1 from documents where id = ${documentId})) as current
+      select
+        current and (exists (select 1 from checkpoint) or not exists (select 1 from documents where id = ${documentId})) as current,
+        coalesce((select superseded_self from document limit 1), false) as superseded_self
       from execution
-    `).catch((error: unknown) => { throw staleIfRunNotLive(error); });
+    `;
+    const briefTablesPresent = await runBriefTablesPresent(this.sql);
+    const [written] = await retryTransaction(`fail-document-stage run=${state.run.id} stage=${stage}`, async () => {
+      if (!briefTablesPresent) return await failQuery(this.sql);
+      return (await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+        const rows = await failQuery(client);
+        const res = rows[0];
+        if (res?.current === true) {
+          // Trigger 0021 runs AFTER UPDATE or BEFORE UPDATE and may stamp superseded_at = now() on this document.
+          let superseded = res.superseded_self;
+          if (!superseded) {
+            const [sup] = await client<{ s: boolean }[]>`
+              select superseded_at = now() as s from documents where id = ${documentId}
+            `;
+            superseded = sup?.s === true;
+          }
+          if (superseded) {
+            await invalidateRunBriefsForDocument(client, documentId, { tablesPresent: briefTablesPresent });
+          }
+        }
+        return rows;
+      })) as unknown as { current: boolean; superseded_self: boolean }[];
+    }).catch((error: unknown) => { throw staleIfRunNotLive(error); });
     // Not written: a superseded or ended execution, or another attempt holds the stage (or it is no longer in flight).
     if (written?.current !== true) throw new StaleExecutionError();
 
@@ -2804,20 +2864,24 @@ export class PostgresRunLedger implements CheckpointStore {
       // until then are not servable under a withholding policy.
       let reusedBriefInserted = false;
       if (reused.includes("page-index")) {
-        // Pure set-based copy stays inside PostgreSQL (zero page text transferred over the wire).
-        await client`
-          insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
-          select gen_random_uuid()::text, m.target_id, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
-          from ${pairs}
-          join document_pages pages on pages.document_id = m.source_id
-          where not exists (select 1 from document_pages existing where existing.document_id = m.target_id)
+        // Pure set-based copy stays inside PostgreSQL; return ONLY distinct newly-copied document IDs (zero text!).
+        const copiedDocs = await client<{ document_id: string }[]>`
+          with copied as (
+            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+            select gen_random_uuid()::text, m.target_id, ${runId}, pages.user_id, pages.page_number, pages.text, pages.token_estimate
+            from ${pairs}
+            join document_pages pages on pages.document_id = m.source_id
+            where not exists (select 1 from document_pages existing where existing.document_id = m.target_id)
+            returning document_id
+          )
+          select distinct document_id from copied
         `;
-        if (briefTablesPresent && owner.executionGeneration && eligible.pii_policy?.enabled !== true) {
+        if (copiedDocs.length > 0 && briefTablesPresent && owner.executionGeneration && eligible.pii_policy?.enabled !== true) {
           reusedBriefInserted = await recordReusedRunBriefCandidates(client, {
             orgId: owner.orgId,
             runId,
             executionGeneration: owner.executionGeneration,
-            targetDocumentIds: targetIds,
+            targetDocumentIds: copiedDocs.map((row) => row.document_id),
             policyFingerprint: runBriefPiiPolicyFingerprint(eligible.pii_policy),
             piiProof: {
               mode: "none",

@@ -131,7 +131,7 @@ export async function recordRunBriefCandidates(
   tx: SqlClient,
   input: RecordRunBriefCandidatesInput,
 ): Promise<boolean> {
-  if (!input.executionGeneration) return false;
+  if (!input.orgId || !input.executionGeneration) return false;
   const chosen = selectBriefCandidatePages(input.pages);
   if (chosen.length === 0) return false;
   const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
@@ -139,21 +139,33 @@ export async function recordRunBriefCandidates(
 
   // FOR KEY SHARE is compatible with ordinary claim locks (FOR NO KEY UPDATE)
   // and conflicts with FOR UPDATE withdrawal/generation rotation.
+  // Also require r.control_state IS NULL so paused/held runs skip optional delta production cleanly.
   const [brief] = await tx<{ run_id: string }[]>`
-    select run_id
-    from project_run_briefs
-    where run_id = ${input.runId}
-      and org_id is not distinct from ${input.orgId}
-      and enrolled = true
-      and execution_generation = ${input.executionGeneration}
-      and work_status not in ('withdrawn', 'settled')
-    for key share
+    select b.run_id
+    from project_run_briefs b
+    join project_runs r
+      on r.id = b.run_id
+     and r.org_id = ${input.orgId}
+     and r.execution_generation = ${input.executionGeneration}
+     and r.control_state is null
+     and r.status in ('queued', 'processing', 'completed')
+    where b.run_id = ${input.runId}
+      and b.org_id = ${input.orgId}
+      and b.enrolled = true
+      and b.execution_generation = ${input.executionGeneration}
+      and b.work_status not in ('withdrawn', 'settled')
+    for key share of b
   `;
   if (!brief) return false;
 
   const pageIds = chosen.map((p) => p.pageId);
   const pageNumbers = chosen.map((p) => p.pageNumber);
   const slots = chosen.map((_, i) => i + 1);
+  const requireCompletedPiiScan = input.piiProof.mode === "pii-detect";
+  const scanToken = input.piiProof.scanToken;
+  if (requireCompletedPiiScan && (!scanToken || scanToken.length === 0)) {
+    return false;
+  }
 
   const inserted = await tx<{ page_id: string }[]>`
     insert into project_run_brief_candidates (
@@ -183,17 +195,45 @@ export async function recordRunBriefCandidates(
     join documents d
       on d.id = ${input.documentId}
      and d.run_id = ${input.runId}
-     and d.org_id is not distinct from ${input.orgId}
+     and d.org_id = ${input.orgId}
      and d.superseded_at is null
      and d.purged_at is null
      and coalesce(d.source_materialization_blocked, false) = false
      and d.status not in ('failed', 'cancelled', 'pii_blocked')
+     and coalesce((d.metadata->'pii'->>'blocked')::boolean, false) = false
+     and coalesce((d.metadata->'pii'->>'redacted')::boolean, false) = false
+     and coalesce((d.metadata->'pii'->>'reviewRequired')::boolean, false) = false
+     and coalesce(d.metadata->'pii'->>'scope', 'none') in ('none', 'pages')
     join document_pages p
       on p.id = v.page_id
      and p.document_id = d.id
      and p.run_id = ${input.runId}
      and p.page_number = v.page_number
     where length(btrim(p.text)) > 0
+      and not (
+        jsonb_typeof(d.metadata->'pii'->'withheldPages') = 'array'
+        and exists (
+          select 1
+          from jsonb_array_elements_text(d.metadata->'pii'->'withheldPages') as wp(val)
+          where wp.val = p.page_number::text
+        )
+      )
+      and (
+        ${!requireCompletedPiiScan}
+        or exists (
+          select 1
+          from document_run_stage_states s
+          where s.run_id = ${input.runId}
+            and s.document_id = d.id
+            and s.stage_name = 'pii-detect'
+            and s.status = 'completed'
+            and s.attempt_token = ${scanToken}::text
+            and (s.stats->>'blocked')::boolean = false
+            and (s.stats->>'redacted')::boolean = false
+            and (s.stats->>'reviewRequired')::boolean = false
+            and s.stats->>'withholding' in ('none', 'pages')
+        )
+      )
     on conflict do nothing
     returning page_id
   `;
@@ -218,41 +258,46 @@ export async function recordReusedRunBriefCandidates(
     tablesPresent?: boolean;
   },
 ): Promise<boolean> {
-  if (!input.executionGeneration || input.targetDocumentIds.length === 0) return false;
+  if (!input.orgId || !input.executionGeneration || input.targetDocumentIds.length === 0) return false;
   const present = input.tablesPresent ?? (await runBriefTablesPresent(tx));
   if (!present) return false;
 
   const [brief] = await tx<{ run_id: string }[]>`
-    select run_id
-    from project_run_briefs
-    where run_id = ${input.runId}
-      and org_id is not distinct from ${input.orgId}
-      and enrolled = true
-      and execution_generation = ${input.executionGeneration}
-      and work_status not in ('withdrawn', 'settled')
-    for key share
+    select b.run_id
+    from project_run_briefs b
+    join project_runs r
+      on r.id = b.run_id
+     and r.org_id = ${input.orgId}
+     and r.execution_generation = ${input.executionGeneration}
+     and r.control_state is null
+     and r.status in ('queued', 'processing', 'completed')
+    where b.run_id = ${input.runId}
+      and b.org_id = ${input.orgId}
+      and b.enrolled = true
+      and b.execution_generation = ${input.executionGeneration}
+      and b.work_status not in ('withdrawn', 'settled')
+    for key share of b
   `;
   if (!brief) return false;
 
   const targetIds = [...new Set(input.targetDocumentIds)];
-  const inserted = await tx<{ page_id: string }[]>`
-    with eligible_pages as (
+  const [result] = await tx<{ inserted: boolean }[]>`
+    with eligible_keys as (
       select
         d.id as document_id,
         d.materialization_generation,
         p.id as page_id,
         p.page_number,
-        p.text,
         row_number() over (
           partition by d.id
           order by
-            (length(regexp_replace(p.text, '\s+', '', 'g')) >= ${MIN_CANDIDATE_NONSPACE_CHARS}) desc,
+            (length(regexp_replace(p.text, '[[:space:]]+', '', 'g')) >= ${MIN_CANDIDATE_NONSPACE_CHARS}) desc,
             p.page_number asc
         ) as slot
       from documents d
       join documents src
         on src.id = d.reused_from_document_id
-       and src.org_id is not distinct from d.org_id
+       and src.org_id = d.org_id
        and src.purged_at is null
        and src.status not in ('failed', 'cancelled', 'pii_blocked')
        and coalesce((src.metadata->'pii'->>'blocked')::boolean, false) = false
@@ -262,9 +307,13 @@ export async function recordReusedRunBriefCandidates(
       join document_pages p
         on p.document_id = d.id
        and p.run_id = ${input.runId}
+      join document_pages src_p
+        on src_p.document_id = src.id
+       and src_p.page_number = p.page_number
+       and src_p.text = p.text
       where d.id = any(${targetIds}::text[])
         and d.run_id = ${input.runId}
-        and d.org_id is not distinct from ${input.orgId}
+        and d.org_id = ${input.orgId}
         and d.superseded_at is null
         and d.purged_at is null
         and coalesce(d.source_materialization_blocked, false) = false
@@ -273,40 +322,48 @@ export async function recordReusedRunBriefCandidates(
         and not exists (
           select 1
           from document_page_states ps
-          where ps.document_id = src.id
+          where ps.document_id in (src.id, d.id)
             and ps.page_number = p.page_number
             and (ps.materialized_by = 'query' or ps.state = 'blocked-pii')
         )
+    ),
+    winners as (
+      select ek.document_id, ek.materialization_generation, ek.page_id, ek.page_number, ek.slot, p.text
+      from eligible_keys ek
+      join document_pages p on p.id = ek.page_id
+      where ek.slot <= 2
+    ),
+    inserted as (
+      insert into project_run_brief_candidates (
+        run_id,
+        execution_generation,
+        document_id,
+        slot,
+        page_id,
+        page_number,
+        text_sha256,
+        materialization_generation,
+        policy_fingerprint,
+        pii_proof
+      )
+      select
+        ${input.runId},
+        ${input.executionGeneration},
+        w.document_id,
+        w.slot::smallint,
+        w.page_id,
+        w.page_number,
+        encode(pg_catalog.sha256(convert_to(w.text, 'UTF8')), 'hex'),
+        w.materialization_generation,
+        ${input.policyFingerprint},
+        ${tx.json(input.piiProof as unknown as JSONValue)}::jsonb
+      from winners w
+      on conflict do nothing
+      returning 1
     )
-    insert into project_run_brief_candidates (
-      run_id,
-      execution_generation,
-      document_id,
-      slot,
-      page_id,
-      page_number,
-      text_sha256,
-      materialization_generation,
-      policy_fingerprint,
-      pii_proof
-    )
-    select
-      ${input.runId},
-      ${input.executionGeneration},
-      ep.document_id,
-      ep.slot::smallint,
-      ep.page_id,
-      ep.page_number,
-      encode(pg_catalog.sha256(convert_to(ep.text, 'UTF8')), 'hex'),
-      ep.materialization_generation,
-      ${input.policyFingerprint},
-      ${tx.json(input.piiProof as unknown as JSONValue)}::jsonb
-    from eligible_pages ep
-    where ep.slot <= 2
-    on conflict do nothing
-    returning page_id
+    select exists (select 1 from inserted) as inserted
   `;
-  return inserted.length > 0;
+  return result?.inserted === true;
 }
 
 /**

@@ -146,6 +146,8 @@ export class PageIndexStage implements Stage {
               runId: state.run.id,
               documentId: document.id,
               expectedExecutionGeneration: state.executionGeneration ?? null,
+              stageName: this.name,
+              attemptToken: state.stageAttemptToken(document.id, this.name),
               ...(briefCandidate ? { briefCandidate } : {}),
             };
             await state.store.content.insertPages(scope, pageRows);

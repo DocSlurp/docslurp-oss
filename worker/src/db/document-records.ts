@@ -15,8 +15,13 @@ export type DocumentRowScope = {
   orgId: string | null;
   runId: string;
   documentId: string;
-  /** Execution generation fencing optional run-brief candidate writes on page commits. */
+  /** Execution generation fencing optional run-brief candidate writes and page mutations. */
   expectedExecutionGeneration?: string | null;
+  /** Active stage name & attempt token fencing page mutations against Temporal takeover. */
+  stageName?: string;
+  attemptToken?: string | null;
+  /** Expected documents.materialization_generation when fencing against source revocation. */
+  expectedMaterializationGeneration?: number;
   /** Cleared PII proof for recording bounded run-brief candidates alongside page commits. */
   briefCandidate?: {
     policyFingerprint: string;

@@ -81,26 +81,41 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-  run_matches boolean;
+  run_row record;
+  is_trusted_publisher boolean;
   is_completion_wake boolean;
   is_withdrawal boolean;
 BEGIN
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.project_runs r
-    WHERE r.id = NEW.run_id
-      AND r.org_id IS NOT DISTINCT FROM NEW.org_id
-      AND r.project_id = NEW.project_id
-  ) INTO run_matches;
-  IF NOT run_matches THEN
-    RAISE EXCEPTION 'project_run_briefs row must match owning project_runs (id, org_id, project_id)'
+  SELECT r.id, r.org_id, r.project_id, r.status, r.execution_generation
+    INTO run_row
+  FROM public.project_runs r
+  WHERE r.id = NEW.run_id
+    AND r.org_id IS NOT NULL
+    AND r.org_id = NEW.org_id
+    AND r.project_id = NEW.project_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'project_run_briefs row must match owning project_runs (id, non-null org_id, project_id)'
       USING ERRCODE = '23514';
   END IF;
 
-  IF TG_OP = 'UPDATE' AND current_user = 'docslurp_worker' THEN
+  -- Only principals permitted to append attempt accounting rows (table owner and API role,
+  -- regardless of custom role names) may publish briefs or manage scheduler claims.
+  is_trusted_publisher := pg_catalog.has_table_privilege(current_user, 'public.project_run_brief_attempts', 'INSERT');
+
+  IF TG_OP = 'UPDATE' AND NOT is_trusted_publisher THEN
+    IF NEW.org_id IS DISTINCT FROM OLD.org_id
+       OR NEW.project_id IS DISTINCT FROM OLD.project_id
+       OR NEW.execution_generation IS DISTINCT FROM OLD.execution_generation THEN
+      RAISE EXCEPTION 'worker role cannot mutate brief ownership or execution generation'
+        USING ERRCODE = '42501';
+    END IF;
+
     is_completion_wake :=
       OLD.enrolled = true
       AND OLD.work_status NOT IN ('withdrawn', 'settled')
+      AND run_row.status = 'completed'
+      AND run_row.execution_generation = OLD.execution_generation
       AND NEW.work_status = OLD.work_status
       AND NEW.pending_dirty = true
       AND NEW.run_completed_at IS NOT NULL
@@ -124,7 +139,7 @@ BEGIN
       AND NEW.delivery_revision = OLD.delivery_revision + 1;
 
     IF NOT (is_completion_wake OR is_withdrawal) THEN
-      RAISE EXCEPTION 'docslurp_worker may only perform brief completion wake or monotonic null withdrawal'
+      RAISE EXCEPTION 'worker role may only perform completed-run wake or monotonic null withdrawal'
         USING ERRCODE = '42501';
     END IF;
   END IF;
@@ -154,59 +169,85 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-  parent_org_id text;
-  parent_project_id text;
-  parent_enrolled boolean;
-  parent_status text;
-  verified boolean;
+  parent_row record;
+  target_row record;
 BEGIN
   IF NEW.processed_at IS NOT NULL OR NEW.evaluated_pass IS NOT NULL THEN
     RAISE EXCEPTION 'candidate inserts must leave processed_at and evaluated_pass null'
       USING ERRCODE = '42501';
   END IF;
 
+  -- Database-managed ordering timestamp: callers cannot spoof committed_at.
+  NEW.committed_at := clock_timestamp();
+
+  -- Validate non-empty policy fingerprint and structured pii_proof shape.
+  IF length(btrim(coalesce(NEW.policy_fingerprint, ''))) = 0
+     OR jsonb_typeof(NEW.pii_proof) IS DISTINCT FROM 'object'
+     OR coalesce(NEW.pii_proof->>'mode', '') NOT IN ('none', 'pii-detect', 'deferred-map')
+     OR coalesce(NEW.pii_proof->>'coverageType', '') NOT IN ('no_policy', 'full_scan', 'scanned_pages')
+     OR length(btrim(coalesce(NEW.pii_proof->>'clearedAt', ''))) = 0 THEN
+    RAISE EXCEPTION 'candidate must supply a valid policy_fingerprint and pii_proof object'
+      USING ERRCODE = '23514';
+  END IF;
+
   SELECT b.org_id, b.project_id, b.enrolled, b.work_status
-    INTO parent_org_id, parent_project_id, parent_enrolled, parent_status
+    INTO parent_row
   FROM public.project_run_briefs b
   WHERE b.run_id = NEW.run_id
     AND b.execution_generation = NEW.execution_generation
   FOR KEY SHARE;
 
-  IF NOT FOUND OR parent_enrolled IS NOT TRUE OR parent_status IN ('withdrawn', 'settled') THEN
-    RAISE EXCEPTION 'candidate parent brief is missing, unenrolled, or closed'
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'candidate parent brief does not exist for (run_id, execution_generation)'
       USING ERRCODE = '23514';
   END IF;
 
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.project_runs r
-    JOIN public.documents d
-      ON d.id = NEW.document_id
-     AND d.run_id = r.id
-     AND d.org_id IS NOT DISTINCT FROM r.org_id
-     AND d.project_id = r.project_id
-    JOIN public.document_pages p
-      ON p.id = NEW.page_id
-     AND p.document_id = d.id
-     AND p.run_id = r.id
-     AND p.page_number = NEW.page_number
-    WHERE r.id = NEW.run_id
-      AND r.org_id IS NOT DISTINCT FROM parent_org_id
-      AND r.project_id = parent_project_id
-      AND r.execution_generation = NEW.execution_generation
-      AND r.control_state IS NULL
-      AND r.status IN ('queued', 'processing', 'completed')
-      AND d.superseded_at IS NULL
-      AND d.purged_at IS NULL
-      AND coalesce(d.source_materialization_blocked, false) = false
-      AND d.materialization_generation = NEW.materialization_generation
-      AND d.status NOT IN ('failed', 'cancelled', 'pii_blocked')
-      AND encode(pg_catalog.sha256(convert_to(p.text, 'UTF8')), 'hex') = NEW.text_sha256
-  ) INTO verified;
+  -- Verify hard ownership, generation, and exact page-digest integrity first (always raises on violation).
+  SELECT
+    r.status AS run_status,
+    r.control_state AS run_control_state,
+    d.superseded_at AS doc_superseded_at,
+    d.purged_at AS doc_purged_at,
+    coalesce(d.source_materialization_blocked, false) AS doc_source_blocked,
+    d.status AS doc_status
+    INTO target_row
+  FROM public.project_runs r
+  JOIN public.documents d
+    ON d.id = NEW.document_id
+   AND d.run_id = r.id
+   AND d.org_id IS NOT NULL
+   AND d.org_id = r.org_id
+   AND d.project_id = r.project_id
+  JOIN public.document_pages p
+    ON p.id = NEW.page_id
+   AND p.document_id = d.id
+   AND p.run_id = r.id
+   AND p.page_number = NEW.page_number
+  WHERE r.id = NEW.run_id
+    AND r.org_id IS NOT NULL
+    AND r.org_id = parent_row.org_id
+    AND r.project_id = parent_row.project_id
+    AND r.execution_generation = NEW.execution_generation
+    AND d.materialization_generation = NEW.materialization_generation
+    AND encode(pg_catalog.sha256(convert_to(p.text, 'UTF8')), 'hex') = NEW.text_sha256;
 
-  IF NOT verified THEN
-    RAISE EXCEPTION 'candidate must reference a live owning page with matching tenant scope, generation, and SHA-256 digest'
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'candidate must reference an owning page with matching tenant scope, generation, and SHA-256 digest'
       USING ERRCODE = '23514';
+  END IF;
+
+  -- Ephemeral scheduling ineligibility (e.g. pause_requested, brief settled concurrently,
+  -- unenrolled, or document blocked/superseded) silently skips the optional candidate
+  -- without aborting the enclosing page write transaction.
+  IF parent_row.enrolled IS NOT TRUE
+     OR parent_row.work_status IN ('withdrawn', 'settled')
+     OR target_row.run_control_state IS NOT NULL
+     OR target_row.run_status NOT IN ('queued', 'processing', 'completed')
+     OR target_row.doc_superseded_at IS NOT NULL
+     OR target_row.doc_purged_at IS NOT NULL
+     OR target_row.doc_source_blocked = true
+     OR target_row.doc_status IN ('failed', 'cancelled', 'pii_blocked') THEN
+    RETURN NULL;
   END IF;
 
   RETURN NEW;

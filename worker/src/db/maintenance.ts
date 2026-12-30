@@ -38,6 +38,7 @@ type BudgetAlertRow = {
 
 type ArtifactRetentionRow = {
   run_id: string;
+  execution_generation: string | null;
   user_id: string;
   org_id: string | null;
   project_id: string;
@@ -49,6 +50,7 @@ type ArtifactRetentionRow = {
 
 type RunRetentionRow = {
   run_id: string;
+  execution_generation: string | null;
   user_id: string;
   org_id: string | null;
   project_id: string;
@@ -671,6 +673,7 @@ export class Maintenance {
       `
       select
         r.id as run_id,
+        r.execution_generation,
         r.user_id,
         r.org_id,
         r.project_id,
@@ -712,7 +715,7 @@ export class Maintenance {
           where source.run_id = r.id
             and reusing_run.status not in ('completed', 'failed')
         )
-      group by r.id, r.user_id, r.org_id, r.project_id, w.name
+      group by r.id, r.execution_generation, r.user_id, r.org_id, r.project_id, w.name
       order by r.created_at asc
       limit $1
       `,
@@ -720,18 +723,35 @@ export class Maintenance {
     );
 
     for (const row of rows) {
-      // Revoke source reads AND withdraw any run brief atomically BEFORE external deletion.
-      // If storage deletion fails, the brief is already withdrawn and retries are idempotent.
+      // Phase 1: Under the run lock, re-verify generation, retention cutoff, and active reuse exclusions,
+      // lock affected documents in ascending ID order BEFORE the brief, revoke source reads, and withdraw the brief
+      // BEFORE external storage deletion. If a retry rotated the run or retention changed, skip this item cleanly.
       const revoked = await this.sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
         const [lockedRun] = await client<{ id: string }[]>`
-          select id from project_runs
-          where id = ${row.run_id}
-            and status in ('completed', 'failed')
-            and artifacts_purged_at is null
-          for update
+          select r.id
+          from project_runs r
+          join projects w on w.id = r.project_id
+          where r.id = ${row.run_id}
+            and r.execution_generation is not distinct from ${row.execution_generation}::text
+            and r.status in ('completed', 'failed')
+            and r.artifacts_purged_at is null
+            and w.artifact_retention_days is not null
+            and r.created_at < now() - make_interval(days => w.artifact_retention_days)
+            and not exists (
+              select 1
+              from documents source
+              join documents reusing on reusing.reused_from_document_id = source.id
+              join project_runs reusing_run on reusing_run.id = reusing.run_id
+              where source.run_id = r.id
+                and reusing_run.status not in ('completed', 'failed')
+            )
+          for update of r
         `;
         if (!lockedRun) return false;
+        await client`
+          select id from documents where run_id = ${row.run_id} order by id asc for update
+        `;
         await client`
           update documents
           set materialization_generation = materialization_generation + 1,
@@ -778,98 +798,113 @@ export class Maintenance {
       }
       await storage.deleteKeys([...keys]);
 
-      if (await this.tableExists("document_page_states")) {
-        // A kept model read (read_text) is page content too: a later query must not republish it. The billing
-        // decision (read_billed_run) stays, so the page is never charged again.
-        await this.sql`
-          update document_page_states s
-          set read_text = null
-          from documents d
-          where d.id = s.document_id and d.run_id = ${row.run_id} and s.read_text is not null
-        `;
-      }
+      const hasPageStates = await this.tableExists("document_page_states");
+      const hasPropositions = await this.tableExists("document_propositions");
+      const hasSummaries = await this.tableExists("document_summaries");
+      const hasSummaryTrees = await this.tableExists("document_summary_trees");
+      const hasChunks = await this.tableExists("document_chunks");
+      const hasPages = await this.tableExists("document_pages");
+      const hasVectorIndexes = await this.tableExists("vector_indexes");
 
-      if (await this.tableExists("document_propositions")) {
-        await this.sql`
-          delete from document_propositions
-          where run_id = ${row.run_id}
-        `;
-      }
       await this.removeRunGraphContributions(row.project_id, row.run_id);
-      if (await this.tableExists("document_summaries")) {
-        await this.sql`
-          delete from document_summaries
-          where run_id = ${row.run_id}
+
+      // Phase 2: Re-verify the exact generation and retention predicates under the run lock BEFORE
+      // any post-I/O database deletion or purge stamp. If a retry rotated the run during storage I/O,
+      // abort the entire item without touching the newer execution or setting artifacts_purged_at.
+      const finalized = await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+        const [lockedRun] = await client<{ id: string }[]>`
+          select r.id
+          from project_runs r
+          join projects w on w.id = r.project_id
+          where r.id = ${row.run_id}
+            and r.execution_generation is not distinct from ${row.execution_generation}::text
+            and r.status in ('completed', 'failed')
+            and r.artifacts_purged_at is null
+            and w.artifact_retention_days is not null
+            and r.created_at < now() - make_interval(days => w.artifact_retention_days)
+            and not exists (
+              select 1
+              from documents source
+              join documents reusing on reusing.reused_from_document_id = source.id
+              join project_runs reusing_run on reusing_run.id = reusing.run_id
+              where source.run_id = r.id
+                and reusing_run.status not in ('completed', 'failed')
+            )
+          for update of r
         `;
-      }
-      if (await this.tableExists("document_summary_trees")) {
-        // The summary tree is derived from this run's chunks. Its registry rows go here; its rows in the project's
-        // summaries table go with the vector targets handed to the cleanup sweep below (strict delete).
-        await this.sql`
-          delete from document_summary_tree_nodes
-          where document_id in (select id from documents where run_id = ${row.run_id})
+        if (!lockedRun) return false;
+
+        // Canonical lock order: run -> documents (id asc) -> brief -> candidates -> derived rows.
+        await client`
+          select id from documents where run_id = ${row.run_id} order by id asc for update
         `;
-        await this.sql`
-          delete from document_summary_trees
-          where document_id in (select id from documents where run_id = ${row.run_id})
-        `;
-      }
-      if (await this.tableExists("document_chunks")) {
-        await this.sql`
-          delete from document_chunks
-          where run_id = ${row.run_id}
-        `;
-      }
-      if (await this.tableExists("document_pages")) {
-        await this.sql.begin(async (tx) => {
-          const client = tx as unknown as Sql<Record<string, unknown>>;
-          const [lockedRun] = await client<{ id: string }[]>`
-            select id from project_runs
-            where id = ${row.run_id}
-              and status in ('completed', 'failed')
-              and artifacts_purged_at is null
-            for update
-          `;
-          if (!lockedRun) return;
-          await invalidateRunBriefForRun(client, row.run_id);
+        await invalidateRunBriefForRun(client, row.run_id);
+
+        if (hasPageStates) {
           await client`
-            delete from document_pages
-            where run_id = ${row.run_id}
+            update document_page_states s
+            set read_text = null
+            from documents d
+            where d.id = s.document_id and d.run_id = ${row.run_id} and s.read_text is not null
           `;
-        });
-      }
-      if (await this.tableExists("vector_indexes")) {
-        // The documents stay, but their LanceDB rows must go too: hand the
-        // vector targets to the cleanup sweep before the index rows vanish.
-        await this.sql`
-          insert into document_cleanup_queue (
-            document_id, org_id, user_id, project_id, run_id, source_key, delete_source, vector_targets
-          )
-          select d.id, coalesce(d.org_id, ${row.org_id ?? ""}), d.user_id, d.project_id, d.run_id, d.source_key, false,
-            jsonb_agg(distinct jsonb_build_object(
-              'backend', vi.backend, 'embeddingModel', vi.embedding_model, 'dimension', vi.dimension))
-          from documents d
-          join vector_indexes vi on vi.document_id = d.id
-          where d.run_id = ${row.run_id}
-          group by d.id
-          on conflict (document_id) do nothing
+        }
+        if (hasPropositions) {
+          await client`delete from document_propositions where run_id = ${row.run_id}`;
+        }
+        if (hasSummaries) {
+          await client`delete from document_summaries where run_id = ${row.run_id}`;
+        }
+        if (hasSummaryTrees) {
+          await client`
+            delete from document_summary_tree_nodes
+            where document_id in (select id from documents where run_id = ${row.run_id})
+          `;
+          await client`
+            delete from document_summary_trees
+            where document_id in (select id from documents where run_id = ${row.run_id})
+          `;
+        }
+        if (hasChunks) {
+          await client`delete from document_chunks where run_id = ${row.run_id}`;
+        }
+        if (hasPages) {
+          await client`delete from document_pages where run_id = ${row.run_id}`;
+        }
+        if (hasVectorIndexes) {
+          await client`
+            insert into document_cleanup_queue (
+              document_id, org_id, user_id, project_id, run_id, source_key, delete_source, vector_targets
+            )
+            select d.id, coalesce(d.org_id, ${row.org_id ?? ""}), d.user_id, d.project_id, d.run_id, d.source_key, false,
+              jsonb_agg(distinct jsonb_build_object(
+                'backend', vi.backend, 'embeddingModel', vi.embedding_model, 'dimension', vi.dimension))
+            from documents d
+            join vector_indexes vi on vi.document_id = d.id
+            where d.run_id = ${row.run_id}
+            group by d.id
+            on conflict (document_id) do nothing
+          `;
+          await client`
+            delete from vector_indexes
+            where document_id in (
+              select id
+              from documents
+              where run_id = ${row.run_id}
+            )
+          `;
+        }
+        await client`
+          update project_runs
+          set
+            artifacts_purged_at = now(),
+            updated_at = now()
+          where id = ${row.run_id}
+            and execution_generation is not distinct from ${row.execution_generation}::text
         `;
-        await this.sql`
-          delete from vector_indexes
-          where document_id in (
-            select id
-            from documents
-            where run_id = ${row.run_id}
-          )
-        `;
-      }
-      await this.sql`
-        update project_runs
-        set
-          artifacts_purged_at = now(),
-          updated_at = now()
-        where id = ${row.run_id}
-      `;
+        return true;
+      });
+      if (!finalized) continue;
       await this.notifySearchEligibilityChanged([row.project_id]);
 
       await appendAuditLog(this.sql, {
@@ -893,6 +928,7 @@ export class Maintenance {
       `
       select
         r.id as run_id,
+        r.execution_generation,
         r.user_id,
         r.org_id,
         r.project_id,
@@ -919,6 +955,57 @@ export class Maintenance {
     );
 
     for (const row of rows) {
+      // A deleted run takes its documents and artifacts with it, whether or
+      // not artifact retention already purged them. The documents and
+      // project_runs BEFORE DELETE triggers enqueue LanceDB, raw-source and
+      // run-prefix cleanup for the worker sweep (docs/data-deletion.md).
+      await this.removeRunGraphContributions(row.project_id, row.run_id);
+      const deleted = await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+        // Re-verify generation, retention cutoff, and active reuse under the run lock.
+        const [lockedRun] = await client<{ id: string }[]>`
+          select r.id
+          from project_runs r
+          join projects w on w.id = r.project_id
+          where r.id = ${row.run_id}
+            and r.execution_generation is not distinct from ${row.execution_generation}::text
+            and r.status in ('completed', 'failed')
+            and w.run_retention_days is not null
+            and r.created_at < now() - make_interval(days => w.run_retention_days)
+            and not exists (
+              select 1
+              from documents source
+              join documents reusing on reusing.reused_from_document_id = source.id
+              join project_runs reusing_run on reusing_run.id = reusing.run_id
+              where source.run_id = r.id
+                and reusing_run.status not in ('completed', 'failed')
+            )
+          for update of r
+        `;
+        if (!lockedRun) return false;
+        // Canonical lock order: run -> ALL affected documents (id asc) -> brief -> candidates -> delete documents -> delete run.
+        // Prevents 40P01 deadlocks against both document-first invalidators (superseded-purge, pii-deferred-outcome)
+        // and brief-first drains (candidates deleted before document cascade).
+        await client`
+          select id
+          from documents
+          where run_id = ${row.run_id}
+             or previous_version_id in (select id from documents where run_id = ${row.run_id})
+          order by id asc
+          for update
+        `;
+        await invalidateRunBriefForRun(client, row.run_id);
+        // Newer versions in other runs keep a valid (null) predecessor link.
+        await client`
+          update documents set previous_version_id = null
+          where previous_version_id in (select id from documents where run_id = ${row.run_id})
+            and run_id is distinct from ${row.run_id}
+        `;
+        await client`delete from documents where run_id = ${row.run_id}`;
+        await client`delete from project_runs where id = ${row.run_id}`;
+        return true;
+      });
+      if (!deleted) continue;
       await appendAuditLog(this.sql, {
         orgId: row.org_id,
         userId: row.user_id,
@@ -930,33 +1017,6 @@ export class Maintenance {
         metadata: {
           projectName: row.project_name,
         },
-      });
-
-      // A deleted run takes its documents and artifacts with it, whether or
-      // not artifact retention already purged them. The documents and
-      // project_runs BEFORE DELETE triggers enqueue LanceDB, raw-source and
-      // run-prefix cleanup for the worker sweep (docs/data-deletion.md).
-      await this.removeRunGraphContributions(row.project_id, row.run_id);
-      await this.sql.begin(async (tx) => {
-        const client = tx as unknown as Sql<Record<string, unknown>>;
-        // Canonical lock order: lock the run and withdraw/clear its brief BEFORE deleting documents
-        // (avoids 40P01 deadlock where document cascade deletes candidates before run cascade locks the brief).
-        const [lockedRun] = await client<{ id: string }[]>`
-          select id from project_runs
-          where id = ${row.run_id}
-            and status in ('completed', 'failed')
-          for update
-        `;
-        if (!lockedRun) return;
-        await invalidateRunBriefForRun(client, row.run_id);
-        // Newer versions in other runs keep a valid (null) predecessor link.
-        await client`
-          update documents set previous_version_id = null
-          where previous_version_id in (select id from documents where run_id = ${row.run_id})
-            and run_id is distinct from ${row.run_id}
-        `;
-        await client`delete from documents where run_id = ${row.run_id}`;
-        await client`delete from project_runs where id = ${row.run_id}`;
       });
       await this.notifySearchEligibilityChanged([row.project_id]);
     }

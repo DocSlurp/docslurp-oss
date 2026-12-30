@@ -195,6 +195,16 @@ export const runBriefResponseSchema = z
         message: `${val.status} status requires null brief`,
       });
     }
+    if (
+      val.searchableCoverage !== null &&
+      val.searchableCoverage.hasSearchablePages &&
+      val.searchableCoverage.searchablePages === 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "hasSearchablePages cannot be true when searchablePages is 0",
+      });
+    }
     if (val.brief) {
       const seenQuestionIds = new Set<string>();
       for (const q of val.brief.questions) {

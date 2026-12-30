@@ -281,8 +281,11 @@ export class PostgresDocumentContent {
       token_estimate: page.tokenEstimate,
     }));
 
-    let notifyBrief = false;
-    let briefCandidateAttempted = false;
+    if (!scope.orgId) {
+      throw new DocumentOutOfScopeError(scope.documentId, "org");
+    }
+
+    let briefCandidatesInserted = false;
     const tablesPresent = await runBriefTablesPresent(this.sql);
 
     // Bounded per-batch commits (1,000 rows per transaction) keep first-page visibility fast
@@ -292,15 +295,15 @@ export class PostgresDocumentContent {
       await this.sql.begin(async (tx) => {
         const client = tx as unknown as Sql<Record<string, unknown>>;
 
-        // 1. Fence execution generation on the run row BEFORE any document/page read or write.
+        // 1. Fence execution generation & liveness on the run row BEFORE any document/page read or write.
         if (scope.expectedExecutionGeneration !== undefined) {
           const [liveRun] = await client<{ ok: boolean }[]>`
             select true as ok
             from project_runs
             where id = ${scope.runId}
-              and org_id is not distinct from ${scope.orgId}
+              and org_id = ${scope.orgId}
               and execution_generation is not distinct from ${scope.expectedExecutionGeneration}::text
-              and status not in ('failed', 'cancelled')
+              and status in ('queued', 'processing')
               and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
             for key share
           `;
@@ -310,18 +313,25 @@ export class PostgresDocumentContent {
         }
 
         // 2. Lock and validate the owning document row FIRST (canonical lock order: run -> document -> pages).
-        // Never read any document_pages bytes before tenant ownership is verified.
-        const [ownedDoc] = await client<{ id: string }[]>`
-          select id
+        // Never read any document_pages bytes before non-null tenant ownership is verified.
+        const [ownedDoc] = await client<{
+          id: string;
+          status: string;
+          superseded_at: string | null;
+          purged_at: string | null;
+          source_materialization_blocked: boolean | null;
+          materialization_generation: number | null;
+        }[]>`
+          select id, status, superseded_at, purged_at, source_materialization_blocked, materialization_generation
           from documents
           where id = ${scope.documentId}
-            and org_id is not distinct from ${scope.orgId}
+            and org_id = ${scope.orgId}
             and run_id = ${scope.runId}
           for no key update
         `;
         if (!ownedDoc) {
           const [found] = await client<{ org_ok: boolean; run_ok: boolean }[]>`
-            select coalesce(org_id is not distinct from ${scope.orgId}, false) as org_ok,
+            select coalesce(org_id = ${scope.orgId}, false) as org_ok,
                    coalesce(run_id = ${scope.runId}, false) as run_ok
             from documents
             where id = ${scope.documentId}
@@ -335,7 +345,42 @@ export class PostgresDocumentContent {
           throw new DocumentNotFoundError(scope.documentId);
         }
 
-        // 3. Compare existing page rows inside PostgreSQL under the document lock (zero text returned
+        if (scope.expectedExecutionGeneration !== undefined) {
+          if (
+            ownedDoc.superseded_at !== null ||
+            ownedDoc.purged_at !== null ||
+            ownedDoc.source_materialization_blocked === true ||
+            ["failed", "cancelled", "pii_blocked"].includes(ownedDoc.status)
+          ) {
+            throw new StaleExecutionError();
+          }
+          if (
+            scope.expectedMaterializationGeneration !== undefined &&
+            Number(ownedDoc.materialization_generation ?? 0) !== scope.expectedMaterializationGeneration
+          ) {
+            throw new StaleExecutionError();
+          }
+        }
+
+        // 3. When invoked from a stage attempt, verify this attempt still holds the in-flight stage row
+        // before mutating any pages (blocks Temporal takeover within the same execution generation).
+        if (scope.stageName) {
+          const [heldStage] = await client<{ ok: boolean }[]>`
+            select true as ok
+            from document_run_stage_states
+            where run_id = ${scope.runId}
+              and document_id = ${scope.documentId}
+              and stage_name = ${scope.stageName}
+              and status = 'processing'
+              and attempt_token is not distinct from ${scope.attemptToken ?? null}::text
+            limit 1
+          `;
+          if (!heldStage?.ok) {
+            throw new StaleExecutionError();
+          }
+        }
+
+        // 4. Compare existing page rows inside PostgreSQL under the document lock (zero text returned
         // over the wire) and upsert only rows belonging to scope.documentId.
         const writtenRows = await client<{ id: string; page_number: number; replaced: boolean }[]>`
           with incoming as (
@@ -376,7 +421,7 @@ export class PostgresDocumentContent {
         if (replacedExisting) {
           await invalidateRunBriefsForDocument(client, scope.documentId, { tablesPresent });
         } else if (
-          !briefCandidateAttempted &&
+          !briefCandidatesInserted &&
           scope.briefCandidate &&
           scope.expectedExecutionGeneration &&
           writtenRows.length > 0
@@ -384,10 +429,9 @@ export class PostgresDocumentContent {
           const writtenIdSet = new Set(writtenRows.map((row) => row.id));
           const excluded = scope.briefCandidate.excludePageNumbers;
           const candidatePages = batch
-            .filter((row) => writtenIdSet.has(row.id) && !excluded?.has(row.page_number))
+            .filter((row) => writtenIdSet.has(row.id) && !excluded?.has(row.page_number) && row.text.trim().length > 0)
             .map((row) => ({ pageId: row.id, pageNumber: row.page_number, text: row.text }));
           if (candidatePages.length > 0) {
-            briefCandidateAttempted = true;
             batchInsertedBrief = await recordRunBriefCandidates(client, {
               orgId: scope.orgId,
               runId: scope.runId,
@@ -401,10 +445,11 @@ export class PostgresDocumentContent {
           }
         }
       });
-      if (batchInsertedBrief) notifyBrief = true;
-    }
-    if (notifyBrief) {
-      notifyBriefQueue(this.sql);
+      if (batchInsertedBrief) {
+        briefCandidatesInserted = true;
+        // Wake immediately after the first committed batch with candidates rather than waiting for later batches.
+        notifyBriefQueue(this.sql);
+      }
     }
   }
 
