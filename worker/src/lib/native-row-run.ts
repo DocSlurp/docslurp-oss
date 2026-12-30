@@ -134,7 +134,7 @@ export function splitProseTail(tail: Rows, second: Rows): Rows[] | undefined {
       const line = row.cells.flatMap(c => c.t.split(/\s+/u).filter(Boolean));
       let n = 0;
       while (n < line.length && line[n] === expected[cursor]) { n++; cursor++; }
-      if (!n || line.length - n < 3) break;
+      if (!n || line.length - n < 2) break;
       rest.push({ head: false, cells: [{ t: line.slice(n).join(" "), h: false, rs: 1, cs: 1 }] });
     }
     if (cursor === expected.length && rest.length === tail.length - i)

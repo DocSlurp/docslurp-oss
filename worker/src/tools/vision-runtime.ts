@@ -182,7 +182,8 @@ export function compactTableReadEnabled(boundedTableRead: boolean | undefined, p
 
 const COMPACT_TABLE_PREFIX = "Use only HTML start tags for rows and cells. Never output </td>, </th> or </tr>. No indentation or newlines. Always end each table with </tbody></table>. Compact syntax example (structure only, never copy the sample values): <table><thead><tr><th>A<th colspan=\"2\">B</thead><tbody><tr><th rowspan=\"2\">C<td>1<td>2<tr><td><td>3</tbody></table>. ";
 
-const WHOLE_PAGE_TEXT_TABLE_PROMPT =
+const TABLE_STRUCTURE = "Keep wrapped lines in the same cell and continuous grids together. Preserve every header tier and align row labels with their values. Keep descriptive cells in real tables. Do not format standalone prose columns or a table of contents as a grid. ";
+const WHOLE_PAGE_TEXT_TABLE_PROMPT = TABLE_STRUCTURE +
   "Read the entire page for visible tables, including small document-control tables with aligned labels and values. Treat a strip of consistently aligned numeric callouts with visible labels as a data table, keeping each value with its own printed label. A figure or photo elsewhere on the page does not invalidate a separate table. Do not turn a chart, flow diagram, ordinary running header, or decorative graphic into a table. Return one HTML table per distinct table, in page order. Keep captions outside the grid and omit them from the output. Use thead with a separate row for each header tier and th for column and row headers. Never prepend subheaders to data cells. Preserve rowspan, colspan and visible blank cells. Omit slots covered by spans. Keep wrapped labels together in their original column. Preserve punctuation and spelling exactly. Copy cell text and units verbatim. Output only HTML tables. If there are none, return an empty response.";
 
 export const visionPromptTemplates = {
@@ -200,9 +201,9 @@ export const visionPromptTemplates = {
     "Read only this cropped raster. If it is a table, output one HTML table without a caption, surrounding prose, or a code fence. Use thead for column header rows and th for header cells. Preserve rowspan and colspan. Emit empty cells for visible blanks and an empty tr for a row fully covered by earlier rowspans. For a chart, use Markdown and preserve axis labels, units and series, distinguishing printed values from estimates. For other content, transcribe visible text as Markdown. Do not add page context.",
   // Facts-routed table regions (lib/table-region.ts): a table or nothing. The last sentence (a figure guard) keeps charts,
   // diagrams and photos that the facts' table shape matched from being written as tables.
-  "table-region":
+  "table-region": TABLE_STRUCTURE +
     "Transcribe the visible table as a single HTML table. Use thead for header rows and th for header cells, including row headers. Preserve merged cells with rowspan and colspan. Emit an empty cell for each visible blank, and do not emit cells for slots covered by a span. Copy cell text as shown. Output only the table, without a caption, surrounding prose, or a code fence. If there is no table, return an empty response. If the image is a figure, diagram, chart, chemical structure, illustration or photo rather than a grid of data values in rows and columns, return an empty response.",
-  "scan-tables":
+  "scan-tables": TABLE_STRUCTURE +
     "Transcribe every visible data table on this scanned page. Return one HTML table per distinct table, in page reading order. Inspect the entire page, including small tables, loosely spaced rows, and tables below paragraphs. Do not merge distinct tables or split a continuous table. Use thead and th for headers, including row labels. Preserve rowspans, colspans, blank cells, printed dashes, signed values, and units. Put a printed units line into a spanning header row when it applies to the whole table. Copy cells verbatim. Output only HTML tables with no captions, prose, or code fences. If there are no data tables, return an empty response. Do not turn figures, charts, diagrams, illustrations, or photos into tables.",
   "chart-data":
     "This image is a chart or graph. Transcribe its title, axis labels and units, and every data series as a GitHub-flavored markdown table of the plotted values. Keep printed values distinct from visual readings." + "\n" + VISUAL_RELATIONSHIP_INSTRUCTIONS,

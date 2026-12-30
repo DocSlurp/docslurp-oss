@@ -2630,9 +2630,9 @@ export class ExtractMarkdownStage implements Stage {
     if (tables && tables.stats.pages > 0) {
       console.log(`[extract-tables] extractor=${candidate.label} htmlPages=${tables.stats.pages} unscanned=${tables.stats.unscanned} vmCalls=${tables.stats.vmCalls} vmMs=${tables.stats.vmMs}`);
     }
-    if (tables && (tables.repairs.mergedHeaders > 0 || tables.repairs.listsRestored > 0 || (tables.repairs.expandedGroupedColumns ?? 0) > 0)) {
+    if (tables && tables.markdown !== sanitized.markdown) {
       sanitized.markdown = tables.markdown;
-      console.log(`[extract-tables] extractor=${candidate.label} mergedHeaders=${tables.repairs.mergedHeaders} listsRestored=${tables.repairs.listsRestored} expandedGroupedColumns=${tables.repairs.expandedGroupedColumns ?? 0}`);
+      console.log(`[extract-tables] extractor=${candidate.label} mergedHeaders=${tables.repairs.mergedHeaders} listsRestored=${tables.repairs.listsRestored} expandedGroupedColumns=${tables.repairs.expandedGroupedColumns ?? 0} joinedRows=${tables.repairs.joinedRows ?? 0} restoredProse=${tables.repairs.restoredProse ?? 0}`);
     } else if (sanitized.strippedDataUriCount === 0 && sanitized.strippedFrontmatterLines === 0) {
       return original;
     }

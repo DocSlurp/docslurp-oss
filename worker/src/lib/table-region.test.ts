@@ -744,3 +744,20 @@ it("does not spend duplicated amounts on a missing manifest and total", () => {
     expect(replaceTextLayerTables(page, [partial])).toBe(page);
   }
 });
+
+it.each(["Preliminary", "2025", "MVIDIA"])("retains an adjacent note with an unmatched qualifier %s", qualifier => {
+  const native = "<table><tr><td>GPU</td><td>40</td></tr><tr><td>Jacket</td><td>20</td></tr></table>";
+  const read = native.replace("<table>", "<table><tr><th>MVIDIA shipping</th><th>manifest totals</th></tr>");
+  const note = qualifier + " MVIDIA shipping manifest totals";
+  const result = replaceTextLayerTables(note + "\n" + native, read);
+  expect(result).toContain(note);
+  expect(result).toContain(read);
+});
+
+it("counts a repeated visible URL once and preserves a different destination", () => {
+  const grid = "<table><tr><td>Jackets</td><td>200</td></tr></table>";
+  const read = grid.replace("Jackets", "MVIDIA shipping https://example.org Jackets");
+  const page = "MVIDIA shipping [https://example.org](https://example.org/)\n\n" + grid;
+  expect(replaceTextLayerTables(page, [read])).not.toContain("[https");
+  expect(replaceTextLayerTables(page.replace("org/)", "org/other)"), [read])).toContain("org/other)");
+});

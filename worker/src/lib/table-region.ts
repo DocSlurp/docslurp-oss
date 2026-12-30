@@ -719,13 +719,8 @@ export function ocrSupportsTable(pageText: string, table: string): boolean {
   return size > 0 && sharedTokens(cells, bag(tokens(pageText))) / size >= TEXT_TABLE_COVERED_MIN_SHARE;
 }
 
-/** Non-blank lines either side of a removed text-layer table checked at TEXT_TABLE_LEFTOVER_MIN_SHARE. */
-export const TEXT_TABLE_ADJACENT_LINES = 3;
 /** Extended non-blank lines either side checked only when 100% of a line's tokens are unused read-table tokens (zero lost prose). */
 export const TEXT_TABLE_EXTENDED_ADJACENT_LINES = 24;
-
-/** A line next to a removed table goes when at least this share of its tokens are read-table tokens not yet accounted for. */
-export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;
 
 /**
  * A born-digital page's text with the read's tables in place of the text-layer tables they cover.
@@ -734,8 +729,8 @@ export const TEXT_TABLE_LEFTOVER_MIN_SHARE = 0.8;
  *   covered table it shares the most tokens with (the first covered table when it shares none), so two tables keep the
  *   prose between them. A text-layer table the read does not cover stays.
  * - Lines next to a removed table that the text layer left outside it (a wrapped cell's continuation, a split header, a
- *   totals line) go too: up to TEXT_TABLE_ADJACENT_LINES non-blank lines either side, walking outward and stopping at the
- *   first line that stays, each removed only when at least TEXT_TABLE_LEFTOVER_MIN_SHARE of its tokens are read-table
+ *   totals line) go too: up to TEXT_TABLE_EXTENDED_ADJACENT_LINES non-blank lines either side, walking outward and stopping at the
+ *   first line that stays, each removed only when all of its tokens are read-table
  *   tokens the removed tables did not already account for (so prose that repeats a cell's words stays).
  * - With no covered table (the text layer printed the table as lines), the read's tables take the place of the lines
  *   they flatten (replaceFlattenedRows).
@@ -1002,7 +997,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       const shared = sharedTokens(span.counts, tb);
       const share = shared / size;
       const qualifies = (share >= TEXT_TABLE_COVERED_MIN_SHARE && preservesFigures(index, tb, tables[tIdx]!))
-        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb));
+        || (shared >= 4 && share >= 0.65 && allFiguresCovered(span.counts, tb) && preservesFigures(index, tb, tables[tIdx]!));
       if (qualifies && (shared > bestShared || (shared === bestShared && share > bestShare))) {
         bestIndex = index;
         bestShared = shared;
@@ -1101,12 +1096,20 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       else unused.delete(token);
     }
   }
-  const leftover = (line: string, minShare: number): boolean => {
+  const leftover = (line: string): boolean => {
     if (/<table\b|^\s*\|/i.test(line)) return false;
-    const list = tokens(line);
+    // A bare URL or email repeated as its own link destination contributes
+    // one visible occurrence. Keep distinct destinations in the evidence.
+    const visible = line.replace(/\[([^\[\]\n]{1,512})\]\(([^()\s]{1,512})\)/g,
+      (full: string, label: string, target: string) => {
+        const address = target.replace(/^mailto:/i, "").replace(/\/$/, "");
+        return /^(?:mailto:|https?:\/\/)/i.test(target) &&
+          label.replace(/^\(/, "").replace(/[),.]+$/, "") === address ? label : full;
+      });
+    const list = tokens(visible);
     if (list.length < 2) return false;
     const counts = bag(list);
-    if (sharedTokens(counts, unused) / list.length < minShare) return false;
+    if (sharedTokens(counts, unused) !== list.length) return false;
     for (const [token, count] of counts) {
       const left = (unused.get(token) ?? 0) - count;
       if (left > 0) unused.set(token, left);
@@ -1115,8 +1118,6 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
     return true;
   };
   // Drop leftover lines from one end of a piece of text between tables, walking outward from the table.
-  // Lines 1..TEXT_TABLE_ADJACENT_LINES allow minor OCR drift (TEXT_TABLE_LEFTOVER_MIN_SHARE); lines 4..24
-  // require 100% exact token coverage so no adjacent prose word can ever be dropped.
   const trim = (piece: string, fromEnd: boolean): string => {
     const lines = piece.split("\n");
     const order = fromEnd ? lines.map((_line, index) => lines.length - 1 - index) : lines.map((_line, index) => index);
@@ -1126,8 +1127,7 @@ function placeNativeTables(pageText: string, tables: string[], targets: Map<numb
       if (!lines[index]!.trim()) continue;
       seen += 1;
       if (seen > TEXT_TABLE_EXTENDED_ADJACENT_LINES) break;
-      const minShare = seen <= TEXT_TABLE_ADJACENT_LINES ? TEXT_TABLE_LEFTOVER_MIN_SHARE : 1;
-      if (!leftover(lines[index]!, minShare)) break;
+      if (!leftover(lines[index]!)) break;
       drop.add(index);
     }
     return drop.size ? lines.filter((_line, index) => !drop.has(index)).join("\n") : piece;
