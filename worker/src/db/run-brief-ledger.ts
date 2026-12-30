@@ -448,92 +448,235 @@ export async function recordPostScanRunBriefCandidates(
       join document_page_states ps on ps.document_id = ra.ancestor_id
       where ps.materialized_by = 'query' or ps.state = 'blocked-pii'
     ),
-    disallowed_ancestor_pii as (
-      select distinct p.page_number
+    ancestor_docs as (
+      select distinct
+        ra.ancestor_id,
+        anc.status as anc_status,
+        anc.metadata as anc_metadata,
+        anc.indexing_mode as anc_indexing_mode,
+        anc.pii_epoch as anc_pii_epoch,
+        anc.superseded_at as anc_superseded_at,
+        anc.purged_at as anc_purged_at,
+        coalesce(anc.source_materialization_blocked, false) as anc_blocked,
+        anc_run.id as anc_run_id,
+        (
+          anc_run.id is not null
+          and jsonb_typeof(anc_run.pipeline) = 'object'
+          and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
+          and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
+          and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
+          and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
+        ) as anc_withholding_policy
       from reuse_ancestry ra
       join documents anc on anc.id = ra.ancestor_id
       left join project_runs anc_run
         on anc_run.id = anc.run_id
        and anc_run.org_id = anc.org_id
-      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
-        and (
-          anc_run.id is null
-          or anc.superseded_at is not null
-          or anc.purged_at is not null
-          or coalesce(anc.source_materialization_blocked, false) = true
-          or anc.status in ('failed', 'cancelled', 'pii_blocked')
-          or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
-          -- Policy-dependent pending scan check matching @docslurp/shared piiScanPending:
-          -- if the ancestor's run has an enabled withholding policy and neither a stored outcome nor
-          -- a completed clean pii-detect stage exists, its scan is still pending (fail closed).
-          or (
-            jsonb_typeof(anc_run.pipeline) = 'object'
-            and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
-            and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
-            and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
-            and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
-            and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
-            and not exists (
-              select 1
-              from document_run_stage_states ps_scan
-              where ps_scan.run_id = anc_run.id
-                and ps_scan.document_id = anc.id
-                and ps_scan.stage_name = 'pii-detect'
-                and ps_scan.status = 'completed'
-                and jsonb_typeof(ps_scan.stats) = 'object'
-                and ps_scan.stats->'blocked' = 'false'::jsonb
-                and ps_scan.stats->'redacted' = 'false'::jsonb
-                and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and ps_scan.stats->>'withholding' = 'none'
-            )
-          )
-          -- Unconditional pii-detect stage conflict check: even when anc.metadata->'pii' is populated,
-          -- any non-completed or conflicting pii-detect stage row (blocked/redacted/reviewRequired/withheld page)
-          -- must reject the ancestor page.
-          or exists (
-            select 1
-            from document_run_stage_states ps_conflict
-            where ps_conflict.run_id = anc_run.id
-              and ps_conflict.document_id = anc.id
-              and ps_conflict.stage_name = 'pii-detect'
-              and (
-                ps_conflict.status <> 'completed'
-                or jsonb_typeof(ps_conflict.stats) is distinct from 'object'
-                or ps_conflict.stats->'blocked' is distinct from 'false'::jsonb
-                or ps_conflict.stats->'redacted' is distinct from 'false'::jsonb
-                or ps_conflict.stats->'reviewRequired' is distinct from 'false'::jsonb
-                or not (
-                  ps_conflict.stats->>'withholding' = 'none'
-                  or (
-                    ps_conflict.stats->>'withholding' = 'pages'
-                    and jsonb_typeof(anc.metadata) = 'object'
-                    and jsonb_typeof(anc.metadata->'pii') = 'object'
-                    and anc.metadata->'pii'->>'scope' = 'pages'
-                    and jsonb_typeof(ps_conflict.stats->'withheldPages') = 'array'
-                    and jsonb_array_length(ps_conflict.stats->'withheldPages') > 0
-                    and not exists (
-                      select 1
-                      from jsonb_array_elements(ps_conflict.stats->'withheldPages') as wp
-                      where jsonb_typeof(wp) is distinct from 'number'
-                         or wp::text !~ '^[1-9][0-9]{0,8}$'
-                         or (wp::text)::integer = p.page_number
-                    )
-                  )
+    ),
+    -- Evaluate each ancestor's pii-detect stage ONCE per ancestor (O(W), never per candidate page).
+    -- Requires an explicitly true, internally consistent classification so missing fields, NULLs,
+    -- non-empty withheldPages under withholding='none', or pii_epoch mismatch all fail closed.
+    ancestor_stage_eval as (
+      select
+        ad.ancestor_id,
+        count(ps.run_id) as stage_count,
+        bool_or(
+          ps.run_id is not null
+          and (
+            ps.status is distinct from 'completed'
+            or jsonb_typeof(ps.stats) is distinct from 'object'
+            or ps.stats->'blocked' is distinct from 'false'::jsonb
+            or ps.stats->'redacted' is distinct from 'false'::jsonb
+            or ps.stats->'reviewRequired' is distinct from 'false'::jsonb
+            or (ad.anc_pii_epoch is not null and ps.attempt_token is distinct from ad.anc_pii_epoch)
+            or not coalesce(
+              (
+                ps.stats->>'withholding' = 'none'
+                and (
+                  not (ps.stats ? 'withheldPages')
+                  or ps.stats->'withheldPages' is null
+                  or jsonb_typeof(ps.stats->'withheldPages') = 'null'
+                  or (jsonb_typeof(ps.stats->'withheldPages') = 'array' and jsonb_array_length(ps.stats->'withheldPages') = 0)
                 )
               )
+              or (
+                ps.stats->>'withholding' = 'pages'
+                and jsonb_typeof(ad.anc_metadata) = 'object'
+                and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+                and ad.anc_metadata->'pii'->>'scope' = 'pages'
+                and jsonb_typeof(ps.stats->'withheldPages') = 'array'
+                and jsonb_array_length(ps.stats->'withheldPages') > 0
+                and not exists (
+                  select 1
+                  from jsonb_array_elements(ps.stats->'withheldPages') as wp
+                  where jsonb_typeof(wp) is distinct from 'number'
+                     or wp::text !~ '^[1-9][0-9]{0,8}$'
+                )
+              ),
+              false
+            )
           )
-          -- Every deferred-mode ancestor hop must affirmatively prove ingest/full-index origin.
-          or (
-            coalesce(anc.indexing_mode, 'full') <> 'full'
+        ) as has_invalid_stage
+      from ancestor_docs ad
+      left join document_run_stage_states ps
+        on ps.run_id = ad.anc_run_id
+       and ps.document_id = ad.ancestor_id
+       and ps.stage_name = 'pii-detect'
+      group by ad.ancestor_id
+    ),
+    disallowed_ancestor_docs as (
+      select distinct ad.ancestor_id
+      from ancestor_docs ad
+      left join ancestor_stage_eval ase on ase.ancestor_id = ad.ancestor_id
+      where ad.anc_run_id is null
+         or ad.anc_superseded_at is not null
+         or ad.anc_purged_at is not null
+         or ad.anc_blocked = true
+         or ad.anc_status in ('failed', 'cancelled', 'pii_blocked')
+         or coalesce(ase.has_invalid_stage, false) = true
+         or (
+           ad.anc_withholding_policy
+           and coalesce(ad.anc_indexing_mode, 'full') = 'full'
+           and coalesce(ase.stage_count, 0) = 0
+         )
+         or (
+           ad.anc_withholding_policy
+           and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+           and (ad.anc_metadata is null or not (ad.anc_metadata ? 'pii') or ad.anc_metadata->'pii' is null or jsonb_typeof(ad.anc_metadata->'pii') = 'null')
+           and coalesce(ase.stage_count, 0) = 0
+         )
+         or (
+           ad.anc_metadata is not null
+           and ad.anc_metadata ? 'pii'
+           and ad.anc_metadata->'pii' is not null
+           and jsonb_typeof(ad.anc_metadata->'pii') <> 'null'
+           and (
+             jsonb_typeof(ad.anc_metadata) is distinct from 'object'
+             or jsonb_typeof(ad.anc_metadata->'pii') is distinct from 'object'
+             or coalesce(ad.anc_metadata->'pii'->'blocked', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->'redacted', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->'reviewRequired', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->>'scope', '') not in ('none', 'pages')
+             or (
+               ad.anc_metadata->'pii'->>'scope' = 'none'
+               and (ad.anc_metadata->'pii' ? 'withheldPages')
+               and ad.anc_metadata->'pii'->'withheldPages' is not null
+               and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') <> 'null'
+               and not (
+                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
+                 and jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
+               )
+             )
+             or (
+               ad.anc_metadata->'pii'->>'scope' = 'pages'
+               and (
+                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
+                 or jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
+                 or exists (
+                   select 1
+                   from jsonb_array_elements(ad.anc_metadata->'pii'->'withheldPages') as wp
+                   where jsonb_typeof(wp) is distinct from 'number'
+                      or wp::text !~ '^[1-9][0-9]{0,8}$'
+                 )
+               )
+             )
+             or (
+               coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+               and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+               and not (
+                 coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+                 and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
+                 and not exists (
+                   select 1
+                   from jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
+                   where jsonb_typeof(sp) is distinct from 'number'
+                      or sp::text !~ '^[1-9][0-9]{0,8}$'
+                 )
+               )
+             )
+           )
+         )
+    ),
+    ancestor_withheld_pages as (
+      select ad.ancestor_id, (wp::text)::integer as page_number
+      from ancestor_docs ad
+      cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'withheldPages') as wp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and jsonb_typeof(ad.anc_metadata) = 'object'
+        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+        and ad.anc_metadata->'pii'->>'scope' = 'pages'
+        and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
+        and jsonb_typeof(wp) = 'number'
+        and wp::text ~ '^[1-9][0-9]{0,8}$'
+      union
+      select ad.ancestor_id, (wp::text)::integer as page_number
+      from ancestor_docs ad
+      join document_run_stage_states ps
+        on ps.run_id = ad.anc_run_id
+       and ps.document_id = ad.ancestor_id
+       and ps.stage_name = 'pii-detect'
+      cross join lateral jsonb_array_elements(ps.stats->'withheldPages') as wp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and ps.status = 'completed'
+        and jsonb_typeof(ps.stats) = 'object'
+        and ps.stats->>'withholding' = 'pages'
+        and jsonb_typeof(ps.stats->'withheldPages') = 'array'
+        and jsonb_typeof(wp) = 'number'
+        and wp::text ~ '^[1-9][0-9]{0,8}$'
+    ),
+    ancestor_deferred_scanned_pages as (
+      select ad.ancestor_id, (sp::text)::integer as page_number
+      from ancestor_docs ad
+      cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+        and jsonb_typeof(ad.anc_metadata) = 'object'
+        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+        and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+        and coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+        and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
+        and jsonb_typeof(sp) = 'number'
+        and sp::text ~ '^[1-9][0-9]{0,8}$'
+    ),
+    disallowed_ancestor_pii as (
+      select distinct p.page_number
+      from reuse_ancestry ra
+      join disallowed_ancestor_docs dad on dad.ancestor_id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
+      where ra.depth >= 1
+      union
+      select distinct awp.page_number
+      from reuse_ancestry ra
+      join ancestor_withheld_pages awp on awp.ancestor_id = ra.ancestor_id
+      where ra.depth >= 1
+      union
+      select distinct p.page_number
+      from reuse_ancestry ra
+      join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
+      where ra.depth >= 1
+        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+        and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and (
+          (
+            jsonb_typeof(ad.anc_metadata) = 'object'
+            and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+            and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
             and not exists (
               select 1
-              from document_page_states ps_def
-              where ps_def.document_id = anc.id
-                and ps_def.page_number = p.page_number
-                and ps_def.materialized_by in ('ingest', 'full-index')
-                and ps_def.state in ('parsed', 'indexed')
+              from ancestor_deferred_scanned_pages adsp
+              where adsp.ancestor_id = ad.ancestor_id
+                and adsp.page_number = p.page_number
             )
+          )
+          or not exists (
+            select 1
+            from document_page_states ps_def
+            where ps_def.document_id = ad.ancestor_id
+              and ps_def.page_number = p.page_number
+              and ps_def.materialized_by in ('ingest', 'full-index')
+              and ps_def.state in ('parsed', 'indexed')
           )
         )
     )
@@ -716,88 +859,232 @@ export async function recordReusedRunBriefCandidates(
         on ps.document_id = ra.ancestor_id
       where ps.materialized_by = 'query' or ps.state = 'blocked-pii'
     ),
-    disallowed_ancestor_pii as (
-      select distinct ra.target_id, p.page_number
+    ancestor_docs as (
+      select distinct
+        ra.ancestor_id,
+        anc.status as anc_status,
+        anc.metadata as anc_metadata,
+        anc.indexing_mode as anc_indexing_mode,
+        anc.pii_epoch as anc_pii_epoch,
+        anc.superseded_at as anc_superseded_at,
+        anc.purged_at as anc_purged_at,
+        coalesce(anc.source_materialization_blocked, false) as anc_blocked,
+        anc_run.id as anc_run_id,
+        (
+          anc_run.id is not null
+          and jsonb_typeof(anc_run.pipeline) = 'object'
+          and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
+          and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
+          and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
+          and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
+        ) as anc_withholding_policy
       from reuse_ancestry ra
       join documents anc on anc.id = ra.ancestor_id
       left join project_runs anc_run
         on anc_run.id = anc.run_id
        and anc_run.org_id = anc.org_id
-      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
       where ra.depth >= 1
-        and (
-          anc_run.id is null
-          or anc.superseded_at is not null
-          or anc.purged_at is not null
-          or coalesce(anc.source_materialization_blocked, false) = true
-          or anc.status in ('failed', 'cancelled', 'pii_blocked')
-          or not public.docslurp_doc_pii_page_clear(anc.status, anc.metadata, anc.indexing_mode, p.page_number)
-          or (
-            jsonb_typeof(anc_run.pipeline) = 'object'
-            and jsonb_typeof(anc_run.pipeline->'piiPolicy') = 'object'
-            and (anc_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb
-            and coalesce(anc_run.pipeline->'piiPolicy'->>'action', 'block_document') <> 'flag_for_review'
-            and (anc_run.pipeline->'piiPolicy'->'patterns') is distinct from '[]'::jsonb
-            and (anc.metadata is null or not (anc.metadata ? 'pii') or anc.metadata->'pii' is null or jsonb_typeof(anc.metadata->'pii') = 'null')
-            and not exists (
-              select 1
-              from document_run_stage_states ps_scan
-              where ps_scan.run_id = anc_run.id
-                and ps_scan.document_id = anc.id
-                and ps_scan.stage_name = 'pii-detect'
-                and ps_scan.status = 'completed'
-                and jsonb_typeof(ps_scan.stats) = 'object'
-                and ps_scan.stats->'blocked' = 'false'::jsonb
-                and ps_scan.stats->'redacted' = 'false'::jsonb
-                and ps_scan.stats->'reviewRequired' = 'false'::jsonb
-                and ps_scan.stats->>'withholding' = 'none'
-            )
-          )
-          -- Unconditional pii-detect stage conflict check: even when anc.metadata->'pii' is populated,
-          -- any non-completed or conflicting pii-detect stage row (blocked/redacted/reviewRequired/withheld page)
-          -- must reject the ancestor page.
-          or exists (
-            select 1
-            from document_run_stage_states ps_conflict
-            where ps_conflict.run_id = anc_run.id
-              and ps_conflict.document_id = anc.id
-              and ps_conflict.stage_name = 'pii-detect'
-              and (
-                ps_conflict.status <> 'completed'
-                or jsonb_typeof(ps_conflict.stats) is distinct from 'object'
-                or ps_conflict.stats->'blocked' is distinct from 'false'::jsonb
-                or ps_conflict.stats->'redacted' is distinct from 'false'::jsonb
-                or ps_conflict.stats->'reviewRequired' is distinct from 'false'::jsonb
-                or not (
-                  ps_conflict.stats->>'withholding' = 'none'
-                  or (
-                    ps_conflict.stats->>'withholding' = 'pages'
-                    and jsonb_typeof(anc.metadata) = 'object'
-                    and jsonb_typeof(anc.metadata->'pii') = 'object'
-                    and anc.metadata->'pii'->>'scope' = 'pages'
-                    and jsonb_typeof(ps_conflict.stats->'withheldPages') = 'array'
-                    and jsonb_array_length(ps_conflict.stats->'withheldPages') > 0
-                    and not exists (
-                      select 1
-                      from jsonb_array_elements(ps_conflict.stats->'withheldPages') as wp
-                      where jsonb_typeof(wp) is distinct from 'number'
-                         or wp::text !~ '^[1-9][0-9]{0,8}$'
-                         or (wp::text)::integer = p.page_number
-                    )
-                  )
+    ),
+    ancestor_stage_eval as (
+      select
+        ad.ancestor_id,
+        count(ps.run_id) as stage_count,
+        bool_or(
+          ps.run_id is not null
+          and (
+            ps.status is distinct from 'completed'
+            or jsonb_typeof(ps.stats) is distinct from 'object'
+            or ps.stats->'blocked' is distinct from 'false'::jsonb
+            or ps.stats->'redacted' is distinct from 'false'::jsonb
+            or ps.stats->'reviewRequired' is distinct from 'false'::jsonb
+            or (ad.anc_pii_epoch is not null and ps.attempt_token is distinct from ad.anc_pii_epoch)
+            or not coalesce(
+              (
+                ps.stats->>'withholding' = 'none'
+                and (
+                  not (ps.stats ? 'withheldPages')
+                  or ps.stats->'withheldPages' is null
+                  or jsonb_typeof(ps.stats->'withheldPages') = 'null'
+                  or (jsonb_typeof(ps.stats->'withheldPages') = 'array' and jsonb_array_length(ps.stats->'withheldPages') = 0)
                 )
               )
+              or (
+                ps.stats->>'withholding' = 'pages'
+                and jsonb_typeof(ad.anc_metadata) = 'object'
+                and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+                and ad.anc_metadata->'pii'->>'scope' = 'pages'
+                and jsonb_typeof(ps.stats->'withheldPages') = 'array'
+                and jsonb_array_length(ps.stats->'withheldPages') > 0
+                and not exists (
+                  select 1
+                  from jsonb_array_elements(ps.stats->'withheldPages') as wp
+                  where jsonb_typeof(wp) is distinct from 'number'
+                     or wp::text !~ '^[1-9][0-9]{0,8}$'
+                )
+              ),
+              false
+            )
           )
-          or (
-            coalesce(anc.indexing_mode, 'full') <> 'full'
+        ) as has_invalid_stage
+      from ancestor_docs ad
+      left join document_run_stage_states ps
+        on ps.run_id = ad.anc_run_id
+       and ps.document_id = ad.ancestor_id
+       and ps.stage_name = 'pii-detect'
+      group by ad.ancestor_id
+    ),
+    disallowed_ancestor_docs as (
+      select distinct ad.ancestor_id
+      from ancestor_docs ad
+      left join ancestor_stage_eval ase on ase.ancestor_id = ad.ancestor_id
+      where ad.anc_run_id is null
+         or ad.anc_superseded_at is not null
+         or ad.anc_purged_at is not null
+         or ad.anc_blocked = true
+         or ad.anc_status in ('failed', 'cancelled', 'pii_blocked')
+         or coalesce(ase.has_invalid_stage, false) = true
+         or (
+           ad.anc_withholding_policy
+           and coalesce(ad.anc_indexing_mode, 'full') = 'full'
+           and coalesce(ase.stage_count, 0) = 0
+         )
+         or (
+           ad.anc_withholding_policy
+           and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+           and (ad.anc_metadata is null or not (ad.anc_metadata ? 'pii') or ad.anc_metadata->'pii' is null or jsonb_typeof(ad.anc_metadata->'pii') = 'null')
+           and coalesce(ase.stage_count, 0) = 0
+         )
+         or (
+           ad.anc_metadata is not null
+           and ad.anc_metadata ? 'pii'
+           and ad.anc_metadata->'pii' is not null
+           and jsonb_typeof(ad.anc_metadata->'pii') <> 'null'
+           and (
+             jsonb_typeof(ad.anc_metadata) is distinct from 'object'
+             or jsonb_typeof(ad.anc_metadata->'pii') is distinct from 'object'
+             or coalesce(ad.anc_metadata->'pii'->'blocked', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->'redacted', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->'reviewRequired', 'false'::jsonb) is distinct from 'false'::jsonb
+             or coalesce(ad.anc_metadata->'pii'->>'scope', '') not in ('none', 'pages')
+             or (
+               ad.anc_metadata->'pii'->>'scope' = 'none'
+               and (ad.anc_metadata->'pii' ? 'withheldPages')
+               and ad.anc_metadata->'pii'->'withheldPages' is not null
+               and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') <> 'null'
+               and not (
+                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
+                 and jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
+               )
+             )
+             or (
+               ad.anc_metadata->'pii'->>'scope' = 'pages'
+               and (
+                 jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') is distinct from 'array'
+                 or jsonb_array_length(ad.anc_metadata->'pii'->'withheldPages') = 0
+                 or exists (
+                   select 1
+                   from jsonb_array_elements(ad.anc_metadata->'pii'->'withheldPages') as wp
+                   where jsonb_typeof(wp) is distinct from 'number'
+                      or wp::text !~ '^[1-9][0-9]{0,8}$'
+                 )
+               )
+             )
+             or (
+               coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+               and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+               and not (
+                 coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+                 and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
+                 and not exists (
+                   select 1
+                   from jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
+                   where jsonb_typeof(sp) is distinct from 'number'
+                      or sp::text !~ '^[1-9][0-9]{0,8}$'
+                 )
+               )
+             )
+           )
+         )
+    ),
+    ancestor_withheld_pages as (
+      select ad.ancestor_id, (wp::text)::integer as page_number
+      from ancestor_docs ad
+      cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'withheldPages') as wp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and jsonb_typeof(ad.anc_metadata) = 'object'
+        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+        and ad.anc_metadata->'pii'->>'scope' = 'pages'
+        and jsonb_typeof(ad.anc_metadata->'pii'->'withheldPages') = 'array'
+        and jsonb_typeof(wp) = 'number'
+        and wp::text ~ '^[1-9][0-9]{0,8}$'
+      union
+      select ad.ancestor_id, (wp::text)::integer as page_number
+      from ancestor_docs ad
+      join document_run_stage_states ps
+        on ps.run_id = ad.anc_run_id
+       and ps.document_id = ad.ancestor_id
+       and ps.stage_name = 'pii-detect'
+      cross join lateral jsonb_array_elements(ps.stats->'withheldPages') as wp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and ps.status = 'completed'
+        and jsonb_typeof(ps.stats) = 'object'
+        and ps.stats->>'withholding' = 'pages'
+        and jsonb_typeof(ps.stats->'withheldPages') = 'array'
+        and jsonb_typeof(wp) = 'number'
+        and wp::text ~ '^[1-9][0-9]{0,8}$'
+    ),
+    ancestor_deferred_scanned_pages as (
+      select ad.ancestor_id, (sp::text)::integer as page_number
+      from ancestor_docs ad
+      cross join lateral jsonb_array_elements(ad.anc_metadata->'pii'->'scannedPages') as sp
+      where not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+        and jsonb_typeof(ad.anc_metadata) = 'object'
+        and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+        and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
+        and coalesce(ad.anc_metadata->'pii'->'scanPending', 'false'::jsonb) = 'true'::jsonb
+        and jsonb_typeof(ad.anc_metadata->'pii'->'scannedPages') = 'array'
+        and jsonb_typeof(sp) = 'number'
+        and sp::text ~ '^[1-9][0-9]{0,8}$'
+    ),
+    disallowed_ancestor_pii as (
+      select distinct ra.target_id, p.page_number
+      from reuse_ancestry ra
+      join disallowed_ancestor_docs dad on dad.ancestor_id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
+      where ra.depth >= 1
+      union
+      select distinct ra.target_id, awp.page_number
+      from reuse_ancestry ra
+      join ancestor_withheld_pages awp on awp.ancestor_id = ra.ancestor_id
+      where ra.depth >= 1
+      union
+      select distinct ra.target_id, p.page_number
+      from reuse_ancestry ra
+      join ancestor_docs ad on ad.ancestor_id = ra.ancestor_id
+      join document_pages p on p.document_id = ra.target_id and p.run_id = ${input.runId}
+      where ra.depth >= 1
+        and coalesce(ad.anc_indexing_mode, 'full') <> 'full'
+        and not exists (select 1 from disallowed_ancestor_docs dad where dad.ancestor_id = ad.ancestor_id)
+        and (
+          (
+            jsonb_typeof(ad.anc_metadata) = 'object'
+            and jsonb_typeof(ad.anc_metadata->'pii') = 'object'
+            and coalesce(ad.anc_metadata->'pii'->'scanComplete', 'false'::jsonb) is distinct from 'true'::jsonb
             and not exists (
               select 1
-              from document_page_states ps_def
-              where ps_def.document_id = anc.id
-                and ps_def.page_number = p.page_number
-                and ps_def.materialized_by in ('ingest', 'full-index')
-                and ps_def.state in ('parsed', 'indexed')
+              from ancestor_deferred_scanned_pages adsp
+              where adsp.ancestor_id = ad.ancestor_id
+                and adsp.page_number = p.page_number
             )
+          )
+          or not exists (
+            select 1
+            from document_page_states ps_def
+            where ps_def.document_id = ad.ancestor_id
+              and ps_def.page_number = p.page_number
+              and ps_def.materialized_by in ('ingest', 'full-index')
+              and ps_def.state in ('parsed', 'indexed')
           )
         )
     ),

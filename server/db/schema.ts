@@ -4268,3 +4268,29 @@ export const runArtifactCleanupQueue = pgTable(
     check("run_artifact_cleanup_queue_attempts_check", sql`attempts >= 0`),
   ],
 );
+
+export const purgedSourceKeys = pgTable(
+  "purged_source_keys",
+  {
+    normalizedKey: text("normalized_key").notNull(),
+    orgId: text("org_id").notNull(),
+    projectId: text("project_id"),
+    sourceRunId: text("source_run_id"),
+    recordedAt: timestamp("recorded_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.normalizedKey, table.orgId], name: "purged_source_keys_pkey" }),
+    index("purged_source_keys_project_idx").on(table.projectId).where(sql`project_id IS NOT NULL`),
+    index("purged_source_keys_run_idx").on(table.sourceRunId).where(sql`source_run_id IS NOT NULL`),
+    foreignKey({
+      columns: [table.orgId],
+      foreignColumns: [organizations.id],
+      name: "purged_source_keys_org_id_fkey",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [table.projectId],
+      foreignColumns: [projects.id],
+      name: "purged_source_keys_project_id_fkey",
+    }).onDelete("cascade"),
+  ],
+);

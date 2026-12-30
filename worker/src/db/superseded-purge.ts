@@ -1126,7 +1126,7 @@ async function cleanDeletedDocuments(
     for (const uri of row.artifact_uris) {
       // Dedup copies and partial reprocesses inherit another document's
       // artifact URIs; those are reclaimed below only once unreferenced.
-      const key = keyFromStorageUri(uri, storage.bucket);
+      const key = keyFromStorageUri(uri.trim(), storage.bucket);
       if (!key) continue;
       if (!belongsToDocument(key, row.document_id)) foreignUris.add(uri);
       else if (!row.keep_shared_artifacts) keys.add(key);
@@ -1383,6 +1383,8 @@ type StorageCleanupRow = {
   target: string;
   payload: Record<string, unknown>;
   artifact_uris: string[];
+  reason: string | null;
+  prefix_authorized?: boolean | null;
 };
 
 /** A deferred-materialization vector id of one document: `${documentId}:p<page>:g<generation>:c<index>`. */
@@ -1617,6 +1619,7 @@ export async function findLiveOwnedStorageKeys(
     rawKeys: readonly string[];
     artifactUris: readonly string[];
     excludeRunId: string | null;
+    ownerOrgId?: string | null;
     hasUploadSessionFiles?: boolean;
     hasArtifactRefs?: boolean;
   },
@@ -1870,29 +1873,59 @@ export async function findLiveOwnedStorageKeys(
     }
   }
   // 5c. Sealed original uploads in `upload_cleanup_owners` (only queried for `/raw/` candidates).
+  //     Split `sealed_key` and `original_key` into two indexed LATERAL equality branches so 20k raw
+  //     misses probe `upload_cleanup_owners_norm_sealed_idx` and `upload_cleanup_owners_norm_orig_idx`
+  //     in O(N) instead of a quadratic OR-join NestLoop. Also protect cross-org `upload_cleanup_owners`
+  //     records unconditionally (even after `upload_sessions` reaches `confirmed` or is removed).
   const rawUploadKeys = normalizedKeys.filter((k) => k.includes("/raw/"));
   if (rawUploadKeys.length > 0 && (await tableExists(client, "upload_cleanup_owners"))) {
     const rawUploadArr = client.array(rawUploadKeys);
-    const liveSealedRefs = await client<{ k: string }[]>`
+    const ownerOrgId = input.ownerOrgId ?? null;
+    const liveSealedRefs = await client<{ k: string; cross_org: boolean }[]>`
       with target_keys as (
         select unnest(${rawUploadArr}::text[]) as k
+      ),
+      matched_uco as (
+        select tk.k, uco.original_key, uco.sealed_key, uco.org_id
+        from target_keys tk
+        cross join lateral (
+          select uco.original_key, uco.sealed_key, uco.org_id
+          from upload_cleanup_owners uco
+          where public.docslurp_normalize_storage_key(uco.sealed_key) = tk.k
+          offset 0
+        ) uco
+        where public.docslurp_normalize_storage_key_for_bucket(uco.sealed_key, ${bucket}) = tk.k
+        union all
+        select tk.k, uco.original_key, uco.sealed_key, uco.org_id
+        from target_keys tk
+        cross join lateral (
+          select uco.original_key, uco.sealed_key, uco.org_id
+          from upload_cleanup_owners uco
+          where public.docslurp_normalize_storage_key(uco.original_key) = tk.k
+          offset 0
+        ) uco
+        where public.docslurp_normalize_storage_key_for_bucket(uco.original_key, ${bucket}) = tk.k
       )
-      select distinct tk.k
-      from upload_cleanup_owners uco
-      join target_keys tk
-        on public.docslurp_normalize_storage_key_for_bucket(uco.sealed_key, ${bucket}) = tk.k
-        or public.docslurp_normalize_storage_key_for_bucket(uco.original_key, ${bucket}) = tk.k
-      where exists (
-        select 1
-        from upload_session_files usf
-        join upload_sessions us on us.id = usf.session_id
-        where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
-          and usf.status not in ('aborted', 'rejected')
-          and (usf.source_key = uco.sealed_key or usf.source_key = uco.original_key)
-      )
+      select distinct
+        m.k,
+        (${ownerOrgId}::text is not null and m.org_id is not null and m.org_id <> ${ownerOrgId}::text) as cross_org
+      from matched_uco m
+      where (${ownerOrgId}::text is not null and m.org_id is not null and m.org_id <> ${ownerOrgId}::text)
+         or exists (
+           select 1
+           from upload_session_files usf
+           join upload_sessions us on us.id = usf.session_id
+           where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
+             and usf.status not in ('aborted', 'rejected')
+             and (usf.source_key = m.original_key or usf.source_key = m.sealed_key)
+         )
     `;
     for (const r of liveSealedRefs) {
-      if (!durableProtectedKeys.has(r.k)) temporaryHeldKeys.add(r.k);
+      if (r.cross_org) {
+        durableProtectedKeys.add(r.k);
+      } else if (!durableProtectedKeys.has(r.k)) {
+        temporaryHeldKeys.add(r.k);
+      }
     }
   }
 
@@ -2003,6 +2036,7 @@ export async function drainRunArtifactCleanupQueue(
             rawKeys: pendingKeys,
             artifactUris: [],
             excludeRunId: null,
+            ownerOrgId: row.org_id,
           });
           const toDelete = pendingKeys.filter(
             (key) => !durableProtectedKeys.has(key) && !temporaryHeldKeys.has(key),
@@ -2088,7 +2122,8 @@ export async function drainStorageCleanupQueue(
         // Deletes in this transaction also drop embedding reuse refs into deleted artifacts.
         const txStorage = forgettingEmbeddingReuseRefs(client, storage);
         const [row] = await client<StorageCleanupRow[]>`
-          select id::text, kind, org_id, target, payload, artifact_uris from storage_cleanup_queue
+          select id::text, kind, org_id, target, payload, artifact_uris, reason, prefix_authorized
+          from storage_cleanup_queue
           where (attempts < 10 or kind = 'upload_original' or (kind = 'summary_tree_document' and payload->>'artifactWatch' = 'true')) and not_before <= now()
             and id::text <> all(${client.array(failedIds)}::text[])
           order by created_at, id
@@ -2153,21 +2188,15 @@ export async function drainStorageCleanupQueue(
           }
           const projectId = typeof row.payload.projectId === "string" ? row.payload.projectId : null;
           const targetRoot = row.target.split("/")[0] ?? "";
-          // Verify `row.target`'s root segment belongs to `row.org_id` (when org_id is present) so a
-          // forged `storage_prefix` row cannot delete another organization's or unowned top-level prefix.
-          if (row.org_id && targetRoot && targetRoot !== row.org_id) {
-            const [ownedRoot] = await client<{ ok: boolean }[]>`
-              select (
-                public.docslurp_user_belongs_to_org(${targetRoot}, ${row.org_id})
-                or exists (
-                  select 1 from project_runs r
-                  where r.org_id = ${row.org_id} and r.user_id = ${targetRoot}
-                )
-              ) as ok
-            `;
-            if (!ownedRoot?.ok) {
-              throw new Error(`Refusing storage_prefix target ${row.target}: root ${targetRoot} does not belong to org ${row.org_id}`);
-            }
+          // Require non-empty organization scope and durable DB-verified authorization stamped at
+          // enqueue time (`prefix_authorized = true`), so offboarding / non-creator project deletion
+          // drains cleanly after supporting rows disappear while unscoped or forged rows fail closed
+          // with zero storage I/O.
+          if (!row.org_id || row.org_id.trim().length === 0 || !targetRoot || !isRunDeletableStorageKey(`${row.target}x`)) {
+            throw new Error(`Refusing storage_prefix target ${row.target}: missing org scope or unsafe prefix`);
+          }
+          if (row.prefix_authorized !== true) {
+            throw new Error(`Refusing storage_prefix target ${row.target}: root ${targetRoot} is not authorized for org ${row.org_id}`);
           }
           const kept = await referencedDocumentsUnderPrefix(client, txStorage, projectId, row.target);
           const keep = (key: string) => [...kept].some((documentId) => belongsToDocument(key, documentId));
@@ -2186,6 +2215,7 @@ export async function drainStorageCleanupQueue(
               rawKeys: candidates,
               artifactUris: [],
               excludeRunId: null,
+              ownerOrgId: row.org_id,
             });
             if (temporaryHeldKeys.size > 0) sawTemporaryHold = true;
             return candidates.filter((key) => {
@@ -2199,13 +2229,14 @@ export async function drainStorageCleanupQueue(
             for (const k of batch) deletedByPrefix.add(k);
             return batch;
           });
+          const allowCreationRaw = row.reason === "run_creation";
           const explicitCandidates = row.artifact_uris.flatMap((uri) => {
             const key = keyFromStorageUri(uri.trim(), txStorage.bucket);
             if (!key || keep(key) || deletedByPrefix.has(key) || !isRunDeletableStorageKey(key)) return [];
-            // Allow artifacts strictly inside the deleted run prefix, plus raw upload source keys
-            // under the same verified org-member root (`<userId>/<uploadSessionId>/raw/<file>`).
+            // Allow artifacts strictly inside the deleted run prefix; allow cross-session raw upload
+            // source keys under `<targetRoot>/<session>/raw/<file>` ONLY for app-originated `run_creation` rows.
             const inRunPrefix = key.startsWith(row.target);
-            const inSameOwnerRaw = targetRoot.length > 0 && key.startsWith(`${targetRoot}/`) && /\/raw\/[^/]+$/.test(key);
+            const inSameOwnerRaw = allowCreationRaw && targetRoot.length > 0 && key.startsWith(`${targetRoot}/`) && /\/raw\/[^/]+$/.test(key);
             return inRunPrefix || inSameOwnerRaw ? [key] : [];
           });
           const explicitDeletable = await filterProtectedBatch(explicitCandidates, false);

@@ -1717,12 +1717,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       sql as never,
       {
         bucket: "b",
-        listKeys: async () => ({ keys: [] }),
+        listKeys: async ({ prefix }: { prefix: string }) => ({
+          keys: prefix === "u1/r11_shared/"
+            ? ["u1/r11_shared/md/shared.md", "u1/r11_shared/txt/shared.txt"]
+            : [],
+        }),
         deleteKeys: async (keys: string[]) => { reclaimedDeleted.push(...keys); },
       },
       { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
     );
     expect(reclaimedDeleted).not.toContain("u1/r11_shared/md/shared.md");
+    expect(reclaimedDeleted).toContain("u1/r11_shared/txt/shared.txt");
     expect(cleanRes.purged).toBe(1);
 
     // 3b. Architect MEDIUM: listing-only temporary hold in cleanOneDocument returns "deferred" (not "cleaned")!
@@ -1872,9 +1877,32 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           update documents set purged_at = now(), source_materialization_blocked = false where id = 'd11_det_blk'
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R11-B2: worker cannot wipe source_key on a detached blocked doc, AND deleting a blocked doc
+      // records its key into append-only purged_source_keys so subsequent cloning fails with 23514!
       await expect(
         tx.savepoint((sp) => sp`
-          delete from documents where id = 'd11_det_blk'
+          update documents set source_key = 'u1/r_dummy/raw/wiped.pdf' where id = 'd11_det_blk'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await tx`delete from documents where id = 'd11_det_blk'`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d11_clone_det', 'o1', 'u1', 'p_ret', 'r11_new', 'det-blk.pdf', 'application/pdf', 'u1/det/raw/blk.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      // Direct clone of a superseded purged_at doc (d11_old) is also rejected!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d11_clone_sup', 'o1', 'u1', 'p_ret', 'r11_new', 'manifest.pdf', 'application/pdf', 'u1/r11_purged/raw/manifest.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      // Worker cannot directly insert or tamper with storage_prefix rows in storage_cleanup_queue!
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+          values ('storage_prefix', null, 'backups/prod/', '{}'::jsonb, '{}'::text[], 'forged', now())
         `),
       ).rejects.toMatchObject({ code: "55000" });
     });
@@ -1919,7 +1947,232 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     expect(r11PfxKeys).toEqual(["u1/r11_pfx/raw/sealed-held-upload.pdf"]);
     expect(pfxR11Res.failed).toBe(2);
     expect(pfxR11Res.deferred).toBe(1);
+    await sql`delete from storage_cleanup_queue where target in ('backups/prod/', 'u2/r_fake/', 'u1/r11_pfx/')`;
     await sql`delete from upload_sessions where id = 'us11_sealed'`;
+  }, 60_000);
+
+  it("Round 12 regressions: worker retention after artifact expiry, offboarding non-creator prefix drain, null-org refusal, 6-row ancestor PII matrix, and page-index attempts/failed guards", async () => {
+    // 1. Architect R11-1 & Perf B1: docslurp_worker completes purgeExpiredArtifacts AND deleteExpiredRuns
+    //    on a populated expired run followed by a second expired run, while durably blocking source_key revival!
+    await sql`
+      insert into projects (id, org_id, user_id, name, artifact_retention_days, run_retention_days)
+      values ('p12_ret', 'o1', 'u1', 'MVIDIA Retention', 1, 2)
+    `;
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, updated_at, finished_at)
+      values
+        (100, 'r12_pop', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 1, 'g12pop', now() - interval '6 days', now() - interval '6 days', now() - interval '6 days'),
+        (100, 'r12_empty', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 0, 'g12emp', now() - interval '5 days', now() - interval '5 days', now() - interval '5 days'),
+        (100, 'r12_live', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 0, 'g12liv', now(), now(), now())
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d12_pop', 'o1', 'u1', 'p12_ret', 'r12_pop', 'gpu-manifest.pdf', 'application/pdf', 'u1/r12_pop/raw/gpu-manifest.pdf', 'completed', 1)
+    `;
+    const r12DeletedKeys: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const workerMaint = new Maintenance(sql as never);
+      await workerMaint.runRetentionSweep(
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: [], truncated: false, nextContinuationToken: null }),
+          deleteKeys: async (keys: string[]) => { r12DeletedKeys.push(...keys); },
+        } as never,
+        10,
+      );
+      expect(r12DeletedKeys).toContain("u1/r12_pop/raw/gpu-manifest.pdf");
+      // Both expired runs and the populated document are gone, while purged_source_keys blocks cloning!
+      const survivingRuns = await sql<{ id: string }[]>`
+        select id from project_runs where id in ('r12_pop', 'r12_empty')
+      `;
+      expect(survivingRuns).toEqual([]);
+      await expect(
+        sql`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d12_revive', 'o1', 'u1', 'p12_ret', 'r12_live', 'gpu-manifest.pdf', 'application/pdf', 'u1/r12_pop/raw/gpu-manifest.pdf', 'completed', 1)
+        `,
+      ).rejects.toMatchObject({ code: "23514" });
+    } finally {
+      await sql`reset role`;
+    }
+
+    // 2. Architect R11-2 & Security HIGH 1: non-creator org member offboarding deletes membership, project,
+    //    and upload session as docslurp_app; docslurp_worker drains u3/r12_u3/ cleanly in 1 pass!
+    await sql`insert into "user" (id, name, email) values ('u3', 'MVIDIA Member', 'u3@example.com')`;
+    await sql`insert into org_memberships (org_id, user_id, role) values ('o1', 'u3', 'member')`;
+    await sql`insert into projects (id, org_id, user_id, name) values ('p12_u3', 'o1', 'u3', 'Member Project')`;
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, artifacts)
+      values (100, 'r12_u3', 'o1', 'u3', 'p12_u3', 'upload', 'completed', 'completed', '{}'::jsonb, 0, 'g12u3', '{"manifest":"s3://b/u3/r12_u3/manifest.json"}'::jsonb)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await tx`delete from org_memberships where org_id = 'o1' and user_id = 'u3'`;
+      await tx`delete from projects where id = 'p12_u3'`;
+    });
+    await sql`update storage_cleanup_queue set not_before = now() where target = 'u3/r12_u3/'`;
+    const u3Deleted: string[] = [];
+    let u3Objects = ["u3/r12_u3/manifest.json"];
+    await sql`set role docslurp_worker`;
+    try {
+      const res = await drainStorageCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async ({ prefix }: { prefix: string }) => ({
+            keys: prefix === "u3/r12_u3/" ? [...u3Objects] : [],
+          }),
+          deleteKeys: async (keys: string[]) => {
+            u3Deleted.push(...keys);
+            u3Objects = u3Objects.filter((k) => !keys.includes(k));
+          },
+        },
+        { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+      );
+      expect(res.failed).toBe(0);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(u3Deleted).toEqual(["u3/r12_u3/manifest.json"]);
+
+    // 3. Security HIGH 2 & Adversarial R11-B1: null-org storage_prefix produces zero storage I/O;
+    //    run_deleted rejects sibling /raw/ URIs outside row.target!
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values
+        ('storage_prefix', null, 'backups/prod/', '{}'::jsonb, array['backups/prod/wal.tar'], 'legacy', now()),
+        ('storage_prefix', 'o1', 'u1/r12_sib/', '{"projectId":"p1"}'::jsonb, array['s3://b/u1/other_sess/raw/sibling.pdf'], 'run_deleted', now())
+    `;
+    let nullOrgIoCalls = 0;
+    const sibDeleted: string[] = [];
+    const nullOrgRes = await drainStorageCleanupQueue(
+      sql as never,
+      {
+        bucket: "b",
+        listKeys: async ({ prefix }: { prefix: string }) => {
+          if (prefix === "backups/prod/") nullOrgIoCalls += 1;
+          return { keys: [] };
+        },
+        deleteKeys: async (keys: string[]) => {
+          sibDeleted.push(...keys);
+        },
+      },
+      { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: "/tmp/unused" },
+    );
+    expect(nullOrgIoCalls).toBe(0);
+    expect(sibDeleted).toEqual([]);
+    expect(nullOrgRes.failed).toBeGreaterThanOrEqual(1);
+    await sql`delete from storage_cleanup_queue where target in ('backups/prod/', 'u1/r12_sib/')`;
+
+    // 4. Architect R11-3, Security MEDIUM, Perf H2 & Adversarial R11-M1:
+    //    Full 6-row ancestor pii-detect matrix + missing stage + pii_epoch mismatch across BOTH reuse and post-scan!
+    await sql`
+      insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation)
+      values
+        (100, 'r12_anc', 'o1', 'u1', 'p1', 'upload', 'completed', 'completed', '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":["ssn"]}}'::jsonb, 1, 'g12a'),
+        (100, 'r12_reuse', 'o1', 'u1', 'p1', 'upload', 'processing', 'page-index', '{}'::jsonb, 1, 'g12r'),
+        (100, 'r12_ps', 'o1', 'u1', 'p1', 'upload', 'processing', 'page-index', '{"piiPolicy":{"enabled":true,"action":"block_indexing","patterns":["ssn"]}}'::jsonb, 1, 'g12ps')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, pii_epoch, metadata)
+      values
+        ('d12_anc', 'o1', 'u1', 'p1', 'r12_anc', 'anc12.pdf', 'application/pdf', 'u1/r12_anc/raw/anc12.pdf', 'completed', 2, 'ep12',
+         '{"pii":{"scope":"pages","withheldPages":[2],"blocked":false,"redacted":false,"reviewRequired":false,"scanComplete":true}}'::jsonb),
+        ('d12_reuse', 'o1', 'u1', 'p1', 'r12_reuse', 'r12.pdf', 'application/pdf', 'u1/r12_reuse/raw/r12.pdf', 'processing', 2, null, '{}'::jsonb),
+        ('d12_ps', 'o1', 'u1', 'p1', 'r12_ps', 'ps12.pdf', 'application/pdf', 'u1/r12_ps/raw/ps12.pdf', 'processing', 2, 'ep12_tgt', '{}'::jsonb)
+    `;
+    await sql`update documents set reused_from_document_id = 'd12_anc' where id in ('d12_reuse', 'd12_ps')`;
+    await sql`
+      insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+      values
+        ('d12_anc-p1', 'd12_anc', 'r12_anc', 'u1', 1, 'MVIDIA page 1 clean compliance summary for matrix verification.', 10),
+        ('d12_reuse-p1', 'd12_reuse', 'r12_reuse', 'u1', 1, 'MVIDIA page 1 clean compliance summary for matrix verification.', 10),
+        ('d12_ps-p1', 'd12_ps', 'r12_ps', 'u1', 1, 'MVIDIA page 1 clean compliance summary for matrix verification.', 10)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, attempt_token, started_at, completed_at)
+      values
+        ('r12_reuse', 'd12_reuse', 'page-index', 'completed', 1, '{"reused":true}'::jsonb, null, now(), now()),
+        ('r12_ps', 'd12_ps', 'page-index', 'completed', 1, '{"reused":true}'::jsonb, null, now(), now()),
+        ('r12_ps', 'd12_ps', 'pii-detect', 'completed', 1, '{"blocked":false,"redacted":false,"reviewRequired":false,"withholding":"none"}'::jsonb, 'ep12_tgt', now(), now())
+    `;
+    await sql`
+      insert into project_run_briefs (run_id, org_id, project_id, execution_generation, enrolled)
+      values
+        ('r12_reuse', 'o1', 'p1', 'g12r', true),
+        ('r12_ps', 'o1', 'p1', 'g12ps', true)
+    `;
+    const matrixCases: Array<{
+      name: string;
+      stageStats: Record<string, unknown> | null;
+      attemptToken?: string;
+      expectAdmit: boolean;
+    }> = [
+      { name: "missing pii-detect stage on full-index withholding ancestor", stageStats: null, expectAdmit: false },
+      { name: "pii_epoch mismatch", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages", withheldPages: [2] }, attemptToken: "ep12_OLD", expectAdmit: false },
+      { name: "pages with [1] withheld", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages", withheldPages: [1] }, expectAdmit: false },
+      { name: "pages with [] empty", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages", withheldPages: [] }, expectAdmit: false },
+      { name: "pages with string element", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages", withheldPages: ["2"] }, expectAdmit: false },
+      { name: "pages with withheldPages missing", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages" }, expectAdmit: false },
+      { name: "withholding missing with withheldPages [1]", stageStats: { blocked: false, redacted: false, reviewRequired: false, withheldPages: [1] }, expectAdmit: false },
+      { name: "none with withheldPages [1]", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "none", withheldPages: [1] }, expectAdmit: false },
+      { name: "valid positive control: pages with [2]", stageStats: { blocked: false, redacted: false, reviewRequired: false, withholding: "pages", withheldPages: [2] }, expectAdmit: true },
+    ];
+    for (const tc of matrixCases) {
+      await sql`delete from project_run_brief_candidates where run_id in ('r12_reuse', 'r12_ps')`;
+      await sql`delete from document_run_stage_states where run_id = 'r12_anc' and document_id = 'd12_anc' and stage_name = 'pii-detect'`;
+      if (tc.stageStats !== null) {
+        await sql`
+          insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats, attempt_token, started_at, completed_at)
+          values ('r12_anc', 'd12_anc', 'pii-detect', 'completed', 1, ${sql.json(tc.stageStats as never)}, ${tc.attemptToken ?? "ep12"}, now(), now())
+        `;
+      }
+      const reuseOk = await recordReusedRunBriefCandidates(sql as never, {
+        orgId: "o1",
+        runId: "r12_reuse",
+        executionGeneration: "g12r",
+        targetDocumentIds: ["d12_reuse"],
+        policyFingerprint: runBriefPiiPolicyFingerprint({ enabled: false }),
+        piiProof: { mode: "none", scanToken: null, coverageType: "no_policy", clearedAt: new Date().toISOString() },
+      });
+      const psOk = await recordPostScanRunBriefCandidates(sql as never, {
+        orgId: "o1",
+        runId: "r12_ps",
+        executionGeneration: "g12ps",
+        documentId: "d12_ps",
+        policy: { enabled: true, action: "block_indexing", patterns: ["ssn"], allowlistPatterns: [] },
+        scanToken: "ep12_tgt",
+      });
+      expect({ case: tc.name, reuseOk, psOk }).toEqual({ case: tc.name, reuseOk: tc.expectAdmit, psOk: tc.expectAdmit });
+    }
+
+    // 5. Adversarial R11-M2: page-index attempts regression and status='failed' with stale pii_basis are blocked!
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states set status = 'queued', attempts = 0
+          where run_id = 'r11_q' and document_id = 'd11_q' and stage_name = 'page-index'
+        `),
+      ).rejects.toMatchObject({ code: "23514" });
+      await tx`
+        update document_run_stage_states set status = 'failed'
+        where run_id = 'r11_q' and document_id = 'd11_q' and stage_name = 'page-index'
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into project_run_brief_candidates (
+            run_id, execution_generation, document_id, slot, page_id, page_number,
+            text_sha256, materialization_generation, policy_fingerprint, pii_proof
+          ) values (
+            'r11_q', 'g11q', 'd11_q', 1, 'd11_q-p1', 1,
+            ${runBriefTextSha256("Queued page-index text")}, 0, ${runBriefPiiPolicyFingerprint({ enabled: true, action: "block_indexing", patterns: ["ssn"] })},
+            '{"mode":"pii-detect","scanToken":"tok11","coverageType":"full_scan","clearedAt":"2026-12-30T00:00:00Z"}'::jsonb
+          )
+        `),
+      ).rejects.toMatchObject({ code: "23514", message: expect.stringMatching(/in-flight page-index pii_basis/) });
+    });
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

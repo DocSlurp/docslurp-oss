@@ -829,6 +829,7 @@ export class Maintenance {
             rawKeys,
             artifactUris: candidateUriList,
             excludeRunId: row.run_id,
+            ownerOrgId: row.org_id,
             hasUploadSessionFiles,
             hasArtifactRefs,
           });
