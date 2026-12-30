@@ -719,6 +719,8 @@ export class Maintenance {
           join documents reusing on reusing.reused_from_document_id = source.id
           join project_runs reusing_run on reusing_run.id = reusing.run_id
           where source.run_id = r.id
+            and reusing.org_id is not distinct from r.org_id
+            and reusing_run.org_id is not distinct from r.org_id
             and reusing_run.status not in ('completed', 'failed')
         )
       order by r.created_at asc
@@ -766,6 +768,8 @@ export class Maintenance {
                 join documents reusing on reusing.reused_from_document_id = source.id
                 join project_runs reusing_run on reusing_run.id = reusing.run_id
                 where source.run_id = r.id
+                  and reusing.org_id is not distinct from r.org_id
+                  and reusing_run.org_id is not distinct from r.org_id
                   and reusing_run.status not in ('completed', 'failed')
               )
             for update of r nowait
@@ -1051,6 +1055,8 @@ export class Maintenance {
           join documents reusing on reusing.reused_from_document_id = source.id
           join project_runs reusing_run on reusing_run.id = reusing.run_id
           where source.run_id = r.id
+            and reusing.org_id is not distinct from r.org_id
+            and reusing_run.org_id is not distinct from r.org_id
             and reusing_run.status not in ('completed', 'failed')
         )
       order by r.created_at asc
@@ -1092,6 +1098,8 @@ export class Maintenance {
                 join documents reusing on reusing.reused_from_document_id = source.id
                 join project_runs reusing_run on reusing_run.id = reusing.run_id
                 where source.run_id = r.id
+                  and reusing.org_id is not distinct from r.org_id
+                  and reusing_run.org_id is not distinct from r.org_id
                   and reusing_run.status not in ('completed', 'failed')
               )
             for update of r nowait

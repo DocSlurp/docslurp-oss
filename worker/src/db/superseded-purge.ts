@@ -463,25 +463,35 @@ function embeddingArtifactUris(bucket: string, keys: readonly string[]): string[
  * Drops embedding_reuse_refs rows pointing into embedding artifacts that are
  * being deleted, so content-addressed lookups never find a stale pointer.
  * Refs are a cache: dropping them before the delete is safe if it then fails.
- * When `orgScope` is provided (single org_id or per-key org map), invalidation
- * is strictly scoped to matching `(org_id, artifact_uri)` pairs.
+ * Always requires an explicit `orgScope` (single org_id or per-key org map) so
+ * cache invalidation never widens across organizations, and locks matched rows
+ * in canonical `(org_id ASC, embed_key ASC)` PK order to prevent 40P01 deadlocks.
  */
 export async function forgetEmbeddingReuseRefsForKeys(
   sql: Sql<Record<string, unknown>>,
   bucket: string,
   keys: readonly string[],
-  orgScope?: string | ReadonlyMap<string, string | null> | null,
+  orgScope: string | ReadonlyMap<string, string | null> | null | undefined,
 ): Promise<void> {
   const embeddingKeys = keys.filter((key) => key.includes("/embeddings/"));
-  if (embeddingKeys.length === 0 || !(await tableExists(sql, "embedding_reuse_refs"))) return;
+  if (embeddingKeys.length === 0 || !orgScope || !(await tableExists(sql, "embedding_reuse_refs"))) return;
   if (typeof orgScope === "string") {
     const trimmedOrg = orgScope.trim();
     if (!trimmedOrg) return;
     const uris = embeddingArtifactUris(bucket, embeddingKeys);
     await sql`
-      delete from embedding_reuse_refs
-      where org_id = ${trimmedOrg}
-        and artifact_uri = any(${sql.array(uris)}::text[])
+      with locked as (
+        select org_id, embed_key
+        from embedding_reuse_refs
+        where org_id = ${trimmedOrg}
+          and artifact_uri = any(${sql.array(uris)}::text[])
+        order by org_id asc, embed_key asc
+        for update
+      )
+      delete from embedding_reuse_refs r
+      using locked l
+      where r.org_id = l.org_id
+        and r.embed_key = l.embed_key
     `;
     return;
   }
@@ -496,18 +506,27 @@ export async function forgetEmbeddingReuseRefsForKeys(
     if (pairs.size === 0) return;
     const pairList = [...pairs.values()];
     await sql`
+      with pairs as (
+        select distinct t.org_id, t.artifact_uri
+        from unnest(
+          ${sql.array(pairList.map((p) => p.orgId))}::text[],
+          ${sql.array(pairList.map((p) => p.uri))}::text[]
+        ) as t(org_id, artifact_uri)
+      ),
+      locked as (
+        select r.org_id, r.embed_key
+        from embedding_reuse_refs r
+        join pairs p on r.org_id = p.org_id and r.artifact_uri = p.artifact_uri
+        order by r.org_id asc, r.embed_key asc
+        for update of r
+      )
       delete from embedding_reuse_refs r
-      using unnest(
-        ${sql.array(pairList.map((p) => p.orgId))}::text[],
-        ${sql.array(pairList.map((p) => p.uri))}::text[]
-      ) as t(org_id, artifact_uri)
-      where r.org_id = t.org_id
-        and r.artifact_uri = t.artifact_uri
+      using locked l
+      where r.org_id = l.org_id
+        and r.embed_key = l.embed_key
     `;
     return;
   }
-  const uris = embeddingArtifactUris(bucket, embeddingKeys);
-  await sql`delete from embedding_reuse_refs where artifact_uri = any(${sql.array(uris)}::text[])`;
 }
 
 /** Purge storage whose deletes also forget embedding reuse refs into the deleted artifacts. */
@@ -580,20 +599,32 @@ export async function purgeSupersededDocuments(
             replacement.user_id as replacement_user_id,
             exists (
               select 1 from documents copy
+              left join projects cp on cp.id = copy.project_id
               where copy.deduped_from_document_id = d.id and copy.purged_at is null
+                and (coalesce(d.org_id, r.org_id, p.org_id) is null
+                  or coalesce(copy.org_id, cp.org_id) = coalesce(d.org_id, r.org_id, p.org_id))
             ) as shared_with_dedup_copies,
             exists (
               select 1 from documents copy
+              left join projects cp on cp.id = copy.project_id
               where copy.deduped_from_document_id = d.id and copy.purged_at is null
                 and copy.project_id = d.project_id
+                and (coalesce(d.org_id, r.org_id, p.org_id) is null
+                  or coalesce(copy.org_id, cp.org_id) = coalesce(d.org_id, r.org_id, p.org_id))
             ) as vectors_shared,
             exists (
               select 1 from documents copy
+              left join projects cp on cp.id = copy.project_id
               where copy.reused_from_document_id = d.id and copy.purged_at is null
+                and (coalesce(d.org_id, r.org_id, p.org_id) is null
+                  or coalesce(copy.org_id, cp.org_id) = coalesce(d.org_id, r.org_id, p.org_id))
             ) as artifacts_reused,
             exists (
               select 1 from documents other
+              left join projects op on op.id = other.project_id
               where other.source_key = d.source_key and other.id <> d.id and other.purged_at is null
+                and (coalesce(d.org_id, r.org_id, p.org_id) is null
+                  or coalesce(other.org_id, op.org_id) = coalesce(d.org_id, r.org_id, p.org_id))
             ) as source_shared
           from documents d
           left join project_runs r on r.id = d.run_id
@@ -2069,7 +2100,8 @@ export async function classifyCleanupKeyOwnership(
             )
           )
           or (
-            ${hasScq}::boolean
+            not s.has_positive_same_org_seg2
+            and ${hasScq}::boolean
             and exists (
               select 1
               from storage_cleanup_queue scq
@@ -2139,6 +2171,7 @@ export async function classifyCleanupKeyOwnership(
   if (unverifiedEntries.length > 0) {
     const hasArtRefs = await tableExists(client, "document_artifact_refs");
     const hasUploadFiles = await tableExists(client, "upload_session_files");
+    const hasUco = await tableExists(client, "upload_cleanup_owners");
     const flaggedKeys = await client<{ k: string }[]>`
       with unverified_seg2 as (
         select t.k, t.org_id
@@ -2150,23 +2183,29 @@ export async function classifyCleanupKeyOwnership(
       select distinct u.k
       from unverified_seg2 u
       cross join lateral (
-        select d.org_id
+        select d.org_id, d.project_id
         from documents d
         where public.docslurp_normalize_storage_key(d.source_key) = u.k
         offset 0
       ) d
-      where d.org_id is not null and d.org_id <> u.org_id
+      left join lateral (
+        select p.org_id from projects p where p.id = d.project_id offset 0
+      ) dp on d.org_id is null
+      where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
       select distinct u.k
       from unverified_seg2 u
       cross join lateral (
-        select d.org_id
+        select d.org_id, d.project_id
         from documents d
         where d.parse_source_key is not null
           and public.docslurp_normalize_storage_key(d.parse_source_key) = u.k
         offset 0
       ) d
-      where d.org_id is not null and d.org_id <> u.org_id
+      left join lateral (
+        select p.org_id from projects p where p.id = d.project_id offset 0
+      ) dp on d.org_id is null
+      where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
       select distinct u.k
       from unverified_seg2 u
@@ -2179,7 +2218,10 @@ export async function classifyCleanupKeyOwnership(
         offset 0
       ) ar
       join documents d on d.id = ar.document_id
-      where d.org_id is not null and d.org_id <> u.org_id
+      left join lateral (
+        select p.org_id from projects p where p.id = d.project_id offset 0
+      ) dp on d.org_id is null
+      where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
       select distinct u.k
       from unverified_seg2 u
@@ -2191,7 +2233,10 @@ export async function classifyCleanupKeyOwnership(
         offset 0
       ) st
       join documents d on d.id = st.document_id
-      where d.org_id is not null and d.org_id <> u.org_id
+      left join lateral (
+        select p.org_id from projects p where p.id = d.project_id offset 0
+      ) dp on d.org_id is null
+      where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
       select distinct u.k
       from unverified_seg2 u
@@ -2203,7 +2248,10 @@ export async function classifyCleanupKeyOwnership(
         offset 0
       ) pst
       join project_runs pr on pr.id = pst.run_id
-      where pr.org_id is not null and pr.org_id <> u.org_id
+      left join lateral (
+        select p.org_id from projects p where p.id = pr.project_id offset 0
+      ) pp on pr.org_id is null
+      where coalesce(pr.org_id, pp.org_id) is not null and coalesce(pr.org_id, pp.org_id) <> u.org_id
       union
       select distinct u.k
       from unverified_seg2 u
@@ -2215,10 +2263,37 @@ export async function classifyCleanupKeyOwnership(
           and public.docslurp_normalize_storage_key(usf.source_key) = u.k
         offset 0
       ) usf
-      join upload_sessions us on us.id = usf.session_id
+      join lateral (
+        select us.org_id, us.status
+        from upload_sessions us
+        where us.id = usf.session_id
+        offset 0
+      ) us on true
       where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
         and us.org_id is not null
         and us.org_id <> u.org_id
+      union
+      select distinct u.k
+      from unverified_seg2 u
+      cross join lateral (
+        select uco.org_id
+        from upload_cleanup_owners uco
+        where ${hasUco}::boolean
+          and public.docslurp_normalize_storage_key(uco.original_key) = u.k
+        offset 0
+      ) uco
+      where uco.org_id is null or uco.org_id <> u.org_id
+      union
+      select distinct u.k
+      from unverified_seg2 u
+      cross join lateral (
+        select uco.org_id
+        from upload_cleanup_owners uco
+        where ${hasUco}::boolean
+          and public.docslurp_normalize_storage_key(uco.sealed_key) = u.k
+        offset 0
+      ) uco
+      where uco.org_id is null or uco.org_id <> u.org_id
     `;
     for (const row of flaggedKeys) foreignKeys.add(row.k);
   }

@@ -24,6 +24,7 @@ import {
   drainDocumentCleanupQueue,
   drainRunArtifactCleanupQueue,
   drainStorageCleanupQueue,
+  forgetEmbeddingReuseRefsForKeys,
   purgeSupersededDocuments,
 } from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
@@ -3155,6 +3156,122 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`delete from embedding_reuse_refs where embed_key in ('ek_r19_o1', 'ek_r19_o2')`;
     await sql`delete from project_runs where id = 'r19_emb_ret'`;
     await sql`delete from storage_cleanup_queue where target = 'u1/r19_emb_ret/'`;
+
+    // 7i. Round 20 regressions (Adversarial R19-B1..B3, R19-M1..M4 + Performance H1/H2):
+    //     - R19-B1: Worker cannot INSERT/UPDATE documents linking reused_from/deduped_from/etc. to cross-org docs (55000).
+    //     - R19-B2: Moved user cannot reference Org 2 upload_cleanup_owners original/sealed keys in documents or project_runs.artifacts (55000).
+    //     - R19-B3 & R19-M4: enqueue_run_storage_cleanup ON CONFLICT switches org_id & discards stale Org 1 URIs; docslurp_app cannot manually flip seg2_verified = true.
+    //     - R19-M2 & R19-M3: forgetEmbeddingReuseRefsForKeys fails closed on null orgScope; worker cannot mutate shares_vectors or inject vector_targets URIs.
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, reused_from_document_id)
+          values ('d20_xorg_link', 'o1', 'u1', 'p1', 'r1', 'x.pdf', 'application/pdf', 'u1/r1/raw/x20.pdf', 'completed', 1, 'd_other')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set deduped_from_document_id = 'd_other' where id = 'd1'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+
+    // R19-B2: upload_cleanup_owners protection under moved user u_moved20.
+    await sql`insert into "user" (id, email, name) values ('u_moved20', 'moved20@mvidia.test', 'Moved 20')`;
+    await sql`insert into org_memberships (org_id, user_id, role) values ('o1', 'u_moved20', 'member')`;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, monthly_reservation_cents)
+      values ('r20_o1_moved', 'o1', 'u_moved20', 'p1', 'ingest', 'processing', 'queued', 'gen-20-m1', 100)
+    `;
+    await sql`
+      insert into upload_cleanup_owners (original_key, sealed_key, org_id)
+      values ('u_moved20/s20_o2/raw/orig.pdf', 'u_moved20/s20_o2/raw/sealed-orig.pdf', 'o2')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d20_uco_orig', 'o1', 'u_moved20', 'p1', 'r20_o1_moved', 'orig.pdf', 'application/pdf', 'u_moved20/s20_o2/raw/orig.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update project_runs
+          set artifacts = '{"stolen": "s3://b/u_moved20/s20_o2/raw/sealed-orig.pdf"}'::jsonb
+          where id = 'r20_o1_moved'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from upload_cleanup_owners where original_key = 'u_moved20/s20_o2/raw/orig.pdf'`;
+    await sql`delete from project_runs where id = 'r20_o1_moved'`;
+    await sql`delete from storage_cleanup_queue where target = 'u_moved20/r20_o1_moved/'`;
+    await sql`delete from org_memberships where org_id = 'o1' and user_id = 'u_moved20'`;
+    await sql`delete from "user" where id = 'u_moved20'`;
+
+    // R19-B3 & R19-M4: enqueue_run_storage_cleanup ON CONFLICT switches org_id and discards stale Org 1 URIs;
+    // docslurp_app cannot manually flip seg2_verified = true on an unverified row.
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r20_o2_onconf', 'o2', 'u1', 'p2', 'ingest', 'completed', 'completed', 'gen-20-oc')
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before, prefix_authorized, seg2_verified)
+      values ('storage_prefix', 'o1', 'u1/r20_o2_onconf/', '{"projectId":"p1"}'::jsonb, array['s3://b/u1/r20_o2_onconf/stale-o1.md'], 'run_deleted', now(), false, false)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await tx`update storage_cleanup_queue set seg2_verified = true where target = 'u1/r20_o2_onconf/'`;
+    });
+    const [r20PreOc] = await sql<{ org_id: string; prefix_authorized: boolean; seg2_verified: boolean }[]>`
+      select org_id, prefix_authorized, seg2_verified from storage_cleanup_queue where target = 'u1/r20_o2_onconf/'
+    `;
+    expect(r20PreOc).toEqual({ org_id: "o1", prefix_authorized: false, seg2_verified: false });
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`delete from project_runs where id = 'r20_o2_onconf'`;
+    });
+    const [r20PostOc] = await sql<{ org_id: string; prefix_authorized: boolean; seg2_verified: boolean; artifact_uris: string[] }[]>`
+      select org_id, prefix_authorized, seg2_verified, artifact_uris from storage_cleanup_queue where target = 'u1/r20_o2_onconf/'
+    `;
+    expect(r20PostOc).toEqual({ org_id: "o2", prefix_authorized: true, seg2_verified: true, artifact_uris: [] });
+    await sql`delete from storage_cleanup_queue where target = 'u1/r20_o2_onconf/'`;
+
+    // R19-M2: forgetEmbeddingReuseRefsForKeys fails closed when orgScope is null/undefined.
+    await sql`
+      insert into embedding_reuse_refs (org_id, embed_key, artifact_uri, chunk_index)
+      values ('o2', 'ek_r20_keep', 's3://b/u1/r20/embeddings/d20.json', 0)
+    `;
+    await forgetEmbeddingReuseRefsForKeys(sql as never, "b", ["u1/r20/embeddings/d20.json"], null);
+    const [r20KeepRef] = await sql<{ embed_key: string }[]>`select embed_key from embedding_reuse_refs where embed_key = 'ek_r20_keep'`;
+    expect(r20KeepRef?.embed_key).toBe("ek_r20_keep");
+    await sql`delete from embedding_reuse_refs where embed_key = 'ek_r20_keep'`;
+
+    // R19-M3: Worker cannot mutate shares_vectors or inject vector_targets on document_cleanup_queue.
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values (
+        'd20_dcq_guard', 'o1', 'p1', 'u1', 'r1', null,
+        false, false, false, '[{"backend":"lancedb","embeddingModel":"m","dimension":4}]'::jsonb, '{}', '{}', now()
+      )
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`update document_cleanup_queue set shares_vectors = true where document_id = 'd20_dcq_guard'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_cleanup_queue
+          set vector_targets = '[{"backend":"lancedb","uri":"/other-org/lancedb","table":"chunks"}]'::jsonb
+          where document_id = 'd20_dcq_guard'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Clearing vector_targets to '[]' on deferral remains permitted.
+      await tx`update document_cleanup_queue set vector_targets = '[]'::jsonb where document_id = 'd20_dcq_guard'`;
+    });
+    await sql`delete from document_cleanup_queue where document_id = 'd20_dcq_guard'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {
