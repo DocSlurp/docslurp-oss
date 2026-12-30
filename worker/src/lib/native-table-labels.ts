@@ -60,15 +60,18 @@ export function preserveNativeLabels(read: Rows, native: Rows, precedingLine: st
     if (changes.length >= 2 && new Set(changes).size === 1) return [{ ...first, cells }, ...read.slice(1)];
   }
 
-  if (key(source) !== key(first) || native.length !== read.length) return read;
-  const anchors = new Set(native.map(key));
+  // Only punctuation changes here. Keep the read's geometry, including any
+  // correction to empty padding columns in the source index.
+  const indexKey = (row: VisionTableRow) => JSON.stringify(words(row));
+  if (indexKey(source) !== indexKey(first) || native.length !== read.length) return read;
+  const anchors = new Set(native.map(indexKey));
   if (anchors.size !== native.length) return read;
   let edits = 0;
   const revised = read.map((row,i) => {
     if (row.head || row.cells.length < 2 || !section.test(row.cells[0]!.t)) return row;
     const label = row.cells[0]!.t.replace(section, "$1 · $2");
     const corrected = { ...row, cells: [{ ...row.cells[0]!, t: label }, ...row.cells.slice(1)] };
-    if (anchors.has(key(row)) || key(native[i]!) !== key(corrected) || words(row).length < 2) return row;
+    if (anchors.has(indexKey(row)) || indexKey(native[i]!) !== indexKey(corrected) || words(row).length < 2) return row;
     edits++;
     return corrected;
   });
