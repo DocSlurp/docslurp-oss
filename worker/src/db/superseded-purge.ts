@@ -1952,8 +1952,15 @@ async function removeDocumentSummaryTree(
 
   // A tree of a later build generation than the one this removal was asked at (see the note above).
   const queuedGeneration = typeof payload.generation === "number" && Number.isFinite(payload.generation) ? payload.generation : null;
-  const [tree] = doc && queuedGeneration !== null ? await client<{ status: string; live: boolean; root: string | null }[]>`
-    select t.status,
+  const [tree] = doc && queuedGeneration !== null ? await client<{ status: string; error: string | null; doc_live: boolean; live: boolean; root: string | null }[]>`
+    select t.status, t.error,
+      exists (
+        select 1 from documents d
+        where d.id = t.document_id
+          and d.superseded_at is null and d.purged_at is null and d.archived_at is null
+          and (d.metadata->'pii'->'blocked') is distinct from 'true'::jsonb
+          and (d.metadata->'pii'->'redacted') is distinct from 'true'::jsonb
+      ) as doc_live,
       (t.status = 'building' and t.updated_at > now() - ${`${SUMMARY_TREE_BUILD_STALE_MS} milliseconds`}::interval) as live,
       (select coalesce(r.storage_prefix, d.user_id || '/' || r.id) || '/summary-tree/' || d.id
         from documents d join project_runs r on r.id = t.run_id and r.project_id = d.project_id where d.id = t.document_id) as root
@@ -1962,7 +1969,11 @@ async function removeDocumentSummaryTree(
       and t.status <> 'skipped' and t.build_generation > ${queuedGeneration}
   ` : [];
   if (tree?.live) return "deferred";
-  const rebuilt = tree?.status === "ready";
+  const rebuilt = tree?.status === "ready" || (
+    tree?.status === "partial" &&
+    tree.doc_live &&
+    (tree.error === "leaf-vectors-unusable" || tree.error === "embedding-space-mismatch" || tree.error === "node-cap")
+  );
   const currentRoot = rebuilt ? safeSummaryTreeArtifactRoot(tree!.root, documentId) : null;
   // A rebuilt tree whose own folder cannot be named is not kept: nothing is skipped on a guess.
   const keep = rebuilt && currentRoot !== null;
