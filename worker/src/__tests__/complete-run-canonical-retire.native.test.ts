@@ -63,7 +63,7 @@ describe.skipIf(!url)("completeRun canonical replacement retirement", () => {
     `;
 
     const state = await loadRunState(store, runOld, { adoptCurrentExecution: true });
-    const owner = { runId: runOld, orgId: org, projectId: project, executionGeneration: state.executionGeneration };
+    const owner = { runId: runOld, orgId: org, projectId: project, executionGeneration: state.executionGeneration ?? undefined };
     const contender = await pg.reserve();
     try {
       await contender`begin`;
@@ -154,7 +154,7 @@ describe.skipIf(!url)("completeRun canonical replacement retirement", () => {
     `;
 
     const state = await loadRunState(store, runBatch, { adoptCurrentExecution: true });
-    await store.completeRun(state, { runId: runBatch, orgId: org, projectId: project, executionGeneration: state.executionGeneration });
+    await store.completeRun(state, { runId: runBatch, orgId: org, projectId: project, executionGeneration: state.executionGeneration ?? undefined });
 
     const rows = await pg<{ id: string; status: string; superseded_by_document_id: string | null }[]>`
       select id, status, superseded_by_document_id
